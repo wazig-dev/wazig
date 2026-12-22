@@ -35,7 +35,7 @@ wazig version
 | `test --test-no-exec` | `run`, and `test` without `--test-no-exec` |
 | `translate-c`, `fmt` | Compiling C or C++ source |
 
-It can target WebAssembly and Linux. Its archive leaves out the files needed to target macOS and Windows.
+It can target WebAssembly and Linux. WASI cannot mark a file as executable, so run `chmod +x` on Linux programs it builds. Its archive leaves out the files needed to target macOS and Windows.
 
 ### Running it directly with Wasmtime
 

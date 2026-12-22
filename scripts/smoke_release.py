@@ -130,6 +130,7 @@ class Smoke:
         """Cross-compile to this Linux host from the sandbox, where the compiler cannot run the result."""
         target = f"{platform.machine()}-linux"
         self.run([*self.compiler, "build-exe", "hello.zig", "-target", target, "-femit-bin=hello"])
+        (self.work / "hello").chmod(0o755)  # WASI cannot set the executable bit.
         self.expect(self.run([str(self.work / "hello")]), "hello from zig")
 
     def native(self) -> None:
