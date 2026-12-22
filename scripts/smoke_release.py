@@ -7,6 +7,7 @@ import argparse
 import logging
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
@@ -125,6 +126,12 @@ class Smoke:
         source = HELLO_ZIG.replace("@ZIG_VERSION@", ZIG_VERSION).replace("@VERSION@", self.version)
         (self.work / "hello.zig").write_text(source, encoding="utf-8")
 
+    def linux_executable(self) -> None:
+        """Cross-compile to this Linux host from the sandbox, where the compiler cannot run the result."""
+        target = f"{platform.machine()}-linux"
+        self.run([*self.compiler, "build-exe", "hello.zig", "-target", target, "-femit-bin=hello"])
+        self.expect(self.run([str(self.work / "hello")]), "hello from zig")
+
     def native(self) -> None:
         exe = "hello.exe" if os.name == "nt" else "hello"
         self.run([*self.compiler, "build-exe", "hello.zig", f"-femit-bin={exe}"])
@@ -193,6 +200,8 @@ def main(argv: list[str] | None = None) -> None:
         smoke.identity()
         if args.flavor != "wazig":
             smoke.native()
+        elif sys.platform == "linux":
+            smoke.linux_executable()
         if args.flavor == "wazigl":
             smoke.mixed_languages()
         smoke.wasi(wasmtime)

@@ -1,56 +1,49 @@
-# Installing Zig, `wazig`, `wazigc`, and `wazigl` Releases
+# Installing `wazig`, `wazigc`, and `wazigl`
 
-Releases in `cataggar/zig` can be installed using [`ghr`](https://github.com/cataggar/ghr).
+| Compiler | Runs on | LLVM | Best for |
+| --- | --- | --- | --- |
+| [`wazig`](#wazig) | [Wasmtime](https://wasmtime.dev/) 52 | No | Compiling Zig to WebAssembly in a sandbox |
+| [`wazigc`](#wazigc) | Linux x86_64 and aarch64 | No | Projects with a `build.zig`, without C or C++ |
+| [`wazigl`](#wazigl) | Linux and macOS x86_64 and aarch64, Windows x86_64 | Yes | Projects with C or C++, and optimized native code |
 
----
+Releases have not moved to [`wazig-dev/wazig`](https://github.com/wazig-dev/wazig/releases) yet. Until `v1.0.0-beta.1` is published there, only `wazig` can be installed, from the historical [`cataggar/zig`](https://github.com/cataggar/zig/releases) releases.
 
-## Official Zig Releases (Mirrored from `ziglang.org`)
+## Versions
 
-Stable Zig releases are mirrored automatically and unchanged from <https://ziglang.org/download/>.
+wazig has its own version, separate from the Zig version it is based on:
 
-Install without specifying a key:
+- `wazig version` and `builtin.wazig_version_string` give the wazig version.
+- `builtin.zig_version` gives the Zig version, 0.17.1. Packages that check for a Zig version, and `minimum_zig_version` in `build.zig.zon`, use this one.
+- `wazig env` shows both.
 
-```sh
-ghr install cataggar/zig@v0.17.1
-```
+Releases before `v1.0.0-beta.1` report a combined version such as `0.17.1-wazig.1` everywhere.
 
-Or verify the download against the official Zig [minisign](https://jedisct1.github.io/minisign/) public key:
+## `wazig`
 
-```sh
-MINISIGN_PUB=RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U
-ghr install cataggar/zig@v0.16.0 $MINISIGN_PUB
-ghr install cataggar/zig@v0.17.1 $MINISIGN_PUB
-```
-
----
-
-## WebAssembly (`wasm64-wasip3`) Releases (`wazig`)
-
-Pre-built WebAssembly (`wasm64-wasip3`) compiler releases (`v*-wazig.*`) are built with `-Doptimize=ReleaseFast` and Zig's self-hosted backends (without LLVM).
-
-Each release publishes an unsigned `wazig.tar.zst` archive (containing `wazig.wasm` and a Wasm-focused `lib/` directory at archive root) and a `wazig.tar.zst.ghr` manifest sidecar (no `.minisig` files).
-
-### Installing with `ghr`
-
-Install `wazig` using `ghr` v0.10.2+:
+Install it with [`ghr`](https://github.com/cataggar/ghr) v0.10.2 or later:
 
 ```sh
-ghr install cataggar/zig@v0.17.1-wazig.2
-```
-
-Verify the installed CLI shim:
-
-```sh
+ghr install cataggar/zig@v0.17.1-wazig.1
 wazig version
-wazig --help
 ```
 
-### Running Directly with `wasmtime`
+`wazig` runs as a `wasm64-wasip3` component. WASI cannot start other processes, so it compiles but cannot run anything:
 
-To run `wazig.wasm` manually with [Wasmtime](https://wasmtime.dev/) after extracting `wazig.tar.zst`, mount `<extracted-dir>/lib` at guest `/lib` (pass `--zig-lib-dir` or set `ZIG_LIB_DIR` when cross-compiling against native target headers):
+| Works | Does not work |
+| --- | --- |
+| `build-exe`, `build-lib`, `build-obj` | `build`, `init`, `fetch` |
+| `test --test-no-exec` | `run`, and `test` without `--test-no-exec` |
+| `translate-c`, `fmt` | Compiling C or C++ source |
+
+It can target WebAssembly and Linux. Its archive leaves out the files needed to target macOS and Windows.
+
+### Running it directly with Wasmtime
+
+Each release has a `wazig.tar.zst` archive, which holds `wazig.wasm` and `lib/`, and a `wazig.tar.zst.ghr` file, which tells `ghr` how to run it. To run it yourself, extract the archive and mount its `lib/` directory at `/lib`:
 
 ```sh
-zstd -dc wazig.tar.zst | tar -C /path/to/wazig -xf -
+mkdir wazig
+zstd -dc wazig.tar.zst | tar -C wazig -xf -
 wasmtime run \
   -W component-model-memory64=y \
   -W component-model-async=y \
@@ -62,58 +55,46 @@ wasmtime run \
   -S p3=y \
   -S cli-exit-with-code=y \
   -S inherit-env=y \
-  --dir=/path/to/wazig/lib::/lib \
+  --dir=wazig/lib::/lib \
   --dir=. \
-  /path/to/wazig/wazig.wasm build-exe hello.zig -target wasm32-wasi -fno-llvm
+  wazig/wazig.wasm build-exe hello.zig -target wasm32-wasi
 ```
 
----
+Releases are tested with Wasmtime 52.0.0. These flags turn on Wasmtime features that are still experimental, so other versions may not work. Avoid 50.0.0 through 50.0.4, which have [published security advisories](https://github.com/bytecodealliance/wasmtime/security/advisories).
 
-## Native Linux Self-Hosted Releases (`wazigc`)
+## `wazigc`
 
-Pre-built native Linux (`x86_64-linux` and `aarch64-linux`) compiler releases (`v*-wazigc.*`) are built from the `wazig` branch without LLVM (`-Denable-llvm=false`) using Zig's self-hosted native backends (`-Duse-llvm=false`).
+`wazigc` is a static Linux executable that uses only Zig's self-hosted backends. It has not been released under this name yet. Its predecessor is [`zigc`](https://github.com/cataggar/zig/releases/tag/v0.17.1-zigc.1).
 
-Each release publishes unsigned `wazigc-x86_64-linux-<version>.tar.zst` and `wazigc-aarch64-linux-<version>.tar.zst` archives (containing `wazigc`, full `lib/`, `LICENSE`, and `README.md`, with no `.minisig` files).
+It cannot compile C or C++ source, and the programs it builds for macOS and Windows do not work.
 
-Install `wazigc` alongside `zig`, `wazig`, and `wazigl` with `ghr`:
+## `wazigl`
 
-```sh
-ghr install cataggar/zig@v0.17.1-wazigc.1 "?id=cataggar/zig/wazigc"
-wazigc version
-wazigc --help
-```
+`wazigl` is a native executable with LLVM, Clang, and LLD built in. It has not been released yet. The [historical `wazigl`](https://github.com/cataggar/zig/releases/tag/v0.17.1-wazigl.1) is a WebAssembly build that this one replaces.
 
----
+On macOS, do not pass `-fno-llvm` for native programs: macOS refuses to load the result.
 
-## Native Multi-Platform LLVM Releases (`wazigl`)
+## Targeting WASI
 
-Pre-built native compiler releases (`v*-wazigl.*`) are built from the `wazig` branch with LLVM, Clang, and LLD statically linked in (`-Denable-llvm=true -Dstatic-llvm`) and full `lib/`. (Earlier WASI `wazigl.wasm` releases are retired in favor of native `wazigl`.)
+| Target | Status | Flags for `wasmtime run` |
+| --- | --- | --- |
+| `wasm32-wasi` (Preview 1) | Tested | None |
+| `wasm32-wasip2` | Tested | None |
+| `wasm32-wasip3` | Experimental | `-S p3=y -W component-model-async=y,component-model-async-stackful=y,component-model-more-async-builtins=y` |
+| `wasm64-wasip3` | Experimental | The same, plus `-W component-model-memory64=y` |
 
-Each release publishes unsigned archives for:
+Threads on Preview 3 also need `-W component-model-threading=y`. Sockets also need `-S inherit-network=y`, and DNS lookups need `-S allow-ip-name-lookup=y`.
 
-* `wazigl-x86_64-linux-<version>.tar.zst` (static musl)
-* `wazigl-aarch64-linux-<version>.tar.zst` (static musl)
-* `wazigl-aarch64-macos-<version>.tar.zst`
-* `wazigl-x86_64-macos-<version>.tar.zst`
-* `wazigl-x86_64-windows-<version>.zip`
+Experimental targets ship so that you can try them. Their interfaces and flags can change in any release.
 
-Each archive contains `wazigl` (`wazigl.exe` on Windows), full `lib/`, `LICENSE`, and `README.md`, with no `.minisig` files.
+## Verifying a download
 
-Install `wazigl` alongside `zig`, `wazig`, and `wazigc` with `ghr`:
+See [the security policy](../SECURITY.md#verifying-a-release).
 
-```sh
-ghr install cataggar/zig@v0.17.1-wazigl.2 "?id=cataggar/zig/wazigl"
-wazigl version
-wazigl --help
-```
+## Other releases in `cataggar/zig`
 
----
-
-## Development Releases
-
-Custom native development builds (such as the `libzigc` musl-libc-in-Zig releases, [#17](https://github.com/cataggar/zig/issues/17)) are published manually via the `build-release` workflow using stable Zig 0.17.1 as the host compiler and signed with the repository owner's minisign public key:
+Official Zig releases are mirrored there unchanged from <https://ziglang.org/download/>. You can check them against the official Zig [minisign](https://jedisct1.github.io/minisign/) key:
 
 ```sh
-MINISIGN_PUB=RWQhfv+qEYWFiUiUqTeTGnyN3KQlTSVNpqhCST5HbBKZRi6SfCJhnVF4
-ghr install cataggar/zig@v0.17.0-libc.2 $MINISIGN_PUB
+ghr install cataggar/zig@v0.17.1 RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U
 ```
