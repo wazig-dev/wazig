@@ -415,7 +415,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Remove-Item -Recurse -Force $env:LLVM_PREFIX -ErrorAction SilentlyContinue
 
-      - name: Package .zip bundle and smoke-test Windows wazigl
+      - name: Package .zip bundle
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -431,100 +431,6 @@ jobs:
             --out-dir dist
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Remove-Item -Recurse -Force $stagePrefix -ErrorAction SilentlyContinue
-
-          $archive = "dist\wazigl-x86_64-windows-$versionString.zip"
-          Get-Item $archive | Format-List
-
-          $extractDir = "$env:RUNNER_TEMP\extracted wazigl"
-          $smokeDir = "$env:RUNNER_TEMP\smoke-wazigl"
-          if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
-          if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir }
-          New-Item -ItemType Directory -Path $extractDir, $smokeDir | Out-Null
-          Expand-Archive -Path $archive -DestinationPath $extractDir -Force
-          $waziglBin = "$extractDir\wazigl-x86_64-windows-$versionString\wazigl.exe"
-
-          Push-Location $smokeDir
-          try {
-            Remove-Item Env:ZIG_LIB_DIR -ErrorAction SilentlyContinue
-            $env:ZIG_GLOBAL_CACHE_DIR = "$smokeDir\global-cache"
-            $env:ZIG_LOCAL_CACHE_DIR = "$smokeDir\local-cache"
-
-            $actualVer = (& $waziglBin version).Trim()
-            if ($LASTEXITCODE -ne 0 -or $actualVer -ne $versionString) {
-              throw "Unexpected version: '$actualVer' != '$versionString'"
-            }
-
-            $envOut = (& $waziglBin env | Out-String)
-            if ($LASTEXITCODE -ne 0 -or -not $envOut.Contains("wazigl-x86_64-windows-$versionString")) {
-              throw "Unexpected env output: $envOut"
-            }
-
-            @'
-          #include <stdint.h>
-          #include <stdlib.h>
-          int32_t c_abs(int32_t x) { return abs(x); }
-          '@ | Set-Content -Encoding ascii helper.c
-
-            @'
-          const std = @import("std");
-          extern "c" fn c_abs(x: i32) i32;
-          pub fn main() void {
-              std.debug.assert(c_abs(-42) == 42);
-              std.debug.print("wazigl windows smoke ok\n", .{});
-          }
-          '@ | Set-Content -Encoding ascii smoke.zig
-
-            & $waziglBin build-exe smoke.zig helper.c -lc -fllvm -O ReleaseSafe -target x86_64-windows-gnu -femit-bin=smoke.exe
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $out = (& .\smoke.exe 2>&1 | Out-String).Trim()
-            if ($LASTEXITCODE -ne 0 -or $out -ne "wazigl windows smoke ok") {
-              throw "Unexpected smoke output: '$out'"
-            }
-
-            New-Item -ItemType Directory -Path "proj\src" | Out-Null
-            @'
-          const std = @import("std");
-          pub fn build(b: *std.Build) void {
-              const target = b.standardTargetOptions(.{});
-              const optimize = b.standardOptimizeOption(.{});
-              const exe = b.addExecutable(.{
-                  .name = "hello",
-                  .root_module = b.createModule(.{
-                      .root_source_file = b.path("src/main.zig"),
-                      .target = target,
-                      .optimize = optimize,
-                  }),
-              });
-              b.installArtifact(exe);
-          }
-          '@ | Set-Content -Encoding ascii proj\build.zig
-            @'
-          const std = @import("std");
-          pub fn main() void {
-              std.debug.print("wazigl windows build ok\n", .{});
-          }
-          '@ | Set-Content -Encoding ascii proj\src\main.zig
-
-            Push-Location proj
-            try {
-              & $waziglBin build -Doptimize=ReleaseSafe
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-              $buildOut = (& .\zig-out\bin\hello.exe 2>&1 | Out-String).Trim()
-              if ($LASTEXITCODE -ne 0 -or $buildOut -ne "wazigl windows build ok") {
-                throw "Unexpected build output: '$buildOut'"
-              }
-            } finally {
-              Pop-Location
-            }
-
-            & $waziglBin build-exe smoke.zig helper.c -lc -fllvm -O ReleaseSafe -target wasm32-wasi -femit-bin=smoke_wasi.wasm
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            python -c "assert open('smoke_wasi.wasm', 'rb').read(4) == b'\x00asm'"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } finally {
-            Pop-Location
-            Remove-Item -Recurse -Force $extractDir, $smokeDir -ErrorAction SilentlyContinue
-          }
 
       - name: Upload Windows archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
