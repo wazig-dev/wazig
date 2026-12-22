@@ -1,66 +1,29 @@
 name: build-wazigc-release
 
 on:
-  push:
-    tags:
-      - 'v*-wazigc.*'
-  workflow_dispatch:
+  workflow_call:
     inputs:
-      tag:
-        description: 'Release tag to build and upload assets to (e.g. v0.17.1-wazigc.1)'
+      version:
+        description: Compiler version to stamp and package
         required: true
-        default: 'v0.17.1-wazigc.1'
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 env:
+  VERSION: ${{ inputs.version }}
   ZIG_VERSION: "0.17.1"
-  GHR_VERSION: "v0.10.2"
 
 jobs:
-  build-and-release:
-    name: "Build and release ${{ inputs.tag || github.ref_name }}"
-    runs-on: ${{ vars.USE_SELF_HOSTED == 'true' && fromJSON('["self-hosted","Linux","X64","ubuntu2604"]') || 'ubuntu-latest' }}
+  build:
+    name: "Build wazigc"
+    runs-on: ubuntu-24.04
     steps:
-      - name: Determine release metadata
-        id: meta
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          set -euo pipefail
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            TAG="$INPUT_TAG"
-          else
-            TAG="${GITHUB_REF_NAME}"
-          fi
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-wazigc\.[0-9A-Za-z._-]+$ ]]; then
-            echo "ERROR: Tag '$TAG' must match v<semver>-wazigc.<suffix>" >&2
-            exit 1
-          fi
-          VERSION_STRING="${TAG#v}"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "version_string=${VERSION_STRING}" >> "$GITHUB_OUTPUT"
-
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
-
-      - name: Install ghr
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          curl -fsSL "https://raw.githubusercontent.com/cataggar/ghr/${GHR_VERSION}/install.sh" \
-            | GHR_VERSION="${GHR_VERSION}" GHR_NO_PATH_ADD=1 sh
-          export PATH="$HOME/.local/bin:$PATH"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          ghr version
+          persist-credentials: false
 
       - name: Download host Zig
         shell: bash
@@ -78,8 +41,7 @@ jobs:
               exit 1
               ;;
           esac
-          URL="https://github.com/cataggar/zig/releases/download/v${ZIG_VERSION}/zig-${HOST_ARCH}-linux-${ZIG_VERSION}.tar.xz"
-          curl -sSfL "$URL" | tar -xJ -C "$RUNNER_TEMP"
+          python3 scripts/fetch_release_input.py --out-dir "$RUNNER_TEMP" "zig-${HOST_ARCH}-linux-${ZIG_VERSION}.tar.xz"
           echo "HOST_ARCH=${HOST_ARCH}" >> "$GITHUB_ENV"
           echo "HOST_ZIG=$RUNNER_TEMP/zig-${HOST_ARCH}-linux-${ZIG_VERSION}/zig" >> "$GITHUB_ENV"
 
@@ -87,7 +49,7 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
-          VERSION_STRING="${{ steps.meta.outputs.version_string }}"
+          VERSION_STRING="${VERSION}"
 
           ZIG_LIB_DIR="$PWD/lib" "$HOST_ZIG" build \
             --prefix "$RUNNER_TEMP/stage3-host" \
@@ -115,7 +77,7 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
-          VERSION_STRING="${{ steps.meta.outputs.version_string }}"
+          VERSION_STRING="${VERSION}"
           rm -rf dist
 
           for TARGET in x86_64-linux aarch64-linux; do
@@ -249,102 +211,9 @@ jobs:
           )
           rm -rf "$EXTRACT_DIR" "$SMOKE_DIR"
 
-      - name: Create or update GitHub prerelease
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.meta.outputs.tag }}
-          VERSION_STRING: ${{ steps.meta.outputs.version_string }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          NOTES="Native Linux Zig compiler (\`wazigc\`) compiled from the \`wazig\` branch without LLVM (\`-Denable-llvm=false\`) using Zig's self-hosted native backends (\`-Duse-llvm=false\`).
-
-          This release publishes unsigned \`wazigc-x86_64-linux-${VERSION_STRING}.tar.zst\` and \`wazigc-aarch64-linux-${VERSION_STRING}.tar.zst\` archives (no \`.minisig\` signature sidecars).
-
-          Install alongside \`zig\`, \`wazig\`, and \`wazigl\` using [ghr](https://github.com/cataggar/ghr):
-
-          \`\`\`sh
-          ghr install ${GITHUB_REPOSITORY}@${TAG} \"?id=cataggar/zig/wazigc\"
-          \`\`\`"
-
-          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create "$TAG" \
-              --repo "$GITHUB_REPOSITORY" \
-              --target "$GITHUB_SHA" \
-              --title "Zig $TAG" \
-              --prerelease \
-              --notes "$NOTES"
-          else
-            gh release edit "$TAG" \
-              --repo "$GITHUB_REPOSITORY" \
-              --target "$GITHUB_SHA" \
-              --title "Zig $TAG" \
-              --prerelease \
-              --draft=false \
-              --notes "$NOTES"
-          fi
-
-          shopt -s nullglob
-          MINISIG_FILES=(dist/*.minisig)
-          if [ "${#MINISIG_FILES[@]}" -ne 0 ]; then
-            echo "ERROR: Unexpected .minisig files in dist/: ${MINISIG_FILES[*]}" >&2
-            exit 1
-          fi
-
-          ASSETS=(
-            "dist/wazigc-x86_64-linux-${VERSION_STRING}.tar.zst"
-            "dist/wazigc-aarch64-linux-${VERSION_STRING}.tar.zst"
-          )
-          for asset in "${ASSETS[@]}"; do
-            test -f "$asset"
-          done
-          gh release upload "$TAG" "${ASSETS[@]}" \
-            --repo "$GITHUB_REPOSITORY" \
-            --clobber
-
-          EXISTING_ASSETS="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
-          while IFS= read -r existing; do
-            [ -z "$existing" ] && continue
-            case "$existing" in
-              *.minisig)
-                gh release delete-asset "$TAG" "$existing" --repo "$GITHUB_REPOSITORY" --yes
-                ;;
-            esac
-          done <<< "$EXISTING_ASSETS"
-
-      - name: Verify ghr install from release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.meta.outputs.tag }}
-          VERSION_STRING: ${{ steps.meta.outputs.version_string }}
-        shell: bash
-        run: |
-          set -euxo pipefail
-          VERIFY_DIR="$RUNNER_TEMP/verify install wazigc"
-          VERIFY_PROJ="$RUNNER_TEMP/verify-proj-wazigc"
-          rm -rf "$VERIFY_DIR" "$VERIFY_PROJ"
-          mkdir -p "$VERIFY_DIR" "$VERIFY_PROJ"
-          export GHR_BIN_DIR="$VERIFY_DIR/ghr home/bin"
-          export GHR_TOOL_DIR="$VERIFY_DIR/ghr home/tools"
-          export GHR_CACHE_DIR="$VERIFY_DIR/ghr home/cache"
-          ghr install "${GITHUB_REPOSITORY}@${TAG}" "?id=cataggar/zig/wazigc"
-          INSTALLED_CMD="$GHR_BIN_DIR/wazigc"
-          (
-            cd "$VERIFY_PROJ"
-            unset ZIG_LIB_DIR ZIG_GLOBAL_CACHE_DIR ZIG_LOCAL_CACHE_DIR
-            export ZIG_GLOBAL_CACHE_DIR="$VERIFY_PROJ/global-cache"
-            export ZIG_LOCAL_CACHE_DIR="$VERIFY_PROJ/local-cache"
-            ACTUAL_VER="$("$INSTALLED_CMD" version)"
-            test "$ACTUAL_VER" = "$VERSION_STRING"
-            cat > hello.zig <<'EOF'
-          const std = @import("std");
-          pub fn main() void {
-              std.debug.print("installed wazigc ok\n", .{});
-          }
-          EOF
-            "$INSTALLED_CMD" build-exe hello.zig -femit-bin=hello
-            ./hello 2>&1 | grep -Fxq "installed wazigc ok"
-          )
-          ghr list --ids | grep -Fxq "cataggar/zig/wazigc"
-          ghr uninstall "cataggar/zig/wazigc"
-          rm -rf "$VERIFY_DIR" "$VERIFY_PROJ"
+      - name: Stage wazigc archives
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wazigc-release-assets
+          path: dist/wazigc-*.tar.zst
+          if-no-files-found: error

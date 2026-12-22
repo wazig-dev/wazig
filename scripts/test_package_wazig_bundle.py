@@ -69,6 +69,7 @@ class PackageWazigBundleTests(unittest.TestCase):
 
             members = package_wazig_bundle.verify_bundle(archive_path, sidecar_path, "wazig")
             self.assertIn("wazig.wasm", members)
+            self.assertLessEqual({"LICENSE", "LICENSE-APACHE", "LICENSE-MUSL", "NOTICE"}, set(members))
             self.assertIn("lib/std/std.zig", members)
             self.assertIn("lib/include/wasm_simd128.h", members)
             self.assertNotIn("lib/include/arm_neon.h", members)

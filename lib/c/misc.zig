@@ -210,6 +210,7 @@ const log_addr = extern struct {
     sun_path: [9]u8,
 }{ .sun_family = AF_UNIX, .sun_path = "/dev/log\x00".* };
 var sl_lock: c_int = 0;
+const sl_lockptr: *c_int = &sl_lock;
 var log_ident: [32]u8 = @splat(0);
 var log_opt: c_int = 0;
 var log_facility: c_int = LOG_USER;
@@ -355,7 +356,7 @@ comptime {
             symbol(&__vsyslog, "vsyslog");
             symbol(&__vsyslog, "__vsyslog");
             symbol(&syslog, "syslog");
-            symbol(&sl_lock, "__syslog_lockptr");
+            symbol(@ptrCast(&sl_lockptr), "__syslog_lockptr");
             symbol(&wordexp_fn, "wordexp");
             symbol(&wordfree_fn, "wordfree");
         }

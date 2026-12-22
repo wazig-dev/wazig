@@ -331,6 +331,8 @@ pub fn parseObject(
         },
     };
 
+    if (mem.findScalar(u8, object_name, 0) != null) return error.MalformedArchive;
+
     const object_file_size = try header.parsedSize();
     if (file_contents.len - @sizeOf(Header) - object_offset < object_file_size) {
         return error.BadArchiveMagic;

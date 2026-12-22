@@ -37,7 +37,7 @@ EXCLUDED_FILES = {
 }
 EXCLUDED_DIRS = {"win32"}
 
-SYMBOL_RE = re.compile(r'symbol\([^)]*?"([A-Za-z_][A-Za-z0-9_]*)"')
+SYMBOL_RE = re.compile(r'symbol\((?:@ptrCast\([^)]*\)|[^)])*?"([A-Za-z_][A-Za-z0-9_]*)"')
 EXPORT_RE = re.compile(r'@export\([^)]*?\.name\s*=\s*"([A-Za-z_][A-Za-z0-9_]*)"')
 MIGRATED_RE = re.compile(
     r'^\s*//\s*"(musl/src/[^"]+\.c)"\s*,\s*//\s*migrated to\s+([^\s;]+)'

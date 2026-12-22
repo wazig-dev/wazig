@@ -55,6 +55,9 @@ pub fn append(opts: @This(), buffer: *std.array_list.Managed(u8)) Allocator.Erro
         \\const std = @import("std");
         \\pub const zig_version = std.SemanticVersion.parse(zig_version_string) catch unreachable;
         \\pub const zig_version_string = "{s}";
+        \\/// The version of the wazig compiler. `zig_version` is the Zig release it is based on.
+        \\pub const wazig_version = std.SemanticVersion.parse(wazig_version_string) catch unreachable;
+        \\pub const wazig_version_string = "{s}";
         \\pub const zig_backend = std.lang.CompilerBackend.{f};
         \\
         \\pub const output_mode: std.lang.OutputMode = .{f};
@@ -71,6 +74,7 @@ pub fn append(opts: @This(), buffer: *std.array_list.Managed(u8)) Allocator.Erro
         \\    .features = std.Target.{f}.featureSet(&.{{
         \\
     , .{
+        build_options.zig_version,
         build_options.version,
         std.zig.fmtIdPU(@tagName(zig_backend)),
         std.zig.fmtIdPU(@tagName(opts.output_mode)),

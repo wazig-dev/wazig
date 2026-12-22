@@ -4467,7 +4467,7 @@ fn serve(
     const io = comp.io;
 
     var server: Server = .{ .in = in, .out = out };
-    try server.serveStringMessage(.zig_version, build_options.version);
+    try server.serveStringMessage(.zig_version, build_options.zig_version);
 
     try server.serveConfig(.{ .flags = .{
         .output_mode = comp.config.output_mode,

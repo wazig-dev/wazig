@@ -639,6 +639,8 @@ pub fn main(init: process.Init.Minimal) !void {
     comptime assert(@typeInfo(std.zig.Server.Message.PathPrefix).@"enum".field_names.len == 5);
 
     graph.cache.hash.addBytes(builtin.zig_version_string);
+    // Distinct wazig releases can share the same `zig_version_string`.
+    if (@hasDecl(builtin, "wazig_version_string")) graph.cache.hash.addBytes(builtin.wazig_version_string);
 
     const NO_COLOR = EnvVar.NO_COLOR.isSet(&graph.environ_map);
     const CLICOLOR_FORCE = EnvVar.CLICOLOR_FORCE.isSet(&graph.environ_map);

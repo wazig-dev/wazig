@@ -57,7 +57,8 @@ jobs:
           pub const io_mode: enum { threaded, evented } = .threaded;
           pub const value_interpret_mode = .by_name;
           pub const version: [:0]const u8 = "0.18.0-dev.0+wabt";
-          pub const semver = @import("std").SemanticVersion.parse(version) catch unreachable;
+          pub const zig_version: [:0]const u8 = "0.17.1";
+          pub const semver = @import("std").SemanticVersion.parse(zig_version) catch unreachable;
           pub const enable_debug_extensions = false;
           pub const enable_logging = false;
           pub const log_level: @import("std").log.Level = .err;

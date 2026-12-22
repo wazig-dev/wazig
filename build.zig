@@ -9,7 +9,10 @@ const Io = std.Io;
 const tests = @import("test/tests.zig");
 const DevEnv = @import("src/dev.zig").Env;
 
+/// The upstream Zig release this compiler is based on, reported by `builtin.zig_version`. This is
+/// independent of `-Dversion-string`, the version of the compiler itself.
 const zig_version: std.SemanticVersion = .{ .major = 0, .minor = 17, .patch = 1 };
+const zig_version_string = std.fmt.comptimePrint("{f}", .{zig_version});
 const stack_size = 46 * 1024 * 1024;
 
 const IoMode = enum { threaded, evented };
@@ -259,7 +262,7 @@ pub fn build(b: *std.Build) !void {
     const enable_debug_extensions = b.option(bool, "debug-extensions", "Enable commands and options useful for debugging the compiler") orelse is_debug;
     const enable_logging = b.option(bool, "log", "Enable debug logging with --debug-log") orelse is_debug;
 
-    const opt_version_string = b.option([]const u8, "version-string", "Override Zig version string. Default is to find out with git.");
+    const opt_version_string = b.option([]const u8, "version-string", "Override compiler version string. Default is to find out with git.");
     const version_slice = if (opt_version_string) |version| version else v: {
         if (!std.process.can_spawn) {
             std.log.info("version info can be provided explicitly via \"-Dversion-string\"", .{});
@@ -394,8 +397,10 @@ pub fn build(b: *std.Build) !void {
         }
     }
 
-    const semver = try std.SemanticVersion.parse(version);
-    exe_options.addOption(std.SemanticVersion, "semver", semver);
+    _ = std.SemanticVersion.parse(version) catch |err|
+        std.process.fatal("invalid compiler version {q}: {t}", .{ version, err });
+    exe_options.addOption([:0]const u8, "zig_version", zig_version_string);
+    exe_options.addOption(std.SemanticVersion, "semver", zig_version);
 
     exe_options.addOption(bool, "enable_debug_extensions", enable_debug_extensions);
     exe_options.addOption(bool, "enable_logging", enable_logging);
@@ -817,8 +822,6 @@ pub fn build(b: *std.Build) !void {
 }
 
 fn addWasiUpdateStep(b: *std.Build, version: [:0]const u8) !void {
-    const semver = try std.SemanticVersion.parse(version);
-
     const exe = addCompilerStep(b, .{
         .optimize = .small,
         .target = b.resolveTargetQuery(std.Target.Query.parse(.{
@@ -835,7 +838,8 @@ fn addWasiUpdateStep(b: *std.Build, version: [:0]const u8) !void {
     exe_options.addOption(bool, "have_llvm", false);
     exe_options.addOption(bool, "debug_gpa", false);
     exe_options.addOption([:0]const u8, "version", version);
-    exe_options.addOption(std.SemanticVersion, "semver", semver);
+    exe_options.addOption([:0]const u8, "zig_version", zig_version_string);
+    exe_options.addOption(std.SemanticVersion, "semver", zig_version);
     exe_options.addOption(bool, "enable_debug_extensions", false);
     exe_options.addOption(bool, "enable_logging", false);
     exe_options.addOption(bool, "enable_tracy", false);

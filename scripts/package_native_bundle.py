@@ -19,6 +19,8 @@ log = logging.getLogger(__name__)
 
 VALID_FLAVORS = ("wazigc", "wazigl")
 
+NOTICE_PATH = Path(__file__).resolve().parent.parent / "src/link/Wasm/component/NOTICE"
+
 FLAVOR_TARGETS: dict[str, tuple[str, ...]] = {
     "wazigc": ("x86_64-linux", "aarch64-linux"),
     "wazigl": (
@@ -77,6 +79,7 @@ EXCLUDED_INSTALLED_EXTENSIONS = (
 
 REQUIRED_COMMON_REL_MEMBERS = (
     "LICENSE",
+    "NOTICE",
     "README.md",
     "lib/std/std.zig",
     "lib/compiler_rt.zig",
@@ -247,7 +250,7 @@ def validate_native_binary(exe_path: Path, target: str) -> None:
 
 
 def stage_native_bundle(stage_prefix: Path, bundle_dir: Path, flavor: str, target: str) -> None:
-    """Stage zig[.exe] -> <flavor>[.exe], LICENSE, README.md, and full lib/ into bundle_dir."""
+    """Stage zig[.exe] -> <flavor>[.exe], LICENSE, NOTICE, README.md, and full lib/ into bundle_dir."""
     if not stage_prefix.is_dir():
         raise FileNotFoundError(f"Missing stage prefix directory: {stage_prefix}")
     if (stage_prefix / "doc").exists():
@@ -277,6 +280,7 @@ def stage_native_bundle(stage_prefix: Path, bundle_dir: Path, flavor: str, targe
         if not src.is_file():
             raise FileNotFoundError(f"Missing required flat bundle file: {src}")
         shutil.copy2(src, bundle_dir / top_file)
+    shutil.copyfile(NOTICE_PATH, bundle_dir / "NOTICE")
 
     lib_dst = bundle_dir / "lib"
     shutil.copytree(lib_src, lib_dst, symlinks=False)

@@ -11,6 +11,7 @@ permissions: {}
 
 jobs:
   download:
+    if: github.repository == 'cataggar/zig'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

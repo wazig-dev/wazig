@@ -2277,8 +2277,8 @@ fn emitProducerSection(gpa: Allocator, binary_bytes: *ArrayList(u8)) !void {
             try appendLeb128(gpa, binary_bytes, @as(u32, 3)); // len of "Zig"
             try binary_bytes.appendSlice(gpa, "Zig");
 
-            try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(build_options.version.len)));
-            try binary_bytes.appendSlice(gpa, build_options.version);
+            try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(build_options.zig_version.len)));
+            try binary_bytes.appendSlice(gpa, build_options.zig_version);
         }
     }
 
@@ -2293,8 +2293,8 @@ fn emitProducerSection(gpa: Allocator, binary_bytes: *ArrayList(u8)) !void {
 
         // versioned name
         {
-            try appendLeb128(gpa, binary_bytes, @as(u32, 3)); // len of "Zig"
-            try binary_bytes.appendSlice(gpa, "Zig");
+            try appendLeb128(gpa, binary_bytes, @as(u32, 5)); // len of "wazig"
+            try binary_bytes.appendSlice(gpa, "wazig");
 
             try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(build_options.version.len)));
             try binary_bytes.appendSlice(gpa, build_options.version);
@@ -2965,7 +2965,7 @@ const RelocAddr = struct {
         const flush = &wasm.flush_buffer;
         const data_loc: Wasm.DataLoc = .fromObjectDataIndex(wasm, i);
         const tls_start_addr = flush.data_segments.values()[0];
-        return fromAddr(flush.data_segments.get(data_loc.segment).? + data_loc.offset - tls_start_addr, addend);
+        return fromAddr(flush.data_segments.get(data_loc.segment).? + data_loc.offset -% tls_start_addr, addend);
     }
 
     fn fromSymbolName(wasm: *const Wasm, name: String, addend: i32) RelocAddr {
@@ -3000,7 +3000,8 @@ const RelocAddr = struct {
     }
 
     fn fromAddr(addr: u32, addend: i32) RelocAddr {
-        return .{ .addr = @intCast(@as(i64, addr) + addend) };
+        // An addend can legitimately point before the start of the symbol.
+        return .{ .addr = addr +% @as(u32, @bitCast(addend)) };
     }
 };
 

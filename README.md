@@ -25,14 +25,16 @@ ghr install cataggar/zig@v0.17.1-wazig.1
 wazig version
 ```
 
-`wazigc` and the native `wazigl` have not been released under those names yet. Earlier releases there include `zigc`, the previous name for `wazigc`, and a WebAssembly build of `wazigl`.
+`wazigc` and the native `wazigl` have not been released under those names yet. The [installation guide](doc/installation.md) covers what each compiler supports.
 
 ## Documentation
 
-- [Installation](doc/installation.md): release formats and running `wazig.wasm` directly with Wasmtime. Some of the versions it lists have not been released yet.
+- [Installation](doc/installation.md): choosing a compiler, supported hosts and targets, and running `wazig.wasm` directly with Wasmtime.
 - [Building](doc/building.md): building the compilers and LLVM from source.
 - [Debugging and testing](doc/debugging-and-testing.md): running the test suite and debugging.
 - [`build.zig.zon`](doc/build.zig.zon.md): the package manifest format.
+- [Release process](doc/releasing.md): building and publishing all three compilers from one tag.
+- [Security policy](SECURITY.md): reporting vulnerabilities and verifying releases.
 
 For the Zig language and standard library, see the [official Zig documentation](https://ziglang.org/learn/).
 

@@ -2,6 +2,18 @@
 
 This document catalogs the compiler, linker, standard library, and C library (`lib/c`) changes on the `wazig` branch, originally branched from the Zig 0.17.0 release ([`7647adab80`](https://github.com/cataggar/zig/commit/7647adab80dd088f4de3610fd245915a912eb6ad)) and updated to the Zig 0.17.1 release ([`be248cc1fd`](https://codeberg.org/ziglang/zig/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe)). Changes are grouped into self-contained functional areas with their commits, pull requests, and affected files.
 
+## Unreleased
+
+Changes since `v0.17.1-wazig.1`:
+
+- **Versions:** wazig now has its own version. `builtin.zig_version` stays at the Zig release it is based on, and `builtin.wazig_version` and `builtin.wazig_version_string` are new. See [Versions](installation.md#versions).
+- **Packages:** `wazig` is built with `ReleaseFast`, `wazigc` replaces the name `zigc`, and `wazigl` is now a native compiler instead of a WebAssembly one. Every archive includes its license files.
+- **WASI Preview 3 (experimental):** `std.Thread` and `pthread_*` work through cooperative threads, and TCP, UDP, and DNS work through `wasi:sockets@0.3.0`. With `wazigl`, threads need `-fno-llvm`.
+- **WASI Preview 2:** `wazigl` can link programs that use libc with its default linker.
+- **musl libc:** `fork` no longer crashes in programs with more than one thread, which it did most often on aarch64. Debug builds for x86_64 can use threads and `setjmp` again.
+- **Wasm linker:** malformed object files and archives are reported as errors. They could previously crash the linker or, in `wazig`, corrupt its memory.
+- **Wasm optimizer:** more inlining, fewer stack copies, and simpler control flow in generated code. Several slow paths in the optimizer are gone, and more of its passes run for `wasm64`.
+
 ---
 
 ## 1. WASI Preview 2 (`wasip2`) and Preview 3 (`wasip3`) Target & CLI Plumbing

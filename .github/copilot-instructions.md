@@ -25,15 +25,13 @@ gh auth switch --user ctaggart   # for ctaggart-owned repos
 gh auth switch --user cataggar   # to switch back
 ```
 
-## `wazig`, `wazigc`, and `wazigl` release descriptions
+## wazig releases
 
-When creating or updating `wazig*` (`v*-wazig.*`, `v*-wazigc.*`, and `v*-wazigl.*`) GitHub release descriptions in `cataggar/zig`:
+Follow `doc/releasing.md`. `wazig`, `wazigc`, and `wazigl` are released together from `wazig-dev/wazig`, under one tag such as `v1.0.0-beta.1`, in one GitHub Release. Releases in `cataggar/zig` with tags such as `v0.17.1-wazig.1` are historical: do not add to them.
 
-- Always include a `### Highlights` section summarizing the key changes in that release, using unquoted `#<number>` (or `owner/repo#<number>`) references so GitHub auto-links them.
-- `wazigl` (`v*-wazigl.*`) release descriptions must link to the matching `wazig` release (e.g., `Includes everything in [v0.17.1-wazig.N](https://github.com/cataggar/zig/releases/tag/v0.17.1-wazig.N), plus LLVM-specific ...:`) and list **only** LLVM/Clang/LLD-specific highlights under `### Highlights`. Do not duplicate general `wazig` items in `wazigl` release descriptions.
-- `wazig` (`v*-wazig.*`) publishes unsigned `wazig.tar.zst` (containing `wazig.wasm` built with `-Doptimize=ReleaseFast` and the Wasm-focused `lib/` subset at archive root) and `wazig.tar.zst.ghr` assets, with no `.minisig` files.
-- `wazigc` (`v*-wazigc.*`) publishes unsigned `wazigc-x86_64-linux-<version>.tar.zst` and `wazigc-aarch64-linux-<version>.tar.zst` native Linux archives (built without LLVM using Zig's self-hosted native backends, containing `wazigc`, full `lib/`, `LICENSE`, and `README.md`), with no `.minisig` files, installed via `ghr install cataggar/zig@<tag> "?id=cataggar/zig/wazigc"`.
-- `wazigl` (`v*-wazigl.*`) publishes unsigned native archives (`wazigl-{x86_64-linux,aarch64-linux,aarch64-macos,x86_64-macos}-<version>.tar.zst` and `wazigl-x86_64-windows-<version>.zip`, built with static LLVM/Clang/LLD and full `lib/`, containing `wazigl`/`wazigl.exe`, `lib/`, `LICENSE`, and `README.md`), with no `.minisig` files, installed via `ghr install cataggar/zig@<tag> "?id=cataggar/zig/wazigl"`. (WASI `wazigl.wasm` is retired.)
+- Release notes include a `### Highlights` section, using unquoted `#<number>` (or `owner/repo#<number>`) references so GitHub auto-links them, plus the install commands, the known limitations, and what is experimental.
+- Each install command names its archive, because all three compilers share the tag. `wazigc` and `wazigl` also need an `?id=`; `wazig` does not.
+- Never replace a published file. Publish a new version instead.
 
 ## Building
 
