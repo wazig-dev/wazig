@@ -26,6 +26,7 @@ const COUNT = 32;
 var qe_funcs: [COUNT]?*const fn () callconv(.c) void = @splat(null);
 var qe_count: c_int = 0;
 var qe_lock: c_int = 0;
+const qe_lockptr: *c_int = &qe_lock;
 const FuncList = extern struct {
     next: ?*FuncList,
     f: [COUNT]?*const fn (?*anyopaque) callconv(.c) void,
@@ -36,6 +37,7 @@ var ae_builtin: FuncList = std.mem.zeroes(FuncList);
 var ae_head: ?*FuncList = null;
 var ae_slot: c_int = 0;
 var ae_lock: c_int = 0;
+const ae_lockptr: *c_int = &ae_lock;
 extern "c" fn raise(sig: c_int) c_int;
 extern "c" fn __block_all_sigs(set: ?*anyopaque) void;
 extern "c" var stderr: *anyopaque;
@@ -58,8 +60,8 @@ comptime {
         symbol(&__cxa_finalize, "__cxa_finalize");
         symbol(&__cxa_atexit, "__cxa_atexit");
         symbol(&atexit, "atexit");
-        symbol(&qe_lock, "__at_quick_exit_lockptr");
-        symbol(&ae_lock, "__atexit_lockptr");
+        symbol(@ptrCast(&qe_lockptr), "__at_quick_exit_lockptr");
+        symbol(@ptrCast(&ae_lockptr), "__atexit_lockptr");
         symbol(&__assert_fail, "__assert_fail");
         if (builtin.cpu.arch == .arm or builtin.cpu.arch == .armeb or builtin.cpu.arch == .thumb or builtin.cpu.arch == .thumbeb) {
             symbol(&__aeabi_atexit, "__aeabi_atexit");

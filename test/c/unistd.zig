@@ -34,3 +34,18 @@ test "swab" {
     c.swab("abcd", &a, 3);
     try testing.expectEqualSlices(u8, "ba\x00\x00", &a);
 }
+
+test "fork can take the locks of other libc functions" {
+    if (!builtin.target.isMuslLibC()) return error.SkipZigTest;
+    if (builtin.link_mode == .dynamic) return error.SkipZigTest; // The symbols are hidden.
+
+    // `fork` finds these locks through pointers, which are null when the function is not linked.
+    const locks = struct {
+        extern const __at_quick_exit_lockptr: ?*const c_int;
+        extern const __atexit_lockptr: ?*const c_int;
+        extern const __syslog_lockptr: ?*const c_int;
+    };
+    try testing.expectEqual(0, (locks.__at_quick_exit_lockptr orelse return error.TestUnexpectedResult).*);
+    try testing.expectEqual(0, (locks.__atexit_lockptr orelse return error.TestUnexpectedResult).*);
+    try testing.expectEqual(0, (locks.__syslog_lockptr orelse return error.TestUnexpectedResult).*);
+}
