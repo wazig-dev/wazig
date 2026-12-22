@@ -37,6 +37,8 @@ const builtin = @import("builtin");
 comptime {
     if (!std.mem.eql(u8, builtin.zig_version_string, "@ZIG_VERSION@")) @compileError(builtin.zig_version_string);
     if (!std.mem.eql(u8, builtin.wazig_version_string, "@VERSION@")) @compileError(builtin.wazig_version_string);
+    const version = std.SemanticVersion.parse("@VERSION@") catch unreachable;
+    if (builtin.wazig_version.order(version) != .eq) @compileError("wazig_version does not match its string");
 }
 pub fn main() void {
     std.debug.print("hello from zig\\n", .{});

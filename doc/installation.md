@@ -12,8 +12,8 @@ Releases have not moved to [`wazig-dev/wazig`](https://github.com/wazig-dev/wazi
 
 wazig has its own version, separate from the Zig version it is based on:
 
-- `wazig version` and `builtin.wazig_version_string` give the wazig version.
-- `builtin.zig_version` gives the Zig version, 0.17.1. Packages that check for a Zig version, and `minimum_zig_version` in `build.zig.zon`, use this one.
+- `wazig version`, `builtin.wazig_version`, and `builtin.wazig_version_string` give the wazig version. Code that also has to build with Zig can check for them with `@hasDecl(builtin, "wazig_version")`.
+- `builtin.zig_version` and `builtin.zig_version_string` give the Zig version, 0.17.1. Packages that check for a Zig version, and `minimum_zig_version` in `build.zig.zon`, use this one.
 - `wazig env` shows both.
 
 Releases before `v1.0.0-beta.1` report a combined version such as `0.17.1-wazig.1` everywhere.

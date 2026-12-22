@@ -6,7 +6,7 @@ This document catalogs the compiler, linker, standard library, and C library (`l
 
 Changes since `v0.17.1-wazig.1`:
 
-- **Versions:** wazig now has its own version. `builtin.zig_version` stays at the Zig release it is based on, and `builtin.wazig_version_string` is new. See [Versions](installation.md#versions).
+- **Versions:** wazig now has its own version. `builtin.zig_version` stays at the Zig release it is based on, and `builtin.wazig_version` and `builtin.wazig_version_string` are new. See [Versions](installation.md#versions).
 - **Packages:** `wazig` is built with `ReleaseFast`, `wazigc` replaces the name `zigc`, and `wazigl` is now a native compiler instead of a WebAssembly one. Every archive includes its license files.
 - **WASI Preview 3 (experimental):** `std.Thread` and `pthread_*` work through cooperative threads, and TCP, UDP, and DNS work through `wasi:sockets@0.3.0`. With `wazigl`, threads need `-fno-llvm`.
 - **WASI Preview 2:** `wazigl` can link programs that use libc with its default linker.
