@@ -4,8 +4,9 @@
 
 ## Build a candidate
 
-1. Choose a reviewed commit on `main` with passing CI. Push a tag for it named `vMAJOR.MINOR.PATCH`, optionally followed by `-beta.N` or `-rc.N`.
-2. Run the staging workflow on that tag:
+1. Update the versions in the README, the [installation guide](installation.md), and the [changelog](wazig-changes.md) first. The archives contain the README, and the tag keeps the guide as it is.
+2. Choose a reviewed commit on `main` with passing CI. Push a tag for it named `vMAJOR.MINOR.PATCH`, optionally followed by `-beta.N` or `-rc.N`.
+3. Run the staging workflow on that tag:
 
    ```sh
    gh workflow run stage-wazig-release.yml --repo wazig-dev/wazig --ref v1.0.0-beta.1
