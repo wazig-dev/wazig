@@ -66,7 +66,7 @@ Releases are tested with Wasmtime 52.0.0. These flags turn on Wasmtime features 
 
 `wazigc` is a static Linux executable that uses only Zig's self-hosted backends. It has not been released under this name yet. Its predecessor is [`zigc`](https://github.com/cataggar/zig/releases/tag/v0.17.1-zigc.1).
 
-It cannot compile C or C++ source or build projects that ask for LLVM, for example with `.use_llvm = true`. The programs it builds for macOS and Windows do not work. It is built without LLVM, so it compiles more slowly than `wazigl`: the first `wazigc build` of a new project takes about 25 seconds on a 16-core machine.
+It cannot compile C or C++ source or build projects that ask for LLVM, for example with `.use_llvm = true`. It cannot link musl libc, and the programs it builds for macOS and Windows do not work. On aarch64, `wazigc build test` does not work, but `wazigc test` does. It is built without LLVM, so it compiles more slowly than `wazigl`: the first `wazigc build` of a new project takes about 25 seconds on a 16-core machine.
 
 ## `wazigl`
 

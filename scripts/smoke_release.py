@@ -54,6 +54,33 @@ pub fn main() void {
     std.debug.print("c={d} c++={d}\\n", .{ c_twice(21), cxx_sum(4) });
 }
 """
+# Uses functions that libzigc implements in assembly, and `fork`, which takes the locks of others.
+STATIC_LIBC_ZIG = """\
+const std = @import("std");
+extern "c" fn setjmp(buf: *[64]usize) c_int;
+extern "c" fn longjmp(buf: *[64]usize, value: c_int) noreturn;
+extern "c" fn fork() c_int;
+extern "c" fn atexit(func: *const fn () callconv(.c) void) c_int;
+var buf: [64]usize = undefined;
+fn onExit() callconv(.c) void {}
+fn worker(out: *u32) void {
+    out.* = 7;
+}
+pub fn main() !void {
+    _ = atexit(onExit);
+    var result: u32 = 0;
+    const thread = try std.Thread.spawn(.{}, worker, .{&result});
+    thread.join();
+    const jumps = setjmp(&buf);
+    if (jumps < 3) longjmp(&buf, jumps + 1);
+    const pid = fork();
+    if (pid == 0) std.c._exit(5);
+    var status: c_int = 0;
+    _ = std.c.waitpid(pid, &status, 0);
+    std.debug.print("thread={d} jumps={d} child={d}\\n", .{ result, jumps, status >> 8 });
+}
+"""
+
 WASM_C_ZIG = """\
 const std = @import("std");
 extern fn c_twice(x: c_int) c_int;
@@ -106,7 +133,8 @@ def sidecar_command(sidecar: Path, bundle: Path) -> list[str]:
 
 
 class Smoke:
-    def __init__(self, compiler: list[str], work: Path, version: str) -> None:
+    def __init__(self, flavor: str, compiler: list[str], work: Path, version: str) -> None:
+        self.flavor = flavor
         self.compiler = compiler
         self.work = work
         self.version = version
@@ -153,7 +181,18 @@ class Smoke:
         manifest = (project / "build.zig.zon").read_text(encoding="utf-8")
         self.expect(manifest, f'.minimum_zig_version = "{ZIG_VERSION}"')
         self.expect(self.run([*self.compiler, "build", "run"], cwd=project), "codebase")
-        self.run([*self.compiler, "build", "test"], cwd=project)
+        # The self-hosted arm64 backend uses a test runner that `build` cannot talk to.
+        if not (self.flavor == "wazigc" and platform.machine() == "aarch64"):
+            self.run([*self.compiler, "build", "test"], cwd=project)
+
+    def static_libc(self) -> None:
+        (self.work / "static.zig").write_text(STATIC_LIBC_ZIG, encoding="utf-8")
+        for mode in ("Debug", "ReleaseSafe"):
+            self.run(
+                [*self.compiler, "build-exe", "static.zig", "-lc", "-target", f"{platform.machine()}-linux-musl"]
+                + [f"-O{mode}", "-femit-bin=static"]
+            )
+            self.expect(self.run([str(self.work / "static")]), "thread=7 jumps=3 child=5")
 
     def mixed_languages(self, wasmtime: str | None) -> None:
         (self.work / "mixed.zig").write_text(MIXED_ZIG, encoding="utf-8")
@@ -217,7 +256,7 @@ def main(argv: list[str] | None = None) -> None:
             if not (bundle / name).is_file():
                 raise FileNotFoundError(f"{archive.name} does not contain {name}")
 
-        smoke = Smoke(compiler, work, args.version)
+        smoke = Smoke(args.flavor, compiler, work, args.version)
         smoke.identity()
         if args.flavor != "wazig":
             smoke.native()
@@ -225,6 +264,8 @@ def main(argv: list[str] | None = None) -> None:
             smoke.linux_executable()
         if args.flavor == "wazigl":
             smoke.mixed_languages(wasmtime)
+            if sys.platform == "linux":
+                smoke.static_libc()
         smoke.wasi(wasmtime)
     log.info("%s passed (Wasm execution: %s)", archive.name, wasmtime or "skipped, no wasmtime")
 

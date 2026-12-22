@@ -10,6 +10,7 @@ Changes since `v0.17.1-wazig.1`:
 - **Packages:** `wazig` is built with `ReleaseFast`, `wazigc` replaces the name `zigc`, and `wazigl` is now a native compiler instead of a WebAssembly one. Every archive includes its license files.
 - **WASI Preview 3 (experimental):** `std.Thread` and `pthread_*` work through cooperative threads, and TCP, UDP, and DNS work through `wasi:sockets@0.3.0`. With `wazigl`, threads need `-fno-llvm`.
 - **WASI Preview 2:** `wazigl` can link programs that use libc with its default linker.
+- **musl libc:** `fork` no longer crashes in programs with more than one thread, which it did most often on aarch64. Debug builds for x86_64 can use threads and `setjmp` again.
 - **Wasm linker:** malformed object files and archives are reported as errors. They could previously crash the linker or, in `wazig`, corrupt its memory.
 - **Wasm optimizer:** more inlining, fewer stack copies, and simpler control flow in generated code. Several slow paths in the optimizer are gone, and more of its passes run for `wasm64`.
 
