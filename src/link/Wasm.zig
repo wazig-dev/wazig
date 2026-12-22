@@ -2611,7 +2611,8 @@ pub const Expr = enum(u32) {
     pub fn slice(index: Expr, wasm: *const Wasm) [:end]const u8 {
         const start_slice = wasm.string_bytes.items[@backingInt(index)..];
         const end_pos = Object.exprEndPos(start_slice, 0) catch |err| switch (err) {
-            error.InvalidInitOpcode => unreachable,
+            // Validated when the expression was added.
+            error.InvalidInitOpcode, error.MalformedObject => unreachable,
         };
         return start_slice[0..end_pos :end];
     }
@@ -2648,13 +2649,20 @@ pub const FunctionType = extern struct {
         wasm: *const Wasm,
         ft: FunctionType,
 
+        /// Object files can use types that `std.wasm.Valtype` lacks.
+        fn valtypeName(byte: u8) []const u8 {
+            if (std.enums.fromInt(std.wasm.Valtype, byte)) |valtype| return @tagName(valtype);
+            if (std.enums.fromInt(std.wasm.RefType, byte)) |ref_type| return @tagName(ref_type);
+            return "unknown";
+        }
+
         pub fn format(self: Formatter, writer: *std.Io.Writer) std.Io.Writer.Error!void {
             const params = self.ft.params.slice(self.wasm);
             const returns = self.ft.returns.slice(self.wasm);
 
             try writer.writeByte('(');
-            for (params, 0..) |param, i| {
-                try writer.print("{s}", .{@tagName(param)});
+            for (@as([]const u8, @ptrCast(params)), 0..) |param, i| {
+                try writer.writeAll(valtypeName(param));
                 if (i + 1 != params.len) {
                     try writer.writeAll(", ");
                 }
@@ -2663,8 +2671,8 @@ pub const FunctionType = extern struct {
             if (returns.len == 0) {
                 try writer.writeAll("nil");
             } else {
-                for (returns, 0..) |return_ty, i| {
-                    try writer.print("{s}", .{@tagName(return_ty)});
+                for (@as([]const u8, @ptrCast(returns)), 0..) |return_ty, i| {
+                    try writer.writeAll(valtypeName(return_ty));
                     if (i + 1 != returns.len) {
                         try writer.writeAll(", ");
                     }

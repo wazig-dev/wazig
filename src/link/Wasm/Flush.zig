@@ -2965,7 +2965,7 @@ const RelocAddr = struct {
         const flush = &wasm.flush_buffer;
         const data_loc: Wasm.DataLoc = .fromObjectDataIndex(wasm, i);
         const tls_start_addr = flush.data_segments.values()[0];
-        return fromAddr(flush.data_segments.get(data_loc.segment).? + data_loc.offset - tls_start_addr, addend);
+        return fromAddr(flush.data_segments.get(data_loc.segment).? + data_loc.offset -% tls_start_addr, addend);
     }
 
     fn fromSymbolName(wasm: *const Wasm, name: String, addend: i32) RelocAddr {
@@ -3000,7 +3000,8 @@ const RelocAddr = struct {
     }
 
     fn fromAddr(addr: u32, addend: i32) RelocAddr {
-        return .{ .addr = @intCast(@as(i64, addr) + addend) };
+        // An addend can legitimately point before the start of the symbol.
+        return .{ .addr = addr +% @as(u32, @bitCast(addend)) };
     }
 };
 
