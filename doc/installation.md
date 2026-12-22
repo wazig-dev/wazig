@@ -101,6 +101,8 @@ C++ exceptions do not work on WASI, as in Zig. Pass `-cflags -fno-exceptions --`
 
 Threads on Preview 3 also need `-fno-single-threaded` when compiling and `-W component-model-threading=y` when running. With `wazigl`, add `-fno-llvm` too: LLVM does not support thread-local variables there, so C and C++ code compiled by `wazigl` shares its `_Thread_local` variables between threads. Sockets also need `-S inherit-network=y`, and DNS lookups need `-S allow-ip-name-lookup=y`.
 
+To build a component from your own WIT with `wazigl` (`-mexec-model=reactor` and `-fwit-path`), add `-fno-llvm`, or keep LLVM and add `-fno-entry -rdynamic`. Without either, the link fails with `entry symbol not defined: _initialize`. Do not use `-fno-entry` alone: the build succeeds, but the component is missing its exports and does not load.
+
 Experimental targets ship so that you can try them. Their interfaces and flags can change in any release.
 
 ## Verifying a download
