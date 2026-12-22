@@ -53,6 +53,13 @@ pub fn main() void {
     std.debug.print("c={d} c++={d}\\n", .{ c_twice(21), cxx_sum(4) });
 }
 """
+WASM_C_ZIG = """\
+const std = @import("std");
+extern fn c_twice(x: c_int) c_int;
+pub fn main() void {
+    std.debug.print("wasm c={d}\\n", .{c_twice(21)});
+}
+"""
 MIXED_C = """\
 #include <stdlib.h>
 int c_twice(int x) { return abs(-x) * 2; }
@@ -147,7 +154,7 @@ class Smoke:
         self.expect(self.run([*self.compiler, "build", "run"], cwd=project), "codebase")
         self.run([*self.compiler, "build", "test"], cwd=project)
 
-    def mixed_languages(self) -> None:
+    def mixed_languages(self, wasmtime: str | None) -> None:
         (self.work / "mixed.zig").write_text(MIXED_ZIG, encoding="utf-8")
         (self.work / "mixed.c").write_text(MIXED_C, encoding="utf-8")
         (self.work / "mixed.cpp").write_text(MIXED_CXX, encoding="utf-8")
@@ -158,6 +165,14 @@ class Smoke:
                 + [f"-femit-bin={exe}"]
             )
             self.expect(self.run([str(self.work / exe)]), "c=42 c++=10")
+
+        (self.work / "wasm.zig").write_text(WASM_C_ZIG, encoding="utf-8")
+        self.run(
+            [*self.compiler, "build-exe", "wasm.zig", "mixed.c", "-lc", "-target", "wasm32-wasi", "-OReleaseSafe"]
+            + ["-femit-bin=mixed.wasm"]
+        )
+        if wasmtime is not None:
+            self.expect(self.run([wasmtime, "run", "mixed.wasm"]), "wasm c=42")
 
     def wasi(self, wasmtime: str | None) -> None:
         for target in ("wasm32-wasi", "wasm32-wasip2", "wasm32-wasip3"):
@@ -204,7 +219,7 @@ def main(argv: list[str] | None = None) -> None:
         elif sys.platform == "linux":
             smoke.linux_executable()
         if args.flavor == "wazigl":
-            smoke.mixed_languages()
+            smoke.mixed_languages(wasmtime)
         smoke.wasi(wasmtime)
     log.info("%s passed (Wasm execution: %s)", archive.name, wasmtime or "skipped, no wasmtime")
 
