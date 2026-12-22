@@ -4861,7 +4861,7 @@ fn flushWriterError(dwarf: *Dwarf, pt: Zcu.PerThread) (UpdateError || Writer.Err
                 .source_off = @intCast(hw.end),
                 .target_sec = .debug_line_str,
                 .target_unit = StringSection.unit,
-                .target_entry = (try dwarf.debug_line_str.addString(dwarf, "zig " ++ @import("build_options").version)).toOptional(),
+                .target_entry = (try dwarf.debug_line_str.addString(dwarf, "zig " ++ @import("build_options").zig_version)).toOptional(),
             });
             hw.splatByteAll(0, dwarf.sectionOffsetBytes()) catch unreachable;
             unit_ptr.cross_section_relocs.appendAssumeCapacity(.{

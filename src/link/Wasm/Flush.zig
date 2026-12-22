@@ -2277,8 +2277,8 @@ fn emitProducerSection(gpa: Allocator, binary_bytes: *ArrayList(u8)) !void {
             try appendLeb128(gpa, binary_bytes, @as(u32, 3)); // len of "Zig"
             try binary_bytes.appendSlice(gpa, "Zig");
 
-            try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(build_options.version.len)));
-            try binary_bytes.appendSlice(gpa, build_options.version);
+            try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(build_options.zig_version.len)));
+            try binary_bytes.appendSlice(gpa, build_options.zig_version);
         }
     }
 
@@ -2293,8 +2293,8 @@ fn emitProducerSection(gpa: Allocator, binary_bytes: *ArrayList(u8)) !void {
 
         // versioned name
         {
-            try appendLeb128(gpa, binary_bytes, @as(u32, 3)); // len of "Zig"
-            try binary_bytes.appendSlice(gpa, "Zig");
+            try appendLeb128(gpa, binary_bytes, @as(u32, 5)); // len of "wazig"
+            try binary_bytes.appendSlice(gpa, "wazig");
 
             try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(build_options.version.len)));
             try binary_bytes.appendSlice(gpa, build_options.version);

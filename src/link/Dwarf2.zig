@@ -1845,7 +1845,7 @@ pub fn genDebugInfoHeader(
     try dwarf.secOffset(dih_nw, dwarf.debug_addr.ni.unwrap().?, Addr.tableOffset(dwarf));
     try dwarf.secOffset(dih_nw, unit.debug_rnglists_ni.unwrap().?, Rnglists.tableOffset(dwarf));
     try dwarf.secOffset(dih_nw, dwarf.debug_str_offsets.ni.unwrap().?, StrOffsets.tableOffset(dwarf));
-    try dwarf.strx1(dih_nw, "zig " ++ @import("build_options").version);
+    try dwarf.strx1(dih_nw, "zig " ++ @import("build_options").zig_version);
     const root_dir_path = try mod.root.toAbsolute(&comp.dirs, comp.gpa);
     defer comp.gpa.free(root_dir_path);
     try dwarf.strp(&dwarf.debug_line_str, dih_nw, root_dir_path);
