@@ -190,7 +190,8 @@ const Wasm = struct {
         const default_entry_name: []const u8 = switch (comp.config.wasi_exec_model) {
             .reactor => "_initialize",
             .command => switch (target.os.tag) {
-                .wasip2 => "wasi:cli/run@0.2.6#run",
+                // libc's startup object only provides `_start`, which the component adapter calls.
+                .wasip2 => if (comp.config.link_libc) "_start" else "wasi:cli/run@0.2.6#run",
                 .wasip3 => "wasi:cli/run@0.3.0#run",
                 else => "_start",
             },

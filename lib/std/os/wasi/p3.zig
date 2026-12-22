@@ -713,11 +713,21 @@ const save_tls_across_suspend = builtin.os.tag == .wasip3 and
     !builtin.single_threaded and
     builtin.zig_backend == .stage2_wasm;
 
+/// LLVM names an imported function after its module too, such as `"wait|[waitable-set]"`, and its
+/// WebAssembly assembler rejects quoted names, so inline assembly cannot call one. The other backends
+/// save `__stack_pointer` around a regular call instead.
+const can_call_imports_in_asm = builtin.zig_backend == .stage2_wasm;
+
 /// Invokes a 0-argument blocking/yielding canonical built-in while preserving
 /// `__stack_pointer` (and `__tls_base` on self-hosted multi-threaded builds) on
 /// the per-thread Wasm operand stack so restoring them never touches linear memory.
 inline fn callSuspend0(comptime raw_fn: *const fn () callconv(.c) i32) i32 {
     if (comptime builtin.os.tag != .wasip3) return 0;
+    if (comptime !can_call_imports_in_asm) {
+        const sp = getStackPointer();
+        defer setStackPointer(sp);
+        return raw_fn();
+    }
     if (comptime save_tls_across_suspend) {
         return asm volatile (switch (builtin.cpu.arch) {
                 .wasm32 =>
@@ -773,6 +783,11 @@ inline fn callSuspend0(comptime raw_fn: *const fn () callconv(.c) i32) i32 {
 /// preserving `__stack_pointer` (and `__tls_base` when active) on the Wasm operand stack.
 inline fn callSuspend1(comptime raw_fn: *const fn (i32) callconv(.c) i32, arg0: i32) i32 {
     if (comptime builtin.os.tag != .wasip3) return 0;
+    if (comptime !can_call_imports_in_asm) {
+        const sp = getStackPointer();
+        defer setStackPointer(sp);
+        return raw_fn(arg0);
+    }
     if (comptime save_tls_across_suspend) {
         return asm volatile (switch (builtin.cpu.arch) {
                 .wasm32 =>
@@ -834,6 +849,11 @@ inline fn callSuspend1(comptime raw_fn: *const fn (i32) callconv(.c) i32, arg0: 
 /// on the per-thread Wasm operand stack across suspension.
 pub noinline fn waitableSetWait(ws: i32, payload_ptr: *[2]i32) i32 {
     if (comptime builtin.os.tag != .wasip3) return 0;
+    if (comptime !can_call_imports_in_asm) {
+        const sp = getStackPointer();
+        defer setStackPointer(sp);
+        return waitable_set.wait(ws, payload_ptr);
+    }
     if (comptime save_tls_across_suspend) {
         return asm volatile (switch (builtin.cpu.arch) {
                 .wasm32 =>
@@ -899,6 +919,11 @@ pub noinline fn waitableSetWait(ws: i32, payload_ptr: *[2]i32) i32 {
 
 pub noinline fn waitableSetPoll(ws: i32, payload_ptr: *[2]i32) i32 {
     if (comptime builtin.os.tag != .wasip3) return 0;
+    if (comptime !can_call_imports_in_asm) {
+        const sp = getStackPointer();
+        defer setStackPointer(sp);
+        return waitable_set.poll(ws, payload_ptr);
+    }
     if (comptime save_tls_across_suspend) {
         return asm volatile (switch (builtin.cpu.arch) {
                 .wasm32 =>
@@ -1008,6 +1033,10 @@ pub noinline fn threadSuspend() i32 {
 pub noinline fn threadParkForever() noreturn {
     if (comptime builtin.os.tag != .wasip3) @trap();
     while (true) {
+        if (comptime !can_call_imports_in_asm) {
+            _ = thread_builtin.@"suspend"();
+            continue;
+        }
         asm volatile (
             \\call %[raw]
             \\drop

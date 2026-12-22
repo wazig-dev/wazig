@@ -349,6 +349,10 @@ pub fn spawn(config: SpawnConfig, comptime function: anytype, args: anytype) Spa
     if (builtin.single_threaded) {
         @compileError("Cannot spawn thread when building in single-threaded mode");
     }
+    if (native_os == .wasip3 and builtin.zig_backend == .stage2_llvm) {
+        // LLVM lowers thread-local variables to ordinary globals for this target.
+        @compileError("threads on wasip3 would share thread-local variables with the LLVM backend; use -fno-llvm");
+    }
 
     const impl = try Impl.spawn(config, function, args);
     return Thread{ .impl = impl };
