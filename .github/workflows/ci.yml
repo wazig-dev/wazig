@@ -2,9 +2,9 @@ name: WASI Component CI
 
 on:
   push:
-    branches: [wazig, wabt-component]
+    branches: [main]
   pull_request:
-    branches: [wazig, wabt-component]
+    branches: [main]
 
 permissions:
   contents: read
