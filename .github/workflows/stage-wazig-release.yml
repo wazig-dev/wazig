@@ -1,0 +1,184 @@
+name: Stage Wazig release
+
+# Builds and smoke-tests every release package from one commit. Nothing here creates or modifies a
+# GitHub Release; see doc/releasing.md.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/stage-wazig-release.yml
+      - .github/workflows/build-wazig-release.yml
+      - .github/workflows/build-wazigc-release.yml
+      - .github/workflows/build-wazigl-release.yml
+      - scripts/fetch_release_input.py
+      - scripts/package_native_bundle.py
+      - scripts/package_wazig_bundle.py
+      - scripts/smoke_release.py
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stage-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  candidate:
+    if: github.repository == 'wazig-dev/wazig'
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Resolve the candidate version
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == pull_request ]]; then
+            version="0.0.0-ci.${RUN_NUMBER}"
+          elif [[ "$REF_TYPE" == tag && "$REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(beta|rc)\.[1-9][0-9]*)?$ ]]; then
+            version="${REF_NAME#v}"
+          else
+            echo "::error::Select an existing vMAJOR.MINOR.PATCH[-beta.N|-rc.N] tag as the workflow ref."
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Test the release scripts
+        run: |
+          python3 -m unittest discover -s scripts -p 'test_package_*bundle.py'
+          python3 -m unittest discover -s scripts -p 'test_fetch_release_input.py'
+
+  wazig:
+    needs: candidate
+    uses: ./.github/workflows/build-wazig-release.yml
+    with:
+      version: ${{ needs.candidate.outputs.version }}
+
+  wazigc:
+    needs: [candidate, wazig]
+    uses: ./.github/workflows/build-wazigc-release.yml
+    with:
+      version: ${{ needs.candidate.outputs.version }}
+
+  wazigl:
+    needs: [candidate, wazigc]
+    uses: ./.github/workflows/build-wazigl-release.yml
+    with:
+      version: ${{ needs.candidate.outputs.version }}
+
+  smoke:
+    name: Smoke ${{ matrix.flavor }} on ${{ matrix.target }}
+    needs: [candidate, wazigc, wazigl]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { flavor: wazigc, target: x86_64-linux, runner: ubuntu-24.04, artifact: wazigc-release-assets }
+          - { flavor: wazigc, target: aarch64-linux, runner: ubuntu-24.04-arm, artifact: wazigc-release-assets }
+          - { flavor: wazigl, target: x86_64-linux, runner: ubuntu-24.04, artifact: wazigl-linux }
+          - { flavor: wazigl, target: aarch64-linux, runner: ubuntu-24.04-arm, artifact: wazigl-linux }
+          - { flavor: wazigl, target: aarch64-macos, runner: macos-15, artifact: wazigl-aarch64-macos }
+          - { flavor: wazigl, target: x86_64-macos, runner: macos-15-intel, artifact: wazigl-x86_64-macos }
+          - { flavor: wazigl, target: x86_64-windows, runner: windows-2025, artifact: wazigl-x86_64-windows }
+    defaults:
+      run:
+        shell: bash
+    env:
+      FLAVOR: ${{ matrix.flavor }}
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.candidate.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: archives
+
+      - name: Install Wasmtime
+        if: matrix.target == 'x86_64-linux'
+        run: |
+          python3 scripts/fetch_release_input.py --out-dir "$RUNNER_TEMP" wasmtime-v52.0.0-x86_64-linux.tar.xz
+          echo "$RUNNER_TEMP/wasmtime-v52.0.0-x86_64-linux" >> "$GITHUB_PATH"
+
+      - name: Run the packaged archive
+        run: |
+          python=python3
+          command -v python3 >/dev/null || python=python
+          "$python" scripts/smoke_release.py archives/"${FLAVOR}-${TARGET}-${VERSION}".* \
+            --flavor "$FLAVOR" --version "$VERSION"
+
+  stage:
+    needs: [candidate, wazig, wazigc, wazigl, smoke]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: wazig*
+          path: candidate
+          merge-multiple: true
+
+      - name: Verify the complete candidate and write checksums
+        working-directory: candidate
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          VERSION: ${{ needs.candidate.outputs.version }}
+        run: |
+          set -euo pipefail
+          expected=(
+            wazig.tar.zst
+            wazig.tar.zst.ghr
+            "wazigc-aarch64-linux-${VERSION}.tar.zst"
+            "wazigc-x86_64-linux-${VERSION}.tar.zst"
+            "wazigl-aarch64-linux-${VERSION}.tar.zst"
+            "wazigl-aarch64-macos-${VERSION}.tar.zst"
+            "wazigl-x86_64-linux-${VERSION}.tar.zst"
+            "wazigl-x86_64-macos-${VERSION}.tar.zst"
+            "wazigl-x86_64-windows-${VERSION}.zip"
+          )
+          export LC_ALL=C
+          shopt -s dotglob nullglob
+          actual=(*)
+          diff -u <(printf '%s\n' "${expected[@]}" | sort) <(printf '%s\n' "${actual[@]}" | sort)
+          for asset in "${expected[@]}"; do
+            test -f "$asset" && test -s "$asset" || { echo "::error::Not a nonempty file: $asset"; exit 1; }
+          done
+          sha256sum "${expected[@]}" > SHA256SUMS
+          printf 'Ref: %s\nCommit: %s\nVersion: %s\n' "$REF_NAME" "$GITHUB_SHA" "$VERSION" > SOURCE.txt
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-candidate-${{ needs.candidate.outputs.version }}
+          path: candidate/*
+          if-no-files-found: error
+
+  attest:
+    if: github.ref_type == 'tag'
+    needs: [candidate, stage]
+    runs-on: ubuntu-24.04
+    permissions:
+      attestations: write
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-candidate-${{ needs.candidate.outputs.version }}
+          path: candidate
+
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-checksums: candidate/SHA256SUMS

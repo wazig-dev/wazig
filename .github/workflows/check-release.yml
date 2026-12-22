@@ -9,6 +9,7 @@ permissions: {}
 
 jobs:
   check-and-tag:
+    if: github.repository == 'cataggar/zig'
     runs-on: ubuntu-latest
     permissions:
       contents: write # Needed to push tags

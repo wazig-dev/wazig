@@ -17,6 +17,16 @@ log = logging.getLogger(__name__)
 
 VALID_FLAVORS = ("wazig",)
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+# Archive root name -> repository path. The lib/ subset omits the directories holding these texts.
+LICENSE_FILES = {
+    "LICENSE": "LICENSE",
+    "LICENSE-APACHE": "lib/libc/wasi/LICENSE-APACHE",
+    "LICENSE-MUSL": "lib/libc/musl/COPYRIGHT",
+    "NOTICE": "src/link/Wasm/component/NOTICE",
+}
+
 REQUIRED_LIB_DIRS = (
     "std",
     "compiler_rt",
@@ -81,6 +91,7 @@ EXCLUDED_INSTALLED_EXTENSIONS = (
 )
 
 REQUIRED_ARCHIVE_MEMBERS = (
+    *LICENSE_FILES,
     "lib/std/std.zig",
     "lib/compiler_rt.zig",
     "lib/c.zig",
@@ -215,7 +226,7 @@ def create_tar_zst(staging_root: Path, flavor: str, archive_path: Path) -> None:
     with subprocess.Popen(zstd_cmd, stdin=subprocess.PIPE) as zstd_proc:
         assert zstd_proc.stdin is not None
         with tarfile.open(fileobj=zstd_proc.stdin, mode="w|", format=tarfile.PAX_FORMAT) as tf:
-            for top_name in (f"{flavor}.wasm", "lib"):
+            for top_name in (*LICENSE_FILES, f"{flavor}.wasm", "lib"):
                 add_sorted(tf, staging_root / top_name, top_name)
         zstd_proc.stdin.close()
         zstd_rc = zstd_proc.wait()
@@ -288,6 +299,8 @@ def package_bundle(flavor: str, stage_prefix: Path, out_dir: Path) -> tuple[Path
         staging_root = Path(tmp_dir)
         shutil.copy2(wasm_src, staging_root / f"{flavor}.wasm")
         stage_wasm_lib_subset(installed_lib_dir, staging_root / "lib")
+        for name, repo_path in LICENSE_FILES.items():
+            shutil.copyfile(REPO_ROOT / repo_path, staging_root / name)
 
         archive_path = out_dir / f"{flavor}.tar.zst"
         sidecar_path = out_dir / f"{flavor}.tar.zst.ghr"
