@@ -1,81 +1,41 @@
-![ZIG](https://ziglang.org/img/zig-logo-dynamic.svg)
+# wazig
 
-A general-purpose programming language and toolchain for maintaining
-**robust**, **optimal**, and **reusable** software.
+**wazig** is an independent fork of the [Zig](https://ziglang.org) compiler focused on improving WebAssembly support. It is based on Zig 0.17.1.
 
-https://ziglang.org/
+This source tree builds three compilers:
 
-## `cataggar/zig` Fork & Mirror
+- **`wazig`** runs on WebAssembly (`wasm64-wasip3`) and uses Zig's self-hosted backends, without LLVM.
+- **`wazigc`** runs natively on Linux and uses Zig's self-hosted backends, without LLVM.
+- **`wazigl`** runs natively on Linux, macOS, and Windows and includes LLVM, Clang, and LLD, adding C and C++ support.
 
-A personal mirror and build of the [Zig](https://ziglang.org) compiler.
+See [what has changed from Zig](doc/wazig-changes.md).
 
-### Branches
+## Disclaimer
 
-- **`wazig`** (default) — WebAssembly (`wasm64-wasip3`) Zig compiler (`wazig`),
-  native Linux self-hosted Zig compiler (`wazigc`), and native multi-platform
-  LLVM-enabled Zig compiler (`wazigl`) source tree, plus the release and CI
-  workflows that mirror official Zig releases and build development binaries.
-- **`master`** — a mirror of the upstream Zig source from
-  [codeberg.org/ziglang/zig](https://codeberg.org/ziglang/zig) (the Zig project
-  migrated from GitHub to Codeberg). Synced daily at 5:15 AM Central Time
-  (`America/Chicago`), automatically adjusting for daylight saving time.
+This is an independent project. It is not affiliated with, sponsored by, or endorsed by the Zig Software Foundation, the upstream Zig project, or the W3C.
 
-### Releases
+AI tools are used in the development of this project. Upstream Zig does not accept LLM-generated content, so please do not submit code from this repository upstream or report wazig bugs there. Report them in [this repository's issues](https://github.com/wazig-dev/wazig/issues) instead.
 
-Releases are installed with [`ghr`](https://github.com/cataggar/ghr). See
-[`doc/installation.md`](doc/installation.md) for minisign signature verification
-and running `wazig.wasm` directly with `wasmtime`.
+## Install
 
-#### Official Zig Releases (mirrored from ziglang.org)
-
-Stable Zig releases are mirrored automatically from
-<https://ziglang.org/download/>:
+Releases have not moved to this repository yet. Until they do, install `wazig` from [`cataggar/zig`](https://github.com/cataggar/zig/releases) with [`ghr`](https://github.com/cataggar/ghr) v0.10.2 or later. Running it requires [Wasmtime](https://wasmtime.dev/).
 
 ```sh
-ghr install cataggar/zig@v0.17.1
-```
-
-#### WebAssembly (`wasm64-wasip3`) Releases (`wazig`)
-
-Pre-built WebAssembly (`wasm64-wasip3`) compiler releases built with
-`-Doptimize=ReleaseFast` and self-hosted backends (without LLVM):
-
-```sh
-ghr install cataggar/zig@v0.17.1-wazig.2
+ghr install cataggar/zig@v0.17.1-wazig.1
 wazig version
-wazig --help
 ```
 
-#### Native Linux Self-Hosted Releases (`wazigc`)
-
-Pre-built native Linux (`x86_64-linux` and `aarch64-linux`) Zig compiler
-releases built without LLVM using Zig's self-hosted native backends:
-
-```sh
-ghr install cataggar/zig@v0.17.1-wazigc.1 "?id=cataggar/zig/wazigc"
-wazigc version
-```
-
-#### Native Multi-Platform LLVM Releases (`wazigl`)
-
-Pre-built native (`x86_64-linux`, `aarch64-linux`, `aarch64-macos`,
-`x86_64-macos`, and `x86_64-windows`) Zig compiler releases built from the
-`wazig` branch with LLVM, Clang, and LLD statically linked in and full `lib/`:
-
-```sh
-ghr install cataggar/zig@v0.17.1-wazigl.2 "?id=cataggar/zig/wazigl"
-wazigl version
-```
+`wazigc` and the native `wazigl` have not been released under those names yet. Earlier releases there include `zigc`, the previous name for `wazigc`, and a WebAssembly build of `wazigl`.
 
 ## Documentation
 
-* [`doc/installation.md`](doc/installation.md) — Installing `wazig`, `wazigc`, `wazigl`, and native Zig releases with `ghr`, minisign verification keys, and running `wazig.wasm` directly with `wasmtime`.
-* [`doc/wazig-changes.md`](doc/wazig-changes.md) — Summary of all compiler, linker, standard library, and `lib/c` changes in `wazig` (based on Zig 0.17.1).
-* [`doc/building.md`](doc/building.md) — Building `wazig`, `wazigc`, `wazigl`, Zig, and LLVM/Clang/LLD from source across POSIX and Windows.
-* [`doc/debugging-and-testing.md`](doc/debugging-and-testing.md) — Editing source code, running the test suite (native, QEMU, Wine, Wasmtime), Autodoc, `translate-c`, and debugging with LLDB.
-* [`doc/build.zig.zon.md`](doc/build.zig.zon.md) — `build.zig.zon` package manifest specification.
+- [Installation](doc/installation.md): release formats and running `wazig.wasm` directly with Wasmtime. Some of the versions it lists have not been released yet.
+- [Building](doc/building.md): building the compilers and LLVM from source.
+- [Debugging and testing](doc/debugging-and-testing.md): running the test suite and debugging.
+- [`build.zig.zon`](doc/build.zig.zon.md): the package manifest format.
 
-For official Zig documentation, refer to the **Release Notes**, **Language
-Reference**, or **Standard Library Documentation** on the
-[Zig download page](https://ziglang.org/download), or run `zig std` from a
-release installation.
+For the Zig language and standard library, see the [official Zig documentation](https://ziglang.org/learn/).
+
+## License
+
+wazig is available under the [MIT License](LICENSE), the same license as Zig. Most of this code was written by the [Zig contributors](https://codeberg.org/ziglang/zig). Bundled third-party code keeps its own licenses.
