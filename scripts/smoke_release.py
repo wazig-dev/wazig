@@ -21,6 +21,7 @@ log = logging.getLogger(__name__)
 
 ZIG_VERSION = "0.17.1"
 FLAVORS = ("wazig", "wazigc", "wazigl")
+WASI_TARGETS = ("wasm32-wasi", "wasm32-wasip2", "wasm32-wasip3")
 P3_RUN_FLAGS = [
     "-W",
     "component-model-async=y,component-model-async-stackful=y,component-model-more-async-builtins=y",
@@ -166,25 +167,29 @@ class Smoke:
             )
             self.expect(self.run([str(self.work / exe)]), "c=42 c++=10")
 
+        # `wasi` below covers the self-hosted backend. These use the defaults: LLVM and libc.
         (self.work / "wasm.zig").write_text(WASM_C_ZIG, encoding="utf-8")
-        self.run(
-            [*self.compiler, "build-exe", "wasm.zig", "mixed.c", "-lc", "-target", "wasm32-wasi", "-OReleaseSafe"]
-            + ["-femit-bin=mixed.wasm"]
-        )
+        for target in WASI_TARGETS:
+            for sources, expected in ((["hello.zig"], "hello from zig"), (["wasm.zig", "mixed.c", "-lc"], "wasm c=42")):
+                self.run(
+                    [*self.compiler, "build-exe", *sources, "-target", target, "-OReleaseSafe", "-femit-bin=default.wasm"]
+                )
+                self.run_wasm(wasmtime, target, "default.wasm", expected)
+
+    def run_wasm(self, wasmtime: str | None, target: str, module: str, expected: str) -> None:
         if wasmtime is not None:
-            self.expect(self.run([wasmtime, "run", "mixed.wasm"]), "wasm c=42")
+            flags = P3_RUN_FLAGS if target == "wasm32-wasip3" else []
+            self.expect(self.run([wasmtime, "run", *flags, module]), expected)
 
     def wasi(self, wasmtime: str | None) -> None:
-        for target in ("wasm32-wasi", "wasm32-wasip2", "wasm32-wasip3"):
+        for target in WASI_TARGETS:
             for mode in ("Debug", "ReleaseSmall"):
                 output = f"{target}-{mode}.wasm"
                 self.run(
                     [*self.compiler, "build-exe", "hello.zig", "-target", target, "-fno-llvm", f"-O{mode}"]
                     + [f"-femit-bin={output}"]
                 )
-                if wasmtime is not None:
-                    flags = P3_RUN_FLAGS if target == "wasm32-wasip3" else []
-                    self.expect(self.run([wasmtime, "run", *flags, output]), "hello from zig")
+                self.run_wasm(wasmtime, target, output, "hello from zig")
 
 
 def main(argv: list[str] | None = None) -> None:

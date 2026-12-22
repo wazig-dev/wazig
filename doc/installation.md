@@ -66,13 +66,15 @@ Releases are tested with Wasmtime 52.0.0. These flags turn on Wasmtime features 
 
 `wazigc` is a static Linux executable that uses only Zig's self-hosted backends. It has not been released under this name yet. Its predecessor is [`zigc`](https://github.com/cataggar/zig/releases/tag/v0.17.1-zigc.1).
 
-It cannot compile C or C++ source, and the programs it builds for macOS and Windows do not work.
+It cannot compile C or C++ source, and the programs it builds for macOS and Windows do not work. It is built without LLVM, so it compiles more slowly than `wazigl`: the first `wazigc build` of a new project takes about 25 seconds on a 16-core machine.
 
 ## `wazigl`
 
 `wazigl` is a native executable with LLVM, Clang, and LLD built in. It has not been released yet. The [historical `wazigl`](https://github.com/cataggar/zig/releases/tag/v0.17.1-wazigl.1) is a WebAssembly build that this one replaces.
 
 On macOS, do not pass `-fno-llvm` for native programs: macOS refuses to load the result.
+
+C++ exceptions do not work on WASI, as in Zig. Pass `-cflags -fno-exceptions --` before C++ source files, or the link fails with an undefined `__cxa_allocate_exception` symbol.
 
 ## Targeting WASI
 
@@ -83,7 +85,7 @@ On macOS, do not pass `-fno-llvm` for native programs: macOS refuses to load the
 | `wasm32-wasip3` | Experimental | `-S p3=y -W component-model-async=y,component-model-async-stackful=y,component-model-more-async-builtins=y` |
 | `wasm64-wasip3` | Experimental | The same, plus `-W component-model-memory64=y` |
 
-Threads on Preview 3 also need `-W component-model-threading=y`. Sockets also need `-S inherit-network=y`, and DNS lookups need `-S allow-ip-name-lookup=y`.
+Threads on Preview 3 also need `-fno-single-threaded` when compiling and `-W component-model-threading=y` when running. With `wazigl`, add `-fno-llvm` too: LLVM does not support thread-local variables there, so C and C++ code compiled by `wazigl` shares its `_Thread_local` variables between threads. Sockets also need `-S inherit-network=y`, and DNS lookups need `-S allow-ip-name-lookup=y`.
 
 Experimental targets ship so that you can try them. Their interfaces and flags can change in any release.
 

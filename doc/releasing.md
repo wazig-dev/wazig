@@ -11,7 +11,7 @@
    gh workflow run stage-wazig-release.yml --repo wazig-dev/wazig --ref v1.0.0-beta.1
    ```
 
-It builds `wazig`, `wazigc`, and `wazigl` in that order, then runs the finished archives on every host in the [installation table](installation.md). If everything passes, it uploads a `release-candidate-<version>` artifact and attests its files. It cannot create or change a GitHub Release.
+It builds `wazig`, `wazigc`, and `wazigl`, then runs the finished archives on every host in the [installation table](installation.md). If everything passes, it uploads a `release-candidate-<version>` artifact and attests its files. It cannot create or change a GitHub Release.
 
 Pull requests that change the pipeline run the same jobs with a `0.0.0-ci.N` version and no attestation.
 

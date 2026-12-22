@@ -65,13 +65,13 @@ jobs:
       version: ${{ needs.candidate.outputs.version }}
 
   wazigc:
-    needs: [candidate, wazig]
+    needs: candidate
     uses: ./.github/workflows/build-wazigc-release.yml
     with:
       version: ${{ needs.candidate.outputs.version }}
 
   wazigl:
-    needs: [candidate, wazigc]
+    needs: candidate
     uses: ./.github/workflows/build-wazigl-release.yml
     with:
       version: ${{ needs.candidate.outputs.version }}
