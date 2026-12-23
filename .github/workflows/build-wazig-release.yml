@@ -341,8 +341,16 @@ jobs:
           if-no-files-found: error
 
   build-windows:
-    name: "Build Windows wazig (x86_64-windows)"
-    runs-on: windows-2025
+    name: "Build Windows wazig (${{ matrix.target }})"
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-windows, runner: windows-2025 }
+          - { target: aarch64-windows, runner: windows-11-arm }
+    env:
+      TARGET: ${{ matrix.target }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -352,26 +360,26 @@ jobs:
       - name: Download host Zig and Windows LLVM archive
         shell: pwsh
         run: |
-          python scripts/fetch_release_input.py --out-dir $env:RUNNER_TEMP "zig-x86_64-windows-$env:ZIG_VERSION.zip"
+          python scripts/fetch_release_input.py --out-dir $env:RUNNER_TEMP "zig-$env:TARGET-$env:ZIG_VERSION.zip"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          "HOST_ZIG=$env:RUNNER_TEMP\zig-x86_64-windows-$env:ZIG_VERSION\zig.exe" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "HOST_ZIG=$env:RUNNER_TEMP\zig-$env:TARGET-$env:ZIG_VERSION\zig.exe" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-          python scripts/fetch_release_input.py --out-dir $env:RUNNER_TEMP --exclude-bin "llvm-zig-$env:LLVM_VERSION-x86_64-windows-msvc.zip"
+          python scripts/fetch_release_input.py --out-dir $env:RUNNER_TEMP --exclude-bin "llvm-zig-$env:LLVM_VERSION-$env:TARGET-msvc.zip"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $llvmPrefix = "$env:RUNNER_TEMP\llvm-zig-$env:LLVM_VERSION-x86_64-windows-msvc"
+          $llvmPrefix = "$env:RUNNER_TEMP\llvm-zig-$env:LLVM_VERSION-$env:TARGET-msvc"
           "LLVM_PREFIX=$llvmPrefix" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - name: Build Windows wazig (x86_64-windows)
+      - name: Build Windows wazig (${{ matrix.target }})
         shell: pwsh
         run: |
           $versionString = $env:VERSION
-          $stagePrefix = "$env:RUNNER_TEMP\stage3-x86_64-windows"
+          $stagePrefix = "$env:RUNNER_TEMP\stage3-$env:TARGET"
           $env:ZIG_LIB_DIR = "$PWD\lib"
           & $env:HOST_ZIG build `
             --prefix $stagePrefix `
             --search-prefix $env:LLVM_PREFIX `
             --maxrss 16000000000 `
-            -Dtarget=x86_64-windows-msvc `
+            -Dtarget="$env:TARGET-msvc" `
             -Dcpu=baseline `
             -Dflat `
             -Denable-llvm=true `
@@ -389,12 +397,12 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $versionString = $env:VERSION
-          $stagePrefix = "$env:RUNNER_TEMP\stage3-x86_64-windows"
+          $stagePrefix = "$env:RUNNER_TEMP\stage3-$env:TARGET"
           if (Test-Path dist) { Remove-Item -Recurse -Force dist }
 
           python scripts/package_native_bundle.py `
             --flavor wazig `
-            --target x86_64-windows `
+            --target "$env:TARGET" `
             --version "$versionString" `
             --stage-prefix "$stagePrefix" `
             --out-dir dist
@@ -404,7 +412,7 @@ jobs:
       - name: Upload Windows archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: wazig-x86_64-windows
-          path: dist/wazig-x86_64-windows-*.zip
+          name: wazig-${{ matrix.target }}
+          path: dist/wazig-${{ matrix.target }}-*.zip
           retention-days: 7
           if-no-files-found: error

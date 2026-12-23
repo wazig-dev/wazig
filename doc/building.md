@@ -113,7 +113,7 @@ for TARGET in x86_64-linux aarch64-linux; do
 done
 ```
 
-On macOS (`aarch64-macos` / `x86_64-macos`) or Windows (`x86_64-windows` with `-Dtarget=x86_64-windows-msvc`), invoke `$HOST_ZIG` directly with `ZIG_LIB_DIR="$PWD/lib"`, `--search-prefix "$LLVM_PREFIX"`, `-Dflat`, `-Denable-llvm=true`, `-Dstatic-llvm`, `-Duse-zig-libcxx`, `-Doptimize=ReleaseSafe`, `-Dstrip`, `-Dno-langref`, and package with `python3 scripts/package_native_bundle.py --flavor wazig --target <target> ...`.
+On macOS (`aarch64-macos` / `x86_64-macos`) or Windows (`x86_64-windows` with `-Dtarget=x86_64-windows-msvc`, or `aarch64-windows` with `-Dtarget=aarch64-windows-msvc`), invoke `$HOST_ZIG` directly with `ZIG_LIB_DIR="$PWD/lib"`, `--search-prefix "$LLVM_PREFIX"`, `-Dflat`, `-Denable-llvm=true`, `-Dstatic-llvm`, `-Duse-zig-libcxx`, `-Doptimize=ReleaseSafe`, `-Dstrip`, `-Dno-langref`, and package with `python3 scripts/package_native_bundle.py --flavor wazig --target <target> ...`.
 
 ## Building from Source (CMake)
 

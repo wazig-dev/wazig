@@ -30,11 +30,13 @@ INPUTS: dict[str, tuple[str, str]] = {
     "zig-x86_64-macos-0.17.1.tar.xz": (ZIG, "9af07b20319fbd0c92ee46ad23e81d6a782b1aaea2cfb8dcbff35f1d2c7ddbb7"),
     "zig-aarch64-macos-0.17.1.tar.xz": (ZIG, "75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d"),
     "zig-x86_64-windows-0.17.1.zip": (ZIG, "b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e"),
+    "zig-aarch64-windows-0.17.1.zip": (ZIG, "4789895bdb1e312a2ea73b2a7c0a0cc8d2ab62ba6976e834a7c54cf443377c15"),
     "llvm-zig-22.1.8-p1-x86_64-linux.tar.xz": (LLVM, "d425e7ba2675485a9bc91142ebe01d6041f207bd65d63f2e4b0be9874e30d8d2"),
     "llvm-zig-22.1.8-p1-aarch64-linux.tar.xz": (LLVM, "3ad7b07e751789b331785a45690927de189838d5d4784b06c15c5ac26a9587c5"),
     "llvm-zig-22.1.8-p1-x86_64-macos.tar.xz": (LLVM, "8c0a4dbf8c4269aa416b6f7407350d24a02ec58ce5e9d6d2cf0a01eda9aee393"),
     "llvm-zig-22.1.8-p1-aarch64-macos.tar.xz": (LLVM, "ed943306af7b2dd7a6eca08f4306c2e27f0a11bd11ff22a2111675c2af0d0d84"),
     "llvm-zig-22.1.8-p1-x86_64-windows-msvc.zip": (LLVM, "03efd444580c3e588b75a7bc6aa14f37b37c89cae91116b8713d6465e162a6c8"),
+    "llvm-zig-22.1.8-p1-aarch64-windows-msvc.zip": (LLVM, "0044ea6e93c60c02cdbecefb436677bf6cb3a755debf5fec94de70c9ea2ada34"),
     "ghr-0.11.1-linux-x64.tar.gz": (GHR, "8c781315c5503ffe736692da32d4373b92e241da3c93d889bf11e7ed3b94c56f"),
     "wasmtime-v52.0.0-x86_64-linux.tar.xz": (WASMTIME, "40b9eea23f28010d0de957433dd90bb55e00f985a130b96eb4c4255c8328dab7"),
 }
