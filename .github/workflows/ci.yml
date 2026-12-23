@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Zig 0.17.1 and Wasmtime via ghr
-        uses: cataggar/ghr/actions/install@v0.10.5
+        uses: cataggar/ghr/actions/install@v0.11.1
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:

@@ -175,7 +175,7 @@ jobs:
 
       - name: Install Wasmtime via ghr
         if: steps.filter.outputs.skip != 'true' && matrix.wasmtime
-        uses: cataggar/ghr/actions/install@v0.10.5
+        uses: cataggar/ghr/actions/install@v0.11.1
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
