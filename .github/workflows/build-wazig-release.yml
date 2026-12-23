@@ -14,10 +14,11 @@ permissions:
 env:
   VERSION: ${{ inputs.version }}
   ZIG_VERSION: "0.17.1"
+  LLVM_VERSION: "22.1.8-p1"
 
 jobs:
-  build:
-    name: "Build wazig"
+  build-linux:
+    name: "Build Linux wazig (x86_64 & aarch64)"
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -25,219 +26,417 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Fetch pinned host Zig, ghr, and Wasmtime
+      - name: Download host Zig and host Linux LLVM archive
+        shell: bash
         run: |
           set -euo pipefail
-          python3 scripts/fetch_release_input.py --out-dir "$RUNNER_TEMP/inputs" \
-            "zig-x86_64-linux-${ZIG_VERSION}.tar.xz" \
-            ghr-0.10.2-linux-x64.tar.gz \
-            wasmtime-v52.0.0-x86_64-linux.tar.xz
-          echo "HOST_ZIG=$RUNNER_TEMP/inputs/zig-x86_64-linux-${ZIG_VERSION}/zig" >> "$GITHUB_ENV"
-          for tool in ghr wasmtime; do
-            dirname "$(find "$RUNNER_TEMP/inputs" -type f -name "$tool" -perm -u+x)" >> "$GITHUB_PATH"
-          done
+          case "$(uname -m)" in
+            x86_64)
+              HOST_ARCH="x86_64"
+              CROSS_ARCH="aarch64"
+              ;;
+            aarch64|arm64)
+              HOST_ARCH="aarch64"
+              CROSS_ARCH="x86_64"
+              ;;
+            *)
+              echo "ERROR: Unsupported Linux runner architecture: $(uname -m)" >&2
+              exit 1
+              ;;
+          esac
+          python3 scripts/fetch_release_input.py --out-dir "$RUNNER_TEMP" "zig-${HOST_ARCH}-linux-${ZIG_VERSION}.tar.xz"
+          # Exclude LLVM's bin/ toolchain binaries (only include/ and lib/ are linked by Zig).
+          python3 scripts/fetch_release_input.py --out-dir "$RUNNER_TEMP" --exclude-bin "llvm-zig-${LLVM_VERSION}-${HOST_ARCH}-linux.tar.xz"
+          echo "HOST_ARCH=${HOST_ARCH}" >> "$GITHUB_ENV"
+          echo "CROSS_ARCH=${CROSS_ARCH}" >> "$GITHUB_ENV"
+          echo "HOST_ZIG=$RUNNER_TEMP/zig-${HOST_ARCH}-linux-${ZIG_VERSION}/zig" >> "$GITHUB_ENV"
+          echo "HOST_LLVM_PREFIX=$RUNNER_TEMP/llvm-zig-${LLVM_VERSION}-${HOST_ARCH}-linux" >> "$GITHUB_ENV"
 
-      - name: Build stage3-host and wazig.wasm
+      - name: Build and package static musl Linux wazig bundles
         shell: bash
         run: |
           set -euxo pipefail
+          VERSION_STRING="${VERSION}"
+          NATIVE_TARGET="${HOST_ARCH}-linux"
+          CROSS_TARGET="${CROSS_ARCH}-linux"
+          rm -rf dist
+
+          # Build stage3-host first so static *-linux-musl targets compile with this branch's
+          # src/libs/musl.zig + lib/c/ (libzigc) rather than upstream 0.17.1's musl file list.
           ZIG_LIB_DIR="$PWD/lib" "$HOST_ZIG" build \
             --prefix "$RUNNER_TEMP/stage3-host" \
-            -Denable-llvm=false \
-            -Duse-llvm=true \
-            -Doptimize=ReleaseFast \
-            -Dno-langref \
-            -Dversion-string="${ZIG_VERSION}"
-
-          "$RUNNER_TEMP/stage3-host/bin/zig" build \
-            --prefix "$RUNNER_TEMP/stage3-wazig" \
-            -Dtarget=wasm64-wasip3 \
-            -Dcpu=generic+simd128+relaxed_simd+tail_call+wide_arithmetic+extended_const \
-            -Denable-llvm=false \
-            -Duse-llvm=false \
+            --search-prefix "$HOST_LLVM_PREFIX" \
+            -Denable-llvm=true \
+            -Dstatic-llvm \
+            -Duse-zig-libcxx \
             -Doptimize=ReleaseFast \
             -Dstrip \
             -Dno-langref \
-            -Dversion-string="${VERSION}"
+            -Dversion-string="${ZIG_VERSION}"
 
-      - name: Package .tar.zst bundle, write .tar.zst.ghr sidecar, and smoke-test with wasmtime
+          # Build native-arch Linux bundle, free LLVM immediately, then package.
+          ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/stage3-host/bin/zig" build \
+            --prefix "$RUNNER_TEMP/stage3-${NATIVE_TARGET}" \
+            --search-prefix "$HOST_LLVM_PREFIX" \
+            -Dtarget="${NATIVE_TARGET}-musl" \
+            -Dcpu=baseline \
+            -Dflat \
+            -Denable-llvm=true \
+            -Dstatic-llvm \
+            -Duse-zig-libcxx \
+            -Doptimize=ReleaseSafe \
+            -Dstrip \
+            -Dno-langref \
+            -Dversion-string="${VERSION_STRING}"
+          rm -rf "$HOST_LLVM_PREFIX"
+
+          python3 scripts/package_native_bundle.py \
+            --flavor wazig \
+            --target "${NATIVE_TARGET}" \
+            --version "${VERSION_STRING}" \
+            --stage-prefix "$RUNNER_TEMP/stage3-${NATIVE_TARGET}" \
+            --out-dir dist
+          rm -rf "$RUNNER_TEMP/stage3-${NATIVE_TARGET}"
+
+          # Download sibling-arch LLVM (lib/ + include/ only), build, free LLVM, then package.
+          python3 scripts/fetch_release_input.py --out-dir "$RUNNER_TEMP" --exclude-bin "llvm-zig-${LLVM_VERSION}-${CROSS_TARGET}.tar.xz"
+          CROSS_LLVM_PREFIX="$RUNNER_TEMP/llvm-zig-${LLVM_VERSION}-${CROSS_TARGET}"
+
+          ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/stage3-host/bin/zig" build \
+            --prefix "$RUNNER_TEMP/stage3-${CROSS_TARGET}" \
+            --search-prefix "$CROSS_LLVM_PREFIX" \
+            -Dtarget="${CROSS_TARGET}-musl" \
+            -Dcpu=baseline \
+            -Dflat \
+            -Denable-llvm=true \
+            -Dstatic-llvm \
+            -Duse-zig-libcxx \
+            -Doptimize=ReleaseSafe \
+            -Dstrip \
+            -Dno-langref \
+            -Dversion-string="${VERSION_STRING}"
+          rm -rf "$CROSS_LLVM_PREFIX" "$RUNNER_TEMP/stage3-host"
+
+          python3 scripts/package_native_bundle.py \
+            --flavor wazig \
+            --target "${CROSS_TARGET}" \
+            --version "${VERSION_STRING}" \
+            --stage-prefix "$RUNNER_TEMP/stage3-${CROSS_TARGET}" \
+            --out-dir dist
+          rm -rf "$RUNNER_TEMP/stage3-${CROSS_TARGET}"
+          ls -lh "dist/wazig-x86_64-linux-${VERSION_STRING}.tar.zst" "dist/wazig-aarch64-linux-${VERSION_STRING}.tar.zst"
+
+      - name: Smoke-test native Linux wazig
         shell: bash
         run: |
           set -euxo pipefail
-          FLAVOR="wazig"
-          rm -rf dist
-          python3 scripts/package_wazig_bundle.py \
-            --flavor "$FLAVOR" \
-            --stage-prefix "$RUNNER_TEMP/stage3-${FLAVOR}" \
-            --out-dir dist
-          ls -lh "dist/${FLAVOR}.tar.zst" "dist/${FLAVOR}.tar.zst.ghr"
+          VERSION_STRING="${VERSION}"
+          NATIVE_TARGET="${HOST_ARCH}-linux"
+          CROSS_TARGET="${CROSS_ARCH}-linux"
 
-          BUNDLE_DIR="$RUNNER_TEMP/extracted ${FLAVOR}/_unit"
-          SHIM_BIN_DIR="$RUNNER_TEMP/extracted ${FLAVOR}/bin"
-          SMOKE_DIR="$RUNNER_TEMP/smoke-${FLAVOR}"
-          rm -rf "$RUNNER_TEMP/extracted ${FLAVOR}" "$SMOKE_DIR"
-          mkdir -p "$BUNDLE_DIR" "$SHIM_BIN_DIR" "$SMOKE_DIR"
-          zstd -dc "dist/${FLAVOR}.tar.zst" | tar -C "$BUNDLE_DIR" -xf -
+          EXTRACT_DIR="$RUNNER_TEMP/extracted wazig"
+          SMOKE_DIR="$RUNNER_TEMP/smoke-wazig"
+          rm -rf "$EXTRACT_DIR" "$SMOKE_DIR"
+          mkdir -p "$EXTRACT_DIR" "$SMOKE_DIR"
 
-          python3 - "$(command -v ghr)" "dist/${FLAVOR}.tar.zst.ghr" "$SHIM_BIN_DIR/${FLAVOR}" "${BUNDLE_DIR}/${FLAVOR}.wasm" <<'PY'
-          import pathlib, struct, sys
-          ghr_bin, sidecar_path, shim_out, target_wasm = sys.argv[1:5]
-          ghr_bytes = pathlib.Path(ghr_bin).read_bytes()
-          magic = b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00"
-          pos = ghr_bytes.find(magic, 16)
-          if pos <= 0:
-              raise RuntimeError(f"Embedded ghr shim ELF not found in {ghr_bin}")
-          e_shoff, _, _, _, _, e_shentsize, e_shnum, _ = struct.unpack_from("<QIHHHHHH", ghr_bytes, pos + 40)
-          shim_path = pathlib.Path(shim_out)
-          shim_path.write_bytes(ghr_bytes[pos : pos + e_shoff + e_shentsize * e_shnum])
-          shim_path.chmod(0o755)
-          sidecar = pathlib.Path(sidecar_path).read_text(encoding="utf-8")
-          manifest = sidecar.replace(".version = 1,\n", f'.version = 1,\n    .targetWasm = "{target_wasm}",\n', 1)
-          pathlib.Path(f"{shim_out}.ghr").write_text(manifest, encoding="utf-8")
-          PY
+          zstd -dc "dist/wazig-${NATIVE_TARGET}-${VERSION_STRING}.tar.zst" | tar -C "$EXTRACT_DIR" -xf -
+          WAZIG_BIN="$EXTRACT_DIR/wazig-${NATIVE_TARGET}-${VERSION_STRING}/wazig"
 
           (
             cd "$SMOKE_DIR"
             unset ZIG_LIB_DIR ZIG_GLOBAL_CACHE_DIR ZIG_LOCAL_CACHE_DIR
+            export ZIG_GLOBAL_CACHE_DIR="$SMOKE_DIR/global-cache"
+            export ZIG_LOCAL_CACHE_DIR="$SMOKE_DIR/local-cache"
 
-            ACTUAL_VER="$("$SHIM_BIN_DIR/${FLAVOR}" version)"
+            ACTUAL_VER="$("$WAZIG_BIN" version)"
             echo "Reported version: ${ACTUAL_VER}"
-            test "${ACTUAL_VER}" = "${VERSION}"
+            test "${ACTUAL_VER}" = "${ZIG_VERSION}"
+
+            ENV_OUT="$("$WAZIG_BIN" env)"
+            printf '%s\n' "$ENV_OUT" | grep -Fq ".wazig_version = \"${VERSION_STRING}\""
+            printf '%s\n' "$ENV_OUT" | grep -Fq "/wazig-${NATIVE_TARGET}-${VERSION_STRING}/lib"
+
+            cat > helper.c <<'EOF'
+          #include <stdint.h>
+          #include <stdlib.h>
+          int32_t c_abs(int32_t x) { return abs(x); }
+          EOF
+            "$WAZIG_BIN" translate-c \
+              -cflags -ffreestanding -- \
+              helper.c > helper_translated.zig
+            grep -q 'pub export fn c_abs' helper_translated.zig
 
             cat > smoke.zig <<'EOF'
           const std = @import("std");
-          extern "c" fn abs(x: c_int) c_int;
+          extern "c" fn c_abs(x: i32) i32;
           pub fn main() void {
-              std.debug.assert(abs(-42) == 42);
-              std.debug.print("smoke ok\n", .{});
+              std.debug.assert(c_abs(-42) == 42);
+              std.debug.print("wazig linux smoke ok\n", .{});
           }
-          test "bundled test_runner smoke" {
-              try std.testing.expectEqual(@as(c_int, 42), abs(-42));
-          }
-          EOF
-            "$SHIM_BIN_DIR/${FLAVOR}" build-exe \
-              smoke.zig \
-              -lc \
-              -target wasm32-wasi \
-              -fno-llvm \
-              -femit-bin=smoke.wasm
-            wasmtime run smoke.wasm
-
-            "$SHIM_BIN_DIR/${FLAVOR}" test \
-              smoke.zig \
-              --test-no-exec \
-              -lc \
-              -target wasm32-wasi \
-              -fno-llvm \
-              -femit-bin=smoke_test.wasm
-            wasmtime run smoke_test.wasm
-
-            cat > reactor.zig <<'EOF'
-          comptime {
-              asm (
-                  \\.globaltype custom_tls_slot, i32
-                  \\custom_tls_slot:
-              );
-          }
-          fn target() callconv(.c) i32 { return 42; }
-          fn inner() usize { return @intFromPtr(&target); }
-          export fn getFactoryThunk() callconv(.c) usize { return inner(); }
-          export fn setSlot(val: usize) void {
-              asm volatile (
-                  \\local.get %[val]
-                  \\global.set custom_tls_slot
-                  :
-                  : [val] "r" (val),
-              );
+          test "wazig bundled test_runner smoke" {
+              try std.testing.expectEqual(@as(i32, 42), c_abs(-42));
           }
           EOF
-            "$SHIM_BIN_DIR/${FLAVOR}" build-exe \
-              reactor.zig \
-              -fno-entry \
-              -rdynamic \
-              --import-table \
-              --export=__stack_pointer \
-              --export=__wasm_call_ctors \
-              -mexec-model=reactor \
-              -O ReleaseSmall \
-              -target wasm32-wasi \
-              -fno-llvm \
-              -femit-bin=reactor.wasm
-            python3 - <<'PY'
-          data = open("reactor.wasm", "rb").read()
-          assert b"__indirect_function_table" in data, "missing __indirect_function_table import"
-          assert b"__stack_pointer" in data, "missing __stack_pointer export"
-          assert b"__wasm_call_ctors" in data, "missing __wasm_call_ctors export"
-          assert b"\x00\x41\x01\x0b" in data or b"\x00\x41\x01\x0f\x0b" in data, "expected inlined getFactoryThunk body"
-          PY
+            "$WAZIG_BIN" build-exe \
+              smoke.zig \
+              helper.c \
+              -lc \
+              -fllvm \
+              -O ReleaseSafe \
+              -target "${NATIVE_TARGET}-musl" \
+              -femit-bin=smoke
+            ./smoke 2>&1 | grep -Fxq "wazig linux smoke ok"
 
-            cat > build.zig <<'EOF'
+            "$WAZIG_BIN" test \
+              smoke.zig \
+              helper.c \
+              -lc \
+              -fllvm \
+              -target "${NATIVE_TARGET}-musl"
+
+            mkdir -p proj/src
+            cat > proj/build.zig <<'EOF'
           const std = @import("std");
           pub fn build(b: *std.Build) void {
-              _ = b;
+              const target = b.standardTargetOptions(.{});
+              const optimize = b.standardOptimizeOption(.{});
+              const exe = b.addExecutable(.{
+                  .name = "hello",
+                  .root_module = b.createModule(.{
+                      .root_source_file = b.path("src/main.zig"),
+                      .target = target,
+                      .optimize = optimize,
+                  }),
+              });
+              b.installArtifact(exe);
           }
           EOF
-            cat > deps.zig <<'EOF'
-          pub const packages = struct {};
-          pub const root_deps: []const struct { []const u8, []const u8 } = &.{};
-          EOF
-            "$SHIM_BIN_DIR/${FLAVOR}" build-exe \
-              --dep @build \
-              --dep @dependencies \
-              -Mroot=/lib/compiler/configurer.zig \
-              -M@build=build.zig \
-              -M@dependencies=deps.zig \
-              -target wasm32-wasi \
-              -fno-llvm \
-              -femit-bin=configurer.wasm
-
-            # Verify --zig-lib-dir precedence overrides /lib and fails on invalid override.
-            cp -r "${BUNDLE_DIR}/lib" custom-lib
-            "$SHIM_BIN_DIR/${FLAVOR}" build-exe \
-              smoke.zig \
-              --zig-lib-dir custom-lib \
-              -lc \
-              -target wasm32-wasi \
-              -fno-llvm \
-              -femit-bin=smoke_override.wasm
-            wasmtime run smoke_override.wasm
-            if "$SHIM_BIN_DIR/${FLAVOR}" build-exe \
-              smoke.zig \
-              --zig-lib-dir nonexistent-zig-lib \
-              -target wasm32-wasi \
-              -fno-llvm \
-              -femit-bin=smoke_bad.wasm; then
-              echo "ERROR: Expected invalid --zig-lib-dir override to fail" >&2
-              exit 1
-            fi
-
-            # Smoke test: translate-c in-process on a C header/source
-            cat > smoke.c <<'EOF'
-          #include <stdint.h>
-          int32_t smoke_add(int32_t a, int32_t b) {
-              return a + b;
+            cat > proj/src/main.zig <<'EOF'
+          const std = @import("std");
+          pub fn main() void {
+              std.debug.print("wazig build ok\n", .{});
           }
           EOF
-            "$SHIM_BIN_DIR/${FLAVOR}" translate-c \
-              -cflags -ffreestanding -- \
-              smoke.c > smoke_translated.zig
-            grep -q 'pub export fn smoke_add' smoke_translated.zig
-            "$SHIM_BIN_DIR/${FLAVOR}" translate-c \
+            (
+              cd proj
+              "$WAZIG_BIN" build -Doptimize=ReleaseSafe
+              ./zig-out/bin/hello 2>&1 | grep -Fxq "wazig build ok"
+            )
+
+            # Verify cross-compilation to sibling Linux arch (LLVM + C) and WASI P1/P3.
+            "$WAZIG_BIN" build-exe \
+              smoke.zig \
+              helper.c \
               -lc \
+              -fllvm \
+              -O ReleaseSafe \
+              -target "${CROSS_TARGET}-musl" \
+              -femit-bin=smoke_cross
+            python3 - "${CROSS_TARGET}" smoke_cross <<'PY'
+          from pathlib import Path
+          import struct, sys
+          data = Path(sys.argv[2]).read_bytes()
+          assert data[:4] == b"\x7fELF", "expected ELF binary"
+          (e_machine,) = struct.unpack_from("<H", data, 18)
+          expected = 183 if sys.argv[1] == "aarch64-linux" else 62
+          assert e_machine == expected, f"expected e_machine={expected}, got {e_machine}"
+          PY
+
+            "$WAZIG_BIN" build-exe \
+              smoke.zig \
+              helper.c \
+              -lc \
+              -fllvm \
+              -O ReleaseSafe \
               -target wasm32-wasi \
-              smoke.c > smoke_translated_libc.zig
-            grep -q 'pub export fn smoke_add' smoke_translated_libc.zig
+              -femit-bin=smoke_wasi.wasm
+            python3 - <<'PY'
+          assert open("smoke_wasi.wasm", "rb").read(4) == b"\x00asm"
+          PY
+
+            cat > smoke_p3.zig <<'EOF'
+          const std = @import("std");
+          pub fn main() void {
+              std.debug.print("wasip3 ok\n", .{});
+          }
+          EOF
+            "$WAZIG_BIN" build-exe \
+              smoke_p3.zig \
+              -fno-llvm \
+              -target wasm32-wasip3 \
+              -femit-bin=smoke_p3.wasm
+            python3 - <<'PY'
+          assert open("smoke_p3.wasm", "rb").read(8) == b"\x00asm\x0d\x00\x01\x00"
+          PY
           )
-          rm -rf "$RUNNER_TEMP/extracted ${FLAVOR}" "$SMOKE_DIR"
+          rm -rf "$EXTRACT_DIR" "$SMOKE_DIR"
 
-      - name: Run the packaged archive
-        run: python3 scripts/smoke_release.py dist/wazig.tar.zst --flavor wazig --version "$VERSION"
-
-      - name: Stage wazig archives
+      - name: Upload Linux archives
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: wazig-release-assets
-          path: |
-            dist/wazig.tar.zst
-            dist/wazig.tar.zst.ghr
+          name: wazig-linux
+          path: dist/wazig-*-linux-*.tar.zst
+          retention-days: 7
+          if-no-files-found: error
+
+  build-macos:
+    name: "Build macOS wazig (${{ matrix.target }})"
+    # The arm64 hosted runner has 7 GB of memory, which is too little for this build.
+    runs-on: macos-15-intel
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-macos, x86_64-macos]
+    steps:
+      - name: Free disk space and ensure zstd
+        shell: bash
+        run: |
+          set -euo pipefail
+          ACTIVE_XCODE="$(xcode-select -p 2>/dev/null || true)"
+          for app in /Applications/Xcode_*.app; do
+            [ -e "$app" ] || continue
+            case "$ACTIVE_XCODE" in
+              "$app"*) continue ;;
+            esac
+            sudo rm -rf "$app" 2>/dev/null || true
+          done
+          sudo rm -rf /Library/Developer/CoreSimulator ~/Library/Developer/CoreSimulator /Users/runner/Library/Android 2>/dev/null || true
+          if ! command -v zstd >/dev/null 2>&1; then
+            brew install zstd
+          fi
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download host Zig and macOS LLVM archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          HOST_ARCH="$(uname -m)"
+          if [ "$HOST_ARCH" = "arm64" ]; then
+            HOST_ARCH="aarch64"
+          fi
+          python3 scripts/fetch_release_input.py --out-dir "$RUNNER_TEMP" "zig-${HOST_ARCH}-macos-${ZIG_VERSION}.tar.xz"
+          echo "HOST_ZIG=$RUNNER_TEMP/zig-${HOST_ARCH}-macos-${ZIG_VERSION}/zig" >> "$GITHUB_ENV"
+
+          # Exclude LLVM's bin/ toolchain binaries (only include/ and lib/ are linked by Zig).
+          python3 scripts/fetch_release_input.py --out-dir "$RUNNER_TEMP" --exclude-bin "llvm-zig-${LLVM_VERSION}-${{ matrix.target }}.tar.xz"
+          echo "LLVM_PREFIX=$RUNNER_TEMP/llvm-zig-${LLVM_VERSION}-${{ matrix.target }}" >> "$GITHUB_ENV"
+
+      - name: Build macOS wazig (${{ matrix.target }})
+        shell: bash
+        run: |
+          set -euxo pipefail
+          VERSION_STRING="${VERSION}"
+          # llvm-zig-22.1.8-p1-*-macos ships target-arch stub libz.a and libzstd.a,
+          # so --search-prefix "$LLVM_PREFIX" works cleanly for both native arm64 and cross x86_64.
+          ZIG_LIB_DIR="$PWD/lib" "$HOST_ZIG" build \
+            --prefix "$RUNNER_TEMP/stage3-${{ matrix.target }}" \
+            --search-prefix "$LLVM_PREFIX" \
+            --maxrss 16000000000 \
+            -Dtarget="${{ matrix.target }}" \
+            -Dcpu=baseline \
+            -Dflat \
+            -Denable-llvm=true \
+            -Dstatic-llvm \
+            -Duse-zig-libcxx \
+            -Doptimize=ReleaseSafe \
+            -Dstrip \
+            -Dno-langref \
+            -Dversion-string="${VERSION_STRING}"
+          rm -rf "$LLVM_PREFIX"
+
+      - name: Package .tar.zst bundle
+        shell: bash
+        run: |
+          set -euxo pipefail
+          VERSION_STRING="${VERSION}"
+          rm -rf dist
+          python3 scripts/package_native_bundle.py \
+            --flavor wazig \
+            --target "${{ matrix.target }}" \
+            --version "${VERSION_STRING}" \
+            --stage-prefix "$RUNNER_TEMP/stage3-${{ matrix.target }}" \
+            --out-dir dist
+          rm -rf "$RUNNER_TEMP/stage3-${{ matrix.target }}"
+          ls -lh "dist/wazig-${{ matrix.target }}-${VERSION_STRING}.tar.zst"
+
+      - name: Upload macOS archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wazig-${{ matrix.target }}
+          path: dist/wazig-${{ matrix.target }}-*.tar.zst
+          retention-days: 7
+          if-no-files-found: error
+
+  build-windows:
+    name: "Build Windows wazig (x86_64-windows)"
+    runs-on: windows-2025
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download host Zig and Windows LLVM archive
+        shell: pwsh
+        run: |
+          python scripts/fetch_release_input.py --out-dir $env:RUNNER_TEMP "zig-x86_64-windows-$env:ZIG_VERSION.zip"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "HOST_ZIG=$env:RUNNER_TEMP\zig-x86_64-windows-$env:ZIG_VERSION\zig.exe" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+          python scripts/fetch_release_input.py --out-dir $env:RUNNER_TEMP --exclude-bin "llvm-zig-$env:LLVM_VERSION-x86_64-windows-msvc.zip"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $llvmPrefix = "$env:RUNNER_TEMP\llvm-zig-$env:LLVM_VERSION-x86_64-windows-msvc"
+          "LLVM_PREFIX=$llvmPrefix" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build Windows wazig (x86_64-windows)
+        shell: pwsh
+        run: |
+          $versionString = $env:VERSION
+          $stagePrefix = "$env:RUNNER_TEMP\stage3-x86_64-windows"
+          $env:ZIG_LIB_DIR = "$PWD\lib"
+          & $env:HOST_ZIG build `
+            --prefix $stagePrefix `
+            --search-prefix $env:LLVM_PREFIX `
+            --maxrss 16000000000 `
+            -Dtarget=x86_64-windows-msvc `
+            -Dcpu=baseline `
+            -Dflat `
+            -Denable-llvm=true `
+            -Dstatic-llvm `
+            -Duse-zig-libcxx `
+            -Doptimize=ReleaseSafe `
+            -Dstrip `
+            -Dno-langref `
+            -Dversion-string="$versionString"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -Recurse -Force $env:LLVM_PREFIX -ErrorAction SilentlyContinue
+
+      - name: Package .zip bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $versionString = $env:VERSION
+          $stagePrefix = "$env:RUNNER_TEMP\stage3-x86_64-windows"
+          if (Test-Path dist) { Remove-Item -Recurse -Force dist }
+
+          python scripts/package_native_bundle.py `
+            --flavor wazig `
+            --target x86_64-windows `
+            --version "$versionString" `
+            --stage-prefix "$stagePrefix" `
+            --out-dir dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -Recurse -Force $stagePrefix -ErrorAction SilentlyContinue
+
+      - name: Upload Windows archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wazig-x86_64-windows
+          path: dist/wazig-x86_64-windows-*.zip
+          retention-days: 7
           if-no-files-found: error

@@ -1,6 +1,6 @@
 # Releasing wazig
 
-`wazig`, `wazigc`, and `wazigl` are released together in `wazig-dev/wazig` under one tag, built from one commit. The version, such as `v1.0.0-beta.1`, is wazig's own. The Zig version it is based on is `zig_version` in `build.zig`.
+`wazig`, `wazigb`, and `wazigi` are released together in `wazig-dev/wazig` under one tag, built from one commit. The version, such as `v1.0.0-beta.2`, is wazig's own. The Zig version it is based on is `zig_version` in `build.zig`.
 
 ## Build a candidate
 
@@ -9,10 +9,10 @@
 3. Run the staging workflow on that tag:
 
    ```sh
-   gh workflow run stage-wazig-release.yml --repo wazig-dev/wazig --ref v1.0.0-beta.1
+   gh workflow run stage-wazig-release.yml --repo wazig-dev/wazig --ref v1.0.0-beta.2
    ```
 
-It builds `wazig`, `wazigc`, and `wazigl`, then runs the finished archives on every host in the [installation table](installation.md). If everything passes, it uploads a `release-candidate-<version>` artifact and attests its files. It cannot create or change a GitHub Release.
+It builds `wazig`, `wazigb`, and `wazigi`, then runs the finished archives on every host in the [installation table](installation.md). If everything passes, it uploads a `release-candidate-<version>` artifact and attests its files. It cannot create or change a GitHub Release.
 
 Pull requests that change the pipeline run the same jobs with a `0.0.0-ci.N` version and no attestation.
 
@@ -21,30 +21,30 @@ Pull requests that change the pipeline run the same jobs with a `0.0.0-ci.N` ver
 1. Download the artifact and check it. `SOURCE.txt` must name the commit the tag points to.
 
    ```sh
-   gh run download <run-id> --repo wazig-dev/wazig --name release-candidate-1.0.0-beta.1 --dir candidate
+   gh run download <run-id> --repo wazig-dev/wazig --name release-candidate-1.0.0-beta.2 --dir candidate
    cd candidate
    sha256sum --check SHA256SUMS
    cat SOURCE.txt
-   gh attestation verify wazig.tar.zst --repo wazig-dev/wazig
+   gh attestation verify wazigi.tar.zst --repo wazig-dev/wazig
    ```
 
 2. Create a draft release with all 11 files. Do not use `--prerelease`, even for a beta: `ghr install` without a version only finds the latest normal release.
 
    ```sh
-   gh release create v1.0.0-beta.1 --repo wazig-dev/wazig --verify-tag --draft --title "wazig v1.0.0-beta.1" --notes-file notes.md *
+   gh release create v1.0.0-beta.2 --repo wazig-dev/wazig --verify-tag --draft --title "wazig v1.0.0-beta.2" --notes-file notes.md *
    ```
 
 3. Check the draft, then publish it.
-4. Install all three next to each other with the commands from the release notes, and run `version` on each. `ghr` cannot see a draft, so this is the first chance to test them.
+4. Install all three next to each other with the commands from the release notes, and run `version` and `env` on each. `version` prints the Zig version, and `env` has the wazig version as `wazig_version`. `ghr` cannot see a draft, so this is the first chance to test them.
 
 Release notes list the highlights, the tested hosts and Wasmtime version, the known limitations, and what is experimental.
 
-With `ghr` v0.11.0 or later, each compiler is installed by name. `ghr` picks the archive for the computer and installs them side by side:
+With `ghr` v0.11.1 or later, each compiler is installed by name. `ghr` picks the archive for the computer and installs them side by side:
 
 ```sh
-ghr install wazig-dev/wazig@v1.0.0-beta.1
-ghr install wazig-dev/wazig/wazigc@v1.0.0-beta.1
-ghr install wazig-dev/wazig/wazigl@v1.0.0-beta.1
+ghr install wazig-dev/wazig@v1.0.0-beta.2
+ghr install wazig-dev/wazig/wazigb@v1.0.0-beta.2
+ghr install wazig-dev/wazig/wazigi@v1.0.0-beta.2
 ```
 
 Never replace a published file. Fix problems in a new beta, release candidate, or patch release.

@@ -450,7 +450,8 @@ fn mainArgs(
         },
         .version => {
             dev.check(.version_command);
-            try Io.File.stdout().writeStreamingAll(io, build_options.version ++ "\n");
+            // Tools parse this as the version of Zig. `env` also has the version of wazig.
+            try Io.File.stdout().writeStreamingAll(io, build_options.zig_version ++ "\n");
             return;
         },
         .env => {
@@ -3103,9 +3104,9 @@ fn buildOutputType(
                 } else if (mem.eql(u8, arg, "-V")) {
                     warn("ignoring request for supported emulations: unimplemented", .{});
                 } else if (mem.eql(u8, arg, "-v")) {
-                    try Io.File.stdout().writeStreamingAll(io, "zig ld " ++ build_options.version ++ "\n");
+                    try Io.File.stdout().writeStreamingAll(io, "zig ld " ++ build_options.zig_version ++ "\n");
                 } else if (mem.eql(u8, arg, "--version")) {
-                    try Io.File.stdout().writeStreamingAll(io, "zig ld " ++ build_options.version ++ "\n");
+                    try Io.File.stdout().writeStreamingAll(io, "zig ld " ++ build_options.zig_version ++ "\n");
                     process.exit(0);
                 } else {
                     fatal("unsupported linker arg: {s}", .{arg});

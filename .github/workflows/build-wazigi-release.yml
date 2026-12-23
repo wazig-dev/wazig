@@ -1,0 +1,244 @@
+name: build-wazigi-release
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Compiler version to stamp and package
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  VERSION: ${{ inputs.version }}
+  ZIG_VERSION: "0.17.1"
+
+jobs:
+  build:
+    name: "Build wazigi"
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch pinned host Zig, ghr, and Wasmtime
+        run: |
+          set -euo pipefail
+          python3 scripts/fetch_release_input.py --out-dir "$RUNNER_TEMP/inputs" \
+            "zig-x86_64-linux-${ZIG_VERSION}.tar.xz" \
+            ghr-0.10.2-linux-x64.tar.gz \
+            wasmtime-v52.0.0-x86_64-linux.tar.xz
+          echo "HOST_ZIG=$RUNNER_TEMP/inputs/zig-x86_64-linux-${ZIG_VERSION}/zig" >> "$GITHUB_ENV"
+          for tool in ghr wasmtime; do
+            dirname "$(find "$RUNNER_TEMP/inputs" -type f -name "$tool" -perm -u+x)" >> "$GITHUB_PATH"
+          done
+
+      - name: Build stage3-host and wazigi.wasm
+        shell: bash
+        run: |
+          set -euxo pipefail
+          ZIG_LIB_DIR="$PWD/lib" "$HOST_ZIG" build \
+            --prefix "$RUNNER_TEMP/stage3-host" \
+            -Denable-llvm=false \
+            -Duse-llvm=true \
+            -Doptimize=ReleaseFast \
+            -Dno-langref \
+            -Dversion-string="${ZIG_VERSION}"
+
+          "$RUNNER_TEMP/stage3-host/bin/zig" build \
+            --prefix "$RUNNER_TEMP/stage3-wazigi" \
+            -Dtarget=wasm64-wasip3 \
+            -Dcpu=generic+simd128+relaxed_simd+tail_call+wide_arithmetic+extended_const \
+            -Denable-llvm=false \
+            -Duse-llvm=false \
+            -Doptimize=ReleaseFast \
+            -Dstrip \
+            -Dno-langref \
+            -Dversion-string="${VERSION}"
+
+      - name: Package .tar.zst bundle, write .tar.zst.ghr sidecar, and smoke-test with wasmtime
+        shell: bash
+        run: |
+          set -euxo pipefail
+          FLAVOR="wazigi"
+          rm -rf dist
+          python3 scripts/package_wazigi_bundle.py \
+            --flavor "$FLAVOR" \
+            --stage-prefix "$RUNNER_TEMP/stage3-${FLAVOR}" \
+            --out-dir dist
+          ls -lh "dist/${FLAVOR}.tar.zst" "dist/${FLAVOR}.tar.zst.ghr"
+
+          BUNDLE_DIR="$RUNNER_TEMP/extracted ${FLAVOR}/_unit"
+          SHIM_BIN_DIR="$RUNNER_TEMP/extracted ${FLAVOR}/bin"
+          SMOKE_DIR="$RUNNER_TEMP/smoke-${FLAVOR}"
+          rm -rf "$RUNNER_TEMP/extracted ${FLAVOR}" "$SMOKE_DIR"
+          mkdir -p "$BUNDLE_DIR" "$SHIM_BIN_DIR" "$SMOKE_DIR"
+          zstd -dc "dist/${FLAVOR}.tar.zst" | tar -C "$BUNDLE_DIR" -xf -
+
+          python3 - "$(command -v ghr)" "dist/${FLAVOR}.tar.zst.ghr" "$SHIM_BIN_DIR/${FLAVOR}" "${BUNDLE_DIR}/${FLAVOR}.wasm" <<'PY'
+          import pathlib, struct, sys
+          ghr_bin, sidecar_path, shim_out, target_wasm = sys.argv[1:5]
+          ghr_bytes = pathlib.Path(ghr_bin).read_bytes()
+          magic = b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+          pos = ghr_bytes.find(magic, 16)
+          if pos <= 0:
+              raise RuntimeError(f"Embedded ghr shim ELF not found in {ghr_bin}")
+          e_shoff, _, _, _, _, e_shentsize, e_shnum, _ = struct.unpack_from("<QIHHHHHH", ghr_bytes, pos + 40)
+          shim_path = pathlib.Path(shim_out)
+          shim_path.write_bytes(ghr_bytes[pos : pos + e_shoff + e_shentsize * e_shnum])
+          shim_path.chmod(0o755)
+          sidecar = pathlib.Path(sidecar_path).read_text(encoding="utf-8")
+          manifest = sidecar.replace(".version = 1,\n", f'.version = 1,\n    .targetWasm = "{target_wasm}",\n', 1)
+          pathlib.Path(f"{shim_out}.ghr").write_text(manifest, encoding="utf-8")
+          PY
+
+          (
+            cd "$SMOKE_DIR"
+            unset ZIG_LIB_DIR ZIG_GLOBAL_CACHE_DIR ZIG_LOCAL_CACHE_DIR
+
+            ACTUAL_VER="$("$SHIM_BIN_DIR/${FLAVOR}" version)"
+            echo "Reported version: ${ACTUAL_VER}"
+            test "${ACTUAL_VER}" = "${ZIG_VERSION}"
+            "$SHIM_BIN_DIR/${FLAVOR}" env | grep -Fq ".wazig_version = \"${VERSION}\""
+
+            cat > smoke.zig <<'EOF'
+          const std = @import("std");
+          extern "c" fn abs(x: c_int) c_int;
+          pub fn main() void {
+              std.debug.assert(abs(-42) == 42);
+              std.debug.print("smoke ok\n", .{});
+          }
+          test "bundled test_runner smoke" {
+              try std.testing.expectEqual(@as(c_int, 42), abs(-42));
+          }
+          EOF
+            "$SHIM_BIN_DIR/${FLAVOR}" build-exe \
+              smoke.zig \
+              -lc \
+              -target wasm32-wasi \
+              -fno-llvm \
+              -femit-bin=smoke.wasm
+            wasmtime run smoke.wasm
+
+            "$SHIM_BIN_DIR/${FLAVOR}" test \
+              smoke.zig \
+              --test-no-exec \
+              -lc \
+              -target wasm32-wasi \
+              -fno-llvm \
+              -femit-bin=smoke_test.wasm
+            wasmtime run smoke_test.wasm
+
+            cat > reactor.zig <<'EOF'
+          comptime {
+              asm (
+                  \\.globaltype custom_tls_slot, i32
+                  \\custom_tls_slot:
+              );
+          }
+          fn target() callconv(.c) i32 { return 42; }
+          fn inner() usize { return @intFromPtr(&target); }
+          export fn getFactoryThunk() callconv(.c) usize { return inner(); }
+          export fn setSlot(val: usize) void {
+              asm volatile (
+                  \\local.get %[val]
+                  \\global.set custom_tls_slot
+                  :
+                  : [val] "r" (val),
+              );
+          }
+          EOF
+            "$SHIM_BIN_DIR/${FLAVOR}" build-exe \
+              reactor.zig \
+              -fno-entry \
+              -rdynamic \
+              --import-table \
+              --export=__stack_pointer \
+              --export=__wasm_call_ctors \
+              -mexec-model=reactor \
+              -O ReleaseSmall \
+              -target wasm32-wasi \
+              -fno-llvm \
+              -femit-bin=reactor.wasm
+            python3 - <<'PY'
+          data = open("reactor.wasm", "rb").read()
+          assert b"__indirect_function_table" in data, "missing __indirect_function_table import"
+          assert b"__stack_pointer" in data, "missing __stack_pointer export"
+          assert b"__wasm_call_ctors" in data, "missing __wasm_call_ctors export"
+          assert b"\x00\x41\x01\x0b" in data or b"\x00\x41\x01\x0f\x0b" in data, "expected inlined getFactoryThunk body"
+          PY
+
+            cat > build.zig <<'EOF'
+          const std = @import("std");
+          pub fn build(b: *std.Build) void {
+              _ = b;
+          }
+          EOF
+            cat > deps.zig <<'EOF'
+          pub const packages = struct {};
+          pub const root_deps: []const struct { []const u8, []const u8 } = &.{};
+          EOF
+            "$SHIM_BIN_DIR/${FLAVOR}" build-exe \
+              --dep @build \
+              --dep @dependencies \
+              -Mroot=/lib/compiler/configurer.zig \
+              -M@build=build.zig \
+              -M@dependencies=deps.zig \
+              -target wasm32-wasi \
+              -fno-llvm \
+              -femit-bin=configurer.wasm
+
+            # Verify --zig-lib-dir precedence overrides /lib and fails on invalid override.
+            cp -r "${BUNDLE_DIR}/lib" custom-lib
+            "$SHIM_BIN_DIR/${FLAVOR}" build-exe \
+              smoke.zig \
+              --zig-lib-dir custom-lib \
+              -lc \
+              -target wasm32-wasi \
+              -fno-llvm \
+              -femit-bin=smoke_override.wasm
+            wasmtime run smoke_override.wasm
+            if "$SHIM_BIN_DIR/${FLAVOR}" build-exe \
+              smoke.zig \
+              --zig-lib-dir nonexistent-zig-lib \
+              -target wasm32-wasi \
+              -fno-llvm \
+              -femit-bin=smoke_bad.wasm; then
+              echo "ERROR: Expected invalid --zig-lib-dir override to fail" >&2
+              exit 1
+            fi
+
+            # Smoke test: translate-c in-process on a C header/source
+            cat > smoke.c <<'EOF'
+          #include <stdint.h>
+          int32_t smoke_add(int32_t a, int32_t b) {
+              return a + b;
+          }
+          EOF
+            "$SHIM_BIN_DIR/${FLAVOR}" translate-c \
+              -cflags -ffreestanding -- \
+              smoke.c > smoke_translated.zig
+            grep -q 'pub export fn smoke_add' smoke_translated.zig
+            "$SHIM_BIN_DIR/${FLAVOR}" translate-c \
+              -lc \
+              -target wasm32-wasi \
+              smoke.c > smoke_translated_libc.zig
+            grep -q 'pub export fn smoke_add' smoke_translated_libc.zig
+          )
+          rm -rf "$RUNNER_TEMP/extracted ${FLAVOR}" "$SMOKE_DIR"
+
+      - name: Run the packaged archive
+        run: python3 scripts/smoke_release.py dist/wazigi.tar.zst --flavor wazigi --version "$VERSION"
+
+      - name: Stage wazigi archives
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wazigi-release-assets
+          path: |
+            dist/wazigi.tar.zst
+            dist/wazigi.tar.zst.ghr
+          if-no-files-found: error

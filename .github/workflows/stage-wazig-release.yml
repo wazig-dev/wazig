@@ -9,11 +9,11 @@ on:
     paths:
       - .github/workflows/stage-wazig-release.yml
       - .github/workflows/build-wazig-release.yml
-      - .github/workflows/build-wazigc-release.yml
-      - .github/workflows/build-wazigl-release.yml
+      - .github/workflows/build-wazigb-release.yml
+      - .github/workflows/build-wazigi-release.yml
       - scripts/fetch_release_input.py
       - scripts/package_native_bundle.py
-      - scripts/package_wazig_bundle.py
+      - scripts/package_wazigi_bundle.py
       - scripts/smoke_release.py
 
 permissions:
@@ -64,33 +64,33 @@ jobs:
     with:
       version: ${{ needs.candidate.outputs.version }}
 
-  wazigc:
+  wazigb:
     needs: candidate
-    uses: ./.github/workflows/build-wazigc-release.yml
+    uses: ./.github/workflows/build-wazigb-release.yml
     with:
       version: ${{ needs.candidate.outputs.version }}
 
-  wazigl:
+  wazigi:
     needs: candidate
-    uses: ./.github/workflows/build-wazigl-release.yml
+    uses: ./.github/workflows/build-wazigi-release.yml
     with:
       version: ${{ needs.candidate.outputs.version }}
 
   smoke:
     name: Smoke ${{ matrix.flavor }} on ${{ matrix.target }}
-    needs: [candidate, wazigc, wazigl]
+    needs: [candidate, wazig, wazigb]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { flavor: wazigc, target: x86_64-linux, runner: ubuntu-24.04, artifact: wazigc-release-assets }
-          - { flavor: wazigc, target: aarch64-linux, runner: ubuntu-24.04-arm, artifact: wazigc-release-assets }
-          - { flavor: wazigl, target: x86_64-linux, runner: ubuntu-24.04, artifact: wazigl-linux }
-          - { flavor: wazigl, target: aarch64-linux, runner: ubuntu-24.04-arm, artifact: wazigl-linux }
-          - { flavor: wazigl, target: aarch64-macos, runner: macos-15, artifact: wazigl-aarch64-macos }
-          - { flavor: wazigl, target: x86_64-macos, runner: macos-15-intel, artifact: wazigl-x86_64-macos }
-          - { flavor: wazigl, target: x86_64-windows, runner: windows-2025, artifact: wazigl-x86_64-windows }
+          - { flavor: wazig, target: x86_64-linux, runner: ubuntu-24.04, artifact: wazig-linux }
+          - { flavor: wazig, target: aarch64-linux, runner: ubuntu-24.04-arm, artifact: wazig-linux }
+          - { flavor: wazig, target: aarch64-macos, runner: macos-15, artifact: wazig-aarch64-macos }
+          - { flavor: wazig, target: x86_64-macos, runner: macos-15-intel, artifact: wazig-x86_64-macos }
+          - { flavor: wazig, target: x86_64-windows, runner: windows-2025, artifact: wazig-x86_64-windows }
+          - { flavor: wazigb, target: x86_64-linux, runner: ubuntu-24.04, artifact: wazigb-release-assets }
+          - { flavor: wazigb, target: aarch64-linux, runner: ubuntu-24.04-arm, artifact: wazigb-release-assets }
     defaults:
       run:
         shell: bash
@@ -123,7 +123,7 @@ jobs:
             --flavor "$FLAVOR" --version "$VERSION"
 
   stage:
-    needs: [candidate, wazig, wazigc, wazigl, smoke]
+    needs: [candidate, wazig, wazigb, wazigi, smoke]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -140,15 +140,15 @@ jobs:
         run: |
           set -euo pipefail
           expected=(
-            wazig.tar.zst
-            wazig.tar.zst.ghr
-            "wazigc-aarch64-linux-${VERSION}.tar.zst"
-            "wazigc-x86_64-linux-${VERSION}.tar.zst"
-            "wazigl-aarch64-linux-${VERSION}.tar.zst"
-            "wazigl-aarch64-macos-${VERSION}.tar.zst"
-            "wazigl-x86_64-linux-${VERSION}.tar.zst"
-            "wazigl-x86_64-macos-${VERSION}.tar.zst"
-            "wazigl-x86_64-windows-${VERSION}.zip"
+            "wazig-aarch64-linux-${VERSION}.tar.zst"
+            "wazig-aarch64-macos-${VERSION}.tar.zst"
+            "wazig-x86_64-linux-${VERSION}.tar.zst"
+            "wazig-x86_64-macos-${VERSION}.tar.zst"
+            "wazig-x86_64-windows-${VERSION}.zip"
+            "wazigb-aarch64-linux-${VERSION}.tar.zst"
+            "wazigb-x86_64-linux-${VERSION}.tar.zst"
+            wazigi.tar.zst
+            wazigi.tar.zst.ghr
           )
           export LC_ALL=C
           shopt -s dotglob nullglob

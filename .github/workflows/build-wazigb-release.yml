@@ -1,4 +1,4 @@
-name: build-wazigc-release
+name: build-wazigb-release
 
 on:
   workflow_call:
@@ -17,7 +17,7 @@ env:
 
 jobs:
   build:
-    name: "Build wazigc"
+    name: "Build wazigb"
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -45,7 +45,7 @@ jobs:
           echo "HOST_ARCH=${HOST_ARCH}" >> "$GITHUB_ENV"
           echo "HOST_ZIG=$RUNNER_TEMP/zig-${HOST_ARCH}-linux-${ZIG_VERSION}/zig" >> "$GITHUB_ENV"
 
-      - name: Build stage3-host and Linux wazigc bundles (native backend, without LLVM)
+      - name: Build stage3-host and Linux wazigb bundles (native backend, without LLVM)
         shell: bash
         run: |
           set -euxo pipefail
@@ -73,7 +73,7 @@ jobs:
               -Dversion-string="${VERSION_STRING}"
           done
 
-      - name: Package .tar.zst bundles and smoke-test native wazigc
+      - name: Package .tar.zst bundles and smoke-test native wazigb
         shell: bash
         run: |
           set -euxo pipefail
@@ -82,13 +82,13 @@ jobs:
 
           for TARGET in x86_64-linux aarch64-linux; do
             python3 scripts/package_native_bundle.py \
-              --flavor wazigc \
+              --flavor wazigb \
               --target "${TARGET}" \
               --version "${VERSION_STRING}" \
               --stage-prefix "$RUNNER_TEMP/stage3-${TARGET}" \
               --out-dir dist
           done
-          ls -lh "dist/wazigc-x86_64-linux-${VERSION_STRING}.tar.zst" "dist/wazigc-aarch64-linux-${VERSION_STRING}.tar.zst"
+          ls -lh "dist/wazigb-x86_64-linux-${VERSION_STRING}.tar.zst" "dist/wazigb-aarch64-linux-${VERSION_STRING}.tar.zst"
 
           NATIVE_TARGET="${HOST_ARCH}-linux"
           if [ "${HOST_ARCH}" = "x86_64" ]; then
@@ -97,13 +97,13 @@ jobs:
             CROSS_TARGET="x86_64-linux"
           fi
 
-          EXTRACT_DIR="$RUNNER_TEMP/extracted wazigc"
-          SMOKE_DIR="$RUNNER_TEMP/smoke-wazigc"
+          EXTRACT_DIR="$RUNNER_TEMP/extracted wazigb"
+          SMOKE_DIR="$RUNNER_TEMP/smoke-wazigb"
           rm -rf "$EXTRACT_DIR" "$SMOKE_DIR"
           mkdir -p "$EXTRACT_DIR" "$SMOKE_DIR"
 
-          zstd -dc "dist/wazigc-${NATIVE_TARGET}-${VERSION_STRING}.tar.zst" | tar -C "$EXTRACT_DIR" -xf -
-          WAZIGC_BIN="$EXTRACT_DIR/wazigc-${NATIVE_TARGET}-${VERSION_STRING}/wazigc"
+          zstd -dc "dist/wazigb-${NATIVE_TARGET}-${VERSION_STRING}.tar.zst" | tar -C "$EXTRACT_DIR" -xf -
+          WAZIGB_BIN="$EXTRACT_DIR/wazigb-${NATIVE_TARGET}-${VERSION_STRING}/wazigb"
 
           (
             cd "$SMOKE_DIR"
@@ -111,18 +111,19 @@ jobs:
             export ZIG_GLOBAL_CACHE_DIR="$SMOKE_DIR/global-cache"
             export ZIG_LOCAL_CACHE_DIR="$SMOKE_DIR/local-cache"
 
-            ACTUAL_VER="$("$WAZIGC_BIN" version)"
+            ACTUAL_VER="$("$WAZIGB_BIN" version)"
             echo "Reported version: ${ACTUAL_VER}"
-            test "${ACTUAL_VER}" = "${VERSION_STRING}"
+            test "${ACTUAL_VER}" = "${ZIG_VERSION}"
 
-            ENV_OUT="$("$WAZIGC_BIN" env)"
-            printf '%s\n' "$ENV_OUT" | grep -Fq "/wazigc-${NATIVE_TARGET}-${VERSION_STRING}/lib"
+            ENV_OUT="$("$WAZIGB_BIN" env)"
+            printf '%s\n' "$ENV_OUT" | grep -Fq ".wazig_version = \"${VERSION_STRING}\""
+            printf '%s\n' "$ENV_OUT" | grep -Fq "/wazigb-${NATIVE_TARGET}-${VERSION_STRING}/lib"
 
             cat > helper.c <<'EOF'
           #include <stdint.h>
           int32_t c_abs(int32_t x) { return x < 0 ? -x : x; }
           EOF
-            "$WAZIGC_BIN" translate-c \
+            "$WAZIGB_BIN" translate-c \
               -cflags -ffreestanding -- \
               helper.c > helper_translated.zig
             grep -q 'pub export fn c_abs' helper_translated.zig
@@ -132,23 +133,23 @@ jobs:
           const c = @import("helper_translated.zig");
           pub fn main() void {
               std.debug.assert(c.c_abs(-42) == 42);
-              std.debug.print("wazigc native smoke ok\n", .{});
+              std.debug.print("wazigb native smoke ok\n", .{});
           }
-          test "wazigc bundled test_runner smoke" {
+          test "wazigb bundled test_runner smoke" {
               try std.testing.expectEqual(@as(i32, 42), c.c_abs(-42));
           }
           EOF
-            "$WAZIGC_BIN" build-exe \
+            "$WAZIGB_BIN" build-exe \
               smoke.zig \
               -target "${NATIVE_TARGET}" \
               -femit-bin=smoke
-            ./smoke 2>&1 | grep -Fxq "wazigc native smoke ok"
+            ./smoke 2>&1 | grep -Fxq "wazigb native smoke ok"
 
-            "$WAZIGC_BIN" test \
+            "$WAZIGB_BIN" test \
               smoke.zig \
               -target "${NATIVE_TARGET}"
 
-            # Verify `wazigc build` child invocations (Maker + configurer) work when binary is named `wazigc`.
+            # Verify `wazigb build` child invocations (Maker + configurer) work when binary is named `wazigb`.
             mkdir -p proj/src
             cat > proj/build.zig <<'EOF'
           const std = @import("std");
@@ -169,17 +170,17 @@ jobs:
             cat > proj/src/main.zig <<'EOF'
           const std = @import("std");
           pub fn main() void {
-              std.debug.print("wazigc build ok\n", .{});
+              std.debug.print("wazigb build ok\n", .{});
           }
           EOF
             (
               cd proj
-              "$WAZIGC_BIN" build
-              ./zig-out/bin/hello 2>&1 | grep -Fxq "wazigc build ok"
+              "$WAZIGB_BIN" build
+              ./zig-out/bin/hello 2>&1 | grep -Fxq "wazigb build ok"
             )
 
             # Verify cross-compilation to the sibling Linux architecture and to WASI (-lc).
-            "$WAZIGC_BIN" build-exe \
+            "$WAZIGB_BIN" build-exe \
               smoke.zig \
               -target "${CROSS_TARGET}" \
               -femit-bin=smoke_cross
@@ -200,7 +201,7 @@ jobs:
               std.debug.assert(abs(-42) == 42);
           }
           EOF
-            "$WAZIGC_BIN" build-exe \
+            "$WAZIGB_BIN" build-exe \
               smoke_wasi.zig \
               -lc \
               -target wasm32-wasi \
@@ -211,9 +212,9 @@ jobs:
           )
           rm -rf "$EXTRACT_DIR" "$SMOKE_DIR"
 
-      - name: Stage wazigc archives
+      - name: Stage wazigb archives
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: wazigc-release-assets
-          path: dist/wazigc-*.tar.zst
+          name: wazigb-release-assets
+          path: dist/wazigb-*.tar.zst
           if-no-files-found: error

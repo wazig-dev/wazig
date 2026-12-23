@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a packaged wazig, wazigc, or wazigl release archive on this host, exactly as shipped."""
+"""Run a packaged wazig, wazigb, or wazigi release archive on this host, exactly as shipped."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 log = logging.getLogger(__name__)
 
 ZIG_VERSION = "0.17.1"
-FLAVORS = ("wazig", "wazigc", "wazigl")
+FLAVORS = ("wazig", "wazigb", "wazigi")
 WASI_TARGETS = ("wasm32-wasi", "wasm32-wasip2", "wasm32-wasip3")
 P3_RUN_FLAGS = [
     "-W",
@@ -131,7 +131,7 @@ def sidecar_command(sidecar: Path, bundle: Path) -> list[str]:
     if runtime is None or args is None:
         raise ValueError(f"Unrecognized sidecar: {sidecar}")
     expanded = [arg.replace("${GHR_TOOL_DIR}", str(bundle)) for arg in re.findall(r'"([^"]*)"', args[1])]
-    return [runtime[1], *expanded, str(bundle / "wazig.wasm")]
+    return [runtime[1], *expanded, str(bundle / "wazigi.wasm")]
 
 
 class Smoke:
@@ -158,9 +158,11 @@ class Smoke:
 
     def identity(self) -> None:
         actual = self.run([*self.compiler, "version"]).strip()
-        if actual != self.version:
-            raise RuntimeError(f"Expected version {self.version!r}, got {actual!r}")
-        self.expect(self.run([*self.compiler, "env"]), f'.zig_version = "{ZIG_VERSION}"')
+        if actual != ZIG_VERSION:
+            raise RuntimeError(f"Expected version {ZIG_VERSION!r}, got {actual!r}")
+        env = self.run([*self.compiler, "env"])
+        self.expect(env, f'.version = "{ZIG_VERSION}"')
+        self.expect(env, f'.wazig_version = "{self.version}"')
         source = HELLO_ZIG.replace("@ZIG_VERSION@", ZIG_VERSION).replace("@VERSION@", self.version)
         (self.work / "hello.zig").write_text(source, encoding="utf-8")
 
@@ -184,7 +186,7 @@ class Smoke:
         self.expect(manifest, f'.minimum_zig_version = "{ZIG_VERSION}"')
         self.expect(self.run([*self.compiler, "build", "run"], cwd=project), "codebase")
         # The self-hosted arm64 backend uses a test runner that `build` cannot talk to.
-        if not (self.flavor == "wazigc" and platform.machine() == "aarch64"):
+        if not (self.flavor == "wazigb" and platform.machine() == "aarch64"):
             self.run([*self.compiler, "build", "test"], cwd=project)
 
     def static_libc(self) -> None:
@@ -248,7 +250,7 @@ def main(argv: list[str] | None = None) -> None:
         work = root / "work"
         work.mkdir()
         extract(archive, root / "bundle")
-        if args.flavor == "wazig":
+        if args.flavor == "wazigi":
             bundle = root / "bundle"
             compiler = sidecar_command(Path(f"{archive}.ghr"), bundle)
         else:
@@ -260,11 +262,11 @@ def main(argv: list[str] | None = None) -> None:
 
         smoke = Smoke(args.flavor, compiler, work, args.version)
         smoke.identity()
-        if args.flavor != "wazig":
+        if args.flavor != "wazigi":
             smoke.native()
         elif sys.platform == "linux":
             smoke.linux_executable()
-        if args.flavor == "wazigl":
+        if args.flavor == "wazig":
             smoke.mixed_languages(wasmtime)
             if sys.platform == "linux":
                 smoke.static_libc()

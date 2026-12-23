@@ -9,12 +9,12 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import package_wazig_bundle
+import package_wazigi_bundle
 
 
-class PackageWazigBundleTests(unittest.TestCase):
+class PackageWazigiBundleTests(unittest.TestCase):
     def make_fake_stage_prefix(self, root: Path) -> Path:
-        prefix = root / "stage3-wazig"
+        prefix = root / "stage3-wazigi"
         (prefix / "bin").mkdir(parents=True)
         (prefix / "bin" / "zig.wasm").write_bytes(b"\x00asm\x01\x00\x00\x00fake-wasm-binary")
 
@@ -43,7 +43,7 @@ class PackageWazigBundleTests(unittest.TestCase):
         (lib_zig / "libcxx" / "include").mkdir(parents=True)
         (lib_zig / "libcxx" / "include" / "vector").write_text("/* cxx */\n", encoding="utf-8")
 
-        for rel_file in package_wazig_bundle.REQUIRED_LIB_FILES:
+        for rel_file in package_wazigi_bundle.REQUIRED_LIB_FILES:
             (lib_zig / rel_file).write_text(f"// {rel_file}\n", encoding="utf-8")
 
         inc = lib_zig / "include"
@@ -63,12 +63,12 @@ class PackageWazigBundleTests(unittest.TestCase):
             prefix = self.make_fake_stage_prefix(root)
             out_dir = root / "dist"
 
-            archive_path, sidecar_path = package_wazig_bundle.package_bundle("wazig", prefix, out_dir)
-            self.assertEqual(archive_path, out_dir / "wazig.tar.zst")
-            self.assertEqual(sidecar_path, out_dir / "wazig.tar.zst.ghr")
+            archive_path, sidecar_path = package_wazigi_bundle.package_bundle("wazigi", prefix, out_dir)
+            self.assertEqual(archive_path, out_dir / "wazigi.tar.zst")
+            self.assertEqual(sidecar_path, out_dir / "wazigi.tar.zst.ghr")
 
-            members = package_wazig_bundle.verify_bundle(archive_path, sidecar_path, "wazig")
-            self.assertIn("wazig.wasm", members)
+            members = package_wazigi_bundle.verify_bundle(archive_path, sidecar_path, "wazigi")
+            self.assertIn("wazigi.wasm", members)
             self.assertLessEqual({"LICENSE", "LICENSE-APACHE", "LICENSE-MUSL", "NOTICE"}, set(members))
             self.assertIn("lib/std/std.zig", members)
             self.assertIn("lib/include/wasm_simd128.h", members)
@@ -86,7 +86,7 @@ class PackageWazigBundleTests(unittest.TestCase):
             out_dir = root / "dist"
 
             with self.assertRaises(FileNotFoundError):
-                package_wazig_bundle.package_bundle("wazig", prefix, out_dir)
+                package_wazigi_bundle.package_bundle("wazigi", prefix, out_dir)
 
     def test_rejects_excluded_testdata_extension_in_staged_lib(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -96,7 +96,7 @@ class PackageWazigBundleTests(unittest.TestCase):
             out_dir = root / "dist"
 
             with self.assertRaises(ValueError):
-                package_wazig_bundle.package_bundle("wazig", prefix, out_dir)
+                package_wazigi_bundle.package_bundle("wazigi", prefix, out_dir)
 
     def test_rejects_stale_minisig_in_out_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -104,17 +104,17 @@ class PackageWazigBundleTests(unittest.TestCase):
             prefix = self.make_fake_stage_prefix(root)
             out_dir = root / "dist"
             out_dir.mkdir(parents=True)
-            (out_dir / "wazig.wasm.minisig").write_text("untrusted comment\n", encoding="utf-8")
+            (out_dir / "wazigi.wasm.minisig").write_text("untrusted comment\n", encoding="utf-8")
 
             with self.assertRaises(ValueError):
-                package_wazig_bundle.package_bundle("wazig", prefix, out_dir)
+                package_wazigi_bundle.package_bundle("wazigi", prefix, out_dir)
 
-    def test_rejects_retired_wazigl_flavor(self) -> None:
+    def test_rejects_native_flavor(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             prefix = self.make_fake_stage_prefix(root)
             with self.assertRaisesRegex(ValueError, "Unsupported WASI flavor"):
-                package_wazig_bundle.package_bundle("wazigl", prefix, root / "dist")
+                package_wazigi_bundle.package_bundle("wazig", prefix, root / "dist")
 
     def test_ghr_shim_expands_tool_dir_with_spaces(self) -> None:
         ghr_bin = shutil.which("ghr") or "/home/g/.local/bin/ghr"
@@ -132,8 +132,8 @@ class PackageWazigBundleTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            bundle_dir = root / "extracted wazig" / "_unit"
-            shim_bin_dir = root / "extracted wazig" / "bin"
+            bundle_dir = root / "extracted wazigi" / "_unit"
+            shim_bin_dir = root / "extracted wazigi" / "bin"
             fake_rt_dir = root / "fake-rt"
             (bundle_dir / "lib").mkdir(parents=True)
             shim_bin_dir.mkdir(parents=True)
@@ -143,20 +143,20 @@ class PackageWazigBundleTests(unittest.TestCase):
             fake_wasmtime.write_text('#!/bin/sh\nfor a in "$@"; do printf "%s\\n" "$a"; done\n', encoding="utf-8")
             fake_wasmtime.chmod(0o755)
 
-            shim_exe = shim_bin_dir / "wazig"
+            shim_exe = shim_bin_dir / "wazigi"
             shim_exe.write_bytes(shim_bytes)
             shim_exe.chmod(0o755)
 
-            target_wasm = bundle_dir / "wazig.wasm"
+            target_wasm = bundle_dir / "wazigi.wasm"
             target_wasm.write_bytes(b"\x00asm\x01\x00\x00\x00")
 
-            manifest_text = package_wazig_bundle.GHR_MANIFEST_CONTENT.replace(
+            manifest_text = package_wazigi_bundle.GHR_MANIFEST_CONTENT.replace(
                 ".version = 1,\n",
                 f'.version = 1,\n    .targetWasm = "{target_wasm}",\n',
                 1,
             )
             self.assertIn('"--dir=${GHR_TOOL_DIR}/lib::/lib"', manifest_text)
-            (shim_bin_dir / "wazig.ghr").write_text(manifest_text, encoding="utf-8")
+            (shim_bin_dir / "wazigi.ghr").write_text(manifest_text, encoding="utf-8")
 
             env = os.environ.copy()
             env["PATH"] = f"{fake_rt_dir}:" + env.get("PATH", "")

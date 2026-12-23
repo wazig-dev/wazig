@@ -29,8 +29,8 @@ pub fn cmdEnv(
     try root.field("lib_dir", zig_lib_dir, .{});
     try root.field("std_dir", zig_std_dir, .{});
     try root.field("global_cache_dir", global_cache_dir, .{});
-    try root.field("version", build_options.version, .{});
-    try root.field("zig_version", build_options.zig_version, .{});
+    try root.field("version", build_options.zig_version, .{});
+    try root.field("wazig_version", build_options.version, .{});
     try root.field("target", triple, .{});
     var env = try root.beginStructField("env", .{});
     inline for (@typeInfo(EnvVar).@"enum".field_names) |field_name| {
