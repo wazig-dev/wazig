@@ -141,12 +141,12 @@ fn isInlineScalarValType(vt: ctypes.ValType) bool {
 }
 
 /// Whether a top-level world func (`named_func`) signature is liftable
-/// by `buildComponent`'s fast path: every param and result is an inline
+/// by `buildComponent`'s fast path and by `adapter.splice`: every param and result is an inline
 /// scalar primitive and the param count stays within the canonical flat
 /// limit (so nothing spills to memory). Non-simple sigs are rejected
 /// (rather than emitted verbatim, which would dangle a `type_idx` into
 /// the wrong type space — an invalid component).
-fn topLevelFuncSigIsSimple(sig: ctypes.FuncType) bool {
+pub fn topLevelFuncSigIsSimple(sig: ctypes.FuncType) bool {
     if (sig.params.len > wabt.component.adapter.abi.MAX_FLAT_PARAMS) return false;
     for (sig.params) |p| if (!isInlineScalarValType(p.type)) return false;
     switch (sig.results) {
@@ -2640,7 +2640,7 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
         try order.append(ar, .{ .kind = .@"export", .start = 0, .count = @intCast(exports.items.len) });
     }
 
-    const comp: ctypes.Component = .{
+    var comp: ctypes.Component = .{
         .core_modules = core_modules,
         .core_instances = try core_instances.toOwnedSlice(ar),
         .core_types = &.{},
@@ -2653,7 +2653,55 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
         .exports = try exports.toOwnedSlice(ar),
         .section_order = try order.toOwnedSlice(ar),
     };
+    if (coreExportsFunc(stripped_core, "_initialize") catch false) try appendInitialize(ar, &comp, main_core_inst_idx);
     return writer.encode(alloc, &comp);
+}
+
+/// `(module (import "" "" (func)) (start 0))`
+const initialize_module = "\x00asm\x01\x00\x00\x00" ++
+    "\x01\x04\x01\x60\x00\x00" ++
+    "\x02\x05\x01\x00\x00\x00\x00" ++
+    "\x08\x01\x00";
+
+/// Run the main module's `_initialize`, which calls the constructors of C and C++ code, as the last
+/// step of instantiating `comp`. The main module's own start function would be too early, because its
+/// imports are not wired up yet. This is also what `wit-component` does.
+pub fn appendInitialize(ar: std.mem.Allocator, comp: *ctypes.Component, main_core_inst_idx: u32) !void {
+    var core_func_count: u32 = 0;
+    for (comp.canons) |canon| {
+        if (canon != .lift) core_func_count += 1;
+    }
+    for (comp.aliases) |alias| switch (alias) {
+        .instance_export => |ie| {
+            if (ie.sort == .core and ie.sort.core == .func) core_func_count += 1;
+        },
+        else => {},
+    };
+    const module_idx: u32 = @intCast(comp.core_modules.len);
+    const alias_idx: u32 = @intCast(comp.aliases.len);
+    const bundle_idx: u32 = @intCast(comp.core_instances.len);
+
+    comp.core_modules = try std.mem.concat(ar, ctypes.CoreModule, &.{
+        comp.core_modules, &.{.{ .data = initialize_module }},
+    });
+    comp.aliases = try std.mem.concat(ar, ctypes.Alias, &.{ comp.aliases, &.{.{ .instance_export = .{
+        .sort = .{ .core = .func },
+        .instance_idx = main_core_inst_idx,
+        .name = "_initialize",
+    } }} });
+    const bundle = try ar.dupe(ctypes.CoreInlineExport, &.{
+        .{ .name = "", .sort_idx = .{ .sort = .func, .idx = core_func_count } },
+    });
+    const args = try ar.dupe(ctypes.CoreInstantiateArg, &.{.{ .name = "", .instance_idx = bundle_idx }});
+    comp.core_instances = try std.mem.concat(ar, ctypes.CoreInstanceExpr, &.{ comp.core_instances, &.{
+        .{ .exports = bundle },
+        .{ .instantiate = .{ .module_idx = module_idx, .args = args } },
+    } });
+    comp.section_order = try std.mem.concat(ar, ctypes.SectionEntry, &.{ comp.section_order.?, &.{
+        .{ .kind = .core_module, .start = module_idx, .count = 1 },
+        .{ .kind = .alias, .start = alias_idx, .count = 1 },
+        .{ .kind = .core_instance, .start = bundle_idx, .count = 2 },
+    } });
 }
 
 /// Shim/fixup path of `buildComponent`: emitted when at least one
@@ -4890,7 +4938,7 @@ fn buildComponentShimFixup(
         try order.append(ar, .{ .kind = .@"export", .start = 0, .count = @intCast(exports.items.len) });
     }
 
-    const comp: ctypes.Component = .{
+    var comp: ctypes.Component = .{
         .core_modules = core_modules,
         .core_instances = try core_instances.toOwnedSlice(ar),
         .core_types = try shim_core_types.toOwnedSlice(ar),
@@ -4903,6 +4951,7 @@ fn buildComponentShimFixup(
         .exports = try exports.toOwnedSlice(ar),
         .section_order = try order.toOwnedSlice(ar),
     };
+    if (coreExportsFunc(stripped_core, "_initialize") catch false) try appendInitialize(ar, &comp, main_core_inst_idx);
     return writer.encode(alloc, &comp);
 }
 
@@ -6310,6 +6359,19 @@ test "builtin_adapter: command exports poll_oneoff with the canonical preview1 s
     for (sig.params) |p| try testing.expectEqual(wabt.types.ValType.i32, p);
     try testing.expectEqual(@as(usize, 1), sig.results.len);
     try testing.expectEqual(wabt.types.ValType.i32, sig.results[0]);
+}
+
+test "builtin_adapter: reactor imports the embed's cabi_realloc, and no _start" {
+    var owned = try core_imports.extract(testing.allocator, builtin_adapter.wasi_preview1_reactor_wasm);
+    defer owned.deinit();
+    // Without an allocator, nearly every preview1 call traps.
+    var imports_realloc = false;
+    for (owned.interface.imports) |im| {
+        if (!std.mem.eql(u8, im.module_name, "__main_module__")) continue;
+        try testing.expectEqualStrings("cabi_realloc", im.field_name);
+        imports_realloc = true;
+    }
+    try testing.expect(imports_realloc);
 }
 
 test "builtin_adapter: reactor exports poll_oneoff with the canonical preview1 signature (#208)" {

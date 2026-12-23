@@ -13,6 +13,11 @@ This document catalogs the compiler, linker, standard library, and C library (`l
   | WebAssembly, runs in Wasmtime | `wazig` | `wazigi` |
 
 - **Versions:** `wazig version` prints the Zig version, 0.17.1, because other tools read it to decide what the compiler supports. In `wazig env`, `version` is the Zig version and `wazig_version` is the wazig version.
+- **Custom WIT components:** a `wasm32-wasip2` or `wasm32-wasip3` reactor built with `-fwit-path` links with the default linker, without extra flags. These mistakes and bugs no longer produce a component that is wrong or does not load:
+  - If the program does not define a function that the WIT world exports, the build fails and names it.
+  - With libc, functions that the world exports directly are no longer left out.
+  - With libc, C and C++ constructors run.
+  - On Preview 2 with libc, calls such as `getenv`, `time`, and `printf` work. They trapped.
 
 The rest of this document uses the names from the release it describes.
 

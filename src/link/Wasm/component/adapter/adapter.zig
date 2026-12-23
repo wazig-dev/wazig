@@ -41,6 +41,7 @@ const fixup = @import("fixup.zig");
 const abi = @import("abi.zig");
 const gc = @import("gc.zig");
 const world_gc = @import("world_gc.zig");
+const build_component = @import("../build_component.zig");
 const metadata_decode = @import("../wit/metadata_decode.zig");
 const lift_types = @import("../wit/lift_types.zig");
 const type_walk = @import("../type_walk.zig");
@@ -2070,6 +2071,16 @@ fn assemble(in: Inputs) ![]u8 {
     // into a component instance, emit one `(export "<iface>"
     // instance N)` per interface.
     if (in.shape == .command) {
+        // Only `wasi:cli/run` is lifted here, so fail instead of dropping the world's other exports.
+        if (in.embed_metadata) |decoded| {
+            for (decoded.externs) |ext| {
+                if (ext.is_export and !std.mem.startsWith(u8, ext.qualified_name, "wasi:cli/run")) {
+                    return error.UnsupportedAdapterShape;
+                }
+            }
+            for (decoded.func_externs) |func| if (func.is_export) return error.UnsupportedAdapterShape;
+        }
+
         const run_ie = try findRunInstanceExport(in.hoisted, a);
         if (in.adapter_iface.findExport(run_ie.core_export_name) == null) {
             return error.AdapterMissingRunExport;
@@ -2117,6 +2128,10 @@ fn assemble(in: Inputs) ![]u8 {
         // tracked in #127).
         var any_export = false;
         for (decoded.externs) |ext| if (ext.is_export) {
+            any_export = true;
+            break;
+        };
+        for (decoded.func_externs) |func| if (func.is_export) {
             any_export = true;
             break;
         };
@@ -2253,10 +2268,35 @@ fn assemble(in: Inputs) ![]u8 {
                 .sort_idx = .{ .sort = .instance, .idx = iface_inst_idx },
             });
         }
+
+        // Funcs that the world exports directly. The core export has the plain func name.
+        for (decoded.func_externs) |func| {
+            if (!func.is_export) continue;
+            if (func.sig.is_async or !build_component.topLevelFuncSigIsSimple(func.sig)) {
+                return error.UnsupportedAdapterShape;
+            }
+            if (in.embed_iface.findExport(func.name) == null) return error.EmbedMissingRequiredExport;
+            const core_func_idx = try b.addAlias(.{ .instance_export = .{
+                .sort = .{ .core = .func },
+                .instance_idx = main_inst,
+                .name = func.name,
+            } });
+            const func_type_idx = try b.addType(.{ .func = func.sig });
+            const lifted_idx = try b.addCanon(.{ .lift = .{
+                .core_func_idx = core_func_idx,
+                .type_idx = func_type_idx,
+                .opts = &.{},
+            } });
+            try b.addExport(.{
+                .name = func.name,
+                .desc = .{ .func = 0 },
+                .sort_idx = .{ .sort = .func, .idx = lifted_idx },
+            });
+        }
     }
 
     // ── Encode ───────────────────────────────────────────────────────
-    const comp = ctypes.Component{
+    var comp: ctypes.Component = .{
         .core_modules = try b.core_modules.toOwnedSlice(a),
         .core_instances = try b.core_instances.toOwnedSlice(a),
         .core_types = &.{},
@@ -2269,6 +2309,9 @@ fn assemble(in: Inputs) ![]u8 {
         .exports = try b.exports.toOwnedSlice(a),
         .section_order = try b.section_order.toOwnedSlice(a),
     };
+    if (in.embed_iface.findExport("_initialize") != null) {
+        try build_component.appendInitialize(a, &comp, main_inst);
+    }
 
     return writer.encode(in.gpa, &comp);
 }
