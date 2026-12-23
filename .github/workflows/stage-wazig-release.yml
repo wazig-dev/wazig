@@ -14,6 +14,7 @@ on:
       - scripts/fetch_release_input.py
       - scripts/package_native_bundle.py
       - scripts/package_wazigi_bundle.py
+      - scripts/release_gate.py
       - scripts/smoke_release.py
 
 permissions:
@@ -57,6 +58,7 @@ jobs:
         run: |
           python3 -m unittest discover -s scripts -p 'test_package_*bundle.py'
           python3 -m unittest discover -s scripts -p 'test_fetch_release_input.py'
+          python3 -m unittest discover -s scripts -p 'test_release_gate.py'
 
   wazig:
     needs: candidate
@@ -86,19 +88,16 @@ jobs:
         include:
           - { flavor: wazig, target: x86_64-linux, runner: ubuntu-24.04, artifact: wazig-linux }
           - { flavor: wazig, target: aarch64-linux, runner: ubuntu-24.04-arm, artifact: wazig-linux }
-          - { flavor: wazig, target: aarch64-macos, runner: macos-15, artifact: wazig-aarch64-macos }
           - { flavor: wazig, target: x86_64-macos, runner: macos-15-intel, artifact: wazig-x86_64-macos }
           - { flavor: wazig, target: x86_64-windows, runner: windows-2025, artifact: wazig-x86_64-windows }
           - { flavor: wazigb, target: x86_64-linux, runner: ubuntu-24.04, artifact: wazigb-release-assets }
           - { flavor: wazigb, target: aarch64-linux, runner: ubuntu-24.04-arm, artifact: wazigb-release-assets }
-    defaults:
-      run:
-        shell: bash
     env:
       FLAVOR: ${{ matrix.flavor }}
       TARGET: ${{ matrix.target }}
+      ARTIFACT: ${{ matrix.artifact }}
       VERSION: ${{ needs.candidate.outputs.version }}
-    steps:
+    steps: &smoke-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -106,26 +105,58 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ matrix.artifact }}
+          name: ${{ env.ARTIFACT }}
           path: archives
 
       - name: Install Wasmtime
-        if: matrix.target == 'x86_64-linux'
+        if: env.TARGET == 'x86_64-linux'
+        shell: bash
         run: |
           python3 scripts/fetch_release_input.py --out-dir "$RUNNER_TEMP" wasmtime-v52.0.0-x86_64-linux.tar.xz
           echo "$RUNNER_TEMP/wasmtime-v52.0.0-x86_64-linux" >> "$GITHUB_PATH"
 
       - name: Run the packaged archive
+        shell: bash
         run: |
           python=python3
           command -v python3 >/dev/null || python=python
           "$python" scripts/smoke_release.py archives/"${FLAVOR}-${TARGET}-${VERSION}".* \
             --flavor "$FLAVOR" --version "$VERSION"
 
+  # Separate from the matrix, so that a missing runner does not hide the other results.
+  smoke-macos:
+    name: &smoke-macos-name Smoke wazig on aarch64-macos
+    needs: [candidate, wazig]
+    runs-on: macos-15
+    env:
+      FLAVOR: wazig
+      TARGET: aarch64-macos
+      ARTIFACT: wazig-aarch64-macos
+      VERSION: ${{ needs.candidate.outputs.version }}
+    steps: *smoke-steps
+
   stage:
-    needs: [candidate, wazig, wazigb, wazigi, smoke]
+    needs: [candidate, wazig, wazigb, wazigi, smoke, smoke-macos]
+    # Without `always()`, this job is skipped when `smoke-macos` gets no runner. Its gate decides.
+    if: always() && needs.candidate.result == 'success'
     runs-on: ubuntu-24.04
+    permissions:
+      actions: read # to ask whether the arm64 macOS test ever got a runner
+      contents: read
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+          path: source
+
+      - name: Require every build and test to succeed
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          NEEDS: ${{ toJSON(needs) }}
+          MACOS_JOB_NAME: *smoke-macos-name
+        run: python3 source/scripts/release_gate.py smoke-macos "$MACOS_JOB_NAME"
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: wazig*
@@ -167,7 +198,8 @@ jobs:
           if-no-files-found: error
 
   attest:
-    if: github.ref_type == 'tag'
+    # `always()`, because this job is also skipped when an indirect need gets no runner.
+    if: always() && github.ref_type == 'tag' && needs.stage.result == 'success'
     needs: [candidate, stage]
     runs-on: ubuntu-24.04
     permissions:

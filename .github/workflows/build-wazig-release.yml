@@ -281,31 +281,13 @@ jobs:
 
   build-macos:
     name: "Build macOS wazig (${{ matrix.target }})"
-    # The arm64 hosted runner has 7 GB of memory, which is too little for this build.
-    runs-on: macos-15-intel
+    # Cross-compiled, because GitHub often has no arm64 macOS runner.
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
         target: [aarch64-macos, x86_64-macos]
     steps:
-      - name: Free disk space and ensure zstd
-        shell: bash
-        run: |
-          set -euo pipefail
-          ACTIVE_XCODE="$(xcode-select -p 2>/dev/null || true)"
-          for app in /Applications/Xcode_*.app; do
-            [ -e "$app" ] || continue
-            case "$ACTIVE_XCODE" in
-              "$app"*) continue ;;
-            esac
-            sudo rm -rf "$app" 2>/dev/null || true
-          done
-          sudo rm -rf /Library/Developer/CoreSimulator ~/Library/Developer/CoreSimulator /Users/runner/Library/Android 2>/dev/null || true
-          if ! command -v zstd >/dev/null 2>&1; then
-            brew install zstd
-          fi
-          df -h
-
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -315,28 +297,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          HOST_ARCH="$(uname -m)"
-          if [ "$HOST_ARCH" = "arm64" ]; then
-            HOST_ARCH="aarch64"
-          fi
-          python3 scripts/fetch_release_input.py --out-dir "$RUNNER_TEMP" "zig-${HOST_ARCH}-macos-${ZIG_VERSION}.tar.xz"
-          echo "HOST_ZIG=$RUNNER_TEMP/zig-${HOST_ARCH}-macos-${ZIG_VERSION}/zig" >> "$GITHUB_ENV"
-
+          python3 scripts/fetch_release_input.py --out-dir "$RUNNER_TEMP" "zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
           # Exclude LLVM's bin/ toolchain binaries (only include/ and lib/ are linked by Zig).
           python3 scripts/fetch_release_input.py --out-dir "$RUNNER_TEMP" --exclude-bin "llvm-zig-${LLVM_VERSION}-${{ matrix.target }}.tar.xz"
-          echo "LLVM_PREFIX=$RUNNER_TEMP/llvm-zig-${LLVM_VERSION}-${{ matrix.target }}" >> "$GITHUB_ENV"
 
       - name: Build macOS wazig (${{ matrix.target }})
         shell: bash
         run: |
           set -euxo pipefail
-          VERSION_STRING="${VERSION}"
-          # llvm-zig-22.1.8-p1-*-macos ships target-arch stub libz.a and libzstd.a,
-          # so --search-prefix "$LLVM_PREFIX" works cleanly for both native arm64 and cross x86_64.
-          ZIG_LIB_DIR="$PWD/lib" "$HOST_ZIG" build \
+          # llvm-zig-22.1.8-p1-*-macos ships target-arch stub libz.a and libzstd.a.
+          ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/zig-x86_64-linux-${ZIG_VERSION}/zig" build \
             --prefix "$RUNNER_TEMP/stage3-${{ matrix.target }}" \
-            --search-prefix "$LLVM_PREFIX" \
-            --maxrss 16000000000 \
+            --search-prefix "$RUNNER_TEMP/llvm-zig-${LLVM_VERSION}-${{ matrix.target }}" \
             -Dtarget="${{ matrix.target }}" \
             -Dcpu=baseline \
             -Dflat \
@@ -346,23 +318,19 @@ jobs:
             -Doptimize=ReleaseSafe \
             -Dstrip \
             -Dno-langref \
-            -Dversion-string="${VERSION_STRING}"
-          rm -rf "$LLVM_PREFIX"
+            -Dversion-string="$VERSION"
 
       - name: Package .tar.zst bundle
         shell: bash
         run: |
           set -euxo pipefail
-          VERSION_STRING="${VERSION}"
-          rm -rf dist
           python3 scripts/package_native_bundle.py \
             --flavor wazig \
             --target "${{ matrix.target }}" \
-            --version "${VERSION_STRING}" \
+            --version "$VERSION" \
             --stage-prefix "$RUNNER_TEMP/stage3-${{ matrix.target }}" \
             --out-dir dist
-          rm -rf "$RUNNER_TEMP/stage3-${{ matrix.target }}"
-          ls -lh "dist/wazig-${{ matrix.target }}-${VERSION_STRING}.tar.zst"
+          ls -lh "dist/wazig-${{ matrix.target }}-${VERSION}.tar.zst"
 
       - name: Upload macOS archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

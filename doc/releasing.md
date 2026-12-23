@@ -14,6 +14,8 @@
 
 It builds `wazig`, `wazigb`, and `wazigi`, then runs the finished archives on every host in the [installation table](installation.md). If everything passes, it uploads a `release-candidate-<version>` artifact and attests its files. It cannot create or change a GitHub Release.
 
+GitHub often has no arm64 macOS runner, so both macOS archives are built on Linux. If GitHub gives up on finding a runner to test the arm64 one, the run continues with the warning "Test the arm64 macOS archive before publishing". A test that ran and failed still stops the run.
+
 Pull requests that change the pipeline run the same jobs with a `0.0.0-ci.N` version and no attestation.
 
 ## Publish it
@@ -28,14 +30,20 @@ Pull requests that change the pipeline run the same jobs with a `0.0.0-ci.N` ver
    gh attestation verify wazigi.tar.zst --repo wazig-dev/wazig
    ```
 
-2. Create a draft release with all 11 files. Do not use `--prerelease`, even for a beta: `ghr install` without a version only finds the latest normal release.
+2. If the run has the warning about the arm64 macOS archive, test that archive on a Mac with Python 3.12 or later, `zstd`, and Wasmtime 52, from the root of this repository. Do not publish if this fails.
+
+   ```sh
+   python3 scripts/smoke_release.py candidate/wazig-aarch64-macos-1.0.0-beta.2.tar.zst --flavor wazig --version 1.0.0-beta.2
+   ```
+
+3. Create a draft release with all 11 files. Do not use `--prerelease`, even for a beta: `ghr install` without a version only finds the latest normal release.
 
    ```sh
    gh release create v1.0.0-beta.2 --repo wazig-dev/wazig --verify-tag --draft --title "wazig v1.0.0-beta.2" --notes-file notes.md *
    ```
 
-3. Check the draft, then publish it.
-4. Install all three next to each other with the commands from the release notes, and run `version` and `env` on each. `version` prints the Zig version, and `env` has the wazig version as `wazig_version`. `ghr` cannot see a draft, so this is the first chance to test them.
+4. Check the draft, then publish it.
+5. Install all three next to each other with the commands from the release notes, and run `version` and `env` on each. `version` prints the Zig version, and `env` has the wazig version as `wazig_version`. `ghr` cannot see a draft, so this is the first chance to test them.
 
 Release notes list the highlights, the tested hosts and Wasmtime version, the known limitations, and what is experimental.
 

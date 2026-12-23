@@ -117,8 +117,8 @@ class PackageWazigiBundleTests(unittest.TestCase):
                 package_wazigi_bundle.package_bundle("wazig", prefix, root / "dist")
 
     def test_ghr_shim_expands_tool_dir_with_spaces(self) -> None:
-        ghr_bin = shutil.which("ghr") or "/home/g/.local/bin/ghr"
-        if not Path(ghr_bin).is_file():
+        ghr_bin = shutil.which("ghr")
+        if ghr_bin is None:
             self.skipTest("ghr binary not available")
 
         ghr_bytes = Path(ghr_bin).read_bytes()
