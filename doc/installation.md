@@ -6,7 +6,7 @@
 | [`wazigc`](#wazigc) | Linux x86_64 and aarch64 | No | Projects with a `build.zig`, without C or C++ |
 | [`wazigl`](#wazigl) | Linux and macOS x86_64 and aarch64, Windows x86_64 | Yes | Projects with C or C++, and optimized native code |
 
-Download a [release](https://github.com/wazig-dev/wazig/releases), or install one with [`ghr`](https://github.com/cataggar/ghr) v0.10.2 or later. All three compilers can be installed next to each other and next to `zig`.
+Download a [release](https://github.com/wazig-dev/wazig/releases), or install one with [`ghr`](https://github.com/cataggar/ghr) v0.11.0 or later. All three compilers can be installed next to each other and next to `zig`.
 
 If you installed an earlier `wazig` or `wazigl` from `cataggar/zig`, remove it first with `ghr uninstall cataggar/zig/wazig` or `ghr uninstall cataggar/zig/wazigl`.
 
@@ -23,7 +23,7 @@ Releases before `v1.0.0-beta.1` report a combined version such as `0.17.1-wazig.
 ## `wazig`
 
 ```sh
-ghr install wazig-dev/wazig/wazig.tar.zst@v1.0.0-beta.1
+ghr install wazig-dev/wazig@v1.0.0-beta.1
 wazig version
 ```
 
@@ -66,10 +66,10 @@ Releases are tested with Wasmtime 52.0.0. These flags turn on Wasmtime features 
 
 ## `wazigc`
 
-`wazigc` is a static Linux executable that uses only Zig's self-hosted backends. It used to be called `zigc`. Use `aarch64` instead of `x86_64` on Arm:
+`wazigc` is a static Linux executable that uses only Zig's self-hosted backends. It used to be called `zigc`.
 
 ```sh
-ghr install wazig-dev/wazig/wazigc-x86_64-linux-1.0.0-beta.1.tar.zst@v1.0.0-beta.1 "?id=wazig-dev/wazig/wazigc"
+ghr install wazig-dev/wazig/wazigc@v1.0.0-beta.1
 wazigc version
 ```
 
@@ -77,14 +77,12 @@ It cannot compile C or C++ source or build projects that ask for LLVM, for examp
 
 ## `wazigl`
 
-`wazigl` is a native executable with LLVM, Clang, and LLD built in. It replaces the WebAssembly `wazigl` in `cataggar/zig`. Choose the archive for your computer:
+`wazigl` is a native executable with LLVM, Clang, and LLD built in. It replaces the WebAssembly `wazigl` in `cataggar/zig`.
 
 ```sh
-ghr install wazig-dev/wazig/wazigl-aarch64-macos-1.0.0-beta.1.tar.zst@v1.0.0-beta.1 "?id=wazig-dev/wazig/wazigl"
+ghr install wazig-dev/wazig/wazigl@v1.0.0-beta.1
 wazigl version
 ```
-
-The others are `x86_64-macos`, `x86_64-linux`, and `aarch64-linux` with `.tar.zst`, and `x86_64-windows` with `.zip`.
 
 On macOS, do not pass `-fno-llvm` for native programs: macOS refuses to load the result.
 

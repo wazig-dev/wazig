@@ -28,10 +28,10 @@ Pull requests that change the pipeline run the same jobs with a `0.0.0-ci.N` ver
    gh attestation verify wazig.tar.zst --repo wazig-dev/wazig
    ```
 
-2. Create a draft release with all 11 files. Use `--prerelease` for a beta or release candidate.
+2. Create a draft release with all 11 files. Do not use `--prerelease`, even for a beta: `ghr install` without a version only finds the latest normal release.
 
    ```sh
-   gh release create v1.0.0-beta.1 --repo wazig-dev/wazig --verify-tag --draft --prerelease --title "wazig v1.0.0-beta.1" --notes-file notes.md *
+   gh release create v1.0.0-beta.1 --repo wazig-dev/wazig --verify-tag --draft --title "wazig v1.0.0-beta.1" --notes-file notes.md *
    ```
 
 3. Check the draft, then publish it.
@@ -39,12 +39,12 @@ Pull requests that change the pipeline run the same jobs with a `0.0.0-ci.N` ver
 
 Release notes list the highlights, the tested hosts and Wasmtime version, the known limitations, and what is experimental.
 
-All three compilers share a tag, so each install command must name its archive. The native ones also need an `?id=` so that they can be installed side by side. `ghr` works out the ID of `wazig` itself:
+With `ghr` v0.11.0 or later, each compiler is installed by name. `ghr` picks the archive for the computer and installs them side by side:
 
 ```sh
-ghr install wazig-dev/wazig/wazig.tar.zst@v1.0.0-beta.1
-ghr install wazig-dev/wazig/wazigc-x86_64-linux-1.0.0-beta.1.tar.zst@v1.0.0-beta.1 "?id=wazig-dev/wazig/wazigc"
-ghr install wazig-dev/wazig/wazigl-aarch64-macos-1.0.0-beta.1.tar.zst@v1.0.0-beta.1 "?id=wazig-dev/wazig/wazigl"
+ghr install wazig-dev/wazig@v1.0.0-beta.1
+ghr install wazig-dev/wazig/wazigc@v1.0.0-beta.1
+ghr install wazig-dev/wazig/wazigl@v1.0.0-beta.1
 ```
 
 Never replace a published file. Fix problems in a new beta, release candidate, or patch release.

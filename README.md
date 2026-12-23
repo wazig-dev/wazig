@@ -18,10 +18,10 @@ AI tools are used in the development of this project. Upstream Zig does not acce
 
 ## Install
 
-Install a release with [`ghr`](https://github.com/cataggar/ghr) v0.10.2 or later. `wazig` runs in [Wasmtime](https://wasmtime.dev/) 52:
+Install a release with [`ghr`](https://github.com/cataggar/ghr) v0.11.0 or later. `wazig` runs in [Wasmtime](https://wasmtime.dev/) 52:
 
 ```sh
-ghr install wazig-dev/wazig/wazig.tar.zst@v1.0.0-beta.1
+ghr install wazig-dev/wazig@v1.0.0-beta.1
 wazig version
 ```
 
