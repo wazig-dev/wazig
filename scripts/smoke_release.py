@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Run a packaged wazig, wazigb, or wazigi release archive on this host, exactly as shipped."""
+"""Run a packaged wazig, wazigb, or wazigi release archive on this host, exactly as shipped.
+
+CI also passes the prefix of a `zig build` instead of an archive.
+"""
 
 from __future__ import annotations
 
@@ -90,6 +93,51 @@ pub fn main() void {
     std.debug.print("wasm c={d}\\n", .{c_twice(21)});
 }
 """
+# A world with a function of its own and one in an interface.
+COMPONENT_WIT = """\
+package example:math@0.1.0;
+interface ops {
+    mul: func(a: s32, b: s32) -> s32;
+}
+world calculator {
+    export add: func(a: s32, b: s32) -> s32;
+    export ops;
+}
+"""
+COMPONENT_ZIG = """\
+export fn add(a: i32, b: i32) i32 {
+    return a + b;
+}
+export fn @"example:math/ops@0.1.0#mul"(a: i32, b: i32) i32 {
+    return a * b;
+}
+"""
+# With libc, only `_initialize` runs constructors. The libc calls use the preview1 adapter on Preview 2.
+COMPONENT_C = """\
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+static int *answer;
+__attribute__((constructor)) static void init(void) {
+    answer = malloc(sizeof(int));
+    *answer = getenv("SMOKE_UNSET") == NULL && time(NULL) > 0 ? 42 : 1;
+}
+int c_answer(void) { return printf("from C\\n") > 0 ? *answer : 2; }
+"""
+COMPONENT_WITH_C_ZIG = """\
+extern fn c_answer() c_int;
+export fn add(a: i32, b: i32) i32 {
+    return a + b;
+}
+export fn @"example:math/ops@0.1.0#mul"(_: i32, _: i32) i32 {
+    return c_answer();
+}
+"""
+INCOMPLETE_COMPONENT_ZIG = """\
+export fn add(a: i32, b: i32) i32 {
+    return a + b;
+}
+"""
 MIXED_C = """\
 #include <stdlib.h>
 int c_twice(int x) { return abs(-x) * 2; }
@@ -150,6 +198,16 @@ class Smoke:
         )
         if result.returncode != 0:
             raise RuntimeError(f"Exit status {result.returncode} from {cmd}:\n{result.stdout}")
+        return result.stdout
+
+    def run_failing(self, cmd: list[str]) -> str:
+        """Run cmd, which has to fail, and return its combined output."""
+        log.info("$ %s", " ".join(cmd))
+        result = subprocess.run(
+            cmd, cwd=self.work, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+        )
+        if result.returncode == 0:
+            raise RuntimeError(f"Expected {cmd} to fail:\n{result.stdout}")
         return result.stdout
 
     def expect(self, output: str, needle: str) -> None:
@@ -234,6 +292,49 @@ class Smoke:
                 )
                 self.run_wasm(wasmtime, target, output, "hello from zig")
 
+    def component(self, wasmtime: str | None) -> None:
+        """Build a component from a custom WIT world, with every linker that this compiler has."""
+        (self.work / "calculator.wit").write_text(COMPONENT_WIT, encoding="utf-8")
+        (self.work / "calculator.zig").write_text(COMPONENT_ZIG, encoding="utf-8")
+        (self.work / "incomplete.zig").write_text(INCOMPLETE_COMPONENT_ZIG, encoding="utf-8")
+        (self.work / "with_c.zig").write_text(COMPONENT_WITH_C_ZIG, encoding="utf-8")
+        (self.work / "constructor.c").write_text(COMPONENT_C, encoding="utf-8")
+        backends = [["-fno-llvm"]]
+        if self.flavor == "wazig":
+            backends += [[], ["-lc"], ["-lc", "-fno-llvm"]]
+        for target in ("wasm32-wasip2", "wasm32-wasip3"):
+            for backend in backends:
+                build = [*self.compiler, "build-exe", "-target", target, *backend, "-mexec-model=reactor"]
+                build += ["-fwit-path=calculator.wit", "-fwit-world=calculator"]
+                sources = [["calculator.zig"]]
+                if "-lc" in backend:
+                    sources.append(["with_c.zig", "constructor.c"])
+                for files in sources:
+                    self.run([*build, *files, "-femit-bin=calculator.wasm"])
+                    if wasmtime is not None:
+                        flags = P3_RUN_FLAGS if target == "wasm32-wasip3" else []
+                        for call in ("add(40, 2)", "mul(6, 7)"):
+                            self.expect(self.run([wasmtime, "run", *flags, "--invoke", call, "calculator.wasm"]), "42")
+                self.expect(
+                    self.run_failing([*build, "incomplete.zig", "-femit-bin=incomplete.wasm"]),
+                    "the WIT world exports 'example:math/ops@0.1.0#mul', but the program does not",
+                )
+
+
+def unpack(archive: Path, dest: Path, flavor: str) -> list[str]:
+    """Extract archive, and return the command that runs its compiler."""
+    extract(archive, dest)
+    if flavor == "wazigi":
+        bundle = dest
+        compiler = sidecar_command(Path(f"{archive}.ghr"), bundle)
+    else:
+        (bundle,) = dest.iterdir()
+        compiler = [str(bundle / (f"{flavor}.exe" if os.name == "nt" else flavor))]
+    for name in ("LICENSE", "NOTICE"):
+        if not (bundle / name).is_file():
+            raise FileNotFoundError(f"{archive.name} does not contain {name}")
+    return compiler
+
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -249,16 +350,10 @@ def main(argv: list[str] | None = None) -> None:
         root = Path(tmp).resolve()
         work = root / "work"
         work.mkdir()
-        extract(archive, root / "bundle")
-        if args.flavor == "wazigi":
-            bundle = root / "bundle"
-            compiler = sidecar_command(Path(f"{archive}.ghr"), bundle)
+        if archive.is_dir():
+            compiler = [str(archive / "bin" / "zig")]
         else:
-            (bundle,) = (root / "bundle").iterdir()
-            compiler = [str(bundle / (f"{args.flavor}.exe" if os.name == "nt" else args.flavor))]
-        for name in ("LICENSE", "NOTICE"):
-            if not (bundle / name).is_file():
-                raise FileNotFoundError(f"{archive.name} does not contain {name}")
+            compiler = unpack(archive, root / "bundle", args.flavor)
 
         smoke = Smoke(args.flavor, compiler, work, args.version)
         smoke.identity()
@@ -271,6 +366,7 @@ def main(argv: list[str] | None = None) -> None:
             if sys.platform == "linux":
                 smoke.static_libc()
         smoke.wasi(wasmtime)
+        smoke.component(wasmtime)
     log.info("%s passed (Wasm execution: %s)", archive.name, wasmtime or "skipped, no wasmtime")
 
 

@@ -1,0 +1,64 @@
+name: LLVM Compiler CI
+
+# "WASI Component CI" builds a compiler without LLVM. This one builds `wazig` as released, with LLVM,
+# Clang, and LLD, and runs the same tests on it as a release.
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - .github/workflows/ci-llvm.yml
+      - build.zig
+      - lib/**
+      - scripts/fetch_release_input.py
+      - scripts/smoke_release.py
+      - src/**
+  pull_request:
+    paths: *paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-llvm-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  ZIG_VERSION: "0.17.1"
+  LLVM_VERSION: "22.1.8-p1"
+  WASMTIME_VERSION: "52.0.0"
+  VERSION: 0.0.0-ci.${{ github.run_number }}
+
+jobs:
+  llvm-compiler:
+    name: Build & Test LLVM Compiler
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch pinned Zig, LLVM, and Wasmtime
+        run: |
+          python3 scripts/fetch_release_input.py --out-dir "$RUNNER_TEMP" \
+            "zig-x86_64-linux-${ZIG_VERSION}.tar.xz" "wasmtime-v${WASMTIME_VERSION}-x86_64-linux.tar.xz"
+          python3 scripts/fetch_release_input.py --out-dir "$RUNNER_TEMP" --exclude-bin \
+            "llvm-zig-${LLVM_VERSION}-x86_64-linux.tar.xz"
+          echo "$RUNNER_TEMP/wasmtime-v${WASMTIME_VERSION}-x86_64-linux" >> "$GITHUB_PATH"
+
+      - name: Build the compiler
+        run: |
+          ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/zig-x86_64-linux-${ZIG_VERSION}/zig" build \
+            --prefix "$RUNNER_TEMP/stage3" \
+            --search-prefix "$RUNNER_TEMP/llvm-zig-${LLVM_VERSION}-x86_64-linux" \
+            -Denable-llvm=true \
+            -Dstatic-llvm \
+            -Duse-zig-libcxx \
+            -Doptimize=ReleaseSafe \
+            -Dstrip \
+            -Dno-langref \
+            -Dversion-string="$VERSION"
+
+      - name: Test it
+        run: python3 scripts/smoke_release.py "$RUNNER_TEMP/stage3" --flavor wazig --version "$VERSION"
