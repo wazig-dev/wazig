@@ -1,33 +1,78 @@
-# Installing `wazig`, `wazigc`, and `wazigl`
+# Installing `wazig`, `wazigb`, and `wazigi`
 
 | Compiler | Runs on | LLVM | Best for |
 | --- | --- | --- | --- |
-| [`wazig`](#wazig) | [Wasmtime](https://wasmtime.dev/) 52 | No | Compiling Zig to WebAssembly in a sandbox |
-| [`wazigc`](#wazigc) | Linux x86_64 and aarch64 | No | Projects with a `build.zig`, without C or C++ |
-| [`wazigl`](#wazigl) | Linux and macOS x86_64 and aarch64, Windows x86_64 | Yes | Projects with C or C++, and optimized native code |
+| [`wazig`](#wazig) | Linux, macOS, and Windows, on x86_64 and aarch64 | Yes | Everything. Start with this one |
+| [`wazigb`](#wazigb) | Linux x86_64 and aarch64 | No | Projects without C or C++, in a smaller download |
+| [`wazigi`](#wazigi) | [Wasmtime](https://wasmtime.dev/) 52 | No | Compiling Zig to WebAssembly in a sandbox |
 
-Download a [release](https://github.com/wazig-dev/wazig/releases), or install one with [`ghr`](https://github.com/cataggar/ghr) v0.11.0 or later. All three compilers can be installed next to each other and next to `zig`.
+Download a [release](https://github.com/wazig-dev/wazig/releases), or install one with [`ghr`](https://github.com/cataggar/ghr) v0.11.1 or later. All three compilers can be installed next to each other and next to `zig`.
 
-If you installed an earlier `wazig` or `wazigl` from `cataggar/zig`, remove it first with `ghr uninstall cataggar/zig/wazig` or `ghr uninstall cataggar/zig/wazigl`.
+## Upgrading
+
+The compilers were renamed in `v1.0.0-beta.2`:
+
+| Before | Now |
+| --- | --- |
+| `wazigl` | `wazig` |
+| `wazigc` | `wazigb` |
+| `wazig` | `wazigi` |
+
+`ghr` does not replace a command that a differently named package installed, so uninstall the old ones first. `ghr list` shows which you have:
+
+```sh
+# From v1.0.0-beta.1
+ghr uninstall wazig-dev/wazig/wazig
+ghr uninstall wazig-dev/wazig/wazigl
+ghr uninstall wazig-dev/wazig/wazigc
+
+# From cataggar/zig
+ghr uninstall cataggar/zig/wazig
+ghr uninstall cataggar/zig/wazigl
+```
 
 ## Versions
 
 wazig has its own version, separate from the Zig version it is based on:
 
-- `wazig version`, `builtin.wazig_version`, and `builtin.wazig_version_string` give the wazig version. Code that also has to build with Zig can check for them with `@hasDecl(builtin, "wazig_version")`.
-- `builtin.zig_version` and `builtin.zig_version_string` give the Zig version, 0.17.1. Packages that check for a Zig version, and `minimum_zig_version` in `build.zig.zon`, use this one.
-- `wazig env` shows both.
+- `wazig version`, `builtin.zig_version`, and `builtin.zig_version_string` give the Zig version, 0.17.1. Packages, editors, and build tools use it to decide what the compiler supports. `minimum_zig_version` in `build.zig.zon` uses it too.
+- `builtin.wazig_version` and `builtin.wazig_version_string` give the wazig version. Code that also has to build with Zig can check for them with `@hasDecl(builtin, "wazig_version")`.
+- `wazig env` shows both: `version` is the Zig version, and `wazig_version` is the wazig version.
 
-Releases before `v1.0.0-beta.1` report a combined version such as `0.17.1-wazig.1` everywhere.
+In `v1.0.0-beta.1`, `wazig version` and `version` in `wazig env` give the wazig version.
 
 ## `wazig`
 
 ```sh
-ghr install wazig-dev/wazig@v1.0.0-beta.1
-wazig version
+ghr install wazig-dev/wazig@v1.0.0-beta.2
+wazig env
 ```
 
-`wazig` runs as a `wasm64-wasip3` component. WASI cannot start other processes, so it compiles but cannot run anything:
+`wazig` is a native executable with LLVM, Clang, and LLD built in. It takes the same commands and options as `zig`.
+
+On macOS, do not pass `-fno-llvm` for native programs: macOS refuses to load the result.
+
+C++ exceptions do not work on WASI, as in Zig. Pass `-cflags -fno-exceptions --` before C++ source files, or the link fails with an undefined `__cxa_allocate_exception` symbol.
+
+## `wazigb`
+
+`wazigb` is a static Linux executable that uses only Zig's self-hosted backends. It used to be called `wazigc`.
+
+```sh
+ghr install wazig-dev/wazig/wazigb@v1.0.0-beta.2
+wazigb env
+```
+
+It cannot compile C or C++ source or build projects that ask for LLVM, for example with `.use_llvm = true`. It cannot link musl libc, and the programs it builds for macOS and Windows do not work. On aarch64, `wazigb build test` does not work, but `wazigb test` does. It is built without LLVM, so it compiles more slowly than `wazig`: the first `wazigb build` of a new project takes about 25 seconds on a 16-core machine.
+
+## `wazigi`
+
+```sh
+ghr install wazig-dev/wazig/wazigi@v1.0.0-beta.2
+wazigi env
+```
+
+`wazigi` runs as a `wasm64-wasip3` component in [Wasmtime](https://wasmtime.dev/) 52, which has to be installed. WASI cannot start other processes, so it compiles but cannot run anything:
 
 | Works | Does not work |
 | --- | --- |
@@ -41,11 +86,11 @@ It can target WebAssembly and Linux. WASI cannot mark a file as executable, so r
 
 ### Running it directly with Wasmtime
 
-Each release has a `wazig.tar.zst` archive, which holds `wazig.wasm` and `lib/`, and a `wazig.tar.zst.ghr` file, which tells `ghr` how to run it. To run it yourself, extract the archive and mount its `lib/` directory at `/lib`:
+Each release has a `wazigi.tar.zst` archive, which holds `wazigi.wasm` and `lib/`, and a `wazigi.tar.zst.ghr` file, which tells `ghr` how to run it. To run it yourself, extract the archive and mount its `lib/` directory at `/lib`:
 
 ```sh
-mkdir wazig
-zstd -dc wazig.tar.zst | tar -C wazig -xf -
+mkdir wazigi
+zstd -dc wazigi.tar.zst | tar -C wazigi -xf -
 wasmtime run \
   -W component-model-memory64=y \
   -W component-model-async=y \
@@ -57,36 +102,12 @@ wasmtime run \
   -S p3=y \
   -S cli-exit-with-code=y \
   -S inherit-env=y \
-  --dir=wazig/lib::/lib \
+  --dir=wazigi/lib::/lib \
   --dir=. \
-  wazig/wazig.wasm build-exe hello.zig -target wasm32-wasi
+  wazigi/wazigi.wasm build-exe hello.zig -target wasm32-wasi
 ```
 
 Releases are tested with Wasmtime 52.0.0. These flags turn on Wasmtime features that are still experimental, so other versions may not work. Avoid 50.0.0 through 50.0.4, which have [published security advisories](https://github.com/bytecodealliance/wasmtime/security/advisories).
-
-## `wazigc`
-
-`wazigc` is a static Linux executable that uses only Zig's self-hosted backends. It used to be called `zigc`.
-
-```sh
-ghr install wazig-dev/wazig/wazigc@v1.0.0-beta.1
-wazigc version
-```
-
-It cannot compile C or C++ source or build projects that ask for LLVM, for example with `.use_llvm = true`. It cannot link musl libc, and the programs it builds for macOS and Windows do not work. On aarch64, `wazigc build test` does not work, but `wazigc test` does. It is built without LLVM, so it compiles more slowly than `wazigl`: the first `wazigc build` of a new project takes about 25 seconds on a 16-core machine.
-
-## `wazigl`
-
-`wazigl` is a native executable with LLVM, Clang, and LLD built in. It replaces the WebAssembly `wazigl` in `cataggar/zig`.
-
-```sh
-ghr install wazig-dev/wazig/wazigl@v1.0.0-beta.1
-wazigl version
-```
-
-On macOS, do not pass `-fno-llvm` for native programs: macOS refuses to load the result.
-
-C++ exceptions do not work on WASI, as in Zig. Pass `-cflags -fno-exceptions --` before C++ source files, or the link fails with an undefined `__cxa_allocate_exception` symbol.
 
 ## Targeting WASI
 
@@ -97,9 +118,16 @@ C++ exceptions do not work on WASI, as in Zig. Pass `-cflags -fno-exceptions --`
 | `wasm32-wasip3` | Experimental | `-S p3=y -W component-model-async=y,component-model-async-stackful=y,component-model-more-async-builtins=y` |
 | `wasm64-wasip3` | Experimental | The same, plus `-W component-model-memory64=y` |
 
-Threads on Preview 3 also need `-fno-single-threaded` when compiling and `-W component-model-threading=y` when running. With `wazigl`, add `-fno-llvm` too: LLVM does not support thread-local variables there, so C and C++ code compiled by `wazigl` shares its `_Thread_local` variables between threads. Sockets also need `-S inherit-network=y`, and DNS lookups need `-S allow-ip-name-lookup=y`.
+Threads on Preview 3 also need `-fno-single-threaded` when compiling and `-W component-model-threading=y` when running. With `wazig`, add `-fno-llvm` too: LLVM does not support thread-local variables there, so C and C++ code compiled by `wazig` shares its `_Thread_local` variables between threads. Sockets also need `-S inherit-network=y`, and DNS lookups need `-S allow-ip-name-lookup=y`.
 
-To build a component from your own WIT with `wazigl` (`-mexec-model=reactor` and `-fwit-path`), add `-fno-llvm`, or keep LLVM and add `-fno-entry -rdynamic`. Without either, the link fails with `entry symbol not defined: _initialize`. Do not use `-fno-entry` alone: the build succeeds, but the component is missing its exports and does not load.
+To build a component from your own WIT, pass `-mexec-model=reactor`, `-fwit-path=<file or directory>`, and `-fwit-world=<name>`. Name the program's exports like this:
+
+| In the WIT world | Export |
+| --- | --- |
+| `export add: func(...)` | `add` |
+| `export ops`, where the interface `ops` of `example:math@0.1.0` has `mul` | `example:math/ops@0.1.0#mul` |
+
+Functions that the world exports directly can only use numbers, `bool`, and `char`. Put functions with other types, such as `string`, in an interface.
 
 Experimental targets ship so that you can try them. Their interfaces and flags can change in any release.
 
