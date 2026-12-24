@@ -18,14 +18,14 @@ AI tools are used in the development of this project. Upstream Zig does not acce
 
 ## Install
 
-Releases have not moved to this repository yet. Until they do, install `wazig` from [`cataggar/zig`](https://github.com/cataggar/zig/releases) with [`ghr`](https://github.com/cataggar/ghr) v0.10.2 or later. Running it requires [Wasmtime](https://wasmtime.dev/).
+Install a release with [`ghr`](https://github.com/cataggar/ghr) v0.11.0 or later. `wazig` runs in [Wasmtime](https://wasmtime.dev/) 52:
 
 ```sh
-ghr install cataggar/zig@v0.17.1-wazig.1
+ghr install wazig-dev/wazig@v1.0.0-beta.1
 wazig version
 ```
 
-`wazigc` and the native `wazigl` have not been released under those names yet. The [installation guide](doc/installation.md) covers what each compiler supports.
+The [installation guide](doc/installation.md) has the commands for `wazigc` and `wazigl`, and explains what each compiler supports.
 
 ## Documentation
 

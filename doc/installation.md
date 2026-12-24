@@ -6,7 +6,9 @@
 | [`wazigc`](#wazigc) | Linux x86_64 and aarch64 | No | Projects with a `build.zig`, without C or C++ |
 | [`wazigl`](#wazigl) | Linux and macOS x86_64 and aarch64, Windows x86_64 | Yes | Projects with C or C++, and optimized native code |
 
-Releases have not moved to [`wazig-dev/wazig`](https://github.com/wazig-dev/wazig/releases) yet. Until `v1.0.0-beta.1` is published there, only `wazig` can be installed, from the historical [`cataggar/zig`](https://github.com/cataggar/zig/releases) releases.
+Download a [release](https://github.com/wazig-dev/wazig/releases), or install one with [`ghr`](https://github.com/cataggar/ghr) v0.11.0 or later. All three compilers can be installed next to each other and next to `zig`.
+
+If you installed an earlier `wazig` or `wazigl` from `cataggar/zig`, remove it first with `ghr uninstall cataggar/zig/wazig` or `ghr uninstall cataggar/zig/wazigl`.
 
 ## Versions
 
@@ -20,10 +22,8 @@ Releases before `v1.0.0-beta.1` report a combined version such as `0.17.1-wazig.
 
 ## `wazig`
 
-Install it with [`ghr`](https://github.com/cataggar/ghr) v0.10.2 or later:
-
 ```sh
-ghr install cataggar/zig@v0.17.1-wazig.1
+ghr install wazig-dev/wazig@v1.0.0-beta.1
 wazig version
 ```
 
@@ -34,6 +34,8 @@ wazig version
 | `build-exe`, `build-lib`, `build-obj` | `build`, `init`, `fetch` |
 | `test --test-no-exec` | `run`, and `test` without `--test-no-exec` |
 | `translate-c`, `fmt` | Compiling C or C++ source |
+
+It can only see files in the current directory, so unset `ZIG_GLOBAL_CACHE_DIR` and `ZIG_LOCAL_CACHE_DIR` if they point somewhere else.
 
 It can target WebAssembly and Linux. WASI cannot mark a file as executable, so run `chmod +x` on Linux programs it builds. Its archive leaves out the files needed to target macOS and Windows.
 
@@ -64,13 +66,23 @@ Releases are tested with Wasmtime 52.0.0. These flags turn on Wasmtime features 
 
 ## `wazigc`
 
-`wazigc` is a static Linux executable that uses only Zig's self-hosted backends. It has not been released under this name yet. Its predecessor is [`zigc`](https://github.com/cataggar/zig/releases/tag/v0.17.1-zigc.1).
+`wazigc` is a static Linux executable that uses only Zig's self-hosted backends. It used to be called `zigc`.
+
+```sh
+ghr install wazig-dev/wazig/wazigc@v1.0.0-beta.1
+wazigc version
+```
 
 It cannot compile C or C++ source or build projects that ask for LLVM, for example with `.use_llvm = true`. It cannot link musl libc, and the programs it builds for macOS and Windows do not work. On aarch64, `wazigc build test` does not work, but `wazigc test` does. It is built without LLVM, so it compiles more slowly than `wazigl`: the first `wazigc build` of a new project takes about 25 seconds on a 16-core machine.
 
 ## `wazigl`
 
-`wazigl` is a native executable with LLVM, Clang, and LLD built in. It has not been released yet. The [historical `wazigl`](https://github.com/cataggar/zig/releases/tag/v0.17.1-wazigl.1) is a WebAssembly build that this one replaces.
+`wazigl` is a native executable with LLVM, Clang, and LLD built in. It replaces the WebAssembly `wazigl` in `cataggar/zig`.
+
+```sh
+ghr install wazig-dev/wazig/wazigl@v1.0.0-beta.1
+wazigl version
+```
 
 On macOS, do not pass `-fno-llvm` for native programs: macOS refuses to load the result.
 
@@ -86,6 +98,8 @@ C++ exceptions do not work on WASI, as in Zig. Pass `-cflags -fno-exceptions --`
 | `wasm64-wasip3` | Experimental | The same, plus `-W component-model-memory64=y` |
 
 Threads on Preview 3 also need `-fno-single-threaded` when compiling and `-W component-model-threading=y` when running. With `wazigl`, add `-fno-llvm` too: LLVM does not support thread-local variables there, so C and C++ code compiled by `wazigl` shares its `_Thread_local` variables between threads. Sockets also need `-S inherit-network=y`, and DNS lookups need `-S allow-ip-name-lookup=y`.
+
+To build a component from your own WIT with `wazigl` (`-mexec-model=reactor` and `-fwit-path`), add `-fno-llvm`, or keep LLVM and add `-fno-entry -rdynamic`. Without either, the link fails with `entry symbol not defined: _initialize`. Do not use `-fno-entry` alone: the build succeeds, but the component is missing its exports and does not load.
 
 Experimental targets ship so that you can try them. Their interfaces and flags can change in any release.
 
