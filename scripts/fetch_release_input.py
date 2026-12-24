@@ -20,7 +20,7 @@ log = logging.getLogger(__name__)
 
 ZIG = "https://github.com/cataggar/zig/releases/download/v0.17.1/"
 LLVM = "https://github.com/cataggar/llvm/releases/download/llvm-zig-22.1.8-p1/"
-GHR = "https://github.com/cataggar/ghr/releases/download/v0.10.2/"
+GHR = "https://github.com/cataggar/ghr/releases/download/v0.11.1/"
 WASMTIME = "https://github.com/bytecodealliance/wasmtime/releases/download/v52.0.0/"
 
 # The Zig digests are the ones published in https://ziglang.org/download/index.json.
@@ -35,7 +35,7 @@ INPUTS: dict[str, tuple[str, str]] = {
     "llvm-zig-22.1.8-p1-x86_64-macos.tar.xz": (LLVM, "8c0a4dbf8c4269aa416b6f7407350d24a02ec58ce5e9d6d2cf0a01eda9aee393"),
     "llvm-zig-22.1.8-p1-aarch64-macos.tar.xz": (LLVM, "ed943306af7b2dd7a6eca08f4306c2e27f0a11bd11ff22a2111675c2af0d0d84"),
     "llvm-zig-22.1.8-p1-x86_64-windows-msvc.zip": (LLVM, "03efd444580c3e588b75a7bc6aa14f37b37c89cae91116b8713d6465e162a6c8"),
-    "ghr-0.10.2-linux-x64.tar.gz": (GHR, "59bba39a37e1f91e81c93a19ab491ac7db4747b9d1eb83fd5a07c0503b6a6dd7"),
+    "ghr-0.11.1-linux-x64.tar.gz": (GHR, "8c781315c5503ffe736692da32d4373b92e241da3c93d889bf11e7ed3b94c56f"),
     "wasmtime-v52.0.0-x86_64-linux.tar.xz": (WASMTIME, "40b9eea23f28010d0de957433dd90bb55e00f985a130b96eb4c4255c8328dab7"),
 }
 

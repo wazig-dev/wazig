@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package native wazigc or wazigl (-Dflat -Dno-langref) into deterministic archives."""
+"""Package native wazig or wazigb (-Dflat -Dno-langref) into deterministic archives."""
 
 from __future__ import annotations
 
@@ -17,13 +17,13 @@ import zipfile
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 log = logging.getLogger(__name__)
 
-VALID_FLAVORS = ("wazigc", "wazigl")
+VALID_FLAVORS = ("wazig", "wazigb")
 
 NOTICE_PATH = Path(__file__).resolve().parent.parent / "src/link/Wasm/component/NOTICE"
 
 FLAVOR_TARGETS: dict[str, tuple[str, ...]] = {
-    "wazigc": ("x86_64-linux", "aarch64-linux"),
-    "wazigl": (
+    "wazigb": ("x86_64-linux", "aarch64-linux"),
+    "wazig": (
         "x86_64-linux",
         "aarch64-linux",
         "aarch64-macos",
@@ -123,7 +123,7 @@ def validate_version(version: str) -> None:
         raise ValueError(f"Invalid version string: {version!r}")
     if version.startswith("v"):
         raise ValueError(
-            f"Version string {version!r} must not start with 'v' (expected e.g. '0.17.1-wazigc.1')"
+            f"Version string {version!r} must not start with 'v' (expected e.g. '1.0.0-beta.2')"
         )
 
 
@@ -453,12 +453,12 @@ def package_bundle(flavor: str, target: str, version: str, stage_prefix: Path, o
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--flavor", required=True, choices=VALID_FLAVORS, help="Native release flavor (wazigc or wazigl)")
+    parser.add_argument("--flavor", required=True, choices=VALID_FLAVORS, help="Native release flavor (wazig or wazigb)")
     parser.add_argument("--target", required=True, choices=ALL_TARGETS, help="Native target platform")
     parser.add_argument(
         "--version",
         required=True,
-        help="Version string without leading 'v' (e.g. 0.17.1-wazigc.1 or 0.17.1-wazigl.2)",
+        help="Version string without leading 'v' (e.g. 1.0.0-beta.2)",
     )
     parser.add_argument(
         "--stage-prefix",

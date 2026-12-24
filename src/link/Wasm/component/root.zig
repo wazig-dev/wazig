@@ -121,6 +121,9 @@ pub const LinkComponentOptions = struct {
     wit_source: ?[]const u8 = null,
     wit_world: ?[]const u8 = null,
     custom_adapter_bytes: ?[]const u8 = null,
+    /// When `linkComponent` fails with `error.MissingWorldExport`, set to the name of the
+    /// function that the world exports and the core module does not. Allocated with `gpa`.
+    missing_export: ?*[]const u8 = null,
 };
 
 /// Encode `world_name` from `wit_source` (resolving against bundled `wasi-canon/`
@@ -179,6 +182,99 @@ fn selectWorldNameFromSource(
         .command => "command",
         .reactor => "imports",
     };
+}
+
+const SelectedWorld = struct {
+    wit_source: []const u8,
+    name: []const u8,
+};
+
+/// The world that `opts` names, or the default one for its execution model.
+fn selectWorld(arena: Allocator, opts: LinkComponentOptions, is_p3: bool) !SelectedWorld {
+    if (opts.wit_source) |src| return .{
+        .wit_source = src,
+        .name = try selectWorldNameFromSource(arena, src, opts.wit_world, opts.exec_model),
+    };
+    if (opts.wit_world) |w| {
+        const world_is_p3 = is_p3 or std.mem.indexOf(u8, w, "0.3.") != null;
+        if (std.mem.indexOf(u8, w, "proxy") != null or
+            std.mem.indexOf(u8, w, "http") != null or
+            std.mem.indexOf(u8, w, "service") != null or
+            std.mem.indexOf(u8, w, "middleware") != null)
+        {
+            if (world_is_p3 or std.mem.indexOf(u8, w, "service") != null or std.mem.indexOf(u8, w, "middleware") != null) {
+                const effective_w = if (std.mem.eql(u8, w, "proxy") or std.mem.eql(u8, w, "http")) "service" else w;
+                return .{ .wit_source = bundled_wit.http_worlds_0_3_0, .name = effective_w };
+            }
+            return .{ .wit_source = bundled_wit.http_proxy, .name = w };
+        } else if (std.mem.eql(u8, w, "imports") or std.mem.startsWith(u8, w, "wasi:cli/imports")) {
+            return .{ .wit_source = if (world_is_p3) bundled_wit.cli_imports_0_3_0 else bundled_wit.cli_imports, .name = w };
+        } else {
+            return .{ .wit_source = if (world_is_p3) bundled_wit.cli_command_0_3_0 else bundled_wit.cli_command, .name = w };
+        }
+    }
+    return switch (opts.exec_model) {
+        .command => .{ .wit_source = if (is_p3) bundled_wit.cli_command_0_3_0 else bundled_wit.cli_command, .name = "command" },
+        .reactor => .{ .wit_source = if (is_p3) bundled_wit.cli_imports_0_3_0 else bundled_wit.cli_imports, .name = "imports" },
+    };
+}
+
+/// The symbols that a linker has to export so that `linkComponent` can lift the exports of the
+/// world that `opts` selects. Destructors and post-return functions are optional, so export only
+/// the symbols that are defined.
+pub fn worldExportSymbols(arena: Allocator, opts: LinkComponentOptions) ![]const []const u8 {
+    const world = try selectWorld(arena, opts, opts.wasi_version == .p3);
+    const payload = try encodeWorldFromSource(arena, world.wit_source, world.name);
+    const decoded = try wit.metadata_decode.decode(arena, payload);
+
+    var symbols: std.ArrayList([]const u8) = .empty;
+    for (decoded.externs) |ext| {
+        if (!ext.is_export) continue;
+        for (ext.funcs) |func| {
+            const name = try std.fmt.allocPrint(arena, "{s}#{s}", .{ ext.qualified_name, func.name });
+            try symbols.append(arena, name);
+            try symbols.append(arena, try std.fmt.allocPrint(arena, "cabi_post_{s}", .{name}));
+        }
+        for (ext.type_slots) |slot| switch (slot) {
+            .sub_resource => |name| try symbols.append(
+                arena,
+                try std.fmt.allocPrint(arena, "{s}#[dtor]{s}", .{ ext.qualified_name, name }),
+            ),
+            else => {},
+        };
+    }
+    for (decoded.func_externs) |func| {
+        if (func.is_export) try symbols.append(arena, func.name);
+    }
+    return symbols.items;
+}
+
+/// Name of a function that the world embedded in `core_wasm` exports and the module does not.
+fn findMissingExport(
+    arena: Allocator,
+    core_wasm: []const u8,
+    core_iface: *const adapter.core_imports.CoreInterface,
+) !?[]const u8 {
+    const meta = (try wit.metadata_decode.extractFromCoreWasm(core_wasm)) orelse return null;
+    const decoded = try wit.metadata_decode.decode(arena, meta.payload);
+    for (decoded.externs) |ext| {
+        if (!ext.is_export) continue;
+        for (ext.funcs) |func| {
+            const name = try std.fmt.allocPrint(arena, "{s}#{s}", .{ ext.qualified_name, func.name });
+            if (!exportsFunc(core_iface, name)) return name;
+        }
+    }
+    for (decoded.func_externs) |func| {
+        if (func.is_export and !exportsFunc(core_iface, func.name)) return func.name;
+    }
+    return null;
+}
+
+fn exportsFunc(core_iface: *const adapter.core_imports.CoreInterface, name: []const u8) bool {
+    for (core_iface.exports) |exp| {
+        if (exp.kind == .func and std.mem.eql(u8, exp.name, name)) return true;
+    }
+    return false;
 }
 
 fn appendUniqueString(arena: Allocator, list: *std.ArrayList([]const u8), value: []const u8) !void {
@@ -503,34 +599,10 @@ pub fn linkComponent(
         !(use_adapter_splice and opts.wit_source == null and opts.wit_world == null and !imports_other);
 
     if (needs_embedded_world) {
-        const wit_src: []const u8, const world_name: []const u8 = if (opts.wit_source) |src| .{
-            src,
-            try selectWorldNameFromSource(ar, src, opts.wit_world, opts.exec_model),
-        } else if (opts.wit_world) |w| blk: {
-            const world_is_p3 = is_p3 or std.mem.indexOf(u8, w, "0.3.") != null;
-            if (std.mem.indexOf(u8, w, "proxy") != null or
-                std.mem.indexOf(u8, w, "http") != null or
-                std.mem.indexOf(u8, w, "service") != null or
-                std.mem.indexOf(u8, w, "middleware") != null)
-            {
-                if (world_is_p3 or std.mem.indexOf(u8, w, "service") != null or std.mem.indexOf(u8, w, "middleware") != null) {
-                    const effective_w = if (std.mem.eql(u8, w, "proxy") or std.mem.eql(u8, w, "http")) "service" else w;
-                    break :blk .{ bundled_wit.http_worlds_0_3_0, effective_w };
-                }
-                break :blk .{ bundled_wit.http_proxy, w };
-            } else if (std.mem.eql(u8, w, "imports") or std.mem.startsWith(u8, w, "wasi:cli/imports")) {
-                break :blk .{ if (world_is_p3) bundled_wit.cli_imports_0_3_0 else bundled_wit.cli_imports, w };
-            } else {
-                break :blk .{ if (world_is_p3) bundled_wit.cli_command_0_3_0 else bundled_wit.cli_command, w };
-            }
-        } else switch (opts.exec_model) {
-            .command => .{ if (is_p3) bundled_wit.cli_command_0_3_0 else bundled_wit.cli_command, "command" },
-            .reactor => .{ if (is_p3) bundled_wit.cli_imports_0_3_0 else bundled_wit.cli_imports, "imports" },
-        };
-
-        const raw_payload = try encodeWorldForCore(ar, wit_src, world_name, core_iface);
+        const world = try selectWorld(ar, opts, is_p3);
+        const raw_payload = try encodeWorldForCore(ar, world.wit_source, world.name, core_iface);
         const final_payload = pruneEncodedWorldForCore(ar, raw_payload, core_iface);
-        const section_name = try std.fmt.allocPrint(ar, "component-type:{s}", .{shortWorldName(world_name)});
+        const section_name = try std.fmt.allocPrint(ar, "component-type:{s}", .{shortWorldName(world.name)});
         working_core = try embedCustomSection(ar, core_wasm, section_name, final_payload);
     }
 
@@ -539,10 +611,22 @@ pub fn linkComponent(
             .command => wasi_preview1_command_wasm,
             .reactor => wasi_preview1_reactor_wasm,
         };
-        return splice(gpa, working_core, adapter_bytes, "wasi_snapshot_preview1");
+        return splice(gpa, working_core, adapter_bytes, "wasi_snapshot_preview1") catch |err| switch (err) {
+            error.EmbedMissingRequiredExport => {
+                const name = try findMissingExport(ar, working_core, core_iface) orelse return err;
+                return missingExport(gpa, opts, name);
+            },
+            else => return err,
+        };
     }
 
+    if (try findMissingExport(ar, working_core, core_iface)) |name| return missingExport(gpa, opts, name);
     return buildComponent(gpa, working_core);
+}
+
+fn missingExport(gpa: Allocator, opts: LinkComponentOptions, name: []const u8) error{ OutOfMemory, MissingWorldExport } {
+    if (opts.missing_export) |out| out.* = try gpa.dupe(u8, name);
+    return error.MissingWorldExport;
 }
 
 test {
@@ -864,6 +948,130 @@ test "linkComponent: pure P2 command, custom WIT reactor, and preview1 fallback"
     });
     defer testing.allocator.free(p1_comp);
     try testing.expectEqualSlices(u8, "\x00asm\x0d\x00\x01\x00", p1_comp[0..8]);
+}
+
+test "worldExportSymbols: functions, destructors, and post-return functions" {
+    const testing = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    const symbols = try worldExportSymbols(arena.allocator(), .{
+        .exec_model = .reactor,
+        .wit_source =
+        \\package docs:shop@0.1.0;
+        \\
+        \\interface carts {
+        \\  resource cart {
+        \\    add: func(id: u32);
+        \\  }
+        \\  describe: func() -> string;
+        \\}
+        \\
+        \\world shop {
+        \\  export carts;
+        \\  export ping: func() -> u32;
+        \\}
+        ,
+    });
+    const expected = [_][]const u8{
+        "docs:shop/carts@0.1.0#[method]cart.add",
+        "docs:shop/carts@0.1.0#describe",
+        "cabi_post_docs:shop/carts@0.1.0#describe",
+        "docs:shop/carts@0.1.0#[dtor]cart",
+        "ping",
+    };
+    for (expected) |name| {
+        for (symbols) |symbol| {
+            if (std.mem.eql(u8, symbol, name)) break;
+        } else {
+            std.debug.print("missing {s}\n", .{name});
+            return error.TestExpectedSymbol;
+        }
+    }
+}
+
+test "linkComponent: names the export that a core module is missing" {
+    const testing = std.testing;
+    const empty_core = "\x00asm\x01\x00\x00\x00";
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "world w { export add: func(a: s32, b: s32) -> s32; }", "add" },
+        .{ "interface math { add: func(a: s32) -> s32; } world w { export math; }", "docs:adder/math@0.1.0#add" },
+    };
+    for (cases) |case| {
+        const source = try std.fmt.allocPrint(testing.allocator, "package docs:adder@0.1.0;\n{s}", .{case[0]});
+        defer testing.allocator.free(source);
+        var missing: []const u8 = undefined;
+        try testing.expectError(error.MissingWorldExport, linkComponent(testing.allocator, empty_core, .{
+            .exec_model = .reactor,
+            .wit_source = source,
+            .missing_export = &missing,
+        }));
+        defer testing.allocator.free(missing);
+        try testing.expectEqualStrings(case[1], missing);
+    }
+}
+
+test "linkComponent: keeps functions that the world exports directly when splicing an adapter" {
+    const testing = std.testing;
+    // Imports `proc_exit` from preview1, which selects the adapter, and exports `add`.
+    const core = "\x00asm\x01\x00\x00\x00" ++
+        "\x01\x0b\x02\x60\x01\x7f\x00\x60\x02\x7f\x7f\x01\x7f" ++
+        "\x02\x24\x01\x16wasi_snapshot_preview1\x09proc_exit\x00\x00" ++
+        "\x03\x02\x01\x01" ++
+        "\x05\x03\x01\x00\x01" ++
+        "\x07\x10\x02\x06memory\x02\x00\x03add\x00\x01" ++
+        "\x0a\x09\x01\x07\x00\x20\x00\x20\x01\x6a\x0b";
+    var options: LinkComponentOptions = .{
+        .exec_model = .reactor,
+        .wit_source =
+        \\package docs:adder@0.1.0;
+        \\world adder { export add: func(a: s32, b: s32) -> s32; }
+        ,
+    };
+    const bytes = try linkComponent(testing.allocator, core, options);
+    defer testing.allocator.free(bytes);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const component = try loader.load(bytes, arena.allocator());
+    try testing.expectEqual(1, component.exports.len);
+    try testing.expectEqualStrings("add", component.exports[0].name);
+
+    // A command only gets `wasi:cli/run`, so this must not silently drop `add`.
+    options.exec_model = .command;
+    try testing.expectError(error.UnsupportedAdapterShape, linkComponent(testing.allocator, core, options));
+}
+
+test "linkComponent: runs `_initialize` last" {
+    const testing = std.testing;
+    // `_initialize` and `add`, with and without an import that selects the preview1 adapter.
+    const plain = "\x00asm\x01\x00\x00\x00" ++
+        "\x01\x0a\x02\x60\x00\x00\x60\x02\x7f\x7f\x01\x7f" ++
+        "\x03\x03\x02\x00\x01" ++
+        "\x07\x15\x02\x0b_initialize\x00\x00\x03add\x00\x01" ++
+        "\x0a\x0c\x02\x02\x00\x0b\x07\x00\x20\x00\x20\x01\x6a\x0b";
+    const preview1 = "\x00asm\x01\x00\x00\x00" ++
+        "\x01\x0e\x03\x60\x00\x00\x60\x02\x7f\x7f\x01\x7f\x60\x01\x7f\x00" ++
+        "\x02\x24\x01\x16wasi_snapshot_preview1\x09proc_exit\x00\x02" ++
+        "\x03\x03\x02\x00\x01" ++
+        "\x05\x03\x01\x00\x01" ++
+        "\x07\x1e\x03\x06memory\x02\x00\x0b_initialize\x00\x01\x03add\x00\x02" ++
+        "\x0a\x0c\x02\x02\x00\x0b\x07\x00\x20\x00\x20\x01\x6a\x0b";
+    for ([_][]const u8{ plain, preview1 }) |core| {
+        const bytes = try linkComponent(testing.allocator, core, .{
+            .exec_model = .reactor,
+            .wit_source =
+            \\package docs:adder@0.1.0;
+            \\world adder { export add: func(a: s32, b: s32) -> s32; }
+            ,
+        });
+        defer testing.allocator.free(bytes);
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const component = try loader.load(bytes, arena.allocator());
+        const last = component.core_instances[component.core_instances.len - 1].instantiate;
+        try testing.expectEqual(component.core_modules.len - 1, last.module_idx);
+        try testing.expectEqualStrings("_initialize", component.aliases[component.aliases.len - 1].instance_export.name);
+    }
 }
 
 test "WASI 0.3.0: encodeWorldFromSource and linkComponent P3 command" {

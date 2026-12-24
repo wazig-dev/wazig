@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package WASI wazig with a Wasm-focused lib/ subset into wazig.tar.zst and wazig.tar.zst.ghr."""
+"""Package wazigi, the WASI compiler, with a Wasm-focused lib/ subset into wazigi.tar.zst and wazigi.tar.zst.ghr."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import tempfile
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 log = logging.getLogger(__name__)
 
-VALID_FLAVORS = ("wazig",)
+VALID_FLAVORS = ("wazigi",)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -280,11 +280,11 @@ def verify_bundle(archive_path: Path, sidecar_path: Path, flavor: str) -> list[s
 
 
 def package_bundle(flavor: str, stage_prefix: Path, out_dir: Path) -> tuple[Path, Path]:
-    """Stage and package wazig.tar.zst and wazig.tar.zst.ghr into out_dir."""
+    """Stage and package wazigi.tar.zst and wazigi.tar.zst.ghr into out_dir."""
     if flavor not in VALID_FLAVORS:
         raise ValueError(
             f"Unsupported WASI flavor {flavor!r}; expected one of {VALID_FLAVORS} "
-            "(native wazigc/wazigl use scripts/package_native_bundle.py)"
+            "(native wazig/wazigb use scripts/package_native_bundle.py)"
         )
 
     wasm_src = stage_prefix / "bin" / "zig.wasm"
@@ -324,9 +324,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--flavor",
-        default="wazig",
+        default="wazigi",
         choices=VALID_FLAVORS,
-        help="WASI release flavor (wazig)",
+        help="WASI release flavor (wazigi)",
     )
     parser.add_argument(
         "--stage-prefix",
@@ -338,7 +338,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--out-dir",
         default=Path("dist"),
         type=Path,
-        help="Output directory for wazig.tar.zst and wazig.tar.zst.ghr",
+        help="Output directory for wazigi.tar.zst and wazigi.tar.zst.ghr",
     )
     return parser.parse_args(argv)
 

@@ -196,10 +196,13 @@ const Wasm = struct {
                 else => "_start",
             },
         };
+        // Only libc's startup object defines `_initialize`, and components do not need it.
+        const initialize_is_optional = comp.config.wasi_exec_model == .reactor and !comp.config.link_libc and
+            (target.os.tag == .wasip2 or target.os.tag == .wasip3);
         return .{
             .entry_name = switch (options.entry) {
                 .disabled => null,
-                .default => if (comp.config.output_mode != .Exe) null else default_entry_name,
+                .default => if (comp.config.output_mode != .Exe or initialize_is_optional) null else default_entry_name,
                 .enabled => default_entry_name,
                 .named => |name| name,
             },
@@ -1709,6 +1712,20 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
             .{},
         );
     } else {
+        const wit_source = if (wasm.wit_path) |wit_path|
+            readWitPathAlloc(io, gpa, wit_path) catch |err|
+                return diags.fail("failed to read WIT path '{s}': {s}", .{ wit_path, @errorName(err) })
+        else
+            null;
+        defer if (wit_source) |s| gpa.free(s);
+
+        var component_options: wasm_component.LinkComponentOptions = .{
+            .exec_model = if (comp.config.output_mode == .Lib) .reactor else comp.config.wasi_exec_model,
+            .wasi_version = if (target.os.tag == .wasip3) .p3 else .p2,
+            .wit_source = wit_source,
+            .wit_world = wasm.wit_world,
+        };
+
         // Create an LLD command line and invoke it.
         var argv = std.array_list.Managed([]const u8).init(gpa);
         defer argv.deinit();
@@ -1814,6 +1831,18 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
 
         if (target.os.tag == .wasip2 or target.os.tag == .wasip3) {
             try argv.append("--export-if-defined=cabi_realloc");
+            if (comp.config.wasi_exec_model == .reactor) {
+                try argv.append("--export-if-defined=_initialize");
+            }
+            if (wit_source != null or wasm.wit_world != null) {
+                const symbols = wasm_component.worldExportSymbols(arena, component_options) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return diags.fail("failed to read the WIT world: {s}", .{@errorName(err)}),
+                };
+                for (symbols) |symbol| {
+                    try argv.append(try arena.print("--export-if-defined={s}", .{symbol}));
+                }
+            }
         }
 
         if (comp.config.rdynamic) {
@@ -1921,13 +1950,6 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
                 return diags.fail("failed to read core wasm '{s}': {s}", .{ full_out_path, @errorName(err) });
             defer gpa.free(core_wasm_bytes);
 
-            const wit_source = if (wasm.wit_path) |wit_path|
-                readWitPathAlloc(io, gpa, wit_path) catch |err|
-                    return diags.fail("failed to read WIT path '{s}': {s}", .{ wit_path, @errorName(err) })
-            else
-                null;
-            defer if (wit_source) |s| gpa.free(s);
-
             const custom_adapter_bytes = if (wasm.wasi_adapter_path) |adapter_path|
                 Io.Dir.cwd().readFileAlloc(io, adapter_path, gpa, .unlimited) catch |err|
                     return diags.fail("failed to read WASI adapter file '{s}': {s}", .{ adapter_path, @errorName(err) })
@@ -1935,19 +1957,15 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
                 null;
             defer if (custom_adapter_bytes) |b| gpa.free(b);
 
-            const exec_model: std.builtin.WasiExecModel = if (comp.config.output_mode == .Lib)
-                .reactor
-            else
-                comp.config.wasi_exec_model;
-
-            const component_bytes = wasm_component.linkComponent(gpa, core_wasm_bytes, .{
-                .exec_model = exec_model,
-                .wasi_version = if (target.os.tag == .wasip3) .p3 else .p2,
-                .wit_source = wit_source,
-                .wit_world = wasm.wit_world,
-                .custom_adapter_bytes = custom_adapter_bytes,
-            }) catch |err| switch (err) {
+            var missing_export: []const u8 = undefined;
+            component_options.custom_adapter_bytes = custom_adapter_bytes;
+            component_options.missing_export = &missing_export;
+            const component_bytes = wasm_component.linkComponent(gpa, core_wasm_bytes, component_options) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
+                error.MissingWorldExport => {
+                    defer gpa.free(missing_export);
+                    return diags.fail("the WIT world exports '{s}', but the program does not", .{missing_export});
+                },
                 else => return diags.fail("failed to build WASI component: {s}", .{@errorName(err)}),
             };
             defer gpa.free(component_bytes);

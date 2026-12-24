@@ -105,19 +105,19 @@ class PackageNativeBundleTests(unittest.TestCase):
         glibc_hdr.write_text("/* glibc stubs */\n", encoding="utf-8")
         return prefix
 
-    def test_packages_wazigc_linux_bundles(self) -> None:
-        version = "0.17.1-wazigc.1"
+    def test_packages_wazigb_linux_bundles(self) -> None:
+        version = "1.0.0-beta.2"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             out_dir = root / "dist"
             for target in ("x86_64-linux", "aarch64-linux"):
                 prefix = self.make_fake_flat_prefix(root, target=target)
-                archive = pkg.package_bundle("wazigc", target, version, prefix, out_dir)
-                bundle_name = f"wazigc-{target}-{version}"
+                archive = pkg.package_bundle("wazigb", target, version, prefix, out_dir)
+                bundle_name = f"wazigb-{target}-{version}"
                 self.assertEqual(archive, out_dir / f"{bundle_name}.tar.zst")
 
-                members = pkg.verify_bundle(archive, "wazigc", target, version)
-                self.assertIn(f"{bundle_name}/wazigc", members)
+                members = pkg.verify_bundle(archive, "wazigb", target, version)
+                self.assertIn(f"{bundle_name}/wazigb", members)
                 self.assertNotIn(f"{bundle_name}/zig", members)
                 self.assertIn(f"{bundle_name}/LICENSE", members)
                 self.assertIn(f"{bundle_name}/README.md", members)
@@ -126,21 +126,21 @@ class PackageNativeBundleTests(unittest.TestCase):
                 self.assertFalse(any(m.startswith(f"{bundle_name}/doc/") for m in members))
                 self.assertEqual(list(out_dir.glob("*.minisig")), [])
 
-    def test_packages_all_five_wazigl_bundles(self) -> None:
-        version = "0.17.1-wazigl.2"
+    def test_packages_all_five_wazig_bundles(self) -> None:
+        version = "1.0.0-beta.2"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             out_dir = root / "dist"
-            for target in pkg.FLAVOR_TARGETS["wazigl"]:
+            for target in pkg.FLAVOR_TARGETS["wazig"]:
                 prefix = self.make_fake_flat_prefix(root, target=target)
-                archive = pkg.package_bundle("wazigl", target, version, prefix, out_dir)
-                bundle_name = f"wazigl-{target}-{version}"
+                archive = pkg.package_bundle("wazig", target, version, prefix, out_dir)
+                bundle_name = f"wazig-{target}-{version}"
                 expected_ext = "zip" if target == "x86_64-windows" else "tar.zst"
-                expected_exe = "wazigl.exe" if target == "x86_64-windows" else "wazigl"
+                expected_exe = "wazig.exe" if target == "x86_64-windows" else "wazig"
                 unrenamed = "zig.exe" if target == "x86_64-windows" else "zig"
 
                 self.assertEqual(archive, out_dir / f"{bundle_name}.{expected_ext}")
-                members = pkg.verify_bundle(archive, "wazigl", target, version)
+                members = pkg.verify_bundle(archive, "wazig", target, version)
                 self.assertIn(f"{bundle_name}/{expected_exe}", members)
                 self.assertNotIn(f"{bundle_name}/{unrenamed}", members)
                 self.assertIn(f"{bundle_name}/LICENSE", members)
@@ -148,33 +148,33 @@ class PackageNativeBundleTests(unittest.TestCase):
                 self.assertIn(f"{bundle_name}/lib/std/std.zig", members)
                 self.assertEqual(list(out_dir.glob("*.minisig")), [])
 
-    def test_rejects_non_linux_targets_for_wazigc(self) -> None:
+    def test_rejects_non_linux_targets_for_wazigb(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             prefix = self.make_fake_flat_prefix(root, target="aarch64-macos")
-            with self.assertRaisesRegex(ValueError, "Unsupported target 'aarch64-macos' for flavor 'wazigc'"):
-                pkg.package_bundle("wazigc", "aarch64-macos", "0.17.1-wazigc.1", prefix, root / "dist")
+            with self.assertRaisesRegex(ValueError, "Unsupported target 'aarch64-macos' for flavor 'wazigb'"):
+                pkg.package_bundle("wazigb", "aarch64-macos", "1.0.0-beta.2", prefix, root / "dist")
 
     def test_rejects_wrong_elf_architecture(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             prefix = self.make_fake_flat_prefix(root, target="x86_64-linux")
             with self.assertRaisesRegex(ValueError, "e_machine mismatch"):
-                pkg.package_bundle("wazigc", "aarch64-linux", "0.17.1-wazigc.1", prefix, root / "dist")
+                pkg.package_bundle("wazigb", "aarch64-linux", "1.0.0-beta.2", prefix, root / "dist")
 
     def test_rejects_dynamically_linked_elf_with_pt_interp(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             prefix = self.make_fake_flat_prefix(root, target="x86_64-linux", with_interp=True)
             with self.assertRaisesRegex(ValueError, "PT_INTERP"):
-                pkg.package_bundle("wazigl", "x86_64-linux", "0.17.1-wazigl.2", prefix, root / "dist")
+                pkg.package_bundle("wazig", "x86_64-linux", "1.0.0-beta.2", prefix, root / "dist")
 
     def test_rejects_wrong_macho_architecture(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             prefix = self.make_fake_flat_prefix(root, target="aarch64-macos")
             with self.assertRaisesRegex(ValueError, "Mach-O cputype mismatch"):
-                pkg.package_bundle("wazigl", "x86_64-macos", "0.17.1-wazigl.2", prefix, root / "dist")
+                pkg.package_bundle("wazig", "x86_64-macos", "1.0.0-beta.2", prefix, root / "dist")
 
     def test_rejects_wrong_pe_architecture_and_dll(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -185,7 +185,7 @@ class PackageNativeBundleTests(unittest.TestCase):
                 exe_bytes=make_fake_pe64(machine=0xAA64),
             )
             with self.assertRaisesRegex(ValueError, "PE machine mismatch"):
-                pkg.package_bundle("wazigl", "x86_64-windows", "0.17.1-wazigl.2", bad_arch, root / "dist1")
+                pkg.package_bundle("wazig", "x86_64-windows", "1.0.0-beta.2", bad_arch, root / "dist1")
 
             bad_dll = self.make_fake_flat_prefix(
                 root / "bad_dll",
@@ -193,7 +193,7 @@ class PackageNativeBundleTests(unittest.TestCase):
                 exe_bytes=make_fake_pe64(characteristics=pkg.IMAGE_FILE_EXECUTABLE_IMAGE | pkg.IMAGE_FILE_DLL),
             )
             with self.assertRaisesRegex(ValueError, "not DLL"):
-                pkg.package_bundle("wazigl", "x86_64-windows", "0.17.1-wazigl.2", bad_dll, root / "dist2")
+                pkg.package_bundle("wazig", "x86_64-windows", "1.0.0-beta.2", bad_dll, root / "dist2")
 
     def test_rejects_unexpected_doc_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -202,14 +202,14 @@ class PackageNativeBundleTests(unittest.TestCase):
             (prefix / "doc").mkdir()
             (prefix / "doc" / "langref.html").write_text("<html/>\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "Unexpected doc/ directory"):
-                pkg.package_bundle("wazigc", "x86_64-linux", "0.17.1-wazigc.1", prefix, root / "dist")
+                pkg.package_bundle("wazigb", "x86_64-linux", "1.0.0-beta.2", prefix, root / "dist")
 
     def test_rejects_leading_v_in_version(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             prefix = self.make_fake_flat_prefix(root, target="x86_64-linux")
             with self.assertRaisesRegex(ValueError, "must not start with 'v'"):
-                pkg.package_bundle("wazigc", "x86_64-linux", "v0.17.1-wazigc.1", prefix, root / "dist")
+                pkg.package_bundle("wazigb", "x86_64-linux", "v1.0.0-beta.2", prefix, root / "dist")
 
     def test_rejects_excluded_testdata_extension_in_lib(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -217,7 +217,7 @@ class PackageNativeBundleTests(unittest.TestCase):
             prefix = self.make_fake_flat_prefix(root, target="x86_64-linux")
             (prefix / "lib" / "std" / "bad.tzif").write_bytes(b"tzif")
             with self.assertRaisesRegex(ValueError, "Forbidden file extension"):
-                pkg.package_bundle("wazigl", "x86_64-linux", "0.17.1-wazigl.2", prefix, root / "dist")
+                pkg.package_bundle("wazig", "x86_64-linux", "1.0.0-beta.2", prefix, root / "dist")
 
     def test_rejects_stale_minisig_in_out_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -225,9 +225,9 @@ class PackageNativeBundleTests(unittest.TestCase):
             prefix = self.make_fake_flat_prefix(root, target="x86_64-linux")
             out_dir = root / "dist"
             out_dir.mkdir(parents=True)
-            (out_dir / "wazigc-x86_64-linux-0.17.1-wazigc.1.tar.zst.minisig").write_text("sig\n", encoding="utf-8")
+            (out_dir / "wazigb-x86_64-linux-1.0.0-beta.2.tar.zst.minisig").write_text("sig\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "minisig"):
-                pkg.package_bundle("wazigc", "x86_64-linux", "0.17.1-wazigc.1", prefix, out_dir)
+                pkg.package_bundle("wazigb", "x86_64-linux", "1.0.0-beta.2", prefix, out_dir)
 
 
 if __name__ == "__main__":

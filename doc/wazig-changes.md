@@ -2,6 +2,25 @@
 
 This document catalogs the compiler, linker, standard library, and C library (`lib/c`) changes on the `wazig` branch, originally branched from the Zig 0.17.0 release ([`7647adab80`](https://github.com/cataggar/zig/commit/7647adab80dd088f4de3610fd245915a912eb6ad)) and updated to the Zig 0.17.1 release ([`be248cc1fd`](https://codeberg.org/ziglang/zig/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe)). Changes are grouped into self-contained functional areas with their commits, pull requests, and affected files.
 
+## v1.0.0-beta.2
+
+- **Names:** the three compilers have new names. `wazig` is now the native compiler with LLVM, so it can take the place of `zig`.
+
+  | What it is | v1.0.0-beta.1 | v1.0.0-beta.2 |
+  | --- | --- | --- |
+  | Native, with LLVM, Clang, and LLD | `wazigl` | `wazig` |
+  | Native, with only Zig's self-hosted backends | `wazigc` | `wazigb` |
+  | WebAssembly, runs in Wasmtime | `wazig` | `wazigi` |
+
+- **Versions:** `wazig version` prints the Zig version, 0.17.1, because other tools read it to decide what the compiler supports. In `wazig env`, `version` is the Zig version and `wazig_version` is the wazig version.
+- **Custom WIT components:** a `wasm32-wasip2` or `wasm32-wasip3` reactor built with `-fwit-path` links with the default linker, without extra flags. These mistakes and bugs no longer produce a component that is wrong or does not load:
+  - If the program does not define a function that the WIT world exports, the build fails and names it.
+  - With libc, functions that the world exports directly are no longer left out.
+  - With libc, C and C++ constructors run.
+  - On Preview 2 with libc, calls such as `getenv`, `time`, and `printf` work. They trapped.
+
+The rest of this document uses the names from the release it describes.
+
 ## v1.0.0-beta.1
 
 Changes since `v0.17.1-wazig.1`:

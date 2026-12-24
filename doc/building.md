@@ -1,8 +1,8 @@
 # Building Zig from Source
 
-## Building `wazig` (`wasm64-wasip3`)
+## Building `wazigi` (`wasm64-wasip3`)
 
-To build the self-hosted WebAssembly compiler (`wazig.wasm`) using a host Zig 0.17.1 binary (`$HOST_ZIG`) — release builds use `-Doptimize=ReleaseFast` (use `-Doptimize=ReleaseSafe` for custom builds with internal compiler assertions enabled):
+To build the self-hosted WebAssembly compiler (`wazigi.wasm`) using a host Zig 0.17.1 binary (`$HOST_ZIG`) — release builds use `-Doptimize=ReleaseFast` (use `-Doptimize=ReleaseSafe` for custom builds with internal compiler assertions enabled):
 
 ```sh
 # 1. Build stage3-host compiler
@@ -13,9 +13,9 @@ ZIG_LIB_DIR="$PWD/lib" "$HOST_ZIG" build \
   -Doptimize=ReleaseFast \
   -Dno-langref
 
-# 2. Cross-compile stage3-wazig for wasm64-wasip3
+# 2. Cross-compile stage3-wazigi for wasm64-wasip3
 ./stage3-host/bin/zig build \
-  --prefix stage3-wazig \
+  --prefix stage3-wazigi \
   -Dtarget=wasm64-wasip3 \
   -Dcpu=generic+simd128+relaxed_simd+tail_call+wide_arithmetic+extended_const \
   -Denable-llvm=false \
@@ -25,18 +25,18 @@ ZIG_LIB_DIR="$PWD/lib" "$HOST_ZIG" build \
   -Dno-langref
 ```
 
-Package `wazig` into `wazig.tar.zst` and `wazig.tar.zst.ghr`:
+Package `wazigi` into `wazigi.tar.zst` and `wazigi.tar.zst.ghr`:
 
 ```sh
-python3 scripts/package_wazig_bundle.py \
-  --flavor wazig \
-  --stage-prefix stage3-wazig \
+python3 scripts/package_wazigi_bundle.py \
+  --flavor wazigi \
+  --stage-prefix stage3-wazigi \
   --out-dir dist
 ```
 
-## Building `wazigc` (`x86_64-linux` and `aarch64-linux`, without LLVM)
+## Building `wazigb` (`x86_64-linux` and `aarch64-linux`, without LLVM)
 
-To build the native Linux self-hosted compiler (`wazigc`) using Zig's native backends (`-Denable-llvm=false -Duse-llvm=false`) and a host Zig 0.17.1 binary (`$HOST_ZIG`):
+To build the native Linux self-hosted compiler (`wazigb`) using Zig's native backends (`-Denable-llvm=false -Duse-llvm=false`) and a host Zig 0.17.1 binary (`$HOST_ZIG`):
 
 ```sh
 # 1. Build fast stage3-host compiler (have_llvm=false)
@@ -60,20 +60,20 @@ for TARGET in x86_64-linux aarch64-linux; do
     -Doptimize=ReleaseSafe \
     -Dstrip \
     -Dno-langref \
-    -Dversion-string=0.17.1-wazigc.1
+    -Dversion-string=1.0.0-beta.2
 
   python3 scripts/package_native_bundle.py \
-    --flavor wazigc \
+    --flavor wazigb \
     --target "${TARGET}" \
-    --version 0.17.1-wazigc.1 \
+    --version 1.0.0-beta.2 \
     --stage-prefix "stage3-${TARGET}" \
     --out-dir dist
 done
 ```
 
-## Building `wazigl` (Native Multi-Platform, with Static LLVM)
+## Building `wazig` (Native Multi-Platform, with Static LLVM)
 
-To build native `wazigl` with LLVM, Clang, and LLD statically linked in (requiring `llvm-zig-22.1.8-p1-<target>` from `cataggar/llvm` and a host Zig 0.17.1 binary `$HOST_ZIG`):
+To build native `wazig` with LLVM, Clang, and LLD statically linked in (requiring `llvm-zig-22.1.8-p1-<target>` from `cataggar/llvm` and a host Zig 0.17.1 binary `$HOST_ZIG`):
 
 ```sh
 # Linux (builds stage3-host first so static *-linux-musl uses this branch's lib/c;
@@ -102,18 +102,18 @@ for TARGET in x86_64-linux aarch64-linux; do
     -Doptimize=ReleaseSafe \
     -Dstrip \
     -Dno-langref \
-    -Dversion-string=0.17.1-wazigl.2
+    -Dversion-string=1.0.0-beta.2
 
   python3 scripts/package_native_bundle.py \
-    --flavor wazigl \
+    --flavor wazig \
     --target "${TARGET}" \
-    --version 0.17.1-wazigl.2 \
+    --version 1.0.0-beta.2 \
     --stage-prefix "stage3-${TARGET}" \
     --out-dir dist
 done
 ```
 
-On macOS (`aarch64-macos` / `x86_64-macos`) or Windows (`x86_64-windows` with `-Dtarget=x86_64-windows-msvc`), invoke `$HOST_ZIG` directly with `ZIG_LIB_DIR="$PWD/lib"`, `--search-prefix "$LLVM_PREFIX"`, `-Dflat`, `-Denable-llvm=true`, `-Dstatic-llvm`, `-Duse-zig-libcxx`, `-Doptimize=ReleaseSafe`, `-Dstrip`, `-Dno-langref`, and package with `python3 scripts/package_native_bundle.py --flavor wazigl --target <target> ...`.
+On macOS (`aarch64-macos` / `x86_64-macos`) or Windows (`x86_64-windows` with `-Dtarget=x86_64-windows-msvc`), invoke `$HOST_ZIG` directly with `ZIG_LIB_DIR="$PWD/lib"`, `--search-prefix "$LLVM_PREFIX"`, `-Dflat`, `-Denable-llvm=true`, `-Dstatic-llvm`, `-Duse-zig-libcxx`, `-Doptimize=ReleaseSafe`, `-Dstrip`, `-Dno-langref`, and package with `python3 scripts/package_native_bundle.py --flavor wazig --target <target> ...`.
 
 ## Building from Source (CMake)
 
