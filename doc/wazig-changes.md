@@ -12,6 +12,7 @@ This document catalogs the compiler, linker, standard library, and C library (`l
   | Native, with only Zig's self-hosted backends | `wazigc` | `wazigb` |
   | WebAssembly, runs in Wasmtime | `wazig` | `wazigi` |
 
+- **Windows on Arm:** `wazig` is available for `aarch64-windows`.
 - **Versions:** `wazig version` prints the Zig version, 0.17.1, because other tools read it to decide what the compiler supports. In `wazig env`, `version` is the Zig version and `wazig_version` is the wazig version.
 - **Custom WIT components:** a `wasm32-wasip2` or `wasm32-wasip3` reactor built with `-fwit-path` links with the default linker, without extra flags. These mistakes and bugs no longer produce a component that is wrong or does not load:
   - If the program does not define a function that the WIT world exports, the build fails and names it.

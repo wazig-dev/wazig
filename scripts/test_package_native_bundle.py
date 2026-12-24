@@ -126,7 +126,7 @@ class PackageNativeBundleTests(unittest.TestCase):
                 self.assertFalse(any(m.startswith(f"{bundle_name}/doc/") for m in members))
                 self.assertEqual(list(out_dir.glob("*.minisig")), [])
 
-    def test_packages_all_five_wazig_bundles(self) -> None:
+    def test_packages_all_wazig_bundles(self) -> None:
         version = "1.0.0-beta.2"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -135,9 +135,9 @@ class PackageNativeBundleTests(unittest.TestCase):
                 prefix = self.make_fake_flat_prefix(root, target=target)
                 archive = pkg.package_bundle("wazig", target, version, prefix, out_dir)
                 bundle_name = f"wazig-{target}-{version}"
-                expected_ext = "zip" if target == "x86_64-windows" else "tar.zst"
-                expected_exe = "wazig.exe" if target == "x86_64-windows" else "wazig"
-                unrenamed = "zig.exe" if target == "x86_64-windows" else "zig"
+                expected_ext = "zip" if target.endswith("-windows") else "tar.zst"
+                expected_exe = "wazig.exe" if target.endswith("-windows") else "wazig"
+                unrenamed = "zig.exe" if target.endswith("-windows") else "zig"
 
                 self.assertEqual(archive, out_dir / f"{bundle_name}.{expected_ext}")
                 members = pkg.verify_bundle(archive, "wazig", target, version)

@@ -29,6 +29,7 @@ FLAVOR_TARGETS: dict[str, tuple[str, ...]] = {
         "aarch64-macos",
         "x86_64-macos",
         "x86_64-windows",
+        "aarch64-windows",
     ),
 }
 ALL_TARGETS = (
@@ -37,6 +38,7 @@ ALL_TARGETS = (
     "aarch64-macos",
     "x86_64-macos",
     "x86_64-windows",
+    "aarch64-windows",
 )
 
 TARGET_ELF_MACHINE: dict[str, int] = {
@@ -58,6 +60,7 @@ MH_EXECUTE = 2
 
 TARGET_PE_MACHINE: dict[str, int] = {
     "x86_64-windows": 0x8664,  # IMAGE_FILE_MACHINE_AMD64
+    "aarch64-windows": 0xAA64,  # IMAGE_FILE_MACHINE_ARM64
 }
 PE32PLUS_OPT_MAGIC = 0x020B
 IMAGE_FILE_EXECUTABLE_IMAGE = 0x0002

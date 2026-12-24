@@ -90,6 +90,7 @@ jobs:
           - { flavor: wazig, target: aarch64-linux, runner: ubuntu-24.04-arm, artifact: wazig-linux }
           - { flavor: wazig, target: x86_64-macos, runner: macos-15-intel, artifact: wazig-x86_64-macos }
           - { flavor: wazig, target: x86_64-windows, runner: windows-2025, artifact: wazig-x86_64-windows }
+          - { flavor: wazig, target: aarch64-windows, runner: windows-11-arm, artifact: wazig-aarch64-windows }
           - { flavor: wazigb, target: x86_64-linux, runner: ubuntu-24.04, artifact: wazigb-release-assets }
           - { flavor: wazigb, target: aarch64-linux, runner: ubuntu-24.04-arm, artifact: wazigb-release-assets }
     env:
@@ -173,6 +174,7 @@ jobs:
           expected=(
             "wazig-aarch64-linux-${VERSION}.tar.zst"
             "wazig-aarch64-macos-${VERSION}.tar.zst"
+            "wazig-aarch64-windows-${VERSION}.zip"
             "wazig-x86_64-linux-${VERSION}.tar.zst"
             "wazig-x86_64-macos-${VERSION}.tar.zst"
             "wazig-x86_64-windows-${VERSION}.zip"

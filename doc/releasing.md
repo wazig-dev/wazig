@@ -36,7 +36,7 @@ Pull requests that change the pipeline run the same jobs with a `0.0.0-ci.N` ver
    python3 scripts/smoke_release.py candidate/wazig-aarch64-macos-1.0.0-beta.2.tar.zst --flavor wazig --version 1.0.0-beta.2
    ```
 
-3. Create a draft release with all 11 files. Do not use `--prerelease`, even for a beta: `ghr install` without a version only finds the latest normal release.
+3. Create a draft release with all 12 files. Do not use `--prerelease`, even for a beta: `ghr install` without a version only finds the latest normal release.
 
    ```sh
    gh release create v1.0.0-beta.2 --repo wazig-dev/wazig --verify-tag --draft --title "wazig v1.0.0-beta.2" --notes-file notes.md *
