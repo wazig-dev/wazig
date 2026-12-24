@@ -415,6 +415,44 @@ test PageAllocator {
     }
 }
 
+test "PageAllocator frees memory at the limit on memory mappings" {
+    // This needs a lot of address space.
+    if (builtin.os.tag != .linux or @sizeOf(usize) < 8) return error.SkipZigTest;
+
+    const posix = std.posix;
+    const page_size = pageSize();
+    const allocation = try page_allocator.alignedAlloc(u8, .fromByteUnits(page_size_min), 3 * page_size);
+    defer page_allocator.free(allocation);
+    @memset(allocation, 0x12);
+
+    // Pages with alternating protection each need their own mapping. This is enough for the default
+    // `vm.max_map_count` of 65530.
+    const filler = try posix.mmap(null, page_size << 16, .{}, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer {
+        // Merge them first, so that `munmap` can't fail because of the limit.
+        _ = posix.system.mprotect(filler.ptr, filler.len, .{});
+        posix.munmap(filler);
+    }
+    var offset = page_size;
+    while (offset < filler.len) : (offset += 2 * page_size) {
+        const page: []align(page_size_min) u8 = @alignCast(filler[offset..][0..page_size]);
+        switch (posix.errno(posix.system.mprotect(page.ptr, page.len, .{ .READ = true }))) {
+            .SUCCESS => {},
+            .NOMEM => break,
+            else => |err| return posix.unexpectedErrno(err),
+        }
+    } else return error.SkipZigTest; // The limit is higher here.
+
+    // Without its middle page, `allocation` would need two mappings.
+    const middle: []align(page_size_min) u8 = @alignCast(allocation[page_size..][0..page_size]);
+    PageAllocator.unmap(middle);
+
+    // The addresses are still mapped, but the memory was given back.
+    try testing.expect(mem.allEqual(u8, middle, 0));
+    try testing.expect(mem.allEqual(u8, allocation[0..page_size], 0x12));
+    try testing.expect(mem.allEqual(u8, allocation[2 * page_size ..], 0x12));
+}
+
 test ArenaAllocator {
     var arena_allocator = ArenaAllocator.init(page_allocator);
     defer arena_allocator.deinit();

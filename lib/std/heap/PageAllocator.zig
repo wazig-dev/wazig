@@ -144,9 +144,9 @@ pub fn map(n: usize, alignment: Alignment) ?[*]u8 {
     // that the range of memory we were provided had a proper alignment in it
     // somewhere. The extra bytes could be at the beginning, or end, or both.
     const drop_len = result_ptr - slice.ptr;
-    if (drop_len != 0) posix.munmap(slice[0..drop_len]);
+    if (drop_len != 0) munmap(slice[0..drop_len]);
     const remaining_len = overalloc_len - drop_len;
-    if (remaining_len > page_aligned_len) posix.munmap(@alignCast(result_ptr[page_aligned_len..remaining_len]));
+    if (remaining_len > page_aligned_len) munmap(@alignCast(result_ptr[page_aligned_len..remaining_len]));
 
     if (enable_hints) {
         const new_hint: [*]align(page_size_min) u8 = @alignCast(result_ptr + switch (stack_direction) {
@@ -192,8 +192,19 @@ pub fn unmap(memory: []align(page_size_min) u8) void {
         _ = ntdll.NtFreeVirtualMemory(windows.GetCurrentProcess(), @ptrCast(&base_addr), &region_size, .{ .RELEASE = true });
     } else {
         const page_aligned_len = mem.alignForward(usize, memory.len, std.heap.pageSize());
-        posix.munmap(memory.ptr[0..page_aligned_len]);
+        munmap(memory.ptr[0..page_aligned_len]);
     }
+}
+
+/// The kernel merges adjacent mappings, so freeing one allocation can split a mapping in two. Linux
+/// refuses to do that when the process already has as many mappings as `vm.max_map_count` allows.
+/// Deallocation must succeed, so keep the addresses in that case and give back only the memory.
+fn munmap(memory: []align(page_size_min) u8) void {
+    if (native_os == .linux) switch (posix.errno(posix.system.munmap(memory.ptr, memory.len))) {
+        .SUCCESS => {},
+        .NOMEM => _ = posix.system.madvise(memory.ptr, memory.len, posix.MADV.DONTNEED),
+        else => unreachable,
+    } else posix.munmap(memory);
 }
 
 pub fn realloc(uncasted_memory: []u8, alignment: Alignment, new_len: usize, may_move: bool) ?[*]u8 {
@@ -238,7 +249,7 @@ pub fn realloc(uncasted_memory: []u8, alignment: Alignment, new_len: usize, may_
     if (new_size_aligned < page_aligned_len) {
         const ptr = memory.ptr + new_size_aligned;
         // TODO: if the next_mmap_addr_hint is within the unmapped range, update it
-        posix.munmap(@alignCast(ptr[0 .. page_aligned_len - new_size_aligned]));
+        munmap(@alignCast(ptr[0 .. page_aligned_len - new_size_aligned]));
         return memory.ptr;
     }
 
