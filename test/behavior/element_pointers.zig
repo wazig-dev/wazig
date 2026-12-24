@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const expectEqual = std.testing.expectEqual;
 
 const Table = struct {
@@ -125,4 +126,20 @@ test "element pointers from several places" {
     try expectEqual(2, d[2]);
     try expectEqual(comptime localArray(2, 5), localArray(2, 5));
     try expectEqual(comptime localArray(3, 3), localArray(3, 3));
+}
+
+var global: [64]u32 = undefined;
+
+noinline fn farFromGlobal(comptime offset: usize) [*]u8 {
+    return comptime @as([*]u8, @ptrCast(&global)) + offset;
+}
+
+test "comptime-known pointers far from a global" {
+    if (@bitSizeOf(usize) < 64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest; // TODO: more than 4 GiB is out of range for `adrp`
+
+    const base = @intFromPtr(&global);
+    inline for (.{ 8, (1 << 31) - 1, 1 << 31, (1 << 32) - 1, 1 << 32, 1 << 33 }) |offset| {
+        try expectEqual(base + offset, @intFromPtr(farFromGlobal(offset)));
+    }
 }
