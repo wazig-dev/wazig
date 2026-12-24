@@ -4,7 +4,7 @@
 
 Report vulnerabilities in wazig privately through [GitHub's private vulnerability reporting](https://github.com/wazig-dev/wazig/security/advisories/new). Please do not open a public issue.
 
-Include the output of `wazig version` and `wazig env`, the host and target, the Wasmtime version if one is involved, and the smallest input that shows the problem. Remove environment variables you do not want to share from the `env` output.
+Include the output of `wazig env`, the host and target, the Wasmtime version if one is involved, and the smallest input that shows the problem. Remove environment variables you do not want to share from the `env` output.
 
 wazig is not affiliated with the Zig Software Foundation. Report a problem here first unless you can reproduce it with an official Zig release. Report vulnerabilities in Wasmtime to the [Bytecode Alliance](https://bytecodealliance.org/security).
 
@@ -22,18 +22,18 @@ These are vulnerabilities:
 
 These are bugs, and belong in a normal issue: compiler crashes and hangs on malformed input, and undefined behavior in `ReleaseFast` or `ReleaseSmall` programs whose source code has undefined behavior.
 
-`build.zig` files run with your permissions in `wazigc` and `wazigl`, exactly as in Zig. Only build projects you trust.
+`build.zig` files run with your permissions in `wazig` and `wazigb`, exactly as in Zig. Only build projects you trust.
 
-## The `wazig` sandbox
+## The `wazigi` sandbox
 
-`wazig` runs inside Wasmtime. The command that `ghr` installs gives it read and write access to the current directory and its own `lib/` directory, and it can read your environment variables. It has no network access and cannot start processes. Use a current [Wasmtime release](https://docs.wasmtime.dev/stability-release.html); older ones have published advisories.
+`wazig` and `wazigb` are native programs and do not run in a sandbox. `wazigi` runs inside Wasmtime. The command that `ghr` installs gives it read and write access to the current directory and its own `lib/` directory, and it can read your environment variables. It has no network access and cannot start processes. Use a current [Wasmtime release](https://docs.wasmtime.dev/stability-release.html); older ones have published advisories.
 
 ## Verifying a release
 
 Releases built from `wazig-dev/wazig` include `SHA256SUMS` and GitHub build provenance attestations. The checksums only detect corrupted downloads. The attestation shows which commit and workflow built an archive:
 
 ```sh
-gh attestation verify wazig.tar.zst --repo wazig-dev/wazig
+gh attestation verify wazigi.tar.zst --repo wazig-dev/wazig
 ```
 
 The archives are not signed with minisign, and the macOS and Windows executables are not code signed.
