@@ -43,10 +43,7 @@
 //!     adapter doesn't use them) — rejected with
 //!     `error.UnsupportedAdapterShape`.
 //!   * Adapters whose body uses non-instance imports (also unused by
-//!     the v36.0.9 adapter). Type/func/value/component imports would
-//!     contribute to other indexspaces; we follow `decode.zig`'s
-//!     simplification and treat every import as an instance-import
-//!     for indexspace bookkeeping.
+//!     the v36.0.9 adapter).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -57,6 +54,7 @@ const loader = @import("../loader.zig");
 const writer = @import("../writer.zig");
 const leb128 = @import("../leb128.zig");
 const type_walk = @import("../type_walk.zig");
+const metadata_decode = @import("../wit/metadata_decode.zig");
 
 pub const Error = error{
     OutOfMemory,
@@ -152,11 +150,13 @@ pub fn gcWorld(
     // ── Step 2: liveness ──────────────────────────────────────────────────
     var live_decls = try std.DynamicBitSetUnmanaged.initEmpty(arena, pruned_body_decls.len);
     var live_types = try std.DynamicBitSetUnmanaged.initEmpty(arena, world.body_type_count);
-    // Instance count: number of imports (matching decode's bookkeeping).
+    // Instance count includes both imports and exports. Custom WIT worlds can
+    // export a type-providing interface before another exported interface uses
+    // one of its types.
     var inst_count: u32 = 0;
-    for (pruned_body_decls) |d| if (d == .import) {
-        inst_count += 1;
-    };
+    for (pruned_body_decls) |d| {
+        if (allocatesWorldBodyInstanceSlot(d)) inst_count += 1;
+    }
     var live_inst = try std.DynamicBitSetUnmanaged.initEmpty(arena, inst_count);
 
     // Seed: imports/exports matching the live name sets.
@@ -289,12 +289,20 @@ fn buildDeclMeta(arena: Allocator, decls: []const ctypes.Decl) Error![]const Dec
                             type_slot = type_cursor;
                             type_cursor += 1;
                         }
+                        if (ie.sort == .instance) {
+                            inst_slot = inst_cursor;
+                            inst_cursor += 1;
+                        }
                         try srefs.append(arena, ie.instance_idx);
                     },
                     .outer => |o| {
                         if (o.sort == .type) {
                             type_slot = type_cursor;
                             type_cursor += 1;
+                        }
+                        if (o.sort == .instance) {
+                            inst_slot = inst_cursor;
+                            inst_cursor += 1;
                         }
                         // outer-alias at body depth-0 references the
                         // wrapper's indexspace (boilerplate scope).
@@ -304,11 +312,17 @@ fn buildDeclMeta(arena: Allocator, decls: []const ctypes.Decl) Error![]const Dec
                 }
             },
             .import => |im| {
-                inst_slot = inst_cursor;
-                inst_cursor += 1;
+                if (im.desc == .instance) {
+                    inst_slot = inst_cursor;
+                    inst_cursor += 1;
+                }
                 try type_walk.collectExternDescRefs(arena, im.desc, &trefs);
             },
             .@"export" => |e| {
+                if (e.desc == .instance) {
+                    inst_slot = inst_cursor;
+                    inst_cursor += 1;
+                }
                 try type_walk.collectExternDescRefs(arena, e.desc, &trefs);
             },
         }
@@ -360,11 +374,21 @@ fn pruneInstanceBodies(
         }
     }
 
-    // Build the import-instance → namespace map (instance idxspace
-    // is populated in import-decl order).
+    // Build the world instance-index → namespace map.
     var inst_to_namespace = std.ArrayList([]const u8).empty;
-    for (body_decls) |d| if (d == .import) {
-        try inst_to_namespace.append(arena, d.import.name);
+    for (body_decls) |d| switch (d) {
+        .import => |im| if (im.desc == .instance)
+            try inst_to_namespace.append(arena, im.name),
+        .@"export" => |ex| if (ex.desc == .instance)
+            try inst_to_namespace.append(arena, ex.name),
+        .alias => |a| {
+            const sort = switch (a) {
+                .instance_export => |ie| ie.sort,
+                .outer => |o| o.sort,
+            };
+            if (sort == .instance) try inst_to_namespace.append(arena, "");
+        },
+        else => {},
     };
 
     // Augment the caller's live-set with cross-body `inst_export`
@@ -410,6 +434,7 @@ fn pruneInstanceBodies(
         const ie = a.instance_export;
         if (ie.instance_idx >= inst_to_namespace.items.len) continue;
         const ns = inst_to_namespace.items[ie.instance_idx];
+        if (ns.len == 0) continue;
         const gop = try by_ns.getOrPut(arena, ns);
         if (!gop.found_existing) gop.value_ptr.* = .{
             .namespace = ns,
@@ -493,6 +518,18 @@ fn allocatesWorldBodyTypeSlot(d: ctypes.Decl) bool {
         .alias => |a| switch (a) {
             .instance_export => |ie| ie.sort == .type,
             .outer => |o| o.sort == .type,
+        },
+        else => false,
+    };
+}
+
+fn allocatesWorldBodyInstanceSlot(d: ctypes.Decl) bool {
+    return switch (d) {
+        .import => |im| im.desc == .instance,
+        .@"export" => |ex| ex.desc == .instance,
+        .alias => |a| switch (a) {
+            .instance_export => |ie| ie.sort == .instance,
+            .outer => |o| o.sort == .instance,
         },
         else => false,
     };
@@ -1146,6 +1183,55 @@ test "gcWorld: empty live-methods set drops every method while keeping the impor
         @as(?usize, 0),
         countMethodsInImportedInstance(result.world, "mock:adapter/multi@0.1.0"),
     );
+}
+
+test "gcWorld: exported provider keeps the instance index used by a later export" {
+    const source =
+        \\package t:t@0.1.0;
+        \\interface s {
+        \\    record p { x: s32 }
+        \\    k: func(a: u32) -> u32;
+        \\}
+        \\interface e {
+        \\    use s.{p};
+        \\    f: func(x: p) -> p;
+        \\}
+        \\world w { export s; export e; }
+    ;
+    const payload = try metadata_encode.encodeWorldFromSource(testing.allocator, source, "w");
+    defer testing.allocator.free(payload);
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const world = try decode.parse(a, payload);
+    const result = try gcWorld(
+        a,
+        world,
+        &.{},
+        &.{},
+        &.{ "t:t/s@0.1.0", "t:t/e@0.1.0" },
+    );
+    const decoded = try metadata_decode.decode(a, result.payload_bytes);
+    try testing.expectEqual(@as(usize, 2), decoded.externs.len);
+    try testing.expect(decoded.externs[0].is_export);
+    try testing.expect(decoded.externs[1].is_export);
+
+    const consumer = decoded.externs[1];
+    var found = false;
+    for (consumer.type_slots, 0..) |slot, i| {
+        if (slot != .export_eq or !std.mem.eql(u8, slot.export_eq.name, "p")) continue;
+        const identity = metadata_decode.resourceIdentityForSlot(
+            consumer.qualified_name,
+            consumer.type_slots,
+            decoded.world_decls,
+            @intCast(i),
+        ) orelse return error.MissingTypeIdentity;
+        try testing.expectEqualStrings("t:t/s@0.1.0", identity.provider);
+        try testing.expectEqualStrings("p", identity.name);
+        found = true;
+    }
+    try testing.expect(found);
 }
 
 test "gcWorld: omitted namespace still gets methods pruned (transitive default)" {

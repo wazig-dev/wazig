@@ -200,27 +200,8 @@ pub const ResourceRegistry = struct {
         ar: Allocator,
         decoded: DecodedWorld,
     ) ResourceRegistryError!ResourceRegistry {
-        return initFiltered(ar, decoded, true);
-    }
-
-    /// Build the registry used by adapter/reactor lifting. Guest-defined
-    /// exported resources are deliberately excluded so the existing
-    /// unsupported-resource gates remain authoritative.
-    pub fn initImports(
-        ar: Allocator,
-        decoded: DecodedWorld,
-    ) ResourceRegistryError!ResourceRegistry {
-        return initFiltered(ar, decoded, false);
-    }
-
-    fn initFiltered(
-        ar: Allocator,
-        decoded: DecodedWorld,
-        include_exports: bool,
-    ) ResourceRegistryError!ResourceRegistry {
         var definitions = ResourceIdentityMap(void).empty;
         for (decoded.externs) |ext| {
-            if (ext.is_export and !include_exports) continue;
             for (ext.type_slots) |slot| switch (slot) {
                 .sub_resource => |name| try definitions.put(ar, .{
                     .provider = ext.qualified_name,
@@ -431,28 +412,6 @@ fn worldInstanceName(world_decls: []const ctypes.Decl, target: u32) ?[]const u8 
         else => {},
     };
     return null;
-}
-
-/// Return the WIT-visible name of the named (non-resource) type bound at
-/// `slot` — a `.export_eq` (a `use`d or interface-exported named type such
-/// as `error-code`) or a named `.alias_instance_export`. Used to alias such
-/// types out of their providing import instance when a transcribed top-level
-/// type (e.g. a `future`/`stream` element, or a lifted export result)
-/// references them. Returns null for anonymous / unnamed slots.
-pub fn typeNameForSlot(slots: []const TypeSlot, slot: u32) ?[]const u8 {
-    if (slot >= slots.len) return null;
-    return switch (slots[slot]) {
-        .export_eq => |e| e.name,
-        .alias_instance_export => |a| a.name,
-        .alias_outer => blk: {
-            for (slots) |ts| switch (ts) {
-                .export_eq => |e| if (e.target == slot) break :blk e.name,
-                else => {},
-            };
-            break :blk null;
-        },
-        else => null,
-    };
 }
 
 /// Decode the given `component-type` custom-section payload.

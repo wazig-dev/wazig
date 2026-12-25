@@ -4,6 +4,11 @@ This document catalogs the compiler, linker, standard library, and C library (`l
 
 ## Unreleased
 
+- **Custom WIT components:** these programs built a component that did not load, could not be linked to another one, or could not be turned back into WIT. Now they work:
+  - Interfaces that get types from other interfaces with `use`, or that name a type again with `type a = b;`. They now export these types too.
+  - Worlds that import and export the same interface, such as middleware.
+  - Interfaces that have both async functions and resources, on Preview 3.
+  - Imported functions with parameters such as `option<tuple<u8, char>>`, which need no memory. The import was left out.
 - **Float comparisons on x86_64:** the self-hosted backend, which is the default for Debug builds on Linux, compiled some `==` and `!=` comparisons of floats incorrectly. `a == c or b == c` could be true when neither was equal, and `a != c or b != c` could be false when one was different. This also happened in `switch`, and it could make `@floor`, `@ceil`, and `std.math.pow` return wrong results. The compiler could also crash on a float comparison in a function that uses many registers.
 - **Thread-local variables in C and C++ on Preview 3:** threads no longer share them. A build that compiles C or C++ for Preview 3 with `-fno-single-threaded` turns on the `atomics` and `bulk_memory` CPU features and uses wazig's own linker. It fails if you turn one of them off or ask for LLD. Variables that are defined in another file or in a static library now link.
 - **WASI Preview 3 files:** all files have the same device number, and `O_NONBLOCK` is kept.

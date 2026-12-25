@@ -43,16 +43,10 @@ const gc = @import("gc.zig");
 const world_gc = @import("world_gc.zig");
 const build_component = @import("../build_component.zig");
 const metadata_decode = @import("../wit/metadata_decode.zig");
-const lift_types = @import("../wit/lift_types.zig");
+const interface_types = @import("../interface_types.zig");
 const type_walk = @import("../type_walk.zig");
 const resource_intrinsics = @import("../resource_intrinsics.zig");
 const leb = @import("../leb128.zig");
-const ResourceIdentity = metadata_decode.ResourceIdentity;
-const ResourceRegistry = metadata_decode.ResourceRegistry;
-
-fn ResourceMap(comptime Value: type) type {
-    return metadata_decode.ResourceIdentityMap(Value);
-}
 
 pub const SpliceError = error{
     OutOfMemory,
@@ -1252,347 +1246,6 @@ test "Builder: top-level instance exports advance the instance indexspace" {
     try testing.expectEqual(@as(u32, 2), second);
 }
 
-const ImportedTypeSource = struct {
-    owner: []const u8,
-    name: []const u8,
-};
-
-const WorldTypeSource = struct {
-    instance_idx: u32,
-    name: []const u8,
-};
-
-fn slotTarget(slots: []const metadata_decode.TypeSlot, slot: u32) u32 {
-    if (slot >= slots.len) return slot;
-    return switch (slots[slot]) {
-        .export_eq => |type_export| type_export.target,
-        else => slot,
-    };
-}
-
-fn findWorldTypeSource(decls: []const ctypes.Decl, target: u32) ?WorldTypeSource {
-    var type_idx: u32 = 0;
-    for (decls) |decl| switch (decl) {
-        .type => type_idx += 1,
-        .core_type => {},
-        .alias => |alias| {
-            const sort = switch (alias) {
-                .instance_export => |instance_export| instance_export.sort,
-                .outer => |outer| outer.sort,
-            };
-            if (sort != .type) continue;
-            if (type_idx == target) return switch (alias) {
-                .instance_export => |instance_export| .{
-                    .instance_idx = instance_export.instance_idx,
-                    .name = instance_export.name,
-                },
-                .outer => null,
-            };
-            type_idx += 1;
-        },
-        .import => |import| if (import.desc == .type) {
-            if (type_idx == target) return switch (import.desc.type) {
-                .eq => |idx| findWorldTypeSource(decls, idx),
-                .sub_resource => null,
-            };
-            type_idx += 1;
-        },
-        .@"export" => |export_| if (export_.desc == .type) {
-            if (type_idx == target) return switch (export_.desc.type) {
-                .eq => |idx| findWorldTypeSource(decls, idx),
-                .sub_resource => null,
-            };
-            type_idx += 1;
-        },
-    };
-    return null;
-}
-
-fn findWorldInstanceName(decls: []const ctypes.Decl, target: u32) ?[]const u8 {
-    var instance_idx: u32 = 0;
-    for (decls) |decl| switch (decl) {
-        .alias => |alias| {
-            const sort = switch (alias) {
-                .instance_export => |instance_export| instance_export.sort,
-                .outer => |outer| outer.sort,
-            };
-            if (sort != .instance) continue;
-            if (instance_idx == target) return null;
-            instance_idx += 1;
-        },
-        .import => |import| if (import.desc == .instance) {
-            if (instance_idx == target) return import.name;
-            instance_idx += 1;
-        },
-        .@"export" => |export_| if (export_.desc == .instance) {
-            if (instance_idx == target) return export_.name;
-            instance_idx += 1;
-        },
-        else => {},
-    };
-    return null;
-}
-
-test "world type provenance resolves the providing interface" {
-    const decls = [_]ctypes.Decl{
-        .{ .core_type = .{ .func = .{ .params = &.{}, .results = &.{} } } },
-        .{ .type = .{ .instance = .{ .decls = &.{} } } },
-        .{ .import = .{ .name = "test:types/provider", .desc = .{ .instance = 0 } } },
-        .{ .alias = .{ .instance_export = .{
-            .sort = .type,
-            .instance_idx = 0,
-            .name = "source-name",
-        } } },
-    };
-    const source = findWorldTypeSource(&decls, 1) orelse
-        return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(u32, 0), source.instance_idx);
-    try testing.expectEqualStrings("source-name", source.name);
-    try testing.expectEqualStrings(
-        "test:types/provider",
-        findWorldInstanceName(&decls, source.instance_idx) orelse
-            return error.TestUnexpectedResult,
-    );
-}
-
-/// Adapter-side context for the shared `lift_types` transcriber. Compound
-/// value types and resource handles are hoisted into the wrapping
-/// component's type space before reactor exports are lifted.
-const ReactorLiftCtx = struct {
-    b: *Builder,
-    ext_qualified: []const u8,
-    ext_slots: []const metadata_decode.TypeSlot,
-    world_decls: []const ctypes.Decl,
-    hoisted: *const types_import.Hoisted,
-    embed_extra_iface_inst_for_ns: *const std.StringHashMapUnmanaged(u32),
-    resources: *const ResourceRegistry,
-    type_owner: *const std.StringHashMapUnmanaged([]const u8),
-    resource_alias_idx: *ResourceMap(u32),
-    type_alias_idx: *std.StringHashMapUnmanaged(u32),
-    own_handle_idx: *ResourceMap(u32),
-    borrow_handle_idx: *ResourceMap(u32),
-    value_type_idx: *std.AutoHashMapUnmanaged(u32, u32),
-
-    pub fn addType(self: @This(), td: ctypes.TypeDef) lift_types.Error!u32 {
-        return self.b.addType(td);
-    }
-
-    pub fn rewriteLeaf(self: @This(), v: ctypes.ValType) lift_types.Error!ctypes.ValType {
-        return switch (v) {
-            .own => |slot| .{ .type_idx = try self.hoistHandle(slot, .own) },
-            .borrow => |slot| .{ .type_idx = try self.hoistHandle(slot, .borrow) },
-            .type_idx => |slot| blk: {
-                if (self.importedTypeSource(slotTarget(self.ext_slots, slot))) |source| {
-                    break :blk .{
-                        .type_idx = try self.importedTypeAlias(source.owner, source.name),
-                    };
-                }
-                const name = metadata_decode.typeNameForSlot(self.ext_slots, slot) orelse
-                    break :blk v;
-                break :blk .{ .type_idx = try self.exportedType(name, slotTarget(self.ext_slots, slot)) };
-            },
-            else => v,
-        };
-    }
-
-    pub fn lookupType(self: @This(), slot: u32) ?u32 {
-        return self.value_type_idx.get(slot);
-    }
-
-    pub fn cacheType(self: @This(), slot: u32, idx: u32) lift_types.Error!void {
-        try self.value_type_idx.put(self.b.arena, slot, idx);
-    }
-
-    fn exportedType(self: @This(), name: []const u8, target: u32) lift_types.Error!u32 {
-        if (target < self.ext_slots.len) switch (self.ext_slots[target]) {
-            .typedef, .val => return self.localType(target),
-            else => {},
-        };
-        if (self.importedTypeSource(target)) |source| {
-            return self.importedTypeAlias(source.owner, source.name);
-        }
-        if (metadata_decode.resourceIdentityForSlot(
-            self.ext_qualified,
-            self.ext_slots,
-            self.world_decls,
-            target,
-        )) |visible_identity| {
-            if (self.resources.canonicalIdentity(visible_identity)) |identity|
-                return self.resourceAlias(identity);
-        }
-        if (self.type_owner.contains(name)) return self.typeAlias(name);
-        return self.localType(target);
-    }
-
-    fn localType(self: @This(), target: u32) lift_types.Error!u32 {
-        if (self.value_type_idx.get(target)) |idx| return idx;
-        if (target >= self.ext_slots.len) return error.UnresolvedResource;
-        switch (self.ext_slots[target]) {
-            .typedef, .val => {},
-            else => return error.UnresolvedResource,
-        }
-        const transcribed = try lift_types.transcribeValType(
-            self.b.arena,
-            self,
-            self.ext_slots,
-            .{ .type_idx = target },
-        );
-        const idx = switch (transcribed) {
-            .type_idx => |idx| idx,
-            else => |val| blk: {
-                const idx = try self.addType(.{ .val = val });
-                break :blk idx;
-            },
-        };
-        try self.cacheType(target, idx);
-        return idx;
-    }
-
-    fn resourceAlias(self: @This(), identity: ResourceIdentity) lift_types.Error!u32 {
-        if (self.resource_alias_idx.get(identity)) |idx| return idx;
-        const idx = try self.importedTypeAlias(identity.provider, identity.name);
-        try self.resource_alias_idx.put(self.b.arena, identity, idx);
-        return idx;
-    }
-
-    fn typeAlias(self: @This(), name: []const u8) lift_types.Error!u32 {
-        const owner = self.type_owner.get(name) orelse
-            return error.UnresolvedResource;
-        return self.importedTypeAlias(owner, name);
-    }
-
-    fn importedTypeAlias(
-        self: @This(),
-        owner: []const u8,
-        name: []const u8,
-    ) lift_types.Error!u32 {
-        const key = try std.fmt.allocPrint(self.b.arena, "{s}|{s}", .{ owner, name });
-        if (self.type_alias_idx.get(key)) |idx| return idx;
-        const provider_idx = if (findInstanceSlot(self.hoisted.*, owner)) |provider|
-            provider.instance_idx
-        else
-            self.embed_extra_iface_inst_for_ns.get(owner) orelse
-                return error.UnresolvedResource;
-        const idx = try self.b.addAlias(.{ .instance_export = .{
-            .sort = .type,
-            .instance_idx = provider_idx,
-            .name = name,
-        } });
-        try self.type_alias_idx.put(self.b.arena, key, idx);
-        return idx;
-    }
-
-    fn importedTypeSource(self: @This(), target: u32) ?ImportedTypeSource {
-        if (target >= self.ext_slots.len) return null;
-        const source = switch (self.ext_slots[target]) {
-            .alias_outer => |world_type_idx| blk: {
-                const world_source = findWorldTypeSource(
-                    self.world_decls,
-                    world_type_idx,
-                ) orelse return null;
-                break :blk world_source;
-            },
-            .alias_instance_export => |instance_export| WorldTypeSource{
-                .instance_idx = instance_export.instance_idx,
-                .name = instance_export.name,
-            },
-            else => return null,
-        };
-        const owner = findWorldInstanceName(self.world_decls, source.instance_idx) orelse return null;
-        return .{ .owner = owner, .name = source.name };
-    }
-
-    fn hoistHandle(
-        self: @This(),
-        slot: u32,
-        comptime kind: enum { own, borrow },
-    ) lift_types.Error!u32 {
-        const visible_identity = metadata_decode.resourceIdentityForSlot(
-            self.ext_qualified,
-            self.ext_slots,
-            self.world_decls,
-            slot,
-        ) orelse
-            return error.UnresolvedResource;
-        const identity = self.resources.canonicalIdentity(visible_identity) orelse
-            return error.UnresolvedResource;
-        const cache = if (kind == .own) self.own_handle_idx else self.borrow_handle_idx;
-        if (cache.get(identity)) |idx| return idx;
-
-        const resource_idx = try self.resourceAlias(identity);
-        const val: ctypes.ValType = if (kind == .own)
-            .{ .own = resource_idx }
-        else
-            .{ .borrow = resource_idx };
-        const idx = try self.b.addType(.{ .val = val });
-        try cache.put(self.b.arena, identity, idx);
-        return idx;
-    }
-};
-
-test "ReactorLiftCtx: named export and function share one value type" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-
-    const fields = [_]ctypes.Field{
-        .{ .name = "x", .type = .s32 },
-        .{ .name = "y", .type = .s32 },
-    };
-    const slots = [_]metadata_decode.TypeSlot{
-        .{ .typedef = .{ .record = .{ .fields = &fields } } },
-        .{ .export_eq = .{ .name = "point", .target = 0 } },
-    };
-    var b = Builder{ .arena = a };
-    const hoisted = types_import.Hoisted{
-        .types = &.{},
-        .imports = &.{},
-        .aliases = &.{},
-        .section_order = &.{},
-        .instances = &.{},
-        .exports = &.{},
-        .type_count = 0,
-    };
-    var extra_interfaces = std.StringHashMapUnmanaged(u32).empty;
-    const resources = ResourceRegistry{
-        .definitions = .empty,
-        .visible = .empty,
-    };
-    var type_owner = std.StringHashMapUnmanaged([]const u8).empty;
-    try type_owner.put(a, "point", "unrelated:types/provider");
-    var resource_alias_idx = ResourceMap(u32).empty;
-    var type_alias_idx = std.StringHashMapUnmanaged(u32).empty;
-    var own_handle_idx = ResourceMap(u32).empty;
-    var borrow_handle_idx = ResourceMap(u32).empty;
-    var value_type_idx = std.AutoHashMapUnmanaged(u32, u32).empty;
-    const ctx = ReactorLiftCtx{
-        .b = &b,
-        .ext_qualified = "test:types/consumer",
-        .ext_slots = &slots,
-        .world_decls = &.{},
-        .hoisted = &hoisted,
-        .embed_extra_iface_inst_for_ns = &extra_interfaces,
-        .resources = &resources,
-        .type_owner = &type_owner,
-        .resource_alias_idx = &resource_alias_idx,
-        .type_alias_idx = &type_alias_idx,
-        .own_handle_idx = &own_handle_idx,
-        .borrow_handle_idx = &borrow_handle_idx,
-        .value_type_idx = &value_type_idx,
-    };
-
-    const exported_idx = try ctx.exportedType("point", 0);
-    const function_type = try lift_types.transcribeValType(
-        a,
-        ctx,
-        &slots,
-        .{ .type_idx = 0 },
-    );
-    try testing.expectEqual(@as(u32, 0), exported_idx);
-    try testing.expectEqual(exported_idx, function_type.type_idx);
-    try testing.expectEqual(@as(usize, 1), b.types.items.len);
-}
-
 fn assemble(in: Inputs) ![]u8 {
     const a = in.arena;
 
@@ -2137,65 +1790,30 @@ fn assemble(in: Inputs) ![]u8 {
         };
         if (!any_export) return error.UnsupportedAdapterShape;
 
-        const resources = ResourceRegistry.initImports(a, decoded) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.ConflictingResourceIdentity => return error.UnsupportedAdapterShape,
-        };
-        var type_owner = std.StringHashMapUnmanaged([]const u8).empty;
-        var resource_alias_idx = ResourceMap(u32).empty;
-        var type_alias_idx = std.StringHashMapUnmanaged(u32).empty;
-        var own_handle_idx = ResourceMap(u32).empty;
-        var borrow_handle_idx = ResourceMap(u32).empty;
-        for (decoded.externs) |ext| {
+        var world_types = try interface_types.World.init(a, .{
+            .ar = a,
+            .types = &b.types,
+            .aliases = &b.aliases,
+            .order = &b.section_order,
+            .next_idx = &b.type_cursor,
+        }, decoded.world_decls);
+        if (world_types.interfaces.len != decoded.externs.len) return error.UnsupportedAdapterShape;
+        for (decoded.externs, world_types.interfaces) |ext, *interface| {
             if (ext.is_export) continue;
-            for (ext.type_slots) |slot| switch (slot) {
-                .export_eq => |type_export| {
-                    const gop = try type_owner.getOrPut(a, type_export.name);
-                    if (!gop.found_existing) gop.value_ptr.* = ext.qualified_name;
-                },
-                else => {},
-            };
+            interface.instance_idx = if (findInstanceSlot(in.hoisted, ext.qualified_name)) |slot|
+                slot.instance_idx
+            else
+                embed_extra_iface_inst_for_ns.get(ext.qualified_name);
         }
 
-        for (decoded.externs) |ext| {
+        for (decoded.externs, 0..) |ext, ext_idx| {
             if (!ext.is_export) continue;
 
             // Per-func: alias `<iface>#<func>` from the embed core
             // instance, build the component func type, canon-lift,
-            // append to the per-interface inline-export bundle.
-            var inline_exports = std.ArrayList(ctypes.InlineExport).empty;
-            var value_type_idx = std.AutoHashMapUnmanaged(u32, u32).empty;
-            const lift_ctx = ReactorLiftCtx{
-                .b = &b,
-                .ext_qualified = ext.qualified_name,
-                .ext_slots = ext.type_slots,
-                .world_decls = decoded.world_decls,
-                .hoisted = &in.hoisted,
-                .embed_extra_iface_inst_for_ns = &embed_extra_iface_inst_for_ns,
-                .resources = &resources,
-                .type_owner = &type_owner,
-                .resource_alias_idx = &resource_alias_idx,
-                .type_alias_idx = &type_alias_idx,
-                .own_handle_idx = &own_handle_idx,
-                .borrow_handle_idx = &borrow_handle_idx,
-                .value_type_idx = &value_type_idx,
-            };
-            for (ext.type_slots) |slot| switch (slot) {
-                .export_eq => |type_export| {
-                    try inline_exports.append(a, .{
-                        .name = type_export.name,
-                        .sort_idx = .{
-                            .sort = .type,
-                            .idx = try lift_ctx.exportedType(
-                                type_export.name,
-                                type_export.target,
-                            ),
-                        },
-                    });
-                },
-                else => {},
-            };
-            for (ext.funcs) |fn_ref| {
+            // then export the interface.
+            const lifted_funcs = try a.alloc(u32, ext.funcs.len);
+            for (ext.funcs, lifted_funcs, 0..) |fn_ref, *lifted_idx, fn_idx| {
                 if (fn_ref.sig.is_async) return error.UnsupportedAdapterShape;
                 const core_export_name = try std.fmt.allocPrint(a, "{s}#{s}", .{ ext.qualified_name, fn_ref.name });
                 if (in.embed_iface.findExport(core_export_name) == null) {
@@ -2206,13 +1824,7 @@ fn assemble(in: Inputs) ![]u8 {
                     .instance_idx = main_inst,
                     .name = core_export_name,
                 } });
-                const rewritten_sig = try lift_types.transcribeFuncSig(
-                    a,
-                    lift_ctx,
-                    ext.type_slots,
-                    fn_ref.sig,
-                );
-                const ftype_idx = try b.addType(.{ .func = rewritten_sig });
+                const ftype_idx = try world_types.funcType(ext_idx, fn_idx);
                 const lift_opts = abi.classifyFuncLift(.{
                     .func = fn_ref.sig,
                     .resolver = .{
@@ -2242,17 +1854,20 @@ fn assemble(in: Inputs) ![]u8 {
                     main_realloc_idx,
                     post_return_core_idx,
                 );
-                const lifted_idx = try b.addCanon(.{ .lift = .{
+                lifted_idx.* = try b.addCanon(.{ .lift = .{
                     .core_func_idx = core_func_idx,
                     .type_idx = ftype_idx,
                     .opts = canon_opts,
                 } });
-                try inline_exports.append(a, .{
-                    .name = fn_ref.name,
-                    .sort_idx = .{ .sort = .func, .idx = lifted_idx },
-                });
             }
-            const iface_inst_idx = try b.addInstance(.{ .exports = try inline_exports.toOwnedSlice(a) });
+            const exported = try world_types.exportInterface(
+                ext_idx,
+                lifted_funcs,
+                @intCast(b.components.items.len),
+                b.instance_cursor,
+            );
+            if (exported.nested) |component| _ = try b.addNestedComponent(component);
+            const iface_inst_idx = try b.addInstance(exported.instance);
 
             // The wrapping component's `(export …)` is emitted in
             // un-ascribed form (`desc = .instance = 0`) so the
