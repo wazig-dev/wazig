@@ -196,6 +196,33 @@ fn verifyFilesystem(io: Io) !void {
         try testing.expectEqual(path_filestat.dev, peer_filestat.dev);
         try testing.expectEqual(path_filestat.dev, fd_filestat.dev);
 
+        var nonblocking_fd: wasi.fd_t = -1;
+        try testing.expectEqual(
+            wasi.errno_t.SUCCESS,
+            wasi.path_open(
+                cwd.handle,
+                .{},
+                peer_path,
+                peer_path.len,
+                .{},
+                .{ .FD_READ = true, .FD_FDSTAT_SET_FLAGS = true },
+                .{},
+                .{ .NONBLOCK = true },
+                &nonblocking_fd,
+            ),
+        );
+        defer _ = wasi.fd_close(nonblocking_fd);
+        var fdstat: wasi.fdstat_t = undefined;
+        try testing.expectEqual(wasi.errno_t.SUCCESS, wasi.fd_fdstat_get(nonblocking_fd, &fdstat));
+        try testing.expect(fdstat.fs_flags.NONBLOCK);
+
+        try testing.expectEqual(wasi.errno_t.SUCCESS, wasi.fd_fdstat_set_flags(file.handle, .{ .NONBLOCK = true }));
+        try testing.expectEqual(wasi.errno_t.SUCCESS, wasi.fd_fdstat_get(file.handle, &fdstat));
+        try testing.expect(fdstat.fs_flags.NONBLOCK);
+        try testing.expectEqual(wasi.errno_t.SUCCESS, wasi.fd_fdstat_set_flags(file.handle, .{}));
+        try testing.expectEqual(wasi.errno_t.SUCCESS, wasi.fd_fdstat_get(file.handle, &fdstat));
+        try testing.expect(!fdstat.fs_flags.NONBLOCK);
+
         // Socket syscalls on a regular file fd must return NOTSOCK, and on an invalid fd must return BADF.
         var dummy_fd: wasi.fd_t = -1;
         try testing.expectEqual(wasi.errno_t.NOTSOCK, wasi.sock_accept(file.handle, .{}, &dummy_fd));
