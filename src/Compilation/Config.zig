@@ -131,6 +131,7 @@ pub const ResolveError = error{
     EmittingBinaryRequiresLlvmLibrary,
     LldIncompatibleObjectFormat,
     LldIncompatibleWithSelfHostedBackend,
+    LldIncompatibleWithWasip3Tls,
     LtoRequiresLld,
     SanitizeThreadRequiresLibCpp,
     LibCRequiresLibUnwind,
@@ -392,6 +393,11 @@ pub fn resolve(options: Options) ResolveError!Config {
 
         if (!build_options.have_llvm) {
             if (options.use_lld == true) return error.LldUnavailable;
+            break :b false;
+        }
+
+        if (target.os.tag == .wasip3 and options.any_non_single_threaded and options.any_c_source_files) {
+            if (options.use_lld == true) return error.LldIncompatibleWithWasip3Tls;
             break :b false;
         }
 

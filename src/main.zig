@@ -4098,13 +4098,31 @@ fn createModule(
     if (cli_mod.resolved) |m| return m;
 
     const name = create_module.modules.keys()[index];
+    const has_c_source_files = cli_mod.c_source_files_start != cli_mod.c_source_files_end;
+    const explicitly_multithreaded = if (cli_mod.inherited.single_threaded) |single_threaded|
+        !single_threaded
+    else if (parent) |p|
+        !p.single_threaded
+    else
+        false;
 
     cli_mod.inherited.resolved_target = t: {
         // If the target is not overridden, use the parent's target. Of course,
         // if this is the root module then we need to proceed to resolve the
         // target.
         if (cli_mod.target_arch_os_abi == null and cli_mod.target_mcpu == null) {
-            if (parent) |p| break :t p.resolved_target;
+            if (parent) |p| {
+                if (has_c_source_files and explicitly_multithreaded and
+                    p.resolved_target.result.os.tag == .wasip3 and
+                    !p.resolved_target.result.cpu.hasAll(.wasm, &.{ .atomics, .bulk_memory }))
+                {
+                    fatal(
+                        "multithreaded C and C++ on wasip3 requires the atomics and bulk_memory CPU features on the parent module",
+                        .{},
+                    );
+                }
+                break :t p.resolved_target;
+            }
         }
 
         var target_parse_options: std.Target.Query.ParseOptions = .{
@@ -4161,7 +4179,10 @@ fn createModule(
             }
         }
 
-        const target_query = std.zig.parseTargetQueryOrReportFatalError(arena, target_parse_options);
+        var target_query = std.zig.parseTargetQueryOrReportFatalError(arena, target_parse_options);
+        if (has_c_source_files and explicitly_multithreaded and target_query.os_tag == .wasip3) {
+            addWasip3MultithreadedCFeatures(&target_query);
+        }
         const target = std.zig.resolveTargetQueryOrFatal(io, target_query);
         break :t .{
             .result = target,
@@ -4375,6 +4396,7 @@ fn createModule(
             error.EmittingBinaryRequiresLlvmLibrary => fatal("producing machine code via LLVM requires using the LLVM library", .{}),
             error.LldIncompatibleObjectFormat => fatal("using LLD to link {s} files is unsupported", .{@tagName(target.ofmt)}),
             error.LldIncompatibleWithSelfHostedBackend => fatal("self-hosted backends do not support linking with LLD", .{}),
+            error.LldIncompatibleWithWasip3Tls => fatal("LLD does not support cooperative TLS for multithreaded wasip3 C and C++; use -fno-lld", .{}),
             error.LtoRequiresLld => fatal("LTO requires using LLD", .{}),
             error.SanitizeThreadRequiresLibCpp => fatal("thread sanitization is (for now) implemented in C++, so it requires linking libc++", .{}),
             error.LibCRequiresLibUnwind => fatal("libc of the specified target requires linking libunwind", .{}),
@@ -4931,6 +4953,17 @@ const UpdateModuleError = Compilation.UpdateError || error{
     /// Error occurred printing compilation errors to stderr.
     PrintingErrorsFailed,
 };
+
+fn addWasip3MultithreadedCFeatures(target_query: *std.Target.Query) void {
+    if (std.Target.wasm.featureSetHasAny(target_query.cpu_features_sub, &.{ .atomics, .bulk_memory })) {
+        fatal(
+            "multithreaded C and C++ on wasip3 requires the atomics and bulk_memory CPU features; remove the feature override or use -fsingle-threaded",
+            .{},
+        );
+    }
+    target_query.cpu_features_add.addFeatureSet(std.Target.wasm.featureSet(&.{ .atomics, .bulk_memory }));
+}
+
 fn updateModule(comp: *Compilation, color: Color, prog_node: std.Progress.Node) UpdateModuleError!void {
     try comp.update(prog_node);
 

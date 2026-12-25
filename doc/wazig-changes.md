@@ -2,6 +2,12 @@
 
 This document catalogs the compiler, linker, standard library, and C library (`lib/c`) changes on the `wazig` branch, originally branched from the Zig 0.17.0 release ([`7647adab80`](https://github.com/cataggar/zig/commit/7647adab80dd088f4de3610fd245915a912eb6ad)) and updated to the Zig 0.17.1 release ([`be248cc1fd`](https://codeberg.org/ziglang/zig/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe)). Changes are grouped into self-contained functional areas with their commits, pull requests, and affected files.
 
+## Unreleased
+
+- **Thread-local variables in C and C++ on Preview 3:** threads no longer share them. A build that compiles C or C++ for Preview 3 with `-fno-single-threaded` turns on the `atomics` and `bulk_memory` CPU features and uses wazig's own linker. It fails if you turn one of them off or ask for LLD. Variables that are defined in another file or in a static library now link.
+- **WASI Preview 3 files:** all files have the same device number, and `O_NONBLOCK` is kept.
+- **`fma`, `fmaf`, and `fmal`:** they no longer call themselves forever on targets without an instruction for them, such as WebAssembly.
+
 ## v1.0.0-beta.2
 
 - **Names:** the three compilers have new names. `wazig` is now the native compiler with LLVM, so it can take the place of `zig`.

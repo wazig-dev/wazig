@@ -348,10 +348,8 @@ class Smoke:
                 common = [
                     "-target",
                     target,
-                    "-mcpu=generic+atomics+bulk_memory",
                     "-fno-single-threaded",
                     "-fno-llvm",
-                    "-fno-lld",
                     f"-O{mode}",
                 ]
                 direct = f"{target}-{mode}-tls-direct.wasm"
@@ -401,6 +399,44 @@ class Smoke:
                     flags = ["-W", run_features, "-S", "p3=y"]
                     self.expect(self.run([wasmtime, "run", *flags, direct]), "tls ok")
                     self.expect(self.run([wasmtime, "run", *flags, archived]), "tls ok")
+            if target == "wasm32-wasip3":
+                for feature in ("atomics", "bulk_memory"):
+                    error_output = self.run_failing(
+                        [
+                            *self.compiler,
+                            "build-exe",
+                            "-target",
+                            target,
+                            f"-mcpu=baseline-{feature}",
+                            "-fno-single-threaded",
+                            "-fno-llvm",
+                            "-lc",
+                            "-cflags",
+                            "-std=c11",
+                            "--",
+                            "tls_use.c",
+                            "tls_defs.c",
+                        ]
+                    )
+                    self.expect(error_output, "requires the atomics and bulk_memory CPU features")
+                lld_output = self.run_failing(
+                    [
+                        *self.compiler,
+                        "build-exe",
+                        "-target",
+                        target,
+                        "-fno-single-threaded",
+                        "-fno-llvm",
+                        "-flld",
+                        "-lc",
+                        "-cflags",
+                        "-std=c11",
+                        "--",
+                        "tls_use.c",
+                        "tls_defs.c",
+                    ]
+                )
+                self.expect(lld_output, "LLD does not support cooperative TLS")
 
     def run_wasm(self, wasmtime: str | None, target: str, module: str, expected: str) -> None:
         if wasmtime is not None:
