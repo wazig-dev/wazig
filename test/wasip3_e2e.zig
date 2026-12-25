@@ -102,10 +102,12 @@ fn verifyFilesystem(io: Io) !void {
     const base_dir = "wasip3_e2e_fs_test_dir";
     const sub_dir = "wasip3_e2e_fs_test_dir/nested";
     const file_path = "wasip3_e2e_fs_test_dir/nested/hello.txt";
+    const peer_path = "wasip3_e2e_fs_test_dir/nested/peer.txt";
     const renamed_path = "wasip3_e2e_fs_test_dir/nested/renamed.txt";
 
     // Clean up any leftover artifacts from a prior interrupted run.
     cwd.deleteFile(io, file_path) catch {};
+    cwd.deleteFile(io, peer_path) catch {};
     cwd.deleteFile(io, renamed_path) catch {};
     cwd.deleteDir(io, sub_dir) catch {};
     cwd.deleteDir(io, base_dir) catch {};
@@ -174,10 +176,25 @@ fn verifyFilesystem(io: Io) !void {
         const wasi = std.os.wasi;
         try testing.expect(dstat.inode != 0);
 
+        {
+            var peer = try cwd.createFile(io, peer_path, .{});
+            peer.close(io);
+        }
+
         var file = try cwd.openFile(io, file_path, .{ .mode = .read_write });
         defer file.close(io);
         const fstat2 = try file.stat(io);
         try testing.expectEqual(dstat.inode, fstat2.inode);
+
+        var path_filestat: wasi.filestat_t = undefined;
+        var peer_filestat: wasi.filestat_t = undefined;
+        var fd_filestat: wasi.filestat_t = undefined;
+        try testing.expectEqual(wasi.errno_t.SUCCESS, wasi.path_filestat_get(cwd.handle, .{}, file_path, file_path.len, &path_filestat));
+        try testing.expectEqual(wasi.errno_t.SUCCESS, wasi.path_filestat_get(cwd.handle, .{}, peer_path, peer_path.len, &peer_filestat));
+        try testing.expectEqual(wasi.errno_t.SUCCESS, wasi.fd_filestat_get(file.handle, &fd_filestat));
+        try testing.expectEqual(@as(wasi.device_t, 1), path_filestat.dev);
+        try testing.expectEqual(path_filestat.dev, peer_filestat.dev);
+        try testing.expectEqual(path_filestat.dev, fd_filestat.dev);
 
         // Socket syscalls on a regular file fd must return NOTSOCK, and on an invalid fd must return BADF.
         var dummy_fd: wasi.fd_t = -1;
@@ -241,6 +258,7 @@ fn verifyFilesystem(io: Io) !void {
         }
     }
 
+    try cwd.deleteFile(io, peer_path);
     try cwd.rename(file_path, cwd, renamed_path, io);
     try testing.expectError(error.FileNotFound, cwd.statFile(io, file_path, .{}));
 

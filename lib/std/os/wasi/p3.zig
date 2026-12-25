@@ -2265,6 +2265,8 @@ const FdEntry = extern struct {
     sock: ?*SocketState = null,
 };
 
+const filesystem_device: wasi.device_t = 1;
+
 pub const State = extern struct {
     fd_table: [max_fds]FdEntry = @splat(.{}),
     preopens_initialized: bool = false,
@@ -2821,8 +2823,7 @@ pub fn fd_filestat_get(fd: wasi.fd_t, buf: *wasi.filestat_t) callconv(.c) wasi.e
     awaitAsyncCall(@"[method]descriptor.metadata-hash"(entry.handle, &hash_ret));
     if (hash_ret[0] == 0) {
         const lower = std.mem.readInt(u64, hash_ret[8..16], .little);
-        const upper = std.mem.readInt(u64, hash_ret[16..24], .little);
-        buf.dev = upper;
+        buf.dev = filesystem_device;
         buf.ino = lower;
     } else {
         freeErrorCodePayload(hash_ret[8..24]);
@@ -3383,8 +3384,7 @@ pub fn path_filestat_get(
     awaitAsyncCall(@"[method]descriptor.metadata-hash-at"(resolved.entry.handle, path_flags, resolved.path, resolved.path_len, &hash_ret));
     if (hash_ret[0] == 0) {
         const lower = std.mem.readInt(u64, hash_ret[8..16], .little);
-        const upper = std.mem.readInt(u64, hash_ret[16..24], .little);
-        buf.dev = upper;
+        buf.dev = filesystem_device;
         buf.ino = lower;
     } else {
         freeErrorCodePayload(hash_ret[8..24]);
