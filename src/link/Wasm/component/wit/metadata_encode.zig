@@ -232,18 +232,24 @@ pub fn encodeWorldFromResolverWithDiag(
     // decl emitted just after `src`'s import. The consuming interface
     // body then references that slot via `alias outer (type 1 K)`.
     //
-    // Keyed by `<source-iface-qname>::<type-name>` so a single source
-    // type referenced by multiple consumers shares one alias slot.
+    // Keyed by `<occurrence> <source-iface-qname>::<type-name>` so a
+    // single source type referenced by multiple consumers shares one
+    // alias slot.
     var world_alias_map = std.StringHashMapUnmanaged(u32).empty;
     // Records each (source_qname, type_names) bundle each imported
     // iface must surface. Populated in a pre-pass so the world body
     // can emit alias-export decls right after each import without
     // having to re-walk every other interface.
     var alias_requests = std.StringHashMapUnmanaged(std.ArrayList([]const u8)).empty;
+    var exported_ifaces: ExportedInterfaces = .empty;
     for (expanded_items.items) |item| {
         switch (item) {
             .@"export", .import => |we| {
                 try collectUseRequests(ar, resolver, we, &alias_requests, allocator, diag, world_name);
+                if (item == .@"export" and we == .interface_ref) {
+                    const qname = qualifiedName(ar, we, pkg_id) catch return error.InvalidWit;
+                    try exported_ifaces.put(ar, qname, {});
+                }
             },
             .use => {},
             .include, .type => return error.UnsupportedWitFeature,
@@ -283,13 +289,18 @@ pub fn encodeWorldFromResolverWithDiag(
                 }
 
                 const iface_name = qualifiedName(ar, ext, pkg_id) catch return error.InvalidWit;
-                // Type aliases this interface defines that another
-                // interface pulls in via `use <this>.{T};` must be
-                // surfaced as exports of this interface's instance type
-                // (see `buildInterfaceBody`'s `.alias` arm / #234).
-                const requested_exports: ?[]const []const u8 =
-                    if (alias_requests.get(iface_name)) |l| l.items else null;
-                const iface_decls = try buildInterfaceBody(ar, resolver, ext, world_alias_map, requested_exports, allocator, diag, world_name);
+                const occurrence: Occurrence = if (is_export) .@"export" else .import;
+                const iface_decls = try buildInterfaceBody(
+                    ar,
+                    resolver,
+                    ext,
+                    world_alias_map,
+                    occurrence,
+                    &exported_ifaces,
+                    allocator,
+                    diag,
+                    world_name,
+                );
                 const iface_type_idx = world_type_idx;
                 try world_decls.append(ar, .{ .type = .{
                     .instance = .{ .decls = iface_decls },
@@ -327,7 +338,7 @@ pub fn encodeWorldFromResolverWithDiag(
                             .instance_idx = imported_inst_idx,
                             .name = type_name,
                         } } });
-                        const key = try std.fmt.allocPrint(ar, "{s}::{s}", .{ iface_name, type_name });
+                        const key = try std.fmt.allocPrint(ar, "{s}::{s}", .{ try occurrence.key(ar, iface_name), type_name });
                         try world_alias_map.put(ar, key, world_type_idx);
                         world_type_idx += 1;
                     }
@@ -573,15 +584,23 @@ fn collectUseRequests(
     }
 }
 
-/// Whether `name` is one of the type names another interface pulls in
-/// via `use <this-iface>.{name};` — i.e. a name that must be exported
-/// from this interface's instance type rather than inlined (#234).
-fn typeNameRequested(requested: ?[]const []const u8, name: []const u8) bool {
-    const list = requested orelse return false;
-    for (list) |n| {
-        if (std.mem.eql(u8, n, name)) return true;
+/// A world can both import and export an interface. The two are separate
+/// instances with separate types.
+const Occurrence = enum {
+    import,
+    @"export",
+
+    fn key(o: Occurrence, ar: Allocator, qname: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(ar, "{s} {s}", .{ @tagName(o), qname });
     }
-    return false;
+};
+
+const ExportedInterfaces = std.StringHashMapUnmanaged(void);
+
+/// Where a `use` gets its types from. An import can only refer to other
+/// imports. An export refers to another export if there is one.
+fn useSource(consumer: Occurrence, exported: *const ExportedInterfaces, source_qname: []const u8) Occurrence {
+    return if (consumer == .@"export" and exported.contains(source_qname)) .@"export" else .import;
 }
 
 /// Convenience: parse `source` and encode the named world.
@@ -900,6 +919,12 @@ fn addImplicitImports(
     items.* = .empty;
 
     var seen = std.StringHashMapUnmanaged(void).empty;
+    var explicit_exports = std.StringHashMapUnmanaged(ast.WorldItem).empty;
+    for (original) |item| {
+        if (item != .@"export" or item.@"export" != .interface_ref) continue;
+        const qn = qualifiedName(ar, item.@"export", ctx_pkg) catch return error.InvalidWit;
+        try explicit_exports.put(ar, qn, item);
+    }
 
     const Helper = struct {
         fn visit(
@@ -908,6 +933,7 @@ fn addImplicitImports(
             ctx: ast.PackageId,
             out: *std.ArrayList(ast.WorldItem),
             visited: *std.StringHashMapUnmanaged(void),
+            exports_by_name: *const std.StringHashMapUnmanaged(ast.WorldItem),
             item: ast.WorldItem,
             enc_gpa: Allocator,
             enc_diag: ?*EncodeDiagnostic,
@@ -928,8 +954,10 @@ fn addImplicitImports(
                 },
             };
             const qn = qualifiedName(arena, we, ctx) catch return error.InvalidWit;
-            if (visited.contains(qn)) return;
-            try visited.put(arena, qn, {});
+            const occurrence: Occurrence = if (item == .import) .import else .@"export";
+            const occurrence_key = try occurrence.key(arena, qn);
+            if (visited.contains(occurrence_key)) return;
+            try visited.put(arena, occurrence_key, {});
 
             // Recurse on the iface's `use` source ifaces first.
             const lookup = res.findInterfaceWithPkgCtx(ref, ctx) orelse {
@@ -948,44 +976,37 @@ fn addImplicitImports(
                     u.from.name,
                     src_lookup.pkg.version,
                 );
-                if (visited.contains(src_qn)) continue;
-                const synth: ast.WorldExtern = .{ .interface_ref = .{
-                    .docs = "",
-                    .ref = .{
-                        .package = .{
-                            .namespace = src_lookup.pkg.namespace,
-                            .name = src_lookup.pkg.name,
-                            .version = src_lookup.pkg.version,
+                if (occurrence == .@"export" and exports_by_name.get(src_qn) != null) {
+                    try visit(arena, res, ctx, out, visited, exports_by_name, exports_by_name.get(src_qn).?, enc_gpa, enc_diag, enc_world);
+                } else {
+                    const synth: ast.WorldExtern = .{ .interface_ref = .{
+                        .docs = "",
+                        .ref = .{
+                            .package = .{
+                                .namespace = src_lookup.pkg.namespace,
+                                .name = src_lookup.pkg.name,
+                                .version = src_lookup.pkg.version,
+                            },
+                            .name = u.from.name,
                         },
-                        .name = u.from.name,
-                    },
-                } };
-                try visit(arena, res, ctx, out, visited, .{ .import = synth }, enc_gpa, enc_diag, enc_world);
+                    } };
+                    try visit(arena, res, ctx, out, visited, exports_by_name, .{ .import = synth }, enc_gpa, enc_diag, enc_world);
+                }
             }
             try out.append(arena, item);
         }
     };
 
-    var non_exports = std.ArrayList(ast.WorldItem).empty;
-    var exports_only = std.ArrayList(ast.WorldItem).empty;
+    var ordered = std.ArrayList(ast.WorldItem).empty;
     for (original) |it| {
-        if (it != .@"export") try Helper.visit(ar, resolver, ctx_pkg, &non_exports, &seen, it, gpa, diag, world_name);
+        if (it != .@"export")
+            try Helper.visit(ar, resolver, ctx_pkg, &ordered, &seen, &explicit_exports, it, gpa, diag, world_name);
     }
     for (original) |it| {
-        if (it == .@"export") try Helper.visit(ar, resolver, ctx_pkg, &exports_only, &seen, it, gpa, diag, world_name);
+        if (it == .@"export")
+            try Helper.visit(ar, resolver, ctx_pkg, &ordered, &seen, &explicit_exports, it, gpa, diag, world_name);
     }
-    for (non_exports.items) |it| {
-        if (it != .@"export") try items.append(ar, it);
-    }
-    for (exports_only.items) |it| {
-        if (it != .@"export") try items.append(ar, it);
-    }
-    for (non_exports.items) |it| {
-        if (it == .@"export") try items.append(ar, it);
-    }
-    for (exports_only.items) |it| {
-        if (it == .@"export") try items.append(ar, it);
-    }
+    try items.appendSlice(ar, ordered.items);
 }
 
 /// Compute the qualified name to advertise on the wire for a world's
@@ -1086,7 +1107,8 @@ fn buildInterfaceBody(
     resolver: wit_resolver.Resolver,
     ext: ast.WorldExtern,
     world_alias_map: std.StringHashMapUnmanaged(u32),
-    requested_exports: ?[]const []const u8,
+    occurrence: Occurrence,
+    exported_ifaces: *const ExportedInterfaces,
     gpa: Allocator,
     diag: ?*EncodeDiagnostic,
     world_name: []const u8,
@@ -1113,7 +1135,8 @@ fn buildInterfaceBody(
                 iface_lookup.pkg,
                 ref.name,
                 world_alias_map,
-                requested_exports,
+                occurrence,
+                exported_ifaces,
                 gpa,
                 diag,
             );
@@ -1139,7 +1162,8 @@ fn buildInterfaceBody(
                 pkg_ctx,
                 ni.name,
                 world_alias_map,
-                requested_exports,
+                occurrence,
+                exported_ifaces,
                 gpa,
                 diag,
             );
@@ -1148,6 +1172,52 @@ fn buildInterfaceBody(
         // it is emitted directly by the main loop, never via this path.
         .named_func => return error.UnsupportedWitFeature,
     }
+}
+
+fn interfaceTypeIsResource(
+    resolver: wit_resolver.Resolver,
+    items: []const ast.InterfaceItem,
+    pkg_ctx: ast.PackageId,
+    name: []const u8,
+    depth: u32,
+) bool {
+    if (depth > 32) return false;
+    for (items) |item| switch (item) {
+        .type => |td| {
+            if (!std.mem.eql(u8, td.name, name)) continue;
+            return switch (td.kind) {
+                .resource => true,
+                .alias => |inner| switch (inner) {
+                    .name => |target| interfaceTypeIsResource(
+                        resolver,
+                        items,
+                        pkg_ctx,
+                        target,
+                        depth + 1,
+                    ),
+                    else => false,
+                },
+                else => false,
+            };
+        },
+        .use => |u| {
+            for (u.names) |used| {
+                const visible = used.rename orelse used.name;
+                if (!std.mem.eql(u8, visible, name)) continue;
+                const source = resolver.findInterfaceWithPkgCtx(u.from, pkg_ctx) orelse
+                    return false;
+                return interfaceTypeIsResource(
+                    resolver,
+                    source.iface.items,
+                    source.pkg,
+                    used.name,
+                    depth + 1,
+                );
+            }
+        },
+        .func => {},
+    };
+    return false;
 }
 
 /// Lower an explicit interface `items` list (sourced either from an
@@ -1162,7 +1232,8 @@ fn buildInterfaceBodyFromItems(
     pkg_ctx: ast.PackageId,
     iface_name: []const u8,
     world_alias_map: std.StringHashMapUnmanaged(u32),
-    requested_exports: ?[]const []const u8,
+    occurrence: Occurrence,
+    exported_ifaces: *const ExportedInterfaces,
     gpa: Allocator,
     diag: ?*EncodeDiagnostic,
 ) EncodeError![]const ctypes.Decl {
@@ -1194,28 +1265,22 @@ fn buildInterfaceBodyFromItems(
             .func => |f| try builder.emitFuncExport(f.name, f.func, null),
             .type => |td| switch (td.kind) {
                 .alias => |inner| {
-                    const vt = try builder.lowerType(inner);
-                    if (typeNameRequested(requested_exports, td.name)) {
-                        // A `type <name> = <T>;` alias that another
-                        // interface pulls in via `use <this>.{<name>};`.
-                        // The world body emits an `alias export …
-                        // "<name>"` against this interface's instance,
-                        // so the name MUST be exported here — otherwise
-                        // the reference dangles and the component fails
-                        // to validate (#234). Inlining (the `else`
-                        // branch) is only safe when no other interface
-                        // references the alias by name. Primitive RHS
-                        // valtypes don't occupy a slot yet, so
-                        // materialize one via a `.val` typedef before
-                        // exporting it.
-                        const body_slot = switch (vt) {
-                            .type_idx => |k| k,
-                            else => (try builder.appendCompound(.{ .val = vt })).type_idx,
-                        };
-                        try builder.exportNamedType(td.name, body_slot);
-                    } else {
-                        try builder.bindName(td.name, vt);
-                    }
+                    const resource: ?ctypes.ValType = switch (inner) {
+                        .name => |name| if (builder.resource_names.contains(name)) builder.name_map.get(name).? else null,
+                        else => null,
+                    };
+                    // An alias of a resource is the resource, not a handle.
+                    const vt = resource orelse try builder.lowerType(inner);
+                    // WIT aliases are named interface types, including
+                    // aliases to primitives and resource handles. Materialize
+                    // a slot when needed and export the alias so wrapping
+                    // components can preserve its distinct type identity.
+                    const body_slot = switch (vt) {
+                        .type_idx => |k| k,
+                        else => (try builder.appendCompound(.{ .val = vt })).type_idx,
+                    };
+                    try builder.exportNamedType(td.name, body_slot);
+                    if (resource != null) try builder.resource_names.put(ar, td.name, {});
                 },
                 .record => |fields| {
                     const lowered = try ar.alloc(ctypes.Field, fields.len);
@@ -1320,8 +1385,9 @@ fn buildInterfaceBodyFromItems(
                     u.from.name,
                     src_lookup.pkg.version,
                 );
+                const source = try useSource(occurrence, exported_ifaces, src_qname).key(ar, src_qname);
                 for (u.names) |un| {
-                    const key = try std.fmt.allocPrint(ar, "{s}::{s}", .{ src_qname, un.name });
+                    const key = try std.fmt.allocPrint(ar, "{s}::{s}", .{ source, un.name });
                     const outer_idx = world_alias_map.get(key) orelse return error.InvalidWit;
                     const local_idx = builder.type_idx;
                     try builder.decls.append(ar, .{ .alias = .{ .outer = .{
@@ -1344,20 +1410,17 @@ fn buildInterfaceBodyFromItems(
                     const export_slot = builder.type_idx;
                     builder.type_idx += 1;
                     try builder.bindName(visible_name, .{ .type_idx = export_slot });
-                    // If the source interface defines `un.name` as a
-                    // resource, register the visible (post-`rename`)
-                    // name in `resource_names` so bare references to
-                    // it in value-type positions auto-wrap as
-                    // `own<R>` (#182). Local resources are tracked at
-                    // the resource-decl site above; this branch
-                    // handles `use other.{R};`-introduced resources
-                    // (e.g. `preopens.use types.{descriptor}`).
-                    for (src_lookup.iface.items) |src_item| {
-                        if (src_item != .type) continue;
-                        if (!std.mem.eql(u8, src_item.type.name, un.name)) continue;
-                        if (src_item.type.kind != .resource) break;
+                    // Track resource identity through aliases and `use`
+                    // chains so bare and explicit handles keep working
+                    // after the type is renamed.
+                    if (interfaceTypeIsResource(
+                        resolver,
+                        src_lookup.iface.items,
+                        src_lookup.pkg,
+                        un.name,
+                        0,
+                    )) {
                         try builder.resource_names.put(ar, visible_name, {});
-                        break;
                     }
                 }
             },
@@ -1395,10 +1458,9 @@ const BodyBuilder = struct {
     type_idx: u32,
     /// Maps `type <name> = T;` aliases (and, in later chunks,
     /// nominal typedefs) to the `ValType` to substitute when a
-    /// `Type.name` reference points at them. Aliases to primitives
-    /// map directly to the primitive `ValType` without consuming a
-    /// fresh slot; aliases whose RHS is a compound type map to the
-    /// `type_idx` produced by the compound's lowering.
+    /// `Type.name` reference points at them. Named aliases bind to
+    /// their exported type slot so later references retain nominal
+    /// identity.
     name_map: std.StringHashMapUnmanaged(ctypes.ValType),
 
     /// Subset of `name_map` keys whose binding refers to a resource
@@ -1498,6 +1560,7 @@ const BodyBuilder = struct {
         resource_name: []const u8,
         kind: HandleKind,
     ) EncodeError!ctypes.ValType {
+        if (!self.resource_names.contains(resource_name)) return error.InvalidWit;
         const bound = self.name_map.get(resource_name) orelse return error.InvalidWit;
         if (bound != .type_idx) return error.InvalidWit;
         return self.handleSlot(bound.type_idx, kind);
@@ -2185,11 +2248,7 @@ test "metadata_encode: `list<u8>` param hoists to a TypeDef.list" {
     try testing.expect(iface.decls[1].type.func.results.unnamed == .u32);
 }
 
-test "metadata_encode: primitive type alias resolves via name_map without a fresh slot" {
-    // `type my-u32 = u32;` is a pure rename — aliasing a primitive
-    // produces no new slot in the body's type-index space. A func
-    // referencing `my-u32` should inline the underlying primitive
-    // ValType.
+test "metadata_encode: primitive type alias is exported as a named type" {
     const source =
         \\package docs:demo@0.1.0;
         \\interface ops {
@@ -2209,13 +2268,17 @@ test "metadata_encode: primitive type alias resolves via name_map without a fres
     const comp = try loader.load(bytes, arena_loaded.allocator());
 
     const iface = comp.types[0].component.decls[0].type.component.decls[0].type.instance;
-    // Just [func TypeDef, export(func=0)] — no slot for the alias.
-    try testing.expectEqual(@as(usize, 2), iface.decls.len);
-    try testing.expect(iface.decls[0].type == .func);
-    const func = iface.decls[0].type.func;
+    try testing.expectEqual(@as(usize, 4), iface.decls.len);
+    try testing.expect(iface.decls[0].type == .val);
+    try testing.expect(iface.decls[0].type.val == .u32);
+    try testing.expect(iface.decls[1] == .@"export");
+    try testing.expectEqualStrings("my-u32", iface.decls[1].@"export".name);
+    try testing.expectEqual(@as(u32, 0), iface.decls[1].@"export".desc.type.eq);
+    try testing.expect(iface.decls[2].type == .func);
+    const func = iface.decls[2].type.func;
     try testing.expectEqual(@as(usize, 1), func.params.len);
-    try testing.expect(func.params[0].type == .u32);
-    try testing.expect(func.results.unnamed == .u32);
+    try testing.expectEqual(@as(u32, 1), func.params[0].type.type_idx);
+    try testing.expectEqual(@as(u32, 1), func.results.unnamed.type_idx);
 }
 
 test "metadata_encode: compound alias is hoisted once, named refs reuse the slot" {
@@ -2242,15 +2305,17 @@ test "metadata_encode: compound alias is hoisted once, named refs reuse the slot
     const comp = try loader.load(bytes_out, arena_loaded.allocator());
 
     const iface = comp.types[0].component.decls[0].type.component.decls[0].type.instance;
-    // Body: [list TypeDef (idx 0), func TypeDef (idx 1), export(func=1)].
-    try testing.expectEqual(@as(usize, 3), iface.decls.len);
+    // Body: list, named type export, func, func export.
+    try testing.expectEqual(@as(usize, 4), iface.decls.len);
     try testing.expect(iface.decls[0].type == .list);
     try testing.expect(iface.decls[0].type.list.element == .u8);
-    try testing.expect(iface.decls[1].type == .func);
-    const func = iface.decls[1].type.func;
-    try testing.expectEqual(@as(u32, 0), func.params[0].type.type_idx);
+    try testing.expect(iface.decls[1] == .@"export");
+    try testing.expectEqualStrings("bytes", iface.decls[1].@"export".name);
+    try testing.expect(iface.decls[2].type == .func);
+    const func = iface.decls[2].type.func;
+    try testing.expectEqual(@as(u32, 1), func.params[0].type.type_idx);
     try testing.expect(func.results == .unnamed);
-    try testing.expectEqual(@as(u32, 0), func.results.unnamed.type_idx);
+    try testing.expectEqual(@as(u32, 1), func.results.unnamed.type_idx);
 }
 
 test "metadata_encode: alias chain (a -> u32, b -> a) resolves transitively" {
@@ -2274,10 +2339,12 @@ test "metadata_encode: alias chain (a -> u32, b -> a) resolves transitively" {
     const comp = try loader.load(bytes, arena_loaded.allocator());
 
     const iface = comp.types[0].component.decls[0].type.component.decls[0].type.instance;
-    try testing.expectEqual(@as(usize, 2), iface.decls.len);
-    const func = iface.decls[0].type.func;
-    try testing.expect(func.params[0].type == .u32);
-    try testing.expect(func.results.unnamed == .u32);
+    try testing.expectEqual(@as(usize, 5), iface.decls.len);
+    try testing.expectEqualStrings("a", iface.decls[1].@"export".name);
+    try testing.expectEqualStrings("b", iface.decls[2].@"export".name);
+    const func = iface.decls[3].type.func;
+    try testing.expectEqual(@as(u32, 2), func.params[0].type.type_idx);
+    try testing.expectEqual(@as(u32, 2), func.results.unnamed.type_idx);
 }
 
 test "metadata_encode: unresolved name reports InvalidWit" {
@@ -3160,14 +3227,12 @@ test "metadata_encode #182: type alias to primitive is NOT auto-wrapped" {
     const comp = try loader.load(bytes, arena_loaded.allocator());
 
     const iface = comp.types[0].component.decls[0].type.component.decls[0].type.instance;
-    // Body shape:
-    //   0: TypeDef.func sized() -> u32                    — slot 0
-    //   1: ExportDecl "sized" func=0
-    // (Primitive aliases don't consume a body slot — name_map
-    // maps directly to the primitive ValType.)
-    try testing.expectEqual(@as(usize, 2), iface.decls.len);
-    try testing.expect(iface.decls[0].type == .func);
-    try testing.expect(iface.decls[0].type.func.results.unnamed == .u32);
+    try testing.expectEqual(@as(usize, 4), iface.decls.len);
+    try testing.expect(iface.decls[0].type == .val);
+    try testing.expect(iface.decls[0].type.val == .u32);
+    try testing.expectEqualStrings("byte-count", iface.decls[1].@"export".name);
+    try testing.expect(iface.decls[2].type == .func);
+    try testing.expectEqual(@as(u32, 1), iface.decls[2].type.func.results.unnamed.type_idx);
 }
 
 test "metadata_encode #182: explicit borrow<R> on use-introduced resource still works" {

@@ -321,6 +321,16 @@ fn findInstanceBodyAtIdx(world_decls: []const ctypes.Decl, target: u32, depth: u
                 cursor += 1;
             }
         },
+        .@"export" => |ex| {
+            if (ex.desc == .instance) {
+                if (cursor == target) {
+                    const td = resolveOuterType(world_decls, ex.desc.instance, depth + 1) orelse return null;
+                    if (td != .instance) return null;
+                    return td.instance.decls;
+                }
+                cursor += 1;
+            }
+        },
         else => {},
     };
     return null;
