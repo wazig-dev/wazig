@@ -216,6 +216,127 @@ fn testCmp(comptime T: type) !void {
     }
 }
 
+test "cmp as the result of a later branch" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    inline for (.{ f16, f32, f64, f80, f128 }) |T| {
+        try testCmpLaterBranch(T);
+        try comptime testCmpLaterBranch(T);
+    }
+}
+
+fn testCmpLaterBranch(comptime T: type) !void {
+    const S = struct {
+        fn eitherEq(a: T, b: T, c: T) bool {
+            return a == c or b == c;
+        }
+        fn eitherNe(a: T, b: T, c: T) bool {
+            return a != c or b != c;
+        }
+        fn prong(op: enum { lt, eq, ne }, a: T, b: T) bool {
+            return switch (op) {
+                .lt => a < b,
+                .eq => a == b,
+                .ne => a != b,
+            };
+        }
+        /// Returns whether `b == c`, which is only evaluated after `a == c` was false.
+        fn dispatchEq(a: T, b: T, c: T) bool {
+            var first = true;
+            return sw: switch (a == c) {
+                true => !first,
+                false => {
+                    if (!first) break :sw false;
+                    first = false;
+                    continue :sw b == c;
+                },
+            };
+        }
+        /// Returns whether `b != c`, which is only evaluated after `a != c` was false.
+        fn dispatchNe(a: T, b: T, c: T) bool {
+            var first = true;
+            return sw: switch (a != c) {
+                true => !first,
+                false => {
+                    if (!first) break :sw false;
+                    first = false;
+                    continue :sw b != c;
+                },
+            };
+        }
+    };
+
+    var one: T = 1.0;
+    var two: T = 2.0;
+    var three: T = 3.0;
+    var nan: T = math.nan(T);
+    _ = .{ &one, &two, &three, &nan };
+
+    try expect(!S.eitherEq(one, two, three));
+    try expect(S.eitherEq(one, three, three));
+    try expect(!S.eitherEq(one, nan, nan));
+
+    try expect(S.eitherNe(one, two, one));
+    try expect(!S.eitherNe(one, one, one));
+    try expect(S.eitherNe(one, nan, one));
+
+    try expect(!S.prong(.eq, one, two));
+    try expect(S.prong(.eq, one, one));
+    try expect(!S.prong(.eq, nan, nan));
+
+    try expect(S.prong(.ne, one, two));
+    try expect(!S.prong(.ne, one, one));
+    try expect(S.prong(.ne, nan, nan));
+
+    try expect(!S.dispatchEq(one, two, three));
+    try expect(S.dispatchEq(one, three, three));
+    try expect(!S.dispatchEq(one, nan, nan));
+
+    try expect(S.dispatchNe(one, two, one));
+    try expect(!S.dispatchNe(one, one, one));
+    try expect(S.dispatchNe(one, nan, one));
+}
+
+test "cmp as the result of a branch under high register pressure" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        var vals: [12]u64 = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+
+        /// On x86_64, `cond` leaves the only free register, which then holds the result.
+        noinline fn sumIfNotEq(a: f32, b: f32, cond: bool) u64 {
+            const x0 = vals[0];
+            const x1 = vals[1];
+            const x2 = vals[2];
+            const x3 = vals[3];
+            const x4 = vals[4];
+            const x5 = vals[5];
+            const x6 = vals[6];
+            const x7 = vals[7];
+            const x8 = vals[8];
+            const x9 = vals[9];
+            const x10 = vals[10];
+            const x11 = vals[11];
+            const eq = if (cond) a == b else false;
+            const sum = x0 +% x1 +% x2 +% x3 +% x4 +% x5 +% x6 +% x7 +% x8 +% x9 +% x10 +% x11;
+            return if (eq) 0 else sum;
+        }
+    };
+
+    var a: f32 = 1.0;
+    var b: f32 = 2.0;
+    var cond = true;
+    _ = .{ &a, &b, &cond };
+    try expect(S.sumIfNotEq(a, b, cond) == 78);
+    try expect(S.sumIfNotEq(a, a, cond) == 0);
+}
+
 test "vector cmp f16" {
     if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO

@@ -1510,10 +1510,15 @@ fn asmSetccRegister(self: *CodeGen, cc: Condition, reg: Register) !void {
                 .fixes = .fromCond(cc),
                 .r1 = reg,
             } },
-            .z_and_np, .nz_or_p => .{ .rr = .{
-                .r1 = reg,
-                .r2 = (try self.register_manager.allocReg(null, abi.RegisterClass.gp)).to8(),
-            } },
+            .z_and_np, .nz_or_p => data: {
+                // Each register holds one of the two flags, so they must be different.
+                const reg_lock = self.register_manager.lockReg(reg);
+                defer if (reg_lock) |lock| self.register_manager.unlockReg(lock);
+                break :data .{ .rr = .{
+                    .r1 = reg,
+                    .r2 = (try self.register_manager.allocReg(null, abi.RegisterClass.gp)).to8(),
+                } };
+            },
         },
     });
 }
@@ -174604,6 +174609,18 @@ fn getValueIfFree(self: *CodeGen, value: MCValue, inst: ?Air.Inst.Index) void {
         self.register_manager.getRegAssumeFree(reg, inst);
 }
 
+/// Prevents the registers of `value` from being allocated or spilled until `unlockValue`.
+fn lockValue(self: *CodeGen, value: MCValue) [4]?RegisterLock {
+    var locks: [4]?RegisterLock = @splat(null);
+    const regs = value.getRegs();
+    for (locks[0..regs.len], regs) |*lock, reg| lock.* = self.register_manager.lockReg(reg);
+    return locks;
+}
+
+fn unlockValue(self: *CodeGen, locks: [4]?RegisterLock) void {
+    for (locks) |maybe_lock| if (maybe_lock) |lock| self.register_manager.unlockReg(lock);
+}
+
 const FreeOptions = struct { emit_instructions: bool = true };
 
 fn freeReg(self: *CodeGen, reg: Register, comptime opts: FreeOptions) !void {
@@ -178135,6 +178152,10 @@ fn airSwitchDispatch(self: *CodeGen, inst: Air.Inst.Index) !void {
     const block_tracking = self.inst_tracking.getPtr(br.block_inst).?;
     {
         try self.getValue(block_tracking.short, null);
+        // The destination registers are not tracked until the copy is done, so lock them to keep
+        // the copy from using them as scratch registers.
+        const dst_locks = self.lockValue(block_tracking.short);
+        defer self.unlockValue(dst_locks);
         const src_mcv = try self.resolveInst(br.operand);
 
         if (self.reuseOperandAdvanced(inst, br.operand, 0, src_mcv, br.block_inst)) {
@@ -178276,6 +178297,8 @@ fn airBr(self: *CodeGen, inst: Air.Inst.Index) !void {
         if (self.reuseOperandAdvanced(inst, br.operand, 0, src_mcv, br.block_inst)) {
             if (first_br) break :result src_mcv;
 
+            const dst_locks = self.lockValue(block_tracking.short);
+            defer self.unlockValue(dst_locks);
             try InstTracking.materializeUnsafe(
                 // .long = .none to avoid merging operand and block result stack frames.
                 .{ .long = .none, .short = src_mcv },
@@ -178288,15 +178311,14 @@ fn airBr(self: *CodeGen, inst: Air.Inst.Index) !void {
             break :result block_tracking.short;
         }
 
-        if (first_br) {
-            const dst_mcv = try self.allocRegOrMem(br.block_inst, true);
-            try self.genCopy(block_ty, dst_mcv, try self.resolveInst(br.operand), .{});
-            break :result dst_mcv;
-        } else {
-            try self.genCopy(block_ty, block_tracking.short, try self.resolveInst(br.operand), .{});
-            try self.getValue(block_tracking.short, br.block_inst);
-            break :result block_tracking.short;
-        }
+        const dst_mcv = if (first_br) try self.allocRegOrMem(br.block_inst, true) else block_tracking.short;
+        // The block does not track the destination registers until the copy is done, so lock them
+        // to keep the copy from using them as scratch registers.
+        const dst_locks = self.lockValue(dst_mcv);
+        defer self.unlockValue(dst_locks);
+        try self.genCopy(block_ty, dst_mcv, try self.resolveInst(br.operand), .{});
+        if (!first_br) try self.getValue(dst_mcv, br.block_inst);
+        break :result dst_mcv;
     };
 
     // Process operand death so that it is properly accounted for in the State below.
