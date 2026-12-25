@@ -7,6 +7,45 @@ const expectApproxEqAbs = std.testing.expectApproxEqAbs;
 const expectApproxEqRel = std.testing.expectApproxEqRel;
 const symbol = @import("../c.zig").symbol;
 
+fn cpuHasFeature(comptime name: []const u8) bool {
+    for (builtin.cpu.arch.allFeaturesList()) |feature| {
+        const llvm_name = feature.llvm_name orelse continue;
+        if (std.mem.eql(u8, llvm_name, name)) return builtin.cpu.features.isEnabled(feature.index);
+    }
+    return false;
+}
+
+fn hasNativeFma(comptime T: type) bool {
+    const bits = @typeInfo(T).float.bits;
+    return switch (builtin.cpu.arch) {
+        .aarch64, .aarch64_be => bits == 32 or bits == 64,
+        .arm, .armeb, .thumb, .thumbeb => switch (bits) {
+            32 => cpuHasFeature("vfp4") or cpuHasFeature("vfp4d16") or
+                cpuHasFeature("vfp4d16sp") or cpuHasFeature("vfp4sp"),
+            64 => cpuHasFeature("vfp4") or cpuHasFeature("vfp4d16"),
+            else => false,
+        },
+        .loongarch32, .loongarch64 => switch (bits) {
+            32 => cpuHasFeature("f"),
+            64 => cpuHasFeature("d"),
+            else => false,
+        },
+        .mips, .mipsel, .mips64, .mips64el => (bits == 32 or bits == 64) and
+            !cpuHasFeature("nomadd4") and
+            (cpuHasFeature("mips32r2") or cpuHasFeature("mips64r2")),
+        .powerpc, .powerpcle, .powerpc64, .powerpc64le => (bits == 32 or bits == 64) and cpuHasFeature("fpu"),
+        .riscv32, .riscv32be, .riscv64, .riscv64be => switch (bits) {
+            32 => cpuHasFeature("f"),
+            64 => cpuHasFeature("d"),
+            128 => cpuHasFeature("q"),
+            else => false,
+        },
+        .x86, .x86_64 => (bits == 32 or bits == 64) and
+            (cpuHasFeature("fma") or cpuHasFeature("fma4")),
+        else => false,
+    };
+}
+
 const powf_impl = struct {
     const POWF_LOG2_TABLE_BITS = 4;
     const POWF_LOG2_POLY_ORDER = 5;
@@ -1022,8 +1061,9 @@ comptime {
         symbol(&expm1f, "expm1f");
         symbol(&expm1l, "expm1l");
         symbol(&fdimf, "fdimf");
-        symbol(&fmaf, "fmaf");
-        symbol(&fmal, "fmal");
+        // compiler_rt provides the fallback when @mulAdd would become a libcall.
+        if (hasNativeFma(f32)) symbol(&fmaf, "fmaf");
+        if (hasNativeFma(c_longdouble)) symbol(&fmal, "fmal");
         symbol(&hypot, "hypot");
         symbol(&ilogbf, "ilogbf");
         symbol(&ilogbl, "ilogbl");
@@ -1118,7 +1158,7 @@ comptime {
         symbol(&erfcf_, "erfcf");
         symbol(&atan2, "atan2");
         symbol(&atan2f, "atan2f");
-        symbol(&fma, "fma");
+        if (hasNativeFma(f64)) symbol(&fma, "fma");
         symbol(&llrint, "llrint");
         symbol(&lrint, "lrint");
         symbol(&lgamma_, "lgamma");
