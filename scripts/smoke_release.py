@@ -157,6 +157,66 @@ extern "C" int cxx_sum(int x) {
     }
 }
 """
+P3_TLS_DEFS_C = """\
+#include <stdint.h>
+_Thread_local int tls_initialized = 3;
+_Thread_local int tls_zeroed;
+_Alignas(16) _Thread_local uint64_t tls_wide = UINT64_C(0x1020304050607080);
+_Alignas(32) _Thread_local unsigned char tls_aligned = 5;
+_Thread_local int *tls_pointer;
+"""
+P3_TLS_USE_C = """\
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+extern _Thread_local int tls_initialized;
+extern _Thread_local int tls_zeroed;
+extern _Thread_local uint64_t tls_wide;
+extern _Thread_local unsigned char tls_aligned;
+extern _Thread_local int *tls_pointer;
+static int main_value;
+static int worker_value;
+static void check(int ok) {
+    if (!ok) abort();
+}
+static void *worker(void *arg) {
+    (void)arg;
+    check(tls_initialized == 3);
+    check(tls_zeroed == 0);
+    check(tls_wide == UINT64_C(0x1020304050607080));
+    check(tls_aligned == 5);
+    check(tls_pointer == NULL);
+    tls_initialized = 99;
+    tls_zeroed = 11;
+    tls_wide = UINT64_C(0x8877665544332211);
+    tls_aligned = 17;
+    tls_pointer = &worker_value;
+    return NULL;
+}
+int main(void) {
+    check(tls_initialized == 3);
+    check(tls_zeroed == 0);
+    check(tls_wide == UINT64_C(0x1020304050607080));
+    check(tls_aligned == 5);
+    check(tls_pointer == NULL);
+    tls_initialized = 50;
+    tls_zeroed = 7;
+    tls_wide = UINT64_C(0xa0b0c0d0e0f00112);
+    tls_aligned = 9;
+    tls_pointer = &main_value;
+    pthread_t thread;
+    check(pthread_create(&thread, NULL, worker, NULL) == 0);
+    check(pthread_join(thread, NULL) == 0);
+    check(tls_initialized == 50);
+    check(tls_zeroed == 7);
+    check(tls_wide == UINT64_C(0xa0b0c0d0e0f00112));
+    check(tls_aligned == 9);
+    check(tls_pointer == &main_value);
+    puts("tls ok");
+    return 0;
+}
+"""
 
 
 def extract(archive: Path, dest: Path) -> None:
@@ -277,6 +337,71 @@ class Smoke:
                 )
                 self.run_wasm(wasmtime, target, "default.wasm", expected)
 
+    def wasip3_tls(self, wasmtime: str | None) -> None:
+        (self.work / "tls_defs.c").write_text(P3_TLS_DEFS_C, encoding="utf-8")
+        (self.work / "tls_use.c").write_text(P3_TLS_USE_C, encoding="utf-8")
+        for target in ("wasm32-wasip3", "wasm64-wasip3"):
+            run_features = "component-model-async=y,component-model-async-stackful=y,component-model-more-async-builtins=y,component-model-threading=y"
+            if target == "wasm64-wasip3":
+                run_features = f"component-model-memory64=y,{run_features}"
+            for mode in ("Debug", "ReleaseFast"):
+                common = [
+                    "-target",
+                    target,
+                    "-mcpu=generic+atomics+bulk_memory",
+                    "-fno-single-threaded",
+                    "-fno-llvm",
+                    "-fno-lld",
+                    f"-O{mode}",
+                ]
+                direct = f"{target}-{mode}-tls-direct.wasm"
+                self.run(
+                    [
+                        *self.compiler,
+                        "build-exe",
+                        *common,
+                        "-lc",
+                        "-cflags",
+                        "-std=c11",
+                        "--",
+                        "tls_use.c",
+                        "tls_defs.c",
+                        f"-femit-bin={direct}",
+                    ]
+                )
+                archive = f"{target}-{mode}-tls.a"
+                self.run(
+                    [
+                        *self.compiler,
+                        "build-lib",
+                        *common,
+                        "-cflags",
+                        "-std=c11",
+                        "--",
+                        "tls_defs.c",
+                        f"-femit-bin={archive}",
+                    ]
+                )
+                archived = f"{target}-{mode}-tls-archive.wasm"
+                self.run(
+                    [
+                        *self.compiler,
+                        "build-exe",
+                        *common,
+                        "-lc",
+                        "-cflags",
+                        "-std=c11",
+                        "--",
+                        "tls_use.c",
+                        archive,
+                        f"-femit-bin={archived}",
+                    ]
+                )
+                if wasmtime is not None:
+                    flags = ["-W", run_features, "-S", "p3=y"]
+                    self.expect(self.run([wasmtime, "run", *flags, direct]), "tls ok")
+                    self.expect(self.run([wasmtime, "run", *flags, archived]), "tls ok")
+
     def run_wasm(self, wasmtime: str | None, target: str, module: str, expected: str) -> None:
         if wasmtime is not None:
             flags = P3_RUN_FLAGS if target == "wasm32-wasip3" else []
@@ -363,6 +488,7 @@ def main(argv: list[str] | None = None) -> None:
             smoke.linux_executable()
         if args.flavor == "wazig":
             smoke.mixed_languages(wasmtime)
+            smoke.wasip3_tls(wasmtime)
             if sys.platform == "linux":
                 smoke.static_libc()
         smoke.wasi(wasmtime)
