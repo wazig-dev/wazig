@@ -9,12 +9,12 @@ const core_types = @import("core_types.zig");
 const ctypes = @import("types.zig");
 const writer = @import("writer.zig");
 const resource_intrinsics = @import("resource_intrinsics.zig");
+const interface_types = @import("interface_types.zig");
 const wit_mod = struct {
     pub const ast = @import("wit/ast.zig");
     pub const lexer = @import("wit/lexer.zig");
     pub const parser = @import("wit/parser.zig");
     pub const embed = @import("wit/embed.zig");
-    pub const lift_types = @import("wit/lift_types.zig");
     pub const metadata_decode = @import("wit/metadata_decode.zig");
     pub const metadata_encode = @import("wit/metadata_encode.zig");
     pub const resolver = @import("wit/resolver.zig");
@@ -50,7 +50,6 @@ pub const builtin_adapter = struct {
 
 const metadata_decode = wit_mod.metadata_decode;
 const core_imports = adapter_mod.core_imports;
-const lift_types = wit_mod.lift_types;
 const ResourceIdentity = metadata_decode.ResourceIdentity;
 const ResourceRegistry = metadata_decode.ResourceRegistry;
 
@@ -215,12 +214,7 @@ pub fn pickBuiltinAdapter(alloc: std.mem.Allocator, core_bytes: []const u8) []co
 /// bound LOCAL to the same import's instance-type body; no compound
 /// types, no value-type refs requiring cross-iface alias plumbing)?
 ///
-/// Funcs that don't pass this check are silently skipped from the
-/// import-wiring pass — the wrapping component is still valid (the
-/// core wasm's matching import is left dangling, same as before #202),
-/// but those calls will fall through to wamr's no-op stub. Lifting
-/// the restriction is tracked under #203 along with the memory +
-/// cabi_realloc opts that string/list lowering needs anyway.
+/// A component that imports any other func needs the shim path.
 fn sigFitsImportBody(
     sig: ctypes.FuncType,
     ext_slots: []const metadata_decode.TypeSlot,
@@ -273,25 +267,32 @@ fn rewriteSigForInstanceBody(
     sig: ctypes.FuncType,
     ext_slots: []const metadata_decode.TypeSlot,
     local_resource_idx: *std.StringHashMapUnmanaged(u32),
+    inst_decls: *std.ArrayList(ctypes.Decl),
+    local_type_idx: *u32,
 ) !ctypes.FuncType {
     const rewriteVT = struct {
         fn run(
             v: ctypes.ValType,
             slots: []const metadata_decode.TypeSlot,
             local: *std.StringHashMapUnmanaged(u32),
+            decls: *std.ArrayList(ctypes.Decl),
+            next_type: *u32,
+            arena: std.mem.Allocator,
         ) !ctypes.ValType {
             return switch (v) {
-                .own => |k| blk: {
+                .own, .borrow => |k| blk: {
                     const name = metadata_decode.resourceNameForSlot(slots, k) orelse
                         return error.UnresolvedResource;
-                    const idx = local.get(name) orelse return error.UnresolvedResource;
-                    break :blk .{ .own = idx };
-                },
-                .borrow => |k| blk: {
-                    const name = metadata_decode.resourceNameForSlot(slots, k) orelse
-                        return error.UnresolvedResource;
-                    const idx = local.get(name) orelse return error.UnresolvedResource;
-                    break :blk .{ .borrow = idx };
+                    const resource_idx = local.get(name) orelse return error.UnresolvedResource;
+                    const handle: ctypes.ValType = switch (v) {
+                        .own => .{ .own = resource_idx },
+                        .borrow => .{ .borrow = resource_idx },
+                        else => unreachable,
+                    };
+                    try decls.append(arena, .{ .type = .{ .val = handle } });
+                    const idx = next_type.*;
+                    next_type.* += 1;
+                    break :blk .{ .type_idx = idx };
                 },
                 else => v,
             };
@@ -302,18 +303,39 @@ fn rewriteSigForInstanceBody(
     for (sig.params, 0..) |p, i| {
         params[i] = .{
             .name = p.name,
-            .type = try rewriteVT(p.type, ext_slots, local_resource_idx),
+            .type = try rewriteVT(
+                p.type,
+                ext_slots,
+                local_resource_idx,
+                inst_decls,
+                local_type_idx,
+                ar,
+            ),
         };
     }
     const results: ctypes.FuncType.ResultList = switch (sig.results) {
         .none => .none,
-        .unnamed => |v| .{ .unnamed = try rewriteVT(v, ext_slots, local_resource_idx) },
+        .unnamed => |v| .{ .unnamed = try rewriteVT(
+            v,
+            ext_slots,
+            local_resource_idx,
+            inst_decls,
+            local_type_idx,
+            ar,
+        ) },
         .named => |named| n: {
             const dst = try ar.alloc(ctypes.NamedValType, named.len);
             for (named, 0..) |nv, i| {
                 dst[i] = .{
                     .name = nv.name,
-                    .type = try rewriteVT(nv.type, ext_slots, local_resource_idx),
+                    .type = try rewriteVT(
+                        nv.type,
+                        ext_slots,
+                        local_resource_idx,
+                        inst_decls,
+                        local_type_idx,
+                        ar,
+                    ),
                 };
             }
             break :n .{ .named = dst };
@@ -669,177 +691,89 @@ fn groupExportSideByModule(
     return out;
 }
 
-/// Deterministic import-arg name a nested export-interface component
-/// uses for the resource type `rname` it re-exports.
-fn nestedTypeImportName(ar: std.mem.Allocator, rname: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(ar, "import-type-{s}", .{rname});
-}
-
-/// Deterministic import-arg name for the `j`-th func. Kebab-valid:
-/// the index is glued to the word (`import-func0`), since a
-/// `-`-separated label segment may not begin with a digit.
-fn nestedFuncImportName(ar: std.mem.Allocator, j: usize) ![]const u8 {
-    return std.fmt.allocPrint(ar, "import-func{d}", .{j});
-}
-
-/// Transcription context for a nested export-interface component: maps
-/// each `own`/`borrow` handle to a hoisted defined handle type
-/// referencing the target resource type index (`res_target`) in the
-/// nested component, and hoists compound value types via `addType`.
-/// Handle types are hoisted (not inlined) to match `wit-component`'s
-/// encoding, which the validator expects.
-const NestedResolveCtx = struct {
+/// Add the functions for a module that the core module imports from. An
+/// exported interface can have both resource and async built-ins.
+fn addCoreImports(
     ar: std.mem.Allocator,
-    ext_slots: []const metadata_decode.TypeSlot,
-    types: *std.ArrayList(ctypes.TypeDef),
-    order: *std.ArrayList(ctypes.SectionEntry),
-    ty: *u32,
-    res_target: *std.StringHashMapUnmanaged(u32),
-
-    pub fn addType(self: @This(), td: ctypes.TypeDef) lift_types.Error!u32 {
-        try self.types.append(self.ar, td);
-        try self.order.append(self.ar, .{ .kind = .type, .start = @intCast(self.types.items.len - 1), .count = 1 });
-        const idx = self.ty.*;
-        self.ty.* += 1;
-        return idx;
-    }
-
-    pub fn rewriteLeaf(self: @This(), v: ctypes.ValType) lift_types.Error!ctypes.ValType {
-        return switch (v) {
-            .own => |k| .{ .type_idx = try self.hoistHandle(k, .own) },
-            .borrow => |k| .{ .type_idx = try self.hoistHandle(k, .borrow) },
-            else => v,
-        };
-    }
-
-    fn hoistHandle(self: @This(), slot: u32, comptime kind: enum { own, borrow }) lift_types.Error!u32 {
-        const name = metadata_decode.resourceNameForSlot(self.ext_slots, slot) orelse
-            return error.UnresolvedResource;
-        const res = self.res_target.get(name) orelse return error.UnresolvedResource;
-        const vt: ctypes.ValType = switch (kind) {
-            .own => .{ .own = res },
-            .borrow => .{ .borrow = res },
-        };
-        return self.addType(.{ .val = vt });
-    }
-};
-
-/// Build a nested sub-component that re-exports an interface defining
-/// resources, performing the type-export binding the component model
-/// requires (a resource used by an exported func must be *named* in
-/// that instance's type). Mirrors `wit-component`'s emitter:
-///
-///   (component
-///     (import "import-type-R"  (type (sub resource)))     ; type 0
-///     …func types vs imported R…
-///     (import "import-func-j"  (func <ty>))               ; func j
-///     (export "R" (type 0))                               ; new exported R
-///     …func types vs exported R…
-///     (export "<fn>" (func j) (func <ty>)))               ; re-ascribed
-///
-/// The outer component instantiates this with the top-level resource
-/// type and the lifted funcs as args (see callers). `res_names` are the
-/// resources this interface defines, in a stable order.
-fn buildExportInterfaceComponent(
-    ar: std.mem.Allocator,
-    ext: metadata_decode.WorldExtern,
-    res_names: []const []const u8,
-) !*ctypes.Component {
-    var types = std.ArrayList(ctypes.TypeDef).empty;
-    var imports = std.ArrayList(ctypes.ImportDecl).empty;
-    var exports = std.ArrayList(ctypes.ExportDecl).empty;
-    var order = std.ArrayList(ctypes.SectionEntry).empty;
-    var ty: u32 = 0;
-
-    var imp_res = std.StringHashMapUnmanaged(u32).empty;
-    var exp_res = std.StringHashMapUnmanaged(u32).empty;
-
-    // 1. Import each resource type as a `(sub resource)`.
-    for (res_names) |rn| {
-        try imports.append(ar, .{
-            .name = try nestedTypeImportName(ar, rn),
-            .desc = .{ .type = .sub_resource },
-        });
-        try order.append(ar, .{ .kind = .import, .start = @intCast(imports.items.len - 1), .count = 1 });
-        try imp_res.put(ar, rn, ty);
-        ty += 1;
-    }
-
-    // 2. Import each func, typed against the imported resources.
-    {
-        for (ext.funcs, 0..) |f, j| {
-            const ctx = NestedResolveCtx{
-                .ar = ar,
-                .ext_slots = ext.type_slots,
-                .types = &types,
-                .order = &order,
-                .ty = &ty,
-                .res_target = &imp_res,
-            };
-            const sig = try lift_types.transcribeFuncSig(ar, ctx, ext.type_slots, f.sig);
-            try types.append(ar, .{ .func = sig });
-            try order.append(ar, .{ .kind = .type, .start = @intCast(types.items.len - 1), .count = 1 });
-            const ft = ty;
-            ty += 1;
-            try imports.append(ar, .{
-                .name = try nestedFuncImportName(ar, j),
-                .desc = .{ .func = ft },
-            });
-            try order.append(ar, .{ .kind = .import, .start = @intCast(imports.items.len - 1), .count = 1 });
-        }
-    }
-
-    // 3. Export each resource type, binding a fresh exported resource.
-    for (res_names) |rn| {
-        const src = imp_res.get(rn).?;
-        try exports.append(ar, .{
-            .name = rn,
-            .sort_idx = .{ .sort = .type, .idx = src },
-            .desc = .{ .type = .{ .eq = src } },
-        });
-        try order.append(ar, .{ .kind = .@"export", .start = @intCast(exports.items.len - 1), .count = 1 });
-        try exp_res.put(ar, rn, ty);
-        ty += 1;
-    }
-
-    // 4. Re-export each func, typed against the exported resources.
-    for (ext.funcs, 0..) |f, j| {
-        const ctx = NestedResolveCtx{
-            .ar = ar,
-            .ext_slots = ext.type_slots,
-            .types = &types,
-            .order = &order,
-            .ty = &ty,
-            .res_target = &exp_res,
-        };
-        const sig = try lift_types.transcribeFuncSig(ar, ctx, ext.type_slots, f.sig);
-        try types.append(ar, .{ .func = sig });
-        try order.append(ar, .{ .kind = .type, .start = @intCast(types.items.len - 1), .count = 1 });
-        const ft = ty;
-        ty += 1;
-        try exports.append(ar, .{
-            .name = f.name,
-            .sort_idx = .{ .sort = .func, .idx = @intCast(j) },
-            .desc = .{ .func = ft },
-        });
-        try order.append(ar, .{ .kind = .@"export", .start = @intCast(exports.items.len - 1), .count = 1 });
-    }
-
-    const comp = try ar.create(ctypes.Component);
-    comp.* = .{
-        .core_modules = &.{},
-        .core_instances = &.{},
-        .core_types = &.{},
-        .components = &.{},
-        .instances = &.{},
-        .aliases = &.{},
-        .types = try types.toOwnedSlice(ar),
-        .canons = &.{},
-        .imports = try imports.toOwnedSlice(ar),
-        .exports = try exports.toOwnedSlice(ar),
-        .section_order = try order.toOwnedSlice(ar),
+    core_instances: *std.ArrayList(ctypes.CoreInstanceExpr),
+    args: *std.ArrayList(ctypes.CoreInstantiateArg),
+    module: []const u8,
+    funcs: []const ctypes.CoreInlineExport,
+) !void {
+    for (args.items) |arg| if (std.mem.eql(u8, arg.name, module)) {
+        const instance = &core_instances.items[arg.instance_idx];
+        instance.* = .{ .exports = try std.mem.concat(ar, ctypes.CoreInlineExport, &.{ instance.exports, funcs }) };
+        return;
     };
-    return comp;
+    try core_instances.append(ar, .{ .exports = funcs });
+    try args.append(ar, .{ .name = module, .instance_idx = @intCast(core_instances.items.len - 1) });
+}
+
+/// The types of the world's interfaces in a component that already has its
+/// imports and the resources that it exports.
+fn initInterfaceTypes(
+    ar: std.mem.Allocator,
+    section: interface_types.TypeSection,
+    decoded: metadata_decode.DecodedWorld,
+    import_inst_idx_for: *const std.StringHashMapUnmanaged(u32),
+    exported_resource_type_idx: *const ResourceMap(u32),
+) !interface_types.World {
+    var world = try interface_types.World.init(ar, section, decoded.world_decls);
+    if (world.interfaces.len != decoded.externs.len) return error.UnsupportedShape;
+    for (decoded.externs, world.interfaces, 0..) |ext, *interface, i| {
+        if (!ext.is_export) {
+            interface.instance_idx = import_inst_idx_for.get(ext.qualified_name);
+            continue;
+        }
+        for (ext.type_slots) |slot| switch (slot) {
+            .sub_resource => |name| if (exported_resource_type_idx.get(.{
+                .provider = ext.qualified_name,
+                .name = name,
+            })) |type_idx| try world.defineResource(i, name, type_idx),
+            else => {},
+        };
+    }
+    return world;
+}
+
+/// Export the world's interfaces. Their lifted functions have to be next to
+/// each other, in order. Returns the number of functions.
+fn exportInterfaces(
+    ar: std.mem.Allocator,
+    world: *interface_types.World,
+    externs: []const metadata_decode.WorldExtern,
+    first_func_idx: u32,
+    import_inst_count: u32,
+    nested_components: *std.ArrayList(*ctypes.Component),
+    instances: *std.ArrayList(ctypes.InstanceExpr),
+    exports: *std.ArrayList(ctypes.ExportDecl),
+) !u32 {
+    const order = world.section.order;
+    var func_idx = first_func_idx;
+    for (externs, 0..) |ext, i| {
+        if (!ext.is_export) continue;
+        const funcs = try ar.alloc(u32, ext.funcs.len);
+        for (funcs) |*f| {
+            f.* = func_idx;
+            func_idx += 1;
+        }
+        const component_idx: u32 = @intCast(nested_components.items.len);
+        const instance_item_idx: u32 = @intCast(instances.items.len);
+        const instance_idx = import_inst_count + instance_item_idx;
+        const exported = try world.exportInterface(i, funcs, component_idx, instance_idx);
+        if (exported.nested) |component| {
+            try nested_components.append(ar, component);
+            try order.append(ar, .{ .kind = .component, .start = component_idx, .count = 1 });
+        }
+        try instances.append(ar, exported.instance);
+        try order.append(ar, .{ .kind = .instance, .start = instance_item_idx, .count = 1 });
+        try exports.append(ar, .{
+            .name = ext.qualified_name,
+            .desc = .{ .instance = 0 },
+            .sort_idx = .{ .sort = .instance, .idx = instance_idx },
+        });
+    }
+    return func_idx - first_func_idx;
 }
 
 /// Synthetic core-import module prefixes that name a component-model
@@ -1319,6 +1253,12 @@ fn resolveElemSpec(
     return .{ .elem = e };
 }
 
+/// The interface that `slots` belong to.
+fn externOfSlots(externs: []const metadata_decode.WorldExtern, slots: []const metadata_decode.TypeSlot) usize {
+    for (externs, 0..) |ext, i| if (ext.type_slots.ptr == slots.ptr) return i;
+    unreachable;
+}
+
 /// #280: true if the export func named by `export_ref` (`<iface>#<fn>`) has a
 /// result whose lowering needs memory, so its `[task-return]` canon must carry
 /// the `(memory)` + `string-encoding` options (matching wit-bindgen). Reuses
@@ -1468,8 +1408,11 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
             .inst_decls = shape.inst_decls,
             .world_decls = decoded.world_decls,
         };
+        var resources = std.StringHashMapUnmanaged(u32).empty;
+        for (shape.resources) |name| try resources.put(ar, name, 0);
         for (shape.funcs) |fn_ref| {
-            if (fn_ref.sig.is_async) {
+            // The fast path below can only import simple signatures.
+            if (fn_ref.sig.is_async or !sigFitsImportBody(fn_ref.sig, shape.ext_slots, &resources)) {
                 any_func_needs_opts = true;
                 break;
             }
@@ -1580,24 +1523,18 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
     // ── Phase 2: emit instance-type + import for each
     //    resource-providing or func-bearing import. Records the
     //    component-instance index allocated to the import for later
-    //    aliasing, and remembers exactly which funcs got wired in so
-    //    Phase 2.5 lowers the same subset.
+    //    aliasing.
     //
     // The instance-type body lists, in order:
     //   1. an `.@"export" sub_resource` decl per imported resource
     //      (bumps the body-local type-index space by 1 each);
-    //   2. a `.type func` decl per imported func that fits the
-    //      conservative import-body shape (handles + primitives only),
-    //      with the func's sig rewritten so `own`/`borrow` slots
+    //   2. a `.type func` decl per imported func, with its sig rewritten so `own`/`borrow` slots
     //      resolve against the body-local sub_resource slots (bumps
     //      the body-local type-index space by 1 each);
     //   3. an `.@"export" func` decl per such imported func, naming
     //      the func and pointing at its body-local type-index.
     //
-    // Funcs that don't fit (cross-iface handle refs, compound types,
-    // anything needing string/list lowering) are silently skipped.
-    // The core wasm's matching import is left dangling for now,
-    // exactly as before #202; #203 picks up the rest.
+    // Every func fits this, or the shim path would have been selected above.
     var import_inst_idx_for = std.StringHashMapUnmanaged(u32).empty;
     var wired_funcs_by_shape = try ar.alloc(
         []const metadata_decode.FuncRef,
@@ -1620,12 +1557,13 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
         }
         var wired = std.ArrayList(metadata_decode.FuncRef).empty;
         for (shape.funcs) |fn_ref| {
-            if (!sigFitsImportBody(fn_ref.sig, shape.ext_slots, &local_resource_idx)) continue;
             const rewritten = try rewriteSigForInstanceBody(
                 ar,
                 fn_ref.sig,
                 shape.ext_slots,
                 &local_resource_idx,
+                &inst_decls,
+                &local_type_idx,
             );
             try inst_decls.append(ar, .{ .type = .{ .func = rewritten } });
             const ft_local_idx = local_type_idx;
@@ -1843,8 +1781,7 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
     //    bundle of `canon resource.{new,rep,drop} <exported R type>`
     //    core funcs, fed to the main instance under that module name
     //    so the guest's own handle-management imports are satisfied.
-    const ExportBundle = struct { module: []const u8, core_inst_idx: u32 };
-    var export_bundles = std.ArrayList(ExportBundle).empty;
+    var builtin_args = std.ArrayList(ctypes.CoreInstantiateArg).empty;
     for (export_groups) |group| {
         const bundle_exports = try ar.alloc(ctypes.CoreInlineExport, group.len);
         for (group, 0..) |it, gi| {
@@ -1857,12 +1794,16 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
             };
             core_func_idx += 1;
         }
-        try core_instances.append(ar, .{ .exports = bundle_exports });
-        try export_bundles.append(ar, .{
-            .module = group[0].module,
-            .core_inst_idx = @intCast(core_instances.items.len - 1),
-        });
+        try addCoreImports(ar, &core_instances, &builtin_args, group[0].module, bundle_exports);
     }
+
+    var world_types = try initInterfaceTypes(ar, .{
+        .ar = ar,
+        .types = &types,
+        .aliases = &aliases,
+        .order = &order,
+        .next_idx = &comp_type_idx,
+    }, decoded, &import_inst_idx_for, &exported_resource_type_idx);
 
     // ── P3 async-intrinsic bundles (cataggar/wabt#263).
     //    Synthetic intrinsic import modules the guest core uses for the
@@ -1882,29 +1823,7 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
     //    `error-context.*`) require the main instance's memory — a
     //    forward-reference that needs the shim/fixup path — and are
     //    rejected here with `error.UnsupportedAsyncIntrinsic`.
-    const AsyncBundle = struct { module: []const u8, core_inst_idx: u32 };
-    var async_bundles = std.ArrayList(AsyncBundle).empty;
     {
-        // lift_types builder ctx: hoists result typedefs into the
-        // component type section.
-        const AsyncTypeCtx = struct {
-            ar: std.mem.Allocator,
-            types: *std.ArrayList(ctypes.TypeDef),
-            order: *std.ArrayList(ctypes.SectionEntry),
-            comp_type_idx: *u32,
-            pub fn addType(self: @This(), td: ctypes.TypeDef) lift_types.Error!u32 {
-                try self.types.append(self.ar, td);
-                try Section.appendType(self.order, self.ar, self.types.items.len);
-                const idx = self.comp_type_idx.*;
-                self.comp_type_idx.* += 1;
-                return idx;
-            }
-            pub fn rewriteLeaf(self: @This(), v: ctypes.ValType) lift_types.Error!ctypes.ValType {
-                _ = self;
-                return v;
-            }
-        };
-
         // Group intrinsic imports by synthetic module (preserving first-
         // seen order); a module like `[stream]stream<u8>` carries several
         // fields (`new`, `drop-writable`, …) that share one bundle.
@@ -1963,7 +1882,6 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
                 std.mem.startsWith(u8, grp.module, "[export]"))
             {
                 const is_export_mod = std.mem.startsWith(u8, grp.module, "[export]");
-                const ctx = AsyncTypeCtx{ .ar = ar, .types = &types, .order = &order, .comp_type_idx = &comp_type_idx };
                 for (grp.fields.items) |fe| {
                     const field = fe.name;
                     const iface_name: []const u8, const fn_name: []const u8 = if (is_export_mod) blk: {
@@ -1978,19 +1896,19 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
                     };
                     var results: ctypes.FuncType.ResultList = .none;
                     var found_export = false;
-                    find: for (decoded.externs) |ext| {
+                    find: for (decoded.externs, 0..) |ext, ext_idx| {
                         if (!ext.is_export) continue;
                         if (!std.mem.eql(u8, ext.qualified_name, iface_name)) continue;
                         for (ext.funcs) |fn_ref| {
                             if (!std.mem.eql(u8, fn_ref.name, fn_name)) continue;
                             results = switch (fn_ref.sig.results) {
                                 .none => .none,
-                                .unnamed => |v| .{ .unnamed = try lift_types.transcribeValType(ar, ctx, ext.type_slots, v) },
+                                .unnamed => |v| .{ .unnamed = try world_types.valType(ext_idx, v) },
                                 .named => |named| n: {
                                     const dst = try ar.alloc(ctypes.NamedValType, named.len);
                                     for (named, 0..) |nv, k| dst[k] = .{
                                         .name = nv.name,
-                                        .type = try lift_types.transcribeValType(ar, ctx, ext.type_slots, nv.type),
+                                        .type = try world_types.valType(ext_idx, nv.type),
                                     };
                                     break :n .{ .named = dst };
                                 },
@@ -2214,8 +2132,7 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
                 return error.UnsupportedAsyncIntrinsic;
             }
 
-            try core_instances.append(ar, .{ .exports = try bundle_exports.toOwnedSlice(ar) });
-            try async_bundles.append(ar, .{ .module = grp.module, .core_inst_idx = @intCast(core_instances.items.len - 1) });
+            try addCoreImports(ar, &core_instances, &builtin_args, grp.module, bundle_exports.items);
         }
     }
 
@@ -2236,12 +2153,7 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
             });
         }
     }
-    for (export_bundles.items) |eb| {
-        try main_args.append(ar, .{ .name = eb.module, .instance_idx = eb.core_inst_idx });
-    }
-    for (async_bundles.items) |ab| {
-        try main_args.append(ar, .{ .name = ab.module, .instance_idx = ab.core_inst_idx });
-    }
+    try main_args.appendSlice(ar, builtin_args.items);
     try core_instances.append(ar, .{ .instantiate = .{
         .module_idx = 0,
         .args = try main_args.toOwnedSlice(ar),
@@ -2254,153 +2166,14 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
         .count = @intCast(core_instances.items.len),
     });
 
-    // ── Phase 3: walk export externs, hoisting resource handles
-    //    referenced by their func sigs.
-    //
-    // Provider-qualified caches keep same-named resources from different
-    // interfaces distinct.
-    var resource_alias_idx = ResourceMap(u32).empty;
-    const HandleKind = enum { own, borrow };
-    var own_handle_idx = ResourceMap(u32).empty;
-    var borrow_handle_idx = ResourceMap(u32).empty;
-
-    const HandleResolver = struct {
-        ar: std.mem.Allocator,
-        ext: metadata_decode.WorldExtern,
-        world_decls: []const ctypes.Decl,
-        ext_slots: []const metadata_decode.TypeSlot,
-        types: *std.ArrayList(ctypes.TypeDef),
-        aliases: *std.ArrayList(ctypes.Alias),
-        resources: *const ResourceRegistry,
-        import_inst_idx_for: *std.StringHashMapUnmanaged(u32),
-        resource_alias_idx: *ResourceMap(u32),
-        exported_resource_type_idx: *ResourceMap(u32),
-        own_handle_idx: *ResourceMap(u32),
-        borrow_handle_idx: *ResourceMap(u32),
-        comp_type_idx: *u32,
-        order: *std.ArrayList(ctypes.SectionEntry),
-
-        fn resourceAlias(self: @This(), identity: ResourceIdentity) !u32 {
-            // #250: a guest-defined (exported) resource resolves to the
-            // resource type declared in this component — no import
-            // alias needed.
-            if (self.exported_resource_type_idx.get(identity)) |idx| return idx;
-            if (self.resource_alias_idx.get(identity)) |idx| return idx;
-            const inst_idx = self.import_inst_idx_for.get(identity.provider) orelse
-                return error.UnresolvedResource;
-            try self.aliases.append(self.ar, .{ .instance_export = .{
-                .sort = .type,
-                .instance_idx = inst_idx,
-                .name = identity.name,
-            } });
-            try Section.appendAlias(self.order, self.ar, self.aliases.items.len);
-            const slot = self.comp_type_idx.*;
-            self.comp_type_idx.* += 1;
-            try self.resource_alias_idx.put(self.ar, identity, slot);
-            return slot;
-        }
-
-        fn hoistHandle(self: @This(), identity: ResourceIdentity, kind: HandleKind) !u32 {
-            const cache = if (kind == .own) self.own_handle_idx else self.borrow_handle_idx;
-            if (cache.get(identity)) |idx| return idx;
-            const alias_slot = try self.resourceAlias(identity);
-            const vt: ctypes.ValType = switch (kind) {
-                .own => .{ .own = alias_slot },
-                .borrow => .{ .borrow = alias_slot },
-            };
-            try self.types.append(self.ar, .{ .val = vt });
-            try Section.appendType(self.order, self.ar, self.types.items.len);
-            const slot = self.comp_type_idx.*;
-            self.comp_type_idx.* += 1;
-            try cache.put(self.ar, identity, slot);
-            return slot;
-        }
-
-        fn rewriteValType(self: @This(), v: ctypes.ValType) !ctypes.ValType {
-            return lift_types.transcribeValType(self.ar, self, self.ext_slots, v);
-        }
-
-        /// Append a defined type to the component type section and
-        /// return its component-level type index. Used by the shared
-        /// `lift_types` transcriber to hoist compound value types.
-        pub fn addType(self: @This(), td: ctypes.TypeDef) lift_types.Error!u32 {
-            try self.types.append(self.ar, td);
-            try Section.appendType(self.order, self.ar, self.types.items.len);
-            const slot = self.comp_type_idx.*;
-            self.comp_type_idx.* += 1;
-            return slot;
-        }
-
-        /// Resolve a leaf value type the transcriber doesn't hoist:
-        /// resource handles become defined handle types via
-        /// `hoistHandle`; anything else passes through unchanged.
-        pub fn rewriteLeaf(self: @This(), v: ctypes.ValType) lift_types.Error!ctypes.ValType {
-            return switch (v) {
-                .own => |k| blk: {
-                    const identity = self.resources.identityForSlot(
-                        self.ext,
-                        self.world_decls,
-                        k,
-                    ) orelse return error.UnresolvedResource;
-                    break :blk .{ .type_idx = try self.hoistHandle(identity, .own) };
-                },
-                .borrow => |k| blk: {
-                    const identity = self.resources.identityForSlot(
-                        self.ext,
-                        self.world_decls,
-                        k,
-                    ) orelse return error.UnresolvedResource;
-                    break :blk .{ .type_idx = try self.hoistHandle(identity, .borrow) };
-                },
-                else => v,
-            };
-        }
-
-        fn rewriteSig(self: @This(), sig: ctypes.FuncType) !ctypes.FuncType {
-            const params = try self.ar.alloc(ctypes.NamedValType, sig.params.len);
-            for (sig.params, 0..) |p, i| {
-                params[i] = .{ .name = p.name, .type = try self.rewriteValType(p.type) };
-            }
-            const results: ctypes.FuncType.ResultList = switch (sig.results) {
-                .none => .none,
-                .unnamed => |v| .{ .unnamed = try self.rewriteValType(v) },
-                .named => |named| n: {
-                    const dst = try self.ar.alloc(ctypes.NamedValType, named.len);
-                    for (named, 0..) |nv, i| {
-                        dst[i] = .{ .name = nv.name, .type = try self.rewriteValType(nv.type) };
-                    }
-                    break :n .{ .named = dst };
-                },
-            };
-            return .{ .params = params, .results = results, .is_async = sig.is_async };
-        }
-    };
-
-    // For each export interface, emit (in this order):
-    //   * resource type aliases (lazily, on first reference);
-    //   * hoisted (own/borrow) typedefs (lazily, on first reference);
-    //   * func types referencing the hoisted slots;
-    //   * core func aliases for each func's core export;
-    //   * canon lifts;
-    //   * an inline-export instance bundling the lifted funcs;
-    //   * a top-level export of that instance.
-    //
-    // The per-func emission keeps the alias/own pair adjacent to the
-    // func type it serves; canon lifts and instances accumulate
-    // across exports and are flushed once at the end via section_order
-    // so the type/alias/func indexspaces grow monotonically.
+    // ── Phase 3: lift the exported functions. Interfaces are exported
+    //    after that, by `exportInterfaces`.
     const CapturedFunc = struct {
-        ext_qualified: []const u8,
-        fn_name: []const u8,
         func_type_idx: u32,
         core_func_alias_idx: u32,
         is_async: bool,
     };
     var captured_funcs = std.ArrayList(CapturedFunc).empty;
-    var ext_export_start = std.ArrayList(struct {
-        ext: metadata_decode.WorldExtern,
-        start: u32,
-    }).empty;
     // Core-func index counter is shared with Phase 2.5: `canon.lower`
     // bumped it once per imported func, and now each
     // `.alias instance_export` with `sort = .{.core = .func}` bumps it
@@ -2410,32 +2183,10 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
     // Phase 2.5's func aliases already populated indices `0..M-1`, so
     // the lifts emitted here land at `M..M+exported_funcs-1`.
 
-    for (decoded.externs) |ext| {
+    for (decoded.externs, 0..) |ext, ext_idx| {
         if (!ext.is_export) continue;
-        const resolver = HandleResolver{
-            .ar = ar,
-            .ext = ext,
-            .world_decls = decoded.world_decls,
-            .ext_slots = ext.type_slots,
-            .types = &types,
-            .aliases = &aliases,
-            .resources = &resource_registry,
-            .import_inst_idx_for = &import_inst_idx_for,
-            .resource_alias_idx = &resource_alias_idx,
-            .exported_resource_type_idx = &exported_resource_type_idx,
-            .own_handle_idx = &own_handle_idx,
-            .borrow_handle_idx = &borrow_handle_idx,
-            .comp_type_idx = &comp_type_idx,
-            .order = &order,
-        };
-        const start: u32 = @intCast(captured_funcs.items.len);
-        for (ext.funcs) |fn_ref| {
-            const rewritten = try resolver.rewriteSig(fn_ref.sig);
-            try types.append(ar, .{ .func = rewritten });
-            try Section.appendType(&order, ar, types.items.len);
-            const func_type_idx = comp_type_idx;
-            comp_type_idx += 1;
-
+        for (ext.funcs, 0..) |fn_ref, fn_idx| {
+            const func_type_idx = try world_types.funcType(ext_idx, fn_idx);
             const core_func_export_name = try std.fmt.allocPrint(ar, "{s}#{s}", .{ ext.qualified_name, fn_ref.name });
             try aliases.append(ar, .{ .instance_export = .{
                 .sort = .{ .core = .func },
@@ -2447,14 +2198,11 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
             core_func_idx += 1;
 
             try captured_funcs.append(ar, .{
-                .ext_qualified = ext.qualified_name,
-                .fn_name = fn_ref.name,
                 .func_type_idx = func_type_idx,
                 .core_func_alias_idx = cf_idx,
                 .is_async = fn_ref.sig.is_async,
             });
         }
-        try ext_export_start.append(ar, .{ .ext = ext, .start = start });
     }
 
     // ── Top-level world func exports (`named_func`). Capture each like
@@ -2538,76 +2286,21 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
         } });
     }
     const lifts_count: u32 = @as(u32, @intCast(canons.items.len)) - lifts_start;
+    if (lifts_count > 0) {
+        try order.append(ar, .{ .kind = .canon, .start = lifts_start, .count = lifts_count });
+    }
 
     var nested_components = std.ArrayList(*ctypes.Component).empty;
-    for (ext_export_start.items, 0..) |es, ei| {
-        const end: u32 = if (ei + 1 < ext_export_start.items.len)
-            ext_export_start.items[ei + 1].start
-        else
-            @intCast(captured_funcs.items.len);
-        const fn_count = end - es.start;
-
-        // Resources this interface defines (stable order).
-        var res_names = std.ArrayList([]const u8).empty;
-        for (exported_resources) |er| {
-            if (std.mem.eql(u8, er.ext_qualified, es.ext.qualified_name)) try res_names.append(ar, er.name);
-        }
-
-        // Each lifted func's component-func index.
-        const func_comp_idx = try ar.alloc(u32, fn_count);
-        for (0..fn_count) |i| {
-            func_comp_idx[i] = comp_func_idx;
-            comp_func_idx += 1;
-        }
-
-        if (res_names.items.len == 0) {
-            // Resource-free interface: a flat inline-export instance is
-            // sufficient (the pre-#250 behaviour).
-            var inline_exports = try ar.alloc(ctypes.InlineExport, fn_count);
-            for (0..fn_count) |i| {
-                const cf = captured_funcs.items[es.start + i];
-                inline_exports[i] = .{
-                    .name = cf.fn_name,
-                    .sort_idx = .{ .sort = .func, .idx = func_comp_idx[i] },
-                };
-            }
-            try instances.append(ar, .{ .exports = inline_exports });
-        } else {
-            // #250: interface defines resources → instantiate a nested
-            // sub-component that re-exports them with the required
-            // type-export binding (see buildExportInterfaceComponent).
-            const nested = try buildExportInterfaceComponent(ar, es.ext, res_names.items);
-            try nested_components.append(ar, nested);
-            const comp_idx: u32 = @intCast(nested_components.items.len - 1);
-            var args = std.ArrayList(ctypes.InstantiateArg).empty;
-            for (res_names.items) |rn| {
-                const identity = ResourceIdentity{
-                    .provider = es.ext.qualified_name,
-                    .name = rn,
-                };
-                try args.append(ar, .{
-                    .name = try nestedTypeImportName(ar, rn),
-                    .sort_idx = .{ .sort = .type, .idx = exported_resource_type_idx.get(identity).? },
-                });
-            }
-            for (0..fn_count) |i| {
-                try args.append(ar, .{
-                    .name = try nestedFuncImportName(ar, i),
-                    .sort_idx = .{ .sort = .func, .idx = func_comp_idx[i] },
-                });
-            }
-            try instances.append(ar, .{ .instantiate = .{
-                .component_idx = comp_idx,
-                .args = try args.toOwnedSlice(ar),
-            } });
-        }
-        const inst_idx = import_inst_count + @as(u32, @intCast(ei));
-        try exports.append(ar, .{
-            .name = es.ext.qualified_name,
-            .desc = .{ .instance = 0 },
-            .sort_idx = .{ .sort = .instance, .idx = inst_idx },
-        });
-    }
+    comp_func_idx += try exportInterfaces(
+        ar,
+        &world_types,
+        decoded.externs,
+        comp_func_idx,
+        import_inst_count,
+        &nested_components,
+        &instances,
+        &exports,
+    );
 
     // ── Top-level func exports: one component-level `export "<name>"
     //    (func …)` per captured top-level func. Their lifted component
@@ -2627,15 +2320,6 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
         });
     }
 
-    if (lifts_count > 0) {
-        try order.append(ar, .{ .kind = .canon, .start = lifts_start, .count = lifts_count });
-    }
-    if (nested_components.items.len > 0) {
-        try order.append(ar, .{ .kind = .component, .start = 0, .count = @intCast(nested_components.items.len) });
-    }
-    if (instances.items.len > 0) {
-        try order.append(ar, .{ .kind = .instance, .start = 0, .count = @intCast(instances.items.len) });
-    }
     if (exports.items.len > 0) {
         try order.append(ar, .{ .kind = .@"export", .start = 0, .count = @intCast(exports.items.len) });
     }
@@ -2772,16 +2456,6 @@ fn buildComponentShimFixup(
 
     // ── Phase 1: re-collect import shapes (same as the fast path).
     const resource_registry = try ResourceRegistry.init(ar, decoded);
-    // #280: name → owning import-instance qname for named (non-resource)
-    // types (e.g. `error-code`, `method`). Used to alias such a type out of
-    // its providing import instance when a transcribed top-level type
-    // references it. First-writer wins on a name collision across imports.
-    var type_owner = std.StringHashMapUnmanaged([]const u8).empty;
-    // #302: all interfaces that export a given named type, so the resolver can
-    // pick the package-matching one when a name (e.g. `error-code`) collides
-    // across interfaces. `type_owner` keeps the first owner for the unscoped
-    // fallback path.
-    var type_owners_all = std.StringHashMapUnmanaged(std.ArrayList([]const u8)).empty;
     const ImportShape = struct {
         qualified_name: []const u8,
         resources: []const []const u8,
@@ -2806,24 +2480,6 @@ fn buildComponentShimFixup(
             .ext_slots = ext.type_slots,
             .inst_decls = ext.inst_decls,
         });
-        // #280: register this instance's named-type exports (export_eq
-        // slots) so they can be aliased to top level when referenced by a
-        // transcribed future/stream element or lifted export result.
-        for (ext.type_slots) |slot| switch (slot) {
-            .export_eq => |e| {
-                const gop = try type_owner.getOrPut(ar, e.name);
-                if (!gop.found_existing) gop.value_ptr.* = ext.qualified_name;
-                const agop = try type_owners_all.getOrPut(ar, e.name);
-                if (!agop.found_existing) agop.value_ptr.* = .empty;
-                // Dedup: an interface can list the same name once.
-                var seen = false;
-                for (agop.value_ptr.items) |o| {
-                    if (std.mem.eql(u8, o, ext.qualified_name)) seen = true;
-                }
-                if (!seen) try agop.value_ptr.append(ar, ext.qualified_name);
-            },
-            else => {},
-        };
     }
 
     // ── Phase 2: classify each imported func + compute its lowered
@@ -3602,249 +3258,6 @@ fn buildComponentShimFixup(
     // the exported resource type declared below (Step 2.5).
     var exported_resource_type_idx = ResourceMap(u32).empty;
 
-    // #280: resource-aware handle resolver — defined here (before the async
-    // canon loop) so `[future]`/`[stream]` complex element transcription and
-    // `[task-return]` resource results share the same resource aliases as the
-    // export-side sig lifting below. Dedup maps are function-level.
-    var resource_alias_idx = ResourceMap(u32).empty;
-    // #280: named non-resource type alias dedup (name → top-level type idx).
-    var type_alias_idx = std.StringHashMapUnmanaged(u32).empty;
-    // Locally-defined named value types (e.g. a `record` declared in an
-    // exported interface and referenced by name) hoisted into the component
-    // type space, deduped by name so repeated references share one type.
-    var local_named_idx = std.StringHashMapUnmanaged(u32).empty;
-    const HandleKind = enum { own, borrow };
-    var own_handle_idx = ResourceMap(u32).empty;
-    var borrow_handle_idx = ResourceMap(u32).empty;
-
-    const HandleResolver = struct {
-        ar: std.mem.Allocator,
-        resource_iface: []const u8,
-        world_decls: []const ctypes.Decl,
-        ext_slots: []const metadata_decode.TypeSlot,
-        types: *std.ArrayList(ctypes.TypeDef),
-        aliases: *std.ArrayList(ctypes.Alias),
-        resources: *const ResourceRegistry,
-        import_inst_idx_for: *std.StringHashMapUnmanaged(u32),
-        resource_alias_idx: *ResourceMap(u32),
-        type_owner: *std.StringHashMapUnmanaged([]const u8),
-        type_alias_idx: *std.StringHashMapUnmanaged(u32),
-        local_named_idx: *std.StringHashMapUnmanaged(u32),
-        exported_resource_type_idx: *ResourceMap(u32),
-        own_handle_idx: *ResourceMap(u32),
-        borrow_handle_idx: *ResourceMap(u32),
-        comp_type_idx: *u32,
-        order: *std.ArrayList(ctypes.SectionEntry),
-        /// #302: when transcribing a future/stream element, the element's owning
-        /// interface (qualified name); lets `typeAlias` resolve a same-named type
-        /// to the package-matching owner. Null elsewhere → first-owner fallback.
-        elem_owner: ?[]const u8 = null,
-        /// #302: name → all owners, for the package-scoped pick above.
-        type_owners_all: ?*std.StringHashMapUnmanaged(std.ArrayList([]const u8)) = null,
-
-        fn resourceAlias(self: @This(), identity: ResourceIdentity) !u32 {
-            // #250: guest-defined (exported) resource → its declared
-            // resource type in this component.
-            if (self.exported_resource_type_idx.get(identity)) |idx| return idx;
-            if (self.resource_alias_idx.get(identity)) |idx| return idx;
-            const inst_idx = self.import_inst_idx_for.get(identity.provider) orelse
-                return error.UnresolvedResource;
-            try self.aliases.append(self.ar, .{ .instance_export = .{
-                .sort = .type,
-                .instance_idx = inst_idx,
-                .name = identity.name,
-            } });
-            try Section.appendAlias(self.order, self.ar, self.aliases.items.len);
-            const slot = self.comp_type_idx.*;
-            self.comp_type_idx.* += 1;
-            try self.resource_alias_idx.put(self.ar, identity, slot);
-            return slot;
-        }
-
-        /// #280: alias a named (non-resource) type (e.g. `error-code`) out of
-        /// its providing import instance to a top-level type index. #302: when
-        /// the same name is exported by several interfaces, prefer the owner in
-        /// the same package as the element being transcribed (`elem_owner`), so
-        /// e.g. a `wasi:cli` future's `error-code` binds to `wasi:cli`'s, not a
-        /// co-imported `wasi:filesystem`'s. Dedup is keyed by the chosen owner so
-        /// distinct same-named types get distinct aliases. Returns null when
-        /// `name` isn't an import-provided named type.
-        fn typeAlias(self: @This(), name: []const u8) error{OutOfMemory}!?u32 {
-            const owner = self.pickOwner(name) orelse return null;
-            const key = try std.fmt.allocPrint(self.ar, "{s}|{s}", .{ owner, name });
-            if (self.type_alias_idx.get(key)) |idx| return idx;
-            const inst_idx = self.import_inst_idx_for.get(owner) orelse return null;
-            try self.aliases.append(self.ar, .{ .instance_export = .{
-                .sort = .type,
-                .instance_idx = inst_idx,
-                .name = name,
-            } });
-            try Section.appendAlias(self.order, self.ar, self.aliases.items.len);
-            const slot = self.comp_type_idx.*;
-            self.comp_type_idx.* += 1;
-            try self.type_alias_idx.put(self.ar, key, slot);
-            return slot;
-        }
-
-        /// Pick the providing interface for `name`: the package-matching owner
-        /// when `elem_owner` is set and the name collides across interfaces,
-        /// else the first/only owner.
-        fn pickOwner(self: @This(), name: []const u8) ?[]const u8 {
-            if (self.elem_owner) |eo| {
-                if (self.type_owners_all) |all| {
-                    if (all.get(name)) |owners| {
-                        if (owners.items.len > 1) {
-                            const pkg = packageOf(eo);
-                            for (owners.items) |o| {
-                                if (std.mem.eql(u8, packageOf(o), pkg)) return o;
-                            }
-                        }
-                    }
-                }
-            }
-            return self.type_owner.get(name);
-        }
-
-        pub fn lookupType(self: @This(), slot: u32) ?u32 {
-            for (self.ext_slots) |ts| switch (ts) {
-                .export_eq => |e| if (e.target == slot) {
-                    return self.local_named_idx.get(e.name);
-                },
-                else => {},
-            };
-            return null;
-        }
-
-        pub fn cacheType(self: @This(), slot: u32, idx: u32) lift_types.Error!void {
-            for (self.ext_slots) |ts| switch (ts) {
-                .export_eq => |e| if (e.target == slot) {
-                    try self.local_named_idx.put(self.ar, e.name, idx);
-                },
-                else => {},
-            };
-        }
-
-        /// Hoist a locally-defined named value type — e.g. a `record`
-        /// declared in this exported interface and referenced by name (as in
-        /// `option<pet>`). The interface body exports it as
-        /// `(export "name" (type (eq K)))`, so `slot` is an `.export_eq`
-        /// whose `target` is the underlying typedef: transcribe and define
-        /// that typedef, deduped by name so repeated references share one
-        /// component-level type. Returns null when `slot` isn't such a
-        /// locally-defined named typedef (e.g. a `use`d type aliased from
-        /// another interface — handled by `typeAlias` instead).
-        fn hoistLocalNamed(self: @This(), name: []const u8, slot: u32) lift_types.Error!?u32 {
-            if (self.local_named_idx.get(name)) |idx| return idx;
-            if (slot >= self.ext_slots.len) return null;
-            const target = switch (self.ext_slots[slot]) {
-                .export_eq => |e| e.target,
-                else => return null,
-            };
-            if (target >= self.ext_slots.len) return null;
-            switch (self.ext_slots[target]) {
-                .typedef => {},
-                else => return null,
-            }
-            const hoisted = try self.rewriteValType(.{ .type_idx = target });
-            const idx = switch (hoisted) {
-                .type_idx => |i| i,
-                else => return null,
-            };
-            try self.local_named_idx.put(self.ar, name, idx);
-            return idx;
-        }
-
-        fn hoistHandle(self: @This(), identity: ResourceIdentity, kind: HandleKind) !u32 {
-            const cache = if (kind == .own) self.own_handle_idx else self.borrow_handle_idx;
-            if (cache.get(identity)) |idx| return idx;
-            const alias_slot = try self.resourceAlias(identity);
-            const vt: ctypes.ValType = switch (kind) {
-                .own => .{ .own = alias_slot },
-                .borrow => .{ .borrow = alias_slot },
-            };
-            try self.types.append(self.ar, .{ .val = vt });
-            try Section.appendType(self.order, self.ar, self.types.items.len);
-            const slot = self.comp_type_idx.*;
-            self.comp_type_idx.* += 1;
-            try cache.put(self.ar, identity, slot);
-            return slot;
-        }
-
-        fn rewriteValType(self: @This(), v: ctypes.ValType) !ctypes.ValType {
-            return lift_types.transcribeValType(self.ar, self, self.ext_slots, v);
-        }
-
-        /// Append a defined type to the component type section and
-        /// return its component-level type index. Used by the shared
-        /// `lift_types` transcriber to hoist compound value types.
-        pub fn addType(self: @This(), td: ctypes.TypeDef) lift_types.Error!u32 {
-            try self.types.append(self.ar, td);
-            try Section.appendType(self.order, self.ar, self.types.items.len);
-            const slot = self.comp_type_idx.*;
-            self.comp_type_idx.* += 1;
-            return slot;
-        }
-
-        /// Resolve a leaf value type the transcriber doesn't hoist:
-        /// resource handles become defined handle types via `hoistHandle`;
-        /// a named non-resource type referenced via an alias/export_eq slot
-        /// (#280, e.g. `error-code`) is aliased out of its import instance;
-        /// anything else passes through unchanged.
-        pub fn rewriteLeaf(self: @This(), v: ctypes.ValType) lift_types.Error!ctypes.ValType {
-            return switch (v) {
-                .own => |k| blk: {
-                    const identity = metadata_decode.resourceIdentityForSlot(
-                        self.resource_iface,
-                        self.ext_slots,
-                        self.world_decls,
-                        k,
-                    ) orelse return error.UnresolvedResource;
-                    if (!self.resources.definitions.contains(identity))
-                        return error.UnresolvedResource;
-                    break :blk .{ .type_idx = try self.hoistHandle(identity, .own) };
-                },
-                .borrow => |k| blk: {
-                    const identity = metadata_decode.resourceIdentityForSlot(
-                        self.resource_iface,
-                        self.ext_slots,
-                        self.world_decls,
-                        k,
-                    ) orelse return error.UnresolvedResource;
-                    if (!self.resources.definitions.contains(identity))
-                        return error.UnresolvedResource;
-                    break :blk .{ .type_idx = try self.hoistHandle(identity, .borrow) };
-                },
-                .type_idx => |slot| blk: {
-                    if (metadata_decode.typeNameForSlot(self.ext_slots, slot)) |name| {
-                        if (try self.typeAlias(name)) |idx| break :blk .{ .type_idx = idx };
-                        if (try self.hoistLocalNamed(name, slot)) |idx| break :blk .{ .type_idx = idx };
-                    }
-                    break :blk v;
-                },
-                else => v,
-            };
-        }
-
-        fn rewriteSig(self: @This(), sig: ctypes.FuncType) !ctypes.FuncType {
-            const params = try self.ar.alloc(ctypes.NamedValType, sig.params.len);
-            for (sig.params, 0..) |p, i| {
-                params[i] = .{ .name = p.name, .type = try self.rewriteValType(p.type) };
-            }
-            const results: ctypes.FuncType.ResultList = switch (sig.results) {
-                .none => .none,
-                .unnamed => |v| .{ .unnamed = try self.rewriteValType(v) },
-                .named => |named| n: {
-                    const dst = try self.ar.alloc(ctypes.NamedValType, named.len);
-                    for (named, 0..) |nv, i| {
-                        dst[i] = .{ .name = nv.name, .type = try self.rewriteValType(nv.type) };
-                    }
-                    break :n .{ .named = dst };
-                },
-            };
-            return .{ .params = params, .results = results, .is_async = sig.is_async };
-        }
-    };
-
     // ── Phase 4b: alias each wired imported func into the
     //    component-level func indexspace. These slots become the
     //    `func_idx` operand of `canon.lower` in Phase 4f.
@@ -3987,43 +3400,30 @@ fn buildComponentShimFixup(
         export_group_core_idxs[gi] = idxs;
     }
 
+    var world_types = try initInterfaceTypes(ar, .{
+        .ar = ar,
+        .types = &types,
+        .aliases = &aliases,
+        .order = &order,
+        .next_idx = &comp_type_idx,
+    }, decoded, &import_inst_idx_for, &exported_resource_type_idx);
+
     // ── #263: async-intrinsic canons. No-memory ops (task.return,
     //    stream.{new,drop-readable,drop-writable}) are emitted now as
     //    direct core funcs; memory-opt ops (stream.read/.write) are
     //    satisfied by their shim stub here, with the real `(memory)`
     //    canon emitted in Phase 4f.2 and patched in by the fixup.
-    //    #280: complex/resource-bearing stream/future elements and
-    //    `[task-return]` resource results transcribe via `HandleResolver`.
     var unit_future_ty_idx: ?u32 = null;
     for (async_groups) |*grp| {
         switch (grp.family) {
             .stream => {
-                const element: ?ctypes.ValType = if (grp.elem_slots) |eslots| blk: {
-                    if (grp.elem_raw) |raw| {
-                        const er = HandleResolver{
-                            .ar = ar,
-                            .resource_iface = grp.elem_owner orelse return error.UnresolvedResource,
-                            .world_decls = decoded.world_decls,
-                            .ext_slots = eslots,
-                            .types = &types,
-                            .aliases = &aliases,
-                            .resources = &resource_registry,
-                            .import_inst_idx_for = &import_inst_idx_for,
-                            .resource_alias_idx = &resource_alias_idx,
-                            .type_owner = &type_owner,
-                            .type_alias_idx = &type_alias_idx,
-                            .local_named_idx = &local_named_idx,
-                            .exported_resource_type_idx = &exported_resource_type_idx,
-                            .own_handle_idx = &own_handle_idx,
-                            .borrow_handle_idx = &borrow_handle_idx,
-                            .comp_type_idx = &comp_type_idx,
-                            .order = &order,
-                            .elem_owner = grp.elem_owner,
-                            .type_owners_all = &type_owners_all,
-                        };
-                        break :blk try er.rewriteValType(raw);
-                    } else break :blk null;
-                } else grp.elem;
+                const element: ?ctypes.ValType = if (grp.elem_slots) |eslots|
+                    if (grp.elem_raw) |raw|
+                        try world_types.valType(externOfSlots(decoded.externs, eslots), raw)
+                    else
+                        null
+                else
+                    grp.elem;
                 try types.append(ar, .{ .stream = .{ .element = element } });
                 try Section.appendType(&order, ar, types.items.len);
                 grp.stream_type_idx = comp_type_idx;
@@ -4053,32 +3453,13 @@ fn buildComponentShimFixup(
                 }
             },
             .future => {
-                const element: ?ctypes.ValType = if (grp.elem_slots) |eslots| blk: {
-                    if (grp.elem_raw) |raw| {
-                        const er = HandleResolver{
-                            .ar = ar,
-                            .resource_iface = grp.elem_owner orelse return error.UnresolvedResource,
-                            .world_decls = decoded.world_decls,
-                            .ext_slots = eslots,
-                            .types = &types,
-                            .aliases = &aliases,
-                            .resources = &resource_registry,
-                            .import_inst_idx_for = &import_inst_idx_for,
-                            .resource_alias_idx = &resource_alias_idx,
-                            .type_owner = &type_owner,
-                            .type_alias_idx = &type_alias_idx,
-                            .local_named_idx = &local_named_idx,
-                            .exported_resource_type_idx = &exported_resource_type_idx,
-                            .own_handle_idx = &own_handle_idx,
-                            .borrow_handle_idx = &borrow_handle_idx,
-                            .comp_type_idx = &comp_type_idx,
-                            .order = &order,
-                            .elem_owner = grp.elem_owner,
-                            .type_owners_all = &type_owners_all,
-                        };
-                        break :blk try er.rewriteValType(raw);
-                    } else break :blk null;
-                } else grp.elem;
+                const element: ?ctypes.ValType = if (grp.elem_slots) |eslots|
+                    if (grp.elem_raw) |raw|
+                        try world_types.valType(externOfSlots(decoded.externs, eslots), raw)
+                    else
+                        null
+                else
+                    grp.elem;
                 try types.append(ar, .{ .future = .{ .element = element } });
                 try Section.appendType(&order, ar, types.items.len);
                 grp.stream_type_idx = comp_type_idx;
@@ -4155,41 +3536,19 @@ fn buildComponentShimFixup(
                     const fn_name = export_ref[hash + 1 ..];
                     var results: ctypes.FuncType.ResultList = .none;
                     var found_export = false;
-                    find2: for (decoded.externs) |ext| {
+                    find2: for (decoded.externs, 0..) |ext, ext_idx| {
                         if (!ext.is_export) continue;
                         if (!std.mem.eql(u8, ext.qualified_name, iface_name)) continue;
-                        // #280: resource-aware so a `result<response, error-code>`
-                        // (handler.handle) aliases the `response` resource instead
-                        // of leaking a metadata-local slot index.
-                        const er = HandleResolver{
-                            .ar = ar,
-                            .resource_iface = ext.qualified_name,
-                            .world_decls = decoded.world_decls,
-                            .ext_slots = ext.type_slots,
-                            .types = &types,
-                            .aliases = &aliases,
-                            .resources = &resource_registry,
-                            .import_inst_idx_for = &import_inst_idx_for,
-                            .resource_alias_idx = &resource_alias_idx,
-                            .type_owner = &type_owner,
-                            .type_alias_idx = &type_alias_idx,
-                            .local_named_idx = &local_named_idx,
-                            .exported_resource_type_idx = &exported_resource_type_idx,
-                            .own_handle_idx = &own_handle_idx,
-                            .borrow_handle_idx = &borrow_handle_idx,
-                            .comp_type_idx = &comp_type_idx,
-                            .order = &order,
-                        };
                         for (ext.funcs) |fn_ref| {
                             if (!std.mem.eql(u8, fn_ref.name, fn_name)) continue;
                             results = switch (fn_ref.sig.results) {
                                 .none => .none,
-                                .unnamed => |v| .{ .unnamed = try er.rewriteValType(v) },
+                                .unnamed => |v| .{ .unnamed = try world_types.valType(ext_idx, v) },
                                 .named => |named| nb: {
                                     const dst = try ar.alloc(ctypes.NamedValType, named.len);
                                     for (named, 0..) |nv, kk| dst[kk] = .{
                                         .name = nv.name,
-                                        .type = try er.rewriteValType(nv.type),
+                                        .type = try world_types.valType(ext_idx, nv.type),
                                     };
                                     break :nb .{ .named = dst };
                                 },
@@ -4355,11 +3714,7 @@ fn buildComponentShimFixup(
                     .sort_idx = .{ .sort = .func, .idx = export_group_core_idxs[gi][j] },
                 };
             }
-            try core_instances.append(ar, .{ .exports = bundle_exports });
-            try bundle_for_main_args.append(ar, .{
-                .name = group[0].module,
-                .instance_idx = @intCast(core_instances.items.len - 1),
-            });
+            try addCoreImports(ar, &core_instances, &bundle_for_main_args, group[0].module, bundle_exports);
         }
         // #263: one bundle per async-intrinsic module; each field maps to
         // its satisfying core func (a direct canon for no-memory ops, a
@@ -4369,11 +3724,7 @@ fn buildComponentShimFixup(
             for (grp.fields, 0..) |field, k| {
                 be[k] = .{ .name = field.name, .sort_idx = .{ .sort = .func, .idx = field.satisfy_core_idx } };
             }
-            try core_instances.append(ar, .{ .exports = be });
-            try bundle_for_main_args.append(ar, .{
-                .name = grp.module,
-                .instance_idx = @intCast(core_instances.items.len - 1),
-            });
+            try addCoreImports(ar, &core_instances, &bundle_for_main_args, grp.module, be);
         }
     }
 
@@ -4659,17 +4010,8 @@ fn buildComponentShimFixup(
         .count = @as(u32, @intCast(core_instances.items.len)) - (main_core_inst_idx + 1),
     });
 
-    // ── Phase 5: export-side. Mirrors the #202 fast path: walk
-    //    `is_export=true` externs, hoist their resource handles via
-    //    the same HandleResolver, emit `canon.lift` per func, and a
-    //    top-level instance export per ext. The only difference is
-    //    that `instance_idx` for the `alias instance_export
-    //    sort=core(.func)` calls is `main_core_inst_idx` (not
-    //    literal 0) — same generalisation as #202.
-
+    // ── Phase 5: lift the exported functions, and export the interfaces.
     const CapturedFunc = struct {
-        ext_qualified: []const u8,
-        fn_name: []const u8,
         func_type_idx: u32,
         core_func_alias_idx: u32,
         lift_opts: abi.LiftOpts,
@@ -4677,44 +4019,15 @@ fn buildComponentShimFixup(
         is_async: bool,
     };
     var captured_funcs = std.ArrayList(CapturedFunc).empty;
-    var ext_export_start = std.ArrayList(struct {
-        ext: metadata_decode.WorldExtern,
-        start: u32,
-    }).empty;
 
-    for (decoded.externs) |ext| {
+    for (decoded.externs, 0..) |ext, ext_idx| {
         if (!ext.is_export) continue;
-        const resolver = HandleResolver{
-            .ar = ar,
-            .resource_iface = ext.qualified_name,
-            .world_decls = decoded.world_decls,
-            .ext_slots = ext.type_slots,
-            .types = &types,
-            .aliases = &aliases,
-            .resources = &resource_registry,
-            .import_inst_idx_for = &import_inst_idx_for,
-            .resource_alias_idx = &resource_alias_idx,
-            .type_owner = &type_owner,
-            .type_alias_idx = &type_alias_idx,
-            .local_named_idx = &local_named_idx,
-            .exported_resource_type_idx = &exported_resource_type_idx,
-            .own_handle_idx = &own_handle_idx,
-            .borrow_handle_idx = &borrow_handle_idx,
-            .comp_type_idx = &comp_type_idx,
-            .order = &order,
-        };
-        const start: u32 = @intCast(captured_funcs.items.len);
         const lift_resolver = abi.TypeResolver{
             .inst_decls = ext.inst_decls,
             .world_decls = decoded.world_decls,
         };
-        for (ext.funcs) |fn_ref| {
-            const rewritten = try resolver.rewriteSig(fn_ref.sig);
-            try types.append(ar, .{ .func = rewritten });
-            try Section.appendType(&order, ar, types.items.len);
-            const func_type_idx = comp_type_idx;
-            comp_type_idx += 1;
-
+        for (ext.funcs, 0..) |fn_ref, fn_idx| {
+            const func_type_idx = try world_types.funcType(ext_idx, fn_idx);
             const core_func_export_name = try std.fmt.allocPrint(ar, "{s}#{s}", .{ ext.qualified_name, fn_ref.name });
             try aliases.append(ar, .{ .instance_export = .{
                 .sort = .{ .core = .func },
@@ -4746,8 +4059,6 @@ fn buildComponentShimFixup(
             }
 
             try captured_funcs.append(ar, .{
-                .ext_qualified = ext.qualified_name,
-                .fn_name = fn_ref.name,
                 .func_type_idx = func_type_idx,
                 .core_func_alias_idx = cf_idx,
                 .lift_opts = lift_opts,
@@ -4755,7 +4066,6 @@ fn buildComponentShimFixup(
                 .is_async = fn_ref.sig.is_async,
             });
         }
-        try ext_export_start.append(ar, .{ .ext = ext, .start = start });
     }
 
     const CapturedTopFunc = struct {
@@ -4825,95 +4135,21 @@ fn buildComponentShimFixup(
         } });
     }
     const lifts_count: u32 = @as(u32, @intCast(canons.items.len)) - lifts_start;
+    if (lifts_count > 0) {
+        try order.append(ar, .{ .kind = .canon, .start = lifts_start, .count = lifts_count });
+    }
 
     var nested_components = std.ArrayList(*ctypes.Component).empty;
-    for (ext_export_start.items, 0..) |es, ei| {
-        const end: u32 = if (ei + 1 < ext_export_start.items.len)
-            ext_export_start.items[ei + 1].start
-        else
-            @intCast(captured_funcs.items.len);
-        const fn_count = end - es.start;
-
-        var res_names = std.ArrayList([]const u8).empty;
-        for (exported_resources) |er| {
-            if (std.mem.eql(u8, er.ext_qualified, es.ext.qualified_name)) try res_names.append(ar, er.name);
-        }
-
-        const func_comp_idx = try ar.alloc(u32, fn_count);
-        for (0..fn_count) |i| {
-            func_comp_idx[i] = comp_func_idx;
-            comp_func_idx += 1;
-        }
-
-        if (res_names.items.len == 0) {
-            // Export each locally-defined named type (e.g. a `record`) this
-            // interface declares, before its funcs, so the instance is
-            // self-contained: the lifted funcs reference these types, and an
-            // exported instance that didn't also export them would be invalid
-            // ("instance not valid to be used as export").
-            var type_exports = std.ArrayList(ctypes.InlineExport).empty;
-            for (es.ext.type_slots) |ts| {
-                const e = switch (ts) {
-                    .export_eq => |x| x,
-                    else => continue,
-                };
-                if (e.target >= es.ext.type_slots.len) continue;
-                switch (es.ext.type_slots[e.target]) {
-                    .typedef => {},
-                    else => continue,
-                }
-                const idx = local_named_idx.get(e.name) orelse continue;
-                try type_exports.append(ar, .{
-                    .name = e.name,
-                    .sort_idx = .{ .sort = .type, .idx = idx },
-                });
-            }
-            const type_count = type_exports.items.len;
-            var inline_exports = try ar.alloc(ctypes.InlineExport, type_count + fn_count);
-            @memcpy(inline_exports[0..type_count], type_exports.items);
-            for (0..fn_count) |i| {
-                const cf = captured_funcs.items[es.start + i];
-                inline_exports[type_count + i] = .{
-                    .name = cf.fn_name,
-                    .sort_idx = .{ .sort = .func, .idx = func_comp_idx[i] },
-                };
-            }
-            try instances.append(ar, .{ .exports = inline_exports });
-        } else {
-            // #250: interface defines resources → nested sub-component
-            // performing the required type-export binding.
-            const nested = try buildExportInterfaceComponent(ar, es.ext, res_names.items);
-            try nested_components.append(ar, nested);
-            const comp_idx: u32 = @intCast(nested_components.items.len - 1);
-            var args = std.ArrayList(ctypes.InstantiateArg).empty;
-            for (res_names.items) |rn| {
-                const identity = ResourceIdentity{
-                    .provider = es.ext.qualified_name,
-                    .name = rn,
-                };
-                try args.append(ar, .{
-                    .name = try nestedTypeImportName(ar, rn),
-                    .sort_idx = .{ .sort = .type, .idx = exported_resource_type_idx.get(identity).? },
-                });
-            }
-            for (0..fn_count) |i| {
-                try args.append(ar, .{
-                    .name = try nestedFuncImportName(ar, i),
-                    .sort_idx = .{ .sort = .func, .idx = func_comp_idx[i] },
-                });
-            }
-            try instances.append(ar, .{ .instantiate = .{
-                .component_idx = comp_idx,
-                .args = try args.toOwnedSlice(ar),
-            } });
-        }
-        const inst_idx = import_inst_count + @as(u32, @intCast(ei));
-        try exports.append(ar, .{
-            .name = es.ext.qualified_name,
-            .desc = .{ .instance = 0 },
-            .sort_idx = .{ .sort = .instance, .idx = inst_idx },
-        });
-    }
+    comp_func_idx += try exportInterfaces(
+        ar,
+        &world_types,
+        decoded.externs,
+        comp_func_idx,
+        import_inst_count,
+        &nested_components,
+        &instances,
+        &exports,
+    );
 
     for (captured_top_funcs.items) |cf| {
         const cfi = comp_func_idx;
@@ -4925,15 +4161,6 @@ fn buildComponentShimFixup(
         });
     }
 
-    if (lifts_count > 0) {
-        try order.append(ar, .{ .kind = .canon, .start = lifts_start, .count = lifts_count });
-    }
-    if (nested_components.items.len > 0) {
-        try order.append(ar, .{ .kind = .component, .start = 0, .count = @intCast(nested_components.items.len) });
-    }
-    if (instances.items.len > 0) {
-        try order.append(ar, .{ .kind = .instance, .start = 0, .count = @intCast(instances.items.len) });
-    }
     if (exports.items.len > 0) {
         try order.append(ar, .{ .kind = .@"export", .start = 0, .count = @intCast(exports.items.len) });
     }

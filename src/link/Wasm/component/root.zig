@@ -34,6 +34,7 @@ pub const extern_name = @import("extern_name.zig");
 pub const rewrite_extern_names = @import("rewrite_extern_names.zig");
 pub const resource_intrinsics = @import("resource_intrinsics.zig");
 pub const type_walk = @import("type_walk.zig");
+pub const interface_types = @import("interface_types.zig");
 pub const build_component = @import("build_component.zig");
 pub const Optimizer = @import("Optimizer.zig");
 pub const optimizeCoreModule = Optimizer.optimize;
@@ -43,7 +44,6 @@ pub const wit = struct {
     pub const lexer = @import("wit/lexer.zig");
     pub const parser = @import("wit/parser.zig");
     pub const embed = @import("wit/embed.zig");
-    pub const lift_types = @import("wit/lift_types.zig");
     pub const metadata_decode = @import("wit/metadata_decode.zig");
     pub const metadata_encode = @import("wit/metadata_encode.zig");
     pub const resolver = @import("wit/resolver.zig");
@@ -646,13 +646,13 @@ test {
     _ = rewrite_extern_names;
     _ = resource_intrinsics;
     _ = type_walk;
+    _ = interface_types;
     _ = build_component;
     _ = Optimizer;
     _ = wit.ast;
     _ = wit.lexer;
     _ = wit.parser;
     _ = wit.embed;
-    _ = wit.lift_types;
     _ = wit.metadata_decode;
     _ = wit.metadata_encode;
     _ = wit.resolver;
@@ -1072,6 +1072,91 @@ test "linkComponent: runs `_initialize` last" {
         try testing.expectEqual(component.core_modules.len - 1, last.module_idx);
         try testing.expectEqualStrings("_initialize", component.aliases[component.aliases.len - 1].instance_export.name);
     }
+}
+
+test "linkComponent: provides imports with compound types that do not need memory" {
+    const testing = std.testing;
+    const core = "\x00asm\x01\x00\x00\x00" ++
+        "\x01\x07\x01\x60\x03\x7f\x7f\x7f\x00" ++
+        "\x02\x0b\x01\x05t:t/i\x01g\x00\x00";
+    const bytes = try linkComponent(testing.allocator, core, .{
+        .exec_model = .reactor,
+        .wit_source =
+        \\package t:t;
+        \\interface i { g: func(a: option<tuple<u8, char>>); }
+        \\world w { import i; }
+        ,
+    });
+    defer testing.allocator.free(bytes);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const component = try loader.load(bytes, arena.allocator());
+    for (component.core_instances) |instance| {
+        if (instance == .instantiate and instance.instantiate.module_idx == 0) {
+            try testing.expectEqual(1, instance.instantiate.args.len);
+            try testing.expectEqualStrings("t:t/i", instance.instantiate.args[0].name);
+        }
+    }
+}
+
+test "linkComponent: exports an interface with async functions and resources" {
+    const testing = std.testing;
+    // Imports `[task-return]f` and `[resource-drop]r` from `[export]t:t/e`, and exports `f`.
+    const core = "\x00asm\x01\x00\x00\x00" ++
+        "\x01\x08\x02\x60\x01\x7f\x00\x60\x00\x00" ++
+        "\x02\x41\x02\x0d[export]t:t/e\x0e[task-return]f\x00\x00\x0d[export]t:t/e\x10[resource-drop]r\x00\x00" ++
+        "\x03\x02\x01\x01" ++
+        "\x07\x0b\x01\x07t:t/e#f\x00\x02" ++
+        "\x0a\x04\x01\x02\x00\x0b";
+    const bytes = try linkComponent(testing.allocator, core, .{
+        .exec_model = .reactor,
+        .wasi_version = .p3,
+        .wit_source =
+        \\package t:t;
+        \\interface e { resource r; f: async func() -> r; }
+        \\world w { export e; }
+        ,
+    });
+    defer testing.allocator.free(bytes);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const component = try loader.load(bytes, arena.allocator());
+    const main = component.core_instances[component.core_instances.len - 1].instantiate;
+    try testing.expectEqual(1, main.args.len);
+    try testing.expectEqualStrings("[export]t:t/e", main.args[0].name);
+    const funcs = component.core_instances[main.args[0].instance_idx].exports;
+    try testing.expectEqual(2, funcs.len);
+    try testing.expectEqualStrings("[resource-drop]r", funcs[0].name);
+    try testing.expectEqualStrings("[task-return]f", funcs[1].name);
+}
+
+test "linkComponent: exports used types when splicing an adapter" {
+    const testing = std.testing;
+    // Imports `proc_exit` from preview1, which selects the adapter, and exports `f`.
+    const core = "\x00asm\x01\x00\x00\x00" ++
+        "\x01\x0a\x02\x60\x01\x7f\x00\x60\x01\x7f\x01\x7f" ++
+        "\x02\x24\x01\x16wasi_snapshot_preview1\x09proc_exit\x00\x00" ++
+        "\x03\x02\x01\x01" ++
+        "\x05\x03\x01\x00\x01" ++
+        "\x07\x14\x02\x06memory\x02\x00\x07t:t/e#f\x00\x01" ++
+        "\x0a\x06\x01\x04\x00\x20\x00\x0b";
+    const bytes = try linkComponent(testing.allocator, core, .{
+        .exec_model = .reactor,
+        .wit_source =
+        \\package t:t;
+        \\interface s { record p { x: s32 } type q = p; }
+        \\interface e { use s.{q as r}; f: func(a: r) -> r; }
+        \\world w { export e; }
+        ,
+    });
+    defer testing.allocator.free(bytes);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const component = try loader.load(bytes, arena.allocator());
+    const exports = component.components[component.components.len - 1].exports;
+    try testing.expectEqual(2, exports.len);
+    try testing.expectEqualStrings("r", exports[0].name);
+    try testing.expectEqualStrings("f", exports[1].name);
 }
 
 test "WASI 0.3.0: encodeWorldFromSource and linkComponent P3 command" {

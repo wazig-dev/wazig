@@ -4,6 +4,11 @@ This document catalogs the compiler, linker, standard library, and C library (`l
 
 ## Unreleased
 
+- **Custom WIT components:** these programs built a component that did not load, could not be linked to another one, or could not be turned back into WIT. Now they work:
+  - Interfaces that get types from other interfaces with `use`, or that name a type again with `type a = b;`. They now export these types too.
+  - Worlds that import and export the same interface, such as middleware.
+  - Interfaces that have both async functions and resources, on Preview 3.
+  - Imported functions with parameters such as `option<tuple<u8, char>>`, which need no memory. The import was left out.
 - **Float comparisons on x86_64:** the self-hosted backend, which is the default for Debug builds on Linux, compiled some `==` and `!=` comparisons of floats incorrectly. `a == c or b == c` could be true when neither was equal, and `a != c or b != c` could be false when one was different. This also happened in `switch`, and it could make `@floor`, `@ceil`, and `std.math.pow` return wrong results. The compiler could also crash on a float comparison in a function that uses many registers.
 
 ## v1.0.0-beta.2
