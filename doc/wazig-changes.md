@@ -5,6 +5,9 @@ This document catalogs the compiler, linker, standard library, and C library (`l
 ## Unreleased
 
 - **Float comparisons on x86_64:** the self-hosted backend, which is the default for Debug builds on Linux, compiled some `==` and `!=` comparisons of floats incorrectly. `a == c or b == c` could be true when neither was equal, and `a != c or b != c` could be false when one was different. This also happened in `switch`, and it could make `@floor`, `@ceil`, and `std.math.pow` return wrong results. The compiler could also crash on a float comparison in a function that uses many registers.
+- **Thread-local variables in C and C++ on Preview 3:** threads no longer share them. A build that compiles C or C++ for Preview 3 with `-fno-single-threaded` turns on the `atomics` and `bulk_memory` CPU features and uses wazig's own linker. It fails if you turn one of them off or ask for LLD. Variables that are defined in another file or in a static library now link.
+- **WASI Preview 3 files:** all files have the same device number, and `O_NONBLOCK` is kept.
+- **`fma`, `fmaf`, and `fmal`:** they no longer call themselves forever on targets without an instruction for them, such as WebAssembly.
 
 ## v1.0.0-beta.2
 

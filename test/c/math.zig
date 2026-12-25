@@ -10,6 +10,28 @@ const expectEqual = testing.expectEqual;
 const expectApproxEqAbs = testing.expectApproxEqAbs;
 const expectApproxEqRel = testing.expectApproxEqRel;
 
+extern fn fma(x: f64, y: f64, z: f64) callconv(.c) f64;
+extern fn fmaf(x: f32, y: f32, z: f32) callconv(.c) f32;
+extern fn fmal(x: c_longdouble, y: c_longdouble, z: c_longdouble) callconv(.c) c_longdouble;
+
+fn testFma(comptime T: type, comptime func: *const fn (T, T, T) callconv(.c) T) !void {
+    var fma_ptr = func;
+    const volatile_fma_ptr: *volatile @TypeOf(fma_ptr) = &fma_ptr;
+    try expectEqual(@as(T, 10.0), volatile_fma_ptr.*(2.0, 3.0, 4.0));
+}
+
+test "fma" {
+    try testFma(f64, &fma);
+}
+
+test "fmaf" {
+    try testFma(f32, &fmaf);
+}
+
+test "fmal" {
+    try testFma(c_longdouble, &fmal);
+}
+
 fn testModf(comptime T: type) !void {
     const f = switch (T) {
         f32 => c.modff,

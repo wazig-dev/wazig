@@ -2253,6 +2253,7 @@ const FdEntry = extern struct {
     reserved: bool = false,
     is_preopen: bool = false,
     append: bool = false,
+    nonblocking: bool = false,
     kind: FdKind = .file,
     handle: i32 = -1,
     position: u64 = 0,
@@ -2264,6 +2265,8 @@ const FdEntry = extern struct {
     lock: u32 = 0,
     sock: ?*SocketState = null,
 };
+
+const filesystem_device: wasi.device_t = 1;
 
 pub const State = extern struct {
     fd_table: [max_fds]FdEntry = @splat(.{}),
@@ -2313,6 +2316,7 @@ fn initPreopens() void {
             .in_use = true,
             .is_preopen = true,
             .append = false,
+            .nonblocking = false,
             .handle = entry.handle,
             .position = 0,
             .preopen_name_ptr = entry.namePtrSlice(),
@@ -2390,6 +2394,7 @@ fn clearFdEntryFields(entry: *FdEntry) void {
     entry.reserved = false;
     entry.is_preopen = false;
     entry.append = false;
+    entry.nonblocking = false;
     entry.kind = .file;
     entry.handle = -1;
     entry.position = 0;
@@ -2747,7 +2752,7 @@ pub fn fd_fdstat_get(fd: wasi.fd_t, buf: *wasi.fdstat_t) callconv(.c) wasi.errno
     const fs_flags: wasi.fdflags_t = .{
         .APPEND = entry.append,
         .DSYNC = (dflags & 8) != 0,
-        .NONBLOCK = false,
+        .NONBLOCK = entry.nonblocking,
         .RSYNC = (dflags & 16) != 0,
         .SYNC = (dflags & 4) != 0,
     };
@@ -2772,6 +2777,7 @@ pub fn fd_fdstat_set_flags(fd: wasi.fd_t, flags: wasi.fdflags_t) callconv(.c) wa
         return .SUCCESS;
     }
     entry.append = flags.APPEND;
+    entry.nonblocking = flags.NONBLOCK;
     return .SUCCESS;
 }
 
@@ -2821,8 +2827,7 @@ pub fn fd_filestat_get(fd: wasi.fd_t, buf: *wasi.filestat_t) callconv(.c) wasi.e
     awaitAsyncCall(@"[method]descriptor.metadata-hash"(entry.handle, &hash_ret));
     if (hash_ret[0] == 0) {
         const lower = std.mem.readInt(u64, hash_ret[8..16], .little);
-        const upper = std.mem.readInt(u64, hash_ret[16..24], .little);
-        buf.dev = upper;
+        buf.dev = filesystem_device;
         buf.ino = lower;
     } else {
         freeErrorCodePayload(hash_ret[8..24]);
@@ -3383,8 +3388,7 @@ pub fn path_filestat_get(
     awaitAsyncCall(@"[method]descriptor.metadata-hash-at"(resolved.entry.handle, path_flags, resolved.path, resolved.path_len, &hash_ret));
     if (hash_ret[0] == 0) {
         const lower = std.mem.readInt(u64, hash_ret[8..16], .little);
-        const upper = std.mem.readInt(u64, hash_ret[16..24], .little);
-        buf.dev = upper;
+        buf.dev = filesystem_device;
         buf.ino = lower;
     } else {
         freeErrorCodePayload(hash_ret[8..24]);
@@ -3502,6 +3506,7 @@ pub fn path_open(
     s.fd_table[slot_idx].reserved = false;
     s.fd_table[slot_idx].is_preopen = false;
     s.fd_table[slot_idx].append = fs_flags.APPEND;
+    s.fd_table[slot_idx].nonblocking = fs_flags.NONBLOCK;
     s.fd_table[slot_idx].kind = .file;
     s.fd_table[slot_idx].handle = new_handle;
     s.fd_table[slot_idx].position = 0;
@@ -4512,6 +4517,7 @@ fn sockAcceptState(
     s.fd_table[slot_idx].reserved = false;
     s.fd_table[slot_idx].is_preopen = false;
     s.fd_table[slot_idx].append = false;
+    s.fd_table[slot_idx].nonblocking = false;
     s.fd_table[slot_idx].kind = .tcp_socket;
     s.fd_table[slot_idx].handle = accepted_handle;
     s.fd_table[slot_idx].sock = new_sock;
@@ -6444,6 +6450,7 @@ pub fn sockCreate(
     s.fd_table[slot_idx].reserved = false;
     s.fd_table[slot_idx].is_preopen = false;
     s.fd_table[slot_idx].append = false;
+    s.fd_table[slot_idx].nonblocking = false;
     s.fd_table[slot_idx].kind = kind;
     s.fd_table[slot_idx].handle = handle;
     s.fd_table[slot_idx].sock = sock;

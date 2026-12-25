@@ -2802,6 +2802,8 @@ fn processRelocs(
             .memory_addr_import_leb64,
             .memory_addr_import_sleb,
             .memory_addr_import_sleb64,
+            .memory_addr_import_tls_sleb,
+            .memory_addr_import_tls_sleb64,
             => out.appendAssumeCapacity(.{
                 .tag = memoryRelocationType(tag),
                 .offset = rebased_offset,
@@ -2811,8 +2813,6 @@ fn processRelocs(
             .memory_addr_import_locrel_i32 => @panic("TODO implement relocation memory_addr_import_locrel_i32"),
             .memory_addr_import_rel_sleb => @panic("TODO implement relocation memory_addr_import_rel_sleb"),
             .memory_addr_import_rel_sleb64 => @panic("TODO implement memory_addr_import_rel_sleb64"),
-            .memory_addr_import_tls_sleb => @panic("TODO"),
-            .memory_addr_import_tls_sleb64 => @panic("TODO"),
 
             .section_offset_i32 => @panic("TODO this value is not known yet"),
 
@@ -2915,8 +2915,8 @@ fn applyRelocs(code: []u8, code_offset: u32, relocs: Wasm.ObjectRelocation.Itera
             .memory_addr_import_rel_sleb64 => @panic("TODO implement memory_addr_import_rel_sleb64"),
             .memory_addr_import_sleb => reloc_sleb_addr(sliced_code, .fromSymbolName(wasm, pointee.symbol_name, addend.*)),
             .memory_addr_import_sleb64 => reloc_sleb64_addr(sliced_code, .fromSymbolName(wasm, pointee.symbol_name, addend.*)),
-            .memory_addr_import_tls_sleb => @panic("TODO"),
-            .memory_addr_import_tls_sleb64 => @panic("TODO"),
+            .memory_addr_import_tls_sleb => reloc_sleb_addr(sliced_code, .fromSymbolNameTls(wasm, pointee.symbol_name, addend.*)),
+            .memory_addr_import_tls_sleb64 => reloc_sleb64_addr(sliced_code, .fromSymbolNameTls(wasm, pointee.symbol_name, addend.*)),
 
             .section_offset_i32 => @panic("TODO this value is not known yet"),
 
@@ -2970,6 +2970,31 @@ const RelocAddr = struct {
     fn fromObjectDataTls(wasm: *const Wasm, i: Wasm.ObjectData.Index, addend: i32) RelocAddr {
         const flush = &wasm.flush_buffer;
         const data_loc: Wasm.DataLoc = .fromObjectDataIndex(wasm, i);
+        return fromDataLocTls(flush, data_loc, addend);
+    }
+
+    fn fromSymbolNameTls(wasm: *const Wasm, name: String, addend: i32) RelocAddr {
+        const flush = &wasm.flush_buffer;
+        if (wasm.object_data_imports.getPtr(name)) |import| {
+            if (import.flags.binding != .weak and import.resolution != .unresolved) {
+                return fromDataLocTls(flush, import.resolution.dataLoc(wasm), addend);
+            }
+        }
+        if (flush.data_exports.get(name)) |symbol| {
+            return fromDataLocTls(flush, symbol.resolution.dataLoc(wasm), addend);
+        }
+        if (wasm.object_data_imports.getPtr(name)) |import| {
+            if (import.flags.binding == .weak and import.resolution != .unresolved) {
+                return fromDataLocTls(flush, import.resolution.dataLoc(wasm), addend);
+            }
+        }
+        if (wasm.data_imports.get(name)) |id| {
+            return fromDataLocTls(flush, .fromDataImportId(wasm, id), addend);
+        }
+        unreachable;
+    }
+
+    fn fromDataLocTls(flush: *const Flush, data_loc: Wasm.DataLoc, addend: i32) RelocAddr {
         const tls_start_addr = flush.data_segments.values()[0];
         return fromAddr(flush.data_segments.get(data_loc.segment).? + data_loc.offset -% tls_start_addr, addend);
     }
