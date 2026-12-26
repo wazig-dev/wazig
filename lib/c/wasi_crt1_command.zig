@@ -70,5 +70,9 @@ comptime {
     if (builtin.os.tag == .wasip3) {
         @export(&startWasip3Command, .{ .name = "wasi:cli/run@0.3.0#run" });
         @export(&cabiRealloc, .{ .name = "cabi_realloc" });
+    } else if (builtin.os.tag == .wasip2) {
+        // As in wasi-libc, weak so that a program can provide its own. Needed when a custom
+        // WIT world imports functions that pass lists or strings.
+        @export(&cabiRealloc, .{ .name = "cabi_realloc", .linkage = .weak });
     }
 }

@@ -44,5 +44,9 @@ fn cabiRealloc(old_ptr: ?[*]u8, old_len: usize, alignment: usize, new_len: usize
 comptime {
     if (builtin.os.tag == .wasip3) {
         @export(&cabiRealloc, .{ .name = "cabi_realloc" });
+    } else if (builtin.os.tag == .wasip2) {
+        // As in wasi-libc, weak so that a program can provide its own. Needed when a custom
+        // WIT world imports functions that pass lists or strings.
+        @export(&cabiRealloc, .{ .name = "cabi_realloc", .linkage = .weak });
     }
 }

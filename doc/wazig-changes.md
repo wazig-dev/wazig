@@ -5,6 +5,9 @@ This document catalogs the compiler, linker, standard library, and C library (`l
 ## Unreleased
 
 - **C++ exceptions on WASI:** with the `exception_handling` CPU feature (for example `-mcpu=generic+exception_handling -fwasm-exceptions`), C++ programs for `wasm32-wasip2` and `wasm32-wasip3` can throw and catch exceptions. libc++ and libc++abi are built with exceptions, libunwind provides the Wasm landing pad and the `__cpp_exception` tag, and C and C++ code uses the standard (exnref) encoding by default; pass `-mllvm -wasm-use-legacy-eh=true` for the legacy one.
+- **Linker flags from other WASI toolchains:** `wazig cc` accepts `--table-base`, `--error-limit`, `--component-type <wit>` (as with `wasm-component-ld`), memory sizes of 4 GiB, and `-ldl`, so link commands written for wasi-sdk need fewer changes.
+- **WIT files with nested packages:** a WIT file can declare more packages inside `package x { ... }` blocks, and worlds can use them.
+- **Files on Preview 2:** C programs could not use a file or directory after reading a directory or getting a file's status: the second call failed or the program trapped. Reading a large directory stopped early, `lseek` with `SEEK_END` failed, and each file operation left a directory handle open in the host. A `wasm32-wasip2` program also exports `cabi_realloc`, so a custom WIT world can import functions that take strings or lists.
 - **Custom WIT components:** these programs built a component that did not load, could not be linked to another one, or could not be turned back into WIT. Now they work:
   - Interfaces that get types from other interfaces with `use`, or that name a type again with `type a = b;`. They now export these types too.
   - Worlds that import and export the same interface, such as middleware.
