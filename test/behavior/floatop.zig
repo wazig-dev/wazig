@@ -1998,3 +1998,77 @@ test "f16 abs and neg preserve live source operand" {
     try expect(m.setFloat(x, .nearest_even) == .exact);
     try expect(m.toConst().eql(std.math.big.int.Const{ .limbs = &.{1}, .positive = true }));
 }
+
+fn compareInSwitch(comptime T: type, lhs: T, rhs: T, op: math.CompareOperator) bool {
+    return switch (op) {
+        .lt => lhs < rhs,
+        .lte => lhs <= rhs,
+        .eq => lhs == rhs,
+        .gte => lhs >= rhs,
+        .gt => lhs > rhs,
+        .neq => lhs != rhs,
+    };
+}
+
+fn testEqualityInSwitch(comptime T: type) !void {
+    try expect(compareInSwitch(T, 1, 1, .eq));
+    try expect(!compareInSwitch(T, 1, 2, .eq));
+    try expect(!compareInSwitch(T, math.nan(T), math.nan(T), .eq));
+    try expect(!compareInSwitch(T, 1, 1, .neq));
+    try expect(compareInSwitch(T, 1, 2, .neq));
+    try expect(compareInSwitch(T, math.nan(T), math.nan(T), .neq));
+}
+
+test "float equality as the result of a switch prong" {
+    try testEqualityInSwitch(f32);
+    try testEqualityInSwitch(f64);
+}
+
+test "float equality used more than once" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn branch(comptime T: type, a: T, b: T) u8 {
+            const equal = a == b;
+            const x: u8 = if (equal) 1 else 2;
+            return x + @as(u8, @intFromBool(equal)) * 10;
+        }
+        noinline fn branchNot(comptime T: type, a: T, b: T) u8 {
+            const different = a != b;
+            const x: u8 = if (different) 1 else 2;
+            return x + @as(u8, @intFromBool(different)) * 10;
+        }
+        noinline fn store(comptime T: type, a: T, b: T, out: *bool) bool {
+            const equal = a == b;
+            out.* = equal;
+            return equal;
+        }
+        noinline fn storeNot(comptime T: type, a: T, b: T, out: *[2]bool) bool {
+            const different = a != b;
+            out[0] = different;
+            return if (out[1]) different else !different;
+        }
+        fn check(comptime T: type, a: T, b: T, equal: bool) !void {
+            try expect(branch(T, a, b) == @as(u8, if (equal) 11 else 2));
+            try expect(branchNot(T, a, b) == @as(u8, if (equal) 2 else 11));
+            var out: [2]bool = .{ !equal, true };
+            try expect(store(T, a, b, &out[0]) == equal);
+            try expect(out[0] == equal);
+            try expect(storeNot(T, a, b, &out) == !equal);
+            try expect(out[0] == !equal);
+            out[1] = false;
+            try expect(storeNot(T, a, b, &out) == equal);
+        }
+    };
+    inline for (.{ f16, f32, f64, f80, f128 }) |T| {
+        try S.check(T, 2, 2, true);
+        try S.check(T, 2, 3, false);
+        try S.check(T, 3, 2, false);
+        try S.check(T, -0.0, 0.0, true);
+        try S.check(T, std.math.nan(T), 2, false);
+        try S.check(T, std.math.nan(T), std.math.nan(T), false);
+    }
+}

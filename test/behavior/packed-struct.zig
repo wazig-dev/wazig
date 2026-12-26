@@ -1151,6 +1151,76 @@ test "packed struct equality ignores padding bits" {
     try std.testing.expect(s == S{ .b = true });
 }
 
+test "equality of packed types of many sizes ignores padding bits" {
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_c) return error.SkipZigTest; // TODO optionals of types wider than 128 bits
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest; // https://github.com/wazig-dev/wazig/issues/16
+
+    const S = struct {
+        fn Struct(comptime bits: u16) type {
+            return packed struct(@Int(.unsigned, bits)) {
+                a: @Int(.unsigned, bits / 2),
+                b: @Int(.unsigned, bits - bits / 2),
+            };
+        }
+        fn Union(comptime bits: u16) type {
+            return packed union(@Int(.unsigned, bits)) {
+                fields: Struct(bits),
+                int: @Int(.unsigned, bits),
+            };
+        }
+        noinline fn eql(comptime T: type, x: T, y: T) bool {
+            return x == y;
+        }
+        noinline fn differ(comptime T: type, x: *const T, y: *const T) bool {
+            return x.* != y.*;
+        }
+        fn check(comptime T: type, x: T, y: T, equal: bool) !void {
+            try expect(eql(T, x, y) == equal);
+            try expect(eql(?T, x, y) == equal);
+            try expect(differ(T, &x, &y) == !equal);
+            const optional_x: ?T = x;
+            const optional_y: ?T = y;
+            try expect(differ(?T, &optional_x, &optional_y) == !equal);
+            try expect(!eql(?T, x, null));
+            try expect(!eql(?T, null, y));
+        }
+        fn checkFields(comptime T: type, x: *T, x_fields: anytype, y: *T, y_fields: anytype) !void {
+            const max = std.math.maxInt(@TypeOf(y_fields.b));
+            x_fields.a = 1;
+            x_fields.b = max;
+            y_fields.a = 1;
+            y_fields.b = max;
+            try check(T, x.*, y.*, true);
+            y_fields.b = max >> 1;
+            try check(T, x.*, y.*, false);
+            y_fields.b = max;
+            x_fields.a = 0;
+            try check(T, x.*, y.*, false);
+            try expect(eql(?T, null, null));
+        }
+    };
+    inline for (.{ 2, 6, 30, 48, 65, 100, 127, 128, 129, 180, 192, 200, 255, 256, 257, 300, 512, 1000 }) |bits| {
+        // The padding bits of `x` stay undefined, which is 0xaa in safe builds.
+        {
+            const T = S.Struct(bits);
+            var x: T = undefined;
+            var y: T = @bitCast(@as(@Int(.unsigned, bits), 0));
+            try S.checkFields(T, &x, &x, &y, &y);
+        }
+        {
+            const T = S.Union(bits);
+            var x: T = undefined;
+            var y: T = .{ .int = 0 };
+            try S.checkFields(T, &x, &x.fields, &y, &y.fields);
+        }
+    }
+}
+
 test "packed struct with signed field" {
 
     var s: packed struct {
@@ -1227,8 +1297,6 @@ test "convert from/to backing int" {
 }
 
 test "equality with wide backing integer" {
-    if (builtin.zig_backend == .stage2_x86_64) return error.SkipZigTest; // https://codeberg.org/ziglang/zig/issues/35982
-
     const S = packed struct(i200) {
         x: u200,
         fn doTheTest(s: @This(), int: i200) !void {

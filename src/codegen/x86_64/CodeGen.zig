@@ -82562,14 +82562,15 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         }
                     },
                     .int => {
-                        switch (ty.zigTypeTag(zcu)) {
+                        const cmp_ty = if (opt_info != null) ty.optionalChild(zcu) else ty;
+                        switch (cmp_ty.zigTypeTag(zcu)) {
                             else => {},
                             .@"struct", .@"union" => {
-                                assert(ty.containerLayout(zcu) == .@"packed");
+                                assert(cmp_ty.containerLayout(zcu) == .@"packed");
                                 for (&ops) |*op| op.wrapInt(cg) catch |err| switch (err) {
                                     error.SelectFailed => return cg.fail("failed to select {s} wrap {f} {f}", .{
                                         @tagName(air_tag),
-                                        ty.fmt(zcu),
+                                        cmp_ty.fmt(zcu),
                                         op.tracking(cg),
                                     }),
                                     else => |e| return e,
@@ -180146,7 +180147,11 @@ fn moveStrategy(cg: *CodeGen, ty: Type, class: Register.Class, aligned: bool) !M
         .mmx => {},
         .sse => switch (ty.zigTypeTag(zcu)) {
             else => {
-                const classes = std.mem.sliceTo(&abi.classifySystemV(ty, zcu, cg.target, .other), .none);
+                const class_ty = switch (ty.zigTypeTag(zcu)) {
+                    .@"struct", .@"union" => if (ty.containerLayout(zcu) == .@"packed") ty.backingIntType(zcu) else ty,
+                    else => ty,
+                };
+                const classes = std.mem.sliceTo(&abi.classifySystemV(class_ty, zcu, cg.target, .other), .none);
                 assert(std.mem.findNone(abi.Class, classes, &.{
                     .integer, .sse, .sseup, .memory, .float, .float_combine,
                 }) == null);

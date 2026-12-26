@@ -67,6 +67,7 @@ jobs:
         run: python3 scripts/smoke_release.py "$RUNNER_TEMP/stage3" --flavor wazig --version "$VERSION"
 
       # The two CPUs use different instructions, so each can fail tests that pass on the other.
+      # Debug info changes how code is generated, so run the tests without it too.
       - name: Run the behavior tests with the self-hosted backend
         run: |
           zig="$RUNNER_TEMP/stage3/bin/zig"
@@ -75,6 +76,10 @@ jobs:
             flags=(--zig-lib-dir lib -fno-llvm -target x86_64-linux "-mcpu=$cpu")
             "$zig" test "${flags[@]}" --show-builtin test/behavior.zig > "$RUNNER_TEMP/builtin.zig"
             grep -F 'zig_backend = std.lang.CompilerBackend.stage2_x86_64;' "$RUNNER_TEMP/builtin.zig"
-            "$zig" test "${flags[@]}" test/behavior.zig || failed=1
+            for mode in "-ODebug" "-ODebug -fstrip" "-OReleaseFast -fstrip"; do
+              echo "$cpu $mode"
+              # shellcheck disable=SC2086
+              "$zig" test "${flags[@]}" $mode test/behavior.zig || failed=1
+            done
           done
           exit "$failed"
