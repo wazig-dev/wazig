@@ -472,6 +472,7 @@ pub const File = struct {
         version_script: ?Path,
         wit_path: ?[]const u8 = null,
         wit_world: ?[]const u8 = null,
+        component_types: []const []const u8 = &.{},
         wasi_adapter_path: ?[]const u8 = null,
         soname: ?[]const u8,
         print_gc_sections: bool,

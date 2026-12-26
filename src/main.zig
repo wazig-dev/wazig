@@ -979,6 +979,7 @@ fn buildOutputType(
     var version_script: ?[]const u8 = null;
     var wit_path: ?[]const u8 = null;
     var wit_world: ?[]const u8 = null;
+    var component_types: std.ArrayList([]const u8) = .empty;
     var wasi_adapter_path: ?[]const u8 = null;
     var linker_repro: ?bool = null;
     var linker_allow_undefined_version: bool = false;
@@ -2837,13 +2838,8 @@ fn buildOutputType(
                         fatal("unable to parse error limit {q}: {t}", .{ next_arg, err });
                     };
                 } else if (mem.eql(u8, arg, "--component-type")) {
-                    // wasm-component-ld compatibility. Unlike wasm-component-ld, the WIT
-                    // world is not merged with the libc world, so it must describe every
-                    // import and export of the component (a world named `command` is
-                    // preferred for commands).
-                    const next_arg = linker_args_it.nextOrFatal();
-                    if (wit_path) |prev| fatal("only one --component-type is supported; found {q} and {q}", .{ prev, next_arg });
-                    wit_path = next_arg;
+                    // As in wasm-component-ld, the world is added to the default one.
+                    try component_types.append(arena, linker_args_it.nextOrFatal());
                 } else if (mem.eql(u8, arg, "--export")) {
                     try linker_export_symbol_names.append(arena, linker_args_it.nextOrFatal());
                 } else if (mem.eql(u8, arg, "-exported_symbols_list")) {
@@ -3813,6 +3809,7 @@ fn buildOutputType(
         .libc_installation = if (create_module.libc_installation) |*lci| lci else null,
         .wit_path = wit_path,
         .wit_world = wit_world,
+        .component_types = component_types.items,
         .wasi_adapter_path = wasi_adapter_path,
         .verbose_cc = verbose_cc,
         .verbose_link = verbose_link,

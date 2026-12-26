@@ -120,6 +120,9 @@ pub const LinkComponentOptions = struct {
     wasi_version: WasiVersion = .p2,
     wit_source: ?[]const u8 = null,
     wit_world: ?[]const u8 = null,
+    /// WIT sources that each declare a package with one world. The worlds are added to the one that
+    /// the options above select, like `wasm-component-ld` does for `--component-type`.
+    component_types: []const []const u8 = &.{},
     custom_adapter_bytes: ?[]const u8 = null,
     /// When `linkComponent` fails with `error.MissingWorldExport`, set to the name of the
     /// function that the world exports and the core module does not. Allocated with `gpa`.
@@ -187,10 +190,17 @@ fn selectWorldNameFromSource(
 const SelectedWorld = struct {
     wit_source: []const u8,
     name: []const u8,
+    component_types: []const []const u8 = &.{},
 };
 
 /// The world that `opts` names, or the default one for its execution model.
 fn selectWorld(arena: Allocator, opts: LinkComponentOptions, is_p3: bool) !SelectedWorld {
+    var world = try selectBaseWorld(arena, opts, is_p3);
+    world.component_types = opts.component_types;
+    return world;
+}
+
+fn selectBaseWorld(arena: Allocator, opts: LinkComponentOptions, is_p3: bool) !SelectedWorld {
     if (opts.wit_source) |src| return .{
         .wit_source = src,
         .name = try selectWorldNameFromSource(arena, src, opts.wit_world, opts.exec_model),
@@ -224,7 +234,7 @@ fn selectWorld(arena: Allocator, opts: LinkComponentOptions, is_p3: bool) !Selec
 /// the symbols that are defined.
 pub fn worldExportSymbols(arena: Allocator, opts: LinkComponentOptions) ![]const []const u8 {
     const world = try selectWorld(arena, opts, opts.wasi_version == .p3);
-    const payload = try encodeWorldFromSource(arena, world.wit_source, world.name);
+    const payload = try encodeSelectedWorld(arena, world, &.{});
     const decoded = try wit.metadata_decode.decode(arena, payload);
 
     var symbols: std.ArrayList([]const u8) = .empty;
@@ -418,8 +428,7 @@ fn parseQualifiedInterfaceRef(qualified: []const u8) ?wit.ast.InterfaceRef {
 
 fn encodeWorldForCore(
     arena: Allocator,
-    wit_source: []const u8,
-    world_name: []const u8,
+    world: SelectedWorld,
     core_iface: *const adapter.core_imports.CoreInterface,
 ) ![]u8 {
     var wasi_imports: std.ArrayList([]const u8) = .empty;
@@ -443,44 +452,62 @@ fn encodeWorldForCore(
             }
         }
     }
-    if (wasi_imports.items.len == 0) {
-        return encodeWorldFromSource(arena, wit_source, world_name);
+    return encodeSelectedWorld(arena, world, wasi_imports.items) catch |err| {
+        // The core module can import interfaces that the WIT source does not know.
+        if (world.component_types.len != 0) return err;
+        return encodeWorldFromSource(arena, world.wit_source, world.name);
+    };
+}
+
+/// Encodes `world` with `extra_imports`, which are qualified interface names, and the worlds of its
+/// component types added.
+fn encodeSelectedWorld(arena: Allocator, world: SelectedWorld, extra_imports: []const []const u8) ![]u8 {
+    if (extra_imports.len == 0 and world.component_types.len == 0) {
+        return encodeWorldFromSource(arena, world.wit_source, world.name);
     }
 
-    const doc = wit.parser.parse(arena, wit_source, null) catch {
-        return encodeWorldFromSource(arena, wit_source, world_name);
-    };
-    const short_target = shortWorldName(world_name);
+    const doc = wit.parser.parse(arena, world.wit_source, null) catch return error.InvalidWit;
+    const short_target = shortWorldName(world.name);
     var found_world_idx: ?usize = null;
     for (doc.items, 0..) |item, i| {
         if (item == .world and
-            (std.mem.eql(u8, item.world.name, world_name) or
+            (std.mem.eql(u8, item.world.name, world.name) or
                 std.mem.eql(u8, item.world.name, short_target)))
         {
             found_world_idx = i;
             break;
         }
     }
-    const world_idx = found_world_idx orelse {
-        return encodeWorldFromSource(arena, wit_source, world_name);
-    };
+    const world_idx = found_world_idx orelse return error.UnknownWorld;
 
     const orig_world = doc.items[world_idx].world;
     var new_world_items: std.ArrayList(wit.ast.WorldItem) = .empty;
 
-    var added_any = false;
-    for (wasi_imports.items) |mod_name| {
+    for (extra_imports) |mod_name| {
         const qref = parseQualifiedInterfaceRef(mod_name) orelse continue;
         try new_world_items.append(arena, .{
             .import = .{ .interface_ref = .{ .ref = qref } },
         });
-        added_any = true;
-    }
-    if (!added_any) {
-        return encodeWorldFromSource(arena, wit_source, world_name);
     }
 
     try new_world_items.appendSlice(arena, orig_world.items);
+
+    var packages: std.ArrayList(wit.ast.Document) = .empty;
+    for (world.component_types) |source| {
+        const component_type = wit.parser.parse(arena, source, null) catch return error.InvalidWit;
+        var name: ?[]const u8 = null;
+        for (component_type.items) |item| {
+            if (item != .world) continue;
+            if (name != null) return error.ComponentTypeNeedsOneWorld;
+            name = item.world.name;
+        }
+        try new_world_items.append(arena, .{ .include = .{ .target = .{
+            .package = component_type.package orelse return error.ComponentTypeNeedsPackage,
+            .name = name orelse return error.ComponentTypeNeedsOneWorld,
+        } } });
+        try packages.append(arena, component_type);
+        try packages.appendSlice(arena, component_type.nested);
+    }
 
     const mutable_items = try arena.dupe(wit.ast.TopLevelItem, doc.items);
     mutable_items[world_idx] = .{
@@ -493,13 +520,10 @@ fn encodeWorldForCore(
     const augmented_doc: wit.ast.Document = .{
         .package = doc.package,
         .items = mutable_items,
+        .nested = doc.nested,
     };
-    const resolver = wit.resolver.finishWithEmbedded(arena, augmented_doc, &.{}) catch {
-        return encodeWorldFromSource(arena, wit_source, world_name);
-    };
-    return encodeWorldFromResolver(arena, resolver, world_name) catch {
-        return encodeWorldFromSource(arena, wit_source, world_name);
-    };
+    const resolver = wit.resolver.finishWithEmbedded(arena, augmented_doc, packages.items) catch return error.InvalidWit;
+    return encodeWorldFromResolver(arena, resolver, world.name);
 }
 
 fn pruneEncodedWorldForCore(
@@ -600,7 +624,7 @@ pub fn linkComponent(
 
     if (needs_embedded_world) {
         const world = try selectWorld(ar, opts, is_p3);
-        const raw_payload = try encodeWorldForCore(ar, world.wit_source, world.name, core_iface);
+        const raw_payload = try encodeWorldForCore(ar, world, core_iface);
         const final_payload = pruneEncodedWorldForCore(ar, raw_payload, core_iface);
         const section_name = try std.fmt.allocPrint(ar, "component-type:{s}", .{shortWorldName(world.name)});
         working_core = try embedCustomSection(ar, core_wasm, section_name, final_payload);
@@ -1009,6 +1033,50 @@ test "linkComponent: names the export that a core module is missing" {
         defer testing.allocator.free(missing);
         try testing.expectEqualStrings(case[1], missing);
     }
+}
+
+test "encodeSelectedWorld: adds the worlds of component types to the default world" {
+    const testing = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var options: LinkComponentOptions = .{
+        .wasi_version = .p3,
+        .component_types = &.{
+            \\package docs:logger@1.2.0;
+            \\interface sink { use docs:levels/types@0.1.0.{level}; write: func(l: level) -> string; }
+            \\world logger { import sink; }
+            \\package docs:levels@0.1.0 { interface types { enum level { low, high } } }
+            ,
+            \\package docs:adder@0.1.0;
+            \\world adder { export add: func(a: s32, b: s32) -> s32; }
+        },
+    };
+    const payload = try encodeSelectedWorld(arena, try selectWorld(arena, options, true), &.{"wasi:random/random@0.3.0"});
+    const decoded = try wit.metadata_decode.decode(arena, payload);
+    const Extern = struct { name: []const u8, is_export: bool };
+    for ([_]Extern{
+        .{ .name = "wasi:cli/run@0.3.0", .is_export = true },
+        .{ .name = "wasi:random/random@0.3.0", .is_export = false },
+        .{ .name = "docs:logger/sink@1.2.0", .is_export = false },
+        .{ .name = "docs:levels/types@0.1.0", .is_export = false },
+    }) |expected| {
+        for (decoded.externs) |ext| {
+            if (std.mem.eql(u8, ext.qualified_name, expected.name)) {
+                try testing.expectEqual(expected.is_export, ext.is_export);
+                break;
+            }
+        } else {
+            std.debug.print("missing {s}\n", .{expected.name});
+            return error.TestUnexpectedResult;
+        }
+    }
+    try testing.expectEqual(1, decoded.func_externs.len);
+    try testing.expectEqualStrings("add", decoded.func_externs[0].name);
+
+    options.component_types = &.{"package docs:adder@0.1.0;\nworld a {}\nworld b {}"};
+    try testing.expectError(error.ComponentTypeNeedsOneWorld, worldExportSymbols(arena, options));
 }
 
 test "linkComponent: keeps functions that the world exports directly when splicing an adapter" {

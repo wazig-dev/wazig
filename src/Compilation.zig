@@ -1460,6 +1460,7 @@ pub const CreateOptions = struct {
     thread_limit: usize,
     wit_path: ?[]const u8 = null,
     wit_world: ?[]const u8 = null,
+    component_types: []const []const u8 = &.{},
     wasi_adapter_path: ?[]const u8 = null,
     self_exe_path: ?[]const u8 = null,
 
@@ -2253,6 +2254,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .version_script = options.version_script,
             .wit_path = options.wit_path,
             .wit_world = options.wit_world,
+            .component_types = options.component_types,
             .wasi_adapter_path = options.wasi_adapter_path,
             .allow_undefined_version = options.linker_allow_undefined_version,
             .enable_new_dtags = options.linker_enable_new_dtags,
@@ -3537,6 +3539,10 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
     try man.addInputPathOptional(opts.version_script, .{});
     man.hash.addOptionalBytes(opts.wit_path);
     man.hash.addOptionalBytes(opts.wit_world);
+    man.hash.add(opts.component_types.len);
+    for (opts.component_types) |component_type| {
+        _ = try man.addInputPath(.initCwd(component_type), .{});
+    }
     try man.addInputPathOptional(if (opts.wasi_adapter_path) |p| .initCwd(p) else null, .{});
     man.hash.add(opts.allow_undefined_version);
     man.hash.addOptional(opts.enable_new_dtags);

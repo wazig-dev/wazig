@@ -75,6 +75,7 @@ initial_memory: ?u64,
 max_memory: ?u64,
 wit_path: ?[]const u8 = null,
 wit_world: ?[]const u8 = null,
+component_types: []const []const u8 = &.{},
 wasi_adapter_path: ?[]const u8 = null,
 /// When true, will import the function table from the host environment.
 import_table: bool,
@@ -3651,6 +3652,7 @@ pub fn createEmpty(
         .string_table = .empty,
         .wit_path = options.wit_path,
         .wit_world = options.wit_world,
+        .component_types = options.component_types,
         .wasi_adapter_path = options.wasi_adapter_path,
 
         .string_bytes = .empty,

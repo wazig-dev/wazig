@@ -188,6 +188,7 @@ const Wasm = struct {
     import_symbols: bool,
     wit_path: ?[]const u8,
     wit_world: ?[]const u8,
+    component_types: []const []const u8,
     wasi_adapter_path: ?[]const u8,
     fn init(comp: *Compilation, options: link.File.OpenOptions) !Wasm {
         const target = &comp.root_mod.resolved_target.result;
@@ -222,6 +223,7 @@ const Wasm = struct {
             .import_symbols = options.import_symbols,
             .wit_path = options.wit_path,
             .wit_world = options.wit_world,
+            .component_types = options.component_types,
             .wasi_adapter_path = options.wasi_adapter_path,
         };
     }
@@ -1725,11 +1727,18 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
             null;
         defer if (wit_source) |s| gpa.free(s);
 
+        const component_types = try arena.alloc([]const u8, wasm.component_types.len);
+        for (component_types, wasm.component_types) |*source, path| {
+            source.* = readWitPathAlloc(io, arena, path) catch |err|
+                return diags.fail("failed to read WIT path '{s}': {s}", .{ path, @errorName(err) });
+        }
+
         var component_options: wasm_component.LinkComponentOptions = .{
             .exec_model = if (comp.config.output_mode == .Lib) .reactor else comp.config.wasi_exec_model,
             .wasi_version = if (target.os.tag == .wasip3) .p3 else .p2,
             .wit_source = wit_source,
             .wit_world = wasm.wit_world,
+            .component_types = component_types,
         };
 
         // Create an LLD command line and invoke it.
@@ -1848,7 +1857,7 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
             if (comp.config.wasi_exec_model == .reactor) {
                 try argv.append("--export-if-defined=_initialize");
             }
-            if (wit_source != null or wasm.wit_world != null) {
+            if (wit_source != null or wasm.wit_world != null or component_types.len != 0) {
                 const symbols = wasm_component.worldExportSymbols(arena, component_options) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => return diags.fail("failed to read the WIT world: {s}", .{@errorName(err)}),

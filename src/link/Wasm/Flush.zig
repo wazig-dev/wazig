@@ -2062,6 +2062,15 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             null;
         defer if (wit_source) |s| gpa.free(s);
 
+        var wit_arena_allocator = std.heap.ArenaAllocator.init(gpa);
+        defer wit_arena_allocator.deinit();
+        const wit_arena = wit_arena_allocator.allocator();
+        const component_types = try wit_arena.alloc([]const u8, wasm.component_types.len);
+        for (component_types, wasm.component_types) |*source, path| {
+            source.* = readWitPathAlloc(io, wit_arena, path) catch |err|
+                return diags.fail("failed to read WIT path '{s}': {s}", .{ path, @errorName(err) });
+        }
+
         const custom_adapter_bytes = if (wasm.wasi_adapter_path) |adapter_path|
             std.Io.Dir.cwd().readFileAlloc(io, adapter_path, gpa, .unlimited) catch |err|
                 return diags.fail("failed to read WASI adapter file '{s}': {s}", .{ adapter_path, @errorName(err) })
@@ -2080,6 +2089,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             .wasi_version = if (target.os.tag == .wasip3) .p3 else .p2,
             .wit_source = wit_source,
             .wit_world = wasm.wit_world,
+            .component_types = component_types,
             .custom_adapter_bytes = custom_adapter_bytes,
             .missing_export = &missing_export,
         }) catch |err| switch (err) {
