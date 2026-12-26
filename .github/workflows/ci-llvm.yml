@@ -1,7 +1,8 @@
 name: LLVM Compiler CI
 
 # "WASI Component CI" builds a compiler without LLVM. This one builds `wazig` as released, with LLVM,
-# Clang, and LLD, and runs the same tests on it as a release.
+# Clang, and LLD, and runs the same tests on it as a release. It also runs the behavior tests with
+# the self-hosted x86_64 backend, which is the default for Debug builds on Linux.
 
 on:
   push:
@@ -13,6 +14,8 @@ on:
       - scripts/fetch_release_input.py
       - scripts/smoke_release.py
       - src/**
+      - test/behavior.zig
+      - test/behavior/**
   pull_request:
     paths: *paths
 
@@ -62,3 +65,16 @@ jobs:
 
       - name: Test it
         run: python3 scripts/smoke_release.py "$RUNNER_TEMP/stage3" --flavor wazig --version "$VERSION"
+
+      # The two CPUs use different instructions, so each can fail tests that pass on the other.
+      - name: Run the behavior tests with the self-hosted backend
+        run: |
+          zig="$RUNNER_TEMP/stage3/bin/zig"
+          failed=0
+          for cpu in baseline x86_64_v3; do
+            flags=(--zig-lib-dir lib -fno-llvm -target x86_64-linux "-mcpu=$cpu")
+            "$zig" test "${flags[@]}" --show-builtin test/behavior.zig > "$RUNNER_TEMP/builtin.zig"
+            grep -F 'zig_backend = std.lang.CompilerBackend.stage2_x86_64;' "$RUNNER_TEMP/builtin.zig"
+            "$zig" test "${flags[@]}" test/behavior.zig || failed=1
+          done
+          exit "$failed"

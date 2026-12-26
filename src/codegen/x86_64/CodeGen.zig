@@ -177790,7 +177790,16 @@ fn lowerSwitchBr(
     const liveness = try cg.liveness.getSwitchBr(allocator, inst, switch_br.cases_len + 1);
     defer allocator.free(liveness.deaths);
 
-    if (!cg.mod.pic and cg.target.ofmt == .elf) table: {
+    const is_packed = switch (condition_ty.zigTypeTag(zcu)) {
+        .@"struct", .@"union" => true,
+        else => false,
+    };
+
+    // The index of a jump table has to be an integer that fits in a register. Pointers can have
+    // addresses that are not known yet, and packed types can have padding bits that are not zero.
+    if (!cg.mod.pic and cg.target.ofmt == .elf and condition_ty.abiSize(zcu) <= 8 and
+        !is_packed and condition_ty.zigTypeTag(zcu) != .pointer)
+    table: {
         var prong_items: u32 = 0;
         var min: ?Value = null;
         var max: ?Value = null;
@@ -177816,6 +177825,8 @@ fn lowerSwitchBr(
 
         var min_space: Value.BigIntSpace = undefined;
         const min_bigint = min.?.toBigInt(&min_space, zcu);
+        // `airSwitchDispatch` has no register to load a larger `min` into.
+        if (is_loop and !min_bigint.fits(i32)) break :table;
         var max_space: Value.BigIntSpace = undefined;
         const max_bigint = max.?.toBigInt(&max_space, zcu);
         const limbs = try allocator.alloc(
@@ -177832,10 +177843,20 @@ fn lowerSwitchBr(
         assert(prong_items <= table_len); // each prong item introduces at least one unique integer to the range
         if (prong_items < table_len >> 2) break :table; // no more than 75% waste
 
-        const condition_index = if (condition_dies and condition.isModifiable()) condition else condition_index: {
-            const condition_index = try cg.allocTempRegOrMem(condition_ty, true);
-            try cg.genCopy(condition_ty, condition_index, condition, .{});
-            break :condition_index condition_index;
+        // Allocating a register can spill a value, so do it before the jump to the else case.
+        const condition_index_reg = if (condition_dies and condition == .register and
+            condition.register.isClass(.general_purpose))
+            condition.register
+        else condition_index_reg: {
+            const condition_locks = cg.lockValue(condition);
+            defer cg.unlockValue(condition_locks);
+            const condition_index_reg = try cg.register_manager.allocReg(null, abi.RegisterClass.gp);
+            try cg.genSetReg(condition_index_reg, condition_ty, condition, .{});
+            break :condition_index_reg condition_index_reg;
+        };
+        const condition_index_lock = cg.register_manager.lockReg(condition_index_reg);
+        const condition_index: MCValue = .{
+            .register = registerAlias(condition_index_reg, @intCast(condition_ty.abiSize(zcu))),
         };
         try cg.spillEflagsIfOccupied();
         if (Value.compareHetero(min.?, .neq, .zero_comptime_int, zcu)) try cg.genBinOpMir(
@@ -177844,31 +177865,14 @@ fn lowerSwitchBr(
             condition_index,
             .{ .air_ref = Air.internedToRef(min.?.toIntern()) },
         );
-        const else_reloc = if (switch_br.else_body_len > 0) else_reloc: {
-            var cond_temp = try cg.tempInit(unsigned_condition_ty, condition_index);
-            var table_max_temp = try cg.tempFromValue(try cg.pt.intValue(unsigned_condition_ty, table_len - 1));
-            const cc_temp = cond_temp.cmpInts(.gt, &table_max_temp, cg) catch |err| switch (err) {
-                error.SelectFailed => unreachable,
-                else => |e| return e,
-            };
-            try cond_temp.die(cg);
-            try table_max_temp.die(cg);
-            const else_reloc = try cg.asmJccReloc(cc_temp.tracking(cg).short.eflags, undefined);
-            try cc_temp.die(cg);
-            break :else_reloc else_reloc;
-        } else undefined;
+        const else_reloc = if (switch_br.else_body_len > 0)
+            try cg.asmJumpPastTable(unsigned_condition_ty, condition_index, table_len, undefined)
+        else
+            undefined;
         const table_start: u31 = @intCast(cg.mir_table.items.len);
         {
-            const condition_index_reg = condition_index_reg: {
-                if (condition_index.isRegister()) {
-                    const condition_index_reg = condition_index.getReg().?;
-                    if (condition_index_reg.isClass(.general_purpose)) break :condition_index_reg condition_index_reg;
-                }
-                break :condition_index_reg try cg.copyToTmpRegister(.usize, condition_index);
-            };
-            const condition_index_lock = cg.register_manager.lockReg(condition_index_reg);
             defer if (condition_index_lock) |lock| cg.register_manager.unlockReg(lock);
-            try cg.truncateRegister(unsigned_condition_ty, condition_index_reg);
+            try cg.zeroExtendTableIndex(unsigned_condition_ty, condition_index_reg);
             const ptr_size = @divExact(cg.target.ptrBitWidth(), 8);
             try cg.asmMemory(.{ ._mp, .j }, .{
                 .base = .table,
@@ -177961,23 +177965,69 @@ fn lowerSwitchBr(
         return;
     }
 
+    const cmp_ty = if (is_packed) condition_ty.backingIntType(zcu) else condition_ty;
+    // Every comparison needs the condition, so it has to be somewhere that a comparison only reads:
+    // a general purpose register or memory. Wide integers are compared in vector registers, which
+    // can overwrite the condition or the registers it was loaded from.
+    const cmp_condition: MCValue = if (!is_packed and (condition == .eflags or condition.isMemory() or
+        (condition == .register and condition.register.isClass(.general_purpose))))
+        condition
+    else cmp_condition: {
+        const condition_locks = cg.lockValue(condition);
+        defer cg.unlockValue(condition_locks);
+        const cmp_condition: MCValue = .{ .load_frame = .{
+            .index = try cg.allocFrameIndex(.initSpill(condition_ty, zcu)),
+        } };
+        try cg.genCopy(condition_ty, cmp_condition, condition, .{});
+        if (is_packed) {
+            var temp = try cg.tempInit(cmp_ty, cmp_condition);
+            temp.wrapInt(cg) catch |err| switch (err) {
+                error.SelectFailed => return cg.fail("failed to select switch wrap {f} {f}", .{
+                    condition_ty.fmt(zcu),
+                    temp.tracking(cg),
+                }),
+                else => |e| return e,
+            };
+            const wrapped = temp.tracking(cg).short;
+            if (!std.meta.eql(wrapped, cmp_condition))
+                try cg.genCopy(cmp_ty, cmp_condition, wrapped, .{});
+            try temp.die(cg);
+            try cg.resetTemps(@fromBackingInt(@intCast(0)));
+        }
+        break :cmp_condition cmp_condition;
+    };
+
     var cases_it = switch_br.iterateCases();
     while (cases_it.next()) |case| {
         const relocs = try allocator.alloc(Mir.Inst.Index, case.items.len + case.ranges.len);
         defer allocator.free(relocs);
 
+        const condition_locks = cg.lockValue(cmp_condition);
         try cg.spillEflagsIfOccupied();
+        // All jumps of this case have the same target. If a comparison spilled a value, the jumps
+        // before it would skip the spill, so free enough registers for the comparisons first.
+        const has_many_jumps = cmp_condition != .eflags and case.items.len + 2 * case.ranges.len > 1;
+        if (has_many_jumps) {
+            try cg.getValue(cmp_condition, null);
+            if (condition_ty.abiSize(zcu) <= 8) {
+                _ = try cg.register_manager.allocRegs(2, @splat(null), abi.RegisterClass.gp);
+            } else {
+                _ = try cg.register_manager.allocRegs(4, @splat(null), abi.RegisterClass.gp);
+                _ = try cg.register_manager.allocRegs(4, @splat(null), abi.RegisterClass.sse);
+            }
+        }
+        const free_registers = cg.register_manager.free_registers;
         for (case.items, relocs[0..case.items.len]) |item, *reloc| {
             const item_mcv = try cg.resolveInst(item);
-            const cc: Condition = switch (condition) {
+            const cc: Condition = switch (cmp_condition) {
                 .eflags => |cc| switch (item_mcv.immediate) {
                     0 => cc.negate(),
                     1 => cc,
                     else => unreachable,
                 },
                 else => cc: {
-                    var cond_temp = try cg.tempInit(condition_ty, condition);
-                    var item_temp = try cg.tempInit(condition_ty, item_mcv);
+                    var cond_temp = try cg.tempInit(cmp_ty, cmp_condition);
+                    var item_temp = try cg.tempInit(cmp_ty, item_mcv);
                     const cc_temp = cond_temp.cmpInts(.eq, &item_temp, cg) catch |err| switch (err) {
                         error.SelectFailed => unreachable,
                         else => |e| return e,
@@ -177994,18 +178044,18 @@ fn lowerSwitchBr(
         }
 
         for (case.ranges, relocs[case.items.len..]) |range, *reloc| {
-            var cond_temp = try cg.tempInit(condition_ty, condition);
             const min_mcv = try cg.resolveInst(range[0]);
             const max_mcv = try cg.resolveInst(range[1]);
             // `null` means always false.
-            const lt_min = cc: switch (condition) {
+            const lt_min = cc: switch (cmp_condition) {
                 .eflags => |cc| switch (min_mcv.immediate) {
                     0 => null, // condition never <0
                     1 => cc.negate(),
                     else => unreachable,
                 },
                 else => {
-                    var min_temp = try cg.tempInit(condition_ty, min_mcv);
+                    var cond_temp = try cg.tempInit(cmp_ty, cmp_condition);
+                    var min_temp = try cg.tempInit(cmp_ty, min_mcv);
                     const cc_temp = cond_temp.cmpInts(.lt, &min_temp, cg) catch |err| switch (err) {
                         error.SelectFailed => unreachable,
                         else => |e| return e,
@@ -178013,6 +178063,7 @@ fn lowerSwitchBr(
                     try min_temp.die(cg);
                     const cc = cc_temp.tracking(cg).short.eflags;
                     try cc_temp.die(cg);
+                    try cond_temp.die(cg);
                     break :cc cc;
                 },
             };
@@ -178020,14 +178071,15 @@ fn lowerSwitchBr(
                 break :r try cg.asmJccReloc(cc, undefined);
             } else null;
             // `null` means always true.
-            const lte_max = switch (condition) {
+            const lte_max = switch (cmp_condition) {
                 .eflags => |cc| switch (max_mcv.immediate) {
                     0 => cc.negate(),
                     1 => null, // condition always >=1
                     else => unreachable,
                 },
                 else => cc: {
-                    var max_temp = try cg.tempInit(condition_ty, max_mcv);
+                    var cond_temp = try cg.tempInit(cmp_ty, cmp_condition);
+                    var max_temp = try cg.tempInit(cmp_ty, max_mcv);
                     const cc_temp = cond_temp.cmpInts(.lte, &max_temp, cg) catch |err| switch (err) {
                         error.SelectFailed => unreachable,
                         else => |e| return e,
@@ -178035,10 +178087,10 @@ fn lowerSwitchBr(
                     try max_temp.die(cg);
                     const cc = cc_temp.tracking(cg).short.eflags;
                     try cc_temp.die(cg);
+                    try cond_temp.die(cg);
                     break :cc cc;
                 },
             };
-            try cond_temp.die(cg);
             try cg.resetTemps(@fromBackingInt(@intCast(0)));
             // "Success" case is in `reloc`....
             if (lte_max) |cc| {
@@ -178050,6 +178102,8 @@ fn lowerSwitchBr(
             if (lt_min_reloc) |r| cg.performReloc(r);
         }
 
+        cg.unlockValue(condition_locks);
+        if (has_many_jumps) assert(cg.register_manager.free_registers.eql(free_registers));
         cg.checkInvariantsAfterAirInst();
 
         // The jump to skip this case if the conditions all failed.
@@ -178088,8 +178142,35 @@ fn lowerSwitchBr(
     }
 }
 
+/// Jumps to the else case of a switch if `index` is not in its jump table. This must not allocate a
+/// register, because `airSwitchDispatch` has already restored the registers of the loop.
+fn asmJumpPastTable(
+    cg: *CodeGen,
+    unsigned_ty: Type,
+    index: MCValue,
+    table_len: u11,
+    target: Mir.Inst.Index,
+) !Mir.Inst.Index {
+    try cg.genBinOpMir(.{ ._, .cmp }, unsigned_ty, index, .{ .immediate = table_len - 1 });
+    return cg.asmJccReloc(.a, target);
+}
+
+/// Prepares the index of a jump table. This must not allocate a register, because the jump to the
+/// else case would skip a spill.
+fn zeroExtendTableIndex(cg: *CodeGen, unsigned_ty: Type, index_reg: Register) !void {
+    const index_bits = cg.intInfo(unsigned_ty).?.bits;
+    if (index_bits <= 32) return cg.truncateRegister(unsigned_ty, index_reg);
+    if (index_bits == 64) return;
+    // `truncateRegister` would need another register for the mask.
+    const shift: MCValue = .{ .immediate = 64 - index_bits };
+    try cg.genShiftBinOpMir(.{ ._l, .sh }, .usize, .{ .register = index_reg }, .u8, shift);
+    try cg.genShiftBinOpMir(.{ ._r, .sh }, .usize, .{ .register = index_reg }, .u8, shift);
+}
+
 fn airSwitchBr(self: *CodeGen, inst: Air.Inst.Index) !void {
     const switch_br = self.air.unwrapSwitch(inst);
+    // Saving the result of a float comparison changes the flags, so do that before using them.
+    if (!self.liveness.operandDies(inst, 0)) try self.spillEflagsIfOccupied();
     const condition = try self.resolveInst(switch_br.operand);
 
     // If the condition dies here in this switch instruction, process
@@ -178106,10 +178187,14 @@ fn airSwitchBr(self: *CodeGen, inst: Air.Inst.Index) !void {
 
 fn airLoopSwitchBr(self: *CodeGen, inst: Air.Inst.Index) !void {
     const switch_br = self.air.unwrapSwitch(inst);
+    // Saving the result of a float comparison changes the flags, so do that before using them.
+    if (!self.liveness.operandDies(inst, 0)) try self.spillEflagsIfOccupied();
     const condition = try self.resolveInst(switch_br.operand);
 
-    const mat_cond = if (condition.isModifiable() and
-        self.reuseOperand(inst, switch_br.operand, 0, condition))
+    // `airSwitchDispatch` uses the register as an index, which does not work for registers like AH.
+    const is_usable = condition.isModifiable() and
+        (condition != .register or condition.register.isClass(.general_purpose));
+    const mat_cond = if (is_usable and self.reuseOperand(inst, switch_br.operand, 0, condition))
         condition
     else mat_cond: {
         const mat_cond = try self.allocRegOrMem(inst, true);
@@ -178195,41 +178280,29 @@ fn airSwitchDispatch(self: *CodeGen, inst: Air.Inst.Index) !void {
         );
         switch (table.else_relocs) {
             .@"unreachable" => {},
-            .forward => |*else_relocs| {
-                var cond_temp = try self.tempInit(unsigned_condition_ty, condition_mcv);
-                var table_max_temp = try self.tempFromValue(try self.pt.intValue(unsigned_condition_ty, table.len - 1));
-                const cc_temp = cond_temp.cmpInts(.gt, &table_max_temp, self) catch |err| switch (err) {
-                    error.SelectFailed => unreachable,
-                    else => |e| return e,
-                };
-                try cond_temp.die(self);
-                try table_max_temp.die(self);
-                try else_relocs.append(self.gpa, try self.asmJccReloc(cc_temp.tracking(self).short.eflags, undefined));
-                try cc_temp.die(self);
-            },
-            .backward => |else_reloc| {
-                var cond_temp = try self.tempInit(unsigned_condition_ty, condition_mcv);
-                var table_max_temp = try self.tempFromValue(try self.pt.intValue(unsigned_condition_ty, table.len - 1));
-                const cc_temp = cond_temp.cmpInts(.gt, &table_max_temp, self) catch |err| switch (err) {
-                    error.SelectFailed => unreachable,
-                    else => |e| return e,
-                };
-                try cond_temp.die(self);
-                try table_max_temp.die(self);
-                _ = try self.asmJccReloc(cc_temp.tracking(self).short.eflags, else_reloc);
-                try cc_temp.die(self);
-            },
+            .forward => |*else_relocs| try else_relocs.append(
+                self.gpa,
+                try self.asmJumpPastTable(unsigned_condition_ty, condition_mcv, @intCast(table.len), undefined),
+            ),
+            .backward => |else_reloc| _ = try self.asmJumpPastTable(
+                unsigned_condition_ty,
+                condition_mcv,
+                @intCast(table.len),
+                else_reloc,
+            ),
         }
         {
             const condition_index_reg = if (condition_mcv.isRegister()) condition_mcv.getReg().? else cond: {
+                // `airLoopSwitchBr` has made sure that the loop does not use all of them.
+                const free_gp_registers = loop_data.state.free_registers.intersectWith(abi.RegisterClass.gp);
                 const condition_index_reg =
-                    RegisterManager.regAtTrackedIndex(@intCast(loop_data.state.free_registers.findFirstSet().?));
+                    RegisterManager.regAtTrackedIndex(@intCast(free_gp_registers.findFirstSet().?));
                 try self.genSetReg(condition_index_reg, condition_ty, condition_mcv, .{});
                 break :cond condition_index_reg;
             };
             const condition_index_lock = self.register_manager.lockReg(condition_index_reg);
             defer if (condition_index_lock) |lock| self.register_manager.unlockReg(lock);
-            try self.truncateRegister(condition_ty, condition_index_reg);
+            try self.zeroExtendTableIndex(unsigned_condition_ty, condition_index_reg);
             const ptr_size = @divExact(self.target.ptrBitWidth(), 8);
             try self.asmMemory(.{ ._mp, .j }, .{
                 .base = .table,
@@ -178242,6 +178315,8 @@ fn airSwitchDispatch(self: *CodeGen, inst: Air.Inst.Index) !void {
             });
         }
 
+        // Stop tracking block result without forgetting tracking info
+        try self.freeValue(block_tracking.short, .{ .emit_instructions = false });
         return self.finishAir(inst, .none, .{ br.operand, .none, .none });
     }
 
@@ -183187,7 +183262,10 @@ fn intInfo(cg: *CodeGen, ty: Type) ?std.lang.Type.Int {
             .one, .many, .c => .{ .signedness = .unsigned, .bits = cg.target.ptrBitWidth() },
             .slice => null,
         },
-        .opt_type => |opt_child| return if (!Type.fromInterned(opt_child).hasRuntimeBits(zcu))
+        .opt_type => |opt_child| return if (Type.fromInterned(opt_child).zigTypeTag(zcu) == .error_set)
+            // Null is the error code 0, see `Type.optionalReprIsPayload`.
+            .{ .signedness = .unsigned, .bits = zcu.errorSetBits() }
+        else if (!Type.fromInterned(opt_child).hasRuntimeBits(zcu))
             .{ .signedness = .unsigned, .bits = 1 }
         else switch (ip.indexToKey(opt_child)) {
             .ptr_type => |ptr_type| switch (ptr_type.flags.size) {

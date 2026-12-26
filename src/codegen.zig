@@ -951,7 +951,7 @@ pub fn lowerValue(pt: Zcu.PerThread, val: Value, target: *const std.Target) Allo
             }
         },
         .optional => {
-            if (ty.isPtrLikeOptional(zcu)) {
+            if (ty.isPtrLikeOptional(zcu) or ty.optionalChild(zcu).zigTypeTag(zcu) == .error_set) {
                 return lowerValue(
                     pt,
                     val.optionalValue(zcu) orelse return .{ .immediate = 0 },
