@@ -560,13 +560,14 @@ fn pruneEncodedWorldForCore(
 /// Caller owns the returned slice (allocated with `gpa`).
 pub fn linkComponent(
     gpa: Allocator,
-    core_wasm: []const u8,
+    linked_core: []const u8,
     opts: LinkComponentOptions,
 ) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const ar = arena.allocator();
 
+    const core_wasm = try build_component.normalizeAsyncImportNames(ar, linked_core);
     var core_owned = try adapter.core_imports.extract(gpa, core_wasm);
     defer core_owned.deinit();
     const core_iface = &core_owned.interface;

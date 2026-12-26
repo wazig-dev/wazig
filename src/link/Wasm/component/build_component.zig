@@ -4216,6 +4216,103 @@ fn stripComponentTypeSections(alloc: std.mem.Allocator, core_bytes: []const u8) 
     return try out.toOwnedSlice(alloc);
 }
 
+const AsyncFuncIntrinsic = struct {
+    family: []const u8,
+    op: []const u8,
+    func: []const u8,
+    index: []const u8,
+};
+
+/// Parses `[stream-<op>-<index>]<func>` and `[future-<op>-<index>]<func>`, with an optional `[async-lower]` prefix.
+fn parseAsyncFuncIntrinsic(field: []const u8) ?AsyncFuncIntrinsic {
+    const lowered = std.mem.cutPrefix(u8, field, "[async-lower]");
+    const rest = std.mem.cutPrefix(u8, lowered orelse field, "[") orelse return null;
+    const name, const func = std.mem.cutScalar(u8, rest, ']') orelse return null;
+    const op_name, const index = std.mem.cutScalarLast(u8, name, '-') orelse return null;
+    if (func.len == 0 or index.len == 0) return null;
+    for (index) |c| if (!std.ascii.isDigit(c)) return null;
+    const family, const op = std.mem.cutScalar(u8, op_name, '-') orelse return null;
+    if (!std.mem.eql(u8, family, "stream") and !std.mem.eql(u8, family, "future")) return null;
+
+    const sync_ops = [_][]const u8{ "new", "read", "write", "cancel-read", "cancel-write", "drop-readable", "drop-writable" };
+    const async_ops = [_][]const u8{ "read-async", "write-async", "cancel-read-async", "cancel-write-async" };
+    for (if (lowered == null) &sync_ops else &async_ops) |candidate| {
+        const matches = if (lowered == null)
+            std.mem.eql(u8, candidate, op)
+        else
+            std.mem.eql(u8, candidate[0 .. candidate.len - "-async".len], op);
+        if (matches) return .{ .family = family, .op = candidate, .func = func, .index = index };
+    }
+    return null;
+}
+
+/// wit-bindgen and wit-component import the stream and future intrinsics of a function from the
+/// module of its interface, such as `[async-lower][stream-read-0][static]request.new`. This renames
+/// them to `[stream]<interface>#[static]request.new#0` and `read-async`, which the rest of this file
+/// uses. Returns `core_bytes` if there are none.
+pub fn normalizeAsyncImportNames(arena: std.mem.Allocator, core_bytes: []const u8) ![]const u8 {
+    if (core_bytes.len < 8) return error.InvalidCoreModule;
+
+    var i: usize = 8;
+    while (i < core_bytes.len) {
+        const section_start = i;
+        const id = core_bytes[i];
+        i += 1;
+        const sz = try readU32Leb(core_bytes, i);
+        i += sz.bytes_read;
+        if (i + sz.value > core_bytes.len) return error.InvalidCoreModule;
+        const body = core_bytes[i .. i + sz.value];
+        i += sz.value;
+        if (id != 2) continue;
+
+        var renamed = false;
+        var is_memory64 = false;
+        var section: std.ArrayList(u8) = .empty;
+        const n = try readU32Leb(body, 0);
+        try section.appendSlice(arena, body[0..n.bytes_read]);
+        var p: usize = n.bytes_read;
+        for (0..n.value) |_| {
+            var names: [2][]const u8 = undefined;
+            for (&names) |*name| {
+                const len = try readU32Leb(body, p);
+                p += len.bytes_read;
+                if (p + len.value > body.len) return error.InvalidCoreModule;
+                name.* = body[p..][0..len.value];
+                p += len.value;
+            }
+            const desc_start = p;
+            p = try skipImportDesc(body, p, &is_memory64);
+
+            if (std.mem.indexOfScalar(u8, names[0], '/') != null and names[0][0] != '[') {
+                if (parseAsyncFuncIntrinsic(names[1])) |intrinsic| {
+                    renamed = true;
+                    names = .{
+                        try std.fmt.allocPrint(arena, "[{s}]{s}#{s}#{s}", .{
+                            intrinsic.family, names[0], intrinsic.func, intrinsic.index,
+                        }),
+                        intrinsic.op,
+                    };
+                }
+            }
+            for (names) |name| {
+                try writeU32Leb(arena, &section, @intCast(name.len));
+                try section.appendSlice(arena, name);
+            }
+            try section.appendSlice(arena, body[desc_start..p]);
+        }
+        if (!renamed) return core_bytes;
+
+        var out: std.ArrayList(u8) = .empty;
+        try out.appendSlice(arena, core_bytes[0..section_start]);
+        try out.append(arena, id);
+        try writeU32Leb(arena, &out, @intCast(section.items.len));
+        try out.appendSlice(arena, section.items);
+        try out.appendSlice(arena, core_bytes[i..]);
+        return out.items;
+    }
+    return core_bytes;
+}
+
 const LebRead = struct { value: u32, bytes_read: usize };
 
 /// Discover the `memory` and `cabi_realloc` exports of a stripped
@@ -4249,6 +4346,50 @@ fn skipLeb(buf: []const u8, start: usize) !usize {
         if ((buf[i] & 0x80) == 0) return i + 1;
     }
     return error.LebTruncated;
+}
+
+/// Returns the position after the import descriptor at `start`. Sets `is_memory64` for a memory with 64-bit addressing.
+fn skipImportDesc(body: []const u8, start: usize, is_memory64: *bool) !usize {
+    var p = start;
+    if (p >= body.len) return error.InvalidCoreModule;
+    const kind = body[p];
+    p += 1;
+    switch (kind) {
+        0 => p = try skipLeb(body, p),
+        1 => {
+            if (p >= body.len) return error.InvalidCoreModule;
+            const et = body[p];
+            p += 1;
+            if (et == 0x63 or et == 0x64) p = try skipLeb(body, p);
+            const flags = try readU32Leb(body, p);
+            p += flags.bytes_read;
+            p = try skipLeb(body, p);
+            if ((flags.value & 0x01) != 0) p = try skipLeb(body, p);
+        },
+        2 => {
+            const flags = try readU32Leb(body, p);
+            p += flags.bytes_read;
+            if ((flags.value & 0x04) != 0) is_memory64.* = true;
+            p = try skipLeb(body, p);
+            if ((flags.value & 0x01) != 0) p = try skipLeb(body, p);
+            if ((flags.value & 0x08) != 0) p = try skipLeb(body, p);
+        },
+        3 => {
+            if (p >= body.len) return error.InvalidCoreModule;
+            const vt = body[p];
+            p += 1;
+            if (vt == 0x63 or vt == 0x64) p = try skipLeb(body, p);
+            if (p >= body.len) return error.InvalidCoreModule;
+            p += 1;
+        },
+        4 => {
+            if (p >= body.len) return error.InvalidCoreModule;
+            p += 1;
+            p = try skipLeb(body, p);
+        },
+        else => return error.InvalidCoreModule,
+    }
+    return p;
 }
 
 fn probeCoreExports(core_bytes: []const u8) !CoreExports {
@@ -4286,44 +4427,7 @@ fn probeCoreExports(core_bytes: []const u8) !CoreExports {
                     p += fl.bytes_read;
                     if (p + fl.value > body.len) return error.InvalidCoreModule;
                     p += fl.value;
-                    if (p >= body.len) return error.InvalidCoreModule;
-                    const kind = body[p];
-                    p += 1;
-                    switch (kind) {
-                        0 => p = try skipLeb(body, p),
-                        1 => {
-                            if (p >= body.len) return error.InvalidCoreModule;
-                            const et = body[p];
-                            p += 1;
-                            if (et == 0x63 or et == 0x64) p = try skipLeb(body, p);
-                            const flags = try readU32Leb(body, p);
-                            p += flags.bytes_read;
-                            p = try skipLeb(body, p);
-                            if ((flags.value & 0x01) != 0) p = try skipLeb(body, p);
-                        },
-                        2 => {
-                            const flags = try readU32Leb(body, p);
-                            p += flags.bytes_read;
-                            if ((flags.value & 0x04) != 0) is_memory64 = true;
-                            p = try skipLeb(body, p);
-                            if ((flags.value & 0x01) != 0) p = try skipLeb(body, p);
-                            if ((flags.value & 0x08) != 0) p = try skipLeb(body, p);
-                        },
-                        3 => {
-                            if (p >= body.len) return error.InvalidCoreModule;
-                            const vt = body[p];
-                            p += 1;
-                            if (vt == 0x63 or vt == 0x64) p = try skipLeb(body, p);
-                            if (p >= body.len) return error.InvalidCoreModule;
-                            p += 1;
-                        },
-                        4 => {
-                            if (p >= body.len) return error.InvalidCoreModule;
-                            p += 1;
-                            p = try skipLeb(body, p);
-                        },
-                        else => return error.InvalidCoreModule,
-                    }
+                    p = try skipImportDesc(body, p, &is_memory64);
                 }
             },
             5 => {
@@ -5895,6 +5999,41 @@ fn buildCoreWithFuncImport(
         try writeSection(&out, alloc, 0x02, b.items);
     }
     return out.toOwnedSlice(alloc);
+}
+
+test "normalizeAsyncImportNames: stream and future intrinsics as named by wit-bindgen" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const iface = "wasi:http/types@0.3.0";
+    const renamed_module = "wasi:http/types@0.3.0#[static]request.new#";
+    const cases = [_]struct { module: []const u8 = iface, field: []const u8, expected: [2][]const u8 }{
+        .{ .field = "[stream-new-0][static]request.new", .expected = .{ "[stream]" ++ renamed_module ++ "0", "new" } },
+        .{ .field = "[async-lower][stream-write-0][static]request.new", .expected = .{ "[stream]" ++ renamed_module ++ "0", "write-async" } },
+        .{ .field = "[stream-cancel-write-0][static]request.new", .expected = .{ "[stream]" ++ renamed_module ++ "0", "cancel-write" } },
+        .{ .field = "[future-read-12][static]request.new", .expected = .{ "[future]" ++ renamed_module ++ "12", "read" } },
+        .{ .field = "[future-drop-writable-1][static]request.new", .expected = .{ "[future]" ++ renamed_module ++ "1", "drop-writable" } },
+        .{ .field = "[async-lower][future-cancel-read-1][static]request.new", .expected = .{ "[future]" ++ renamed_module ++ "1", "cancel-read-async" } },
+        // Not stream or future intrinsics.
+        .{ .field = "[static]request.new", .expected = .{ iface, "[static]request.new" } },
+        .{ .field = "[async-lower][future-new-1][static]request.new", .expected = .{ iface, "[async-lower][future-new-1][static]request.new" } },
+        .{ .field = "[resource-drop]request", .expected = .{ iface, "[resource-drop]request" } },
+        .{ .module = "$root", .field = "[future-new-unit]", .expected = .{ "$root", "[future-new-unit]" } },
+        .{ .module = "[stream]stream<u8>", .field = "read-async", .expected = .{ "[stream]stream<u8>", "read-async" } },
+    };
+    for (cases) |case| {
+        const core = try buildCoreWithFuncImport(arena, case.module, case.field, &.{.i32});
+        const normalized = try normalizeAsyncImportNames(arena, core);
+        const is_renamed = !std.mem.eql(u8, case.field, case.expected[1]);
+        try testing.expectEqual(is_renamed, normalized.ptr != core.ptr);
+        var extracted = try core_imports.extract(testing.allocator, normalized);
+        defer extracted.deinit();
+        const import = extracted.interface.imports[0];
+        try testing.expectEqualStrings(case.expected[0], import.module_name);
+        try testing.expectEqualStrings(case.expected[1], import.field_name);
+        try testing.expectEqualSlices(wabt.types.ValType, &.{.i32}, import.sig.?.params);
+    }
 }
 
 test "validateGuestImportSigs: all-i32 error-code import is rejected (#244)" {
