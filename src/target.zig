@@ -53,10 +53,14 @@ pub fn libCxxNeedsLibUnwind(target: *const std.Target) bool {
         .tvos,
         .visionos,
         .freestanding,
+        => false,
+
+        // libunwind only provides the Wasm landing pad support needed by C++ exceptions, which
+        // requires the exception_handling feature.
         .wasi,
         .wasip2,
-        .wasip3, // Wasm/WASI currently doesn't offer support for libunwind, so don't link it.
-        => false,
+        .wasip3,
+        => target.cpu.has(.wasm, .exception_handling),
 
         .windows => target.abi.isGnu(),
         else => true,

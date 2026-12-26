@@ -52,7 +52,7 @@ wazig env
 
 On macOS, do not pass `-fno-llvm` for native programs: macOS refuses to load the result.
 
-C++ exceptions do not work on WASI, as in Zig. Pass `-cflags -fno-exceptions --` before C++ source files, or the link fails with an undefined `__cxa_allocate_exception` symbol.
+C++ exceptions work on WASI when the target enables the `exception_handling` CPU feature, for example `-mcpu=generic+exception_handling` with `-fwasm-exceptions`. libc++, libc++abi, and libunwind are then built with exceptions, using the standard (exnref) encoding that Wasmtime runs. Without that feature, C++ exceptions do not work: pass `-cflags -fno-exceptions --` before C++ source files, or the link fails with an undefined `__cxa_allocate_exception` symbol.
 
 ## `wazigb`
 

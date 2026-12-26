@@ -24,6 +24,9 @@
         .mix_c_files = .{
             .path = "mix_c_files",
         },
+        .wasm_cxx_exceptions = .{
+            .path = "wasm_cxx_exceptions",
+        },
         .global_linkage = .{
             .path = "global_linkage",
         },

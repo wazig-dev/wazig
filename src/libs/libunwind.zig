@@ -86,15 +86,19 @@ pub fn buildStaticLib(comp: *Compilation, prog_node: std.Progress.Node) BuildErr
     };
 
     const root_name = "unwind";
-    var c_source_files: [unwind_src_list.len]Compilation.CSourceFile = undefined;
-    for (unwind_src_list, 0..) |unwind_src, i| {
+    const is_wasm = target.cpu.arch.isWasm();
+    // Wasm only needs the landing pad support used by Wasm exception handling.
+    const src_list: []const []const u8 = if (is_wasm) &wasm_unwind_src_list else &unwind_src_list;
+    var c_source_files_buf: [unwind_src_list.len]Compilation.CSourceFile = undefined;
+    const c_source_files = c_source_files_buf[0..src_list.len];
+    for (src_list, 0..) |unwind_src, i| {
         var cflags = std.array_list.Managed([]const u8).init(arena);
 
         switch (Compilation.classifyFileExt(unwind_src)) {
             .c => {
                 try cflags.appendSlice(&.{
                     "-std=c99",
-                    "-fexceptions",
+                    if (is_wasm) "-fwasm-exceptions" else "-fexceptions",
                 });
             },
             .cpp => {
@@ -151,7 +155,7 @@ pub fn buildStaticLib(comp: *Compilation, prog_node: std.Progress.Node) BuildErr
         .emit_bin = .yes_cache,
         .function_sections = true,
         .data_sections = true,
-        .c_source_files = &c_source_files,
+        .c_source_files = c_source_files,
         .verbose_cc = comp.verbose_cc,
         .verbose_link = comp.verbose_link,
         .verbose_air = comp.verbose_air,
@@ -183,6 +187,10 @@ pub fn buildStaticLib(comp: *Compilation, prog_node: std.Progress.Node) BuildErr
     assert(comp.libunwind_static_lib == null);
     comp.libunwind_static_lib = crt_file;
 }
+
+const wasm_unwind_src_list = [_][]const u8{
+    "libunwind" ++ path.sep_str ++ "src" ++ path.sep_str ++ "Unwind-wasm.c",
+};
 
 const unwind_src_list = [_][]const u8{
     "libunwind" ++ path.sep_str ++ "src" ++ path.sep_str ++ "libunwind.cpp",

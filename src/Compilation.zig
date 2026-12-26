@@ -6804,6 +6804,13 @@ pub fn addCCArgs(
         });
     }
 
+    if (target.cpu.arch.isWasm() and target.cpu.has(.wasm, .exception_handling)) {
+        // Use the standardized exnref encoding (try_table/throw_ref) instead of the legacy
+        // try/catch encoding, so that C/C++ code and the bundled libunwind/libc++abi agree, and
+        // match current runtimes. A later user-supplied `-mllvm -wasm-use-legacy-eh=true` wins.
+        try argv.appendSlice(&.{ "-mllvm", "-wasm-use-legacy-eh=false" });
+    }
+
     if (target_util.llvmMachineAbi(target)) |mabi| {
         // Clang's integrated Arm assembler doesn't support `-mabi` yet...
         // Clang's FreeBSD driver doesn't support `-mabi` on PPC64 (ELFv2 is used anyway).

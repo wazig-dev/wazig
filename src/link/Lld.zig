@@ -1932,6 +1932,9 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
         if (is_exe_or_dyn_lib) {
             if (comp.libcxxabi_static_lib) |lib| try argv.append(try lib.full_object_path.toString(arena));
             if (comp.libcxx_static_lib) |lib| try argv.append(try lib.full_object_path.toString(arena));
+            if (comp.config.link_libunwind) {
+                if (comp.libunwind_static_lib) |lib| try argv.append(try lib.full_object_path.toString(arena));
+            }
             if (comp.zigc_static_lib) |zigc| try argv.append(try zigc.full_object_path.toString(arena));
         }
 
