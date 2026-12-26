@@ -1,0 +1,54 @@
+const std = @import("std");
+
+/// Enough for the names not to fit in one `readdir` buffer.
+const file_count = 200;
+
+pub fn build(b: *std.Build) void {
+    const optimize = b.standardOptimizeOption(.{});
+
+    const link_step = b.step("link", "Link C code that uses WASI libc");
+    const run_step = b.step("run", "Run the executables in Wasmtime");
+    b.default_step = link_step;
+
+    const files = b.addWriteFiles();
+    for (0..file_count) |i| {
+        _ = files.add(b.fmt("file-with-a-long-name-{d}.txt", .{i}), "hello");
+    }
+
+    const preview2_object = b.addObject(.{
+        .name = "errno_p2",
+        .root_module = b.createModule(.{
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasip2 }),
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    preview2_object.root_module.addCSourceFile(.{ .file = b.path("errno_p2.c") });
+
+    for ([_]std.Target.Os.Tag{ .wasip2, .wasip3 }) |os_tag| {
+        const exe = b.addExecutable(.{
+            .name = b.fmt("libc-{t}", .{os_tag}),
+            .root_module = b.createModule(.{
+                .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = os_tag }),
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        });
+        exe.root_module.addCSourceFile(.{
+            .file = b.path("main.c"),
+            .flags = &.{b.fmt("-DFILE_COUNT={d}", .{file_count})},
+        });
+        exe.root_module.addObject(preview2_object);
+        link_step.dependOn(&exe.step);
+
+        // Running Preview 3 components needs Wasmtime's component-model async flags, which the
+        // generic `-fwasmtime` runner doesn't pass; link-only coverage for that target.
+        if (os_tag == .wasip3) continue;
+
+        const run = b.addRunArtifact(exe);
+        run.setPreopen("/files", files.getDirectory());
+        run.addArgs(&.{ "one", "two words" });
+        run.expectStdOutEqual("ok\n");
+        run_step.dependOn(&run.step);
+    }
+}

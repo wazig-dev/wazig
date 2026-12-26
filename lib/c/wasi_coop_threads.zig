@@ -985,8 +985,13 @@ fn pthread_self() callconv(.c) *Pthread {
     return current_thread_fn();
 }
 
+/// The variable that code compiled for Preview 2 accesses directly, see `__errno.h`. The main thread
+/// keeps its value here so that Preview 2 objects can be linked into a Preview 3 program.
+const errno_variable = @extern(*c_int, .{ .name = "errno" });
+
 fn __errno_location() callconv(.c) *c_int {
-    return &current_thread_fn().errno_val;
+    const td = current_thread_fn();
+    return if (td.tid == MAIN_THREAD_TID) errno_variable else &td.errno_val;
 }
 
 fn __init_tp(p: ?*anyopaque) callconv(.c) c_int {

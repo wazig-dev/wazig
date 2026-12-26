@@ -443,6 +443,15 @@ fn wasiArgsGet(argv: [*][*:0]u8, argv_buf: [*]u8) callconv(.c) u16 {
 fn wasiArgsSizesGet(argc: *usize, argv_buf_size: *usize) callconv(.c) u16 {
     return @backingInt(wasi.args_sizes_get(argc, argv_buf_size));
 }
+/// Declared by wasi-libc in `wasi/wasip2.h` and `wasi/wasip3.h`. `ret` points to a list of strings, which
+/// the caller releases with `free`.
+fn environmentGetArguments(ret: *anyopaque) callconv(.c) void {
+    switch (builtin.os.tag) {
+        .wasip2 => wasi.p2.@"get-arguments"(ret),
+        .wasip3 => wasi.p3.@"get-arguments"(ret),
+        else => comptime unreachable,
+    }
+}
 fn wasiEnvironGet(environ_p: [*][*:0]u8, environ_buf: [*]u8) callconv(.c) u16 {
     return @backingInt(wasi.environ_get(environ_p, environ_buf));
 }
@@ -2138,6 +2147,9 @@ comptime {
         symbol(&arc4randomUniformImpl, "arc4random_uniform");
 
         // __wasilibc_real.c wrappers
+        if (builtin.os.tag == .wasip2 or builtin.os.tag == .wasip3) {
+            symbol(&environmentGetArguments, "environment_get_arguments");
+        }
         symbol(&wasiArgsGet, "__wasi_args_get");
         symbol(&wasiArgsSizesGet, "__wasi_args_sizes_get");
         symbol(&wasiEnvironGet, "__wasi_environ_get");

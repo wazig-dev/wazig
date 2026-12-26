@@ -1867,7 +1867,10 @@ fn freeGuestSlice(ptr: [*]u8, len: usize) void {
 }
 
 fn freeGuestSliceAligned(ptr: [*]u8, len: usize, alignment: std.mem.Alignment) void {
-    if (comptime builtin.cpu.arch.isWasm() and (builtin.single_threaded or builtin.os.tag == .wasip3)) {
+    // With libc, `cabi_realloc` allocates from the libc heap.
+    if (comptime builtin.link_libc) {
+        if (len > 0) std.c.free(ptr);
+    } else if (comptime builtin.cpu.arch.isWasm() and (builtin.single_threaded or builtin.os.tag == .wasip3)) {
         if (len > 0) {
             std.heap.wasm_allocator.rawFree(ptr[0..len], alignment, @returnAddress());
         }

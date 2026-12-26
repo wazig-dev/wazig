@@ -367,7 +367,11 @@ fn decodeFstTimestamps(
 }
 
 fn freeGuestSlice(ptr: [*]u8, len: usize) void {
-    if (len > 0) {
+    if (len == 0) return;
+    // With libc, `cabi_realloc` allocates from the libc heap.
+    if (builtin.link_libc) {
+        std.c.free(ptr);
+    } else {
         std.heap.wasm_allocator.free(ptr[0..len]);
     }
 }
