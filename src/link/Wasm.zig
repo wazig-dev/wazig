@@ -3618,6 +3618,10 @@ pub fn createEmpty(
     const target = &comp.root_mod.resolved_target.result;
     assert(target.ofmt == .wasm);
 
+    if (options.table_base != null) {
+        return comp.link_diags.fail("--table-base is only supported when linking with LLD", .{});
+    }
+
     const output_mode = comp.config.output_mode;
     const is_relocatable = output_mode == .Obj or (output_mode == .Lib and comp.config.link_mode == .static);
     const wasi_exec_model = comp.config.wasi_exec_model;

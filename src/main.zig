@@ -997,6 +997,8 @@ fn buildOutputType(
     var linker_initial_memory: ?u64 = null;
     var linker_max_memory: ?u64 = null;
     var linker_global_base: ?u64 = null;
+    var linker_table_base: ?u64 = null;
+    var linker_error_limit: ?u64 = null;
     var linker_print_gc_sections: bool = false;
     var linker_print_icf_sections: bool = false;
     var linker_print_map: bool = false;
@@ -1819,6 +1821,8 @@ fn buildOutputType(
                         create_module.opts.shared_memory = true;
                     } else if (prefixedIntArg(arg, "--global-base=")) |int| {
                         linker_global_base = int;
+                    } else if (prefixedIntArg(arg, "--table-base=")) |int| {
+                        linker_table_base = int;
                     } else if (mem.cutPrefix(u8, arg, "--export=")) |rest| {
                         try linker_export_symbol_names.append(arena, rest);
                     } else if (mem.eql(u8, arg, "-Bsymbolic")) {
@@ -2807,12 +2811,12 @@ fn buildOutputType(
                     entry = .disabled;
                 } else if (mem.eql(u8, arg, "--initial-memory")) {
                     const next_arg = linker_args_it.nextOrFatal();
-                    linker_initial_memory = std.fmt.parseUnsigned(u32, next_arg, 10) catch |err| {
+                    linker_initial_memory = std.fmt.parseUnsigned(u64, next_arg, 10) catch |err| {
                         fatal("unable to parse initial memory size {q}: {t}", .{ next_arg, err });
                     };
                 } else if (mem.eql(u8, arg, "--max-memory")) {
                     const next_arg = linker_args_it.nextOrFatal();
-                    linker_max_memory = std.fmt.parseUnsigned(u32, next_arg, 10) catch |err| {
+                    linker_max_memory = std.fmt.parseUnsigned(u64, next_arg, 10) catch |err| {
                         fatal("unable to parse max memory size {q}: {t}", .{ next_arg, err });
                     };
                 } else if (mem.eql(u8, arg, "--shared-memory")) {
@@ -2822,6 +2826,24 @@ fn buildOutputType(
                     linker_global_base = std.fmt.parseUnsigned(u32, next_arg, 10) catch |err| {
                         fatal("unable to parse global base {q}: {t}", .{ next_arg, err });
                     };
+                } else if (mem.eql(u8, arg, "--table-base")) {
+                    const next_arg = linker_args_it.nextOrFatal();
+                    linker_table_base = std.fmt.parseUnsigned(u32, next_arg, 10) catch |err| {
+                        fatal("unable to parse table base {q}: {t}", .{ next_arg, err });
+                    };
+                } else if (mem.eql(u8, arg, "--error-limit")) {
+                    const next_arg = linker_args_it.nextOrFatal();
+                    linker_error_limit = std.fmt.parseUnsigned(u64, next_arg, 10) catch |err| {
+                        fatal("unable to parse error limit {q}: {t}", .{ next_arg, err });
+                    };
+                } else if (mem.eql(u8, arg, "--component-type")) {
+                    // wasm-component-ld compatibility. Unlike wasm-component-ld, the WIT
+                    // world is not merged with the libc world, so it must describe every
+                    // import and export of the component (a world named `command` is
+                    // preferred for commands).
+                    const next_arg = linker_args_it.nextOrFatal();
+                    if (wit_path) |prev| fatal("only one --component-type is supported; found {q} and {q}", .{ prev, next_arg });
+                    wit_path = next_arg;
                 } else if (mem.eql(u8, arg, "--export")) {
                     try linker_export_symbol_names.append(arena, linker_args_it.nextOrFatal());
                 } else if (mem.eql(u8, arg, "-exported_symbols_list")) {
@@ -3757,6 +3779,8 @@ fn buildOutputType(
         .linker_fatal_warnings = linker_fatal_warnings,
         .llvm_opt_bisect_limit = llvm_opt_bisect_limit,
         .linker_global_base = linker_global_base,
+        .linker_table_base = linker_table_base,
+        .linker_error_limit = linker_error_limit,
         .linker_export_symbol_names = linker_export_symbol_names.items,
         .linker_z_nocopyreloc = linker_z_nocopyreloc,
         .linker_z_nodelete = linker_z_nodelete,

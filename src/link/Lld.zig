@@ -178,6 +178,10 @@ const Wasm = struct {
     max_memory: ?u64,
     /// When defined, sets the start of the data section.
     global_base: ?u64,
+    /// When defined, sets the first function table index.
+    table_base: ?u64,
+    /// Maximum number of errors to report; 0 means no limit.
+    error_limit: ?u64,
     /// Set of *global* symbol names to export to the host environment.
     export_symbol_names: []const []const u8,
     /// When true, will allow undefined symbols
@@ -212,6 +216,8 @@ const Wasm = struct {
             .initial_memory = options.initial_memory,
             .max_memory = options.max_memory,
             .global_base = options.global_base,
+            .table_base = options.table_base,
+            .error_limit = options.error_limit,
             .export_symbol_names = options.export_symbol_names,
             .import_symbols = options.import_symbols,
             .wit_path = options.wit_path,
@@ -1807,6 +1813,14 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
             //
             // The user can overwrite this behavior by setting the global-base
             try argv.append("--stack-first");
+        }
+
+        if (wasm.table_base) |table_base| {
+            try argv.append(try arena.print("--table-base={d}", .{table_base}));
+        }
+
+        if (wasm.error_limit) |error_limit| {
+            try argv.append(try arena.print("--error-limit={d}", .{error_limit}));
         }
 
         // Users are allowed to specify which symbols they want to export to the wasm host.

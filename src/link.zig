@@ -451,6 +451,10 @@ pub const File = struct {
         object_host_name: ?[]const u8,
         export_symbol_names: []const []const u8,
         global_base: ?u64,
+        /// Wasm: when defined, sets the first function table index (LLD only).
+        table_base: ?u64 = null,
+        /// Wasm: maximum number of errors LLD reports; 0 means no limit (LLD only).
+        error_limit: ?u64 = null,
         build_id: std.zig.BuildId,
         hash_style: Lld.Elf.HashStyle,
         sort_section: ?Lld.Elf.SortSection,

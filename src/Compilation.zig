@@ -1528,6 +1528,8 @@ pub const CreateOptions = struct {
     linker_initial_memory: ?u64 = null,
     linker_max_memory: ?u64 = null,
     linker_global_base: ?u64 = null,
+    linker_table_base: ?u64 = null,
+    linker_error_limit: ?u64 = null,
     linker_export_symbol_names: []const []const u8 = &.{},
     linker_print_gc_sections: bool = false,
     linker_print_icf_sections: bool = false,
@@ -2232,6 +2234,8 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .initial_memory = options.linker_initial_memory,
             .max_memory = options.linker_max_memory,
             .global_base = options.linker_global_base,
+            .table_base = options.linker_table_base,
+            .error_limit = options.linker_error_limit,
             .export_symbol_names = options.linker_export_symbol_names,
             .print_gc_sections = options.linker_print_gc_sections,
             .print_icf_sections = options.linker_print_icf_sections,
@@ -3584,6 +3588,8 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
     man.hash.addOptional(opts.initial_memory);
     man.hash.addOptional(opts.max_memory);
     man.hash.addOptional(opts.global_base);
+    man.hash.addOptional(opts.table_base);
+    man.hash.addOptional(opts.error_limit);
     man.hash.addListOfBytes(opts.export_symbol_names);
     man.hash.add(opts.import_symbols);
     man.hash.add(opts.import_table);
