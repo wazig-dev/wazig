@@ -158,14 +158,23 @@ pub fn log(
     std.log.defaultLog(level, scope, format, args);
 }
 
+/// This is for finding bugs in the compiler. It is slow, because it never reuses freed memory.
 const use_safe_allocator = build_options.debug_gpa or
     (!native_os.isWasi() and !builtin.link_libc and switch (builtin.mode) {
-        .debug, .safe => true,
-        .fast, .small => builtin.single_threaded,
+        .debug => true,
+        .safe, .fast, .small => builtin.single_threaded,
     });
 
-var safe_allocator: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{
-    .stack_trace_frames = build_options.mem_leak_frames,
+var safe_allocator: std.heap.SafeAllocator = .init(std.heap.page_allocator, options: {
+    var options: std.heap.SafeAllocator.Options = .{
+        .stack_trace_frames = build_options.mem_leak_frames,
+    };
+    if (native_os == .linux) {
+        // Linux allows 65530 memory mappings by default, and smaller ones can exceed that.
+        options.bucket_size_log2 = @max(options.bucket_size_log2, 17);
+        options.block_size_log2 = @max(options.block_size_log2, 17);
+    }
+    break :options options;
 });
 
 pub fn main(init: std.process.Init.Minimal) anyerror!void {
