@@ -397,18 +397,17 @@ pub fn generateSymbol(
             int_val.writeTwosComplement(try w.writableSlice(abi_size), endian);
         },
         .err => |err| {
-            const int = try pt.getErrorValue(err.name);
-            try w.writeInt(u16, @intCast(int), endian);
+            try writeErrorValue(zcu, w, try pt.getErrorValue(err.name), endian);
         },
         .error_union => |error_union| {
             const payload_ty = ty.errorUnionPayload(zcu);
-            const err_val: u16 = switch (error_union.val) {
-                .err_name => |err_name| @intCast(try pt.getErrorValue(err_name)),
+            const err_val: Zcu.ErrorInt = switch (error_union.val) {
+                .err_name => |err_name| try pt.getErrorValue(err_name),
                 .payload => 0,
             };
 
             if (!payload_ty.hasRuntimeBits(zcu)) {
-                try w.writeInt(u16, err_val, endian);
+                try writeErrorValue(zcu, w, err_val, endian);
                 return;
             }
 
@@ -418,7 +417,7 @@ pub fn generateSymbol(
 
             // error value first when its type is larger than the error union's payload
             if (error_align.order(payload_align) == .gt) {
-                try w.writeInt(u16, err_val, endian);
+                try writeErrorValue(zcu, w, err_val, endian);
             }
 
             // emit payload part of the error union
@@ -440,7 +439,7 @@ pub fn generateSymbol(
             // Payload size is larger than error set, so emit our error set last
             if (error_align.compare(.lte, payload_align)) {
                 const begin = w.end;
-                try w.writeInt(u16, err_val, endian);
+                try writeErrorValue(zcu, w, err_val, endian);
                 const unpadded_end = w.end - begin;
                 const padded_end = abi_align.forward(unpadded_end);
                 const padding: usize = @intCast(padded_end - unpadded_end);
@@ -1048,6 +1047,16 @@ pub fn lowerValue(pt: Zcu.PerThread, val: Value, target: *const std.Target) Allo
         .val = val.toIntern(),
         .orig_ty = (try pt.singleConstPtrType(ty)).toIntern(),
     } };
+}
+
+/// The size of an error depends on `--error-limit`.
+fn writeErrorValue(zcu: *const Zcu, w: *std.Io.Writer, value: Zcu.ErrorInt, endian: std.lang.Endian) std.Io.Writer.Error!void {
+    switch (Type.anyerror.abiSize(zcu)) {
+        1 => try w.writeInt(u8, @intCast(value), endian),
+        2 => try w.writeInt(u16, @intCast(value), endian),
+        4 => try w.writeInt(u32, value, endian),
+        else => unreachable,
+    }
 }
 
 pub fn errUnionPayloadOffset(payload_ty: Type, zcu: *Zcu) u64 {

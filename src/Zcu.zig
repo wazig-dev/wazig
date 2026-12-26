@@ -4098,13 +4098,28 @@ fn clearReferences(zcu: *Zcu) void {
 pub fn errorSetBits(zcu: *const Zcu) u16 {
     const target = zcu.getTarget();
 
-    if (zcu.error_limit == 0) return 0;
     if (target.cpu.arch.isSpirV()) {
         // As expected by https://github.com/Snektron/zig-spirv-test-executor
         if (zcu.comp.config.is_test) return 32;
     }
 
-    return @as(u16, std.math.log2_int(ErrorInt, zcu.error_limit)) + 1;
+    // An error always has runtime bits, even with a limit of 0.
+    return @as(u16, std.math.log2_int(ErrorInt, @max(zcu.error_limit, 1))) + 1;
+}
+
+/// Changes the value of an error above `--error-limit`, which might not fit in `errorSetBits`. The
+/// program doesn't compile in that case, see `exceededErrorLimit`, so any value that fits will do.
+pub fn limitErrorInt(zcu: *const Zcu, value: ErrorInt) ErrorInt {
+    return @min(value, zcu.error_limit);
+}
+
+/// Returns the number of errors if there are more than `--error-limit` allows, which is a compile
+/// error. The value of an error might not fit in `errorSetBits` then, so there must be no codegen.
+///
+/// Not thread-safe, may only be called from the main thread.
+pub fn exceededErrorLimit(zcu: *const Zcu) ?usize {
+    const error_count = zcu.intern_pool.global_error_set.getNamesFromMainThread().len;
+    return if (error_count > zcu.error_limit) error_count else null;
 }
 
 pub fn errNote(

@@ -7709,10 +7709,7 @@ fn zirIntFromError(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstD
             return pt.undefRef(err_int_ty);
         }
         const err_name = ip.indexToKey(val.toIntern()).err.name;
-        return Air.internedToRef((try pt.intValue(
-            err_int_ty,
-            try pt.getErrorValue(err_name),
-        )).toIntern());
+        return pt.intRef(err_int_ty, zcu.limitErrorInt(try pt.getErrorValue(err_name)));
     }
 
     const op_ty = sema.typeOf(uncasted_operand);
@@ -7722,7 +7719,7 @@ fn zirIntFromError(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstD
             const names = ip.indexToKey(err_set_ty_index).error_set_type.names;
             switch (names.len) {
                 0 => return Air.internedToRef((try pt.intValue(err_int_ty, 0)).toIntern()),
-                1 => return pt.intRef(err_int_ty, ip.getErrorValueIfExists(names.get(ip)[0]).?),
+                1 => return pt.intRef(err_int_ty, zcu.limitErrorInt(ip.getErrorValueIfExists(names.get(ip)[0]).?)),
                 else => {},
             }
         },

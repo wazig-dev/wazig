@@ -7196,10 +7196,7 @@ fn load(
     const llvm_value_ty = try o.lowerType(load_ty, .as_value);
 
     if (llvm_access_ty != llvm_value_ty) {
-        const signedness: std.lang.Signedness = switch (load_ty.toIntern()) {
-            .bool_type => .unsigned,
-            else => load_ty.intInfo(zcu).signedness,
-        };
+        const signedness = paddedIntSignedness(load_ty, zcu);
         // `load_ty` is an integer type with padding bits. In theory, we shouldn't need any special
         // handling for these, as LLVM's documented semantics are a valid implementation of Zig's
         // semantics. However:
@@ -7227,6 +7224,16 @@ fn load(
 
     // `load_ty` is a simple by-val type which requires no special handling.
     return fg.wip.load(access_kind, llvm_value_ty, ptr, llvm_ptr_align, "");
+}
+
+/// The signedness of a by-val type that is stored as an integer with padding bits.
+fn paddedIntSignedness(ty: Type, zcu: *const Zcu) std.lang.Signedness {
+    return switch (ty.zigTypeTag(zcu)) {
+        .bool => .unsigned,
+        // These are only by-val as an error. An error has padding bits with some values of `--error-limit`.
+        .error_set, .error_union, .optional => .unsigned,
+        else => ty.intInfo(zcu).signedness,
+    };
 }
 
 /// Non-atomic, non-bitpacked store of `elem` to pointer `ptr`.
@@ -7273,10 +7280,7 @@ fn store(
     const llvm_value_ty = try o.lowerType(elem_ty, .as_value);
 
     if (llvm_access_ty != llvm_value_ty) {
-        const signedness: std.lang.Signedness = switch (elem_ty.toIntern()) {
-            .bool_type => .unsigned,
-            else => elem_ty.intInfo(zcu).signedness,
-        };
+        const signedness = paddedIntSignedness(elem_ty, zcu);
         // `elem_ty` is an integer type with padding bits, so we need to handle it specially---see
         // the corresponding comment in `FuncGen.load` for more details.
         const extended = try fg.wip.cast(switch (signedness) {

@@ -7944,7 +7944,7 @@ fn emitBytePatternForLeaf(cg: *CodeGen, ty: Type, byte_val: u8) InnerError!WValu
     const pattern64: u64 = @as(u64, byte_val) * 0x0101010101010101;
     switch (ty.zigTypeTag(zcu)) {
         .bool => return .{ .imm32 = byte_val & 1 },
-        .error_set => return .{ .imm32 = pattern32 & 0xffff },
+        .error_set => return .{ .imm32 = pattern32 >> @intCast(32 - 8 * ty.abiSize(zcu)) },
         .int, .@"enum" => {
             const int_info = ty.intInfo(zcu);
             switch (int_info.bits) {
@@ -7993,9 +7993,7 @@ fn emitBytePatternForLeaf(cg: *CodeGen, ty: Type, byte_val: u8) InnerError!WValu
             }
             return .{ .imm32 = byte_val & 1 };
         },
-        .error_union => {
-            return .{ .imm32 = pattern32 & 0xffff };
-        },
+        .error_union => return cg.emitBytePatternForLeaf(.anyerror, byte_val),
         .@"struct", .@"union" => {
             const backing_int_ty = ty.backingIntType(zcu);
             return cg.emitBytePatternForLeaf(backing_int_ty, byte_val);
@@ -8070,7 +8068,7 @@ fn extractComptimeLeafWValue(
             const pl_ty = root_ty.errorUnionPayload(zcu);
             const err_off: u32 = @intCast(errUnionErrorOffset(pl_ty, zcu));
             const pl_off: u32 = @intCast(errUnionPayloadOffset(pl_ty, zcu));
-            if (target_byte_offset == err_off and leaf_ty.abiSize(zcu) == 2) {
+            if (target_byte_offset == err_off and leaf_ty.abiSize(zcu) == Type.anyerror.abiSize(zcu)) {
                 switch (eu.val) {
                     .err_name => |err_name| {
                         const int = try pt.getErrorValue(err_name);
@@ -9561,7 +9559,7 @@ fn airWrapErrUnionPayload(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
             try cg.store(promoted, operand, pl_ty, .{ .offset = pl_offset });
             try cg.store(promoted, .{ .imm32 = 0 }, .anyerror, .{
                 .offset = err_val_offset,
-                .alignment = .@"2",
+                .alignment = Type.anyerror.abiAlignment(zcu),
             });
             break :result promoted;
         }
@@ -9579,7 +9577,7 @@ fn airWrapErrUnionPayload(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
             cg.stack_size = @intCast(operand.stack_offset.value + total_size);
             try cg.store(operand, .{ .imm32 = 0 }, .anyerror, .{
                 .offset = err_val_offset,
-                .alignment = .@"2",
+                .alignment = Type.anyerror.abiAlignment(zcu),
             });
             break :result operand;
         }
@@ -9590,7 +9588,7 @@ fn airWrapErrUnionPayload(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
         // ensure we also write '0' to the error part, so any present stack value gets overwritten by it.
         try cg.store(err_union, .{ .imm32 = 0 }, .anyerror, .{
             .offset = err_val_offset,
-            .alignment = .@"2",
+            .alignment = Type.anyerror.abiAlignment(zcu),
         });
         break :result err_union;
     };
@@ -9685,7 +9683,7 @@ fn isNull(cg: *CodeGen, operand: WValue, op_ty: Type, opcode: std.wasm.Opcode, o
         _ = try cg.load(operand, .usize, .{});
     } else if (payload_ty.zigTypeTag(zcu) == .error_set) {
         if (op_kind == .ptr) {
-            _ = try cg.load(operand, .anyerror, .{ .alignment = .@"2" });
+            _ = try cg.load(operand, .anyerror, .{ .alignment = Type.anyerror.abiAlignment(zcu) });
         } else {
             try cg.emitWValue(operand);
         }
@@ -13007,8 +13005,15 @@ fn scalarLeafTypesCompatible(cg: *const CodeGen, leaf_ty: Type, access_ty: Type)
 
     if (canon_leaf.toIntern() == canon_access.toIntern()) return true;
 
-    if ((leaf_tag == .error_set or canon_leaf.toIntern() == .u16_type) and
-        (access_tag == .error_set or canon_access.toIntern() == .u16_type))
+    // An error is the same as an integer that uses all of its bits.
+    const error_int: InternPool.Index = switch (Type.anyerror.abiSize(zcu)) {
+        1 => .u8_type,
+        2 => .u16_type,
+        4 => .u32_type,
+        else => unreachable,
+    };
+    if ((leaf_tag == .error_set or canon_leaf.toIntern() == error_int) and
+        (access_tag == .error_set or canon_access.toIntern() == error_int))
     {
         return true;
     }
@@ -13185,7 +13190,7 @@ fn flattenScalarizableTypeInner(
             if (out_fields.items.len >= max_sroa_leaves) return false;
             try out_fields.append(cg.gpa, .{
                 .offset = base_offset + err_off,
-                .size = 2,
+                .size = @intCast(Type.anyerror.abiSize(zcu)),
                 .ty = .anyerror,
                 .local = 0,
             });
@@ -13365,7 +13370,7 @@ const SroaAnalysis = struct {
         });
         try self.all_fields.append(self.cg.gpa, .{
             .offset = ptr_bytes,
-            .size = 2,
+            .size = @intCast(Type.anyerror.abiSize(self.cg.pt.zcu)),
             .ty = .anyerror,
             .local = 0,
         });
@@ -15073,7 +15078,7 @@ const SroaAnalysis = struct {
                                     .dst_offset = 0,
                                     .src_root = op_ref.root_id,
                                     .src_offset = 0,
-                                    .size = self.cg.ptrSize() + 2,
+                                    .size = self.cg.ptrSize() + @as(u32, @intCast(Type.anyerror.abiSize(zcu))),
                                 });
                                 return;
                             }

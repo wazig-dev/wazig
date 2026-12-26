@@ -211,6 +211,9 @@
         .run_args = .{
             .path = "run_args",
         },
+        .error_limit = .{
+            .path = "error_limit",
+        },
     },
     .paths = .{
         "build.zig",

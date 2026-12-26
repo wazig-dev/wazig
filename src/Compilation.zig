@@ -4171,8 +4171,7 @@ pub fn getAllErrorsAlloc(comp: *Compilation) error{OutOfMemory}!ErrorBundle {
             try addModuleErrorMsg(zcu, &bundle, value.*, false);
         }
 
-        const actual_error_count = zcu.intern_pool.global_error_set.getNamesFromMainThread().len;
-        if (actual_error_count > zcu.error_limit) {
+        if (zcu.exceededErrorLimit()) |actual_error_count| {
             try bundle.addRootErrorMessage(.{
                 .msg = try bundle.printString("ZCU used more errors than possible: used {d}, max {d}", .{
                     actual_error_count, zcu.error_limit,

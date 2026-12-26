@@ -1475,7 +1475,7 @@ pub fn ensureTypeLayoutUpToDate(
     comp.link_prog_node.increaseEstimatedTotalItems(1);
     try comp.link_queue.enqueueZcu(comp, pt.tid, .{ .debug_update_container_type = .{
         .ty = ty.toIntern(),
-        .success = !new_failed,
+        .success = !new_failed and zcu.exceededErrorLimit() == null,
     } });
 
     if (new_failed) return error.AnalysisFail;
@@ -1943,7 +1943,7 @@ fn analyzeNavVal(
 
     try sema.flushExports();
 
-    if (queue_linker_work) {
+    if (queue_linker_work and zcu.exceededErrorLimit() == null) {
         comp.link_prog_node.increaseEstimatedTotalItems(1);
         try comp.link_queue.enqueueZcu(comp, pt.tid, .{ .link_nav = nav_id });
     }
@@ -2391,7 +2391,9 @@ fn finishFuncBody(pt: Zcu.PerThread, func_index: InternPool.Index, air_arg: Air,
     const dump_air = build_options.enable_debug_extensions and comp.verbose_air;
     const dump_llvm_ir = build_options.enable_debug_extensions and (comp.verbose_llvm_ir != null or comp.verbose_llvm_bc != null);
 
-    if (comp.bin_file != null or zcu.llvm_object != null or dump_air or dump_llvm_ir) {
+    if ((comp.bin_file != null or zcu.llvm_object != null or dump_air or dump_llvm_ir) and
+        zcu.exceededErrorLimit() == null)
+    {
         var uninlined_air = if (pt.inlineMode(func.owner_nav)) |mode|
             try pt.inlineCalls(func_index, &air, mode)
         else

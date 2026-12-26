@@ -13052,11 +13052,15 @@ fn isErrUse(isel: *Select, res: CondUse, air_tag: Air.Inst.Tag, un_op: Air.Inst.
     var error_set_part_it = error_union_vi.field(error_union_ty, error_set_offset, error_set_size);
     const error_set_part_vi = try error_set_part_it.only(isel);
     const error_set_part_mat = try error_set_part_vi.?.matReg(isel);
-    try isel.emit(.ands(.wzr, error_set_part_mat.ra.w(), .{ .immediate = .{
-        .N = .word,
-        .immr = 0,
-        .imms = @intCast(8 * error_set_size - 1),
-    } }));
+    try isel.emit(switch (error_set_size) {
+        else => unreachable,
+        1, 2 => .ands(.wzr, error_set_part_mat.ra.w(), .{ .immediate = .{
+            .N = .word,
+            .immr = 0,
+            .imms = @intCast(8 * error_set_size - 1),
+        } }),
+        4 => .subs(.wzr, error_set_part_mat.ra.w(), .{ .immediate = 0 }),
+    });
     try error_set_part_mat.finish(isel);
 }
 
