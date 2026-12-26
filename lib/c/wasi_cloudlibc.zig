@@ -146,6 +146,7 @@ comptime {
         symbol(&readdirWasi, "readdir");
         symbol(&scandiratWasi, "__wasilibc_nocwd_scandirat");
         symbol(&pollWasi, "poll");
+        if (builtin.os.tag == .wasip3) symbol(&pollWaitablesWasi, "__wazig_poll_waitables");
         symbol(&pselectWasi, "pselect");
         symbol(&selectWasi, "select");
         symbol(&ioctlWasi, "ioctl");
@@ -1340,6 +1341,32 @@ fn scandiratFree(dirents: ?[*]*anyopaque, count: usize) void {
 
 fn pollWasi(fds: ?[*]PollFd, nfds: usize, timeout: c_int) callconv(.c) c_int {
     return pollWasiP1(fds, nfds, timeout);
+}
+
+/// Declared in `wasi/poll-waitables.h`.
+fn pollWaitablesWasi(
+    fds: ?[*]PollFd,
+    nfds: usize,
+    timeout: c_int,
+    items: ?[*]wasi.p3.PollWaitable,
+    items_len: usize,
+) callconv(.c) c_int {
+    const waitables: []wasi.p3.PollWaitable = if (items) |ptr| ptr[0..items_len] else &.{};
+    // `poll` can return without waiting, for example because a descriptor is invalid.
+    defer wasi.p3.endPollWaitables();
+    // `poll` needs a timeout to have something to wait for if there is no descriptor to wait for.
+    const longest = std.math.maxInt(c_int);
+    const effective_timeout = if (wasi.p3.pollWaitables(waitables))
+        0
+    else if (timeout < 0 and waitables.len != 0)
+        longest
+    else
+        timeout;
+    const ready_fds = pollWasiP1(fds, nfds, effective_timeout);
+    if (ready_fds < 0) return ready_fds;
+    var ready = ready_fds;
+    for (waitables) |item| ready += @intFromBool(item.event != 0);
+    return ready;
 }
 
 fn pollWasiP1(fds: ?[*]PollFd, nfds: usize, timeout: c_int) c_int {

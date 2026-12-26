@@ -51,4 +51,15 @@ pub fn build(b: *std.Build) void {
         run.expectStdOutEqual("ok\n");
         run_step.dependOn(&run.step);
     }
+
+    const waitables = b.addExecutable(.{
+        .name = "poll-waitables",
+        .root_module = b.createModule(.{
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasip3 }),
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    waitables.root_module.addCSourceFile(.{ .file = b.path("poll_waitables.c") });
+    link_step.dependOn(&waitables.step);
 }

@@ -2293,6 +2293,9 @@ pub const State = extern struct {
     fd_lock_wait_fn: ?*const fn (*const u32, u32) FutexWaitResult = null,
     fd_lock_wake_fn: ?*const fn (*const u32, u32, bool) u32 = null,
     sock_ops: ?*const SockOps = null,
+    /// For the next `poll_oneoff`, see `pollWaitables`.
+    poll_waitables: ?[*]PollWaitable = null,
+    poll_waitables_len: usize = 0,
 };
 
 pub var local_state: State = .{};
@@ -3750,7 +3753,7 @@ pub fn poll_oneoff(
     if (globalState().sock_ops) |ops| {
         const subs: [*]const wasi.subscription_t = @ptrCast(in);
         for (0..nsubscriptions) |i| {
-            if (subs[i].u.tag != .CLOCK) {
+            if (subs[i].u.tag != .CLOCK or globalState().poll_waitables != null) {
                 return ops.poll(in, out, nsubscriptions, nevents);
             }
         }
@@ -5256,6 +5259,66 @@ const PollSlotKind = enum(u8) {
     inactive,
 };
 
+/// A component model waitable for `pollWaitables`: a subtask, or an end of a stream or future with an
+/// operation in progress.
+pub const PollWaitable = extern struct {
+    waitable: i32,
+    /// The `EventCode` that was delivered, or 0.
+    event: i32 = 0,
+    /// The second word of the event, such as the subtask state or the stream copy result.
+    payload: u32 = 0,
+};
+
+/// Stores the event if it belongs to one of `items`. A subtask that only started is not an event.
+fn dispatchPollWaitable(items: []PollWaitable, ev: i32, payload: [2]i32) bool {
+    const code: u32 = @bitCast(payload[1]);
+    if (ev == @backingInt(EventCode.subtask) and (code & 0xf) < 2) return false;
+    for (items) |*item| {
+        if (item.waitable != payload[0] or item.event != 0) continue;
+        item.event = ev;
+        item.payload = code;
+        return true;
+    }
+    return false;
+}
+
+/// Receives the events of `items` that are available without blocking, and returns their number.
+fn pollReadyWaitables(items: []PollWaitable) usize {
+    const ws = waitable_set.new();
+    for (items) |item| waitable.join(item.waitable, ws);
+    var ready: usize = 0;
+    var payload: [2]i32 = .{ 0, 0 };
+    while (true) {
+        const ev = waitableSetPoll(ws, &payload);
+        if (ev == 0) break;
+        if (dispatchPollWaitable(items, ev, payload)) ready += 1;
+    }
+    for (items) |item| waitable.join(item.waitable, 0);
+    waitable_set.drop(ws);
+    return ready;
+}
+
+/// Makes the next call of `poll_oneoff` in this thread wait for `items` too, unless
+/// `endPollWaitables` is called first. Returns whether the call should not block, because events are
+/// already available.
+pub fn pollWaitables(items: []PollWaitable) bool {
+    for (items) |*item| {
+        item.event = 0;
+        item.payload = 0;
+    }
+    if (items.len == 0) return false;
+    if (pollReadyWaitables(items) != 0) return true;
+    const gs = globalState();
+    if (gs.sock_ops == null) gs.sock_ops = &sock_ops_impl;
+    gs.poll_waitables = items.ptr;
+    gs.poll_waitables_len = items.len;
+    return false;
+}
+
+pub fn endPollWaitables() void {
+    globalState().poll_waitables = null;
+}
+
 const PollSlot = struct {
     kind: PollSlotKind = .immediate,
     sock: ?*SocketState = null,
@@ -5326,6 +5389,10 @@ fn sockPollOneoff(
     nevents: *usize,
 ) callconv(.c) wasi.errno_t {
     nevents.* = 0;
+    // Take these before anything can switch to another thread that calls `poll_oneoff`.
+    const gs = globalState();
+    const extra: []PollWaitable = if (gs.poll_waitables) |ptr| ptr[0..gs.poll_waitables_len] else &.{};
+    gs.poll_waitables = null;
     if (nsubscriptions == 0) return .SUCCESS;
 
     const subs: [*]const wasi.subscription_t = @ptrCast(in);
@@ -5913,7 +5980,7 @@ fn sockPollOneoff(
     for (slots) |slot| {
         if (slot.kind == .clock) has_any_clock = true;
     }
-    if (num_pending_fd == 0 and !has_any_clock) {
+    if (num_pending_fd == 0 and !has_any_clock and extra.len == 0) {
         var out_idx: usize = 0;
         for (0..nsubscriptions) |i| {
             events[out_idx] = .{
@@ -5948,6 +6015,7 @@ fn sockPollOneoff(
     }
 
     joinPendingPollWaitables(slots, ws);
+    for (extra) |item| waitable.join(item.waitable, ws);
 
     // Attach shutdown wake futures for pending read/write slots when cooperative threads are active.
     if (!immediate_clock and globalState().fd_lock_wait_fn != null) {
@@ -5980,7 +6048,9 @@ fn sockPollOneoff(
             } else {
                 ev = waitableSetWait(ws, &payload);
             }
-            if (ev != 0 and dispatchPollWaitableEvent(slots, ws, ev, payload)) {
+            if (ev != 0 and (dispatchPollWaitable(extra, ev, payload) or
+                dispatchPollWaitableEvent(slots, ws, ev, payload)))
+            {
                 got_completion = true;
             }
         }
@@ -5990,9 +6060,11 @@ fn sockPollOneoff(
     while (true) {
         const ev = waitableSetPoll(ws, &payload);
         if (ev == 0) break;
+        if (dispatchPollWaitable(extra, ev, payload)) continue;
         _ = dispatchPollWaitableEvent(slots, ws, ev, payload);
     }
 
+    for (extra) |item| waitable.join(item.waitable, 0);
     detachPollWaitables(slots);
     detachAndCleanupPollWakeFutures(slots);
     waitable_set.drop(ws);
