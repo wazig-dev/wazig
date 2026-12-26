@@ -24734,8 +24734,9 @@ fn analyzeMinMax(
                 if (Value.fromInterned(elem.*).isUndef(zcu)) {
                     elem.* = (try pt.undefValue(result_scalar_ty)).toIntern();
                 } else {
-                    // This coercion will always succeed, because `result_scalar_ty` can definitely hold the result.
-                    const coerced_ref = try sema.coerce(block, result_scalar_ty, Air.internedToRef(elem.*), .unneeded);
+                    // If `result_scalar_ty` is an integer, it can definitely hold this.
+                    // But a float cannot represent all integers, as in `@min(runtime_f32, 16777217)`.
+                    const coerced_ref = try sema.coerce(block, result_scalar_ty, Air.internedToRef(elem.*), src);
                     elem.* = coerced_ref.toInterned().?;
                 }
             }
@@ -24750,8 +24751,9 @@ fn analyzeMinMax(
             if (Value.fromInterned(elem.*).isUndef(zcu)) {
                 elem.* = (try pt.undefValue(intermediate_scalar_ty)).toIntern();
             } else {
-                // This coercion will always succeed, because `intermediate_scalar_ty` can definitely hold all operands.
-                const coerced_ref = try sema.coerce(block, intermediate_scalar_ty, Air.internedToRef(elem.*), .unneeded);
+                // If `intermediate_scalar_ty` is an integer, it can definitely hold this.
+                // But a float cannot represent all integers, as in `@min(runtime_f32, 16777217)`.
+                const coerced_ref = try sema.coerce(block, intermediate_scalar_ty, Air.internedToRef(elem.*), src);
                 elem.* = coerced_ref.toInterned().?;
             }
         }
