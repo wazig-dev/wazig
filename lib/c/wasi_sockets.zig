@@ -52,6 +52,7 @@ const IP_TTL: c_int = 2;
 const IPV6_UNICAST_HOPS: c_int = 16;
 const IPV6_V6ONLY: c_int = 26;
 
+const TCP_NODELAY: c_int = 1;
 const TCP_KEEPIDLE: c_int = 4;
 const TCP_KEEPINTVL: c_int = 5;
 const TCP_KEEPCNT: c_int = 6;
@@ -700,6 +701,7 @@ fn getsockoptWasi(sockfd: c_int, level: c_int, optname: c_int, optval: ?[*]u8, o
             },
         },
         SOL_TCP => switch (optname) {
+            TCP_NODELAY => .tcp_nodelay,
             TCP_KEEPIDLE => .tcp_keepidle_ns,
             TCP_KEEPINTVL => .tcp_keepintvl_ns,
             TCP_KEEPCNT => .tcp_keepcnt,
@@ -811,6 +813,7 @@ fn setsockoptWasi(sockfd: c_int, level: c_int, optname: c_int, optval: ?[*]const
             },
         },
         SOL_TCP => switch (optname) {
+            TCP_NODELAY => .tcp_nodelay,
             TCP_KEEPIDLE => .tcp_keepidle_ns,
             TCP_KEEPINTVL => .tcp_keepintvl_ns,
             TCP_KEEPCNT => .tcp_keepcnt,
@@ -853,7 +856,7 @@ fn setsockoptWasi(sockfd: c_int, level: c_int, optname: c_int, optval: ?[*]const
     };
 
     const uval: u64 = switch (opt) {
-        .so_reuseaddr, .so_keepalive, .ipv6_v6only => @intFromBool(ival != 0),
+        .so_reuseaddr, .so_keepalive, .tcp_nodelay, .ipv6_v6only => @intFromBool(ival != 0),
         .tcp_keepidle_ns, .tcp_keepintvl_ns => blk: {
             if (ival <= 0) {
                 setErrno(.INVAL);
