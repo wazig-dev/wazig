@@ -8,7 +8,7 @@ This source tree builds three compilers:
 - **`wazigb`** runs natively on Linux and uses only Zig's self-hosted backends, without LLVM.
 - **`wazigi`** runs on WebAssembly (`wasm64-wasip3`), in a sandbox, without LLVM.
 
-See [what has changed from Zig](doc/wazig-changes.md).
+See [what has changed from Zig](wazig-changes.md).
 
 ## Disclaimer
 

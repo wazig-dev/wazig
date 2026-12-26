@@ -39,6 +39,7 @@ This document catalogs the compiler, linker, standard library, and C library (`l
   - On a packed struct or union, the `else` prong could run when bits outside of its fields were not zero. The compiler crashed when it was wider than 128 bits and the CPU has AVX2.
   - The compiler crashed when the items were addresses of global variables.
   - With `-fstrip`, a `switch` on a float `==` or `!=` could run the wrong prong when the result was used again later.
+  - A `switch` case left the `f80` values that die in it in x87 registers, because its branches jumped past the instructions that free them. A later `long double` calculation in the same thread, even in C or in code that LLVM compiled, could then give NaN instead of its result. It showed as `@sin` of an `f80` failing with `-mcpu=x86_64_v3`. Upstream Zig has the same bug ([#31](https://github.com/wazig-dev/wazig/issues/31)).
 
 ## v1.0.0-beta.2
 
@@ -64,7 +65,7 @@ The rest of this document uses the names from the release it describes.
 
 Changes since `v0.17.1-wazig.1`:
 
-- **Versions:** wazig now has its own version. `builtin.zig_version` stays at the Zig release it is based on, and `builtin.wazig_version` and `builtin.wazig_version_string` are new. See [Versions](installation.md#versions).
+- **Versions:** wazig now has its own version. `builtin.zig_version` stays at the Zig release it is based on, and `builtin.wazig_version` and `builtin.wazig_version_string` are new. See [Versions](doc/installation.md#versions).
 - **Packages:** `wazig` is built with `ReleaseFast`, `wazigc` replaces the name `zigc`, and `wazigl` is now a native compiler instead of a WebAssembly one. Every archive includes its license files.
 - **WASI Preview 3 (experimental):** `std.Thread` and `pthread_*` work through cooperative threads, and TCP, UDP, and DNS work through `wasi:sockets@0.3.0`. With `wazigl`, threads need `-fno-llvm`.
 - **WASI Preview 2:** `wazigl` can link programs that use libc with its default linker.
