@@ -1158,7 +1158,6 @@ test "equality of packed types of many sizes ignores padding bits" {
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest; // https://github.com/wazig-dev/wazig/issues/16
 
     const S = struct {
         fn Struct(comptime bits: u16) type {
@@ -1324,4 +1323,44 @@ test "store a wide integer parameter into a packed struct field" {
     S.set(&p, std.math.maxInt(u1104) - 6, 9);
     try expect(p.a == std.math.maxInt(u1104) - 6);
     try expect(p.b == 9);
+}
+
+test "equality of packed types wider than 64 bits ignores padding bits" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn check(comptime T: type, x: *const T, y: *const T, equal: bool) !void {
+            try expect((x.* == y.*) == equal);
+            try expect((x.* != y.*) == !equal);
+            const optional: ?T = x.*;
+            try expect((optional == y.*) == equal);
+            try expect((optional != y.*) == !equal);
+        }
+    };
+    inline for (.{ 65, 66, 100, 127, 128, 129, 180, 192, 254, 300 }) |bits| {
+        const Int = @Int(.unsigned, bits);
+        const T = packed struct(Int) { a: u64, b: @Int(.unsigned, bits - 64) };
+        const U = packed union(Int) { int: Int, fields: T };
+
+        // The padding bits stay undefined, which is 0xaa in safe builds.
+        var x: T = undefined;
+        x.a = 1;
+        x.b = 1;
+        const same: T = .{ .a = 1, .b = 1 };
+        const other: T = .{ .a = 1, .b = 0 };
+        try S.check(T, &x, &same, true);
+        try S.check(T, &same, &x, true);
+        try S.check(T, &x, &x, true);
+        try S.check(T, &x, &other, false);
+        try S.check(T, &other, &x, false);
+
+        var u: U = undefined;
+        u.fields.a = 1;
+        u.fields.b = 1;
+        try S.check(U, &u, &.{ .fields = same }, true);
+        try S.check(U, &u, &.{ .fields = other }, false);
+    }
 }

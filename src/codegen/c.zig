@@ -3892,9 +3892,26 @@ fn airEquality(
                 try w.writeAll(compareOperatorC(operator));
                 try f.writeCValueMember(w, rhs, .{ .identifier = "is_null" });
                 try w.writeAll(" : ");
+                // C cannot compare some of the types that numbers are lowered to.
+                const payload_ty = operand_ty.optionalChild(zcu);
+                const is_float = payload_ty.isRuntimeFloat();
+                const is_big = !is_float and lowersToBigInt(payload_ty, zcu);
+                const use_builtin = is_float or is_big or
+                    (payload_ty.isAbiInt(zcu) and payload_ty.intInfo(zcu).bits > 64);
+                if (use_builtin) {
+                    try w.print("zig_{s}_", .{if (is_float) compareOperatorAbbrev(operator) else "cmp"});
+                    try f.dg.renderTypeForBuiltinFnName(w, payload_ty);
+                    try w.writeByte('(');
+                }
+                if (is_big) try w.writeByte('&');
                 try f.writeCValueMember(w, lhs, .{ .identifier = "payload" });
-                try w.writeAll(compareOperatorC(operator));
+                try w.writeAll(if (use_builtin) ", " else compareOperatorC(operator));
+                if (is_big) try w.writeByte('&');
                 try f.writeCValueMember(w, rhs, .{ .identifier = "payload" });
+                if (use_builtin) {
+                    try f.dg.renderBuiltinInfo(w, payload_ty, .none);
+                    try w.print("){s}0", .{compareOperatorC(operator)});
+                }
                 try w.writeByte(';');
                 try f.newline();
                 return local;

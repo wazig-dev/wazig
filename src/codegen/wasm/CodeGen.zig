@@ -2649,7 +2649,7 @@ fn genInst(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
                 .add_sat => try cg.intAddSat(int_ty, lhs, rhs),
                 .sub_sat => try cg.intSubSat(int_ty, lhs, rhs),
                 .mul_sat => try cg.intMulSat(int_ty, lhs, rhs),
-                .shl_sat => try cg.intShlSat(int_ty, lhs, rhs),
+                .shl_sat => try cg.intShlSat(int_ty, lhs, cg.typeOf(bin_op.rhs), rhs),
                 else => unreachable,
             };
 
@@ -2980,8 +2980,8 @@ fn genInst(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
         .ptr_sub => cg.airPtrBinOp(inst, .sub),
         .ptr_elem_ptr => cg.airPtrElemPtr(inst),
         .ptr_elem_val => cg.airPtrElemVal(inst),
-        .ret => cg.airRet(inst),
-        .ret_safe => cg.airRet(inst), // TODO
+        .ret => cg.airRet(inst, false),
+        .ret_safe => cg.airRet(inst, true),
         .ret_ptr => cg.airRetPtr(inst),
         .ret_load => cg.airRetLoad(inst),
         .splat => cg.airSplat(inst),
@@ -3103,10 +3103,20 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
     }
 }
 
-fn airRet(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
+fn airRet(cg: *CodeGen, inst: Air.Inst.Index, safety: bool) InnerError!void {
     const zcu = cg.pt.zcu;
     const un_op = cg.air.instructions.items(.data)[@backingInt(inst)].un_op;
-    const operand = try cg.resolveInst(un_op);
+    const operand = operand: {
+        // The mode can be without safety while the function has it.
+        const ty = cg.typeOf(un_op);
+        const is_undef = if (un_op.toInterned()) |val| Value.fromInterned(val).isUndef(zcu) else false;
+        if (!safety or !is_undef or cg.wantSafety() or !ty.hasRuntimeBits(zcu))
+            break :operand try cg.resolveInst(un_op);
+        if (!isByRef(ty, zcu, cg.target)) break :operand try cg.emitBytePatternForLeaf(ty, 0xaa);
+        const bytes = try cg.allocStack(ty);
+        try cg.memset(.u8, bytes, cg.usizeImm(ty.abiSize(zcu)), .{ .imm32 = 0xaa });
+        break :operand bytes;
+    };
     if (cg.mir_instructions.len > 0) {
         switch (cg.mir_instructions.items(.tag)[cg.mir_instructions.len - 1]) {
             .return_call_nav, .return_call_indirect => {
@@ -4929,14 +4939,14 @@ fn intDiv(cg: *CodeGen, ty: IntType, lhs: WValue, rhs: WValue) InnerError!WValue
                     .__divei5,
                     &.{ .usize_type, .usize_type, .usize_type, .usize_type, .usize_type },
                     .void,
-                    &.{ result, lhs, rhs, tmp, .{ .imm32 = ty.bits } },
+                    &.{ result, lhs, rhs, tmp, cg.usizeImm(ty.bits) },
                 );
             } else {
                 _ = try cg.callIntrinsic(
                     .__udivei5,
                     &.{ .usize_type, .usize_type, .usize_type, .usize_type, .usize_type },
                     .void,
-                    &.{ result, lhs, rhs, tmp, .{ .imm32 = ty.bits } },
+                    &.{ result, lhs, rhs, tmp, cg.usizeImm(ty.bits) },
                 );
             }
             tmp.free(cg);
@@ -5134,14 +5144,14 @@ fn intRem(cg: *CodeGen, ty: IntType, lhs: WValue, rhs: WValue) InnerError!WValue
                     .__modei5,
                     &.{ .usize_type, .usize_type, .usize_type, .usize_type, .usize_type },
                     .void,
-                    &.{ result, lhs, rhs, tmp, .{ .imm32 = ty.bits } },
+                    &.{ result, lhs, rhs, tmp, cg.usizeImm(ty.bits) },
                 );
             } else {
                 _ = try cg.callIntrinsic(
                     .__umodei5,
                     &.{ .usize_type, .usize_type, .usize_type, .usize_type, .usize_type },
                     .void,
-                    &.{ result, lhs, rhs, tmp, .{ .imm32 = ty.bits } },
+                    &.{ result, lhs, rhs, tmp, cg.usizeImm(ty.bits) },
                 );
             }
             tmp.free(cg);
@@ -6404,12 +6414,43 @@ fn intMulSat(cg: *CodeGen, int_ty: IntType, lhs: WValue, rhs: WValue) InnerError
     }
 }
 
-fn intShlSat(cg: *CodeGen, int_ty: IntType, lhs: WValue, rhs: WValue) InnerError!WValue {
-    const raw_val = try cg.intShl(int_ty, lhs, rhs);
+/// The amount can have any unsigned type, and it can be larger than the number of bits.
+fn intShlSat(cg: *CodeGen, int_ty: IntType, lhs: WValue, rhs_ty: Type, rhs: WValue) InnerError!WValue {
+    const amount_ty: IntType = .fromType(cg, rhs_ty);
+    const fits = amount_ty.bits < 16 and @as(u32, 1) << @intCast(amount_ty.bits) <= int_ty.bits;
+
+    // Larger amounts do the same as the number of bits. The instructions ignore the upper bits of
+    // an amount, so shifting by all bits of an integer takes two steps.
+    var steps: [2]WValue = .{ rhs, .none };
+    defer if (steps[1] == .local) for (&steps) |*step| step.free(cg);
+    if (rhs == .imm32) {
+        if (rhs.imm32 >= int_ty.bits) steps = .{ .{ .imm32 = int_ty.bits - 1 }, .{ .imm32 = 1 } };
+    } else if (!fits) {
+        try cg.emitWValue(try cg.intCast(.u32, amount_ty, rhs));
+        try cg.addImm32(int_ty.bits);
+        const limit = try cg.resolveValue(try cg.pt.intValue(rhs_ty, int_ty.bits));
+        _ = try cg.intCmp(amount_ty, .lt, rhs, limit);
+        try cg.addTag(.select);
+        steps[0] = try (@as(WValue, .stack)).toLocal(cg, .u32);
+        // One step does everything except for the last bit.
+        try cg.emitWValue(steps[0]);
+        try cg.addImm32(0);
+        try cg.addTag(.i32_ne);
+        steps[1] = try (@as(WValue, .stack)).toLocal(cg, .u32);
+        try cg.emitWValue(steps[0]);
+        try cg.emitWValue(steps[1]);
+        try cg.addTag(.i32_sub);
+        try cg.addLocal(.local_set, steps[0].local);
+    }
+
+    var raw_val = try cg.intShl(int_ty, lhs, steps[0]);
+    if (steps[1] != .none) raw_val = try cg.intShl(int_ty, raw_val, steps[1]);
     var op_val = try cg.toLocalInt(try cg.intWrap(int_ty, raw_val), int_ty);
     defer op_val.free(cg);
 
-    var check_val = try cg.toLocalInt(try cg.intShr(int_ty, op_val, rhs), int_ty);
+    var shifted_back = try cg.intShr(int_ty, op_val, steps[0]);
+    if (steps[1] != .none) shifted_back = try cg.intShr(int_ty, shifted_back, steps[1]);
+    var check_val = try cg.toLocalInt(shifted_back, int_ty);
     defer check_val.free(cg);
 
     const max_val = try cg.intMaxValue(int_ty);
@@ -8382,7 +8423,6 @@ fn airCmp(cg: *CodeGen, inst: Air.Inst.Index, op: std.math.CompareOperator) Inne
 
         if (payload_ty.hasRuntimeBits(zcu)) {
             assert(op == .eq or op == .neq);
-            assert(!isByRef(payload_ty, zcu, cg.target));
 
             var result = try cg.allocLocal(Type.i32);
             defer result.free(cg);
@@ -8407,13 +8447,20 @@ fn airCmp(cg: *CodeGen, inst: Air.Inst.Index, op: std.math.CompareOperator) Inne
             try cg.addLocal(.local_get, lhs_null.local);
             try cg.addLabel(.br_if, 0);
 
-            _ = try cg.load(lhs, payload_ty, .{});
-            _ = try cg.load(rhs, payload_ty, .{});
-
-            if (payload_ty.isAnyFloat()) {
-                _ = try cg.floatCmp(.fromType(cg, payload_ty), op, .stack, .stack);
+            if (isByRef(payload_ty, zcu, cg.target)) {
+                // The payload is at the start of the optional.
+                _ = try cg.valueCmp(payload_ty, op, lhs, rhs);
+            } else if (payload_ty.toIntern() == .f16_type) {
+                // Each operand is converted right before the comparison.
+                var lhs_payload = try (try cg.load(lhs, payload_ty, .{})).toLocal(cg, payload_ty);
+                defer lhs_payload.free(cg);
+                var rhs_payload = try (try cg.load(rhs, payload_ty, .{})).toLocal(cg, payload_ty);
+                defer rhs_payload.free(cg);
+                _ = try cg.valueCmp(payload_ty, op, lhs_payload, rhs_payload);
             } else {
-                _ = try cg.intCmp(.fromType(cg, payload_ty), op, .stack, .stack);
+                _ = try cg.load(lhs, payload_ty, .{});
+                _ = try cg.load(rhs, payload_ty, .{});
+                _ = try cg.valueCmp(payload_ty, op, .stack, .stack);
             }
 
             try cg.addLocal(.local_set, result.local);
@@ -8425,13 +8472,26 @@ fn airCmp(cg: *CodeGen, inst: Air.Inst.Index, op: std.math.CompareOperator) Inne
             const result = try cg.intCmp(.fromType(cg, operand_ty), op, lhs, rhs);
             try cg.finishAir(inst, result, &.{ bin_op.lhs, bin_op.rhs });
         }
-    } else if (type_tag == .float) {
-        const result = try cg.floatCmp(.fromType(cg, operand_ty), op, lhs, rhs);
-        try cg.finishAir(inst, result, &.{ bin_op.lhs, bin_op.rhs });
     } else {
-        const result = try cg.intCmp(.fromType(cg, operand_ty), op, lhs, rhs);
+        const result = try cg.valueCmp(operand_ty, op, lhs, rhs);
         try cg.finishAir(inst, result, &.{ bin_op.lhs, bin_op.rhs });
     }
+}
+
+fn valueCmp(cg: *CodeGen, ty: Type, op: std.math.CompareOperator, lhs: WValue, rhs: WValue) InnerError!WValue {
+    if (ty.isAnyFloat()) return cg.floatCmp(.fromType(cg, ty), op, lhs, rhs);
+    return cg.intCmp(.fromType(cg, ty), op, try cg.clearPadding(ty, lhs), try cg.clearPadding(ty, rhs));
+}
+
+/// A packed type in memory can have padding bits that were never set. This clears them in a copy,
+/// because `operand` can be constant, or have more uses.
+fn clearPadding(cg: *CodeGen, ty: Type, operand: WValue) InnerError!WValue {
+    const zcu = cg.pt.zcu;
+    if (!isByRef(ty, zcu, cg.target)) return operand;
+    return switch (ty.zigTypeTag(zcu)) {
+        .@"struct", .@"union" => cg.intWrap(.fromType(cg, ty), operand),
+        else => operand,
+    };
 }
 
 fn intCmp(cg: *CodeGen, ty: IntType, op: std.math.CompareOperator, lhs: WValue, rhs: WValue) InnerError!WValue {
@@ -9167,7 +9227,7 @@ fn airSwitchBr(cg: *CodeGen, inst: Air.Inst.Index, is_dispatch_loop: bool) Inner
     const operand_dies = cg.liveness.operandDies(inst, 0);
     var owned_target: WValue = .none;
     errdefer owned_target.free(cg);
-    const target = if (is_dispatch_loop) target: {
+    const operand = if (is_dispatch_loop) operand: {
         const initial_target = try cg.resolveInst(switch_br.operand);
         owned_target = try cg.allocLocal(target_ty);
         try cg.emitWValue(initial_target);
@@ -9179,7 +9239,7 @@ fn airSwitchBr(cg: *CodeGen, inst: Air.Inst.Index, is_dispatch_loop: bool) Inner
             .value = owned_target,
         });
 
-        break :target owned_target;
+        break :operand owned_target;
     } else try cg.resolveInst(switch_br.operand);
     defer if (is_dispatch_loop) assert(cg.blocks.swapRemove(inst));
 
@@ -9291,6 +9351,7 @@ fn airSwitchBr(cg: *CodeGen, inst: Air.Inst.Index, is_dispatch_loop: bool) Inner
     };
 
     const int_ty: IntType = .fromType(cg, target_ty);
+    const target = try cg.clearPadding(target_ty, operand);
 
     if (use_br_table) {
         const width = width_maybe.?;
@@ -10722,7 +10783,7 @@ fn scalarizeVecBinOp(
                 .add_sat => try cg.intAddSat(int_ty, lhs_elem_val, rhs_elem_val),
                 .sub_sat => try cg.intSubSat(int_ty, lhs_elem_val, rhs_elem_val),
                 .mul_sat => try cg.intMulSat(int_ty, lhs_elem_val, rhs_elem_val),
-                .shl_sat => try cg.intShlSat(int_ty, lhs_elem_val, rhs_elem_val),
+                .shl_sat => try cg.intShlSat(int_ty, lhs_elem_val, rhs_elem_ty, rhs_elem_val),
                 .div_exact, .div_exact_optimized, .div_trunc, .div_trunc_optimized => try cg.intDiv(int_ty, lhs_elem_val, rhs_elem_val),
                 .div_floor, .div_floor_optimized => try cg.intDivFloor(int_ty, lhs_elem_val, rhs_elem_val),
                 .div_ceil, .div_ceil_optimized => try cg.intDivCeil(int_ty, lhs_elem_val, rhs_elem_val),
@@ -12512,7 +12573,7 @@ fn airCmpxchg(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
         try cg.store(result_ptr, ptr_val, ty, .{});
         break :val result_ptr;
     } else val: {
-        try cg.addImm32(0);
+        try cg.emitWValue(if (int_ty.bits > 32) .{ .imm64 = 0 } else .{ .imm32 = 0 });
         try cg.emitWValue(ptr_val);
         try cg.emitWValue(cmp_result);
         try cg.addTag(.select);

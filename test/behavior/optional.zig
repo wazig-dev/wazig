@@ -259,6 +259,35 @@ test "equality compare optionals and non-optionals" {
     try comptime S.doTheTest();
 }
 
+test "equality compare optionals of numbers of many sizes" {
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn eql(comptime T: type, x: ?T, y: ?T) bool {
+            return x == y;
+        }
+        noinline fn differ(comptime T: type, x: ?T, y: ?T) bool {
+            return x != y;
+        }
+        fn check(comptime T: type, x: ?T, y: ?T, equal: bool) !void {
+            try expect(eql(T, x, y) == equal);
+            try expect(differ(T, x, y) == !equal);
+        }
+    };
+    inline for (.{ u32, i64, u65, u128, i128, u200, i256, u300, f16, f32, f64, f80, f128 }) |T| {
+        const x: T = std.math.floatMax(f16);
+        try S.check(T, x, x, true);
+        try S.check(T, x, x - 32, false);
+        try S.check(T, x, null, false);
+        try S.check(T, null, 0, false);
+        try S.check(T, null, null, true);
+    }
+}
+
 test "compare optionals with modified payloads" {
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
 

@@ -2,7 +2,8 @@ name: LLVM Compiler CI
 
 # "WASI Component CI" builds a compiler without LLVM. This one builds `wazig` as released, with LLVM,
 # Clang, and LLD, and runs the same tests on it as a release. It also runs the behavior tests with
-# the self-hosted x86_64 backend, which is the default for Debug builds on Linux.
+# the self-hosted x86_64 backend, which is the default for Debug builds on Linux, and with the
+# self-hosted WebAssembly backend, which `wazigb` and `wazigi` always use for WebAssembly.
 
 on:
   push:
@@ -80,6 +81,24 @@ jobs:
               echo "$cpu $mode"
               # shellcheck disable=SC2086
               "$zig" test "${flags[@]}" $mode test/behavior.zig || failed=1
+            done
+          done
+          exit "$failed"
+
+      - name: Run the behavior tests with the self-hosted WebAssembly backend
+        run: |
+          zig="$RUNNER_TEMP/stage3/bin/zig"
+          failed=0
+          for target in wasm32-wasi wasm64-wasip3; do
+            runner=(--test-cmd wasmtime)
+            if [ "$target" = wasm64-wasip3 ]; then
+              runner+=(--test-cmd=-W --test-cmd=component-model-memory64=y,component-model-async=y,component-model-async-stackful=y,component-model-more-async-builtins=y --test-cmd=-S --test-cmd=p3=y)
+            fi
+            for mode in Debug ReleaseFast; do
+              flags=(--zig-lib-dir lib -fno-llvm -target "$target" "-O$mode")
+              "$zig" test "${flags[@]}" --show-builtin test/behavior.zig > "$RUNNER_TEMP/builtin.zig"
+              grep -F 'zig_backend = std.lang.CompilerBackend.stage2_wasm;' "$RUNNER_TEMP/builtin.zig"
+              "$zig" test "${flags[@]}" "${runner[@]}" --test-cmd-bin test/behavior.zig || failed=1
             done
           done
           exit "$failed"
