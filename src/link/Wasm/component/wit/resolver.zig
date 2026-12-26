@@ -440,13 +440,15 @@ pub fn finishWithEmbedded(
     on_disk: []const ast.Document,
 ) ResolveError!Resolver {
     var all: std.ArrayList(ast.Document) = .empty;
+    // Packages nested in the main file take precedence over everything but `main`.
+    try all.appendSlice(arena, main.nested);
     try all.appendSlice(arena, on_disk);
 
     const embedded = try embeddedWasiDocs(arena);
     for (embedded) |edoc| {
         const epkg = edoc.package orelse continue;
         var provided = false;
-        for (on_disk) |d| {
+        for (all.items) |d| {
             if (d.package) |dp| {
                 if (packageMatches(dp, epkg)) {
                     provided = true;
@@ -896,6 +898,37 @@ test "resolver #256: explicit dep overrides embedded copy" {
     try std.testing.expect(streams != null);
     // The explicit dep copy (one item) wins over the embedded set.
     try std.testing.expectEqual(@as(usize, 1), streams.?.items.len);
+}
+
+test "resolver: nested package definitions resolve and override the embedded copy" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const allocator = ar.allocator();
+
+    const main = try parser.parse(allocator,
+        \\package example:app@0.1.0;
+        \\world app { import wasi:io/streams@0.2.6; import example:other/thing@1.0.0; }
+        \\package wasi:io@0.2.6 {
+        \\  interface streams { sentinel-marker: func(); }
+        \\}
+        \\package example:other@1.0.0 {
+        \\  interface thing { f: func(); }
+        \\}
+    , null);
+    try std.testing.expectEqual(@as(usize, 1), main.items.len);
+    try std.testing.expectEqual(@as(usize, 2), main.nested.len);
+
+    const res = try finishWithEmbedded(allocator, main, &.{});
+    const streams = res.findInterface(.{
+        .package = .{ .namespace = "wasi", .name = "io", .version = "0.2.6" },
+        .name = "streams",
+    });
+    try std.testing.expect(streams != null);
+    try std.testing.expectEqual(@as(usize, 1), streams.?.items.len);
+    try std.testing.expect(res.findInterface(.{
+        .package = .{ .namespace = "example", .name = "other", .version = "1.0.0" },
+        .name = "thing",
+    }) != null);
 }
 
 test "resolver #256: unknown wasi:* subinterface resolves to null (no panic)" {

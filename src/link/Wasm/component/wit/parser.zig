@@ -10,6 +10,8 @@
 //! + `wasi-sockets@0.2.6` (see the file-by-file harness test below):
 //!
 //!   * `package <ns>:<name>[@<semver>];`
+//!   * Nested package definitions, `package <ns>:<name>[@<semver>] { <items> }`,
+//!     collected in `Document.nested`.
 //!   * Doc comments (`///` and `/** … */`) attached to the next item.
 //!   * `@<id>` and `@<id>(<args>?)` annotations on any item — treated
 //!     as no-op metadata. Grammar within `(...)` is balanced-paren
@@ -37,9 +39,8 @@
 //! offending keyword):
 //!   * Streams: `stream<T>` / `future<T>` / `error-context`.
 //!   * Async: `async func`.
-//!   * Multi-package files (only the first `package` decl is
-//!     honoured; multi-file primary-package inheritance is the
-//!     resolver's job — see Phase 2 of #195).
+//!   * Multi-file packages (multi-file primary-package inheritance is
+//!     the resolver's job — see Phase 2 of #195).
 //!   * String escapes inside `%` explicit identifiers (the lexer
 //!     accepts them but identifier text is taken verbatim).
 //!   * String-literal annotation args (`@deprecated("msg")`) —
@@ -266,33 +267,60 @@ const Parser = struct {
         }
 
         var items = std.ArrayList(ast.TopLevelItem).empty;
+        var nested = std.ArrayList(ast.Document).empty;
         while (true) {
             const t = try self.nextNonDoc();
             switch (t.tag) {
                 .eof => break,
-                .kw_interface => {
-                    const iface = try self.parseInterface();
-                    try items.append(self.allocator, .{ .interface = iface });
+                // Nested package definition: `package <id> { <items> }`.
+                .kw_package => {
+                    _ = self.takeDocs();
+                    const id = try self.parsePackageId();
+                    _ = try self.expect(.lbrace);
+                    var nested_items = std.ArrayList(ast.TopLevelItem).empty;
+                    while (true) {
+                        const nt = try self.nextNonDoc();
+                        switch (nt.tag) {
+                            .rbrace => break,
+                            .eof => return self.failTok(nt, "expected `}` to close the nested package"),
+                            else => try self.parseTopLevelItem(nt, &nested_items),
+                        }
+                    }
+                    try nested.append(self.allocator, .{
+                        .package = id,
+                        .items = try nested_items.toOwnedSlice(self.allocator),
+                    });
                 },
-                .kw_world => {
-                    const w = try self.parseWorld();
-                    try items.append(self.allocator, .{ .world = w });
-                },
-                .kw_use => {
-                    const u = try self.parseUse();
-                    try items.append(self.allocator, .{ .use = u });
-                },
-                .kw_resource, .kw_stream, .kw_future, .kw_error_context, .kw_async => {
-                    return self.failTok(t, "feature not yet supported");
-                },
-                else => return self.failTok(t, "expected `interface`, `world`, or `use`"),
+                else => try self.parseTopLevelItem(t, &items),
             }
         }
 
         return .{
             .package = package,
             .items = try items.toOwnedSlice(self.allocator),
+            .nested = try nested.toOwnedSlice(self.allocator),
         };
+    }
+
+    fn parseTopLevelItem(self: *Parser, t: lexer.Tok, items: *std.ArrayList(ast.TopLevelItem)) ParseError!void {
+        switch (t.tag) {
+            .kw_interface => {
+                const iface = try self.parseInterface();
+                try items.append(self.allocator, .{ .interface = iface });
+            },
+            .kw_world => {
+                const w = try self.parseWorld();
+                try items.append(self.allocator, .{ .world = w });
+            },
+            .kw_use => {
+                const u = try self.parseUse();
+                try items.append(self.allocator, .{ .use = u });
+            },
+            .kw_resource, .kw_stream, .kw_future, .kw_error_context, .kw_async => {
+                return self.failTok(t, "feature not yet supported");
+            },
+            else => return self.failTok(t, "expected `interface`, `world`, `use`, or `package`"),
+        }
     }
 
     fn parsePackageId(self: *Parser) ParseError!ast.PackageId {

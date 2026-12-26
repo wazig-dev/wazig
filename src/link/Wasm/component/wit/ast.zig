@@ -229,4 +229,6 @@ pub const Document = struct {
     /// package whose name is declared in some other file.
     package: ?PackageId = null,
     items: []const TopLevelItem,
+    /// Packages defined inline with `package <id> { ... }` in the same file.
+    nested: []const Document = &.{},
 };
