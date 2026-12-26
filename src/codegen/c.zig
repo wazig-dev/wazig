@@ -4386,11 +4386,14 @@ fn airSwitchDispatch(f: *Function, inst: Air.Inst.Index) !void {
     const br = f.air.instructions.items(.data)[@backingInt(inst)].br;
     const w = &f.code.writer;
 
-    if (br.operand.toInterned()) |cond_ip_index| {
+    if (br.operand.toInterned()) |cond_ip_index| comptime_known: {
         const cond_val: Value = .fromInterned(cond_ip_index);
+        const switch_br = f.air.unwrapSwitch(br.block_inst);
+        if (cond_val.isUndef(zcu)) break :comptime_known;
+        if (f.typeOf(br.operand).zigTypeTag(zcu) == .pointer and
+            (cond_val.getUnsignedInt(zcu) == null or switch_br.hasAddressItems(zcu))) break :comptime_known;
         // Comptime-known dispatch. Iterate the cases to find the correct
         // one, and branch directly to the corresponding case.
-        const switch_br = f.air.unwrapSwitch(br.block_inst);
         var it = switch_br.iterateCases();
         const target_case_idx: u32 = target: while (it.next()) |case| {
             for (case.items) |item| {
@@ -4411,7 +4414,8 @@ fn airSwitchDispatch(f: *Function, inst: Air.Inst.Index) !void {
         return;
     }
 
-    // Runtime-known dispatch. Set the switch condition, and branch back.
+    // Runtime-known dispatch. This is also used for an undefined operand, and for addresses that only the linker knows.
+    // Set the switch condition, and branch back.
     const cond = try f.resolveInst(br.operand);
     const cond_local = f.loop_switch_conds.get(br.block_inst).?;
     try f.writeCValue(w, .{ .local = cond_local }, .other);
@@ -4732,6 +4736,10 @@ fn airSwitchBr(f: *Function, inst: Air.Inst.Index, is_dispatch_loop: bool) !void
     const liveness = try f.liveness.getSwitchBr(gpa, inst, switch_br.cases_len + 1);
     defer gpa.free(liveness.deaths);
 
+    // The cases of a C `switch` have to be integer constants, which addresses are not.
+    if (switch_br.hasAddressItems(zcu))
+        return lowerSwitchToConditions(f, inst, cond_val, cond_ty, switch_br, liveness, is_dispatch_loop, false);
+
     const lowered_cond_ty: Type = switch (cond_ty.zigTypeTag(zcu)) {
         .@"enum", .error_set, .int, .@"struct", .@"union" => cond_ty,
         .bool => .u1,
@@ -4949,7 +4957,7 @@ fn lowerSwitchCmp(
     const zcu = pt.zcu;
     const w = &f.code.writer;
 
-    const class = CType.classifyInt(ty, zcu);
+    const class = CType.classifyInt(if (ty.zigTypeTag(zcu) == .pointer) .usize else ty, zcu);
     const use_builtin = switch (class) {
         .void => unreachable, // assertion failure
         .small => |small| switch (small) {

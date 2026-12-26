@@ -213,6 +213,31 @@ test "unanalyzed continue with operand" {
     }
 }
 
+test "unreached continue with undefined operand" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        const E = enum { a, b, c };
+        const Ptr = *const u32;
+
+        noinline fn run(comptime T: type, start: T, comptime first: T, comptime second: T, go_undefined: bool) u8 {
+            return state: switch (start) {
+                first => {
+                    if (go_undefined) continue :state undefined;
+                    continue :state second;
+                },
+                second => 1,
+                else => 2,
+            };
+        }
+    };
+    try expect(S.run(u32, 3, 3, 4, false) == 1);
+    try expect(S.run(S.E, .a, .a, .b, false) == 1);
+    try expect(S.run(S.Ptr, @ptrFromInt(0x1000), @ptrFromInt(0x1000), @ptrFromInt(0x2000), false) == 1);
+}
+
 test "switch loop on larger than pointer integer" {
     if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
 

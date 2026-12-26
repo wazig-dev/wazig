@@ -1802,8 +1802,11 @@ fn lowerSwitchDispatch(
     const cond_ty = self.typeOf(cond_ref);
     const switch_br = self.air.unwrapSwitch(switch_inst);
 
-    if (cond_ref.toInterned()) |cond_ip_index| {
+    if (cond_ref.toInterned()) |cond_ip_index| comptime_known: {
         const cond_val: Value = .fromInterned(cond_ip_index);
+        if (cond_val.isUndef(zcu)) break :comptime_known;
+        if (cond_ty.zigTypeTag(zcu) == .pointer and
+            (cond_val.getUnsignedInt(zcu) == null or switch_br.hasAddressItems(zcu))) break :comptime_known;
         // Comptime-known dispatch. Iterate the cases to find the correct
         // one, and branch to the corresponding element of `case_blocks`.
         var it = switch_br.iterateCases();
@@ -1828,8 +1831,33 @@ fn lowerSwitchDispatch(
         return;
     }
 
-    // Runtime-known dispatch.
+    // Runtime-known dispatch. This is also used for an undefined operand, and for addresses that only the linker knows.
     const cond = try self.resolveInst(cond_ref);
+
+    if (switch_br.hasAddressItems(zcu)) {
+        // The cases of an LLVM `switch` have to be integer constants, which addresses are not.
+        var it = switch_br.iterateCases();
+        while (it.next()) |case| {
+            assert(case.ranges.len == 0);
+            const case_block = dispatch_info.case_blocks[case.idx];
+            for (case.items) |item| {
+                const is_item = try self.cmp(.normal, .eq, cond_ty, cond, try self.resolveInst(item));
+                const next_block = try self.wip.block(1, "NextItem");
+                _ = try self.wip.brCond(is_item, case_block, next_block, switch (switch_br.getHint(case.idx)) {
+                    .none, .cold => .none,
+                    .unpredictable => .unpredictable,
+                    .likely => .then_likely,
+                    .unlikely => .else_likely,
+                });
+                case_block.ptr(&self.wip).incoming += 1;
+                self.wip.cursor = .{ .block = next_block };
+            }
+        }
+        const else_block = dispatch_info.case_blocks[dispatch_info.case_blocks.len - 1];
+        else_block.ptr(&self.wip).incoming += 1;
+        _ = try self.wip.br(else_block);
+        return;
+    }
 
     if (dispatch_info.jmp_table) |jmp_table| {
         // We should use the constructed jump table.
@@ -1927,12 +1955,12 @@ fn lowerSwitchDispatch(
         const case_block = dispatch_info.case_blocks[case.idx];
 
         for (case.items) |item| {
-            const llvm_item = (try self.resolveInst(item)).toConst().?;
-            const llvm_int_item = if (cond_ty.zigTypeTag(zcu) == .pointer)
-                try o.builder.castConst(.ptrtoint, llvm_item, llvm_usize)
+            // LLVM needs an integer constant here, and does not fold a cast from a pointer to one.
+            const llvm_item = if (cond_ty.zigTypeTag(zcu) == .pointer)
+                try o.builder.intConst(llvm_usize, Value.fromInterned(item.toInterned().?).toUnsignedInt(zcu))
             else
-                llvm_item;
-            try wip_switch.addCase(llvm_int_item, case_block, &self.wip);
+                (try self.resolveInst(item)).toConst().?;
+            try wip_switch.addCase(llvm_item, case_block, &self.wip);
         }
         case_block.ptr(&self.wip).incoming += @intCast(case.items.len);
 

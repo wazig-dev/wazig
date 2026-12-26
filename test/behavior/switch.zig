@@ -680,7 +680,6 @@ test "switch prong pointer capture alignment" {
 test "switch on pointer type" {
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/llvm/llvm-project/issues/176634
 
     const S = struct {
         const X = struct {
@@ -2046,9 +2045,6 @@ test "switch on the addresses of globals" {
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_c) return error.SkipZigTest; // TODO
-    if (builtin.zig_backend == .stage2_llvm) return error.SkipZigTest; // TODO
-    if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest; // TODO
 
     const S = struct {
         var a: u32 = 0;
@@ -2065,11 +2061,49 @@ test "switch on the addresses of globals" {
                 else => 3,
             };
         }
+
+        const fixed: *const u32 = @ptrFromInt(0x1000);
+
+        noinline fn mixed(ptr: *const u32) u8 {
+            return switch (ptr) {
+                fixed, &a => 0,
+                &b => 1,
+                else => 2,
+            };
+        }
+
+        var list: [3]u32 = @splat(0);
+
+        noinline fn steps(start: *const u32) u8 {
+            var count: u8 = 0;
+            return state: switch (start) {
+                &a => {
+                    count += 1;
+                    continue :state if (count < 3) &list[1] else &e;
+                },
+                &list[1] => {
+                    count += 1;
+                    continue :state &a;
+                },
+                &list[2] => 10,
+                else => count,
+            };
+        }
     };
     try expect(S.index(&S.a) == 0);
     try expect(S.index(&S.b) == 1);
     try expect(S.index(&S.d) == 2);
     try expect(S.index(&S.e) == 3);
+
+    try expect(S.mixed(S.fixed) == 0);
+    try expect(S.mixed(&S.a) == 0);
+    try expect(S.mixed(&S.b) == 1);
+    try expect(S.mixed(&S.c) == 2);
+
+    try expect(S.steps(&S.a) == 3);
+    try expect(S.steps(&S.list[1]) == 4);
+    try expect(S.steps(&S.list[2]) == 10);
+    try expect(S.steps(&S.list[0]) == 0);
 }
 
 test "dense switch else prong" {

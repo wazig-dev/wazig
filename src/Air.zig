@@ -2182,6 +2182,17 @@ pub const UnwrappedSwitch = struct {
         return @fromBackingInt(@intCast(bits));
     }
 
+    /// Whether an item is an address that only the linker knows. Such items can neither be put
+    /// in order nor be used where an integer constant is needed.
+    pub fn hasAddressItems(us: UnwrappedSwitch, zcu: *const Zcu) bool {
+        if (us.air.typeOf(us.operand, &zcu.intern_pool).zigTypeTag(zcu) != .pointer) return false;
+        var it = us.iterateCases();
+        while (it.next()) |case| for (case.items) |item| {
+            if (Value.fromInterned(item.toInterned().?).getUnsignedInt(zcu) == null) return true;
+        };
+        return false;
+    }
+
     pub fn iterateCases(us: UnwrappedSwitch) CaseIterator {
         return .{
             .air = us.air,

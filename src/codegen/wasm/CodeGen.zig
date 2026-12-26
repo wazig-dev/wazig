@@ -9234,11 +9234,12 @@ fn airSwitchBr(cg: *CodeGen, inst: Air.Inst.Index, is_dispatch_loop: bool) Inner
     const branch_count = switch_br.cases_len + @intFromBool(!elide_unreachable_else); // if else branch is missing in safe modes, we trap when failing all conditions
     const explicit_case_count = switch_br.cases_len - @intFromBool(elide_unreachable_else);
 
-    var min: ?Value = null;
-    var max: ?Value = null;
+    const has_address_items = switch_br.hasAddressItems(zcu);
+    var min: ?Value = if (has_address_items) .zero_usize else null;
+    var max: ?Value = min;
     var branching_size: u32 = 0; // single item +1, range +2
 
-    {
+    if (!has_address_items) {
         var cases_it = switch_br.iterateCases();
         while (cases_it.next()) |case| {
             if (case.idx >= explicit_case_count) break;
@@ -9269,6 +9270,7 @@ fn airSwitchBr(cg: *CodeGen, inst: Air.Inst.Index, is_dispatch_loop: bool) Inner
     defer cg.gpa.free(limbs);
 
     const width_maybe: ?u32 = width: {
+        if (has_address_items) break :width null;
         var width_bigint: std.math.big.int.Mutable = .{ .limbs = limbs, .positive = undefined, .len = undefined };
         width_bigint.sub(max_bigint, min_bigint);
         width_bigint.addScalar(width_bigint.toConst(), 1);
