@@ -13,6 +13,15 @@ This document catalogs the compiler, linker, standard library, and C library (`l
 - **Thread-local variables in C and C++ on Preview 3:** threads no longer share them. A build that compiles C or C++ for Preview 3 with `-fno-single-threaded` turns on the `atomics` and `bulk_memory` CPU features and uses wazig's own linker. It fails if you turn one of them off or ask for LLD. Variables that are defined in another file or in a static library now link.
 - **WASI Preview 3 files:** all files have the same device number, and `O_NONBLOCK` is kept.
 - **`fma`, `fmaf`, and `fmal`:** they no longer call themselves forever on targets without an instruction for them, such as WebAssembly.
+- **Optional error sets on x86_64:** the self-hosted backend compared the wrong bytes for `==` and `!=` on types such as `?anyerror`, so the result could be anything, even for `null == null`.
+- **`switch` on x86_64:** the self-hosted backend compiled some `switch` expressions incorrectly:
+  - On integers wider than 64 bits, the wrong prong could run, other variables could change, or the compiler could crash.
+  - In a function that uses many registers, other variables could change after a `switch` on 33 to 63 bits.
+  - A labeled `switch` on a signed integer with more than 128 values could crash the program.
+  - A labeled `switch` on the remainder of an 8-bit division could run the wrong prong or crash the program.
+  - On a packed struct or union, the `else` prong could run when bits outside of its fields were not zero. The compiler crashed when it was wider than 128 bits and the CPU has AVX2.
+  - The compiler crashed when the items were addresses of global variables.
+  - With `-fstrip`, a `switch` on a float `==` or `!=` could run the wrong prong when the result was used again later.
 
 ## v1.0.0-beta.2
 

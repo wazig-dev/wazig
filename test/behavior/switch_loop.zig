@@ -696,3 +696,108 @@ test "switch loop returning slice in tuple literal under high register pressure"
     try S.check(.start, true);
     try expect(S.checkPair(S.makePair(0, 0)) == 120);
 }
+
+test "switch loop on a signed integer with more than half of its values" {
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn next(start: i8, then: i8) i32 {
+            var first = true;
+            return loop: switch (start) {
+                inline -100...100 => |x| {
+                    if (!first) break :loop x;
+                    first = false;
+                    continue :loop then;
+                },
+                else => 1000,
+            };
+        }
+    };
+    try expect(S.next(0, -100) == -100);
+    try expect(S.next(0, 100) == 100);
+    try expect(S.next(-100, 27) == 27);
+    try expect(S.next(100, 101) == 1000);
+}
+
+test "switch loop on an 8-bit remainder" {
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn steps(start: u8, then: u8, divisor: u8) u32 {
+            var count: u32 = 0;
+            return loop: switch (start % divisor) {
+                0 => {
+                    count += 10;
+                    if (count == 50) break :loop count;
+                    continue :loop then % divisor;
+                },
+                1 => count + 1,
+                2 => count + 2,
+                3 => count + 3,
+                4 => count + 4,
+                else => count + 5,
+            };
+        }
+    };
+    try expect(S.steps(20, 11, 10) == 11);
+    try expect(S.steps(20, 13, 10) == 13);
+    try expect(S.steps(20, 19, 10) == 15);
+    try expect(S.steps(20, 30, 10) == 50);
+    try expect(S.steps(12, 0, 10) == 2);
+}
+
+test "switch loop with a jump table under high register pressure" {
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        var vals: [13]u64 = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 };
+
+        /// Returns the result of the switch plus the sum of the squares of `vals`, which is 819.
+        noinline fn addSquares(start: u48) u64 {
+            const x0 = vals[0];
+            const x1 = vals[1];
+            const x2 = vals[2];
+            const x3 = vals[3];
+            const x4 = vals[4];
+            const x5 = vals[5];
+            const x6 = vals[6];
+            const x7 = vals[7];
+            const x8 = vals[8];
+            const x9 = vals[9];
+            const x10 = vals[10];
+            const x11 = vals[11];
+            const x12 = vals[12];
+            const r: u64 = loop: switch (start) {
+                2 => continue :loop 3,
+                3 => continue :loop 5,
+                4 => 100,
+                5 => continue :loop @intCast(x3),
+                6 => continue :loop 40,
+                7 => 200,
+                else => 300,
+            };
+            return r +% x0 *% x0 +% x1 *% x1 +% x2 *% x2 +% x3 *% x3 +% x4 *% x4 +% x5 *% x5 +% x6 *% x6 +%
+                x7 *% x7 +% x8 *% x8 +% x9 *% x9 +% x10 *% x10 +% x11 *% x11 +% x12 *% x12;
+        }
+    };
+    // The else prong comes first, because the other calls would leave the right values on the stack.
+    try expect(S.addSquares(9) == 1119);
+    try expect(S.addSquares(0) == 1119);
+    try expect(S.addSquares(1 << 40) == 1119);
+    try expect(S.addSquares(2) == 919);
+    try expect(S.addSquares(4) == 919);
+    try expect(S.addSquares(6) == 1119);
+    try expect(S.addSquares(7) == 1019);
+}

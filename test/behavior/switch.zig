@@ -1670,3 +1670,206 @@ test "union field pointer capture preserves alignment in inline prong" {
     try comptime U.doTheTest(&.{ .a = 123 });
     try comptime U.doTheTest(&.{ .b = 123 });
 }
+
+test "switch on wide integers with more than one item" {
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        var one: u64 = 1;
+
+        fn Pick(comptime T: type) type {
+            return struct {
+                noinline fn pick(x: T) callconv(.c) u64 {
+                    const x0 = one;
+                    const x1 = one;
+                    const x2 = one;
+                    const x3 = one;
+                    const r: u64 = switch (x) {
+                        1 => 6,
+                        (4 << 64) | 3 => 16,
+                        (5 << 64) | 3...(5 << 64) | 9 => 26,
+                        else => 0,
+                    };
+                    return r + x0 + x1 + x2 + x3;
+                }
+            };
+        }
+        noinline fn pickAndUse(x: i128) callconv(.c) i128 {
+            const r: i128 = switch (x) {
+                -1 => 10,
+                -(4 << 64) - 3 => 20,
+                -(6 << 64)...-(5 << 64) - 1 => 30,
+                else => 0,
+            };
+            return r + x;
+        }
+    };
+    try expect(S.Pick(u128).pick(1) == 10);
+    try expect(S.Pick(u128).pick((4 << 64) | 3) == 20);
+    try expect(S.Pick(u128).pick((5 << 64) | 5) == 30);
+    try expect(S.Pick(u128).pick(3) == 4);
+    try expect(S.Pick(i128).pick((4 << 64) | 3) == 20);
+    try expect(S.pickAndUse(-(4 << 64) - 3) == -(4 << 64) + 17);
+    try expect(S.pickAndUse(-(5 << 64) - 1) == -(5 << 64) + 29);
+    try expect(S.pickAndUse(-(5 << 64)) == -(5 << 64));
+    try expect(S.pickAndUse(-(6 << 64) - 1) == -(6 << 64) - 1);
+}
+
+test "dense switch on integers wider than 64 bits" {
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn prong(x: u65) u8 {
+            return switch (x) {
+                4...5, 8 => 'a',
+                1, 10, 14...15 => 'b',
+                2, 16 => 'c',
+                12 => 'd',
+                else => 'e',
+            };
+        }
+        noinline fn loop(start: u128) u64 {
+            var steps: u64 = 0;
+            return state: switch (start) {
+                0 => {
+                    steps += 1;
+                    continue :state 3;
+                },
+                1 => steps,
+                2 => 20,
+                3 => {
+                    steps += 1;
+                    continue :state 1;
+                },
+                else => 30,
+            };
+        }
+    };
+    for ("ebceaaeeaebedebbce", 0..) |expected, x| try expect(S.prong(@intCast(x)) == expected);
+    try expect(S.prong((1 << 64) + 2) == 'e');
+    try expect(S.loop(0) == 2);
+    try expect(S.loop((1 << 64) | 1) == 30);
+}
+
+test "switch on wide integers under high register pressure" {
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        var vals: [12]u64 = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+
+        /// The comparison with `1` needs fewer registers than the others.
+        noinline fn sparse(x: u128) u64 {
+            const x0 = vals[0];
+            const x1 = vals[1];
+            const x2 = vals[2];
+            const x3 = vals[3];
+            const x4 = vals[4];
+            const x5 = vals[5];
+            const x6 = vals[6];
+            const x7 = vals[7];
+            const x8 = vals[8];
+            const x9 = vals[9];
+            const x10 = vals[10];
+            const x11 = vals[11];
+            const r: u64 = switch (x) {
+                1, (1 << 100) + 1, (1 << 90)...(1 << 90) + 9 => 100,
+                2, (1 << 110) + 1, (1 << 111)...(1 << 111) + 9 => 200,
+                else => 300,
+            };
+            return r + x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7 + x8 + x9 + x10 + x11;
+        }
+    };
+    try expect(S.sparse(1) == 178);
+    try expect(S.sparse((1 << 100) + 1) == 178);
+    try expect(S.sparse((1 << 90) + 9) == 178);
+    try expect(S.sparse(2) == 278);
+    try expect(S.sparse((1 << 110) + 1) == 278);
+    try expect(S.sparse((1 << 111) + 5) == 278);
+    try expect(S.sparse(3) == 378);
+    try expect(S.sparse((1 << 90) + 10) == 378);
+    try expect(S.sparse((1 << 111) + 10) == 378);
+}
+
+test "switch on a packed struct ignores padding bits" {
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest; // TODO
+
+    const S = struct {
+        fn Fields(comptime T: type) type {
+            return packed struct(@Int(.unsigned, 2 * @bitSizeOf(T))) { a: T, b: T };
+        }
+        noinline fn pick(comptime T: type, x: T) u8 {
+            const Half = @FieldType(T, "a");
+            return switch (x) {
+                .{ .a = 1, .b = 0 } => 1,
+                .{ .a = 1, .b = 1 } => 2,
+                .{ .a = 0, .b = 1 } => 3,
+                .{ .a = 0, .b = 0 }, .{ .a = maxInt(Half), .b = 2 } => 4,
+                else => 5,
+            };
+        }
+    };
+    inline for (.{ u2, u3, u15, u24, u50, u65, u100 }) |Half| {
+        const T = S.Fields(Half);
+        // The padding bits stay undefined, which is 0xaa in safe builds.
+        var x: T = undefined;
+        x.a = 1;
+        x.b = 1;
+        try expect(S.pick(T, x) == 2);
+        x.b = 0;
+        try expect(S.pick(T, x) == 1);
+        x.a = maxInt(Half);
+        x.b = 2;
+        try expect(S.pick(T, x) == 4);
+        x.b = 3;
+        try expect(S.pick(T, x) == 5);
+    }
+}
+
+test "switch on the addresses of globals" {
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_c) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_llvm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest; // TODO
+
+    const S = struct {
+        var a: u32 = 0;
+        var b: u32 = 0;
+        var c: u32 = 0;
+        var d: u32 = 0;
+        var e: u32 = 0;
+
+        noinline fn index(ptr: *const u32) u8 {
+            return switch (ptr) {
+                &a => 0,
+                &b => 1,
+                &c, &d => 2,
+                else => 3,
+            };
+        }
+    };
+    try expect(S.index(&S.a) == 0);
+    try expect(S.index(&S.b) == 1);
+    try expect(S.index(&S.d) == 2);
+    try expect(S.index(&S.e) == 3);
+}
