@@ -1,7 +1,7 @@
 //! Wrap a core wasm module (with embedded `component-type:<world>` metadata)
 //! into a top-level WebAssembly component.
 //!
-//! Vendored from `cataggar/wabt` (`src/tools/component_new.zig`, Apache-2.0).
+//! Vendored from `wazig-dev/zabt`, formerly `cataggar/wabt` (`src/tools/component_new.zig`, Apache-2.0).
 
 const std = @import("std");
 const core_module = @import("Module.zig");

@@ -1,6 +1,6 @@
 //! WebAssembly Component Model library for Zig's Wasm linker (`wasm32-wasip2`).
 //!
-//! Vendored from `cataggar/wabt` (`src/component/` and `src/tools/component_new.zig`),
+//! Vendored from `wazig-dev/zabt`, formerly `cataggar/wabt` (`src/component/` and `src/tools/component_new.zig`),
 //! licensed under the Apache License, Version 2.0 (see `NOTICE`).
 //!
 //! Provides an in-process, purely in-memory (`[]const u8` -> `[]u8`) pipeline for:
