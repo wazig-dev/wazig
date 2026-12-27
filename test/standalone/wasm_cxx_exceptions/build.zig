@@ -12,6 +12,10 @@ pub fn build(b: *std.Build) void {
         .os_tag = .wasip2,
         .cpu_features_add = std.Target.wasm.featureSet(&.{.exception_handling}),
     });
+    const target_without_exceptions = b.resolveTargetQuery(.{
+        .cpu_arch = .wasm32,
+        .os_tag = .wasip2,
+    });
     const feature_only = b.addObject(.{
         .name = "feature-only",
         .root_module = b.createModule(.{
@@ -22,6 +26,48 @@ pub fn build(b: *std.Build) void {
     feature_only.root_module.addCSourceFile(.{ .file = b.path("feature_only.c") });
     link_step.dependOn(&feature_only.step);
     run_step.dependOn(&feature_only.step);
+
+    const c_without_exceptions = b.createModule(.{
+        .root_source_file = b.path("c_module.zig"),
+        .target = target_without_exceptions,
+        .optimize = optimize,
+    });
+    c_without_exceptions.addCSourceFile(.{
+        .file = b.path("exceptions.cpp"),
+        .flags = &.{"-fwasm-exceptions"},
+    });
+    const root_with_exceptions = b.createModule(.{
+        .root_source_file = b.path("root.zig"),
+        .target = target_with_exceptions,
+        .optimize = optimize,
+    });
+    root_with_exceptions.addImport("c", c_without_exceptions);
+    const root_feature = b.addObject(.{
+        .name = "root-feature-c-no-feature",
+        .root_module = root_with_exceptions,
+    });
+    run_step.dependOn(&root_feature.step);
+
+    const c_with_exceptions = b.createModule(.{
+        .root_source_file = b.path("c_module.zig"),
+        .target = target_with_exceptions,
+        .optimize = optimize,
+    });
+    c_with_exceptions.addCSourceFile(.{
+        .file = b.path("exceptions.cpp"),
+        .flags = &.{"-fwasm-exceptions"},
+    });
+    const root_without_exceptions = b.createModule(.{
+        .root_source_file = b.path("root.zig"),
+        .target = target_without_exceptions,
+        .optimize = optimize,
+    });
+    root_without_exceptions.addImport("c", c_with_exceptions);
+    const c_feature = b.addObject(.{
+        .name = "root-no-feature-c-feature",
+        .root_module = root_without_exceptions,
+    });
+    run_step.dependOn(&c_feature.step);
 
     for ([_]std.Target.Os.Tag{ .wasip2, .wasip3 }) |os_tag| {
         const target = b.resolveTargetQuery(.{
@@ -47,7 +93,7 @@ pub fn build(b: *std.Build) void {
             .root_module = createModule(b, target, optimize),
             .use_lld = false,
         });
-        archive.root_module.addCSourceFile(.{ .file = b.path("exceptions.cpp"), .flags = &.{"-fwasm-exceptions"} });
+        archive.root_module.addCSourceFile(.{ .file = b.path("archive_exceptions.cpp"), .flags = &.{"-fwasm-exceptions"} });
 
         const archive_exe = b.addExecutable(.{
             .name = b.fmt("eh-{t}-archive-no-lld", .{os_tag}),
@@ -74,6 +120,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     auto_feature.addFileArg(b.path("main.cpp"));
+    auto_feature.addFileArg(b.path("archive_exceptions.cpp"));
     auto_feature.addArg("-o");
     const auto_feature_wasm = auto_feature.addOutputFileArg("auto-feature.wasm");
     const run_auto_feature = b.addSystemCommand(&.{ "wasmtime", "run" });
@@ -93,39 +140,124 @@ pub fn build(b: *std.Build) void {
     explicitly_disabled.addFileArg(b.path("main.cpp"));
     explicitly_disabled.addArgs(&.{ "-o", "/dev/null" });
     explicitly_disabled.expectExitCode(1);
-    explicitly_disabled.expectStdErrMatch("-fwasm-exceptions requires the exception_handling CPU feature");
+    explicitly_disabled.expectStdErrMatch("exception handling flags require the exception_handling CPU feature");
     run_step.dependOn(&explicitly_disabled.step);
 
-    const sjlj = b.addSystemCommand(&.{
+    const disabled_last = b.addSystemCommand(&.{
         b.graph.zig_exe,
         "cc",
         "-target",
         "wasm32-wasip2",
-        "-mcpu=generic+exception_handling",
+        "-mcpu=generic-exception_handling",
+        "-Xclang",
         "-mllvm",
-        "-wasm-enable-sjlj",
+        "-Xclang",
+        "-wasm-enable-sjlj=false",
         "-c",
     });
-    sjlj.addFileArg(b.path("sjlj.c"));
-    sjlj.addArg("-o");
-    _ = sjlj.addOutputFileArg("sjlj.o");
-    run_step.dependOn(&sjlj.step);
+    disabled_last.addFileArg(b.path("feature_only.c"));
+    disabled_last.addArgs(&.{ "-o", "/dev/null" });
+    run_step.dependOn(&disabled_last.step);
 
-    const legacy = b.addSystemCommand(&.{
+    const enabled_last = b.addSystemCommand(&.{
         b.graph.zig_exe,
-        "c++",
+        "cc",
+        "-target",
+        "wasm32-wasip2",
+        "-mcpu=generic-exception_handling",
+        "-Xclang",
+        "-mllvm",
+        "-Xclang",
+        "-wasm-enable-sjlj=false",
+        "-Xclang",
+        "-mllvm",
+        "-Xclang",
+        "-wasm-enable-sjlj=TRUE",
+        "-c",
+    });
+    enabled_last.addFileArg(b.path("feature_only.c"));
+    enabled_last.addArgs(&.{ "-o", "/dev/null" });
+    enabled_last.expectExitCode(1);
+    enabled_last.expectStdErrMatch("exception handling flags require the exception_handling CPU feature");
+    run_step.dependOn(&enabled_last.step);
+
+    const exceptions_asm = compileToAssembly(b, "c++", &.{
+        "-target",
+        "wasm32-wasip2",
+        "-fwasm-exceptions",
+    }, "exceptions.cpp", "exceptions.s");
+    expectAssemblyMatch(b, run_step, exceptions_asm, "try_table", true);
+
+    const eh_asm = compileToAssembly(b, "c++", &.{
+        "-target",
+        "wasm32-wasip2",
+        "-mllvm",
+        "-wasm-enable-eh",
+    }, "exceptions.cpp", "eh.s");
+    expectAssemblyMatch(b, run_step, eh_asm, "try_table", true);
+
+    const sjlj_asm = compileToAssembly(b, "cc", &.{
+        "-target",
+        "wasm32-wasip2",
+        "-mllvm",
+        "-wasm-enable-sjlj",
+    }, "sjlj.c", "sjlj.s");
+    expectAssemblyMatch(b, run_step, sjlj_asm, "try_table", true);
+
+    const legacy_asm = compileToAssembly(b, "c++", &.{
         "-target",
         "wasm32-wasip2",
         "-mcpu=generic+exception_handling",
         "-fwasm-exceptions",
         "-mllvm",
         "-wasm-use-legacy-eh=true",
-        "-c",
+    }, "exceptions.cpp", "legacy.s");
+    expectAssemblyMatch(b, run_step, legacy_asm, "try_table", false);
+    expectAssemblyMatch(b, run_step, legacy_asm, "^[[:space:]]+try([[:space:]]|$)", true);
+
+    const response_file = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build-obj",
+        "-target",
+        "wasm32-wasip2",
+        "-mcpu=generic+exception_handling",
+        "-lc",
+        "-cflags",
+        "@sjlj.rsp",
+        "--",
     });
-    legacy.addFileArg(b.path("main.cpp"));
-    legacy.addArg("-o");
-    _ = legacy.addOutputFileArg("legacy.o");
-    run_step.dependOn(&legacy.step);
+    response_file.addFileArg(b.path("sjlj.c"));
+    _ = response_file.addPrefixedOutputFileArg("-femit-bin=", "response-file.o");
+    run_step.dependOn(&response_file.step);
+}
+
+fn compileToAssembly(
+    b: *std.Build,
+    compiler: []const u8,
+    args: []const []const u8,
+    source: []const u8,
+    output: []const u8,
+) std.Build.LazyPath {
+    const compile = b.addSystemCommand(&.{ b.graph.zig_exe, compiler });
+    compile.addArgs(args);
+    compile.addArg("-Wno-unused-command-line-argument");
+    compile.addArg("-S");
+    compile.addFileArg(b.path(source));
+    compile.addArg("-o");
+    return compile.addOutputFileArg(output);
+}
+
+fn expectAssemblyMatch(
+    b: *std.Build,
+    run_step: *std.Build.Step,
+    assembly: std.Build.LazyPath,
+    pattern: []const u8,
+    should_match: bool,
+) void {
+    const grep = b.addSystemCommand(&.{ "grep", "-Eq", pattern });
+    grep.addFileArg(assembly);
+    if (!should_match) grep.expectExitCode(1);
+    run_step.dependOn(&grep.step);
 }
 
 fn addExecutable(
@@ -139,7 +271,7 @@ fn addExecutable(
         .root_module = createModule(b, target, optimize),
     });
     exe.root_module.addCSourceFile(.{ .file = b.path("main.cpp"), .flags = &.{"-fwasm-exceptions"} });
-    exe.root_module.addCSourceFile(.{ .file = b.path("exceptions.cpp"), .flags = &.{"-fwasm-exceptions"} });
+    exe.root_module.addCSourceFile(.{ .file = b.path("archive_exceptions.cpp"), .flags = &.{"-fwasm-exceptions"} });
     return exe;
 }
 
