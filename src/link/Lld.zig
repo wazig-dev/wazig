@@ -1754,6 +1754,14 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
         try argv.append("--error-limit=0");
 
         if (comp.config.lto != .none) {
+            if (target.isWasiLibC() and target.cpu.has(.wasm, .exception_handling)) {
+                try argv.appendSlice(&.{
+                    "--undefined=__wasm_setjmp",
+                    "--undefined=__wasm_setjmp_test",
+                    "--undefined=__wasm_longjmp",
+                    "--undefined=__c_longjmp",
+                });
+            }
             switch (comp.root_mod.optimize_mode) {
                 .debug => {},
                 .small => try argv.append("-O2"),
@@ -1959,6 +1967,9 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
                 if (comp.libunwind_static_lib) |lib| try argv.append(try lib.full_object_path.toString(arena));
             }
             if (comp.zigc_static_lib) |zigc| try argv.append(try zigc.full_object_path.toString(arena));
+            if (target.isWasiLibC() and target.cpu.has(.wasm, .exception_handling)) {
+                try argv.append(try comp.crtFileAsString(arena, "libc.a"));
+            }
         }
 
         if (compiler_rt_path) |p| {

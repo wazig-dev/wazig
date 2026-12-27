@@ -142,10 +142,11 @@ pub fn buildCrtFile(comp: *Compilation, crt_file: CrtFile, prog_node: std.Progre
             }
 
             if (comp.getTarget().cpu.has(.wasm, .exception_handling)) {
-                // Compile libsetjmp.
+                // Keep the setjmp runtime out of LTO so its tag retains the correct symbol type.
                 var args = std.array_list.Managed([]const u8).init(arena);
                 try addCCArgs(comp, arena, &args, .{ .want_O3 = true });
                 try addLibcTopHalfIncludes(comp, arena, &args);
+                try args.appendSlice(&.{ "-fno-lto", "-mllvm", "-wasm-enable-sjlj" });
 
                 for (setjmp_src_files) |file_path| {
                     try libc_sources.append(.{
@@ -805,7 +806,7 @@ const fts_src_files = &[_][]const u8{
 };
 
 const setjmp_src_files = &[_][]const u8{
-    // "wasi/libc-top-half/musl/src/setjmp/wasm32/rt.c", // migrated to lib/c/wasi_sources.zig
+    "wasi/libc-top-half/musl/src/setjmp/wasm32/rt.c",
 };
 
 const emulated_dl_src_files = &[_][]const u8{
