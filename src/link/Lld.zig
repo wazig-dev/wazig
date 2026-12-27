@@ -2191,15 +2191,17 @@ fn spawnLldExtra(
             return error.AlreadyReported;
         },
         .signal => |sig| {
-            if (comp.clang_passthrough_mode) std.process.abort();
             if (options.diagnose_wasm_cxx_bitcode and result.stderr.len == 0) {
                 if (try findOrdinaryCxxBitcodeInput(comp, arena)) |input| {
-                    return comp.link_diags.fail(
-                        "wasm-ld crashed while compiling LLVM bitcode input '{s}', which uses ordinary C++ exceptions; compile it with -fwasm-exceptions or -fno-exceptions when targeting WebAssembly exception handling",
-                        .{input},
-                    );
+                    const format = "wasm-ld crashed while compiling LLVM bitcode input '{s}', which uses ordinary C++ exceptions; compile it with -fwasm-exceptions or -fno-exceptions when targeting WebAssembly exception handling";
+                    if (comp.clang_passthrough_mode) {
+                        log.err(format, .{input});
+                        std.process.exit(1);
+                    }
+                    return comp.link_diags.fail(format, .{input});
                 }
             }
+            if (comp.clang_passthrough_mode) std.process.abort();
             return comp.link_diags.fail("{s} terminated with signal {t} and stderr:\n{s}", .{ argv[0], sig, result.stderr });
         },
         .stopped => |sig| {

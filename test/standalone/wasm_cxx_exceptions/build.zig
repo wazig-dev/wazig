@@ -316,6 +316,22 @@ pub fn build(b: *std.Build) void {
         .contains = "uses ordinary C++ exceptions; compile it with -fwasm-exceptions or -fno-exceptions",
     };
     link_step.dependOn(&incompatible.step);
+    run_step.dependOn(&incompatible.step);
+
+    const incompatible_cxx = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "c++",
+        "-target",
+        "wasm32-wasip2",
+        "-mcpu=generic+exception_handling",
+        "-flto",
+    });
+    incompatible_cxx.addFileArg(ordinary_bitcode.getEmittedBin());
+    incompatible_cxx.addArg("-o");
+    _ = incompatible_cxx.addOutputFileArg("ordinary-exceptions.wasm");
+    incompatible_cxx.expectExitCode(1);
+    incompatible_cxx.expectStdErrMatch("uses ordinary C++ exceptions");
+    run_step.dependOn(&incompatible_cxx.step);
 
     const ordinary_archive = b.addLibrary(.{
         .name = "ordinary-exceptions-archive",
@@ -360,6 +376,7 @@ pub fn build(b: *std.Build) void {
         .contains = "uses ordinary C++ exceptions; compile it with -fwasm-exceptions or -fno-exceptions",
     };
     link_step.dependOn(&incompatible_archive.step);
+    run_step.dependOn(&incompatible_archive.step);
 }
 
 fn compileToAssembly(
