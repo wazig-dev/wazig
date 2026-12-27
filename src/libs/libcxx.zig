@@ -210,7 +210,7 @@ pub fn buildLibCxx(comp: *Compilation, prog_node: std.Progress.Node) BuildError!
         try cflags.append("-D_LIBCPP_HAS_NO_PRAGMA_SYSTEM_HEADER");
 
         if (target.os.tag.isWasi()) {
-            try cflags.append(if (wasiHasExceptions(target)) "-fwasm-exceptions" else "-fno-exceptions");
+            try cflags.append(if (hasExceptions(target)) "-fwasm-exceptions" else "-fno-exceptions");
         }
 
         try cflags.append("-fvisibility=hidden");
@@ -385,7 +385,7 @@ pub fn buildLibCxxAbi(comp: *Compilation, prog_node: std.Progress.Node) BuildErr
             !target.isWasiLibC() and
             std.mem.eql(u8, cxxabi_src, "src/cxa_thread_atexit.cpp"))
             continue;
-        const no_exceptions = target.os.tag.isWasi() and !wasiHasExceptions(target);
+        const no_exceptions = !hasExceptions(target);
         if (no_exceptions and
             (std.mem.eql(u8, cxxabi_src, "src/cxa_exception.cpp") or std.mem.eql(u8, cxxabi_src, "src/cxa_personality.cpp")))
             continue;
@@ -414,7 +414,7 @@ pub fn buildLibCxxAbi(comp: *Compilation, prog_node: std.Progress.Node) BuildErr
         }
 
         if (target.os.tag.isWasi()) {
-            try cflags.append(if (wasiHasExceptions(target)) "-fwasm-exceptions" else "-fno-exceptions");
+            try cflags.append(if (hasExceptions(target)) "-fwasm-exceptions" else "-fno-exceptions");
         }
 
         try cflags.append("-fvisibility=hidden");
@@ -567,7 +567,7 @@ pub fn addCxxArgs(
     }
 }
 
-/// Whether libc++ and libc++abi are built with Wasm exception handling for WASI targets.
-pub fn wasiHasExceptions(target: *const std.Target) bool {
-    return target.cpu.has(.wasm, .exception_handling);
+/// Whether libc++ and libc++abi are built with exception handling.
+pub fn hasExceptions(target: *const std.Target) bool {
+    return !target.os.tag.isWasi() or target.cpu.has(.wasm, .exception_handling);
 }

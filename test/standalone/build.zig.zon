@@ -27,6 +27,9 @@
         .wasi_libc = .{
             .path = "wasi_libc",
         },
+        .wasi_cxx_no_exceptions = .{
+            .path = "wasi_cxx_no_exceptions",
+        },
         .wasm_cxx_exceptions = .{
             .path = "wasm_cxx_exceptions",
         },

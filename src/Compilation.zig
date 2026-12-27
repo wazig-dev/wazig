@@ -6873,6 +6873,10 @@ pub fn addCCArgs(
         });
     }
 
+    if (!libcxx.hasExceptions(target) and ext.isCpp()) {
+        try argv.append("-fno-exceptions");
+    }
+
     if (target_util.llvmMachineAbi(target)) |mabi| {
         // Clang's integrated Arm assembler doesn't support `-mabi` yet...
         // Clang's FreeBSD driver doesn't support `-mabi` on PPC64 (ELFv2 is used anyway).
@@ -7140,6 +7144,13 @@ pub const FileExt = enum {
     res,
     manifest,
     unknown,
+
+    pub fn isCpp(ext: FileExt) bool {
+        return switch (ext) {
+            .cpp, .hpp, .mm, .hmm => true,
+            else => false,
+        };
+    }
 
     pub fn clangNeedsLanguageOverride(ext: FileExt) bool {
         return switch (ext) {
