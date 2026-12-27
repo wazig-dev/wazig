@@ -808,6 +808,8 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         }
     }
 
+    try validateFunctionExports(wasm);
+
     if (diags.hasErrors()) return error.AlreadyReported;
 
     if (is_obj) {
@@ -1561,16 +1563,33 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     {
         const header_offset = try reserveVecSectionHeader(gpa, binary_bytes);
         var exports_len: usize = 0;
+        var emitted_names: std.StringHashMapUnmanaged(void) = .empty;
+        defer emitted_names.deinit(gpa);
 
         for (wasm.function_exports.keys(), wasm.function_exports.values()) |exp_name, function_index| {
+            if (functionHasObjectExport(wasm, function_index)) continue;
             const name = exp_name.slice(wasm);
             try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(name.len)));
             try binary_bytes.appendSlice(gpa, name);
             try binary_bytes.append(gpa, @backingInt(std.wasm.ExternalKind.function));
             const func_index = Wasm.OutputFunctionIndex.fromFunctionIndex(wasm, function_index);
             try appendLeb128(gpa, binary_bytes, @backingInt(func_index));
+            try emitted_names.put(gpa, name, {});
+            exports_len += 1;
         }
-        exports_len += wasm.function_exports.entries.len;
+
+        for (wasm.object_function_exports.items) |exp| {
+            const function_index = exp.functionIndex(wasm) orelse continue;
+            const name = exp.name.slice(wasm);
+            if (emitted_names.contains(name)) continue;
+            try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(name.len)));
+            try binary_bytes.appendSlice(gpa, name);
+            try binary_bytes.append(gpa, @backingInt(std.wasm.ExternalKind.function));
+            const func_index = Wasm.OutputFunctionIndex.fromFunctionIndex(wasm, function_index);
+            try appendLeb128(gpa, binary_bytes, @backingInt(func_index));
+            try emitted_names.put(gpa, name, {});
+            exports_len += 1;
+        }
 
         if ((wasm.export_table or wasm.shouldExportTable()) and f.indirect_function_table.entries.len > 0) {
             const name = "__indirect_function_table";
@@ -2039,12 +2058,12 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                         const name = resolution.name(wasm).?;
                         var flags = resolution.flags(wasm);
                         if (is_obj) {
-                            const index = Wasm.FunctionIndex.fromResolution(wasm, resolution).?;
-                            for (wasm.function_exports.values()) |export_index| {
-                                if (index == export_index) {
-                                    flags.exported = true;
-                                    break;
-                                }
+                            if (wasm.getExistingString(name)) |name_string| {
+                                if (objectExportMarksSymbol(
+                                    wasm,
+                                    name_string,
+                                    Wasm.FunctionIndex.fromResolution(wasm, resolution).?,
+                                )) flags.exported = true;
                             }
                         }
                         try binary_bytes.append(gpa, @backingInt(Object.Symbol.Tag.function));
@@ -2064,8 +2083,12 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                             wasm,
                             symbol.function_index,
                         );
+                        var flags = symbol.flags;
+                        if (objectExportMarksSymbol(wasm, name_string, symbol.function_index)) {
+                            flags.exported = true;
+                        }
                         try binary_bytes.append(gpa, @backingInt(Object.Symbol.Tag.function));
-                        try appendLeb128(gpa, binary_bytes, symbol.flags.toAbiInteger());
+                        try appendLeb128(gpa, binary_bytes, flags.toAbiInteger());
                         try appendLeb128(gpa, binary_bytes, @backingInt(function_index));
                         try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(name.len)));
                         try binary_bytes.appendSlice(gpa, name);
@@ -2526,6 +2549,46 @@ fn exportedFunctionName(wasm: *const Wasm, func_idx: Wasm.FunctionIndex) ?[]cons
         if (exp_func_idx == func_idx) return exp_name.slice(wasm);
     }
     return null;
+}
+
+fn functionHasObjectExport(wasm: *const Wasm, function_index: Wasm.FunctionIndex) bool {
+    for (wasm.object_function_exports.items) |exp| {
+        if (exp.functionIndex(wasm) == function_index) return true;
+    }
+    return false;
+}
+
+fn objectExportMarksSymbol(
+    wasm: *const Wasm,
+    symbol_name: String,
+    function_index: Wasm.FunctionIndex,
+) bool {
+    for (wasm.object_function_exports.items) |exp| {
+        if (exp.symbol_name.unwrap() != symbol_name) continue;
+        if (exp.functionIndex(wasm) == function_index) return true;
+    }
+    return false;
+}
+
+fn validateFunctionExports(wasm: *Wasm) Allocator.Error!void {
+    const gpa = wasm.base.comp.gpa;
+    const diags = &wasm.base.comp.link_diags;
+    var exports: std.AutoHashMapUnmanaged(String, Wasm.FunctionIndex) = .empty;
+    defer exports.deinit(gpa);
+
+    for (wasm.function_exports.keys(), wasm.function_exports.values()) |name, function_index| {
+        if (functionHasObjectExport(wasm, function_index)) continue;
+        try exports.put(gpa, name, function_index);
+    }
+    for (wasm.object_function_exports.items) |exp| {
+        const function_index = exp.functionIndex(wasm) orelse continue;
+        const gop = try exports.getOrPut(gpa, exp.name);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = function_index;
+        } else if (gop.value_ptr.* != function_index) {
+            diags.addError("symbol collision: {s}", .{exp.name.slice(wasm)});
+        }
+    }
 }
 
 fn emitFeaturesSection(

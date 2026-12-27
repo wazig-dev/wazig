@@ -346,6 +346,7 @@ pub fn parse(
     const globals_start: u32 = @intCast(wasm.object_globals.items.len);
     const tags_start: u32 = @intCast(wasm.object_tags.items.len);
     const init_funcs_start: u32 = @intCast(wasm.object_init_funcs.items.len);
+    const function_exports_start: u32 = @intCast(wasm.object_function_exports.items.len);
     const comdats_start: u32 = @intCast(wasm.object_comdats.items.len);
     const function_imports_start: u32 = @intCast(wasm.object_function_imports.entries.len);
     const global_imports_start: u32 = @intCast(wasm.object_global_imports.entries.len);
@@ -1707,13 +1708,19 @@ pub fn parse(
             .function => |index| {
                 const ptr = index.ptr(wasm);
                 ptr.flags.exported = false;
-                const resolution = Wasm.FunctionImport.Resolution.fromObjectFunction(wasm, index);
-                for (wasm.object_function_imports.values()) |*import| {
-                    if (import.resolution == resolution) import.flags.exported = false;
+                var symbol_name: Wasm.OptionalString = .none;
+                for (ss.symbol_table.items) |symbol| {
+                    const symbol_index = switch (symbol.pointee) {
+                        .function => |i| i,
+                        else => continue,
+                    };
+                    if (symbol_index != index) continue;
+                    if (symbol.flags.exported and symbol.flags.binding != .local) symbol_name = symbol.name;
                 }
                 try wasm.object_function_exports.append(gpa, .{
                     .name = exp.name,
                     .function_index = index,
+                    .symbol_name = symbol_name,
                 });
             },
             inline .table, .memory, .global, .tag => |index| {
@@ -1721,6 +1728,12 @@ pub fn parse(
                 ptr.name = exp.name.toOptional();
                 ptr.flags.exported = true;
             },
+        }
+    }
+    for (wasm.object_function_exports.items[function_exports_start..]) |exp| {
+        const resolution = Wasm.FunctionImport.Resolution.fromObjectFunction(wasm, exp.function_index);
+        for (wasm.object_function_imports.values()) |*import| {
+            if (import.resolution == resolution) import.flags.exported = false;
         }
     }
 

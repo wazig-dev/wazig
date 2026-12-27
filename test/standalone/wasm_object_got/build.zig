@@ -1,4 +1,5 @@
 const std = @import("std");
+const object_exports = @import("object_exports.zig");
 
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
@@ -77,8 +78,7 @@ pub fn build(b: *std.Build) void {
     const run_static_export = invokeI32(b, export_name_direct, "static_api", &.{}, "23\n");
     const duplicate_a = compileFreestandingObject(b, b.path("duplicate_export_a.c"), "duplicate-export-a.o");
     const duplicate_b = compileFreestandingObject(b, b.path("duplicate_export_b.c"), "duplicate-export-b.o");
-    const duplicate_export = linkDuplicateExport(b, optimize, duplicate_a, duplicate_b);
-    const run_duplicate_export = invokeI32(b, duplicate_export, "duplicate", &.{}, "2\n");
+    const duplicate_export_error = linkDuplicateExport(b, optimize, duplicate_a, duplicate_b);
     const stat_export_object = compileObject(b, b.path("stat_export.c"), "stat-export.o");
     const stat_export = linkDynamicStatExport(b, optimize, stat_export_object);
     const check_stat_export = checkExports(b, stat_export, &.{
@@ -276,7 +276,6 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&run_export_name_relocatable.step);
     run_step.dependOn(&run_export_name_relocatable_lld.step);
     run_step.dependOn(&run_static_export.step);
-    run_step.dependOn(&run_duplicate_export.step);
     run_step.dependOn(&run_component_p2.step);
     run_step.dependOn(&run_component_p3.step);
     run_step.dependOn(&run_rdynamic_direct.step);
@@ -298,6 +297,7 @@ pub fn build(b: *std.Build) void {
     link_step.dependOn(&check_export_name_direct.step);
     link_step.dependOn(&check_export_name_relocatable.step);
     link_step.dependOn(&check_export_name_relocatable_lld.step);
+    link_step.dependOn(&duplicate_export_error.step);
     link_step.dependOn(&check_stat_export.step);
     link_step.dependOn(&component_p2.step.step);
     link_step.dependOn(&component_p3.step.step);
@@ -309,6 +309,7 @@ pub fn build(b: *std.Build) void {
     link_step.dependOn(&check_self_hosted_import_lld.step);
     link_step.dependOn(&check_self_hosted_import_archive.step);
     link_step.dependOn(&check_weak_zig_data.step);
+    object_exports.add(b, optimize, run_step, link_step);
     b.default_step = link_step;
 }
 
@@ -602,7 +603,7 @@ fn linkDuplicateExport(
     optimize: std.builtin.OptimizeMode,
     first: std.Build.LazyPath,
     second: std.Build.LazyPath,
-) std.Build.LazyPath {
+) *std.Build.Step.Run {
     const command = b.addSystemCommand(&.{
         b.graph.zig_exe,
         "build-exe",
@@ -614,7 +615,10 @@ fn linkDuplicateExport(
     });
     command.addFileArg(first);
     command.addFileArg(second);
-    return command.addPrefixedOutputFileArg("-femit-bin=", "duplicate-export.wasm");
+    _ = command.addPrefixedOutputFileArg("-femit-bin=", "duplicate-export.wasm");
+    command.expectExitCode(1);
+    command.expectStdErrMatch("symbol collision: duplicate");
+    return command;
 }
 
 fn checkExports(

@@ -1514,6 +1514,19 @@ pub const ObjectFunction = extern struct {
 pub const ObjectFunctionExport = extern struct {
     name: String,
     function_index: ObjectFunctionIndex,
+    symbol_name: OptionalString,
+
+    pub fn isSelected(exp: ObjectFunctionExport, wasm: *const Wasm) bool {
+        const symbol_name = exp.symbol_name.unwrap() orelse return true;
+        const import = wasm.object_function_imports.getPtr(symbol_name) orelse return false;
+        if (import.resolution == .unresolved) return false;
+        return import.resolution == FunctionImport.Resolution.fromObjectFunction(wasm, exp.function_index);
+    }
+
+    pub fn functionIndex(exp: ObjectFunctionExport, wasm: *const Wasm) ?FunctionIndex {
+        if (!exp.isSelected(wasm)) return null;
+        return FunctionIndex.fromResolution(wasm, .fromObjectFunction(wasm, exp.function_index));
+    }
 };
 
 pub const GlobalImport = extern struct {
@@ -4533,12 +4546,8 @@ pub fn prelink(wasm: *Wasm, prog_node: std.Progress.Node) link.Error!void {
         }
     }
     for (wasm.object_function_exports.items) |exp| {
+        if (!exp.isSelected(wasm)) continue;
         try markFunction(wasm, exp.function_index, false);
-        try wasm.function_exports.put(
-            gpa,
-            exp.name,
-            FunctionIndex.fromResolution(wasm, .fromObjectFunction(wasm, exp.function_index)).?,
-        );
     }
     for (wasm.object_global_imports.keys(), wasm.object_global_imports.values(), 0..) |name, *import, i| {
         if (import.flags.isIncluded(rdynamic, is_obj)) {
