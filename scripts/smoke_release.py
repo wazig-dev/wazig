@@ -349,8 +349,10 @@ class Smoke:
         self.run([*self.compiler, "cc", "--target=wasm32-wasip1", "-S", "target.c", "-o", "target.s"])
         self.run([*self.compiler, "cc", "--target=wasm64-unknown-wasi-musl", "-c", "target.c", "-o", "target.o"])
         self.run([*self.compiler, "cc", "--target=wasm32-unknown-wasip2", "--version"])
+        threads = "--target=wasm32-wasip1-threads"
+        self.run([*self.compiler, "cc", threads, "--target=wasm32-wasip2", "-c", "target.c", "-o", "target.o"])
         error_output = self.run_failing(
-            [*self.compiler, "cc", "--target=wasm32-wasip1-threads", "-c", "target.c"]
+            [*self.compiler, "cc", threads, "-c", "target.c"]
         )
         self.expect(error_output, "threads on WASI Preview 1 are not supported")
 

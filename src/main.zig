@@ -2148,15 +2148,7 @@ fn buildOutputType(
             while (it.has_next) {
                 it.next(io) catch |err| fatal("unable to parse command line parameters: {t}", .{err});
                 switch (it.zig_equivalent) {
-                    .target => {
-                        target_arch_os_abi = normalizeClangWasiTarget(arena, it.only_arg) catch |err| switch (err) {
-                            error.UnsupportedWasiThreadsTarget => fatal(
-                                "unsupported target {q}: threads on WASI Preview 1 are not supported",
-                                .{it.only_arg},
-                            ),
-                            error.OutOfMemory => return error.OutOfMemory,
-                        };
-                    },
+                    .target => target_arch_os_abi = it.only_arg, // example: -target riscv64-linux-unknown
                     .o => {
                         // We handle -o /dev/null equivalent to -fno-emit-bin because
                         // otherwise our atomic rename into place will fail. This also
@@ -3367,6 +3359,16 @@ fn buildOutputType(
                 // For example `zig cc` and no args should print the "no input files" message.
                 // There could be other reasons to punt to clang, for example, --help.
                 return process.exit(try clangMain(arena, all_args));
+            }
+
+            if (target_arch_os_abi) |target| {
+                target_arch_os_abi = normalizeClangWasiTarget(arena, target) catch |err| switch (err) {
+                    error.UnsupportedWasiThreadsTarget => fatal(
+                        "unsupported target {q}: threads on WASI Preview 1 are not supported",
+                        .{target},
+                    ),
+                    error.OutOfMemory => |e| return e,
+                };
             }
         },
     }
