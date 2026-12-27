@@ -167,7 +167,15 @@ pub fn main(init: process.Init) !void {
 
     try installStaging(arena, io, staging, destination, destination_state);
     keep_staging = true;
-    std.log.info("WASI SDK {s} layout written to {s}", .{ sdk_version, destination });
+    std.log.info("WASI SDK {s} layout written to {s}", .{
+        sdk_version,
+        try pathWithTrailingSeparator(arena, destination),
+    });
+}
+
+fn pathWithTrailingSeparator(arena: Allocator, path: []const u8) ![]const u8 {
+    if (path.len != 0 and fs.path.isSep(path[path.len - 1])) return path;
+    return std.fmt.allocPrint(arena, "{s}{s}", .{ path, fs.path.sep_str });
 }
 
 fn selectTarget(value: []const u8, selected: *[targets.len]bool, any_target: *bool) void {

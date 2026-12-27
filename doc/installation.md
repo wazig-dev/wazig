@@ -60,8 +60,10 @@ Projects that require `WASI_SDK_PATH`, including .NET's WASI workload, can use a
 
 ```sh
 wazig wasi-sdk /path/to/wazig-wasi-sdk
-export WASI_SDK_PATH=/path/to/wazig-wasi-sdk
+export WASI_SDK_PATH=/path/to/wazig-wasi-sdk/
 ```
+
+Keep the trailing slash on `WASI_SDK_PATH`: .NET joins paths such as `bin/clang` directly to it.
 
 The default `VERSION` is 34.0, whose C++ ABI wazig matches. Use `--sdk-version <version>` when a consumer pins another exact version; the command warns that the C++ ABI may not match but writes the requested version. Use `--target wasm32-wasip2` to build only one target when the other Preview versions are not needed.
 
