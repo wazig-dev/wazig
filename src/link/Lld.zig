@@ -1737,35 +1737,33 @@ fn findOrdinaryCxxBitcodeInput(comp: *Compilation, arena: Allocator) !?[]const u
     return null;
 }
 
+/// A possible reason for a crash of `wasm-ld`, which gives none itself.
+fn ordinaryCxxBitcodeNote(comp: *Compilation, arena: Allocator) !?[]const u8 {
+    const input = try findOrdinaryCxxBitcodeInput(comp, arena) orelse return null;
+    return try arena.print(
+        "\nnote: this can happen because LLVM bitcode in '{s}' uses ordinary C++ exceptions; compile it with -fwasm-exceptions or -fno-exceptions when targeting WebAssembly exception handling",
+        .{input},
+    );
+}
+
 fn wasmUseLegacyEh(comp: *const Compilation) bool {
     var use_legacy: ?bool = null;
     updateWasmUseLegacyEh(&use_legacy, comp.global_cc_argv);
     updateWasmUseLegacyEh(&use_legacy, comp.root_mod.cc_argv);
+    for (comp.c_source_files) |src| updateWasmUseLegacyEh(&use_legacy, src.extra_flags);
     return use_legacy orelse false;
 }
 
 fn updateWasmUseLegacyEh(use_legacy: *?bool, argv: []const []const u8) void {
-    var i: usize = 0;
-    while (i < argv.len) : (i += 1) {
-        const arg = argv[i];
-        if (mem.eql(u8, arg, "-mllvm")) {
-            if (i + 1 == argv.len) continue;
-            i += 1;
-            updateWasmUseLegacyEhArg(use_legacy, argv[i]);
-        } else if (mem.cutPrefix(u8, arg, "-mllvm=")) |mllvm_arg| {
-            updateWasmUseLegacyEhArg(use_legacy, mllvm_arg);
+    for (argv) |arg| {
+        // The option is an argument of `-mllvm`, also when `-Xclang` passes both on.
+        const option = mem.cutPrefix(u8, arg, "-mllvm=") orelse arg;
+        const suffix = mem.cutPrefix(u8, option, "-wasm-use-legacy-eh") orelse continue;
+        if (suffix.len == 0 or std.ascii.eqlIgnoreCase(suffix, "=true") or mem.eql(u8, suffix, "=1")) {
+            use_legacy.* = true;
+        } else if (std.ascii.eqlIgnoreCase(suffix, "=false") or mem.eql(u8, suffix, "=0")) {
+            use_legacy.* = false;
         }
-    }
-}
-
-fn updateWasmUseLegacyEhArg(use_legacy: *?bool, arg: []const u8) void {
-    const suffix = mem.cutPrefix(u8, arg, "-wasm-use-legacy-eh") orelse return;
-    if (suffix.len == 0) {
-        use_legacy.* = true;
-    } else if (mem.eql(u8, suffix, "=true") or mem.eql(u8, suffix, "=1")) {
-        use_legacy.* = true;
-    } else if (mem.eql(u8, suffix, "=false") or mem.eql(u8, suffix, "=0")) {
-        use_legacy.* = false;
     }
 }
 
@@ -2202,23 +2200,36 @@ fn spawnLldExtra(
 
     switch (result.term) {
         .exited => |code| if (code != 0) {
-            if (comp.clang_passthrough_mode) std.process.exit(code);
+            // LLD exits with 1 after an error. Another code is a crash on Windows, which has no signals.
+            const cause: ?[]const u8 = if (options.diagnose_wasm_cxx_bitcode and code != 1)
+                try ordinaryCxxBitcodeNote(comp, arena)
+            else
+                null;
+            if (comp.clang_passthrough_mode) {
+                if (cause) |note| log.err("wasm-ld failed with code {d}{s}", .{ code, note });
+                std.process.exit(code);
+            }
+            if (cause) |note| {
+                return comp.link_diags.fail("wasm-ld failed with code {d} and stderr:\n{s}{s}", .{ code, result.stderr, note });
+            }
             comp.link_diags.lockAndParseLldStderr(argv[1], result.stderr);
             return error.AlreadyReported;
         },
         .signal => |sig| {
-            if (options.diagnose_wasm_cxx_bitcode) {
-                if (try findOrdinaryCxxBitcodeInput(comp, arena)) |input| {
-                    const format = "wasm-ld crashed while compiling LLVM bitcode input '{s}', which uses ordinary C++ exceptions; compile it with -fwasm-exceptions or -fno-exceptions when targeting WebAssembly exception handling";
-                    if (comp.clang_passthrough_mode) {
-                        log.err(format, .{input});
-                        std.process.exit(1);
-                    }
-                    return comp.link_diags.fail(format, .{input});
+            const cause: ?[]const u8 = if (options.diagnose_wasm_cxx_bitcode)
+                try ordinaryCxxBitcodeNote(comp, arena)
+            else
+                null;
+            if (comp.clang_passthrough_mode) {
+                if (cause) |note| {
+                    log.err("wasm-ld terminated with signal {t}{s}", .{ sig, note });
+                    std.process.exit(1);
                 }
+                std.process.abort();
             }
-            if (comp.clang_passthrough_mode) std.process.abort();
-            return comp.link_diags.fail("{s} terminated with signal {t} and stderr:\n{s}", .{ argv[0], sig, result.stderr });
+            return comp.link_diags.fail("{s} terminated with signal {t} and stderr:\n{s}{s}", .{
+                argv[0], sig, result.stderr, cause orelse "",
+            });
         },
         .stopped => |sig| {
             if (comp.clang_passthrough_mode) std.process.abort();

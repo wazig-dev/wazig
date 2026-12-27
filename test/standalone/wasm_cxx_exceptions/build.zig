@@ -252,13 +252,18 @@ pub fn build(b: *std.Build) void {
         "-fwasm-exceptions",
         "-flto",
         "-mllvm",
-        "-wasm-use-legacy-eh=true",
+        "-wasm-use-legacy-eh=TRUE",
     });
     legacy_link.addFileArg(b.path("main.cpp"));
     legacy_link.addFileArg(b.path("archive_exceptions.cpp"));
     legacy_link.addArg("-o");
-    _ = legacy_link.addOutputFileArg("legacy.wasm");
-    run_step.dependOn(&legacy_link.step);
+    const legacy_wasm = legacy_link.addOutputFileArg("legacy.wasm");
+    const legacy_encoding = b.addSystemCommand(&.{ "wasmtime", "compile", "-o" });
+    _ = legacy_encoding.addOutputFileArg("legacy.cwasm");
+    legacy_encoding.addFileArg(legacy_wasm);
+    legacy_encoding.expectExitCode(1);
+    legacy_encoding.expectStdErrMatch("legacy_exceptions feature required for try instruction");
+    run_step.dependOn(&legacy_encoding.step);
 
     const response_file = b.addSystemCommand(&.{
         b.graph.zig_exe,
@@ -322,7 +327,7 @@ pub fn build(b: *std.Build) void {
     });
     incompatible.root_module.addObject(ordinary_bitcode);
     incompatible.expect_errors = .{
-        .contains = "which uses ordinary C++ exceptions; compile it with -fwasm-exceptions or -fno-exceptions when targeting WebAssembly exception handling",
+        .contains = "uses ordinary C++ exceptions; compile it with -fwasm-exceptions or -fno-exceptions when targeting WebAssembly exception handling",
     };
     incompatible.getEmittedBin().addStepDependencies(link_step);
     incompatible.getEmittedBin().addStepDependencies(run_step);
@@ -370,7 +375,7 @@ pub fn build(b: *std.Build) void {
     incompatible_archive.root_module.addCSourceFile(.{ .file = b.path("ordinary_archive_main.cpp") });
     incompatible_archive.root_module.linkLibrary(ordinary_archive);
     incompatible_archive.expect_errors = .{
-        .contains = "which uses ordinary C++ exceptions; compile it with -fwasm-exceptions or -fno-exceptions when targeting WebAssembly exception handling",
+        .contains = "uses ordinary C++ exceptions; compile it with -fwasm-exceptions or -fno-exceptions when targeting WebAssembly exception handling",
     };
     incompatible_archive.getEmittedBin().addStepDependencies(link_step);
     incompatible_archive.getEmittedBin().addStepDependencies(run_step);
