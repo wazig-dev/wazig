@@ -1086,7 +1086,7 @@ fn buildOutputType(
     // These are before resolving sysroot.
     var extra_cflags: std.ArrayList([]const u8) = .empty;
     var extra_rcflags: std.ArrayList([]const u8) = .empty;
-    var cli_wasm_exceptions = false;
+    var cli_cc_argv: std.ArrayList([]const u8) = .empty;
     var symbol_wrap_set: std.array_hash_map.String(void) = .empty;
     var rc_includes: std.zig.RcIncludes = .any;
     var manifest_file: ?[]const u8 = null;
@@ -1154,7 +1154,7 @@ fn buildOutputType(
         .rc_source_files = .empty,
 
         .llvm_m_args = .empty,
-        .cli_wasm_exceptions = false,
+        .cli_wasm_exception_handling = false,
         .sysroot = null,
         .lib_dir_args = .empty, // populated from CLI arg parsing
         .lib_directories = .empty, // populated by createModule()
@@ -2119,13 +2119,7 @@ fn buildOutputType(
                         }
                     },
                     .other => {
-                        for (it.other_args) |cc_arg| {
-                            if (mem.eql(u8, cc_arg, "-fwasm-exceptions")) {
-                                cli_wasm_exceptions = true;
-                            } else if (mem.eql(u8, cc_arg, "-fno-wasm-exceptions")) {
-                                cli_wasm_exceptions = false;
-                            }
-                        }
+                        try cli_cc_argv.appendSlice(arena, it.other_args);
                         try cc_argv.appendSlice(arena, it.other_args);
                     },
                     .positional => switch (file_ext orelse Compilation.classifyFileExt(mem.sliceTo(it.only_arg, 0))) {
@@ -3300,7 +3294,8 @@ fn buildOutputType(
                     }
                 },
             }
-            create_module.cli_wasm_exceptions = cli_wasm_exceptions;
+            create_module.cli_wasm_exception_handling =
+                wasmExceptionHandlingEnabled(cli_cc_argv.items);
             if (create_module.c_source_files.items.len == 0 and
                 !anyObjectLinkInputs(create_module.cli_link_inputs.items) and
                 root_src_file == null)
@@ -4158,7 +4153,7 @@ const CreateModule = struct {
     /// This array is populated by zig cc frontend and then has to be converted to zig-style
     /// CPU features.
     llvm_m_args: std.ArrayList([]const u8),
-    cli_wasm_exceptions: bool,
+    cli_wasm_exception_handling: bool,
     sysroot: ?[]const u8,
     lib_dir_args: std.ArrayList([]const u8),
     lib_directories: std.ArrayList(Directory),
@@ -4271,7 +4266,7 @@ fn createModule(
         if (has_c_source_files and explicitly_multithreaded and target_query.os_tag == .wasip3) {
             addWasip3MultithreadedCFeatures(&target_query);
         }
-        if (create_module.cli_wasm_exceptions) {
+        if (create_module.cli_wasm_exception_handling) {
             addWasmExceptionHandlingFeature(&target_query);
         }
         const target = std.zig.resolveTargetQueryOrFatal(io, target_query);
@@ -5059,11 +5054,65 @@ fn addWasmExceptionHandlingFeature(target_query: *std.Target.Query) void {
     if (!(target_query.cpu_arch orelse builtin.cpu.arch).isWasm()) return;
     if (std.Target.wasm.featureSetHasAny(target_query.cpu_features_sub, &.{.exception_handling})) {
         fatal(
-            "-fwasm-exceptions requires the exception_handling CPU feature; remove the explicit feature disable",
+            "WebAssembly exception handling flags require the exception_handling CPU feature; remove the explicit feature disable",
             .{},
         );
     }
     target_query.cpu_features_add.addFeatureSet(std.Target.wasm.featureSet(&.{.exception_handling}));
+}
+
+fn wasmExceptionHandlingEnabled(argv: []const []const u8) bool {
+    var wasm_exceptions = false;
+    var enable_eh = false;
+    var enable_sjlj = false;
+
+    var i: usize = 0;
+    while (i < argv.len) : (i += 1) {
+        const arg = argv[i];
+        if (mem.eql(u8, arg, "-fwasm-exceptions")) {
+            wasm_exceptions = true;
+            continue;
+        }
+        if (mem.eql(u8, arg, "-fno-wasm-exceptions")) {
+            wasm_exceptions = false;
+            continue;
+        }
+
+        const joined_mllvm = if (mem.cutPrefix(u8, arg, "-mllvm=")) |mllvm_arg|
+            mllvm_arg
+        else
+            mem.cutPrefix(u8, arg, "--mllvm=");
+        const mllvm_arg = joined_mllvm orelse mllvm_arg: {
+            if (!mem.eql(u8, arg, "-mllvm") and !mem.eql(u8, arg, "--mllvm")) continue;
+            if (i + 1 == argv.len) continue;
+            i += 1;
+            if (mem.eql(u8, argv[i], "-Xclang")) {
+                if (i + 1 == argv.len) continue;
+                i += 1;
+            }
+            break :mllvm_arg mem.cutPrefix(u8, argv[i], "-Xclang=") orelse argv[i];
+        };
+
+        if (wasmMllvmBoolValue(mllvm_arg, "wasm-enable-eh")) |enabled| {
+            enable_eh = enabled;
+        } else if (wasmMllvmBoolValue(mllvm_arg, "wasm-enable-sjlj")) |enabled| {
+            enable_sjlj = enabled;
+        }
+    }
+
+    return wasm_exceptions or enable_eh or enable_sjlj;
+}
+
+fn wasmMllvmBoolValue(arg: []const u8, name: []const u8) ?bool {
+    const option = mem.cutPrefix(u8, arg, "-") orelse return null;
+    if (option.len == 0 or option[0] == '-') return null;
+    const suffix = mem.cutPrefix(u8, option, name) orelse return null;
+    if (suffix.len == 0) return true;
+    if (suffix[0] != '=') return null;
+    const value = suffix[1..];
+    if (std.ascii.eqlIgnoreCase(value, "true") or mem.eql(u8, value, "1")) return true;
+    if (std.ascii.eqlIgnoreCase(value, "false") or mem.eql(u8, value, "0")) return false;
+    return null;
 }
 
 fn updateModule(comp: *Compilation, color: Color, prog_node: std.Progress.Node) UpdateModuleError!void {
