@@ -250,6 +250,8 @@ pub fn worldExportSymbols(arena: Allocator, opts: LinkComponentOptions) ![]const
             try symbols.append(arena, try std.fmt.allocPrint(arena, "[callback][async-lift]{s}", .{name}));
             try symbols.append(arena, try std.fmt.allocPrint(arena, "[async-lift-stackful]{s}", .{name}));
             try symbols.append(arena, try std.fmt.allocPrint(arena, "cabi_post_{s}", .{name}));
+            try symbols.append(arena, try std.fmt.allocPrint(arena, "[async-lift]cabi_post_{s}", .{name}));
+            try symbols.append(arena, try std.fmt.allocPrint(arena, "[async-lift-stackful]cabi_post_{s}", .{name}));
         }
         for (ext.type_slots) |slot| switch (slot) {
             .sub_resource => |name| try symbols.append(
@@ -265,6 +267,9 @@ pub fn worldExportSymbols(arena: Allocator, opts: LinkComponentOptions) ![]const
             try symbols.append(arena, try std.fmt.allocPrint(arena, "[async-lift]{s}", .{func.name}));
             try symbols.append(arena, try std.fmt.allocPrint(arena, "[callback][async-lift]{s}", .{func.name}));
             try symbols.append(arena, try std.fmt.allocPrint(arena, "[async-lift-stackful]{s}", .{func.name}));
+            try symbols.append(arena, try std.fmt.allocPrint(arena, "cabi_post_{s}", .{func.name}));
+            try symbols.append(arena, try std.fmt.allocPrint(arena, "[async-lift]cabi_post_{s}", .{func.name}));
+            try symbols.append(arena, try std.fmt.allocPrint(arena, "[async-lift-stackful]cabi_post_{s}", .{func.name}));
         }
     }
     return symbols.items;
@@ -1031,11 +1036,16 @@ test "worldExportSymbols: functions, destructors, and post-return functions" {
         "[async-lift-stackful]docs:shop/carts@0.1.0#[method]cart.add",
         "docs:shop/carts@0.1.0#describe",
         "cabi_post_docs:shop/carts@0.1.0#describe",
+        "[async-lift]cabi_post_docs:shop/carts@0.1.0#describe",
+        "[async-lift-stackful]cabi_post_docs:shop/carts@0.1.0#describe",
         "docs:shop/carts@0.1.0#[dtor]cart",
         "ping",
         "[async-lift]ping",
         "[callback][async-lift]ping",
         "[async-lift-stackful]ping",
+        "cabi_post_ping",
+        "[async-lift]cabi_post_ping",
+        "[async-lift-stackful]cabi_post_ping",
     };
     for (expected) |name| {
         for (symbols) |symbol| {
@@ -1323,7 +1333,7 @@ test "WASI 0.3.0: encodeWorldFromSource and linkComponent P3 command" {
     try testing.expectEqual(@as(usize, 1), p3_loaded.exports.len);
 }
 
-test "WASI 0.3.0: custom WIT async world with record/variant/result, multi-task-return, and MAX_FLAT_ASYNC_PARAMS spill" {
+test "WASI 0.3.0: custom WIT async world with record/variant/result, multi-task-return, and export param spill" {
     const testing = std.testing;
 
     const custom_wit =
@@ -1413,7 +1423,7 @@ test "WASI 0.3.0: custom WIT async world with record/variant/result, multi-task-
             0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, // 3: (i32x4) -> i32
             0x60, 2, 0x7f, 0x7f, 1, 0x7f, // 4: (i32, i32) -> i32
             0x60, 2, 0x7f, 0x7f, 0, // 5: (i32, i32) -> ()
-            0x60, 1, 0x7f, 0, // 6: (i32) -> ()
+            0x60, 5, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0, // 6: (i32x5) -> ()
             0x60, 1, 0x7f, 0, // 7: (i32) -> ()
         });
         try H.appendSec(ar, &core, 1, sec.items);
