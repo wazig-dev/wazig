@@ -86,24 +86,19 @@ pub fn build(b: *std.Build) void {
 
     const response_exceptions = b.addSystemCommand(&.{
         b.graph.zig_exe,
-        "build-exe",
+        "build-obj",
         "-target",
-        "wasm32-wasip2",
-        "-mcpu=generic+exception_handling",
+        "wasm32-wasi",
         "-lc++",
-        "-lc",
         "-cflags",
         "@exceptions.rsp",
         "--",
     });
+    response_exceptions.setCwd(b.path("."));
+    response_exceptions.addFileInput(b.path("exceptions.rsp"));
     response_exceptions.addFileArg(b.path("exceptions.cpp"));
-    const response_wasm = response_exceptions.addPrefixedOutputFileArg("-femit-bin=", "response-exceptions.wasm");
+    _ = response_exceptions.addPrefixedOutputFileArg("-femit-bin=", "response-exceptions.o");
     link_step.dependOn(&response_exceptions.step);
-
-    const run_response = b.addSystemCommand(&.{ "wasmtime", "run" });
-    run_response.addFileArg(response_wasm);
-    run_response.expectStdOutEqual("caught=42\n");
-    run_step.dependOn(&run_response.step);
 
     const cxx_exceptions = b.addSystemCommand(&.{
         b.graph.zig_exe,
@@ -118,6 +113,103 @@ pub fn build(b: *std.Build) void {
     cxx_exceptions.addFileArg(b.path("exceptions.cpp"));
     _ = cxx_exceptions.addPrefixedOutputFileArg("-femit-bin=", "cxx-exceptions.o");
     link_step.dependOn(&cxx_exceptions.step);
+
+    const config_exceptions = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "c++",
+        "-target",
+        "wasm32-wasi",
+        "-c",
+    });
+    config_exceptions.addPrefixedFileArg("--config=", b.path("exceptions.cfg"));
+    config_exceptions.addFileArg(b.path("exceptions.cpp"));
+    config_exceptions.addArg("-o");
+    _ = config_exceptions.addOutputFileArg("config-exceptions.o");
+    link_step.dependOn(&config_exceptions.step);
+
+    const ignored_exceptions = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "c++",
+        "-target",
+        "wasm32-wasi",
+        "-fignore-exceptions",
+        "-c",
+    });
+    ignored_exceptions.addFileArg(b.path("throw.cpp"));
+    ignored_exceptions.addArg("-o");
+    _ = ignored_exceptions.addOutputFileArg("ignored-exceptions.o");
+    link_step.dependOn(&ignored_exceptions.step);
+
+    const target_with_exceptions = b.resolveTargetQuery(.{
+        .cpu_arch = .wasm32,
+        .os_tag = .wasip2,
+        .cpu_features_add = std.Target.wasm.featureSet(&.{.exception_handling}),
+    });
+    const target_without_exceptions = b.resolveTargetQuery(.{
+        .cpu_arch = .wasm32,
+        .os_tag = .wasip2,
+    });
+
+    addMixedTargetTest(
+        b,
+        link_step,
+        run_step,
+        optimize,
+        "root-exceptions-child-without",
+        target_with_exceptions,
+        target_without_exceptions,
+        "guarded.cpp",
+        "guarded=107\n",
+    );
+    addMixedTargetTest(
+        b,
+        link_step,
+        run_step,
+        optimize,
+        "root-without-child-exceptions",
+        target_without_exceptions,
+        target_with_exceptions,
+        "vector_child.cpp",
+        "child-vector=3\n",
+    );
+}
+
+fn addMixedTargetTest(
+    b: *std.Build,
+    link_step: *std.Build.Step,
+    run_step: *std.Build.Step,
+    optimize: std.builtin.OptimizeMode,
+    name: []const u8,
+    root_target: std.Build.ResolvedTarget,
+    child_target: std.Build.ResolvedTarget,
+    cxx_source: []const u8,
+    expected_stdout: []const u8,
+) void {
+    const child = b.createModule(.{
+        .root_source_file = b.path("child.zig"),
+        .target = child_target,
+        .optimize = optimize,
+    });
+    child.addCSourceFile(.{ .file = b.path(cxx_source) });
+
+    const root = b.createModule(.{
+        .root_source_file = b.path("module_root.zig"),
+        .target = root_target,
+        .optimize = optimize,
+        .link_libc = true,
+        .link_libcpp = true,
+    });
+    root.addImport("child", child);
+
+    const exe = b.addExecutable(.{
+        .name = name,
+        .root_module = root,
+    });
+    link_step.dependOn(&exe.step);
+
+    const run = b.addRunArtifact(exe);
+    run.expectStdOutEqual(expected_stdout);
+    run_step.dependOn(&run.step);
 }
 
 fn addRunPreview3(

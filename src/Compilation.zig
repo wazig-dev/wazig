@@ -6875,7 +6875,7 @@ pub fn addCCArgs(
         });
     }
 
-    if (!libcxx.hasExceptions(target) and
+    if (!libcxx.hasExceptions(comp.getTarget()) and
         ext.isCpp() and
         !try cxxExceptionsRequested(arena, comp.io, comp.global_cc_argv) and
         !try cxxExceptionsRequested(arena, comp.io, mod.cc_argv) and
@@ -7048,6 +7048,12 @@ fn cxxExceptionsRequestedInner(
     var i: usize = 0;
     while (i < argv.len) : (i += 1) {
         const arg = mem.cutPrefix(u8, argv[i], "-Xclang=") orelse argv[i];
+        if (mem.eql(u8, arg, "--config") or
+            mem.startsWith(u8, arg, "--config=") or
+            mem.eql(u8, arg, "-fignore-exceptions"))
+        {
+            return true;
+        }
         if (depth < 8) {
             if (mem.cutPrefix(u8, arg, "@")) |response_path| {
                 const contents = Io.Dir.cwd().readFileAlloc(
