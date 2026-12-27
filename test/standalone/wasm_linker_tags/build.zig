@@ -55,9 +55,10 @@ pub fn build(b: *std.Build) void {
         ref32,
         mismatch32,
     });
-    mismatch.root_module.export_symbol_names = &.{"use"};
+    mismatch.root_module.export_symbol_names = &.{ "use", "use64" };
     mismatch.expect_errors = .{ .contains = "error: symbol 'test_tag' mismatching tag signatures" };
     mismatch.getEmittedBin().addStepDependencies(link_step);
+    mismatch.getEmittedBin().addStepDependencies(run_step);
 
     const combined = b.addObject(.{
         .name = "tags-relocatable",
@@ -93,6 +94,7 @@ pub fn build(b: *std.Build) void {
     const undefined_tag = addUndefinedTagExecutable(b, target32, optimize, "tags-undefined", missing_tag);
     undefined_tag.expect_errors = .{ .contains = "undefined tag: missing_tag" };
     undefined_tag.getEmittedBin().addStepDependencies(link_step);
+    undefined_tag.getEmittedBin().addStepDependencies(run_step);
 
     const imported_tag = addUndefinedTagExecutable(b, target32, optimize, "tags-imported", missing_tag);
     imported_tag.import_symbols = true;
