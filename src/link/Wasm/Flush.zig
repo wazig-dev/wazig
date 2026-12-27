@@ -846,25 +846,23 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             const name = wasm.preloaded_strings.__indirect_function_table;
             const gop = try wasm.object_table_imports.getOrPut(gpa, name);
             const limits_min: u32 = if (is_obj) 1 else table_size;
-            const limits_has_max = !is_obj and !wasm.growable_table;
             if (!gop.found_existing) {
                 gop.value_ptr.* = .{
                     .flags = .{
                         .undefined = true,
                         .no_strip = true,
-                        .limits_has_max = limits_has_max,
                     },
                     .module_name = wasm.object_host_name.unwrap() orelse wasm.preloaded_strings.env,
                     .name = name,
                     .source_location = .zig_object_nofile,
                     .resolution = .unresolved,
                     .limits_min = limits_min,
-                    .limits_max = if (limits_has_max) limits_min else 0,
+                    .limits_max = 0,
                 };
             } else if (!is_obj) {
                 gop.value_ptr.limits_min = limits_min;
-                gop.value_ptr.limits_max = if (limits_has_max) limits_min else 0;
-                gop.value_ptr.flags.limits_has_max = limits_has_max;
+                gop.value_ptr.limits_max = 0;
+                gop.value_ptr.flags.limits_has_max = false;
             }
             const import_index: Wasm.TableImport.Index = @fromBackingInt(@intCast(gop.index));
             try wasm.markTableImport(name, gop.value_ptr, import_index);

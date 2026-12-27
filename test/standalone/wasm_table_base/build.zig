@@ -34,6 +34,8 @@ pub fn build(b: *std.Build) void {
     const validate_growable = validate(b, growable, "growable.cwasm");
     const validate_imported = validate(b, imported, "imported.cwasm");
     const validate_imported_growable = validate(b, imported_growable, "imported-growable.cwasm");
+    const check_imported = checkImportedTable(b, imported);
+    const check_imported_growable = checkImportedTable(b, imported_growable);
 
     const overflow = b.addSystemCommand(&.{
         b.graph.zig_exe,
@@ -58,8 +60,18 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&validate_growable.step);
     run_step.dependOn(&validate_imported.step);
     run_step.dependOn(&validate_imported_growable.step);
+    run_step.dependOn(&check_imported.step);
+    run_step.dependOn(&check_imported_growable.step);
     run_step.dependOn(&overflow.step);
     b.default_step = run_step;
+}
+
+fn checkImportedTable(b: *std.Build, input: std.Build.LazyPath) *std.Build.Step.Run {
+    const command = b.addSystemCommand(&.{ b.graph.zig_exe, "run" });
+    command.addFileArg(b.path("check_import_table.zig"));
+    command.addArg("--");
+    command.addFileArg(input);
+    return command;
 }
 
 fn compileSelfHosted(b: *std.Build, optimize: std.builtin.OptimizeMode) std.Build.LazyPath {
