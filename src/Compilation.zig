@@ -1752,6 +1752,10 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
         .Exe => true,
     };
 
+    if (options.linker_export_table and options.linker_import_table) {
+        return diag.fail(.export_table_import_table_conflict);
+    }
+
     const have_zcu = options.config.have_zcu;
     const use_llvm = options.config.use_llvm;
     const target = &options.root_mod.resolved_target.result;

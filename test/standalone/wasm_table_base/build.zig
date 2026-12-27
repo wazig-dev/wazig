@@ -12,12 +12,10 @@ pub fn build(b: *std.Build) void {
     });
     const imported = compileTable(b, optimize, "imported", &.{
         "--import-table",
-        "--export-table",
     });
     const imported_growable = compileTable(b, optimize, "imported-growable", &.{
         "--import-table",
         "--growable-table",
-        "--export-table",
     });
 
     const invoke = b.addSystemCommand(&.{ "wasmtime", "run", "--invoke", "check" });
