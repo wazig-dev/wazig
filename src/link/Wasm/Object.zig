@@ -616,7 +616,6 @@ pub fn parse(
                         const tag, pos = try readEnum(RelocationType, bytes, pos);
                         const offset, pos = try readLeb(u32, bytes, pos);
                         const index, pos = try readLeb(u32, bytes, pos);
-
                         if (offset < prev_offset)
                             return diags.failParse(path, "relocation entries not sorted by offset", .{});
                         prev_offset = offset;
@@ -731,6 +730,42 @@ pub fn parse(
                                     },
                                     .global_import => .{
                                         .tag = .fromTypeImport(tag),
+                                        .offset = offset,
+                                        .pointee = .{ .symbol_name = sym.name.unwrap().? },
+                                        .addend = undefined,
+                                    },
+                                    .data => |data| .{
+                                        .tag = if (tag == .global_index_leb)
+                                            .global_data_index_leb
+                                        else
+                                            .global_data_index_i32,
+                                        .offset = offset,
+                                        .pointee = .{ .data = data },
+                                        .addend = undefined,
+                                    },
+                                    .data_import => .{
+                                        .tag = if (tag == .global_index_leb)
+                                            .global_data_import_index_leb
+                                        else
+                                            .global_data_import_index_i32,
+                                        .offset = offset,
+                                        .pointee = .{ .symbol_name = sym.name.unwrap().? },
+                                        .addend = undefined,
+                                    },
+                                    .function => |function| .{
+                                        .tag = if (tag == .global_index_leb)
+                                            .global_function_index_leb
+                                        else
+                                            .global_function_index_i32,
+                                        .offset = offset,
+                                        .pointee = .{ .function = function },
+                                        .addend = undefined,
+                                    },
+                                    .function_import => .{
+                                        .tag = if (tag == .global_index_leb)
+                                            .global_function_import_index_leb
+                                        else
+                                            .global_function_import_index_i32,
                                         .offset = offset,
                                         .pointee = .{ .symbol_name = sym.name.unwrap().? },
                                         .addend = undefined,

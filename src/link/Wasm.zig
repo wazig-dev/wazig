@@ -267,6 +267,7 @@ data_segments: std.array_hash_map.Auto(DataSegmentId, void) = .empty,
 /// Ordered list of non-import globals that will appear in the final binary.
 /// Empty until prelink.
 globals: std.array_hash_map.Auto(GlobalImport.Resolution, void) = .empty,
+got_globals: std.array_hash_map.Auto(GotGlobal, void) = .empty,
 /// Tracks the value at the end of prelink, at which point `globals`
 /// contains only object file globals, and nothing from the Zcu yet.
 globals_end_prelink: u32 = 0,
@@ -1486,6 +1487,7 @@ pub const GlobalImport = extern struct {
             nav_exe: NavsExeIndex,
             nav_obj: NavsObjIndex,
             asm_global: AsmGlobalIndex,
+            got_global: GotGlobal.Index,
         };
 
         pub fn unpack(r: Resolution, wasm: *const Wasm) Unpacked {
@@ -1512,8 +1514,12 @@ pub const GlobalImport = extern struct {
                         if (nav_index < wasm.navs_obj.entries.len) {
                             return .{ .nav_obj = @fromBackingInt(@intCast(nav_index)) };
                         }
-                        return .{ .asm_global = @fromBackingInt(
-                            @intCast(nav_index - wasm.navs_obj.entries.len),
+                        const asm_global_index = nav_index - wasm.navs_obj.entries.len;
+                        if (asm_global_index < wasm.asm_globals.entries.len) {
+                            return .{ .asm_global = @fromBackingInt(@intCast(asm_global_index)) };
+                        }
+                        return .{ .got_global = @fromBackingInt(
+                            @intCast(asm_global_index - wasm.asm_globals.entries.len),
                         ) };
                     } else {
                         if (uav_index < wasm.uavs_exe.entries.len) {
@@ -1523,8 +1529,12 @@ pub const GlobalImport = extern struct {
                         if (nav_index < wasm.navs_exe.entries.len) {
                             return .{ .nav_exe = @fromBackingInt(@intCast(nav_index)) };
                         }
-                        return .{ .asm_global = @fromBackingInt(
-                            @intCast(nav_index - wasm.navs_exe.entries.len),
+                        const asm_global_index = nav_index - wasm.navs_exe.entries.len;
+                        if (asm_global_index < wasm.asm_globals.entries.len) {
+                            return .{ .asm_global = @fromBackingInt(@intCast(asm_global_index)) };
+                        }
+                        return .{ .got_global = @fromBackingInt(
+                            @intCast(asm_global_index - wasm.asm_globals.entries.len),
                         ) };
                     }
                 },
@@ -1558,6 +1568,14 @@ pub const GlobalImport = extern struct {
                             wasm.uavs_obj.entries.len + wasm.navs_obj.entries.len
                         else
                             wasm.uavs_exe.entries.len + wasm.navs_exe.entries.len) + @backingInt(i),
+                )),
+                .got_global => |i| @fromBackingInt(@intCast(
+                    first_object_global + wasm.object_globals.items.len +
+                        (if (wasm.base.isRelocatable())
+                            wasm.uavs_obj.entries.len + wasm.navs_obj.entries.len
+                        else
+                            wasm.uavs_exe.entries.len + wasm.navs_exe.entries.len) +
+                        wasm.asm_globals.entries.len + @backingInt(i),
                 )),
             };
         }
@@ -1600,6 +1618,7 @@ pub const GlobalImport = extern struct {
                     .binding = .strong,
                     .global_type = i.value(wasm).*,
                 },
+                .got_global => unreachable,
             };
         }
 
@@ -1617,6 +1636,12 @@ pub const GlobalImport = extern struct {
                 .nav_obj => |i| i.name(wasm),
                 .nav_exe => |i| i.name(wasm),
                 .asm_global => |i| i.name(wasm),
+                .got_global => |i| switch (i.value(wasm)) {
+                    .data => |data| data.ptr(wasm).name.slice(wasm),
+                    .data_import => |symbol_name| symbol_name.slice(wasm),
+                    .function => |function| function.ptr(wasm).name.slice(wasm),
+                    .function_import => |symbol_name| symbol_name.slice(wasm),
+                },
             };
         }
     };
@@ -1653,6 +1678,21 @@ pub const GlobalImport = extern struct {
     pub fn @"type"(gi: *const GlobalImport) ObjectGlobal.Type {
         return gi.flags.global_type.to();
     }
+};
+
+pub const GotGlobal = union(enum) {
+    data: ObjectData.Index,
+    data_import: String,
+    function: ObjectFunctionIndex,
+    function_import: String,
+
+    pub const Index = enum(u32) {
+        _,
+
+        pub fn value(index: Index, wasm: *const Wasm) GotGlobal {
+            return wasm.got_globals.keys()[@backingInt(index)];
+        }
+    };
 };
 
 pub const ObjectGlobal = extern struct {
@@ -3388,6 +3428,18 @@ pub const ObjectRelocation = struct {
         // These use `Pointee.symbol_name`.
         global_import_index_i32,
         global_import_index_leb,
+        // These use `Pointee.data`.
+        global_data_index_i32,
+        global_data_index_leb,
+        // These use `Pointee.symbol_name`.
+        global_data_import_index_i32,
+        global_data_import_index_leb,
+        // These use `Pointee.function`.
+        global_function_index_i32,
+        global_function_index_leb,
+        // These use `Pointee.symbol_name`.
+        global_function_import_index_i32,
+        global_function_import_index_leb,
         // These use `Pointee.tag`.
         tag_index_leb,
         // These use `Pointee.symbol_name`.
@@ -4000,6 +4052,7 @@ pub fn deinit(wasm: *Wasm) void {
     wasm.zcu_indirect_function_set.deinit(gpa);
     wasm.object_indirect_function_import_set.deinit(gpa);
     wasm.object_indirect_function_set.deinit(gpa);
+    wasm.got_globals.deinit(gpa);
 
     wasm.string_bytes.deinit(gpa);
     wasm.string_table.deinit(gpa);
@@ -4709,6 +4762,19 @@ fn markRelocations(wasm: *Wasm, relocs: ObjectRelocation.IterableSlice) link.Err
                 const i: GlobalImport.Index = @fromBackingInt(@intCast(wasm.object_global_imports.getIndex(name).?));
                 try markGlobalImport(wasm, name, i.value(wasm), i);
             },
+            .global_data_import_index_leb, .global_data_import_index_i32 => {
+                const name = pointee.symbol_name;
+                const i = ObjectDataImport.Index.fromSymbolName(wasm, name).?;
+                try markDataImport(wasm, name, i.value(wasm), i);
+                try markGotGlobal(wasm, .{ .data_import = name });
+            },
+            .global_function_import_index_leb, .global_function_import_index_i32 => {
+                const name = pointee.symbol_name;
+                try wasm.object_indirect_function_import_set.put(gpa, name, {});
+                const i: FunctionImport.Index = @fromBackingInt(@intCast(wasm.object_function_imports.getIndex(name).?));
+                try markFunctionImport(wasm, name, i.value(wasm), i);
+                try markGotGlobal(wasm, .{ .function_import = name });
+            },
             .tag_import_index_leb => {
                 const name = pointee.symbol_name;
                 const i: TagImport.Index = @fromBackingInt(@intCast(wasm.object_tag_imports.getIndex(name).?));
@@ -4755,6 +4821,21 @@ fn markRelocations(wasm: *Wasm, relocs: ObjectRelocation.IterableSlice) link.Err
             .global_index_leb,
             .global_index_i32,
             => try markGlobal(wasm, pointee.global.chaseWeak(wasm), false),
+            .global_data_index_leb,
+            .global_data_index_i32,
+            => {
+                const data = pointee.data;
+                try markData(wasm, data);
+                try markGotGlobal(wasm, .{ .data = data });
+            },
+            .global_function_index_leb,
+            .global_function_index_i32,
+            => {
+                const function = pointee.function.chaseWeak(wasm);
+                try wasm.object_indirect_function_set.put(gpa, function, {});
+                try markFunction(wasm, function, false);
+                try markGotGlobal(wasm, .{ .function = function });
+            },
             .tag_index_leb => try markTag(wasm, pointee.tag.chaseWeak(wasm), false),
             .table_number_leb,
             => try markTable(wasm, pointee.table.chaseWeak(wasm)),
@@ -4779,6 +4860,16 @@ fn markRelocations(wasm: *Wasm, relocs: ObjectRelocation.IterableSlice) link.Err
             .type_index_leb => continue,
         }
     }
+}
+
+fn markGotGlobal(wasm: *Wasm, got: GotGlobal) link.Error!void {
+    if (wasm.base.isRelocatable()) return;
+    const gpa = wasm.base.comp.gpa;
+    const gop = try wasm.got_globals.getOrPut(gpa, got);
+    if (gop.found_existing) return;
+    try wasm.globals.put(gpa, .pack(wasm, .{
+        .got_global = @fromBackingInt(@intCast(gop.index)),
+    }), {});
 }
 
 fn markTable(wasm: *Wasm, i: ObjectTableIndex) link.Error!void {

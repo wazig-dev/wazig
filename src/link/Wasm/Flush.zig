@@ -183,12 +183,14 @@ const Relocation = struct {
     pointee: Pointee,
     addend: i32,
 
-    const Pointee = union {
+    const Pointee = union(enum) {
         data: DataSymbolIndex,
         type_index: FuncTypeIndex,
         section: Wasm.ObjectSectionIndex,
         function: FunctionSymbolIndex,
         global: Wasm.GlobalIndex,
+        got_data: Wasm.OutputDataIndex,
+        got_function: Wasm.OutputFunctionIndex,
         tag: Wasm.TagIndex,
         table: Wasm.TableIndex,
     };
@@ -1360,6 +1362,36 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                             });
                         },
                     }
+                },
+                .got_global => |i| switch (i.value(wasm)) {
+                    .data => |data| try appendGlobal(
+                        gpa,
+                        binary_bytes,
+                        0,
+                        dataAddress(wasm, .fromObjectDataIndex(wasm, data)),
+                        is64,
+                    ),
+                    .data_import => |name| try appendGlobal(
+                        gpa,
+                        binary_bytes,
+                        0,
+                        dataAddress(wasm, wasm.object_data_imports.get(name).?.resolution),
+                        is64,
+                    ),
+                    .function => |function| try appendGlobal(
+                        gpa,
+                        binary_bytes,
+                        0,
+                        IndirectFunctionTableIndex.fromObjectFunctionHandlingWeak(wasm, function).toAbi(),
+                        is64,
+                    ),
+                    .function_import => |name| try appendGlobal(
+                        gpa,
+                        binary_bytes,
+                        0,
+                        IndirectFunctionTableIndex.fromSymbolName(wasm, name).toAbi(),
+                        is64,
+                    ),
                 },
                 .object_global => |i| {
                     const global = i.ptr(wasm);
@@ -2693,7 +2725,12 @@ fn emitRelocSection(
                 try appendLeb128(gpa, binary_bytes, symbol_index);
             },
             .global_index_leb, .global_index_i32 => {
-                const symbol_index: u32 = symbol_table_offsets.global + @backingInt(r.pointee.global);
+                const symbol_index: u32 = switch (r.pointee) {
+                    .global => |global| symbol_table_offsets.global + @backingInt(global),
+                    .got_data => |data| symbol_table_offsets.data + @backingInt(data),
+                    .got_function => |function| symbol_table_offsets.function + @backingInt(function),
+                    else => unreachable,
+                };
                 try appendLeb128(gpa, binary_bytes, symbol_index);
             },
             .tag_index_leb => {
@@ -2887,6 +2924,68 @@ fn processRelocs(
                 .pointee = .{ .global = .fromSymbolName(wasm, pointee.symbol_name) },
                 .addend = addend,
             }),
+            .global_data_index_i32,
+            .global_data_index_leb,
+            .global_data_import_index_i32,
+            .global_data_import_index_leb,
+            => {
+                const is_obj = wasm.base.isRelocatable();
+                const got: Wasm.GotGlobal = switch (tag) {
+                    .global_data_index_i32, .global_data_index_leb => .{ .data = pointee.data },
+                    .global_data_import_index_i32, .global_data_import_index_leb => .{ .data_import = pointee.symbol_name },
+                    else => unreachable,
+                };
+                out.appendAssumeCapacity(.{
+                    .tag = if (tag == .global_data_index_i32 or tag == .global_data_import_index_i32)
+                        .global_index_i32
+                    else
+                        .global_index_leb,
+                    .offset = rebased_offset,
+                    .pointee = if (is_obj) .{
+                        .got_data = switch (got) {
+                            .data => |data| .fromObjectData(wasm, data),
+                            .data_import => |name| .fromSymbolName(wasm, name),
+                            else => unreachable,
+                        },
+                    } else .{
+                        .global = Wasm.GlobalIndex.fromResolution(wasm, Wasm.GlobalImport.Resolution.pack(wasm, .{
+                            .got_global = @fromBackingInt(@intCast(wasm.got_globals.getIndex(got).?)),
+                        })).?,
+                    },
+                    .addend = addend,
+                });
+            },
+            .global_function_index_i32,
+            .global_function_index_leb,
+            .global_function_import_index_i32,
+            .global_function_import_index_leb,
+            => {
+                const is_obj = wasm.base.isRelocatable();
+                const got: Wasm.GotGlobal = switch (tag) {
+                    .global_function_index_i32, .global_function_index_leb => .{ .function = pointee.function },
+                    .global_function_import_index_i32, .global_function_import_index_leb => .{ .function_import = pointee.symbol_name },
+                    else => unreachable,
+                };
+                out.appendAssumeCapacity(.{
+                    .tag = if (tag == .global_function_index_i32 or tag == .global_function_import_index_i32)
+                        .global_index_i32
+                    else
+                        .global_index_leb,
+                    .offset = rebased_offset,
+                    .pointee = if (is_obj) .{
+                        .got_function = switch (got) {
+                            .function => |function| .fromObjectFunctionHandlingWeak(wasm, function),
+                            .function_import => |name| .fromSymbolName(wasm, name),
+                            else => unreachable,
+                        },
+                    } else .{
+                        .global = Wasm.GlobalIndex.fromResolution(wasm, Wasm.GlobalImport.Resolution.pack(wasm, .{
+                            .got_global = @fromBackingInt(@intCast(wasm.got_globals.getIndex(got).?)),
+                        })).?,
+                    },
+                    .addend = addend,
+                });
+            },
             .tag_index_leb => out.appendAssumeCapacity(.{
                 .tag = .tag_index_leb,
                 .offset = rebased_offset,
@@ -3015,6 +3114,14 @@ fn applyRelocs(code: []u8, code_offset: u32, relocs: Wasm.ObjectRelocation.Itera
 
             .global_import_index_i32 => reloc_u32_global(sliced_code, .fromSymbolName(wasm, pointee.symbol_name)),
             .global_import_index_leb => reloc_leb_global(sliced_code, .fromSymbolName(wasm, pointee.symbol_name)),
+            .global_data_index_i32 => reloc_u32_global(sliced_code, gotGlobalIndex(wasm, .{ .data = pointee.data })),
+            .global_data_index_leb => reloc_leb_global(sliced_code, gotGlobalIndex(wasm, .{ .data = pointee.data })),
+            .global_data_import_index_i32 => reloc_u32_global(sliced_code, gotGlobalIndex(wasm, .{ .data_import = pointee.symbol_name })),
+            .global_data_import_index_leb => reloc_leb_global(sliced_code, gotGlobalIndex(wasm, .{ .data_import = pointee.symbol_name })),
+            .global_function_index_i32 => reloc_u32_global(sliced_code, gotGlobalIndex(wasm, .{ .function = pointee.function })),
+            .global_function_index_leb => reloc_leb_global(sliced_code, gotGlobalIndex(wasm, .{ .function = pointee.function })),
+            .global_function_import_index_i32 => reloc_u32_global(sliced_code, gotGlobalIndex(wasm, .{ .function_import = pointee.symbol_name })),
+            .global_function_import_index_leb => reloc_leb_global(sliced_code, gotGlobalIndex(wasm, .{ .function_import = pointee.symbol_name })),
             .tag_index_leb => reloc_leb_tag(sliced_code, .fromObjectTagHandlingWeak(wasm, pointee.tag)),
             .tag_import_index_leb => reloc_leb_tag(sliced_code, .fromSymbolName(wasm, pointee.symbol_name)),
 
@@ -3050,6 +3157,12 @@ fn applyRelocs(code: []u8, code_offset: u32, relocs: Wasm.ObjectRelocation.Itera
             .type_index_leb => reloc_leb_type(sliced_code, .fromTypeIndex(pointee.type_index, &wasm.flush_buffer)),
         }
     }
+}
+
+fn gotGlobalIndex(wasm: *const Wasm, got: Wasm.GotGlobal) Wasm.GlobalIndex {
+    return Wasm.GlobalIndex.fromResolution(wasm, Wasm.GlobalImport.Resolution.pack(wasm, .{
+        .got_global = @fromBackingInt(@intCast(wasm.got_globals.getIndex(got).?)),
+    })).?;
 }
 
 fn reloc_u32_table_index(code: []u8, i: IndirectFunctionTableIndex) void {
@@ -3598,6 +3711,12 @@ fn appendReservedUleb32(bytes: *ArrayList(u8), val: u32) void {
     return w.writeUleb128(val) catch |err| switch (err) {
         error.WriteFailed => unreachable,
     };
+}
+
+fn dataAddress(wasm: *const Wasm, resolution: Wasm.ObjectDataImport.Resolution) u64 {
+    if (wasm.syntheticDataAddr(resolution)) |addr| return addr;
+    const loc = resolution.dataLoc(wasm);
+    return wasm.flush_buffer.data_segments.get(loc.segment).? + loc.offset;
 }
 
 fn appendGlobal(gpa: Allocator, bytes: *ArrayList(u8), mutable: u8, val: u64, is64: bool) Allocator.Error!void {
