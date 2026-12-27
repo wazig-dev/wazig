@@ -1843,7 +1843,7 @@ pub fn copyFile(
 
     _ = file_writer.interface.sendFileAll(&file_reader, .unlimited) catch |err| switch (err) {
         error.ReadFailed => return file_reader.err.?,
-        error.WriteFailed => return file_writer.err.?,
+        error.WriteFailed => return file_writer.err orelse error.Unexpected,
     };
 
     try file_writer.flush();

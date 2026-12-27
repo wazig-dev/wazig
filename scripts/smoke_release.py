@@ -548,6 +548,16 @@ class Smoke:
         if leftovers:
             raise RuntimeError(f"Generated layout kept temporary files: {leftovers}")
 
+        interrupted_layout = self.work / "interrupted layout"
+        interrupted_layout.mkdir()
+        (interrupted_layout / ".wazig-layout.incomplete").write_text("", encoding="utf-8")
+        (interrupted_layout / "user-file.txt").write_text("keep\n", encoding="utf-8")
+        self.run([*self.compiler, "wasi-sdk", "--target", "wasm32-wasip2", str(interrupted_layout)])
+        if (interrupted_layout / ".wazig-layout.incomplete").exists():
+            raise RuntimeError("Completed layout kept its incomplete marker")
+        if (interrupted_layout / "user-file.txt").read_text(encoding="utf-8") != "keep\n":
+            raise RuntimeError("Recovering an interrupted layout removed a user file")
+
         if os.name != "nt":
             no_parent_write = self.work / "no parent write"
             empty_layout = no_parent_write / "empty"

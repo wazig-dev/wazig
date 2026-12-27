@@ -10,6 +10,7 @@ const process = std.process;
 
 const compatible_sdk_version = "34.0";
 const lock_name = ".wazig-layout.lock";
+const marker_name = ".wazig-layout.incomplete";
 const staging_prefix = ".wazig-stage-";
 
 const RunError = error{Reported};
@@ -273,6 +274,14 @@ fn inspectDestination(
     destination_dir: Io.Dir,
     destination: []const u8,
 ) !void {
+    if (destination_dir.openFile(io, marker_name, .{})) |marker| {
+        marker.close(io);
+        return;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return fail("unable to inspect output directory '{s}': {t}", .{ destination, err }),
+    }
+
     var has_user_entry = false;
     var iterator = destination_dir.iterate();
     while (iterator.next(io) catch |err|
@@ -716,6 +725,9 @@ fn installStaging(
     selected: [targets.len]bool,
 ) !void {
     const cwd = Io.Dir.cwd();
+    var marker = try destination_dir.createFile(io, marker_name, .{});
+    marker.close(io);
+
     var source = try cwd.openDir(io, staging, .{ .iterate = true });
     defer source.close(io);
     var walker = try source.walk(arena);
@@ -725,13 +737,7 @@ fn installStaging(
         const output = try fs.path.join(arena, &.{ destination, entry.path });
         switch (entry.kind) {
             .directory => try cwd.createDirPath(io, output),
-            .file => try source.copyFile(
-                entry.path,
-                cwd,
-                output,
-                io,
-                .{ .make_path = true, .replace = true },
-            ),
+            .file => try moveStagedFile(io, source, entry.path, cwd, output),
             else => return fail("unexpected file type in generated layout: {s}", .{entry.path}),
         }
     }
@@ -740,13 +746,33 @@ fn installStaging(
         if (!enabled) try removeGeneratedTarget(arena, io, destination_dir, target);
     }
 
-    try source.copyFile(
+    try moveStagedFile(
+        io,
+        source,
         "VERSION",
         cwd,
         try fs.path.join(arena, &.{ destination, "VERSION" }),
-        io,
-        .{ .make_path = true, .replace = true },
     );
+    try destination_dir.deleteFile(io, marker_name);
+}
+
+fn moveStagedFile(
+    io: Io,
+    source_dir: Io.Dir,
+    source_path: []const u8,
+    destination_dir: Io.Dir,
+    destination_path: []const u8,
+) !void {
+    source_dir.rename(source_path, destination_dir, destination_path, io) catch |err| switch (err) {
+        error.CrossDevice => {
+            try source_dir.copyFile(source_path, destination_dir, destination_path, io, .{
+                .make_path = true,
+                .replace = true,
+            });
+            try source_dir.deleteFile(io, source_path);
+        },
+        else => |e| return e,
+    };
 }
 
 fn removeGeneratedTarget(arena: Allocator, io: Io, destination_dir: Io.Dir, target: Target) !void {
