@@ -45,6 +45,38 @@ pub fn build(b: *std.Build) void {
     const weak_data_definer = compileObject(b, b.path("zig_data_definer.c"), "zig-data-definer.o");
     const weak_data_definer_pic = compilePicObject(b, b.path("zig_data_definer.c"), "zig-data-definer-pic.o");
     const weak_data_user = compileObject(b, b.path("zig_data_user.c"), "zig-data-user.o");
+    const export_name_object = compileFreestandingObject(b, b.path("export_name.c"), "export-name.o");
+    const export_name_direct = linkExportName(b, optimize, export_name_object, false);
+    const export_name_relocatable = linkExportName(b, optimize, export_name_object, true);
+    const check_export_name_direct = checkExports(b, export_name_direct, &.{
+        "function:add",
+        "function:static_api",
+        "!function:wasm_add",
+        "!function:static_impl",
+    });
+    const check_export_name_relocatable = checkExports(b, export_name_relocatable, &.{
+        "function:add",
+        "function:static_api",
+        "!function:wasm_add",
+        "!function:static_impl",
+    });
+    const run_export_name_direct = invokeI32(b, export_name_direct, "add", &.{ "3", "4" }, "700\n");
+    const run_export_name_relocatable = invokeI32(b, export_name_relocatable, "add", &.{ "3", "4" }, "700\n");
+    const run_static_export = invokeI32(b, export_name_direct, "static_api", &.{}, "23\n");
+    const duplicate_a = compileFreestandingObject(b, b.path("duplicate_export_a.c"), "duplicate-export-a.o");
+    const duplicate_b = compileFreestandingObject(b, b.path("duplicate_export_b.c"), "duplicate-export-b.o");
+    const duplicate_export = linkDuplicateExport(b, optimize, duplicate_a, duplicate_b);
+    const run_duplicate_export = invokeI32(b, duplicate_export, "duplicate", &.{}, "2\n");
+    const stat_export_object = compileObject(b, b.path("stat_export.c"), "stat-export.o");
+    const stat_export = linkDynamicStatExport(b, optimize, stat_export_object);
+    const check_stat_export = checkExports(b, stat_export, &.{
+        "function:stat",
+        "!function:exported_stat",
+    });
+    const component_p2 = linkExportNameComponent(b, optimize, .wasip2);
+    const component_p3 = linkExportNameComponent(b, optimize, .wasip3);
+    const run_component_p2 = invokeComponent(b, component_p2, .wasip2);
+    const run_component_p3 = invokeComponent(b, component_p3, .wasip3);
 
     const compile_assembly = b.addSystemCommand(&.{
         b.graph.zig_exe,
@@ -196,6 +228,12 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&run_weak_call_ctors.step);
     run_step.dependOn(&run_zig_data_export.step);
     run_step.dependOn(&run_zig_data_export_pic.step);
+    run_step.dependOn(&run_export_name_direct.step);
+    run_step.dependOn(&run_export_name_relocatable.step);
+    run_step.dependOn(&run_static_export.step);
+    run_step.dependOn(&run_duplicate_export.step);
+    run_step.dependOn(&run_component_p2.step);
+    run_step.dependOn(&run_component_p3.step);
 
     // Only link by default, because running needs Wasmtime.
     const link_step = b.step("link", "Link the programs without running them");
@@ -209,7 +247,183 @@ pub fn build(b: *std.Build) void {
     link_step.dependOn(&zig_strong_missing.step);
     link_step.dependOn(&check_zig_strong_import.step);
     link_step.dependOn(&check_zig_strong_function.step);
+    link_step.dependOn(&check_export_name_direct.step);
+    link_step.dependOn(&check_export_name_relocatable.step);
+    link_step.dependOn(&check_stat_export.step);
+    link_step.dependOn(&component_p2.step.step);
+    link_step.dependOn(&component_p3.step.step);
     b.default_step = link_step;
+}
+
+const ComponentLink = struct {
+    step: *std.Build.Step.Run,
+    output: std.Build.LazyPath,
+};
+
+fn linkExportNameComponent(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    os_tag: std.Target.Os.Tag,
+) ComponentLink {
+    const command = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build-exe",
+        "-target",
+        if (os_tag == .wasip2) "wasm32-wasip2" else "wasm32-wasip3",
+        b.fmt("-O{s}", .{@tagName(optimize)}),
+        "-fno-lld",
+        "-lc",
+        "-mexec-model=reactor",
+    });
+    command.addPrefixedFileArg("-fwit-path=", b.path("component_export.wit"));
+    command.addArg("-fwit-world=api");
+    command.addFileArg(b.path("component_export.zig"));
+    command.addFileArg(b.path("component_export.c"));
+    const output = command.addPrefixedOutputFileArg(
+        "-femit-bin=",
+        if (os_tag == .wasip2) "component-export-p2.wasm" else "component-export-p3.wasm",
+    );
+    return .{ .step = command, .output = output };
+}
+
+fn invokeComponent(
+    b: *std.Build,
+    link: ComponentLink,
+    os_tag: std.Target.Os.Tag,
+) *std.Build.Step.Run {
+    const command = if (os_tag == .wasip3) b.addSystemCommand(&.{
+        "wasmtime",
+        "run",
+        "-W",
+        "component-model-async=y,component-model-async-stackful=y,component-model-more-async-builtins=y",
+        "-S",
+        "p3=y",
+        "--invoke",
+        "add(3, 4)",
+    }) else b.addSystemCommand(&.{ "wasmtime", "run", "--invoke", "add(3, 4)" });
+    command.addFileArg(link.output);
+    command.expectStdOutEqual("700\n");
+    return command;
+}
+
+fn linkDynamicStatExport(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    object: std.Build.LazyPath,
+) std.Build.LazyPath {
+    const command = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build-exe",
+        "-target",
+        "wasm32-wasi",
+        b.fmt("-O{s}", .{@tagName(optimize)}),
+        "-fno-lld",
+        "-fno-entry",
+        "-dynamic",
+        "-lc",
+    });
+    command.addFileArg(object);
+    return command.addPrefixedOutputFileArg("-femit-bin=", "stat-export.wasm");
+}
+
+fn compileFreestandingObject(
+    b: *std.Build,
+    source: std.Build.LazyPath,
+    name: []const u8,
+) std.Build.LazyPath {
+    const command = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "cc",
+        "-target",
+        "wasm32-freestanding",
+        "-O2",
+        "-c",
+    });
+    command.addFileArg(source);
+    command.addArgs(&.{"-o"});
+    return command.addOutputFileArg(name);
+}
+
+fn linkExportName(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    object: std.Build.LazyPath,
+    relocatable: bool,
+) std.Build.LazyPath {
+    const input = if (relocatable) input: {
+        const command = b.addSystemCommand(&.{
+            b.graph.zig_exe,
+            "build-obj",
+            "-target",
+            "wasm32-freestanding",
+            b.fmt("-O{s}", .{@tagName(optimize)}),
+            "-fno-lld",
+        });
+        command.addFileArg(object);
+        break :input command.addPrefixedOutputFileArg("-femit-bin=", "export-name-relocatable.o");
+    } else object;
+    const command = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build-exe",
+        "-target",
+        "wasm32-freestanding",
+        b.fmt("-O{s}", .{@tagName(optimize)}),
+        "-fno-lld",
+        "-fno-entry",
+    });
+    command.addFileArg(input);
+    return command.addPrefixedOutputFileArg(
+        "-femit-bin=",
+        if (relocatable) "export-name-relocatable.wasm" else "export-name-direct.wasm",
+    );
+}
+
+fn linkDuplicateExport(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    first: std.Build.LazyPath,
+    second: std.Build.LazyPath,
+) std.Build.LazyPath {
+    const command = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build-exe",
+        "-target",
+        "wasm32-freestanding",
+        b.fmt("-O{s}", .{@tagName(optimize)}),
+        "-fno-lld",
+        "-fno-entry",
+    });
+    command.addFileArg(first);
+    command.addFileArg(second);
+    return command.addPrefixedOutputFileArg("-femit-bin=", "duplicate-export.wasm");
+}
+
+fn checkExports(
+    b: *std.Build,
+    wasm: std.Build.LazyPath,
+    expected: []const []const u8,
+) *std.Build.Step.Run {
+    const command = b.addSystemCommand(&.{ b.graph.zig_exe, "run" });
+    command.addFileArg(b.path("check_exports.zig"));
+    command.addArg("--");
+    command.addFileArg(wasm);
+    command.addArgs(expected);
+    return command;
+}
+
+fn invokeI32(
+    b: *std.Build,
+    wasm: std.Build.LazyPath,
+    name: []const u8,
+    args: []const []const u8,
+    expected: []const u8,
+) *std.Build.Step.Run {
+    const command = b.addSystemCommand(&.{ "wasmtime", "run", "--invoke", name });
+    command.addFileArg(wasm);
+    command.addArgs(args);
+    command.expectStdOutEqual(expected);
+    command.expectStdErrMatch("warning: using `--invoke`");
+    return command;
 }
 
 fn linkStrongZigFunction(

@@ -98,6 +98,9 @@ func_types: std.array_hash_map.Auto(FunctionType, void) = .empty,
 object_function_imports: std.array_hash_map.Auto(String, FunctionImport) = .empty,
 /// All functions for all objects.
 object_functions: std.ArrayList(ObjectFunction) = .empty,
+/// Function exports from object export sections. Export names do not
+/// participate in linker symbol resolution.
+object_function_exports: std.ArrayList(ObjectFunctionExport) = .empty,
 /// Trap stubs for undefined weak functions, deduplicated by signature.
 weak_functions: std.array_hash_map.Auto(FunctionType.Index, void) = .empty,
 
@@ -1506,6 +1509,11 @@ pub const ObjectFunction = extern struct {
         const relocs = wasm.object_relocations_table.get(code_section_index) orelse return .empty;
         return .init(relocs, of.offset, of.code.len, wasm);
     }
+};
+
+pub const ObjectFunctionExport = extern struct {
+    name: String,
+    function_index: ObjectFunctionIndex,
 };
 
 pub const GlobalImport = extern struct {
@@ -4118,6 +4126,7 @@ pub fn deinit(wasm: *Wasm) void {
 
     wasm.object_function_imports.deinit(gpa);
     wasm.object_functions.deinit(gpa);
+    wasm.object_function_exports.deinit(gpa);
     wasm.weak_functions.deinit(gpa);
     wasm.object_global_imports.deinit(gpa);
     wasm.object_globals.deinit(gpa);
@@ -4522,6 +4531,14 @@ pub fn prelink(wasm: *Wasm, prog_node: std.Progress.Node) link.Error!void {
         if (import.flags.isIncluded(rdynamic, is_obj)) {
             try markFunctionImport(wasm, name, import, @fromBackingInt(@intCast(i)));
         }
+    }
+    for (wasm.object_function_exports.items) |exp| {
+        try markFunction(wasm, exp.function_index, false);
+        try wasm.function_exports.put(
+            gpa,
+            exp.name,
+            FunctionIndex.fromResolution(wasm, .fromObjectFunction(wasm, exp.function_index)).?,
+        );
     }
     for (wasm.object_global_imports.keys(), wasm.object_global_imports.values(), 0..) |name, *import, i| {
         if (import.flags.isIncluded(rdynamic, is_obj)) {

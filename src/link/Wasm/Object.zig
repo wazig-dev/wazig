@@ -1701,27 +1701,20 @@ pub fn parse(
         },
     };
 
-    // Apply export section info. This is done after the symbol table above so
-    // that the symbol table can take precedence, overriding the export name.
+    // Export names are separate from linker symbol names.
     for (ss.exports.items) |*exp| {
         switch (exp.pointee) {
             .function => |index| {
                 const ptr = index.ptr(wasm);
-                if (ptr.name == .none) ptr.name = exp.name.toOptional();
-                ptr.flags.exported = true;
-                const gop = try wasm.object_function_imports.getOrPut(gpa, exp.name);
-                if (gop.found_existing) {
-                    gop.value_ptr.flags.exported = true;
-                } else {
-                    gop.value_ptr.* = .{
-                        .flags = ptr.flags,
-                        .module_name = host_name,
-                        .name = exp.name,
-                        .source_location = source_location,
-                        .resolution = .fromObjectFunction(wasm, index),
-                        .type = ptr.type_index,
-                    };
+                ptr.flags.exported = false;
+                const resolution = Wasm.FunctionImport.Resolution.fromObjectFunction(wasm, index);
+                for (wasm.object_function_imports.values()) |*import| {
+                    if (import.resolution == resolution) import.flags.exported = false;
                 }
+                try wasm.object_function_exports.append(gpa, .{
+                    .name = exp.name,
+                    .function_index = index,
+                });
             },
             inline .table, .memory, .global, .tag => |index| {
                 const ptr = index.ptr(wasm);
