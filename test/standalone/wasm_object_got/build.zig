@@ -77,6 +77,15 @@ pub fn build(b: *std.Build) void {
     const component_p3 = linkExportNameComponent(b, optimize, .wasip3);
     const run_component_p2 = invokeComponent(b, component_p2, .wasip2);
     const run_component_p3 = invokeComponent(b, component_p3, .wasip3);
+    const rdynamic_direct = linkRdynamicExport(b, optimize, .direct);
+    const rdynamic_object = linkRdynamicExport(b, optimize, .object);
+    const rdynamic_library = linkRdynamicExport(b, optimize, .library);
+    const check_rdynamic_direct = checkExports(b, rdynamic_direct, &.{"function:go"});
+    const check_rdynamic_object = checkExports(b, rdynamic_object, &.{"function:go"});
+    const check_rdynamic_library = checkExports(b, rdynamic_library, &.{"function:go"});
+    const run_rdynamic_direct = invokeI32(b, rdynamic_direct, "go", &.{}, "77\n");
+    const run_rdynamic_object = invokeI32(b, rdynamic_object, "go", &.{}, "77\n");
+    const run_rdynamic_library = invokeI32(b, rdynamic_library, "go", &.{}, "77\n");
 
     const compile_assembly = b.addSystemCommand(&.{
         b.graph.zig_exe,
@@ -234,6 +243,9 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&run_duplicate_export.step);
     run_step.dependOn(&run_component_p2.step);
     run_step.dependOn(&run_component_p3.step);
+    run_step.dependOn(&run_rdynamic_direct.step);
+    run_step.dependOn(&run_rdynamic_object.step);
+    run_step.dependOn(&run_rdynamic_library.step);
 
     // Only link by default, because running needs Wasmtime.
     const link_step = b.step("link", "Link the programs without running them");
@@ -252,6 +264,9 @@ pub fn build(b: *std.Build) void {
     link_step.dependOn(&check_stat_export.step);
     link_step.dependOn(&component_p2.step.step);
     link_step.dependOn(&component_p3.step.step);
+    link_step.dependOn(&check_rdynamic_direct.step);
+    link_step.dependOn(&check_rdynamic_object.step);
+    link_step.dependOn(&check_rdynamic_library.step);
     b.default_step = link_step;
 }
 
@@ -324,6 +339,52 @@ fn linkDynamicStatExport(
     });
     command.addFileArg(object);
     return command.addPrefixedOutputFileArg("-femit-bin=", "stat-export.wasm");
+}
+
+const RdynamicInput = enum {
+    direct,
+    object,
+    library,
+};
+
+fn linkRdynamicExport(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    input_kind: RdynamicInput,
+) std.Build.LazyPath {
+    const source = b.path("rdynamic_export.zig");
+    const input = switch (input_kind) {
+        .direct => source,
+        .object, .library => input: {
+            const command = b.addSystemCommand(&.{
+                b.graph.zig_exe,
+                if (input_kind == .object) "build-obj" else "build-lib",
+                "-target",
+                "wasm32-freestanding",
+                b.fmt("-O{s}", .{@tagName(optimize)}),
+                "-fllvm",
+                "-fno-lld",
+            });
+            command.addFileArg(source);
+            break :input command.addPrefixedOutputFileArg(
+                "-femit-bin=",
+                if (input_kind == .object) "rdynamic-export.o" else "rdynamic-export.a",
+            );
+        },
+    };
+    const command = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build-exe",
+        "-target",
+        "wasm32-freestanding",
+        b.fmt("-O{s}", .{@tagName(optimize)}),
+        "-fno-lld",
+        "-fno-entry",
+        "-rdynamic",
+    });
+    if (input_kind == .direct) command.addArg("-fllvm");
+    command.addFileArg(input);
+    return command.addPrefixedOutputFileArg("-femit-bin=", b.fmt("rdynamic-{s}.wasm", .{@tagName(input_kind)}));
 }
 
 fn compileFreestandingObject(

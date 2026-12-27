@@ -4618,7 +4618,7 @@ pub fn markFunctionImport(
     } else switch (import.resolution.unpack(wasm)) {
         .object_function => |object_function| {
             try markFunction(wasm, object_function, false);
-            if (!is_obj and import.flags.exported) {
+            if (!is_obj and import.flags.isExported(comp.config.rdynamic)) {
                 const function_index = FunctionIndex.fromResolution(wasm, import.resolution).?;
                 try wasm.function_exports.put(gpa, name, function_index);
             }
