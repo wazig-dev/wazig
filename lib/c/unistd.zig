@@ -98,6 +98,13 @@ comptime {
     }
     if (builtin.target.isWasiLibC()) {
         symbol(&closeWasi, "close");
+        symbol(&posixCloseWasi, "posix_close");
+        symbol(&dupWasi, "dup");
+        symbol(&dup2Wasi, "dup2");
+        symbol(&dup3Wasi, "dup3");
+        symbol(&pipeWasi, "pipe");
+        symbol(&pipe2Wasi, "pipe2");
+        symbol(&gethostnameWasi, "gethostname");
     }
 }
 
@@ -396,15 +403,26 @@ fn gethostnameLinux(name: [*]u8, len: usize) callconv(.c) c_int {
         std.c._errno().* = @intCast(-rc);
         return -1;
     }
-    const nodename: [*]const u8 = &uts.nodename;
-    const max_len = @min(len, @as(usize, 65));
+    copyNodename(name, len, &uts.nodename);
+    return 0;
+}
+
+fn gethostnameWasi(name: [*]u8, len: usize) callconv(.c) c_int {
+    var uts: std.c.utsname = undefined;
+    if (std.c.uname(&uts) != 0) return -1;
+    copyNodename(name, len, &uts.nodename);
+    return 0;
+}
+
+/// A name that does not fit is truncated.
+fn copyNodename(name: [*]u8, len: usize, nodename: *const [64:0]u8) void {
+    const max_len = @min(len, nodename.len + 1);
     var i: usize = 0;
     while (i < max_len) : (i += 1) {
         name[i] = nodename[i];
-        if (nodename[i] == 0) return 0;
+        if (nodename[i] == 0) return;
     }
     if (i > 0) name[i - 1] = 0;
-    return 0;
 }
 
 fn niceLinux(inc: c_int) callconv(.c) c_int {
@@ -679,4 +697,38 @@ fn closeWasi(fd: std.c.fd_t) callconv(.c) c_int {
             return -1;
         },
     }
+}
+
+fn posixCloseWasi(fd: std.c.fd_t, _: c_int) callconv(.c) c_int {
+    return closeWasi(fd);
+}
+
+fn failWasi(e: std.c.E) c_int {
+    std.c._errno().* = @backingInt(e);
+    return -1;
+}
+
+// WASI Preview 1, which this libc also uses on Preview 2, can't duplicate a descriptor. On Preview 3,
+// `lib/std/os/wasi/p3.zig` keeps the offset of a file in its descriptor, so two of them can't share it.
+
+fn dupWasi(_: c_int) callconv(.c) c_int {
+    return failWasi(.OPNOTSUPP);
+}
+
+fn dup2Wasi(_: c_int, _: c_int) callconv(.c) c_int {
+    return failWasi(.OPNOTSUPP);
+}
+
+fn dup3Wasi(_: c_int, _: c_int, flags: c_int) callconv(.c) c_int {
+    // `O_CLOEXEC` is 0.
+    return failWasi(if (flags != 0) .INVAL else .OPNOTSUPP);
+}
+
+fn pipeWasi(fds: *[2]c_int) callconv(.c) c_int {
+    return pipe2Wasi(fds, 0);
+}
+
+fn pipe2Wasi(_: *[2]c_int, flags: c_int) callconv(.c) c_int {
+    const O_NONBLOCK: c_int = 4;
+    return failWasi(if (flags & ~O_NONBLOCK != 0) .INVAL else .OPNOTSUPP);
 }

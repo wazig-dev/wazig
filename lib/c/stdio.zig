@@ -387,6 +387,11 @@ comptime {
             symbol(&do_orphaned_stdio_locks_impl, "__do_orphaned_stdio_locks");
             symbol(&unlist_locked_file_impl, "__unlist_locked_file");
             symbol(&register_locked_file_impl, "__register_locked_file");
+        } else {
+            // Preview 1 and 2 have no threads.
+            symbol(&flockfileNoThreads, "flockfile");
+            symbol(&ftrylockfileNoThreads, "ftrylockfile");
+            symbol(&funlockfileNoThreads, "funlockfile");
         }
 
         if (builtin.target.isMuslLibC()) {
@@ -4111,6 +4116,14 @@ fn ftrylockfile_impl(f: *FILE) callconv(.c) c_int {
     }
     return 0;
 }
+
+fn flockfileNoThreads(_: *FILE) callconv(.c) void {}
+
+fn ftrylockfileNoThreads(_: *FILE) callconv(.c) c_int {
+    return 0;
+}
+
+fn funlockfileNoThreads(_: *FILE) callconv(.c) void {}
 
 fn futex_wait(ptr: *const c_int, expected: c_int) void {
     _ = linux.futex_4arg(@ptrCast(ptr), .{ .cmd = .WAIT, .private = true }, @bitCast(expected), null);

@@ -1,0 +1,116 @@
+// Functions that wasi-libc defines on every version of WASI.
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/utsname.h>
+#include <unistd.h>
+
+#define CHECK(ok) \
+    do { \
+        if (!(ok)) { \
+            printf("%s:%d: %s (errno %d)\n", __FILE__, __LINE__, #ok, errno); \
+            exit(1); \
+        } \
+    } while (0)
+
+#define CHECK_FAILS(call, error) \
+    do { \
+        errno = 0; \
+        CHECK((call) == -1); \
+        CHECK(errno == (error)); \
+    } while (0)
+
+static void test_descriptors(void) {
+    int fd = open("/files/file-with-a-long-name-0.txt", O_RDONLY);
+    CHECK(fd >= 0);
+    CHECK_FAILS(dup(fd), ENOTSUP);
+    CHECK_FAILS(dup2(fd, fd + 1), ENOTSUP);
+    CHECK_FAILS(dup3(fd, fd + 1, 0), ENOTSUP);
+    CHECK_FAILS(dup3(fd, fd + 1, O_CLOEXEC), ENOTSUP);
+    CHECK_FAILS(dup3(fd, fd + 1, O_NONBLOCK), EINVAL);
+
+    int fds[2] = {-2, -3};
+    CHECK_FAILS(pipe(fds), ENOTSUP);
+    CHECK_FAILS(pipe2(fds, 0), ENOTSUP);
+    CHECK_FAILS(pipe2(fds, O_CLOEXEC | O_NONBLOCK), ENOTSUP);
+    CHECK_FAILS(pipe2(fds, O_APPEND), EINVAL);
+    CHECK(fds[0] == -2 && fds[1] == -3);
+
+    char buffer[8];
+    CHECK(read(fd, buffer, sizeof(buffer)) == 5);
+    CHECK(posix_close(fd, 0) == 0);
+    CHECK_FAILS(posix_close(fd, 0), EBADF);
+    CHECK_FAILS(read(fd, buffer, sizeof(buffer)), EBADF);
+}
+
+static void test_hostname(void) {
+    char name[HOST_NAME_MAX + 1];
+    struct utsname uts;
+    CHECK(uname(&uts) == 0);
+    CHECK(gethostname(name, sizeof(name)) == 0);
+    CHECK(strcmp(name, "(none)") == 0 && strcmp(name, uts.nodename) == 0);
+
+    // A name that does not fit is truncated.
+    memset(name, 'x', sizeof(name));
+    CHECK(gethostname(name, 7) == 0 && memcmp(name, "(none)\0x", 8) == 0);
+    memset(name, 'x', sizeof(name));
+    CHECK(gethostname(name, 6) == 0 && memcmp(name, "(none\0x", 7) == 0);
+    memset(name, 'x', sizeof(name));
+    CHECK(gethostname(name, 1) == 0 && memcmp(name, "\0x", 2) == 0);
+    memset(name, 'x', sizeof(name));
+    CHECK(gethostname(name, 0) == 0 && name[0] == 'x');
+}
+
+static struct in_addr in(uint32_t addr) {
+    return (struct in_addr){.s_addr = addr};
+}
+
+static void test_inet(void) {
+    CHECK(inet_addr("1.2.3.4") == htonl(0x01020304));
+    CHECK(inet_addr("0x7f.1") == htonl(0x7f000001));
+    CHECK(inet_addr("1.2.3.256") == INADDR_NONE);
+    CHECK(inet_addr("") == INADDR_NONE);
+    CHECK(inet_network("1.2.3.4") == 0x01020304);
+    CHECK(inet_network("1.2.3.x") == INADDR_NONE);
+
+    char *first = inet_ntoa(in(htonl(0x01020304)));
+    CHECK(strcmp(first, "1.2.3.4") == 0);
+    CHECK(strcmp(inet_ntoa(in(INADDR_NONE)), "255.255.255.255") == 0);
+    CHECK(strcmp(first, "255.255.255.255") == 0);
+
+    CHECK(inet_makeaddr(0x7f, 0x000001).s_addr == 0x7f000001);
+    CHECK(inet_makeaddr(0xff, 0).s_addr == 0xff000000);
+    CHECK(inet_makeaddr(0x100, 0x0304).s_addr == 0x01000304);
+    CHECK(inet_makeaddr(0xffff, 0x0304).s_addr == 0xffff0304);
+    CHECK(inet_makeaddr(0x10000, 0x04).s_addr == 0x01000004);
+    CHECK(inet_makeaddr(0xc0a801, 0x04).s_addr == 0xc0a80104);
+
+    CHECK(inet_netof(in(0x7f020304)) == 0x7f && inet_lnaof(in(0x7f020304)) == 0x020304);
+    CHECK(inet_netof(in(0x80020304)) == 0x8002 && inet_lnaof(in(0x80020304)) == 0x0304);
+    CHECK(inet_netof(in(0xbf020304)) == 0xbf02 && inet_lnaof(in(0xbf020304)) == 0x0304);
+    CHECK(inet_netof(in(0xc0020304)) == 0xc00203 && inet_lnaof(in(0xc0020304)) == 0x04);
+}
+
+static void test_file_lock(void) {
+    flockfile(stdout);
+    CHECK(ftrylockfile(stdout) == 0);
+    putchar_unlocked('o');
+    funlockfile(stdout);
+    putchar_unlocked('k');
+    funlockfile(stdout);
+    CHECK(ftrylockfile(stdout) == 0);
+    funlockfile(stdout);
+    putchar('\n');
+}
+
+int main(void) {
+    test_descriptors();
+    test_hostname();
+    test_inet();
+    test_file_lock();
+    return 0;
+}

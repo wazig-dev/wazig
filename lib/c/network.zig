@@ -5,6 +5,10 @@ const symbol = @import("../c.zig").symbol;
 const AF_INET: c_int = if (builtin.target.isWasiLibC()) 1 else 2;
 const AF_INET6: c_int = if (builtin.target.isWasiLibC()) 2 else 10;
 
+const InAddr = extern struct {
+    s_addr: u32,
+};
+
 const In6Addr = extern struct {
     s6_addr: [16]u8 align(4),
 };
@@ -33,6 +37,16 @@ comptime {
             symbol(&__inet_aton, "inet_aton");
             symbol(&inet_ntop, "inet_ntop");
             symbol(&inet_pton, "inet_pton");
+        }
+    }
+    if (builtin.target.isWasiLibC()) {
+        symbol(&inet_makeaddr, "inet_makeaddr");
+        symbol(&inet_lnaof, "inet_lnaof");
+        symbol(&inet_netof, "inet_netof");
+        if (builtin.link_libc) {
+            symbol(&inet_addr, "inet_addr");
+            symbol(&inet_network, "inet_network");
+            symbol(&inet_ntoa, "inet_ntoa");
         }
     }
 }
@@ -86,6 +100,56 @@ fn __inet_aton(s0: [*:0]const u8, dest: *anyopaque) callconv(.c) c_int {
         d[idx] = @intCast(a[idx]);
     }
     return 1;
+}
+
+fn inet_addr(s: [*:0]const u8) callconv(.c) u32 {
+    var addr: InAddr = undefined;
+    if (__inet_aton(s, &addr) == 0) return std.math.maxInt(u32);
+    return addr.s_addr;
+}
+
+fn inet_network(s: [*:0]const u8) callconv(.c) u32 {
+    return ntohl(inet_addr(s));
+}
+
+fn inet_ntoa(in: InAddr) callconv(.c) [*:0]u8 {
+    const static = struct {
+        var buf: [15:0]u8 = undefined;
+    };
+    const a: [4]u8 = @bitCast(in.s_addr);
+    _ = snprintf(
+        &static.buf,
+        static.buf.len + 1,
+        "%d.%d.%d.%d",
+        @as(c_int, a[0]),
+        @as(c_int, a[1]),
+        @as(c_int, a[2]),
+        @as(c_int, a[3]),
+    );
+    return &static.buf;
+}
+
+// Like musl, these three do not convert between host and network byte order.
+
+fn inet_makeaddr(net: u32, host: u32) callconv(.c) InAddr {
+    const shift: u5 = if (net < 1 << 8) 24 else if (net < 1 << 16) 16 else 8;
+    return .{ .s_addr = host | net << shift };
+}
+
+fn inet_lnaof(in: InAddr) callconv(.c) u32 {
+    return in.s_addr & @as(u32, switch (in.s_addr >> 24) {
+        0...127 => 0xffffff,
+        128...191 => 0xffff,
+        else => 0xff,
+    });
+}
+
+fn inet_netof(in: InAddr) callconv(.c) u32 {
+    return in.s_addr >> @as(u5, switch (in.s_addr >> 24) {
+        0...127 => 24,
+        128...191 => 16,
+        else => 8,
+    });
 }
 
 fn inet_ntop(af: c_int, a0: *const anyopaque, s: [*]u8, l: u32) callconv(.c) ?[*:0]const u8 {

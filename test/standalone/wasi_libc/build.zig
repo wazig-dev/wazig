@@ -53,6 +53,8 @@ pub fn build(b: *std.Build) void {
         run_step.dependOn(&run.step);
     }
 
+    addPosixTests(b, optimize, files.getDirectory(), link_step, run_step);
+    addArgumentsTests(b, optimize, link_step, run_step);
     addSetjmpTests(b, optimize, link_step, run_step);
 
     const waitables = b.addExecutable(.{
@@ -106,6 +108,93 @@ fn addRunPreview3(
     }
     run.addArtifactArg(exe);
     return run;
+}
+
+fn addPosixTests(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    files: std.Build.LazyPath,
+    link_step: *std.Build.Step,
+    run_step: *std.Build.Step,
+) void {
+    for ([_]std.Target.Os.Tag{ .wasi, .wasip2, .wasip3 }) |os_tag| {
+        const exe = b.addExecutable(.{
+            .name = b.fmt("posix-{t}", .{os_tag}),
+            .root_module = b.createModule(.{
+                .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = os_tag }),
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        });
+        exe.root_module.addCSourceFile(.{ .file = b.path("posix.c") });
+        link_step.dependOn(&exe.step);
+
+        const run = if (os_tag == .wasip3) addRunPreview3(b, exe, files) else run: {
+            const run = b.addRunArtifact(exe);
+            run.setPreopen("/files", files);
+            break :run run;
+        };
+        run.expectStdOutEqual("ok\n");
+        run_step.dependOn(&run.step);
+    }
+}
+
+fn addArgumentsTests(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    link_step: *std.Build.Step,
+    run_step: *std.Build.Step,
+) void {
+    const object = b.addObject(.{
+        .name = "arguments_p2",
+        .root_module = b.createModule(.{
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasip2 }),
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    object.root_module.addCSourceFile(.{ .file = b.path("arguments_p2.c") });
+
+    for ([_]std.Target.Os.Tag{ .wasip2, .wasip3 }) |os_tag| {
+        const exe = b.addExecutable(.{
+            .name = b.fmt("arguments-{t}", .{os_tag}),
+            .root_module = b.createModule(.{
+                .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = os_tag }),
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        });
+        exe.root_module.addObject(object);
+        link_step.dependOn(&exe.step);
+
+        const run = if (os_tag == .wasip3) addRunPreview3(b, exe, null) else b.addRunArtifact(exe);
+        run.addArgs(&.{ "one", "two words", "" });
+        run.expectStdOutEqual("one\ntwo words\n\n");
+        run_step.dependOn(&run.step);
+    }
+
+    // `translate-c` uses another C compiler, Aro.
+    const translate_c = b.addTranslateC(.{
+        .root_source_file = b.addWriteFiles().add("c.h", "#include <wasi/wasip2.h>\n"),
+        .target = object.root_module.resolved_target.?,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const zig_exe = b.addExecutable(.{
+        .name = "arguments-translate-c",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("arguments_p2.zig"),
+            .target = object.root_module.resolved_target.?,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    zig_exe.root_module.addImport("c", translate_c.createModule());
+    link_step.dependOn(&zig_exe.step);
+
+    const run = b.addRunArtifact(zig_exe);
+    run.addArgs(&.{ "one", "two words" });
+    run_step.dependOn(&run.step);
 }
 
 fn addSetjmpTests(
