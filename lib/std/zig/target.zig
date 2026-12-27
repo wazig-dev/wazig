@@ -415,10 +415,26 @@ pub fn isLibCLibName(target: *const std.Target, name: []const u8) bool {
                 return true;
             if (eqlIgnoreCase(ignore_case, name, "wasi-emulated-process-clocks"))
                 return true;
+            if (eqlIgnoreCase(ignore_case, name, "wasi-emulated-pthread"))
+                return true;
             if (eqlIgnoreCase(ignore_case, name, "wasi-emulated-signal"))
                 return true;
         }
     } else if (target.isWasiLibC()) {
+        if (eqlIgnoreCase(ignore_case, name, "m"))
+            return true;
+        if (eqlIgnoreCase(ignore_case, name, "rt"))
+            return true;
+        if (eqlIgnoreCase(ignore_case, name, "pthread"))
+            return true;
+        if (eqlIgnoreCase(ignore_case, name, "util"))
+            return true;
+        if (eqlIgnoreCase(ignore_case, name, "resolv"))
+            return true;
+        if (eqlIgnoreCase(ignore_case, name, "crypt"))
+            return true;
+        if (eqlIgnoreCase(ignore_case, name, "xnet"))
+            return true;
         if (eqlIgnoreCase(ignore_case, name, "dl"))
             return true;
         if (eqlIgnoreCase(ignore_case, name, "setjmp"))
@@ -428,6 +444,8 @@ pub fn isLibCLibName(target: *const std.Target, name: []const u8) bool {
         if (eqlIgnoreCase(ignore_case, name, "wasi-emulated-mman"))
             return true;
         if (eqlIgnoreCase(ignore_case, name, "wasi-emulated-process-clocks"))
+            return true;
+        if (eqlIgnoreCase(ignore_case, name, "wasi-emulated-pthread"))
             return true;
         if (eqlIgnoreCase(ignore_case, name, "wasi-emulated-signal"))
             return true;

@@ -389,6 +389,7 @@ class Smoke:
     def cc_wasi_target_names(self) -> None:
         (self.work / "target.c").write_text("int value;\n", encoding="utf-8")
         (self.work / "target.cpp").write_text("int value;\n", encoding="utf-8")
+        (self.work / "target-link.c").write_text("int main(void) { return 0; }\n", encoding="utf-8")
         (self.work / "target.rsp").write_text(
             "--target=wasm32-unknown-wasip2 -c target.c -o target-rsp.o\n",
             encoding="utf-8",
@@ -406,6 +407,359 @@ class Smoke:
             [*self.compiler, "cc", threads, "-c", "target.c"]
         )
         self.expect(error_output, "threads on WASI Preview 1 are not supported")
+        for target in ("wasm32-wasip1", "wasm32-wasip2", "wasm32-wasip3"):
+            self.run([*self.compiler, "cc", f"--target={target}", "target-link.c", "-lm", "-o", "target-link.wasm"])
+
+        (self.work / "empty.rsp").write_text("# no arguments\n", encoding="utf-8")
+        self.run([*self.compiler, "cc", "@empty.rsp", "-c", "target.c", "-o", "empty-top.o"])
+        (self.work / "empty-first.rsp").write_text(
+            "@empty.rsp -c target.c -o empty-first.o\n",
+            encoding="utf-8",
+        )
+        self.run([*self.compiler, "cc", "@empty-first.rsp"])
+        (self.work / "empty-last.rsp").write_text(
+            "target.c -c -o empty-last.o @empty.rsp\n",
+            encoding="utf-8",
+        )
+        self.run([*self.compiler, "cc", "@empty-last.rsp"])
+
+        (self.work / "output-option.rsp").write_text("-c target.c -o\n", encoding="utf-8")
+        self.run([*self.compiler, "cc", "@output-option.rsp", "output-after.rsp.o"])
+        (self.work / "only-output-option.rsp").write_text("-o\n", encoding="utf-8")
+        self.run([*self.compiler, "cc", "-c", "target.c", "@only-output-option.rsp", "only-output.o"])
+        (self.work / "output-value.rsp").write_text("nested-output.o\n", encoding="utf-8")
+        self.run(
+            [
+                *self.compiler,
+                "cc",
+                "-c",
+                "target.c",
+                "@only-output-option.rsp",
+                "@output-value.rsp",
+            ]
+        )
+        (self.work / "only-xlinker.rsp").write_text("-Xlinker\n", encoding="utf-8")
+        self.run(
+            [
+                *self.compiler,
+                "cc",
+                "--target=wasm32-wasip1",
+                "target-link.c",
+                "@only-xlinker.rsp",
+                "--gc-sections",
+                "-o",
+                "xlinker-after.rsp.wasm",
+            ]
+        )
+
+        (self.work / "recursive.rsp").write_text("@recursive.rsp\n", encoding="utf-8")
+        self.expect(
+            self.run_failing([*self.compiler, "cc", "@recursive.rsp"]),
+            "recursive expansion of: recursive.rsp",
+        )
+        (self.work / "recursive-a.rsp").write_text("@recursive-b.rsp\n", encoding="utf-8")
+        (self.work / "recursive-b.rsp").write_text("@recursive-a.rsp\n", encoding="utf-8")
+        self.expect(
+            self.run_failing([*self.compiler, "cc", "@recursive-a.rsp"]),
+            "recursive expansion of: recursive-a.rsp",
+        )
+
+        (self.work / "missing-value.rsp").write_text("-MF\n", encoding="utf-8")
+        self.run(
+            [
+                *self.compiler,
+                "cc",
+                "-MD",
+                "@missing-value.rsp",
+                "deps.d",
+                "-c",
+                "target.c",
+                "-o",
+                "deps.o",
+            ]
+        )
+        if not (self.work / "deps.d").is_file():
+            raise FileNotFoundError("deps.d")
+        self.expect(self.run_failing([*self.compiler, "cc", "-MF"]), 'expected parameter after "-MF"')
+
+        # A value that starts with @ is only a response file if that file exists.
+        self.run(
+            [
+                *self.compiler,
+                "cc",
+                "--target=aarch64-macos",
+                "-shared",
+                "target.c",
+                "-install_name",
+                "@rpath/libvalue.dylib",
+                "-Xlinker",
+                "-rpath",
+                "-Xlinker",
+                "@loader_path/value",
+                "-o",
+                "libvalue.dylib",
+            ]
+        )
+        library = (self.work / "libvalue.dylib").read_bytes()
+        for value in (b"@rpath/libvalue.dylib", b"@loader_path/value"):
+            if value not in library:
+                raise RuntimeError(f"libvalue.dylib does not contain {value!r}")
+
+    def wasi_sdk_layout(self, wasmtime: str | None) -> None:
+        layout = self.work / "WASI SDK layout"
+        self.run(
+            [
+                *self.compiler,
+                "wasi-sdk",
+                "--target",
+                "wasm32-wasip1",
+                "--target",
+                "wasm32-wasip2",
+                str(layout),
+            ]
+        )
+        version = (layout / "VERSION").read_text(encoding="utf-8")
+        if not version.startswith("34.0\n"):
+            raise RuntimeError(f"Unexpected WASI SDK VERSION:\n{version}")
+        self.expect(version, f"wazig: {self.version}")
+
+        exe_suffix = ".exe" if os.name == "nt" else ""
+        clang = layout / "bin" / f"clang{exe_suffix}"
+        clangxx = layout / "bin" / f"clang++{exe_suffix}"
+        llvm_ar = layout / "bin" / f"llvm-ar{exe_suffix}"
+        llvm_ranlib = layout / "bin" / f"llvm-ranlib{exe_suffix}"
+        for path in (clang, clangxx, llvm_ar, llvm_ranlib):
+            if not path.is_file():
+                raise FileNotFoundError(path)
+        for target in ("wasm32-wasip1", "wasm32-wasip2", "wasm32-wasip3"):
+            for suffix in ("clang", "clang++"):
+                path = layout / "bin" / f"{target}-{suffix}{exe_suffix}"
+                if not path.is_file():
+                    raise FileNotFoundError(path)
+            self.expect(
+                self.run([str(layout / "bin" / f"{target}-clang{exe_suffix}"), "--version"]),
+                f"Target: wasm32-unknown-{target.removeprefix('wasm32-')}-unknown",
+            )
+        if os.name == "nt":
+            uppercase = self.work / "WASM32-WASIP2-CLANG.EXE"
+            shutil.copy2(layout / "bin" / "wasm32-wasip2-clang.exe", uppercase)
+            self.expect(self.run([str(uppercase), "--version"]), "Target: wasm32-unknown-wasip2-unknown")
+            unknown = self.work / "unknown.exe"
+            shutil.copy2(clang, unknown)
+            self.expect(self.run_failing([str(unknown), "--version"]), "unknown wasi-sdk launcher name")
+        for library in ("libc++.a", "libc++abi.a", "libunwind.a"):
+            path = layout / "share" / "wasi-sysroot" / "lib" / "wasm32-wasip2" / "eh" / library
+            if not path.is_file():
+                raise FileNotFoundError(path)
+        for library in ("libc++.a", "libc++abi.a"):
+            path = layout / "share" / "wasi-sysroot" / "lib" / "wasm32-wasip2" / library
+            if not path.is_file():
+                raise FileNotFoundError(path)
+        p2_toolchain = (layout / "share" / "cmake" / "wasi-sdk-p2.cmake").read_text(encoding="utf-8")
+        self.expect(p2_toolchain, "set(triple wasm32-wasip2)")
+        self.expect(p2_toolchain, "if(NOT WASI_SDK_PREFIX)")
+
+        old_target = layout / "share" / "wasi-sysroot" / "lib" / "wasm32-wasip1"
+        user_file = old_target / "user-file.txt"
+        user_file.write_text("keep\n", encoding="utf-8")
+        self.run([*self.compiler, "wasi-sdk", "--target", "wasm32-wasip2", str(layout)])
+        if (old_target / "eh" / "libc++.a").exists():
+            raise RuntimeError("Updating a target subset kept a generated library from an unselected target")
+        if user_file.read_text(encoding="utf-8") != "keep\n":
+            raise RuntimeError("Updating a target subset removed a user file")
+        leftovers = [path.name for path in layout.iterdir() if path.name.startswith(".wazig-")]
+        if leftovers:
+            raise RuntimeError(f"Generated layout kept temporary files: {leftovers}")
+
+        interrupted_layout = self.work / "interrupted layout"
+        interrupted_layout.mkdir()
+        (interrupted_layout / ".wazig-layout.incomplete").write_text("", encoding="utf-8")
+        (interrupted_layout / "user-file.txt").write_text("keep\n", encoding="utf-8")
+        self.run([*self.compiler, "wasi-sdk", "--target", "wasm32-wasip2", str(interrupted_layout)])
+        if (interrupted_layout / ".wazig-layout.incomplete").exists():
+            raise RuntimeError("Completed layout kept its incomplete marker")
+        if (interrupted_layout / "user-file.txt").read_text(encoding="utf-8") != "keep\n":
+            raise RuntimeError("Recovering an interrupted layout removed a user file")
+
+        if os.name != "nt":
+            no_parent_write = self.work / "no parent write"
+            empty_layout = no_parent_write / "empty"
+            existing_layout = no_parent_write / "existing"
+            empty_layout.mkdir(parents=True)
+            self.run([*self.compiler, "wasi-sdk", "--target", "wasm32-wasip2", str(existing_layout)])
+            no_parent_write.chmod(0o555)
+            try:
+                self.run([*self.compiler, "wasi-sdk", "--target", "wasm32-wasip2", str(empty_layout)])
+                self.run([*self.compiler, "wasi-sdk", "--target", "wasm32-wasip2", str(existing_layout)])
+            finally:
+                no_parent_write.chmod(0o755)
+
+            symlink_target = self.work / "symlink target"
+            symlink_target.mkdir()
+            symlink_layout = self.work / "symlink layout"
+            symlink_layout.symlink_to(symlink_target, target_is_directory=True)
+            self.run([*self.compiler, "wasi-sdk", "--target", "wasm32-wasip2", str(symlink_layout)])
+
+        (self.work / "sdk-value.c").write_text("int sdk_value(void) { return 42; }\n", encoding="utf-8")
+        (self.work / "sdk-undefined.c").write_text(
+            "#include <limits.h>\nint value(int n) { return n + INT_MAX; }\n",
+            encoding="utf-8",
+        )
+        for flags, sanitized in (([], False), (["-fsanitize=undefined"], True)):
+            self.run([str(clang), *flags, "-c", "sdk-undefined.c", "-o", "sdk-undefined.o"])
+            found = b"__ubsan_handle_add_overflow" in (self.work / "sdk-undefined.o").read_bytes()
+            if found != sanitized:
+                raise RuntimeError(f"Undefined behavior checks with {flags}: {found}, expected {sanitized}")
+        (self.work / "sdk-main.c").write_text(
+            '#include <stdio.h>\nint sdk_value(void);\nint main(void) { printf("sdk c=%d\\n", sdk_value()); }\n',
+            encoding="utf-8",
+        )
+        (self.work / "sdk-c.rsp").write_text(
+            "--target=wasm32-unknown-wasip2 -c sdk-value.c -o sdk-value.o\n",
+            encoding="utf-8",
+        )
+        self.run([str(clang), "@sdk-c.rsp"])
+        self.run([str(llvm_ar), "rcs", "libsdk-value.a", "sdk-value.o"])
+        self.run([str(llvm_ranlib), "libsdk-value.a"])
+        self.run(
+            [
+                str(clang),
+                "--target=wasm32-unknown-wasip2",
+                "sdk-main.c",
+                "libsdk-value.a",
+                "-o",
+                "sdk-c.wasm",
+            ]
+        )
+        self.run_wasm(wasmtime, "wasm32-wasip2", "sdk-c.wasm", "sdk c=42")
+
+        (self.work / "sdk-exception.cpp").write_text(
+            '#include <cstdio>\nint main() { try { throw 42; } catch (int n) { std::printf("sdk c++=%d\\n", n); } }\n',
+            encoding="utf-8",
+        )
+        (self.work / "sdk-cxx-inner.rsp").write_text(
+            "--target=wasm32-unknown-wasip2 -mcpu=generic+exception_handling -fwasm-exceptions "
+            "-lsetjmp -Wl,-lwasi-emulated-process-clocks,-lwasi-emulated-signal,-lwasi-emulated-mman,"
+            "-lwasi-emulated-getpid,-lwasi-emulated-pthread sdk-exception.cpp -o sdk-cxx.wasm\n",
+            encoding="utf-8",
+        )
+        (self.work / "sdk-cxx.rsp").write_text("@sdk-cxx-inner.rsp\n", encoding="utf-8")
+        self.run([str(clangxx), "@sdk-cxx.rsp"])
+        self.run_wasm(wasmtime, "wasm32-wasip2", "sdk-cxx.wasm", "sdk c++=42")
+
+    def linker_library_state(self, wasmtime: str | None) -> None:
+        (self.work / "whole.c").write_text(
+            "extern int marker;\n__attribute__((constructor)) static void init(void) { marker = 42; }\n",
+            encoding="utf-8",
+        )
+        (self.work / "whole-main.c").write_text(
+            '#include <stdio.h>\nint marker;\nint main(void) { printf("whole=%d\\n", marker); }\n',
+            encoding="utf-8",
+        )
+        (self.work / "foo.c").write_text("int foo(void) { return 42; }\n", encoding="utf-8")
+        (self.work / "foo-main.c").write_text(
+            '#include <stdio.h>\nint foo(void);\nint main(void) { printf("static=%d\\n", foo()); }\n',
+            encoding="utf-8",
+        )
+        target = "--target=wasm32-wasip2"
+        self.run([*self.compiler, "cc", target, "-c", "whole.c", "-o", "whole.o"])
+        self.run([*self.compiler, "ar", "rcs", "libwhole.a", "whole.o"])
+        self.run([*self.compiler, "cc", target, "-c", "foo.c", "-o", "foo.o"])
+        self.run([*self.compiler, "ar", "rcs", "libfoo.a", "foo.o"])
+        self.run(
+            [
+                *self.compiler,
+                "cc",
+                target,
+                "whole-main.c",
+                "-L.",
+                "-Wl,--whole-archive,-l:libwhole.a,--no-whole-archive",
+                "-o",
+                "whole-wl.wasm",
+            ]
+        )
+        self.run_wasm(wasmtime, "wasm32-wasip2", "whole-wl.wasm", "whole=42")
+        self.run(
+            [
+                *self.compiler,
+                "cc",
+                target,
+                "foo-main.c",
+                "-L.",
+                "-Wl,-Bstatic,-lfoo,-Bdynamic",
+                "-o",
+                "static-wl.wasm",
+            ]
+        )
+        self.run_wasm(wasmtime, "wasm32-wasip2", "static-wl.wasm", "static=42")
+        for output, args in (
+            ("split-wl.wasm", ["-Wl,-l", "-Wl,foo"]),
+            ("xlinker-wl.wasm", ["-Xlinker", "-l", "-Wl,foo"]),
+            ("wl-xlinker.wasm", ["-Wl,-l", "-Xlinker", "foo"]),
+        ):
+            self.run(
+                [
+                    *self.compiler,
+                    "cc",
+                    target,
+                    "foo-main.c",
+                    "-L.",
+                    *args,
+                    "-o",
+                    output,
+                ]
+            )
+            self.run_wasm(wasmtime, "wasm32-wasip2", output, "static=42")
+        self.run(
+            [
+                *self.compiler,
+                "cc",
+                target,
+                "whole-main.c",
+                "-L.",
+                "-Xlinker",
+                "--whole-archive",
+                "-Xlinker",
+                "-l",
+                "-Xlinker",
+                ":libwhole.a",
+                "-Xlinker",
+                "--no-whole-archive",
+                "-o",
+                "whole-xlinker.wasm",
+            ]
+        )
+        self.run_wasm(wasmtime, "wasm32-wasip2", "whole-xlinker.wasm", "whole=42")
+
+        if sys.platform == "linux":
+            self.run([*self.compiler, "cc", "-c", "whole.c", "-o", "whole-native.o"])
+            self.run([*self.compiler, "ar", "rcs", "libwhole-native.a", "whole-native.o"])
+            self.run(
+                [
+                    *self.compiler,
+                    "cc",
+                    "whole-main.c",
+                    "-L.",
+                    "-Wl,--whole-archive,-l:libwhole-native.a,--no-whole-archive",
+                    "-o",
+                    "native-whole",
+                ]
+            )
+            self.expect(self.run([str(self.work / "native-whole")]), "whole=42")
+            self.run([*self.compiler, "cc", "-c", "foo.c", "-o", "foo-native.o"])
+            self.run([*self.compiler, "ar", "rcs", "libfoo-native.a", "foo-native.o"])
+            self.run(
+                [
+                    *self.compiler,
+                    "cc",
+                    "foo-main.c",
+                    "-L.",
+                    "-Wl,-Bstatic,-lfoo-native,-Bdynamic",
+                    "-o",
+                    "native-linker-state",
+                ]
+            )
+            self.expect(self.run([str(self.work / "native-linker-state")]), "static=42")
 
     def wasip3_tls(self, wasmtime: str | None) -> None:
         (self.work / "tls_defs.c").write_text(P3_TLS_DEFS_C, encoding="utf-8")
@@ -595,6 +949,8 @@ def main(argv: list[str] | None = None) -> None:
         if args.flavor == "wazig":
             smoke.mixed_languages(wasmtime)
             smoke.cc_wasi_target_names()
+            smoke.linker_library_state(wasmtime)
+            smoke.wasi_sdk_layout(wasmtime)
             smoke.wasip3_tls(wasmtime)
             if sys.platform == "linux":
                 smoke.static_libc()

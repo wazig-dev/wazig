@@ -56,6 +56,25 @@ C++ exceptions work on WASI when the target enables the `exception_handling` CPU
 
 Without that feature, wazig compiles C++ files for WASI with `-fno-exceptions` by default, matching how it builds libc++ and libc++abi. Standard library operations that would throw abort instead, and a `throw` or `try` in the program is a compile error. `__cpp_exceptions` and `__EXCEPTIONS` are not defined; RTTI and the C++ ABI are unchanged. An explicit exception option overrides the default.
 
+### Using wazig as a WASI SDK
+
+Projects that require `WASI_SDK_PATH`, including .NET's WASI workload, can use a generated layout:
+
+```sh
+wazig wasi-sdk /path/to/wazig-wasi-sdk
+export WASI_SDK_PATH=/path/to/wazig-wasi-sdk/
+```
+
+Keep the trailing slash on `WASI_SDK_PATH`: .NET joins paths such as `bin/clang` directly to it.
+
+The default `VERSION` is 34.0, whose C++ ABI wazig matches. Use `--sdk-version <version>` when a consumer pins another exact version; the command warns that the C++ ABI may not match but writes the requested version. Use `--target wasm32-wasip2` to build only one target when the other Preview versions are not needed, and repeat the option for more. Writing to an existing layout removes the libraries of targets that are not selected.
+
+Run the command again after updating wazig. The launchers use the absolute path of the wazig executable that created them, and `ghr` installs each wazig version in a different directory.
+
+The layout supports C and C++ compilation, static archives, CMake, response files, and the Preview 1, Preview 2, and experimental Preview 3 targets. It does not provide the WASI SDK's standalone `wasm-component-ld` or LLVM utilities other than `llvm-ar` and `llvm-ranlib`. For the experimental .NET WASI 0.3 work, set `WasiLinkerPath` to `bin/wazig-linker` from the generated layout.
+
+It includes target-prefixed compiler names such as `wasm32-wasip2-clang` and `wasm32-wasip2-clang++`, which tools including Rust's `cc` crate look for.
+
 ## `wazigb`
 
 `wazigb` uses only Zig's self-hosted backends. On Linux it is a static executable. It used to be called `wazigc`.
