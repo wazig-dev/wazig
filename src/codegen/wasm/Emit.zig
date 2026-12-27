@@ -145,7 +145,8 @@ pub fn lower(emit: *Emit) Error!void {
                 appendSlebRelocPlaceholder(code, is_wasm32);
             } else {
                 const function_index = Wasm.OutputFunctionIndex.fromIpNav(wasm, datas[inst].nav_index);
-                const table_index = wasm.flush_buffer.indirect_function_table.getIndex(function_index).? + 1;
+                const table_index = wasm.functionTableBase() +
+                    @as(u32, @intCast(wasm.flush_buffer.indirect_function_table.getIndex(function_index).?));
                 writeSleb128(code, table_index);
             }
             inst += 1;

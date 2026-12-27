@@ -17,12 +17,19 @@ pub fn build(b: *std.Build) void {
         "--import-table",
         "--growable-table",
     });
+    const self_hosted = compileSelfHosted(b, optimize);
 
     const invoke = b.addSystemCommand(&.{ "wasmtime", "run", "--invoke", "check" });
     invoke.addFileArg(normal);
     invoke.addArg("1");
     invoke.expectStdOutEqual("0\n");
     invoke.expectStdErrMatch("warning: using `--invoke`");
+
+    const invoke_self_hosted = b.addSystemCommand(&.{ "wasmtime", "run", "--invoke", "check" });
+    invoke_self_hosted.addFileArg(self_hosted);
+    invoke_self_hosted.addArg("1");
+    invoke_self_hosted.expectStdOutEqual("0\n");
+    invoke_self_hosted.expectStdErrMatch("warning: using `--invoke`");
 
     const validate_growable = validate(b, growable, "growable.cwasm");
     const validate_imported = validate(b, imported, "imported.cwasm");
@@ -47,11 +54,30 @@ pub fn build(b: *std.Build) void {
 
     const run_step = b.step("run", "Run table base tests");
     run_step.dependOn(&invoke.step);
+    run_step.dependOn(&invoke_self_hosted.step);
     run_step.dependOn(&validate_growable.step);
     run_step.dependOn(&validate_imported.step);
     run_step.dependOn(&validate_imported_growable.step);
     run_step.dependOn(&overflow.step);
     b.default_step = run_step;
+}
+
+fn compileSelfHosted(b: *std.Build, optimize: std.builtin.OptimizeMode) std.Build.LazyPath {
+    const compile = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build-exe",
+        "-target",
+        "wasm32-freestanding",
+        "-O",
+        @tagName(optimize),
+        "-fno-llvm",
+        "-fno-lld",
+        "-fno-entry",
+        "--export=check",
+        "--table-base=17",
+    });
+    compile.addFileArg(b.path("table.zig"));
+    return compile.addPrefixedOutputFileArg("-femit-bin=", "self-hosted.wasm");
 }
 
 fn compileTable(
