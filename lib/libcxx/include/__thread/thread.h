@@ -154,6 +154,15 @@ operator<<(basic_ostream<_CharT, _Traits>& __os, __thread_id __id) {
 }
 #  endif // _LIBCPP_HAS_LOCALIZATION
 
+// wazig: an exception that leaves a thread has to call std::terminate. Elsewhere the unwinder finds no
+// handler and does that at the throw, which keeps the stack for debuggers. In WebAssembly nothing looks
+// for a handler first, and the exception would leave the thread's function.
+#  ifdef __wasm__
+#    define _LIBCPP_THREAD_PROXY_NOEXCEPT _NOEXCEPT
+#  else
+#    define _LIBCPP_THREAD_PROXY_NOEXCEPT
+#  endif
+
 #  ifndef _LIBCPP_CXX03_LANG
 
 template <class _TSp, class _Fp, class... _Args, size_t... _Indices>
@@ -162,7 +171,7 @@ inline _LIBCPP_HIDE_FROM_ABI void __thread_execute(tuple<_TSp, _Fp, _Args...>& _
 }
 
 template <class _Fp>
-_LIBCPP_HIDE_FROM_ABI void* __thread_proxy(void* __vp) _NOEXCEPT {
+_LIBCPP_HIDE_FROM_ABI void* __thread_proxy(void* __vp) _LIBCPP_THREAD_PROXY_NOEXCEPT {
   // _Fp = tuple< unique_ptr<__thread_struct>, Functor, Args...>
   unique_ptr<_Fp> __p(static_cast<_Fp*>(__vp));
   __thread_local_data().set_pointer(std::get<0>(*__p.get()).release());
@@ -183,7 +192,7 @@ struct __thread_invoke_pair {
 };
 
 template <class _Fp>
-_LIBCPP_HIDE_FROM_ABI void* __thread_proxy_cxx03(void* __vp) _NOEXCEPT {
+_LIBCPP_HIDE_FROM_ABI void* __thread_proxy_cxx03(void* __vp) _LIBCPP_THREAD_PROXY_NOEXCEPT {
   unique_ptr<_Fp> __p(static_cast<_Fp*>(__vp));
   __thread_local_data().set_pointer(__p->__tsp_.release());
   (__p->__fn_)();
