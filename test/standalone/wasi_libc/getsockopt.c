@@ -79,8 +79,8 @@ static void test_so_error(void) {
     CHECK(bind(bound, (const struct sockaddr *)&address, sizeof(address)) == 0);
     socklen_t address_len = sizeof(address);
     CHECK(getsockname(bound, (struct sockaddr *)&address, &address_len) == 0);
-    CHECK(close(bound) == 0);
 
+    // `bound` does not listen, so the connection is refused. It stays open to keep its port.
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     CHECK(fd >= 0);
     CHECK(fcntl(fd, F_SETFL, O_NONBLOCK) == 0);
@@ -98,6 +98,7 @@ static void test_so_error(void) {
     CHECK(getsockopt(fd, SOL_SOCKET, SO_ERROR, &socket_error, &optlen) == 0);
     CHECK(optlen == sizeof(socket_error) && socket_error != 0);
     CHECK(close(fd) == 0);
+    CHECK(close(bound) == 0);
 }
 
 int main(void) {
