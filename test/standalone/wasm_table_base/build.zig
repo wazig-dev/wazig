@@ -19,6 +19,8 @@ pub fn build(b: *std.Build) void {
     });
     const self_hosted = compileSelfHosted(b, optimize);
     const zero = compileZeroBase(b, optimize);
+    const large = compileLargeBase(b, optimize, false);
+    const large_self_hosted = compileLargeBase(b, optimize, true);
 
     const invoke = b.addSystemCommand(&.{ "wasmtime", "run", "--invoke", "check" });
     invoke.addFileArg(normal);
@@ -41,6 +43,8 @@ pub fn build(b: *std.Build) void {
     const validate_growable = validate(b, growable, "growable.cwasm");
     const validate_imported = validate(b, imported, "imported.cwasm");
     const validate_imported_growable = validate(b, imported_growable, "imported-growable.cwasm");
+    const validate_large = validate(b, large, "large.cwasm");
+    const validate_large_self_hosted = validate(b, large_self_hosted, "large-self-hosted.cwasm");
     const check_imported = checkImportedTable(b, imported);
     const check_imported_growable = checkImportedTable(b, imported_growable);
 
@@ -82,11 +86,42 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&validate_growable.step);
     run_step.dependOn(&validate_imported.step);
     run_step.dependOn(&validate_imported_growable.step);
+    run_step.dependOn(&validate_large.step);
+    run_step.dependOn(&validate_large_self_hosted.step);
     run_step.dependOn(&check_imported.step);
     run_step.dependOn(&check_imported_growable.step);
     run_step.dependOn(&overflow.step);
     run_step.dependOn(&too_large.step);
     b.default_step = run_step;
+}
+
+fn compileLargeBase(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    self_hosted: bool,
+) std.Build.LazyPath {
+    const compile = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build-exe",
+        "-target",
+        "wasm32-freestanding",
+        "-O",
+        @tagName(optimize),
+        "-fno-lld",
+        "-fno-entry",
+        "--export=check",
+        "--table-base=2147483648",
+    });
+    if (self_hosted) {
+        compile.addArg("-fno-llvm");
+        compile.addFileArg(b.path("table.zig"));
+    } else {
+        compile.addFileArg(b.path("table.c"));
+    }
+    return compile.addPrefixedOutputFileArg(
+        "-femit-bin=",
+        if (self_hosted) "large-self-hosted.wasm" else "large.wasm",
+    );
 }
 
 fn compileZeroBase(b: *std.Build, optimize: std.builtin.OptimizeMode) std.Build.LazyPath {

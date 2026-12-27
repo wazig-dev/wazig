@@ -3267,7 +3267,7 @@ fn reloc_u64_table_index(code: []u8, i: IndirectFunctionTableIndex, wasm: *const
 }
 
 fn reloc_sleb_table_index(code: []u8, i: IndirectFunctionTableIndex, wasm: *const Wasm) void {
-    leb.writeSignedFixed(5, code[0..5], i.toAbi(wasm));
+    leb.writeSignedFixed(5, code[0..5], @as(i32, @bitCast(i.toAbi(wasm))));
 }
 
 fn reloc_sleb64_table_index(code: []u8, i: IndirectFunctionTableIndex, wasm: *const Wasm) void {
