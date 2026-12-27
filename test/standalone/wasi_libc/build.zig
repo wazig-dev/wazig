@@ -41,12 +41,13 @@ pub fn build(b: *std.Build) void {
         exe.root_module.addObject(preview2_object);
         link_step.dependOn(&exe.step);
 
-        // Running Preview 3 components needs Wasmtime's component-model async flags, which the
-        // generic `-fwasmtime` runner doesn't pass; link-only coverage for that target.
-        if (os_tag == .wasip3) continue;
-
-        const run = b.addRunArtifact(exe);
-        run.setPreopen("/files", files.getDirectory());
+        const run = if (os_tag == .wasip3) run: {
+            break :run addRunPreview3(b, exe, files.getDirectory());
+        } else run: {
+            const run = b.addRunArtifact(exe);
+            run.setPreopen("/files", files.getDirectory());
+            break :run run;
+        };
         run.addArgs(&.{ "one", "two words" });
         run.expectStdOutEqual("ok\n");
         run_step.dependOn(&run.step);
@@ -63,7 +64,33 @@ pub fn build(b: *std.Build) void {
     waitables.root_module.addCSourceFile(.{ .file = b.path("poll_waitables.c") });
     link_step.dependOn(&waitables.step);
 
-    const run_waitables = b.addSystemCommand(&.{
+    const run_waitables = addRunPreview3(b, waitables, null);
+    run_waitables.expectStdOutEqual("ok\n");
+    run_step.dependOn(&run_waitables.step);
+
+    const getsockopt = b.addExecutable(.{
+        .name = "getsockopt",
+        .root_module = b.createModule(.{
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasip3 }),
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    getsockopt.root_module.addCSourceFile(.{ .file = b.path("getsockopt.c") });
+    link_step.dependOn(&getsockopt.step);
+
+    const run_getsockopt = addRunPreview3(b, getsockopt, null);
+    run_getsockopt.expectStdOutEqual("ok\n");
+    run_step.dependOn(&run_getsockopt.step);
+}
+
+/// `-fwasmtime` does not pass the flags that Preview 3 components need.
+fn addRunPreview3(
+    b: *std.Build,
+    exe: *std.Build.Step.Compile,
+    files: ?std.Build.LazyPath,
+) *std.Build.Step.Run {
+    const run = b.addSystemCommand(&.{
         "wasmtime",
         "run",
         "-W",
@@ -71,6 +98,10 @@ pub fn build(b: *std.Build) void {
         "-S",
         "p3=y,inherit-network=y,allow-ip-name-lookup=y",
     });
-    run_waitables.addArtifactArg(waitables);
-    run_step.dependOn(&run_waitables.step);
+    if (files) |dir| {
+        run.addArg("--dir");
+        run.addDirectoryArg2(dir, .{ .suffix = "::/files" });
+    }
+    run.addArtifactArg(exe);
+    return run;
 }

@@ -4,7 +4,7 @@ name: aarch64 Backend CI
 # aarch64 backend, then has that backend build `wazigb` itself and tests the result. The Linux job
 # also compiles the behavior tests and `wazigb` for aarch64-macos, so that pull requests need no
 # macOS runner, which GitHub often cannot provide. The tests run natively on macOS after a push to
-# main, or when started by hand.
+# main, on the weekly schedule, or when started by hand.
 
 on:
   push:
@@ -19,13 +19,16 @@ on:
       - test/behavior/**
   pull_request:
     paths: *paths
+  schedule:
+    - cron: "17 11 * * 2"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-aarch64-${{ github.ref }}
+  # Keep a scheduled backstop independent of a push run for main.
+  group: ci-aarch64-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:

@@ -2293,6 +2293,17 @@ pub const incremental_matrix: []const RunnerTarget = &.{
         .linker = .old,
         .pic = .nopic,
     },
+    // zorg: its own backend on its main host, where every update links libSystem again.
+    .{
+        .target = .{
+            .cpu_arch = .aarch64,
+            .os_tag = .macos,
+        },
+        .cache_mode = .incremental,
+        .backend = .selfhosted,
+        .linker = .old,
+        .pic = .pie,
+    },
 };
 
 pub const debugger_matrix: []const RunnerTarget = &.{
@@ -2409,6 +2420,12 @@ pub fn isNative(actual_target: *const std.Build.ResolvedTarget, host: *const std
 
     if (actual.os.tag != host.os.tag)
         return false;
+
+    switch (actual_target.query.cpu_model) {
+        .baseline, .determined_by_arch_os => if (actual_target.query.cpu_features_add.isEmpty())
+            return true,
+        .native, .explicit => {},
+    }
 
     // This check is really only necessary for the case where `host.cpu.arch.isAarch64()` and
     // `actual.cpu.arch.isArm()`. As they are wholly separate `std.Target` families with their own

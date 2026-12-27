@@ -948,6 +948,67 @@ const CliModule = struct {
     };
 };
 
+fn normalizeClangWasiTarget(
+    allocator: Allocator,
+    target: []const u8,
+) (Allocator.Error || error{UnsupportedWasiThreadsTarget})![]const u8 {
+    const arch_end = mem.indexOfScalar(u8, target, '-') orelse return target;
+    const arch = target[0..arch_end];
+    if (!mem.eql(u8, arch, "wasm32") and !mem.eql(u8, arch, "wasm64")) return target;
+
+    var os_start = arch_end + 1;
+    const has_unknown_vendor = mem.startsWith(u8, target[os_start..], "unknown-");
+    if (has_unknown_vendor) os_start += "unknown-".len;
+
+    const os_end = if (mem.indexOfScalar(u8, target[os_start..], '-')) |relative|
+        os_start + relative
+    else
+        target.len;
+    const os = target[os_start..os_end];
+    const suffix = target[os_end..];
+    const is_wasip1 = mem.eql(u8, os, "wasip1");
+    if (is_wasip1 and mem.eql(u8, suffix, "-threads")) {
+        return error.UnsupportedWasiThreadsTarget;
+    }
+
+    const normalized_os = if (is_wasip1)
+        "wasi"
+    else if (mem.eql(u8, os, "wasi") or mem.eql(u8, os, "wasip2") or mem.eql(u8, os, "wasip3"))
+        os
+    else
+        return target;
+
+    if (!has_unknown_vendor and !is_wasip1) return target;
+    return std.fmt.allocPrint(allocator, "{s}-{s}{s}", .{ arch, normalized_os, suffix });
+}
+
+test "normalize clang WASI target names" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const allocator = arena_state.allocator();
+
+    const cases = [_]struct {
+        target: []const u8,
+        expected: []const u8,
+    }{
+        .{ .target = "wasm32-wasip1", .expected = "wasm32-wasi" },
+        .{ .target = "wasm64-wasip1-musl", .expected = "wasm64-wasi-musl" },
+        .{ .target = "wasm32-unknown-wasi", .expected = "wasm32-wasi" },
+        .{ .target = "wasm64-unknown-wasip1-musl", .expected = "wasm64-wasi-musl" },
+        .{ .target = "wasm32-unknown-wasip2", .expected = "wasm32-wasip2" },
+        .{ .target = "wasm64-unknown-wasip3", .expected = "wasm64-wasip3" },
+        .{ .target = "wasm32-unknown-unknown", .expected = "wasm32-unknown-unknown" },
+        .{ .target = "x86_64-unknown-linux-gnu", .expected = "x86_64-unknown-linux-gnu" },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqualStrings(case.expected, try normalizeClangWasiTarget(allocator, case.target));
+    }
+    try std.testing.expectError(
+        error.UnsupportedWasiThreadsTarget,
+        normalizeClangWasiTarget(allocator, "wasm32-wasip1-threads"),
+    );
+}
+
 fn buildOutputType(
     gpa: Allocator,
     arena: Allocator,
@@ -1086,6 +1147,7 @@ fn buildOutputType(
     // These are before resolving sysroot.
     var extra_cflags: std.ArrayList([]const u8) = .empty;
     var extra_rcflags: std.ArrayList([]const u8) = .empty;
+    var cli_cc_argv: std.ArrayList([]const u8) = .empty;
     var symbol_wrap_set: std.array_hash_map.String(void) = .empty;
     var rc_includes: std.zig.RcIncludes = .any;
     var manifest_file: ?[]const u8 = null;
@@ -1153,6 +1215,7 @@ fn buildOutputType(
         .rc_source_files = .empty,
 
         .llvm_m_args = .empty,
+        .cli_wasm_exception_handling = false,
         .sysroot = null,
         .lib_dir_args = .empty, // populated from CLI arg parsing
         .lib_directories = .empty, // populated by createModule()
@@ -2117,6 +2180,7 @@ fn buildOutputType(
                         }
                     },
                     .other => {
+                        try cli_cc_argv.appendSlice(arena, it.other_args);
                         try cc_argv.appendSlice(arena, it.other_args);
                     },
                     .positional => switch (file_ext orelse Compilation.classifyFileExt(mem.sliceTo(it.only_arg, 0))) {
@@ -3291,6 +3355,8 @@ fn buildOutputType(
                     }
                 },
             }
+            create_module.cli_wasm_exception_handling =
+                wasmExceptionHandlingEnabled(cli_cc_argv.items);
             if (create_module.c_source_files.items.len == 0 and
                 !anyObjectLinkInputs(create_module.cli_link_inputs.items) and
                 root_src_file == null)
@@ -3298,6 +3364,16 @@ fn buildOutputType(
                 // For example `zig cc` and no args should print the "no input files" message.
                 // There could be other reasons to punt to clang, for example, --help.
                 return process.exit(try clangMain(arena, all_args));
+            }
+
+            if (target_arch_os_abi) |target| {
+                target_arch_os_abi = normalizeClangWasiTarget(arena, target) catch |err| switch (err) {
+                    error.UnsupportedWasiThreadsTarget => fatal(
+                        "unsupported target {q}: threads on WASI Preview 1 are not supported",
+                        .{target},
+                    ),
+                    error.OutOfMemory => |e| return e,
+                };
             }
         },
     }
@@ -4148,6 +4224,7 @@ const CreateModule = struct {
     /// This array is populated by zig cc frontend and then has to be converted to zig-style
     /// CPU features.
     llvm_m_args: std.ArrayList([]const u8),
+    cli_wasm_exception_handling: bool,
     sysroot: ?[]const u8,
     lib_dir_args: std.ArrayList([]const u8),
     lib_directories: std.ArrayList(Directory),
@@ -4259,6 +4336,9 @@ fn createModule(
         var target_query = std.zig.parseTargetQueryOrReportFatalError(arena, target_parse_options);
         if (has_c_source_files and explicitly_multithreaded and target_query.os_tag == .wasip3) {
             addWasip3MultithreadedCFeatures(&target_query);
+        }
+        if (create_module.cli_wasm_exception_handling) {
+            addWasmExceptionHandlingFeature(&target_query);
         }
         const target = std.zig.resolveTargetQueryOrFatal(io, target_query);
         break :t .{
@@ -4497,6 +4577,9 @@ fn createModule(
             error.DllExportFnsRequiresWindows => fatal("only Windows OS targets support DLLs", .{}),
             error.NewLinkerIncompatibleWithLld => fatal("using the new linker is incompatible with using lld", .{}),
             error.NewLinkerIncompatibleObjectFormat => fatal("no new linker available for '{t}' files", .{target.ofmt}),
+            error.NewLinkerIncompatibleWithSelfHostedBackend => fatal("the new linker for '{t}' files does not support self-hosted backends yet", .{target.ofmt}),
+            error.IncrementalMachOWithLlvm => fatal("incremental compilation for macho targets does not support the LLVM backend", .{}),
+            error.IncrementalAarch64MachODynamicLibrary => fatal("incremental compilation for aarch64 Mach-O dynamic libraries is not supported", .{}),
         };
     }
 
@@ -5039,6 +5122,71 @@ fn addWasip3MultithreadedCFeatures(target_query: *std.Target.Query) void {
         );
     }
     target_query.cpu_features_add.addFeatureSet(std.Target.wasm.featureSet(&.{ .atomics, .bulk_memory }));
+}
+
+fn addWasmExceptionHandlingFeature(target_query: *std.Target.Query) void {
+    if (!(target_query.cpu_arch orelse builtin.cpu.arch).isWasm()) return;
+    if (std.Target.wasm.featureSetHasAny(target_query.cpu_features_sub, &.{.exception_handling})) {
+        fatal(
+            "WebAssembly exception handling flags require the exception_handling CPU feature; remove the explicit feature disable",
+            .{},
+        );
+    }
+    target_query.cpu_features_add.addFeatureSet(std.Target.wasm.featureSet(&.{.exception_handling}));
+}
+
+fn wasmExceptionHandlingEnabled(argv: []const []const u8) bool {
+    var wasm_exceptions = false;
+    var enable_eh = false;
+    var enable_sjlj = false;
+
+    var i: usize = 0;
+    while (i < argv.len) : (i += 1) {
+        const arg = argv[i];
+        if (mem.eql(u8, arg, "-fwasm-exceptions")) {
+            wasm_exceptions = true;
+            continue;
+        }
+        if (mem.eql(u8, arg, "-fno-wasm-exceptions")) {
+            wasm_exceptions = false;
+            continue;
+        }
+
+        const joined_mllvm = if (mem.cutPrefix(u8, arg, "-mllvm=")) |mllvm_arg|
+            mllvm_arg
+        else
+            mem.cutPrefix(u8, arg, "--mllvm=");
+        const mllvm_arg = joined_mllvm orelse mllvm_arg: {
+            if (!mem.eql(u8, arg, "-mllvm") and !mem.eql(u8, arg, "--mllvm")) continue;
+            if (i + 1 == argv.len) continue;
+            i += 1;
+            if (mem.eql(u8, argv[i], "-Xclang")) {
+                if (i + 1 == argv.len) continue;
+                i += 1;
+            }
+            break :mllvm_arg mem.cutPrefix(u8, argv[i], "-Xclang=") orelse argv[i];
+        };
+
+        if (wasmMllvmBoolValue(mllvm_arg, "wasm-enable-eh")) |enabled| {
+            enable_eh = enabled;
+        } else if (wasmMllvmBoolValue(mllvm_arg, "wasm-enable-sjlj")) |enabled| {
+            enable_sjlj = enabled;
+        }
+    }
+
+    return wasm_exceptions or enable_eh or enable_sjlj;
+}
+
+fn wasmMllvmBoolValue(arg: []const u8, name: []const u8) ?bool {
+    const option = mem.cutPrefix(u8, arg, "-") orelse return null;
+    if (option.len == 0 or option[0] == '-') return null;
+    const suffix = mem.cutPrefix(u8, option, name) orelse return null;
+    if (suffix.len == 0) return true;
+    if (suffix[0] != '=') return null;
+    const value = suffix[1..];
+    if (std.ascii.eqlIgnoreCase(value, "true") or mem.eql(u8, value, "1")) return true;
+    if (std.ascii.eqlIgnoreCase(value, "false") or mem.eql(u8, value, "0")) return false;
+    return null;
 }
 
 fn updateModule(comp: *Compilation, color: Color, prog_node: std.Progress.Node) UpdateModuleError!void {

@@ -1814,6 +1814,10 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             };
             if (have_zcu and (!need_llvm or use_llvm)) {
                 if (output_mode == .Obj) break :s .zcu;
+                // An incremental MachO link is updated in place, and its
+                // linkers cannot reload a static library on every update,
+                // so compiler_rt joins the ZCU.
+                if (options.config.incremental and target.ofmt == .macho) break :s .zcu;
             }
             if (need_llvm and !build_options.have_llvm) break :s .none; // impossible to build without llvm
             if (is_exe_or_dyn_lib) break :s .lib;
@@ -5683,6 +5687,7 @@ fn updateCObject(
     const target = comp.getTarget();
     assert(target.ofmt != .c);
     const o_ext = target.ofmt.fileExt(target.cpu.arch);
+    const ext = c_object.src.ext orelse classifyFileExt(c_object.src.src_path);
     const digest = d: {
         if (!comp.disable_c_depfile) {
             var diagnostic: Cache.Manifest.CheckDiagnostic = undefined;
@@ -5712,8 +5717,6 @@ fn updateCObject(
             break :e o_ext;
         };
         const o_basename = try std.fmt.allocPrint(arena, "{s}{s}", .{ o_basename_noext, out_ext });
-        const ext = c_object.src.ext orelse classifyFileExt(c_object.src.src_path);
-
         try argv.appendSlice(&[_][]const u8{ self_exe_path, "clang" });
         // if "ext" is explicit, add "-x <lang>". Otherwise let clang do its thing.
         if (c_object.src.ext != null or ext.clangNeedsLanguageOverride()) {
@@ -6851,11 +6854,20 @@ pub fn addCCArgs(
         });
     }
 
-    if (target.cpu.arch.isWasm() and target.cpu.has(.wasm, .exception_handling)) {
+    if (target.cpu.arch.isWasm() and
+        target.cpu.has(.wasm, .exception_handling) and
+        ext != .assembly and ext != .assembly_with_cpp)
+    {
         // Use the standardized exnref encoding (try_table/throw_ref) instead of the legacy
-        // try/catch encoding, so that C/C++ code and the bundled libunwind/libc++abi agree, and
-        // match current runtimes. A later user-supplied `-mllvm -wasm-use-legacy-eh=true` wins.
-        try argv.appendSlice(&.{ "-mllvm", "-wasm-use-legacy-eh=false" });
+        // try/catch encoding. Pass it directly to the frontend so the Clang driver does not
+        // interpret the option as enabling the Wasm exception model for ordinary C files.
+        // A later user-supplied `-mllvm -wasm-use-legacy-eh=true` still wins.
+        try argv.appendSlice(&.{
+            "-Xclang",
+            "-mllvm",
+            "-Xclang",
+            "-wasm-use-legacy-eh=false",
+        });
     }
 
     if (target_util.llvmMachineAbi(target)) |mabi| {

@@ -1534,10 +1534,11 @@ fn verifyLibcSockets() !void {
         olen = @sizeOf(c_int);
         try testing.expectEqual(@as(c_int, 0), C.getsockopt(cli, c.SOL.SOCKET, c.SO.ERROR, &so_err, &olen));
         try testing.expectEqual(@as(c_int, 0), so_err);
-        // getsockopt with truncated buffer reports actual bytes stored.
+        // getsockopt fails if the buffer is too small for the option.
         var tiny_opt: [1]u8 = .{0};
         var tiny_len: u32 = 1;
-        try testing.expectEqual(@as(c_int, 0), C.getsockopt(cli, c.SOL.SOCKET, c.SO.TYPE, &tiny_opt, &tiny_len));
+        try testing.expectEqual(@as(c_int, -1), C.getsockopt(cli, c.SOL.SOCKET, c.SO.TYPE, &tiny_opt, &tiny_len));
+        try testing.expectEqual(@as(c_int, @backingInt(c.E.INVAL)), c._errno().*);
         try testing.expectEqual(@as(u32, 1), tiny_len);
 
         // Clear O_NONBLOCK on cli via fcntl(F_SETFL).

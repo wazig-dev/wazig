@@ -627,10 +627,13 @@ fn writeOptInt(val: c_int, optval: ?[*]u8, optlen: ?*u32) c_int {
         setErrno(.INVAL);
         return -1;
     };
-    const copy_len = @min(ol.*, @sizeOf(c_int));
+    if (ol.* < @sizeOf(c_int)) {
+        setErrno(.INVAL);
+        return -1;
+    }
     const src: [*]const u8 = @ptrCast(&val);
-    if (copy_len > 0) @memcpy(ov[0..copy_len], src[0..copy_len]);
-    ol.* = copy_len;
+    @memcpy(ov[0..@sizeOf(c_int)], src[0..@sizeOf(c_int)]);
+    ol.* = @sizeOf(c_int);
     return 0;
 }
 
@@ -644,7 +647,15 @@ fn readOptInt(optval: ?[*]const u8, optlen: u32) ?c_int {
 }
 
 fn getsockoptWasi(sockfd: c_int, level: c_int, optname: c_int, optval: ?[*]u8, optlen: ?*u32) callconv(.c) c_int {
-    // Validate output pointers before querying (especially destructive SO_ERROR).
+    var fam: p3.IpAddressFamily = .ipv4;
+    switch (p3.sockGetFamily(sockfd, &fam)) {
+        .SUCCESS => {},
+        else => |e| {
+            setErrno(e);
+            return -1;
+        },
+    }
+
     const ov = optval orelse {
         setErrno(.INVAL);
         return -1;
@@ -653,8 +664,16 @@ fn getsockoptWasi(sockfd: c_int, level: c_int, optname: c_int, optval: ?[*]u8, o
         setErrno(.INVAL);
         return -1;
     };
+    if (ol.* < @sizeOf(c_int)) {
+        setErrno(.INVAL);
+        return -1;
+    }
 
     if (level == SOL_SOCKET and (optname == SO_RCVTIMEO or optname == SO_SNDTIMEO)) {
+        if (ol.* < @sizeOf(Timeval)) {
+            setErrno(.INVAL);
+            return -1;
+        }
         var ns: u64 = 0;
         const opt: p3.SockOpt = if (optname == SO_RCVTIMEO) .so_rcvtimeo_ns else .so_sndtimeo_ns;
         switch (p3.sockGetOptU64(sockfd, opt, &ns)) {
@@ -668,20 +687,10 @@ fn getsockoptWasi(sockfd: c_int, level: c_int, optname: c_int, optval: ?[*]u8, o
             .tv_sec = @intCast(ns / NSEC_PER_SEC),
             .tv_usec = @intCast((ns % NSEC_PER_SEC) / 1000),
         };
-        const copy_len = @min(ol.*, @sizeOf(Timeval));
         const src: [*]const u8 = @ptrCast(&tv);
-        if (copy_len > 0) @memcpy(ov[0..copy_len], src[0..copy_len]);
-        ol.* = copy_len;
+        @memcpy(ov[0..@sizeOf(Timeval)], src[0..@sizeOf(Timeval)]);
+        ol.* = @sizeOf(Timeval);
         return 0;
-    }
-
-    var fam: p3.IpAddressFamily = .ipv4;
-    switch (p3.sockGetFamily(sockfd, &fam)) {
-        .SUCCESS => {},
-        else => |e| {
-            setErrno(e);
-            return -1;
-        },
     }
 
     const opt: p3.SockOpt = switch (level) {

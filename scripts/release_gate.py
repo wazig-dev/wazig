@@ -2,10 +2,12 @@
 """
 Decide whether a release candidate can be staged. From cataggar/ghr#277.
 
-Every job in the gate's ``needs`` must have succeeded, with one exception: the
-arm64 macOS smoke test may instead have been cancelled because GitHub never
-found a runner for it, which happens often. That archive then has to be tested
-on another Mac before it is published (see doc/releasing.md).
+Every job in the gate's ``needs`` must have succeeded, except that designated
+macOS smoke tests may instead have been cancelled because GitHub never found
+runners for them, which happens often. Each affected archive then has to be
+tested on another Mac before it is published (see doc/releasing.md). Every
+designated job is judged separately; a job that got a runner and failed still
+fails the gate.
 
 When GitHub gives up on finding a runner, ``needs.<job>.result`` is
 ``abandoned``, which GitHub does not document. The jobs API calls the same job
@@ -18,7 +20,7 @@ A rerun must not hide an earlier result for the same commit. If the job got a
 runner in an earlier attempt of this run, the latest such attempt decides: the
 gate passes if the job succeeded there, and fails otherwise.
 
-Usage: release_gate.py <macos-job-id> <macos-job-name>
+Usage: release_gate.py <job-id> <job-name> [<job-id> <job-name> ...]
 
 The environment supplies ``NEEDS`` (``toJSON(needs)``), ``GITHUB_TOKEN`` with
 ``actions: read``, and the default ``GITHUB_*`` variables.
@@ -117,26 +119,35 @@ def judge_stopped(name: str, fetch, sleep) -> tuple[bool, str]:
 
 
 def main(argv: list[str], fetch=fetch_json, sleep=time.sleep) -> int:
-    if len(argv) != 3:
-        print("usage: release_gate.py <macos-job-id> <macos-job-name>", file=sys.stderr)
+    if len(argv) < 3 or (len(argv) - 1) % 2:
+        print(
+            "usage: release_gate.py <job-id> <job-name> [<job-id> <job-name> ...]",
+            file=sys.stderr,
+        )
         return 2
-    macos_id, macos_name = argv[1], argv[2]
+    excusable = dict(zip(argv[1::2], argv[2::2]))
+    if len(excusable) != (len(argv) - 1) // 2:
+        print("release_gate.py: job IDs must be unique", file=sys.stderr)
+        return 2
     needs = json.loads(os.environ["NEEDS"])
 
     errors = []
-    if macos_id not in needs:
-        errors.append(f"{macos_id} is not in the gate's needs")
+    for job_id in excusable:
+        if job_id not in needs:
+            errors.append(f"{job_id} is not in the gate's needs")
     for job_id, need in needs.items():
         result = need["result"]
         print(f"{job_id}: {result}")
         if result == "success":
             continue
-        if job_id != macos_id or result not in STOPPED:
+        if job_id not in excusable or result not in STOPPED:
             errors.append(f"{job_id}: {result}")
             continue
-        excused, reason = judge_stopped(macos_name, fetch, sleep)
+        job_name = excusable[job_id]
+        excused, reason = judge_stopped(job_name, fetch, sleep)
         if excused:
-            print(f"::warning title=Test the arm64 macOS archive before publishing::{macos_name} did not run: {reason}")
+            archives = job_name.removeprefix("Smoke ")
+            print(f"::warning title=Test {archives} before publishing::{job_name} did not run: {reason}")
         else:
             errors.append(f"{job_id}: {result}, and {reason}")
 
