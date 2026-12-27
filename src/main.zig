@@ -106,6 +106,7 @@ const normal_usage =
     \\  rc               Use Zig as a drop-in rc.exe
     \\
     \\  env              Print lib path, std path, cache directory, and version
+    \\  wasi-sdk         Write a WASI SDK-compatible directory
     \\  help             Print this help and exit
     \\  cache-cat        Print a zig-cache manifest file as zon
     \\  std              View standard library documentation in a browser
@@ -276,6 +277,7 @@ const Cmd = enum {
     targets,
     version,
     env,
+    @"wasi-sdk",
     reduce,
     zen,
     @"ast-check",
@@ -492,6 +494,17 @@ fn mainArgs(
                 self_exe_path,
             );
             return stdout_writer.interface.flush();
+        },
+        .@"wasi-sdk" => {
+            if (!build_options.have_llvm)
+                fatal("the wasi-sdk command requires a compiler built with LLVM extensions", .{});
+            return jitCmd(gpa, arena, io, cmd_args, environ_map, .{
+                .cmd_name = "wasi-sdk",
+                .root_src_path = "wasi-sdk.zig",
+                .prepend_zig_exe_path = true,
+                .prepend_global_cache_path = true,
+                .release_mode = .safe,
+            });
         },
         .reduce => {
             return jitCmd(gpa, arena, io, cmd_args, environ_map, .{
@@ -2146,9 +2159,11 @@ fn buildOutputType(
             var emit_llvm = false;
             var needed = false;
             var must_link = false;
+            var pending_linker_library = false;
             var file_ext: ?Compilation.FileExt = null;
             while (it.has_next) {
-                it.next(io) catch |err| fatal("unable to parse command line parameters: {t}", .{err});
+                if (!(it.next(io) catch |err| fatal("unable to parse command line parameters: {t}", .{err})))
+                    continue;
                 switch (it.zig_equivalent) {
                     .target => target_arch_os_abi = it.only_arg, // example: -target riscv64-linux-unknown
                     .o => {
@@ -2245,54 +2260,17 @@ fn buildOutputType(
                         // -l
                         // We don't know whether this library is part of libc or libc++ until
                         // we resolve the target, so we simply append to the list for now.
-                        if (mem.startsWith(u8, it.only_arg, ":")) {
-                            // -l :path/to/filename indicates:
-                            // * No extra rpaths.
-                            // * NEEDED entry should be exactly the string
-                            //   after the colon. No file system paths prepended.
-                            // * The DSO still must be found at compile/link
-                            //   time and its entries used to resolve symbols.
-                            // CGo compilation depends on this.
-                            try create_module.cli_link_inputs.append(arena, .{ .name_query = .{
-                                .name = it.only_arg[1..],
-                                .query = .{
-                                    .must_link = must_link,
-                                    .needed = needed,
-                                    .weak = false,
-                                    .preferred_mode = lib_preferred_mode,
-                                    .search_strategy = lib_search_strategy,
-                                    .allow_so_scripts = allow_so_scripts,
-                                },
-                                .name_done = true,
-                            } });
-                        } else {
-                            const compiler_rt_classification = target_util.classifyCompilerRtLibName(it.only_arg);
-                            switch (compiler_rt_classification) {
-                                .only_compiler_rt, .both => {
-                                    // We need this variable separately from `want_compiler_rt` because of
-                                    // invocations such as `zig cc -lcompiler_rt -nostdlib`. If we just set
-                                    // `want_compiler_rt = true` here, processing of the later `-nostdlib`
-                                    // would undo that.
-                                    zig_cc_explicitly_link_compiler_rt = true;
-                                },
-                                .none, .only_libunwind => {},
-                            }
-                            if (compiler_rt_classification != .only_compiler_rt) {
-                                // The case in which this arg wants to link libunwind is handled in createModule.
-                                try create_module.cli_link_inputs.append(arena, .{ .name_query = .{
-                                    .name = it.only_arg,
-                                    .query = .{
-                                        .must_link = must_link,
-                                        .needed = needed,
-                                        .weak = false,
-                                        .preferred_mode = lib_preferred_mode,
-                                        .search_strategy = lib_search_strategy,
-                                        .allow_so_scripts = allow_so_scripts,
-                                    },
-                                    .name_done = false,
-                                } });
-                            }
-                        }
+                        try addLibraryInput(
+                            arena,
+                            &create_module,
+                            it.only_arg,
+                            must_link,
+                            needed,
+                            lib_preferred_mode,
+                            lib_search_strategy,
+                            allow_so_scripts,
+                            &zig_cc_explicitly_link_compiler_rt,
+                        );
                     },
                     .ignore => {},
                     .driver_punt => {
@@ -2400,6 +2378,21 @@ fn buildOutputType(
                         var split_it = mem.splitScalar(u8, it.only_arg, ',');
                         while (split_it.next()) |linker_arg| {
                             // Unfortunately duplicated with the `for_linker` handling below.
+                            if (pending_linker_library) {
+                                try addLibraryInput(
+                                    arena,
+                                    &create_module,
+                                    linker_arg,
+                                    must_link,
+                                    needed,
+                                    lib_preferred_mode,
+                                    lib_search_strategy,
+                                    allow_so_scripts,
+                                    &zig_cc_explicitly_link_compiler_rt,
+                                );
+                                pending_linker_library = false;
+                                continue;
+                            }
 
                             // Handle nested-joined args like `-Wl,-rpath=foo`.
                             // Must be prefixed with 1 or 2 dashes.
@@ -2464,6 +2457,34 @@ fn buildOutputType(
                             } else if (mem.eql(u8, linker_arg, "-search_dylibs_first")) {
                                 lib_search_strategy = .mode_first;
                                 lib_preferred_mode = .dynamic;
+                            } else if (mem.eql(u8, linker_arg, "-l")) {
+                                if (split_it.next()) |name| {
+                                    try addLibraryInput(
+                                        arena,
+                                        &create_module,
+                                        name,
+                                        must_link,
+                                        needed,
+                                        lib_preferred_mode,
+                                        lib_search_strategy,
+                                        allow_so_scripts,
+                                        &zig_cc_explicitly_link_compiler_rt,
+                                    );
+                                } else {
+                                    pending_linker_library = true;
+                                }
+                            } else if (mem.cutPrefix(u8, linker_arg, "-l")) |name| {
+                                try addLibraryInput(
+                                    arena,
+                                    &create_module,
+                                    name,
+                                    must_link,
+                                    needed,
+                                    lib_preferred_mode,
+                                    lib_search_strategy,
+                                    allow_so_scripts,
+                                    &zig_cc_explicitly_link_compiler_rt,
+                                );
                             } else {
                                 try linker_args.append(linker_arg);
                             }
@@ -2614,6 +2635,21 @@ fn buildOutputType(
                     },
                     .for_linker => blk: {
                         // Unfortunately duplicated with the `wl` handling above.
+                        if (pending_linker_library) {
+                            try addLibraryInput(
+                                arena,
+                                &create_module,
+                                it.only_arg,
+                                must_link,
+                                needed,
+                                lib_preferred_mode,
+                                lib_search_strategy,
+                                allow_so_scripts,
+                                &zig_cc_explicitly_link_compiler_rt,
+                            );
+                            pending_linker_library = false;
+                            break :blk;
+                        }
 
                         // Handle joined args like `--dependency-file=foo.d`.
                         // Must be prefixed with 1 or 2 dashes.
@@ -2674,6 +2710,20 @@ fn buildOutputType(
                         } else if (mem.eql(u8, it.only_arg, "-search_dylibs_first")) {
                             lib_search_strategy = .mode_first;
                             lib_preferred_mode = .dynamic;
+                        } else if (mem.eql(u8, it.only_arg, "-l")) {
+                            pending_linker_library = true;
+                        } else if (mem.cutPrefix(u8, it.only_arg, "-l")) |name| {
+                            try addLibraryInput(
+                                arena,
+                                &create_module,
+                                name,
+                                must_link,
+                                needed,
+                                lib_preferred_mode,
+                                lib_search_strategy,
+                                allow_so_scripts,
+                                &zig_cc_explicitly_link_compiler_rt,
+                            );
                         } else {
                             try linker_args.append(it.only_arg);
                         }
@@ -2781,6 +2831,7 @@ fn buildOutputType(
                     },
                 }
             }
+            if (pending_linker_library) fatal("expected library name after -Xlinker -l", .{});
             // Parse linker args.
             var linker_args_it = ArgsIterator{
                 .args = linker_args.items,
@@ -3136,6 +3187,30 @@ fn buildOutputType(
                         .query = .{
                             .weak = false,
                             .needed = true,
+                            .preferred_mode = lib_preferred_mode,
+                            .search_strategy = lib_search_strategy,
+                            .allow_so_scripts = allow_so_scripts,
+                        },
+                        .name_done = false,
+                    } });
+                } else if (mem.eql(u8, arg, "-l")) {
+                    try create_module.cli_link_inputs.append(arena, .{ .name_query = .{
+                        .name = linker_args_it.nextOrFatal(),
+                        .query = .{
+                            .weak = false,
+                            .needed = false,
+                            .preferred_mode = lib_preferred_mode,
+                            .search_strategy = lib_search_strategy,
+                            .allow_so_scripts = allow_so_scripts,
+                        },
+                        .name_done = false,
+                    } });
+                } else if (mem.cutPrefix(u8, arg, "-l")) |name| {
+                    try create_module.cli_link_inputs.append(arena, .{ .name_query = .{
+                        .name = name,
+                        .query = .{
+                            .weak = false,
+                            .needed = false,
                             .preferred_mode = lib_preferred_mode,
                             .search_strategy = lib_search_strategy,
                             .allow_so_scripts = allow_so_scripts,
@@ -5703,6 +5778,8 @@ pub const ClangArgIterator = struct {
     const Args = struct {
         next_index: usize,
         argv: []const []const u8,
+        parent: ?*Args,
+        resp_file_path: []const u8,
     };
 
     fn init(arena: Allocator, argv: []const []const u8) ClangArgIterator {
@@ -5720,63 +5797,15 @@ pub const ClangArgIterator = struct {
         };
     }
 
-    fn next(self: *ClangArgIterator, io: Io) !void {
+    fn next(self: *ClangArgIterator, io: Io) !bool {
         assert(self.has_next);
-        assert(self.next_index < self.argv.len);
-        // In this state we know that the parameter we are looking at is a root parameter
-        // rather than an argument to a parameter.
-        // We adjust the len below when necessary.
-        self.other_args = (self.argv.ptr + self.next_index)[0..1];
-        var arg = self.argv[self.next_index];
-        self.incrementArgIndex();
-
-        if (mem.startsWith(u8, arg, "@")) {
-            if (self.root_args != null) return error.NestedResponseFile;
-
-            // This is a "compiler response file". We must parse the file and treat its
-            // contents as command line parameters.
-            const arena = self.arena;
-            const resp_file_path = arg[1..];
-
-            self.arg_iterator_response_file = initArgIteratorResponseFile(arena, io, resp_file_path) catch |err|
-                fatal("unable to read response file {q}: {t}", .{ resp_file_path, err });
-            // NOTE: The ArgIteratorResponseFile returns tokens from next() that are slices of an
-            // internal buffer. This internal buffer is arena allocated, so it is not cleaned up here.
-
-            var resp_arg_list = std.array_list.Managed([]const u8).init(arena);
-            defer resp_arg_list.deinit();
-            {
-                while (self.arg_iterator_response_file.next()) |token| {
-                    try resp_arg_list.append(token);
-                }
-
-                const args = try arena.create(Args);
-                errdefer arena.destroy(args);
-                args.* = .{
-                    .next_index = self.next_index,
-                    .argv = self.argv,
-                };
-                self.root_args = args;
-            }
-            const resp_arg_slice = try resp_arg_list.toOwnedSlice();
-            self.next_index = 0;
-            self.argv = resp_arg_slice;
-
-            if (resp_arg_slice.len == 0) {
-                self.resolveRespFileArgs();
-                return;
-            }
-
-            self.has_next = true;
-            self.other_args = (self.argv.ptr + self.next_index)[0..1]; // We adjust len below when necessary.
-            arg = self.argv[self.next_index];
-            self.incrementArgIndex();
-        }
+        const arg = (try self.nextExpandedArg(io, .option)) orelse return false;
+        try self.setOtherArgs(arg, &.{});
 
         if (mem.eql(u8, arg, "-") or !mem.startsWith(u8, arg, "-")) {
             self.zig_equivalent = .positional;
             self.only_arg = arg;
-            return;
+            return true;
         }
 
         const clang_args: []const std.zig.ClangCliParam = @import("clang_options.zon");
@@ -5806,12 +5835,10 @@ pub const ClangArgIterator = struct {
                 // Examples: `-lfoo`, `-l foo`
                 const prefix_len = clang_arg.matchStartsWith(arg);
                 if (prefix_len == arg.len) {
-                    if (self.next_index >= self.argv.len) {
-                        fatal("Expected parameter after {q}", .{arg});
-                    }
-                    self.only_arg = self.argv[self.next_index];
-                    self.incrementArgIndex();
-                    self.other_args.len += 1;
+                    const value = (try self.nextExpandedArg(io, .value)) orelse
+                        fatal("expected parameter after {q}", .{arg});
+                    self.only_arg = value;
+                    try self.setOtherArgs(arg, &.{value});
                     self.zig_equivalent = clang_arg.ze;
 
                     break :find_clang_arg;
@@ -5827,23 +5854,19 @@ pub const ClangArgIterator = struct {
                 const prefix_len = clang_arg.matchStartsWith(arg);
                 if (prefix_len != 0) {
                     self.only_arg = arg[prefix_len..];
-                    if (self.next_index >= self.argv.len) {
-                        fatal("Expected parameter after {q}", .{arg});
-                    }
-                    self.second_arg = self.argv[self.next_index];
-                    self.incrementArgIndex();
-                    self.other_args.len += 1;
+                    const value = (try self.nextExpandedArg(io, .value)) orelse
+                        fatal("expected parameter after {q}", .{arg});
+                    self.second_arg = value;
+                    try self.setOtherArgs(arg, &.{value});
                     self.zig_equivalent = clang_arg.ze;
                     break :find_clang_arg;
                 }
             },
             .separate => if (clang_arg.matchEql(arg) > 0) {
-                if (self.next_index >= self.argv.len) {
+                const value = (try self.nextExpandedArg(io, .value)) orelse
                     fatal("expected parameter after {q}", .{arg});
-                }
-                self.only_arg = self.argv[self.next_index];
-                self.incrementArgIndex();
-                self.other_args.len += 1;
+                self.only_arg = value;
+                try self.setOtherArgs(arg, &.{value});
                 self.zig_equivalent = clang_arg.ze;
                 break :find_clang_arg;
             },
@@ -5855,40 +5878,151 @@ pub const ClangArgIterator = struct {
             },
             .multi_arg => |num_args| if (clang_arg.matchEql(arg) > 0) {
                 // Example `-sectcreate <arg1> <arg2> <arg3>`.
-                var i: usize = 0;
-                while (i < num_args) : (i += 1) {
-                    self.incrementArgIndex();
-                    self.other_args.len += 1;
+                const values = try self.arena.alloc([]const u8, num_args);
+                for (values, 0..) |*value, i| {
+                    value.* = (try self.nextExpandedArg(io, .value)) orelse
+                        fatal("expected parameter {d} of {d} after {q}", .{ i + 1, num_args, arg });
                 }
+                try self.setOtherArgs(arg, values);
                 self.zig_equivalent = clang_arg.ze;
                 break :find_clang_arg;
             },
         } else {
             fatal("unknown clang option: {q}", .{arg});
         }
+        return true;
     }
 
-    fn incrementArgIndex(self: *ClangArgIterator) void {
-        self.next_index += 1;
-        self.resolveRespFileArgs();
+    fn nextExpandedArg(self: *ClangArgIterator, io: Io, kind: enum { option, value }) !?[]const u8 {
+        while (true) {
+            self.resolveRespFileArgs();
+            if (!self.has_next) return null;
+
+            const arg = self.argv[self.next_index];
+            self.next_index += 1;
+            if (!mem.startsWith(u8, arg, "@")) return arg;
+
+            const arena = self.arena;
+            const resp_file_path = arg[1..];
+            const resolved_resp_file_path = try fs.path.resolve(arena, &.{resp_file_path});
+            var parent = self.root_args;
+            while (parent) |args| : (parent = args.parent) {
+                if (mem.eql(u8, resolved_resp_file_path, args.resp_file_path))
+                    fatal("recursive expansion of: {s}", .{resp_file_path});
+            }
+
+            self.arg_iterator_response_file = initArgIteratorResponseFile(arena, io, resp_file_path) catch |err| switch (err) {
+                // Like Clang, keep values that only look like response files, for example in
+                // `-install_name @rpath/libfoo.dylib`.
+                error.FileNotFound, error.NotDir => if (kind == .value) return arg else fatal(
+                    "unable to read response file {q}: {t}",
+                    .{ resp_file_path, err },
+                ),
+                else => fatal("unable to read response file {q}: {t}", .{ resp_file_path, err }),
+            };
+            // NOTE: The ArgIteratorResponseFile returns tokens from next() that are slices of an
+            // internal buffer. This internal buffer is arena allocated, so it is not cleaned up here.
+            var resp_arg_list = std.array_list.Managed([]const u8).init(arena);
+            defer resp_arg_list.deinit();
+            while (self.arg_iterator_response_file.next()) |token| {
+                try resp_arg_list.append(token);
+            }
+
+            const args = try arena.create(Args);
+            errdefer arena.destroy(args);
+            args.* = .{
+                .next_index = self.next_index,
+                .argv = self.argv,
+                .parent = self.root_args,
+                .resp_file_path = resolved_resp_file_path,
+            };
+            self.root_args = args;
+            self.argv = try resp_arg_list.toOwnedSlice();
+            self.next_index = 0;
+            self.has_next = true;
+        }
+    }
+
+    fn setOtherArgs(self: *ClangArgIterator, arg: []const u8, values: []const []const u8) !void {
+        const args = try self.arena.alloc([]const u8, 1 + values.len);
+        args[0] = arg;
+        @memcpy(args[1..], values);
+        self.other_args = args;
     }
 
     fn resolveRespFileArgs(self: *ClangArgIterator) void {
         const arena = self.arena;
-        if (self.next_index >= self.argv.len) {
+        while (self.next_index >= self.argv.len) {
             if (self.root_args) |root_args| {
                 self.next_index = root_args.next_index;
                 self.argv = root_args.argv;
+                self.root_args = root_args.parent;
 
                 arena.destroy(root_args);
-                self.root_args = null;
-            }
-            if (self.next_index >= self.argv.len) {
+            } else {
                 self.has_next = false;
+                return;
             }
         }
+        self.has_next = true;
     }
 };
+
+fn addLibraryInput(
+    arena: Allocator,
+    create_module: *CreateModule,
+    name: []const u8,
+    must_link: bool,
+    needed: bool,
+    preferred_mode: std.lang.LinkMode,
+    search_strategy: link.UnresolvedInput.SearchStrategy,
+    allow_so_scripts: bool,
+    zig_cc_explicitly_link_compiler_rt: *bool,
+) Allocator.Error!void {
+    if (mem.startsWith(u8, name, ":")) {
+        // -l :path/to/filename indicates:
+        // * No extra rpaths.
+        // * NEEDED entry should be exactly the string after the colon.
+        // * The DSO still must be found at link time to resolve symbols.
+        try create_module.cli_link_inputs.append(arena, .{ .name_query = .{
+            .name = name[1..],
+            .query = .{
+                .must_link = must_link,
+                .needed = needed,
+                .weak = false,
+                .preferred_mode = preferred_mode,
+                .search_strategy = search_strategy,
+                .allow_so_scripts = allow_so_scripts,
+            },
+            .name_done = true,
+        } });
+        return;
+    }
+
+    const compiler_rt_classification = target_util.classifyCompilerRtLibName(name);
+    switch (compiler_rt_classification) {
+        .only_compiler_rt, .both => {
+            // This stays set even if a later -nostdlib clears want_compiler_rt.
+            zig_cc_explicitly_link_compiler_rt.* = true;
+        },
+        .none, .only_libunwind => {},
+    }
+    if (compiler_rt_classification == .only_compiler_rt) return;
+
+    // The case in which this arg wants to link libunwind is handled in createModule.
+    try create_module.cli_link_inputs.append(arena, .{ .name_query = .{
+        .name = name,
+        .query = .{
+            .must_link = must_link,
+            .needed = needed,
+            .weak = false,
+            .preferred_mode = preferred_mode,
+            .search_strategy = search_strategy,
+            .allow_so_scripts = allow_so_scripts,
+        },
+        .name_done = false,
+    } });
+}
 
 fn parseCodeModel(arg: []const u8) std.lang.CodeModel {
     return stringToEnum(std.lang.CodeModel, arg) orelse
