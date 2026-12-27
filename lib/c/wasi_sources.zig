@@ -1523,47 +1523,6 @@ fn dladdrImpl(addr: ?*const anyopaque, info: ?*anyopaque) callconv(.c) c_int {
 }
 
 // =========================================================================
-// setjmp/wasm32/rt.c - Wasm EH setjmp/longjmp runtime
-// =========================================================================
-const JmpBufImpl = extern struct {
-    func_invocation_id: ?*anyopaque,
-    label: u32,
-    arg: extern struct {
-        env: ?*anyopaque,
-        val: c_int,
-    },
-};
-
-extern fn @"llvm.wasm.throw"(tag: i32, ptr: *anyopaque) noreturn;
-
-fn wasmSetjmpImpl(env: *anyopaque, label: u32, func_invocation_id: ?*anyopaque) callconv(.c) void {
-    const jb: *JmpBufImpl = @ptrCast(@alignCast(env));
-    if (label == 0 or func_invocation_id == null) {
-        @trap();
-    }
-    jb.func_invocation_id = func_invocation_id;
-    jb.label = label;
-}
-
-fn wasmSetjmpTestImpl(env: *anyopaque, func_invocation_id: ?*anyopaque) callconv(.c) u32 {
-    const jb: *JmpBufImpl = @ptrCast(@alignCast(env));
-    if (jb.label == 0 or func_invocation_id == null) {
-        @trap();
-    }
-    if (jb.func_invocation_id == func_invocation_id) {
-        return jb.label;
-    }
-    return 0;
-}
-
-fn wasmLongjmpImpl(env: *anyopaque, val: c_int) callconv(.c) noreturn {
-    const jb: *JmpBufImpl = @ptrCast(@alignCast(env));
-    jb.arg.env = env;
-    jb.arg.val = if (val == 0) 1 else val;
-    @"llvm.wasm.throw"(1, @ptrCast(&jb.arg));
-}
-
-// =========================================================================
 // clocks/{clock,getrusage,times}.c & getpid/getpid.c
 // =========================================================================
 const WasiClockId = extern struct {
@@ -2202,13 +2161,6 @@ comptime {
         symbol(&dlopenImpl, "dlopen");
         symbol(&dlsymImpl, "dlsym");
         symbol(&dladdrImpl, "dladdr");
-
-        // setjmp/wasm32/rt.c
-        if (builtin.target.cpu.has(.wasm, .exception_handling)) {
-            symbol(&wasmSetjmpImpl, "__wasm_setjmp");
-            symbol(&wasmSetjmpTestImpl, "__wasm_setjmp_test");
-            symbol(&wasmLongjmpImpl, "__wasm_longjmp");
-        }
 
         // clocks/{clock,getrusage,times}.c & getpid/getpid.c
         symbol(&clockInitImpl, "__wasilibc_init_clock");

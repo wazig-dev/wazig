@@ -53,6 +53,8 @@ pub fn build(b: *std.Build) void {
         run_step.dependOn(&run.step);
     }
 
+    addSetjmpTests(b, optimize, link_step, run_step);
+
     const waitables = b.addExecutable(.{
         .name = "poll-waitables",
         .root_module = b.createModule(.{
@@ -104,4 +106,38 @@ fn addRunPreview3(
     }
     run.addArtifactArg(exe);
     return run;
+}
+
+fn addSetjmpTests(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    link_step: *std.Build.Step,
+    run_step: *std.Build.Step,
+) void {
+    for ([_]std.Target.Os.Tag{ .wasip2, .wasip3 }) |os_tag| {
+        const exe = b.addExecutable(.{
+            .name = b.fmt("setjmp-{t}", .{os_tag}),
+            .root_module = b.createModule(.{
+                .target = b.resolveTargetQuery(.{
+                    .cpu_arch = .wasm32,
+                    .os_tag = os_tag,
+                    .cpu_features_add = std.Target.wasm.featureSet(&.{.exception_handling}),
+                }),
+                .optimize = optimize,
+            }),
+        });
+        exe.root_module.addCSourceFile(.{
+            .file = b.path("setjmp.c"),
+            .flags = &.{ "-mllvm", "-wasm-enable-sjlj" },
+        });
+        exe.root_module.linkSystemLibrary("setjmp", .{});
+        link_step.dependOn(&exe.step);
+
+        const run = if (os_tag == .wasip2)
+            b.addRunArtifact(exe)
+        else
+            addRunPreview3(b, exe);
+        run.expectStdOutEqual("ok\n");
+        run_step.dependOn(&run.step);
+    }
 }
