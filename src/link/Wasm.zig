@@ -3224,7 +3224,7 @@ pub const FunctionImportId = enum(u32) {
         return switch (unpack(id, wasm)) {
             .object_function_import => |i| {
                 const import = i.value(wasm);
-                return import.flags.binding == .strong;
+                return import.flags.binding == .weak;
             },
             .zcu_import => |i| {
                 const zcu = wasm.base.comp.zcu.?;

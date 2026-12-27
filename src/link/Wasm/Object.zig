@@ -1253,6 +1253,7 @@ pub fn parse(
                         source_location.addNote(&err, "imported as '{s}' here", .{ptr.name.slice(wasm)});
                         continue;
                     }
+                    mergeUndefinedSymbolFlags(&gop.value_ptr.flags, symbol.flags, source_location, &gop.value_ptr.source_location);
                 }
             } else {
                 gop.value_ptr.* = .{
@@ -1435,11 +1436,17 @@ pub fn parse(
                 continue;
             }
             const gop = try wasm.object_data_imports.getOrPut(gpa, name);
-            if (!gop.found_existing) gop.value_ptr.* = .{
-                .flags = symbol.flags,
-                .source_location = source_location,
-                .resolution = .unresolved,
-            };
+            if (gop.found_existing) {
+                if (gop.value_ptr.resolution == .unresolved) {
+                    mergeUndefinedSymbolFlags(&gop.value_ptr.flags, symbol.flags, source_location, &gop.value_ptr.source_location);
+                }
+            } else {
+                gop.value_ptr.* = .{
+                    .flags = symbol.flags,
+                    .source_location = source_location,
+                    .resolution = .unresolved,
+                };
+            }
         },
         .function => |index| {
             assert(!symbol.flags.undefined);
@@ -1787,6 +1794,20 @@ fn linkerDefinesGlobalMutability(wasm: *const Wasm, name: Wasm.String) bool {
     return name == wasm.preloaded_strings.__memory_base or
         name == wasm.preloaded_strings.__table_base or
         name == wasm.preloaded_strings.__stack_pointer;
+}
+
+fn mergeUndefinedSymbolFlags(
+    existing: *Wasm.SymbolFlags,
+    new: Wasm.SymbolFlags,
+    new_source: Wasm.SourceLocation,
+    existing_source: *Wasm.SourceLocation,
+) void {
+    if (new.binding == .strong) {
+        existing.binding = .strong;
+        existing_source.* = new_source;
+    }
+    if (!new.visibility_hidden) existing.visibility_hidden = false;
+    if (new.no_strip) existing.no_strip = true;
 }
 
 fn readByte(bytes: []const u8, pos: usize) ReadError!struct { u8, usize } {

@@ -38,6 +38,8 @@ pub fn build(b: *std.Build) void {
     const weak_data_first = compileObject(b, b.path("weak_data_first.c"), "weak-data-first.o");
     const weak_data_second = compileObject(b, b.path("weak_data_second.c"), "weak-data-second.o");
     const strong_data = compileObject(b, b.path("strong_data.c"), "strong-data.o");
+    const weak_undefined_ref = compileObject(b, b.path("weak_undefined_ref.c"), "weak-undefined-ref.o");
+    const strong_undefined_ref = compileObject(b, b.path("strong_undefined_ref.c"), "strong-undefined-ref.o");
 
     const compile_assembly = b.addSystemCommand(&.{
         b.graph.zig_exe,
@@ -109,6 +111,28 @@ pub fn build(b: *std.Build) void {
     run_weak_first.addFileArg(weak_first);
     const run_strong_override = b.addSystemCommand(&.{ "wasmtime", "run" });
     run_strong_override.addFileArg(strong_override);
+    const weak_then_strong_error = linkMixedUndefined(
+        b,
+        optimize,
+        weak_undefined_ref,
+        strong_undefined_ref,
+        "weak-then-strong.wasm",
+    );
+    const strong_then_weak_error = linkMixedUndefined(
+        b,
+        optimize,
+        strong_undefined_ref,
+        weak_undefined_ref,
+        "strong-then-weak.wasm",
+    );
+    const imported = linkMixedUndefinedImport(
+        b,
+        optimize,
+        weak_undefined_ref,
+        strong_undefined_ref,
+        "mixed-import.wasm",
+    );
+    const check_import = checkFunctionImport(b, imported);
 
     const run_step = b.step("run", "Run the GOT relocation test");
     run_step.dependOn(&run.step);
@@ -132,7 +156,71 @@ pub fn build(b: *std.Build) void {
     for (run_step.dependencies.items) |run_program| {
         for (run_program.dependencies.items) |link_program| link_step.dependOn(link_program);
     }
+    link_step.dependOn(&weak_then_strong_error.step);
+    link_step.dependOn(&strong_then_weak_error.step);
+    link_step.dependOn(&check_import.step);
     b.default_step = link_step;
+}
+
+fn linkMixedUndefined(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    first: std.Build.LazyPath,
+    second: std.Build.LazyPath,
+    name: []const u8,
+) *std.Build.Step.Run {
+    const command = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build-exe",
+        "-target",
+        "wasm32-freestanding",
+        "-O",
+        @tagName(optimize),
+        "-fno-lld",
+        "-fno-entry",
+        "--export=weak_use",
+        "--export=strong_use",
+    });
+    command.addFileArg(first);
+    command.addFileArg(second);
+    _ = command.addPrefixedOutputFileArg("-femit-bin=", name);
+    command.expectExitCode(1);
+    command.expectStdErrMatch("undefined function: g_missing");
+    command.expectStdErrMatch("undefined data: d_missing");
+    return command;
+}
+
+fn linkMixedUndefinedImport(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    first: std.Build.LazyPath,
+    second: std.Build.LazyPath,
+    name: []const u8,
+) std.Build.LazyPath {
+    const command = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build-exe",
+        "-target",
+        "wasm32-freestanding",
+        "-O",
+        @tagName(optimize),
+        "-fno-lld",
+        "-fno-entry",
+        "--import-symbols",
+        "--export=weak_use",
+        "--export=strong_use",
+    });
+    command.addFileArg(first);
+    command.addFileArg(second);
+    return command.addPrefixedOutputFileArg("-femit-bin=", name);
+}
+
+fn checkFunctionImport(b: *std.Build, output: std.Build.LazyPath) *std.Build.Step.Run {
+    const command = b.addSystemCommand(&.{ b.graph.zig_exe, "run" });
+    command.addFileArg(b.path("check_function_import.zig"));
+    command.addArg("--");
+    command.addFileArg(output);
+    return command;
 }
 
 fn linkWeakUndefined(
