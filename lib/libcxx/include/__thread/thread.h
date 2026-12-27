@@ -162,7 +162,7 @@ inline _LIBCPP_HIDE_FROM_ABI void __thread_execute(tuple<_TSp, _Fp, _Args...>& _
 }
 
 template <class _Fp>
-_LIBCPP_HIDE_FROM_ABI void* __thread_proxy(void* __vp) {
+_LIBCPP_HIDE_FROM_ABI void* __thread_proxy(void* __vp) _NOEXCEPT {
   // _Fp = tuple< unique_ptr<__thread_struct>, Functor, Args...>
   unique_ptr<_Fp> __p(static_cast<_Fp*>(__vp));
   __thread_local_data().set_pointer(std::get<0>(*__p.get()).release());
@@ -183,7 +183,7 @@ struct __thread_invoke_pair {
 };
 
 template <class _Fp>
-_LIBCPP_HIDE_FROM_ABI void* __thread_proxy_cxx03(void* __vp) {
+_LIBCPP_HIDE_FROM_ABI void* __thread_proxy_cxx03(void* __vp) _NOEXCEPT {
   unique_ptr<_Fp> __p(static_cast<_Fp*>(__vp));
   __thread_local_data().set_pointer(__p->__tsp_.release());
   (__p->__fn_)();

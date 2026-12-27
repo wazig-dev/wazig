@@ -107,6 +107,42 @@ pub fn build(b: *std.Build) void {
         addRun(b, run_step, archive_exe, os_tag);
     }
 
+    for ([_]std.Target.Cpu.Arch{ .wasm32, .wasm64 }) |cpu_arch| {
+        const target = b.resolveTargetQuery(.{
+            .cpu_arch = cpu_arch,
+            .os_tag = .wasip3,
+            .cpu_features_add = std.Target.wasm.featureSet(&.{.exception_handling}),
+        });
+
+        const threads = addThreadedExecutable(b, target, optimize, b.fmt("eh-threads-{t}", .{cpu_arch}), "threads.cpp");
+        link_step.dependOn(&threads.step);
+        addThreadedRun(b, run_step, threads, cpu_arch, null);
+
+        const terminate = addThreadedExecutable(b, target, optimize, b.fmt("eh-thread-terminate-{t}", .{cpu_arch}), "thread_terminate.cpp");
+        link_step.dependOn(&terminate.step);
+        addThreadedRun(b, run_step, terminate, cpu_arch, "terminated\n");
+
+        const setjmp_threads = b.addExecutable(.{
+            .name = b.fmt("setjmp-threads-{t}", .{cpu_arch}),
+            .root_module = b.createModule(.{
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .single_threaded = false,
+            }),
+            .use_llvm = true,
+            .use_lld = false,
+        });
+        setjmp_threads.root_module.addCSourceFile(.{
+            .file = b.path("thread_setjmp.c"),
+            .flags = &.{ "-mllvm", "-wasm-enable-sjlj" },
+        });
+        setjmp_threads.root_module.linkSystemLibrary("setjmp", .{});
+        setjmp_threads.rdynamic = true;
+        link_step.dependOn(&setjmp_threads.step);
+        addThreadedRun(b, run_step, setjmp_threads, cpu_arch, null);
+    }
+
     const auto_feature = b.addSystemCommand(&.{
         b.graph.zig_exe,
         "c++",
@@ -286,6 +322,46 @@ fn createModule(
         .link_libc = true,
         .link_libcpp = true,
     });
+}
+
+fn addThreadedExecutable(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    name: []const u8,
+    source: []const u8,
+) *std.Build.Step.Compile {
+    const exe = b.addExecutable(.{
+        .name = name,
+        .root_module = b.createModule(.{
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .link_libcpp = true,
+            .single_threaded = false,
+        }),
+        .use_llvm = true,
+        .use_lld = false,
+    });
+    exe.root_module.addCSourceFile(.{ .file = b.path(source), .flags = &.{"-fwasm-exceptions"} });
+    return exe;
+}
+
+fn addThreadedRun(
+    b: *std.Build,
+    run_step: *std.Build.Step,
+    exe: *std.Build.Step.Compile,
+    cpu_arch: std.Target.Cpu.Arch,
+    expected_stdout: ?[]const u8,
+) void {
+    const features = if (cpu_arch == .wasm64)
+        "component-model-memory64=y,component-model-async=y,component-model-async-stackful=y,component-model-more-async-builtins=y,component-model-threading=y"
+    else
+        "component-model-async=y,component-model-async-stackful=y,component-model-more-async-builtins=y,component-model-threading=y";
+    const run = b.addSystemCommand(&.{ "wasmtime", "run", "-W", features, "-S", "p3=y" });
+    run.addArtifactArg(exe);
+    if (expected_stdout) |stdout| run.expectStdOutEqual(stdout);
+    run_step.dependOn(&run.step);
 }
 
 fn addRun(
