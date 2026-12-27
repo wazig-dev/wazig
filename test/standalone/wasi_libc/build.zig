@@ -62,4 +62,15 @@ pub fn build(b: *std.Build) void {
     });
     waitables.root_module.addCSourceFile(.{ .file = b.path("poll_waitables.c") });
     link_step.dependOn(&waitables.step);
+
+    const run_waitables = b.addSystemCommand(&.{
+        "wasmtime",
+        "run",
+        "-W",
+        "component-model-async=y,component-model-async-stackful=y,component-model-more-async-builtins=y",
+        "-S",
+        "p3=y,inherit-network=y,allow-ip-name-lookup=y",
+    });
+    run_waitables.addArtifactArg(waitables);
+    run_step.dependOn(&run_waitables.step);
 }

@@ -146,7 +146,7 @@ comptime {
         symbol(&readdirWasi, "readdir");
         symbol(&scandiratWasi, "__wasilibc_nocwd_scandirat");
         symbol(&pollWasi, "poll");
-        if (builtin.os.tag == .wasip3) symbol(&pollWaitablesWasi, "__wazig_poll_waitables");
+        if (builtin.os.tag == .wasip3) symbol(&pollWaitablesWasi, "__wasip3_poll_waitables");
         symbol(&pselectWasi, "pselect");
         symbol(&selectWasi, "select");
         symbol(&ioctlWasi, "ioctl");
