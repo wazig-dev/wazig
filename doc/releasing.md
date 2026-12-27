@@ -14,7 +14,7 @@
 
 It builds `wazig`, `wazigb`, and `wazigi`, then runs the finished archives on every host in the [installation table](installation.md). If everything passes, it uploads a `release-candidate-<version>` artifact and attests its files. It cannot create or change a GitHub Release.
 
-GitHub often has no arm64 macOS runner, so the macOS archives are built on Linux. If GitHub gives up on finding a runner to test the arm64 ones, the run continues with the warning "Test the arm64 macOS archive before publishing". A test that ran and failed still stops the run.
+GitHub often has no arm64 or Intel macOS runner, so the macOS archives are built on Linux. Each macOS smoke test has its own job. If GitHub gives up on finding a runner, the run continues with a warning that names the archives which still need a manual test. A test that ran and failed still stops the run.
 
 Pull requests that change the pipeline run the same jobs with a `0.0.0-ci.N` version and no attestation.
 
@@ -30,11 +30,12 @@ Pull requests that change the pipeline run the same jobs with a `0.0.0-ci.N` ver
    gh attestation verify wazigi.tar.zst --repo wazig-dev/wazig
    ```
 
-2. If the run has the warning about the arm64 macOS archive, test the `wazig` and `wazigb` arm64 macOS archives on a Mac with Python 3.12 or later, `zstd`, and Wasmtime 52, from the root of this repository. Do not publish if this fails.
+2. Test every archive named by a missing-runner warning on a Mac with Python 3.12 or later, `zstd`, and Wasmtime 52, from the root of this repository. An Apple silicon Mac can test the Intel archive when Rosetta 2 is available. Do not publish if any command fails.
 
    ```sh
    python3 scripts/smoke_release.py candidate/wazig-aarch64-macos-1.0.0-beta.2.tar.zst --flavor wazig --version 1.0.0-beta.2
    python3 scripts/smoke_release.py candidate/wazigb-aarch64-macos-1.0.0-beta.2.tar.zst --flavor wazigb --version 1.0.0-beta.2
+   python3 scripts/smoke_release.py candidate/wazig-x86_64-macos-1.0.0-beta.2.tar.zst --flavor wazig --version 1.0.0-beta.2
    ```
 
 3. Create a draft release with all 13 files. Do not use `--prerelease`, even for a beta: `ghr install` without a version only finds the latest normal release.

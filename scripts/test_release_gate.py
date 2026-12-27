@@ -12,7 +12,9 @@ from unittest import mock
 import release_gate
 
 MACOS_ID = "smoke-macos"
-MACOS_NAME = "Smoke wazig and wazigb on aarch64-macos"
+MACOS_NAME = "Smoke wazig-aarch64-macos and wazigb-aarch64-macos archives"
+INTEL_MACOS_ID = "smoke-macos-intel"
+INTEL_MACOS_NAME = "Smoke wazig-x86_64-macos archive"
 
 # From cataggar/ghr run 51177514703, attempt 2: no runner was ever found. The jobs API says
 # ``cancelled``, but ``needs`` said ``abandoned``.
@@ -36,7 +38,9 @@ CANCELLED_WHILE_RUNNING = TIMED_OUT | {
     "steps": [{"name": "Set up job", "status": "completed", "conclusion": "success"}],
 }
 IN_PROGRESS = NEVER_STARTED | {"status": "in_progress", "conclusion": None}
-OTHER_JOB = TIMED_OUT | {"name": "Smoke wazig on x86_64-macos", "conclusion": "success"}
+OTHER_JOB = TIMED_OUT | {"name": "Another smoke test", "conclusion": "success"}
+INTEL_NEVER_STARTED = NEVER_STARTED | {"name": INTEL_MACOS_NAME}
+INTEL_FAILED = FAILED | {"name": INTEL_MACOS_NAME}
 
 
 def page(*jobs: dict) -> dict:
@@ -79,9 +83,63 @@ class GateTest(unittest.TestCase):
             code = release_gate.main(["release_gate.py", MACOS_ID, MACOS_NAME], fetch, lambda _: None)
         return code, out.getvalue()
 
+    def multiple_gate(
+        self,
+        arm_result: str,
+        intel_result: str | None,
+        response: dict,
+    ) -> tuple[int, str]:
+        results = {
+            "wazig": {"result": "success", "outputs": {}},
+            MACOS_ID: {"result": arm_result, "outputs": {}},
+        }
+        if intel_result is not None:
+            results[INTEL_MACOS_ID] = {"result": intel_result, "outputs": {}}
+        env = {
+            "NEEDS": json.dumps(results),
+            "GITHUB_API_URL": "https://api.github.com",
+            "GITHUB_REPOSITORY": "wazig-dev/wazig",
+            "GITHUB_RUN_ID": "51177514703",
+            "GITHUB_RUN_ATTEMPT": "1",
+        }
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(out):
+            code = release_gate.main(
+                [
+                    "release_gate.py",
+                    MACOS_ID,
+                    MACOS_NAME,
+                    INTEL_MACOS_ID,
+                    INTEL_MACOS_NAME,
+                ],
+                lambda _: response,
+                lambda _: None,
+            )
+        return code, out.getvalue()
+
     def test_passes_without_the_api_when_everything_succeeded(self):
         self.assertEqual(self.gate("success", OSError("API is down"))[0], 0)
         self.assertEqual(self.urls, [])
+
+    def test_passes_when_several_excusable_jobs_never_got_a_runner(self):
+        response = page(NEVER_STARTED, INTEL_NEVER_STARTED)
+        code, out = self.multiple_gate("abandoned", "cancelled", response)
+        self.assertEqual(code, 0)
+        self.assertEqual(out.count("::warning"), 2)
+        self.assertIn("Test wazig-aarch64-macos and wazigb-aarch64-macos archives", out)
+        self.assertIn("Test wazig-x86_64-macos archive", out)
+
+    def test_fails_when_one_excusable_job_failed_after_the_other_was_excused(self):
+        response = page(NEVER_STARTED, INTEL_FAILED)
+        code, out = self.multiple_gate("cancelled", "cancelled", response)
+        self.assertEqual(code, 1)
+        self.assertEqual(out.count("::warning"), 1)
+        self.assertIn(f"{INTEL_MACOS_ID}: cancelled, and it got a runner", out)
+
+    def test_fails_when_one_of_several_excusable_jobs_is_missing_from_needs(self):
+        code, out = self.multiple_gate("success", None, page())
+        self.assertEqual(code, 1)
+        self.assertIn(f"{INTEL_MACOS_ID} is not in the gate's needs", out)
 
     def test_passes_when_macos_never_got_a_runner(self):
         for result in ("abandoned", "cancelled"):

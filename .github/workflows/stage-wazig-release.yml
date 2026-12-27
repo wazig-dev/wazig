@@ -88,7 +88,6 @@ jobs:
         include:
           - { flavor: wazig, target: x86_64-linux, runner: ubuntu-24.04, artifact: wazig-linux }
           - { flavor: wazig, target: aarch64-linux, runner: ubuntu-24.04-arm, artifact: wazig-linux }
-          - { flavor: wazig, target: x86_64-macos, runner: macos-15-intel, artifact: wazig-x86_64-macos }
           - { flavor: wazig, target: x86_64-windows, runner: windows-2025, artifact: wazig-x86_64-windows }
           - { flavor: wazig, target: aarch64-windows, runner: windows-11-arm, artifact: wazig-aarch64-windows }
           - { flavor: wazigb, target: x86_64-linux, runner: ubuntu-24.04, artifact: wazigb-release-assets }
@@ -124,10 +123,21 @@ jobs:
           "$python" scripts/smoke_release.py archives/"${FLAVOR}-${TARGET}-${VERSION}".* \
             --flavor "$FLAVOR" --version "$VERSION"
 
+  # Separate from the matrix, so that a missing Intel runner does not hide the other results.
+  smoke-macos-intel:
+    name: &smoke-macos-intel-name Smoke wazig-x86_64-macos archive
+    needs: [candidate, wazig]
+    runs-on: macos-15-intel
+    env:
+      FLAVOR: wazig
+      TARGET: x86_64-macos
+      ARTIFACT: wazig-x86_64-macos
+      VERSION: ${{ needs.candidate.outputs.version }}
+    steps: *smoke-steps
+
   # Separate from the matrix, so that a missing runner does not hide the other results.
-  # Tests both arm64 macOS archives, so that the release gate has one job to excuse.
   smoke-macos:
-    name: &smoke-macos-name Smoke wazig and wazigb on aarch64-macos
+    name: &smoke-macos-name Smoke wazig-aarch64-macos and wazigb-aarch64-macos archives
     needs: [candidate, wazig, wazigb]
     runs-on: macos-15
     env:
@@ -157,12 +167,12 @@ jobs:
           done
 
   stage:
-    needs: [candidate, wazig, wazigb, wazigi, smoke, smoke-macos]
-    # Without `always()`, this job is skipped when `smoke-macos` gets no runner. Its gate decides.
+    needs: [candidate, wazig, wazigb, wazigi, smoke, smoke-macos, smoke-macos-intel]
+    # Without `always()`, this job is skipped when a macOS smoke test gets no runner. Its gate decides.
     if: always() && needs.candidate.result == 'success'
     runs-on: ubuntu-24.04
     permissions:
-      actions: read # to ask whether the arm64 macOS test ever got a runner
+      actions: read # to ask whether each macOS test ever got a runner
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -176,7 +186,11 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           NEEDS: ${{ toJSON(needs) }}
           MACOS_JOB_NAME: *smoke-macos-name
-        run: python3 source/scripts/release_gate.py smoke-macos "$MACOS_JOB_NAME"
+          INTEL_MACOS_JOB_NAME: *smoke-macos-intel-name
+        run: |
+          python3 source/scripts/release_gate.py \
+            smoke-macos "$MACOS_JOB_NAME" \
+            smoke-macos-intel "$INTEL_MACOS_JOB_NAME"
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
