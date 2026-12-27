@@ -170,7 +170,7 @@ func_table_fixups: std.ArrayList(FuncTableFixup) = .empty,
 object_host_name: OptionalString,
 
 /// Memory section
-memories: std.wasm.Memory = .{ .limits = .{
+memories: Memory = .{ .limits = .{
     .min = 0,
     .max = 0,
     .flags = .{ .has_max = false, .is_shared = false },
@@ -3604,15 +3604,15 @@ pub const ObjectRelocation = struct {
 
 pub const MemoryImport = extern struct {
     module_name: String,
-    limits_min: u32,
-    limits_max: u32,
+    limits_min: u64,
+    limits_max: u64,
     source_location: SourceLocation,
     limits_has_max: bool,
     limits_is_shared: bool,
     limits_is_64: bool = false,
     padding: [1]u8 = .{0},
 
-    pub fn limits(mi: *const MemoryImport) std.wasm.Limits {
+    pub fn limits(mi: *const MemoryImport) MemoryLimits {
         return .{
             .flags = .{
                 .has_max = mi.limits_has_max,
@@ -3623,6 +3623,16 @@ pub const MemoryImport = extern struct {
             .max = mi.limits_max,
         };
     }
+};
+
+pub const Memory = struct {
+    limits: MemoryLimits,
+};
+
+pub const MemoryLimits = struct {
+    flags: std.wasm.Limits.Flags,
+    min: u64,
+    max: u64,
 };
 
 pub const Alignment = InternPool.Alignment;
@@ -5460,7 +5470,7 @@ pub fn uavAddr(wasm: *const Wasm, ip_index: InternPool.Index) u32 {
     return wasm.flush_buffer.data_segments.get(ds_id).?;
 }
 
-pub fn syntheticDataAddr(wasm: *const Wasm, resolution: ObjectDataImport.Resolution) ?u32 {
+pub fn syntheticDataAddr(wasm: *const Wasm, resolution: ObjectDataImport.Resolution) ?u64 {
     const virtual_addrs = wasm.flush_buffer.virtual_addrs;
     return switch (resolution.unpack(wasm)) {
         .__global_base => virtual_addrs.global_base,
@@ -5512,7 +5522,7 @@ pub fn navAddr(wasm: *const Wasm, nav_index: InternPool.Nav.Index) u32 {
                     .__heap_base,
                     .__heap_end,
                     .__wasm_first_page_end,
-                    => return wasm.syntheticDataAddr(import.resolution).?,
+                    => return @truncate(wasm.syntheticDataAddr(import.resolution).?),
                     .uav_exe,
                     .nav_exe,
                     => {

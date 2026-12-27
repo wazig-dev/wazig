@@ -5,6 +5,7 @@ This document catalogs the compiler, linker, standard library, and C library (`l
 ## Unreleased
 
 - **WASI SDK objects with `-fno-lld`:** wazig's own WebAssembly linker accepts global-index relocations against data and function symbols, including the objects in .NET's zstd library.
+- **WebAssembly memory limits with `-fno-lld`:** initial and maximum memories can use the full 4 GiB wasm32 address space, and wasm64 memory limits are encoded without narrowing their page counts.
 - **Waiting for descriptors and waitables together on Preview 3:** `__wasip3_poll_waitables` from `<wasi/poll-waitables.h>` is like `poll`, but also waits for component model waitables, such as an async call in progress.
 - **C++ exceptions on WASI:** with the `exception_handling` CPU feature (for example `-mcpu=generic+exception_handling -fwasm-exceptions`), C++ programs for `wasm32-wasip2` and `wasm32-wasip3` can throw and catch exceptions. libc++ and libc++abi are built with exceptions, libunwind provides the Wasm landing pad and the `__cpp_exception` tag, and C and C++ code uses the standard (exnref) encoding by default; pass `-mllvm -wasm-use-legacy-eh=true` for the legacy one.
 - **`setjmp` and `longjmp` on WASI:** C programs built with `exception_handling` and `-mllvm -wasm-enable-sjlj` now link and run on wasm32 and wasm64.

@@ -914,6 +914,10 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     }));
 
     const page_size = std.wasm.page_size; // 64kb
+    const max_memory_size: u64 = if (is64)
+        std.math.maxInt(u64) - (page_size - 1)
+    else
+        @as(u64, std.math.maxInt(u32)) + 1;
     const stack_alignment: Alignment = .@"16"; // wasm's stack alignment as specified by tool-convention
     const heap_alignment: Alignment = .@"16"; // wasm's heap alignment as specified by tool-convention
     const pointer_alignment: Alignment = .@"4";
@@ -939,6 +943,10 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         virtual_addrs.stack_pointer = @intCast(memory_ptr);
     }
 
+    if (!is64 and memory_ptr > std.math.maxInt(u32)) {
+        diags.addError("memory layout address {d} exceeds 32-bit address space", .{memory_ptr});
+        return error.AlreadyReported;
+    }
     const data_vaddr: u32 = @intCast(memory_ptr);
     virtual_addrs.global_base = data_vaddr;
 
@@ -1043,6 +1051,10 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     }
 
     memory_ptr = heap_alignment.forward(memory_ptr);
+    if (!is64 and memory_ptr > std.math.maxInt(u32)) {
+        diags.addError("memory layout address {d} exceeds 32-bit address space", .{memory_ptr});
+        return error.AlreadyReported;
+    }
     virtual_addrs.heap_base = @intCast(memory_ptr);
 
     if (wasm.initial_memory) |initial_memory| {
@@ -1052,19 +1064,19 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         if (memory_ptr > initial_memory) {
             diags.addError("initial memory value {d} insufficient; minimum {d}", .{ initial_memory, memory_ptr });
         }
-        if (!is64 and initial_memory > std.math.maxInt(u32)) {
-            diags.addError("initial memory value {d} exceeds 32-bit address space", .{initial_memory});
+        if (initial_memory > max_memory_size) {
+            diags.addError("initial memory value {d} exceeds maximum {d}", .{ initial_memory, max_memory_size });
         }
         if (diags.hasErrors()) return error.AlreadyReported;
         memory_ptr = initial_memory;
     } else {
         memory_ptr = mem.alignForward(u64, memory_ptr, std.wasm.page_size);
     }
-    virtual_addrs.heap_end = @intCast(memory_ptr);
+    virtual_addrs.heap_end = memory_ptr;
 
     // In case we do not import memory, but define it ourselves, set the
     // minimum amount of pages on the memory section.
-    wasm.memories.limits.min = @intCast(memory_ptr / page_size);
+    wasm.memories.limits.min = memory_ptr / page_size;
     wasm.memories.limits.flags.is_64 = is64;
     log.debug("total memory pages: {d}", .{wasm.memories.limits.min});
 
@@ -1075,11 +1087,11 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         if (memory_ptr > max_memory) {
             diags.addError("maximum memory value {d} insufficient; minimum {d}", .{ max_memory, memory_ptr });
         }
-        if (!is64 and max_memory > std.math.maxInt(u32)) {
-            diags.addError("maximum memory value {d} exceeds 32-bit address space", .{max_memory});
+        if (max_memory > max_memory_size) {
+            diags.addError("maximum memory value {d} exceeds maximum {d}", .{ max_memory, max_memory_size });
         }
         if (diags.hasErrors()) return error.AlreadyReported;
-        wasm.memories.limits.max = @intCast(max_memory / page_size);
+        wasm.memories.limits.max = max_memory / page_size;
         wasm.memories.limits.flags.has_max = true;
         if (shared_memory) wasm.memories.limits.flags.is_shared = true;
         log.debug("maximum memory pages: {d}", .{wasm.memories.limits.max});
@@ -2228,7 +2240,7 @@ const VirtualAddrs = struct {
     global_base: u32,
     stack_pointer: u32,
     heap_base: u32,
-    heap_end: u32,
+    heap_end: u64,
     wasm_first_page_end: u32,
     tls_base: ?u32,
     tls_align: Alignment,
@@ -2539,7 +2551,7 @@ fn replaceSize(bytes: *ArrayList(u8), offset: u32) void {
 fn emitLimits(
     gpa: Allocator,
     binary_bytes: *ArrayList(u8),
-    limits: std.wasm.Limits,
+    limits: anytype,
 ) Allocator.Error!void {
     try binary_bytes.append(gpa, @bitCast(limits.flags));
     try appendLeb128(gpa, binary_bytes, limits.min);
@@ -3202,7 +3214,7 @@ fn reloc_leb_tag(code: []u8, tag: Wasm.TagIndex) void {
 }
 
 const RelocAddr = struct {
-    addr: u32,
+    addr: u64,
 
     fn fromObjectData(wasm: *const Wasm, i: Wasm.ObjectData.Index, addend: i32) RelocAddr {
         return fromDataLoc(&wasm.flush_buffer, .fromObjectDataIndex(wasm, i), addend);
@@ -3271,14 +3283,14 @@ const RelocAddr = struct {
         return fromAddr(flush.data_segments.get(data_loc.segment).? + data_loc.offset, addend);
     }
 
-    fn fromAddr(addr: u32, addend: i32) RelocAddr {
+    fn fromAddr(addr: u64, addend: i32) RelocAddr {
         // An addend can legitimately point before the start of the symbol.
-        return .{ .addr = addr +% @as(u32, @bitCast(addend)) };
+        return .{ .addr = addr +% @as(u64, @bitCast(@as(i64, addend))) };
     }
 };
 
 fn reloc_u32_addr(code: []u8, ra: RelocAddr) void {
-    mem.writeInt(u32, code[0..4], ra.addr, .little);
+    mem.writeInt(u32, code[0..4], @truncate(ra.addr), .little);
 }
 
 fn reloc_u64_addr(code: []u8, ra: RelocAddr) void {
@@ -3286,7 +3298,7 @@ fn reloc_u64_addr(code: []u8, ra: RelocAddr) void {
 }
 
 fn reloc_leb_addr(code: []u8, ra: RelocAddr) void {
-    leb.writeUnsignedFixed(5, code[0..5], ra.addr);
+    leb.writeUnsignedFixed(5, code[0..5], @as(u32, @truncate(ra.addr)));
 }
 
 fn reloc_leb64_addr(code: []u8, ra: RelocAddr) void {
@@ -3294,7 +3306,7 @@ fn reloc_leb64_addr(code: []u8, ra: RelocAddr) void {
 }
 
 fn reloc_sleb_addr(code: []u8, ra: RelocAddr) void {
-    leb.writeSignedFixed(5, code[0..5], ra.addr);
+    leb.writeSignedFixed(5, code[0..5], @as(u32, @truncate(ra.addr)));
 }
 
 fn reloc_sleb64_addr(code: []u8, ra: RelocAddr) void {
@@ -3726,7 +3738,7 @@ fn appendGlobal(gpa: Allocator, bytes: *ArrayList(u8), mutable: u8, val: u64, is
     if (is64) {
         appendReservedI64Const(bytes, val);
     } else {
-        appendReservedI32Const(bytes, @intCast(val));
+        appendReservedI32Const(bytes, @truncate(val));
     }
     bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.end));
 }
