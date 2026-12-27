@@ -1756,6 +1756,65 @@ test "sendfile with buffered data" {
     try expectEqualSlices(u8, "AAAA", written_buf[0..amt]);
 }
 
+test "sendFileAll does not use seek positions" {
+    // Windows changes the seek position in positional reads and writes too.
+    if (native_os == .windows) return error.SkipZigTest;
+
+    const io = testing.io;
+
+    var tmp = tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "in", .data = "0123456789" });
+    const in = try tmp.dir.openFile(io, "in", .{});
+    defer in.close(io);
+    const out = try tmp.dir.createFile(io, "out", .{});
+    defer out.close(io);
+
+    var in_buf: [4]u8 = undefined;
+    try expectEqual(4, try in.readStreaming(io, &.{&in_buf}));
+    try out.writeStreamingAll(io, "abcd");
+
+    var out_buf: [16]u8 = undefined;
+    for (0..2) |_| {
+        var file_reader = in.reader(io, &.{});
+        var fallback_buffer: [4]u8 = undefined;
+        var file_writer = out.writer(io, &fallback_buffer);
+        try expectEqual(10, try file_writer.interface.sendFileAll(&file_reader, .unlimited));
+        try file_writer.interface.flush();
+        try expectEqualStrings("0123456789", try tmp.dir.readFile(io, "out", &out_buf));
+    }
+
+    try expectEqual(4, try in.readStreaming(io, &.{&in_buf}));
+    try expectEqualStrings("4567", &in_buf);
+    try out.writeStreamingAll(io, "efgh");
+    try expectEqualStrings("0123efgh89", try tmp.dir.readFile(io, "out", &out_buf));
+}
+
+test "sendFileAll when the file has grown" {
+    const io = testing.io;
+
+    var tmp = tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "in", .data = "0123456789" });
+    const in = try tmp.dir.openFile(io, "in", .{});
+    defer in.close(io);
+    const out = try tmp.dir.createFile(io, "out", .{});
+    defer out.close(io);
+
+    var file_reader: File.Reader = .initSize(in, io, &.{}, 4);
+    var fallback_buffer: [4]u8 = undefined;
+    var file_writer = out.writer(io, &fallback_buffer);
+    const n = try file_writer.interface.sendFileAll(&file_reader, .unlimited);
+    try file_writer.interface.flush();
+
+    // Whether the new part is copied depends on the system.
+    try expect(n >= 4);
+    var out_buf: [16]u8 = undefined;
+    try expectEqualStrings("0123456789"[0..n], try tmp.dir.readFile(io, "out", &out_buf));
+}
+
 test "copyFile" {
     try testWithAllSupportedPathTypes(struct {
         fn impl(ctx: *TestContext) !void {

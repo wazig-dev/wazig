@@ -33,7 +33,6 @@ const std = @import("std");
 const timestampFromPosix = Io.Threaded.timestampFromPosix;
 const unexpectedErrno = std.posix.unexpectedErrno;
 const UseSendfile = Io.Threaded.UseSendfile;
-const UseFcopyfile = Io.Threaded.UseFcopyfile;
 
 /// Empirically saw >4KB being used by the llvm aarch64 backend.
 const main_loop_stack_size = 8 * 1024;
@@ -48,7 +47,6 @@ main_loop_stack: [*]align(builtin.target.stackAlignment()) u8,
 exit_semaphore: c.dispatch.semaphore_t,
 
 use_sendfile: UseSendfile,
-use_fcopyfile: UseFcopyfile,
 leeway: u64,
 
 futexes: [1 << 8]Futex,
@@ -516,7 +514,6 @@ pub fn init(ev: *Evented, backing_allocator: Allocator, options: InitOptions) !v
         .main_loop_stack = main_loop_stack.ptr,
         .exit_semaphore = exit_semaphore,
 
-        .use_fcopyfile = .default,
         .use_sendfile = .default,
         .leeway = std.math.lossyCast(u64, options.leeway.toNanoseconds()),
 
@@ -3364,7 +3361,8 @@ fn fileWriteFileStreaming(
     const in_fd = file_reader.file.handle;
 
     if (file_reader.size) |size| {
-        if (size - file_reader.pos == 0) {
+        // The file may have grown since its size was read.
+        if (file_reader.pos >= size) {
             if (reader_buffered.len != 0) {
                 const n = try fileWriteStreaming(ev, file, header, &.{limit.slice(reader_buffered)}, 1);
                 file_reader.interface.toss(n -| header.len);
@@ -3376,6 +3374,8 @@ fn fileWriteFileStreaming(
     }
 
     if (@atomicLoad(UseSendfile, &ev.use_sendfile, .monotonic) == .disabled) return error.Unimplemented;
+    // sendfile reads at the given offset and does not change the seek position.
+    if (file_reader.mode != .positional) return error.Unimplemented;
     const offset = std.math.cast(c.off_t, file_reader.pos) orelse return error.Unimplemented;
     var hdtr_data: c.sf_hdtr = undefined;
     var headers: [2]iovec_const = undefined;
@@ -3408,7 +3408,11 @@ fn fileWriteFileStreaming(
             @atomicStore(UseSendfile, &ev.use_sendfile, .disabled, .monotonic);
             return 0;
         },
-        .INTR => if (len > 0) break,
+        .INTR => {
+            if (len > 0) break;
+            // The call set this to 0, which would mean no limit.
+            len = @min(file_limit, max_count);
+        },
         .AGAIN => {
             if (len == 0) return error.WouldBlock;
             break;
@@ -3434,7 +3438,10 @@ fn fileWriteFileStreaming(
         return error.EndOfStream;
     }
     const u_len: usize = @bitCast(len);
-    file_reader.interface.toss(u_len -| header.len);
+    const data_len = u_len -| header.len;
+    const buffered_len = @min(data_len, reader_buffered.len);
+    file_reader.interface.toss(buffered_len);
+    file_reader.pos += data_len - buffered_len;
     return u_len;
 }
 
@@ -3460,11 +3467,10 @@ fn fileWriteFilePositional(
         file_reader.interface.toss(n -| header.len);
         return n;
     }
-    const out_fd = file.handle;
-    const in_fd = file_reader.file.handle;
 
     if (file_reader.size) |size| {
-        if (size - file_reader.pos == 0) {
+        // The file may have grown since its size was read.
+        if (file_reader.pos >= size) {
             if (reader_buffered.len != 0) {
                 const n = try fileWritePositional(
                     ev,
@@ -3482,47 +3488,7 @@ fn fileWriteFilePositional(
         }
     }
 
-    if (@atomicLoad(UseFcopyfile, &ev.use_fcopyfile, .monotonic) == .disabled)
-        return error.Unimplemented;
-    if (file_reader.pos != 0) return error.Unimplemented;
-    if (offset != 0) return error.Unimplemented;
-    if (limit != .unlimited) return error.Unimplemented;
-    const size = file_reader.getSize() catch return error.Unimplemented;
-    if (header.len != 0 or reader_buffered.len != 0) {
-        const n = try fileWritePositional(
-            ev,
-            file,
-            header,
-            &.{limit.slice(reader_buffered)},
-            1,
-            offset,
-        );
-        file_reader.interface.toss(n -| header.len);
-        return n;
-    }
-    while (true) {
-        const rc = c.fcopyfile(in_fd, out_fd, null, .{ .DATA = true });
-        switch (c.errno(rc)) {
-            .SUCCESS => break,
-            .INTR => {},
-            .OPNOTSUPP => {
-                // Give calling code chance to observe before trying
-                // something else.
-                @atomicStore(UseFcopyfile, &ev.use_fcopyfile, .disabled, .monotonic);
-                return 0;
-            },
-            else => |e| {
-                assert(error.Unexpected == switch (e) {
-                    .NOMEM => return error.SystemResources,
-                    .INVAL => |err| errnoBug(err),
-                    else => |err| unexpectedErrno(err),
-                });
-                return 0;
-            },
-        }
-    }
-    file_reader.pos = size;
-    return size;
+    return Io.Threaded.copyFilePositionalDarwin(ev.io(), file, header, file_reader, limit, offset);
 }
 
 fn fileReadPositional(

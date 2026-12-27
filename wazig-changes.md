@@ -33,6 +33,12 @@ This document catalogs the compiler, linker, standard library, and C library (`l
   - Programs that `wazigb` builds for arm64 macOS work.
 - **Inlining:** the self-hosted x86_64 and aarch64 backends inline small functions in release builds, and on x86_64 also in Debug builds. Pass `-fno-auto-inline`, or set `auto_inline = false` on a `Compile` step, to turn it off. It does not change WebAssembly output.
 - **Incremental builds on macOS:** `zig build --watch -fincremental` works. It uses the self-hosted backend and wazig's Mach-O linker, and reports combinations that it does not support, such as LLVM, instead of crashing.
+- **Copying files on macOS:** these bugs in `std.Io` are fixed. It no longer uses `fcopyfile`.
+  - Sending a whole file to a pipe with `sendFileAll` never finished, or panicked in Debug builds. This affected `wazig translate-c file.h | cat`.
+  - Sending a file to a socket could do the same, or send wrong data.
+  - A copy could leave out data and still report the full size, for example when the same open file was copied twice.
+  - `Dir.copyFile` could report success and leave an empty file when the copy failed partway.
+- **Copying a growing file on Linux:** `Dir.copyFile` no longer panics when something appends to the file during the copy.
 - **Self-hosted x86_64 backend:** zorg's code generation improvements and fixes.
 - **WebAssembly:** these compiled incorrectly or crashed the compiler with the self-hosted backend:
   - `@memset` of a 1-byte struct passed by value.
