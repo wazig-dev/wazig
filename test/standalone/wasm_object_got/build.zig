@@ -33,6 +33,8 @@ pub fn build(b: *std.Build) void {
     const weak_main = compileObject(b, b.path("weak_main.c"), "weak-main.o");
     const tls_got = compileObject(b, b.path("tls_got.s"), "tls-got.o");
     const tls_data = compileTlsObject(b, b.path("tls_data.c"), "tls-data.o");
+    const weak_undefined = compileObject(b, b.path("weak_undefined.c"), "weak-undefined.o");
+    const weak_undefined_pic = compilePicObject(b, b.path("weak_undefined.c"), "weak-undefined-pic.o");
     const weak_data_first = compileObject(b, b.path("weak_data_first.c"), "weak-data-first.o");
     const weak_data_second = compileObject(b, b.path("weak_data_second.c"), "weak-data-second.o");
     const strong_data = compileObject(b, b.path("strong_data.c"), "strong-data.o");
@@ -79,6 +81,14 @@ pub fn build(b: *std.Build) void {
     const run_weak = b.addSystemCommand(&.{ "wasmtime", "run" });
     run_weak.addFileArg(weak);
     const tls_error = linkTlsGot(b, optimize, tls_got, tls_data);
+    const weak_undefined_wasm = linkWeakUndefined(b, optimize, weak_undefined);
+    const run_weak_data = invokeWeakUndefined(b, weak_undefined_wasm, "data_address", false);
+    const run_weak_function = invokeWeakUndefined(b, weak_undefined_wasm, "function_address", false);
+    const run_weak_call = invokeWeakUndefined(b, weak_undefined_wasm, "call_weak", true);
+    const weak_undefined_pic_wasm = linkWeakUndefined(b, optimize, weak_undefined_pic);
+    const run_weak_data_pic = invokeWeakUndefined(b, weak_undefined_pic_wasm, "data_address", false);
+    const run_weak_function_pic = invokeWeakUndefined(b, weak_undefined_pic_wasm, "function_address", false);
+    const run_weak_call_pic = invokeWeakUndefined(b, weak_undefined_pic_wasm, "call_weak", true);
     const weak_first = linkSelfHostedWeakData(
         b,
         optimize,
@@ -108,9 +118,55 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&run_missing_pic.step);
     run_step.dependOn(&run_weak.step);
     run_step.dependOn(&tls_error.step);
+    run_step.dependOn(&run_weak_data.step);
+    run_step.dependOn(&run_weak_function.step);
+    run_step.dependOn(&run_weak_call.step);
+    run_step.dependOn(&run_weak_data_pic.step);
+    run_step.dependOn(&run_weak_function_pic.step);
+    run_step.dependOn(&run_weak_call_pic.step);
     run_step.dependOn(&run_weak_first.step);
     run_step.dependOn(&run_strong_override.step);
     b.default_step = run_step;
+}
+
+fn linkWeakUndefined(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    object: std.Build.LazyPath,
+) std.Build.LazyPath {
+    const command = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build-exe",
+        "-target",
+        "wasm32-freestanding",
+        "-O",
+        @tagName(optimize),
+        "-fno-lld",
+        "-fno-entry",
+        "--export=data_address",
+        "--export=function_address",
+        "--export=call_weak",
+    });
+    command.addFileArg(object);
+    return command.addPrefixedOutputFileArg("-femit-bin=", "weak-undefined.wasm");
+}
+
+fn invokeWeakUndefined(
+    b: *std.Build,
+    wasm: std.Build.LazyPath,
+    function: []const u8,
+    expect_trap: bool,
+) *std.Build.Step.Run {
+    const command = b.addSystemCommand(&.{ "wasmtime", "run", "--invoke", function });
+    command.addFileArg(wasm);
+    if (expect_trap) {
+        command.expectExitCode(134);
+        command.expectStdErrMatch("wasm `unreachable` instruction executed");
+    } else {
+        command.expectStdOutEqual("0\n");
+        command.expectStdErrMatch("warning: using `--invoke`");
+    }
+    return command;
 }
 
 fn linkSelfHostedWeakData(

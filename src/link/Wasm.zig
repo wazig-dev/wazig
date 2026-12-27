@@ -98,6 +98,8 @@ func_types: std.array_hash_map.Auto(FunctionType, void) = .empty,
 object_function_imports: std.array_hash_map.Auto(String, FunctionImport) = .empty,
 /// All functions for all objects.
 object_functions: std.ArrayList(ObjectFunction) = .empty,
+/// Trap stubs for undefined weak functions, deduplicated by signature.
+weak_functions: std.array_hash_map.Auto(FunctionType.Index, void) = .empty,
 
 /// Provides a mapping of both imports and provided globals to symbol name.
 /// Local globals may be unnamed.
@@ -496,6 +498,15 @@ pub fn shouldExportTable(wasm: *const Wasm) bool {
 pub fn functionTableBase(wasm: *const Wasm) u32 {
     const table_base = wasm.table_base orelse 1;
     return @intCast(if (table_base == 0) 1 else table_base);
+}
+
+pub fn isUndefinedWeakFunction(wasm: *const Wasm, name: String) bool {
+    const import = wasm.object_function_imports.getPtr(name) orelse return false;
+    if (import.flags.binding != .weak) return false;
+    return switch (import.resolution.unpack(wasm)) {
+        .unresolved, .weak_function => true,
+        else => false,
+    };
 }
 
 /// Returns true when `wasip3` cooperative threads require non-shared-memory
@@ -1315,9 +1326,11 @@ pub const FunctionImport = extern struct {
         __wasm_init_tls,
         // Next, index into `object_functions`.
         // Next, index into `zcu_funcs`.
+        // Values starting at `first_weak_function` index `weak_functions`.
         _,
 
         const first_object_function = @backingInt(Resolution.__wasm_init_tls) + 1;
+        const first_weak_function: u32 = 1 << 31;
 
         pub const Unpacked = union(enum) {
             unresolved,
@@ -1326,6 +1339,7 @@ pub const FunctionImport = extern struct {
             __wasm_init_memory,
             __wasm_init_tls,
             object_function: ObjectFunctionIndex,
+            weak_function: WeakFunctionIndex,
             zcu_func: ZcuFunc.Index,
         };
 
@@ -1337,8 +1351,12 @@ pub const FunctionImport = extern struct {
                 .__wasm_init_memory => .__wasm_init_memory,
                 .__wasm_init_tls => .__wasm_init_tls,
                 _ => {
-                    const object_function_index = @backingInt(r) - first_object_function;
+                    const value = @backingInt(r);
+                    if (value >= first_weak_function) {
+                        return .{ .weak_function = @fromBackingInt(@intCast(value - first_weak_function)) };
+                    }
 
+                    const object_function_index = value - first_object_function;
                     const zcu_func_index = if (object_function_index < wasm.object_functions.items.len)
                         return .{ .object_function = @fromBackingInt(@intCast(object_function_index)) }
                     else
@@ -1357,7 +1375,10 @@ pub const FunctionImport = extern struct {
                 .__wasm_init_memory => .__wasm_init_memory,
                 .__wasm_init_tls => .__wasm_init_tls,
                 .object_function => |i| @fromBackingInt(@intCast(first_object_function + @backingInt(i))),
-                .zcu_func => |i| @fromBackingInt(@intCast(first_object_function + wasm.object_functions.items.len + @backingInt(i))),
+                .weak_function => |i| @fromBackingInt(@intCast(first_weak_function + @backingInt(i))),
+                .zcu_func => |i| @fromBackingInt(@intCast(
+                    first_object_function + wasm.object_functions.items.len + @backingInt(i),
+                )),
             };
         }
 
@@ -1389,6 +1410,7 @@ pub const FunctionImport = extern struct {
                 .unresolved => unreachable,
                 .__wasm_apply_global_tls_relocs, .__wasm_call_ctors, .__wasm_init_memory, .__wasm_init_tls => unreachable,
                 .object_function => |i| i.ptr(wasm).flags,
+                .weak_function => unreachable,
                 .zcu_func => |i| i.flags(wasm),
             };
         }
@@ -1409,6 +1431,7 @@ pub const FunctionImport = extern struct {
                 => getExistingFuncType2(wasm, &.{}, &.{}),
                 .__wasm_init_tls => getExistingFuncType2(wasm, &.{if (wasm.pointerSize() == 8) .i64 else .i32}, &.{}),
                 .object_function => |i| i.ptr(wasm).type_index,
+                .weak_function => |i| i.typeIndex(wasm),
                 .zcu_func => |i| i.typeIndex(wasm),
             };
         }
@@ -1421,6 +1444,7 @@ pub const FunctionImport = extern struct {
                 .__wasm_init_memory => @tagName(Unpacked.__wasm_init_memory),
                 .__wasm_init_tls => @tagName(Unpacked.__wasm_init_tls),
                 .object_function => |i| i.ptr(wasm).name.slice(wasm),
+                .weak_function => "undefined_weak",
                 .zcu_func => |i| i.name(wasm),
             };
         }
@@ -2040,6 +2064,14 @@ pub const ObjectTableIndex = enum(u32) {
         const import = wasm.object_table_imports.getPtr(name).?;
         assert(import.resolution != .unresolved); // otherwise it should resolve to this one.
         return import.resolution.unpack().object_table;
+    }
+};
+
+pub const WeakFunctionIndex = enum(u32) {
+    _,
+
+    pub fn typeIndex(i: WeakFunctionIndex, wasm: *const Wasm) FunctionType.Index {
+        return wasm.weak_functions.keys()[@backingInt(i)];
     }
 };
 
@@ -4073,6 +4105,7 @@ pub fn deinit(wasm: *Wasm) void {
 
     wasm.object_function_imports.deinit(gpa);
     wasm.object_functions.deinit(gpa);
+    wasm.weak_functions.deinit(gpa);
     wasm.object_global_imports.deinit(gpa);
     wasm.object_globals.deinit(gpa);
     wasm.object_tag_imports.deinit(gpa);
@@ -4536,7 +4569,12 @@ pub fn markFunctionImport(
 
     if (import.resolution == .unresolved) {
         if (!is_obj) {
-            if (name == wasm.preloaded_strings.__wasm_init_memory) {
+            if (import.flags.binding == .weak) {
+                const gop = try wasm.weak_functions.getOrPut(gpa, import.type);
+                const weak_index: WeakFunctionIndex = @fromBackingInt(@intCast(gop.index));
+                import.resolution = .pack(wasm, .{ .weak_function = weak_index });
+                try wasm.functions.put(gpa, import.resolution, {});
+            } else if (name == wasm.preloaded_strings.__wasm_init_memory) {
                 try wasm.resolveFunctionSynthetic(import, .__wasm_init_memory, &.{}, &.{});
             } else if (name == wasm.preloaded_strings.__wasm_apply_global_tls_relocs) {
                 try wasm.resolveFunctionSynthetic(import, .__wasm_apply_global_tls_relocs, &.{}, &.{});
@@ -4552,6 +4590,7 @@ pub fn markFunctionImport(
         }
     } else switch (import.resolution.unpack(wasm)) {
         .object_function => try markFunction(wasm, import.resolution.unpack(wasm).object_function, import.flags.exported),
+        .weak_function => try wasm.functions.put(gpa, import.resolution, {}),
         else => return,
     }
 }
@@ -4785,6 +4824,8 @@ pub fn markDataImport(
                 import.resolution = .__heap_end;
             } else if (name == wasm.preloaded_strings.__wasm_first_page_end) {
                 import.resolution = .__wasm_first_page_end;
+            } else if (import.flags.binding == .weak) {
+                return;
             } else {
                 try wasm.data_imports.put(gpa, name, .fromObject(data_index, wasm));
             }
@@ -4828,9 +4869,11 @@ fn markRelocations(wasm: *Wasm, relocs: ObjectRelocation.IterableSlice) link.Err
             .table_import_index_rel_sleb64,
             => {
                 const name = pointee.symbol_name;
-                try wasm.object_indirect_function_import_set.put(gpa, name, {});
                 const i: FunctionImport.Index = @fromBackingInt(@intCast(wasm.object_function_imports.getIndex(name).?));
                 try markFunctionImport(wasm, name, i.value(wasm), i);
+                if (!wasm.isUndefinedWeakFunction(name)) {
+                    try wasm.object_indirect_function_import_set.put(gpa, name, {});
+                }
             },
             .global_import_index_leb, .global_import_index_i32 => {
                 const name = pointee.symbol_name;
@@ -4845,9 +4888,11 @@ fn markRelocations(wasm: *Wasm, relocs: ObjectRelocation.IterableSlice) link.Err
             },
             .global_function_import_index_leb, .global_function_import_index_i32 => {
                 const name = pointee.symbol_name;
-                try wasm.object_indirect_function_import_set.put(gpa, name, {});
                 const i: FunctionImport.Index = @fromBackingInt(@intCast(wasm.object_function_imports.getIndex(name).?));
                 try markFunctionImport(wasm, name, i.value(wasm), i);
+                if (!wasm.isUndefinedWeakFunction(name)) {
+                    try wasm.object_indirect_function_import_set.put(gpa, name, {});
+                }
                 try markGotGlobal(wasm, .{ .function_import = name });
             },
             .tag_import_index_leb => {

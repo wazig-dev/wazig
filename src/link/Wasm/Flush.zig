@@ -1465,7 +1465,10 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                         gpa,
                         binary_bytes,
                         0,
-                        IndirectFunctionTableIndex.fromSymbolName(wasm, name).toAbi(wasm),
+                        if (wasm.isUndefinedWeakFunction(name))
+                            0
+                        else
+                            IndirectFunctionTableIndex.fromSymbolName(wasm, name).toAbi(wasm),
                         is64,
                     ),
                 },
@@ -1621,6 +1624,14 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 const code_start = try reserveSize(gpa, binary_bytes);
                 defer replaceSize(binary_bytes, code_start);
                 try emitInitTlsFunction(wasm, binary_bytes);
+            },
+            .weak_function => {
+                try appendLeb128(gpa, binary_bytes, @as(u32, 3));
+                try binary_bytes.appendSlice(gpa, &.{
+                    0, // no locals
+                    @backingInt(std.wasm.Opcode.@"unreachable"),
+                    @backingInt(std.wasm.Opcode.end),
+                });
             },
             .object_function => |i| {
                 const ptr = i.ptr(wasm);
@@ -3193,12 +3204,12 @@ fn applyRelocs(code: []u8, code_offset: u32, relocs: Wasm.ObjectRelocation.Itera
             .function_import_index_leb => reloc_leb_function(sliced_code, .fromSymbolName(wasm, pointee.symbol_name)),
             .function_import_offset_i32 => @panic("TODO this value is not known yet"),
             .function_import_offset_i64 => @panic("TODO this value is not known yet"),
-            .table_import_index_i32 => reloc_u32_table_index(sliced_code, .fromSymbolName(wasm, pointee.symbol_name), wasm),
-            .table_import_index_i64 => reloc_u64_table_index(sliced_code, .fromSymbolName(wasm, pointee.symbol_name), wasm),
-            .table_import_index_rel_sleb => reloc_sleb_table_index_rel(sliced_code, .fromSymbolName(wasm, pointee.symbol_name)),
-            .table_import_index_rel_sleb64 => reloc_sleb64_table_index_rel(sliced_code, .fromSymbolName(wasm, pointee.symbol_name)),
-            .table_import_index_sleb => reloc_sleb_table_index(sliced_code, .fromSymbolName(wasm, pointee.symbol_name), wasm),
-            .table_import_index_sleb64 => reloc_sleb64_table_index(sliced_code, .fromSymbolName(wasm, pointee.symbol_name), wasm),
+            .table_import_index_i32 => reloc_u32_table_import(sliced_code, pointee.symbol_name, wasm),
+            .table_import_index_i64 => reloc_u64_table_import(sliced_code, pointee.symbol_name, wasm),
+            .table_import_index_rel_sleb => reloc_sleb_table_import_rel(sliced_code, pointee.symbol_name, wasm),
+            .table_import_index_rel_sleb64 => reloc_sleb64_table_import_rel(sliced_code, pointee.symbol_name, wasm),
+            .table_import_index_sleb => reloc_sleb_table_import(sliced_code, pointee.symbol_name, wasm),
+            .table_import_index_sleb64 => reloc_sleb64_table_import(sliced_code, pointee.symbol_name, wasm),
 
             .global_index_i32 => reloc_u32_global(sliced_code, .fromObjectGlobalHandlingWeak(wasm, pointee.global)),
             .global_index_leb => reloc_leb_global(sliced_code, .fromObjectGlobalHandlingWeak(wasm, pointee.global)),
@@ -3286,6 +3297,36 @@ fn reloc_sleb_table_index_rel(code: []u8, i: IndirectFunctionTableIndex) void {
 
 fn reloc_sleb64_table_index_rel(code: []u8, i: IndirectFunctionTableIndex) void {
     leb.writeSignedFixed(10, code[0..10], @backingInt(i));
+}
+
+fn reloc_u32_table_import(code: []u8, name: String, wasm: *const Wasm) void {
+    if (wasm.isUndefinedWeakFunction(name)) return mem.writeInt(u32, code[0..4], 0, .little);
+    reloc_u32_table_index(code, .fromSymbolName(wasm, name), wasm);
+}
+
+fn reloc_u64_table_import(code: []u8, name: String, wasm: *const Wasm) void {
+    if (wasm.isUndefinedWeakFunction(name)) return mem.writeInt(u64, code[0..8], 0, .little);
+    reloc_u64_table_index(code, .fromSymbolName(wasm, name), wasm);
+}
+
+fn reloc_sleb_table_import(code: []u8, name: String, wasm: *const Wasm) void {
+    if (wasm.isUndefinedWeakFunction(name)) return leb.writeSignedFixed(5, code[0..5], @as(i32, 0));
+    reloc_sleb_table_index(code, .fromSymbolName(wasm, name), wasm);
+}
+
+fn reloc_sleb64_table_import(code: []u8, name: String, wasm: *const Wasm) void {
+    if (wasm.isUndefinedWeakFunction(name)) return leb.writeSignedFixed(10, code[0..10], @as(i64, 0));
+    reloc_sleb64_table_index(code, .fromSymbolName(wasm, name), wasm);
+}
+
+fn reloc_sleb_table_import_rel(code: []u8, name: String, wasm: *const Wasm) void {
+    if (wasm.isUndefinedWeakFunction(name)) return leb.writeSignedFixed(5, code[0..5], @as(i32, 0));
+    reloc_sleb_table_index_rel(code, .fromSymbolName(wasm, name));
+}
+
+fn reloc_sleb64_table_import_rel(code: []u8, name: String, wasm: *const Wasm) void {
+    if (wasm.isUndefinedWeakFunction(name)) return leb.writeSignedFixed(10, code[0..10], @as(i64, 0));
+    reloc_sleb64_table_index_rel(code, .fromSymbolName(wasm, name));
 }
 
 fn reloc_u32_function(code: []u8, function: Wasm.OutputFunctionIndex) void {
@@ -3820,6 +3861,7 @@ fn dataAddressByName(wasm: *const Wasm, name: String) ?u64 {
     if (wasm.object_data_imports.getPtr(name)) |import| {
         if (import.flags.binding == .weak) {
             if (dataAddressFromResolution(wasm, import.resolution)) |addr| return addr;
+            return 0;
         }
     }
     if (wasm.flush_buffer.data_imports.contains(name) or wasm.data_imports.contains(name)) return 0;
