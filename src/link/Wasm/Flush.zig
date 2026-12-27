@@ -808,7 +808,9 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         }
     }
 
-    try validateFunctionExports(wasm);
+    var object_exports = try ObjectExports.init(gpa, wasm);
+    defer object_exports.deinit(gpa);
+    try validateFunctionExports(wasm, &object_exports);
 
     if (diags.hasErrors()) return error.AlreadyReported;
 
@@ -1567,7 +1569,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         defer emitted_names.deinit(gpa);
 
         for (wasm.function_exports.keys(), wasm.function_exports.values()) |exp_name, function_index| {
-            if (functionHasObjectExport(wasm, function_index)) continue;
+            if (object_exports.functions.contains(function_index)) continue;
             const name = exp_name.slice(wasm);
             try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(name.len)));
             try binary_bytes.appendSlice(gpa, name);
@@ -2059,8 +2061,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                         var flags = resolution.flags(wasm);
                         if (is_obj) {
                             if (wasm.getExistingString(name)) |name_string| {
-                                if (objectExportMarksSymbol(
-                                    wasm,
+                                if (object_exports.marksSymbol(
                                     name_string,
                                     Wasm.FunctionIndex.fromResolution(wasm, resolution).?,
                                 )) flags.exported = true;
@@ -2084,7 +2085,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                             symbol.function_index,
                         );
                         var flags = symbol.flags;
-                        if (objectExportMarksSymbol(wasm, name_string, symbol.function_index)) {
+                        if (object_exports.marksSymbol(name_string, symbol.function_index)) {
                             flags.exported = true;
                         }
                         try binary_bytes.append(gpa, @backingInt(Object.Symbol.Tag.function));
@@ -2551,33 +2552,43 @@ fn exportedFunctionName(wasm: *const Wasm, func_idx: Wasm.FunctionIndex) ?[]cons
     return null;
 }
 
-fn functionHasObjectExport(wasm: *const Wasm, function_index: Wasm.FunctionIndex) bool {
-    for (wasm.object_function_exports.items) |exp| {
-        if (exp.functionIndex(wasm) == function_index) return true;
-    }
-    return false;
-}
+/// The functions and symbols of the selected entries in `Wasm.object_function_exports`.
+const ObjectExports = struct {
+    functions: std.AutoHashMapUnmanaged(Wasm.FunctionIndex, void) = .empty,
+    symbols: std.AutoHashMapUnmanaged(Symbol, void) = .empty,
 
-fn objectExportMarksSymbol(
-    wasm: *const Wasm,
-    symbol_name: String,
-    function_index: Wasm.FunctionIndex,
-) bool {
-    for (wasm.object_function_exports.items) |exp| {
-        if (exp.symbol_name.unwrap() != symbol_name) continue;
-        if (exp.functionIndex(wasm) == function_index) return true;
-    }
-    return false;
-}
+    const Symbol = struct { name: String, function_index: Wasm.FunctionIndex };
 
-fn validateFunctionExports(wasm: *Wasm) Allocator.Error!void {
+    fn init(gpa: Allocator, wasm: *const Wasm) Allocator.Error!ObjectExports {
+        var result: ObjectExports = .{};
+        errdefer result.deinit(gpa);
+        for (wasm.object_function_exports.items) |exp| {
+            const function_index = exp.functionIndex(wasm) orelse continue;
+            try result.functions.put(gpa, function_index, {});
+            const name = exp.symbol_name.unwrap() orelse continue;
+            try result.symbols.put(gpa, .{ .name = name, .function_index = function_index }, {});
+        }
+        return result;
+    }
+
+    fn deinit(exports: *ObjectExports, gpa: Allocator) void {
+        exports.functions.deinit(gpa);
+        exports.symbols.deinit(gpa);
+    }
+
+    fn marksSymbol(exports: *const ObjectExports, name: String, function_index: Wasm.FunctionIndex) bool {
+        return exports.symbols.contains(.{ .name = name, .function_index = function_index });
+    }
+};
+
+fn validateFunctionExports(wasm: *Wasm, object_exports: *const ObjectExports) Allocator.Error!void {
     const gpa = wasm.base.comp.gpa;
     const diags = &wasm.base.comp.link_diags;
     var exports: std.AutoHashMapUnmanaged(String, Wasm.FunctionIndex) = .empty;
     defer exports.deinit(gpa);
 
     for (wasm.function_exports.keys(), wasm.function_exports.values()) |name, function_index| {
-        if (functionHasObjectExport(wasm, function_index)) continue;
+        if (object_exports.functions.contains(function_index)) continue;
         try exports.put(gpa, name, function_index);
     }
     for (wasm.object_function_exports.items) |exp| {
