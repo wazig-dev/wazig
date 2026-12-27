@@ -7,7 +7,9 @@ This document catalogs the compiler, linker, standard library, and C library (`l
 - **WebAssembly exception flags:** C files compile normally when their module enables `exception_handling` but the file does not use exceptions. In `zig cc` and `zig c++`, `-fwasm-exceptions`, `-mllvm -wasm-enable-eh`, and `-mllvm -wasm-enable-sjlj` enable that target feature automatically.
 - **Waiting for descriptors and waitables together on Preview 3:** `__wasip3_poll_waitables` from `<wasi/poll-waitables.h>` is like `poll`, but also waits for component model waitables, such as an async call in progress.
 - **C++ exceptions on WASI:** with the `exception_handling` CPU feature (for example `-mcpu=generic+exception_handling -fwasm-exceptions`), C++ programs for `wasm32-wasip2` and `wasm32-wasip3` can throw and catch exceptions. libc++ and libc++abi are built with exceptions, libunwind provides the Wasm landing pad and the `__cpp_exception` tag, and C and C++ code uses the standard (exnref) encoding by default; pass `-mllvm -wasm-use-legacy-eh=true` for the legacy one.
+- **`setjmp` and `longjmp` on WASI:** C programs built with `exception_handling` and `-mllvm -wasm-enable-sjlj` now link and run on wasm32 and wasm64.
 - **Linker flags from other WASI toolchains:** `wazig cc` accepts `--table-base`, `--error-limit`, `--component-type <wit>` (as with `wasm-component-ld`), memory sizes of 4 GiB, and `-ldl`, so link commands written for wasi-sdk need fewer changes. `--component-type` can be repeated, and each world is added to the default one.
+- **WASI target names:** `wazig cc` and `wazig c++` accept `wasm32-wasip1`, the WASI SDK's name for `wasm32-wasi`, and names with a vendor, such as `wasm32-unknown-wasip2`.
 - **WIT files with nested packages:** a WIT file can declare more packages inside `package x { ... }` blocks, and worlds can use them.
 - **C++ exceptions with LTO on WASI:** programs can throw and catch with `-flto` and `-flto=thin`, including when a bitcode object is linked without enabling LTO on the final link. Full LTO still fails when C or C++ code accesses thread-local C library state such as `errno` (used by `<iostream>` and `std::stoi`); use thin LTO for those programs.
 - **Files on Preview 2:** C programs could not use a file or directory after reading a directory or getting a file's status: the second call failed or the program trapped. Reading a large directory stopped early, `lseek` with `SEEK_END` failed, and each file operation left a directory handle open in the host. A `wasm32-wasip2` program also exports `cabi_realloc`, so a custom WIT world can import functions that return strings or lists.
@@ -20,6 +22,7 @@ This document catalogs the compiler, linker, standard library, and C library (`l
   - `wazigb build test` works on aarch64. The test runner talks to `build` in the same way as on x86_64.
   - Programs that `wazigb` builds for arm64 macOS work.
 - **Inlining:** the self-hosted x86_64 and aarch64 backends inline small functions in release builds, and on x86_64 also in Debug builds. Pass `-fno-auto-inline`, or set `auto_inline = false` on a `Compile` step, to turn it off. It does not change WebAssembly output.
+- **Incremental builds on macOS:** `zig build --watch -fincremental` works. It uses the self-hosted backend and wazig's Mach-O linker, and reports combinations that it does not support, such as LLVM, instead of crashing.
 - **Self-hosted x86_64 backend:** zorg's code generation improvements and fixes.
 - **WebAssembly:** these compiled incorrectly or crashed the compiler with the self-hosted backend:
   - `@memset` of a 1-byte struct passed by value.
@@ -32,6 +35,7 @@ This document catalogs the compiler, linker, standard library, and C library (`l
   - Imported functions with parameters such as `option<tuple<u8, char>>`, which need no memory. The import was left out.
 - **Float comparisons on x86_64:** the self-hosted backend, which is the default for Debug builds on Linux, compiled some `==` and `!=` comparisons of floats incorrectly. `a == c or b == c` could be true when neither was equal, and `a != c or b != c` could be false when one was different. This also happened in `switch`, and it could make `@floor`, `@ceil`, and `std.math.pow` return wrong results. The compiler could also crash on a float comparison in a function that uses many registers.
 - **Thread-local variables in C and C++ on Preview 3:** threads no longer share them. A build that compiles C or C++ for Preview 3 with `-fno-single-threaded` turns on the `atomics` and `bulk_memory` CPU features and uses wazig's own linker. It fails if you turn one of them off or ask for LLD. Variables that are defined in another file or in a static library now link.
+- **WebAssembly exception tags with `-fno-lld`:** wazig's own linker now links C and C++ exception handling, including tags from objects and static libraries, on wasm32 and wasm64. Code that exhaustively switches on `std.wasm.ExternalKind` or `std.wasm.NameSubsection` must handle their new `.tag` value.
 - **WASI Preview 3 files:** all files have the same device number, and `O_NONBLOCK` is kept.
 - **`fma`, `fmaf`, and `fmal`:** they no longer call themselves forever on targets without an instruction for them, such as WebAssembly.
 - **Optional error sets on x86_64:** the self-hosted backend compared the wrong bytes for `==` and `!=` on types such as `?anyerror`, so the result could be anything, even for `null == null`.
@@ -406,14 +410,16 @@ Fixes HTTPS over HTTP `CONNECT` proxy tunnels and `/etc/resolv.conf` parsing for
 
 ## 8. Port of canassa/zorg
 
-[canassa/zorg](https://github.com/canassa/zorg) is another fork of Zig 0.17.1. Its commits up to [`02c3f8a8fd`](https://github.com/canassa/zorg/commit/02c3f8a8fd) are cherry-picked with `git cherry-pick -x`, keeping their authors, except for its name, release, Nix and Homebrew changes. Start the next sync from that commit.
+[canassa/zorg](https://github.com/canassa/zorg) is another fork of Zig 0.17.1. Its commits up to [`02c3f8a8fd`](https://github.com/canassa/zorg/commit/02c3f8a8fd), plus the changes on `fix/macho-sections` through [`301f33752e`](https://github.com/canassa/zorg/commit/301f33752e), are ported with `git cherry-pick -x`, keeping their authors, except for its name, release, Nix and Homebrew changes. The branch's [`2e0a312b61`](https://github.com/canassa/zorg/commit/2e0a312b61) was already present as wazig's equivalent [`1755e9f632`](https://github.com/wazig-dev/wazig/commit/1755e9f632), so it was not duplicated.
+
+zorg's `stable/17` also starts at [`02c3f8a8fd`](https://github.com/canassa/zorg/commit/02c3f8a8fd), and its [`3b08bbcb1b`](https://github.com/canassa/zorg/commit/3b08bbcb1b) is the same fix as `fix/macho-sections`'s `2e0a312b61` and wazig's `1755e9f632`. The next sync of `stable/17` therefore still starts at `02c3f8a8fd` and skips that equivalent commit.
 
 ### Key Changes
 - **Upstream fixes:** fixes from upstream Zig `master` that zorg picked, to Sema, `std.math.big.int`, `std.Io`, and the self-hosted x86_64 backend. Where wazig had fixed the same bug, the upstream fix is used and wazig's tests are kept.
 - **Self-hosted `aarch64` (`src/codegen/aarch64/`):** zorg's backend replaces wazig's ([§6](#6-self-hosted-x86_64-and-aarch64-backends)). Enum tag names are laid out as in upstream, which it expects. It self-hosts the compiler on aarch64-linux and aarch64-macos.
 - **Inliner (`src/Air/Inline.zig`):** inlines calls at the AIR level for the self-hosted x86_64 and aarch64 backends, with `-f[no-]auto-inline` and `Compile.auto_inline`. It is not used for WebAssembly, which keeps its own MIR inliner.
 - **Self-hosted `x86_64`:** zorg's optimizations and fixes, on top of wazig's.
-- **Linker and incremental compilation:** Mach-O, DWARF, and incremental fixes.
+- **Linker and incremental compilation:** Mach-O, DWARF, and incremental fixes, including reliable repeated Mach-O links and incremental tests on aarch64-macos.
 - **Standard library:** faster `std.mem.eql` and linear searches.
 - **Test runner:** the aarch64 backend uses the full test runner, so `zig build test` works with it (`lib/compiler/test_runner.zig`, `lib/std/Build.zig`).
 - **CI:** `ci-aarch64.yml` runs the behavior tests with the aarch64 backend on arm64 Linux, and builds the behavior tests and `wazigb` for aarch64-macos there too. Pull requests need no macOS runner, which GitHub often cannot provide. The tests run natively on macOS after a push to `main`, or when the workflow is started by hand.

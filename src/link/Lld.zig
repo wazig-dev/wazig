@@ -1776,8 +1776,15 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
     const export_memory = comp.config.export_memory;
     const import_memory = comp.config.import_memory;
     const target = &comp.root_mod.resolved_target.result;
+    const wasi_setjmp_lib = comp.crt_files.get("libc.a");
     const base = &lld.base;
     const wasm = &lld.ofmt.wasm;
+
+    if (wasi_setjmp_lib != null) {
+        assert(comp.config.link_libc);
+        assert(target.isWasiLibC());
+        assert(target.cpu.has(.wasm, .exception_handling));
+    }
 
     const gpa = comp.gpa;
     const io = comp.io;
@@ -1878,6 +1885,14 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
         }
 
         if (comp.config.lto != .none) {
+            if (wasi_setjmp_lib != null) {
+                try argv.appendSlice(&.{
+                    "--undefined=__wasm_setjmp",
+                    "--undefined=__wasm_setjmp_test",
+                    "--undefined=__wasm_longjmp",
+                    "--undefined=__c_longjmp",
+                });
+            }
             switch (comp.root_mod.optimize_mode) {
                 .debug => {},
                 .small => try argv.append("-O2"),
@@ -2083,6 +2098,7 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
                 if (comp.libunwind_static_lib) |lib| try argv.append(try lib.full_object_path.toString(arena));
             }
             if (comp.zigc_static_lib) |zigc| try argv.append(try zigc.full_object_path.toString(arena));
+            if (wasi_setjmp_lib) |lib| try argv.append(try lib.full_object_path.toString(arena));
         }
 
         if (compiler_rt_path) |p| {

@@ -32,6 +32,8 @@ functions: RelativeSlice,
 function_imports: RelativeSlice,
 /// Points into `Wasm.object_global_imports`
 global_imports: RelativeSlice,
+/// Points into `Wasm.object_tag_imports`
+tag_imports: RelativeSlice,
 /// Points into `Wasm.object_table_imports`
 table_imports: RelativeSlice,
 // Points into `Wasm.object_data_imports`
@@ -90,6 +92,12 @@ pub const GlobalImport = struct {
     mutable: bool,
 };
 
+pub const TagImport = struct {
+    module_name: Wasm.String,
+    name: Wasm.String,
+    type_index: ScratchSpace.FuncTypeIndex,
+};
+
 pub const TableImport = struct {
     module_name: Wasm.String,
     name: Wasm.String,
@@ -121,7 +129,7 @@ pub const RelocationType = enum(u8) {
     global_index_leb = 7,
     function_offset_i32 = 8,
     section_offset_i32 = 9,
-    event_index_leb = 10,
+    tag_index_leb = 10,
     memory_addr_rel_sleb = 11,
     table_index_rel_sleb = 12,
     global_index_i32 = 13,
@@ -157,7 +165,7 @@ pub const RelocationType = enum(u8) {
             .memory_addr_sleb,
             .type_index_leb,
             .global_index_leb,
-            .event_index_leb,
+            .tag_index_leb,
             .memory_addr_rel_sleb,
             .table_index_rel_sleb,
             .table_number_leb,
@@ -191,7 +199,7 @@ pub const Symbol = struct {
         data,
         global,
         section,
-        event,
+        tag,
         table,
     };
 
@@ -202,6 +210,8 @@ pub const Symbol = struct {
         data_import: void,
         global: Wasm.ObjectGlobalIndex,
         global_import: ScratchSpace.GlobalImportIndex,
+        tag: Wasm.ObjectTagIndex,
+        tag_import: ScratchSpace.TagImportIndex,
         section: Wasm.ObjectSectionIndex,
         table: Wasm.ObjectTableIndex,
         table_import: ScratchSpace.TableImportIndex,
@@ -213,6 +223,7 @@ pub const ScratchSpace = struct {
     func_type_indexes: std.ArrayList(FuncTypeIndex) = .empty,
     func_imports: std.ArrayList(FunctionImport) = .empty,
     global_imports: std.ArrayList(GlobalImport) = .empty,
+    tag_imports: std.ArrayList(TagImport) = .empty,
     table_imports: std.ArrayList(TableImport) = .empty,
     symbol_table: std.ArrayList(Symbol) = .empty,
     segment_info: std.ArrayList(SegmentInfo) = .empty,
@@ -227,6 +238,7 @@ pub const ScratchSpace = struct {
             table: Wasm.ObjectTableIndex,
             memory: Wasm.ObjectMemory.Index,
             global: Wasm.ObjectGlobalIndex,
+            tag: Wasm.ObjectTagIndex,
         };
     };
 
@@ -245,6 +257,14 @@ pub const ScratchSpace = struct {
 
         fn ptr(index: GlobalImportIndex, ss: *const ScratchSpace) *GlobalImport {
             return &ss.global_imports.items[@backingInt(index)];
+        }
+    };
+
+    const TagImportIndex = enum(u32) {
+        _,
+
+        fn ptr(index: TagImportIndex, ss: *const ScratchSpace) *TagImport {
+            return &ss.tag_imports.items[@backingInt(index)];
         }
     };
 
@@ -272,6 +292,7 @@ pub const ScratchSpace = struct {
         ss.func_type_indexes.deinit(gpa);
         ss.func_imports.deinit(gpa);
         ss.global_imports.deinit(gpa);
+        ss.tag_imports.deinit(gpa);
         ss.table_imports.deinit(gpa);
         ss.symbol_table.deinit(gpa);
         ss.segment_info.deinit(gpa);
@@ -284,6 +305,7 @@ pub const ScratchSpace = struct {
         ss.func_type_indexes.clearRetainingCapacity();
         ss.func_imports.clearRetainingCapacity();
         ss.global_imports.clearRetainingCapacity();
+        ss.tag_imports.clearRetainingCapacity();
         ss.table_imports.clearRetainingCapacity();
         ss.symbol_table.clearRetainingCapacity();
         ss.segment_info.clearRetainingCapacity();
@@ -322,10 +344,12 @@ pub fn parse(
     const tables_start: u32 = @intCast(wasm.object_tables.items.len);
     const memories_start: u32 = @intCast(wasm.object_memories.items.len);
     const globals_start: u32 = @intCast(wasm.object_globals.items.len);
+    const tags_start: u32 = @intCast(wasm.object_tags.items.len);
     const init_funcs_start: u32 = @intCast(wasm.object_init_funcs.items.len);
     const comdats_start: u32 = @intCast(wasm.object_comdats.items.len);
     const function_imports_start: u32 = @intCast(wasm.object_function_imports.entries.len);
     const global_imports_start: u32 = @intCast(wasm.object_global_imports.entries.len);
+    const tag_imports_start: u32 = @intCast(wasm.object_tag_imports.entries.len);
     const table_imports_start: u32 = @intCast(wasm.object_table_imports.entries.len);
     const data_imports_start: u32 = @intCast(wasm.object_data_imports.entries.len);
     const local_section_index_base = wasm.object_total_sections;
@@ -520,6 +544,24 @@ pub fn parse(
                                                 symbol.name = (try wasm.internString(name)).toOptional();
                                             }
                                         },
+                                        .tag => {
+                                            const local_index, pos = try readLeb(u32, bytes, pos);
+                                            if (symbol.flags.undefined) {
+                                                if (local_index >= ss.tag_imports.items.len) return error.MalformedObject;
+                                                const tag_import: ScratchSpace.TagImportIndex = @fromBackingInt(@intCast(local_index));
+                                                symbol.pointee = .{ .tag_import = tag_import };
+                                                if (symbol.flags.explicit_name) {
+                                                    const name, pos = try readName(bytes, pos);
+                                                    symbol.name = (try wasm.internString(name)).toOptional();
+                                                } else {
+                                                    symbol.name = tag_import.ptr(ss).name.toOptional();
+                                                }
+                                            } else {
+                                                symbol.pointee = .{ .tag = @fromBackingInt(try definedIndex(local_index, ss.tag_imports.items.len, tags_start, wasm.object_tags.items.len)) };
+                                                const name, pos = try readName(bytes, pos);
+                                                symbol.name = (try wasm.internString(name)).toOptional();
+                                            }
+                                        },
                                         .table => {
                                             const local_index, pos = try readLeb(u32, bytes, pos);
                                             if (symbol.flags.undefined) {
@@ -538,10 +580,6 @@ pub fn parse(
                                                 const name, pos = try readName(bytes, pos);
                                                 symbol.name = (try wasm.internString(name)).toOptional();
                                             }
-                                        },
-                                        else => {
-                                            log.debug("unrecognized symbol type tag: {x}", .{@backingInt(tag)});
-                                            return error.UnrecognizedSymbolType;
                                         },
                                     }
                                 }
@@ -718,7 +756,23 @@ pub fn parse(
                                     else => return error.MalformedObject,
                                 });
                             },
-                            .event_index_leb => return diags.failParse(path, "unsupported relocation: R_WASM_EVENT_INDEX_LEB", .{}),
+                            .tag_index_leb => {
+                                wasm.object_relocations.appendAssumeCapacity(switch (sym.pointee) {
+                                    .tag => .{
+                                        .tag = .tag_index_leb,
+                                        .offset = offset,
+                                        .pointee = .{ .tag = sym.pointee.tag },
+                                        .addend = undefined,
+                                    },
+                                    .tag_import => .{
+                                        .tag = .tag_import_index_leb,
+                                        .offset = offset,
+                                        .pointee = .{ .symbol_name = sym.name.unwrap().? },
+                                        .addend = undefined,
+                                    },
+                                    else => return error.MalformedObject,
+                                });
+                            },
                         }
                     }
 
@@ -818,6 +872,19 @@ pub fn parse(
                                 .module_name = interned_module_name,
                             });
                         },
+                        .tag => {
+                            const attribute, pos = try readByte(bytes, pos);
+                            if (attribute != 0) return error.MalformedObject;
+                            const type_index, pos = try readLeb(u32, bytes, pos);
+                            if (type_index >= ss.func_types.items.len) return error.MalformedObject;
+                            if (ss.func_types.items[type_index].ptr(wasm).returns.slice(wasm).len != 0)
+                                return error.MalformedObject;
+                            try ss.tag_imports.append(gpa, .{
+                                .module_name = interned_module_name,
+                                .name = interned_name,
+                                .type_index = @fromBackingInt(@intCast(type_index)),
+                            });
+                        },
                         .table => {
                             const ref_type, pos = try readEnum(std.wasm.RefType, bytes, pos);
                             const limits, pos = try readLimits(bytes, pos);
@@ -902,6 +969,23 @@ pub fn parse(
                     };
                 }
             },
+            .tag => {
+                const tags_len, pos = try readCount(bytes, pos, section_end);
+                for (try wasm.object_tags.addManyAsSlice(gpa, tags_len)) |*tag| {
+                    const attribute, pos = try readByte(bytes, pos);
+                    if (attribute != 0) return error.MalformedObject;
+                    const type_index, pos = try readLeb(u32, bytes, pos);
+                    if (type_index >= ss.func_types.items.len) return error.MalformedObject;
+                    if (ss.func_types.items[type_index].ptr(wasm).returns.slice(wasm).len != 0)
+                        return error.MalformedObject;
+                    tag.* = .{
+                        .name = .none,
+                        .flags = .{},
+                        .type_index = ss.func_types.items[type_index],
+                        .object_index = object_index,
+                    };
+                }
+            },
             .@"export" => {
                 const exports_len, pos = try readCount(bytes, pos, section_end);
                 // Read into scratch space, and then later add this data as if
@@ -918,6 +1002,7 @@ pub fn parse(
                             .table => .{ .table = @fromBackingInt(try definedIndex(index, ss.table_imports.items.len, tables_start, wasm.object_tables.items.len)) },
                             .memory => .{ .memory = @fromBackingInt(try definedIndex(index, 0, memories_start, wasm.object_memories.items.len)) },
                             .global => .{ .global = @fromBackingInt(try definedIndex(index, ss.global_imports.items.len, globals_start, wasm.object_globals.items.len)) },
+                            .tag => .{ .tag = @fromBackingInt(try definedIndex(index, ss.tag_imports.items.len, tags_start, wasm.object_tags.items.len)) },
                         },
                     };
                 }
@@ -1207,6 +1292,56 @@ pub fn parse(
                 };
             }
         },
+        .tag_import => |index| {
+            const ptr = index.ptr(ss);
+            const name = symbol.name.unwrap() orelse ptr.name;
+            if (symbol.flags.binding == .local) {
+                diags.addParseError(path, "local symbol '{s}' references import", .{name.slice(wasm)});
+                continue;
+            }
+            const type_index = ptr.type_index.ptr(ss).*;
+            const gop = try wasm.object_tag_imports.getOrPut(gpa, name);
+            if (gop.found_existing) {
+                if (gop.value_ptr.type != type_index) {
+                    var err = try diags.addErrorWithNotes(2);
+                    try err.addMsg("symbol '{s}' mismatching tag signatures", .{name.slice(wasm)});
+                    gop.value_ptr.source_location.addNote(&err, "tag has type {f} here", .{
+                        gop.value_ptr.type.fmt(wasm),
+                    });
+                    source_location.addNote(&err, "tag has type {f} here", .{type_index.fmt(wasm)});
+                    continue;
+                }
+                if (gop.value_ptr.resolution == .unresolved) {
+                    if (gop.value_ptr.module_name != ptr.module_name.toOptional()) {
+                        var err = try diags.addErrorWithNotes(2);
+                        try err.addMsg("symbol '{s}' mismatching module names", .{name.slice(wasm)});
+                        if (gop.value_ptr.module_name.slice(wasm)) |module_name| {
+                            gop.value_ptr.source_location.addNote(&err, "module '{s}' here", .{module_name});
+                        } else {
+                            gop.value_ptr.source_location.addNote(&err, "no module here", .{});
+                        }
+                        source_location.addNote(&err, "module '{s}' here", .{ptr.module_name.slice(wasm)});
+                        continue;
+                    }
+                    if (gop.value_ptr.name != ptr.name) {
+                        var err = try diags.addErrorWithNotes(2);
+                        try err.addMsg("symbol '{s}' mismatching import names", .{name.slice(wasm)});
+                        gop.value_ptr.source_location.addNote(&err, "imported as '{s}' here", .{gop.value_ptr.name.slice(wasm)});
+                        source_location.addNote(&err, "imported as '{s}' here", .{ptr.name.slice(wasm)});
+                        continue;
+                    }
+                }
+            } else {
+                gop.value_ptr.* = .{
+                    .flags = symbol.flags,
+                    .module_name = ptr.module_name.toOptional(),
+                    .name = ptr.name,
+                    .source_location = source_location,
+                    .resolution = .unresolved,
+                    .type = type_index,
+                };
+            }
+        },
         .table_import => |index| {
             const ptr = index.ptr(ss);
             const name = symbol.name.unwrap() orelse ptr.name;
@@ -1383,6 +1518,50 @@ pub fn parse(
                 };
             }
         },
+        .tag => |index| {
+            assert(!symbol.flags.undefined);
+            const ptr = index.ptr(wasm);
+            ptr.name = symbol.name;
+            ptr.flags = symbol.flags;
+            if (symbol.flags.binding == .local) continue;
+            const name = symbol.name.unwrap().?;
+            const gop = try wasm.object_tag_imports.getOrPut(gpa, name);
+            if (gop.found_existing) {
+                if (gop.value_ptr.type != ptr.type_index) {
+                    var err = try diags.addErrorWithNotes(2);
+                    try err.addMsg("symbol '{s}' mismatching tag signatures", .{name.slice(wasm)});
+                    gop.value_ptr.source_location.addNote(&err, "tag has type {f} here", .{
+                        gop.value_ptr.type.fmt(wasm),
+                    });
+                    source_location.addNote(&err, "tag has type {f} here", .{ptr.type_index.fmt(wasm)});
+                    continue;
+                }
+                if (gop.value_ptr.resolution == .unresolved or gop.value_ptr.flags.binding == .weak) {
+                    gop.value_ptr.source_location = source_location;
+                    gop.value_ptr.module_name = host_name;
+                    gop.value_ptr.resolution = .fromObjectTag(index);
+                    gop.value_ptr.flags = symbol.flags;
+                    continue;
+                }
+                if (ptr.flags.binding == .weak) continue;
+                var err = try diags.addErrorWithNotes(2);
+                try err.addMsg("symbol collision: {s}", .{name.slice(wasm)});
+                gop.value_ptr.source_location.addNote(&err, "tag has type {f} here", .{
+                    gop.value_ptr.type.fmt(wasm),
+                });
+                source_location.addNote(&err, "tag has type {f} here", .{ptr.type_index.fmt(wasm)});
+                continue;
+            } else {
+                gop.value_ptr.* = .{
+                    .flags = symbol.flags,
+                    .module_name = .none,
+                    .name = name,
+                    .source_location = source_location,
+                    .resolution = .fromObjectTag(index),
+                    .type = ptr.type_index,
+                };
+            }
+        },
         .table => |i| {
             assert(!symbol.flags.undefined);
             const ptr = i.ptr(wasm);
@@ -1438,7 +1617,7 @@ pub fn parse(
     // that the symbol table can take precedence, overriding the export name.
     for (ss.exports.items) |*exp| {
         switch (exp.pointee) {
-            inline .function, .table, .memory, .global => |index| {
+            inline .function, .table, .memory, .global, .tag => |index| {
                 const ptr = index.ptr(wasm);
                 ptr.name = exp.name.toOptional();
                 ptr.flags.exported = true;
@@ -1493,6 +1672,10 @@ pub fn parse(
         .global_imports = .{
             .off = global_imports_start,
             .len = @intCast(wasm.object_global_imports.entries.len - global_imports_start),
+        },
+        .tag_imports = .{
+            .off = tag_imports_start,
+            .len = @intCast(wasm.object_tag_imports.entries.len - tag_imports_start),
         },
         .table_imports = .{
             .off = table_imports_start,

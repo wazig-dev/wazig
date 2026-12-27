@@ -948,6 +948,67 @@ const CliModule = struct {
     };
 };
 
+fn normalizeClangWasiTarget(
+    allocator: Allocator,
+    target: []const u8,
+) (Allocator.Error || error{UnsupportedWasiThreadsTarget})![]const u8 {
+    const arch_end = mem.indexOfScalar(u8, target, '-') orelse return target;
+    const arch = target[0..arch_end];
+    if (!mem.eql(u8, arch, "wasm32") and !mem.eql(u8, arch, "wasm64")) return target;
+
+    var os_start = arch_end + 1;
+    const has_unknown_vendor = mem.startsWith(u8, target[os_start..], "unknown-");
+    if (has_unknown_vendor) os_start += "unknown-".len;
+
+    const os_end = if (mem.indexOfScalar(u8, target[os_start..], '-')) |relative|
+        os_start + relative
+    else
+        target.len;
+    const os = target[os_start..os_end];
+    const suffix = target[os_end..];
+    const is_wasip1 = mem.eql(u8, os, "wasip1");
+    if (is_wasip1 and mem.eql(u8, suffix, "-threads")) {
+        return error.UnsupportedWasiThreadsTarget;
+    }
+
+    const normalized_os = if (is_wasip1)
+        "wasi"
+    else if (mem.eql(u8, os, "wasi") or mem.eql(u8, os, "wasip2") or mem.eql(u8, os, "wasip3"))
+        os
+    else
+        return target;
+
+    if (!has_unknown_vendor and !is_wasip1) return target;
+    return std.fmt.allocPrint(allocator, "{s}-{s}{s}", .{ arch, normalized_os, suffix });
+}
+
+test "normalize clang WASI target names" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const allocator = arena_state.allocator();
+
+    const cases = [_]struct {
+        target: []const u8,
+        expected: []const u8,
+    }{
+        .{ .target = "wasm32-wasip1", .expected = "wasm32-wasi" },
+        .{ .target = "wasm64-wasip1-musl", .expected = "wasm64-wasi-musl" },
+        .{ .target = "wasm32-unknown-wasi", .expected = "wasm32-wasi" },
+        .{ .target = "wasm64-unknown-wasip1-musl", .expected = "wasm64-wasi-musl" },
+        .{ .target = "wasm32-unknown-wasip2", .expected = "wasm32-wasip2" },
+        .{ .target = "wasm64-unknown-wasip3", .expected = "wasm64-wasip3" },
+        .{ .target = "wasm32-unknown-unknown", .expected = "wasm32-unknown-unknown" },
+        .{ .target = "x86_64-unknown-linux-gnu", .expected = "x86_64-unknown-linux-gnu" },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqualStrings(case.expected, try normalizeClangWasiTarget(allocator, case.target));
+    }
+    try std.testing.expectError(
+        error.UnsupportedWasiThreadsTarget,
+        normalizeClangWasiTarget(allocator, "wasm32-wasip1-threads"),
+    );
+}
+
 fn buildOutputType(
     gpa: Allocator,
     arena: Allocator,
@@ -3304,6 +3365,16 @@ fn buildOutputType(
                 // There could be other reasons to punt to clang, for example, --help.
                 return process.exit(try clangMain(arena, all_args));
             }
+
+            if (target_arch_os_abi) |target| {
+                target_arch_os_abi = normalizeClangWasiTarget(arena, target) catch |err| switch (err) {
+                    error.UnsupportedWasiThreadsTarget => fatal(
+                        "unsupported target {q}: threads on WASI Preview 1 are not supported",
+                        .{target},
+                    ),
+                    error.OutOfMemory => |e| return e,
+                };
+            }
         },
     }
 
@@ -4506,6 +4577,9 @@ fn createModule(
             error.DllExportFnsRequiresWindows => fatal("only Windows OS targets support DLLs", .{}),
             error.NewLinkerIncompatibleWithLld => fatal("using the new linker is incompatible with using lld", .{}),
             error.NewLinkerIncompatibleObjectFormat => fatal("no new linker available for '{t}' files", .{target.ofmt}),
+            error.NewLinkerIncompatibleWithSelfHostedBackend => fatal("the new linker for '{t}' files does not support self-hosted backends yet", .{target.ofmt}),
+            error.IncrementalMachOWithLlvm => fatal("incremental compilation for macho targets does not support the LLVM backend", .{}),
+            error.IncrementalAarch64MachODynamicLibrary => fatal("incremental compilation for aarch64 Mach-O dynamic libraries is not supported", .{}),
         };
     }
 

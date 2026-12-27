@@ -30,6 +30,9 @@
         .wasm_cxx_exceptions = .{
             .path = "wasm_cxx_exceptions",
         },
+        .wasm_linker_tags = .{
+            .path = "wasm_linker_tags",
+        },
         .global_linkage = .{
             .path = "global_linkage",
         },

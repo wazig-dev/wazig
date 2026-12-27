@@ -76,29 +76,39 @@ pub fn build(b: *std.Build) void {
             .cpu_features_add = std.Target.wasm.featureSet(&.{.exception_handling}),
         });
         for ([_]std.zig.LtoMode{ .none, .full, .thin }) |lto| {
-            const exe = b.addExecutable(.{
-                .name = b.fmt("eh-{t}-{t}", .{ os_tag, lto }),
-                .root_module = b.createModule(.{
-                    .target = target,
-                    .optimize = optimize,
-                    .link_libc = true,
-                    .link_libcpp = true,
-                }),
-            });
+            const exe = addExecutable(b, target, optimize, b.fmt("eh-{t}-{t}", .{ os_tag, lto }));
             exe.lto = lto;
-            exe.root_module.addCSourceFile(.{ .file = b.path("main.cpp"), .flags = &.{"-fwasm-exceptions"} });
             link_step.dependOn(&exe.step);
             addRun(b, run_step, exe, os_tag, "caught: boom\nrethrown: 42\n");
         }
 
+        const no_lld = addExecutable(b, target, optimize, b.fmt("eh-{t}-no-lld", .{os_tag}));
+        no_lld.use_lld = false;
+        link_step.dependOn(&no_lld.step);
+        addRun(b, run_step, no_lld, os_tag, "caught: boom\nrethrown: 42\n");
+
+        const archive = b.addLibrary(.{
+            .linkage = .static,
+            .name = b.fmt("eh-archive-{t}", .{os_tag}),
+            .root_module = createModule(b, target, optimize),
+            .use_lld = false,
+        });
+        archive.root_module.addCSourceFile(.{ .file = b.path("archive_exceptions.cpp"), .flags = &.{"-fwasm-exceptions"} });
+
+        const archive_exe = b.addExecutable(.{
+            .name = b.fmt("eh-{t}-archive-no-lld", .{os_tag}),
+            .root_module = createModule(b, target, optimize),
+            .use_lld = false,
+        });
+        archive_exe.root_module.addCSourceFile(.{ .file = b.path("main.cpp"), .flags = &.{"-fwasm-exceptions"} });
+        archive_exe.root_module.export_symbol_names = &.{"__cpp_exception"};
+        archive_exe.root_module.linkLibrary(archive);
+        link_step.dependOn(&archive_exe.step);
+        addRun(b, run_step, archive_exe, os_tag, "caught: boom\nrethrown: 42\n");
+
         const bitcode = b.addObject(.{
             .name = b.fmt("eh-bitcode-{t}", .{os_tag}),
-            .root_module = b.createModule(.{
-                .target = target,
-                .optimize = optimize,
-                .link_libc = true,
-                .link_libcpp = true,
-            }),
+            .root_module = createModule(b, target, optimize),
         });
         bitcode.lto = .full;
         bitcode.root_module.addCSourceFile(.{
@@ -108,12 +118,7 @@ pub fn build(b: *std.Build) void {
 
         const bitcode_exe = b.addExecutable(.{
             .name = b.fmt("eh-bitcode-link-{t}", .{os_tag}),
-            .root_module = b.createModule(.{
-                .target = target,
-                .optimize = optimize,
-                .link_libc = true,
-                .link_libcpp = true,
-            }),
+            .root_module = createModule(b, target, optimize),
         });
         bitcode_exe.root_module.addCSourceFile(.{
             .file = b.path("bitcode_main.cpp"),
@@ -143,6 +148,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     auto_feature.addFileArg(b.path("main.cpp"));
+    auto_feature.addFileArg(b.path("archive_exceptions.cpp"));
     auto_feature.addArg("-o");
     const auto_feature_wasm = auto_feature.addOutputFileArg("auto-feature.wasm");
     const run_auto_feature = b.addSystemCommand(&.{ "wasmtime", "run" });
@@ -344,19 +350,7 @@ pub fn build(b: *std.Build) void {
     ordinary_archive.lto = .full;
     ordinary_archive.root_module.addCSourceFile(.{ .file = b.path("ordinary_archive.cpp") });
 
-    const unused_archive = b.addExecutable(.{
-        .name = "unused-ordinary-exceptions-archive",
-        .root_module = b.createModule(.{
-            .target = target_with_exceptions,
-            .optimize = optimize,
-            .link_libc = true,
-            .link_libcpp = true,
-        }),
-    });
-    unused_archive.root_module.addCSourceFile(.{
-        .file = b.path("main.cpp"),
-        .flags = &.{"-fwasm-exceptions"},
-    });
+    const unused_archive = addExecutable(b, target_with_exceptions, optimize, "unused-ordinary-exceptions-archive");
     unused_archive.root_module.linkLibrary(ordinary_archive);
     link_step.dependOn(&unused_archive.step);
     addRun(b, run_step, unused_archive, .wasip2, "caught: boom\nrethrown: 42\n");
@@ -406,6 +400,34 @@ fn expectAssemblyMatch(
     grep.addFileArg(assembly);
     if (!should_match) grep.expectExitCode(1);
     run_step.dependOn(&grep.step);
+}
+
+fn addExecutable(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    name: []const u8,
+) *std.Build.Step.Compile {
+    const exe = b.addExecutable(.{
+        .name = name,
+        .root_module = createModule(b, target, optimize),
+    });
+    exe.root_module.addCSourceFile(.{ .file = b.path("main.cpp"), .flags = &.{"-fwasm-exceptions"} });
+    exe.root_module.addCSourceFile(.{ .file = b.path("archive_exceptions.cpp"), .flags = &.{"-fwasm-exceptions"} });
+    return exe;
+}
+
+fn createModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Module {
+    return b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .link_libcpp = true,
+    });
 }
 
 fn addRun(
