@@ -15,6 +15,7 @@
 #endif
 #endif
 
+#include <exception>
 #include <stdlib.h>
 
 namespace __cxxabiv1 {
@@ -76,11 +77,20 @@ namespace {
   std::__libcpp_tls_key dtors_key;
 
   void run_dtors(void*) {
+#if defined(__wasm__) && defined(__cpp_exceptions)
+    // wazig: as in __thread_proxy of libc++, nothing else would call std::terminate.
+    try {
+#endif
     while (auto head = dtors) {
       dtors = head->next;
       head->dtor(head->obj);
       ::free(head);
     }
+#if defined(__wasm__) && defined(__cpp_exceptions)
+    } catch (...) {
+      std::terminate();
+    }
+#endif
 
     dtors_alive = false;
   }
@@ -124,12 +134,14 @@ extern "C" {
       // one-time initialization and __cxa_atexit() for destruction)
       static DtorsManager manager;
 
+#if !defined(_LIBCXXABI_WASI_SHARED_THREAD_LOCALS)
       if (!dtors_alive) {
         if (std::__libcpp_tls_set(dtors_key, &dtors_key) != 0) {
           return -1;
         }
         dtors_alive = true;
       }
+#endif
 
       auto head = static_cast<DtorList*>(::malloc(sizeof(DtorList)));
       if (!head) {

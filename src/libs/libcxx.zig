@@ -400,8 +400,13 @@ pub fn buildLibCxxAbi(comp: *Compilation, prog_node: std.Progress.Node) BuildErr
         try cflags.append("-DNDEBUG");
         try cflags.append("-D_LIBCPP_BUILDING_LIBRARY");
         try cflags.append("-D_LIBCXXABI_BUILDING_LIBRARY");
-        if (!comp.config.any_non_single_threaded and !target.isWasiLibC()) {
-            try cflags.append("-D_LIBCXXABI_HAS_NO_THREADS");
+        if (!comp.config.any_non_single_threaded) {
+            // A single-threaded WASI program can still start threads, which then share all thread-local
+            // variables. Their destructors must not run before the program exits.
+            try cflags.append(if (target.isWasiLibC())
+                "-D_LIBCXXABI_WASI_SHARED_THREAD_LOCALS"
+            else
+                "-D_LIBCXXABI_HAS_NO_THREADS");
         }
         if (target.abi.isGnu()) {
             if (target.os.tag != .linux or !(target.os.versionRange().gnuLibCVersion().?.order(.{ .major = 2, .minor = 18, .patch = 0 }) == .lt))
