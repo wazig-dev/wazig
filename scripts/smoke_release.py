@@ -605,19 +605,11 @@ class Smoke:
             "#include <limits.h>\nint value(int n) { return n + INT_MAX; }\n",
             encoding="utf-8",
         )
-        self.expect(
-            self.run(
-                [
-                    str(clang),
-                    "--target=wasm32-unknown-wasip2",
-                    "-fsanitize=undefined",
-                    "-###",
-                    "-c",
-                    "sdk-undefined.c",
-                ]
-            ),
-            "-fsanitize=",
-        )
+        for flags, sanitized in (([], False), (["-fsanitize=undefined"], True)):
+            self.run([str(clang), *flags, "-c", "sdk-undefined.c", "-o", "sdk-undefined.o"])
+            found = b"__ubsan_handle_add_overflow" in (self.work / "sdk-undefined.o").read_bytes()
+            if found != sanitized:
+                raise RuntimeError(f"Undefined behavior checks with {flags}: {found}, expected {sanitized}")
         (self.work / "sdk-main.c").write_text(
             '#include <stdio.h>\nint sdk_value(void);\nint main(void) { printf("sdk c=%d\\n", sdk_value()); }\n',
             encoding="utf-8",
