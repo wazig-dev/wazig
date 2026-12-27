@@ -115,6 +115,18 @@ done
 
 On macOS (`aarch64-macos` / `x86_64-macos`) or Windows (`x86_64-windows` with `-Dtarget=x86_64-windows-msvc`, or `aarch64-windows` with `-Dtarget=aarch64-windows-msvc`), invoke `$HOST_ZIG` directly with `ZIG_LIB_DIR="$PWD/lib"`, `--search-prefix "$LLVM_PREFIX"`, `-Dflat`, `-Denable-llvm=true`, `-Dstatic-llvm`, `-Duse-zig-libcxx`, `-Doptimize=ReleaseSafe`, `-Dstrip`, `-Dno-langref`, and package with `python3 scripts/package_native_bundle.py --flavor wazig --target <target> ...`.
 
+## Updating the WASI Headers
+
+`lib/libc/include` has three folders for WASI, which are searched in this order:
+
+- `wazig-wasi`: wazig's own headers. Most of them extend the header of wasi-libc with `#include_next`.
+- `generic-wasi`: the headers of wasi-libc, unmodified. Now from commit `2e6fb9d8ee0c`, as in WASI SDK 34.
+- `generic-wasip2`: `netdb.h`, which wasi-libc does not have for Preview 1.
+
+To update them, replace `generic-wasi` with `share/wasi-sysroot/include/wasm32-wasip2` of a WASI SDK, and move `netdb.h` from there to `generic-wasip2`. Leave out the folders `c++`, `eh`, and `noeh`, and from `wasi` the files `__generated_wasip*.h`, `api.h`, `version.h`, `wasip2.h`, and `wasip3.h`: wazig has its own, or does not have what they declare.
+
+Then run `wazig build run -fwasmtime` in `test/standalone/wasi_libc`. It compiles every header, and fails for functions that the headers declare but wazig does not define, except for the known ones in `headers.zig`.
+
 ## Building from Source (CMake)
 
 Ensure you have the required dependencies:

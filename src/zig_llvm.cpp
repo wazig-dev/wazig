@@ -550,10 +550,11 @@ static_assert((object::Archive::Kind)ZigLLVMArchiveKind_AIXBIG == object::Archiv
 #ifdef __wasi__
 #include <errno.h>
 #include <limits.h>
-#include <sys/auxv.h>
 
 extern "C" unsigned long getauxval(unsigned long item) {
-    if (item == AT_PAGESZ) return PAGESIZE;
+    // WASI has no <sys/auxv.h>.
+    const unsigned long at_pagesz = 6;
+    if (item == at_pagesz) return PAGESIZE;
     errno = ENOENT;
     return 0;
 }

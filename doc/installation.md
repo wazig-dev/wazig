@@ -75,6 +75,8 @@ The layout supports C and C++ compilation, static archives, CMake, response file
 
 Its compiler launchers keep the WASI SDK default of compiling C++ with `-fexceptions`; explicit options such as `-fno-exceptions` and `-fwasm-exceptions` still win.
 
+Programs find the same headers as with WASI SDK 34, except for `wasi/wasip3.h` and the generated bindings of the WASI interfaces. wazig does not define all of the functions that the headers declare: for example, sockets do not link for Preview 2 yet.
+
 It includes target-prefixed compiler names such as `wasm32-wasip2-clang` and `wasm32-wasip2-clang++`, which tools including Rust's `cc` crate look for.
 
 ## `wazigb`

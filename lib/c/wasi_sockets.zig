@@ -16,7 +16,7 @@ const c_free = @extern(*const fn (?*anyopaque) callconv(.c) void, .{ .name = "fr
 const c_inet_pton = @extern(*const fn (c_int, [*:0]const u8, *anyopaque) callconv(.c) c_int, .{ .name = "inet_pton" });
 const c_inet_ntop = @extern(*const fn (c_int, *const anyopaque, [*]u8, u32) callconv(.c) ?[*:0]const u8, .{ .name = "inet_ntop" });
 
-// WASI libc constants (lib/libc/include/wasm-wasi-musl/__header_sys_socket.h & __header_netinet_in.h)
+// WASI libc constants (lib/libc/include/generic-wasi/__header_sys_socket.h & __header_netinet_in.h)
 const AF_UNSPEC: c_int = 0;
 const AF_INET: c_int = 1;
 const AF_INET6: c_int = 2;
@@ -71,7 +71,7 @@ const MSG_EOR: c_int = 0x0080;
 const MSG_WAITALL: c_int = 0x0100;
 const MSG_NOSIGNAL: c_int = 0x4000;
 
-// netdb.h constants (lib/libc/include/generic-musl/netdb.h)
+// netdb.h constants (lib/libc/include/generic-wasip2/netdb.h)
 const AI_PASSIVE: c_int = 0x01;
 const AI_CANONNAME: c_int = 0x02;
 const AI_NUMERICHOST: c_int = 0x04;

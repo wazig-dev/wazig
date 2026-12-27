@@ -287,10 +287,6 @@ fn addCCArgs(
     args: *std.array_list.Managed([]const u8),
     options: CCOptions,
 ) error{OutOfMemory}!void {
-    const target = comp.getTarget();
-    const arch_name = std.zig.target.muslArchNameHeaders(target.cpu.arch);
-    const os_name = if (target.isWasiLibC()) "wasi" else @tagName(target.os.tag);
-    const triple = try std.fmt.allocPrint(arena, "{s}-{s}-musl", .{ arch_name, os_name });
     const o_arg = if (options.want_O3) "-O3" else "-Os";
 
     try args.appendSlice(&[_][]const u8{
@@ -312,13 +308,12 @@ fn addCCArgs(
             "src",
         }),
 
-        "-isystem",
-        try comp.dirs.zig_lib.join(arena, &.{ "libc", "include", triple }),
-        "-isystem",
-        try comp.dirs.zig_lib.join(arena, &.{ "libc", "include", "generic-musl" }),
-
         "-DBULK_MEMORY_THRESHOLD=32",
     });
+
+    for (comp.libc_include_dir_list) |include_dir| {
+        try args.appendSlice(&.{ "-isystem", include_dir });
+    }
 
     if (options.no_strict_aliasing) {
         try args.appendSlice(&[_][]const u8{"-fno-strict-aliasing"});
