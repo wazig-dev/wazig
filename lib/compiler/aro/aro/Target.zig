@@ -598,6 +598,39 @@ pub fn defaultAlignment(target: *const Target) u29 {
         else => return 16,
     }
 }
+
+/// Value of `__BIGGEST_ALIGNMENT__` in bytes. Matches Clang, where it differs from
+/// `defaultAlignment` for some targets.
+pub fn biggestAlignment(target: *const Target) u29 {
+    return switch (target.cpu.arch) {
+        .avr => 1,
+        .msp430 => 2,
+        .arc, .arceb, .csky, .xcore, .xtensa, .xtensaeb => 4,
+        .x86 => if (target.abi.isAndroid()) 4 else 16,
+        .aarch64 => if (target.os.tag.isDarwin()) 8 else 16,
+        .arm, .armeb, .thumb, .thumbeb => if (target.os.tag.isDarwin()) 4 else 8,
+        .aarch64_be,
+        .loongarch32,
+        .loongarch64,
+        .mips64,
+        .mips64el,
+        .powerpc,
+        .powerpcle,
+        .powerpc64,
+        .powerpc64le,
+        .riscv32,
+        .riscv32be,
+        .riscv64,
+        .riscv64be,
+        .sparc64,
+        .wasm32,
+        .wasm64,
+        .x86_64,
+        => 16,
+        else => 8,
+    };
+}
+
 pub fn systemCompiler(target: *const Target) LangOpts.Compiler {
     // Android is linux but not gcc, so these checks go first
     // the rest for documentation as fn returns .clang
@@ -1640,6 +1673,31 @@ test "alignment functions - smoke test" {
     try std.testing.expect(defaultAlignment(&x86_64_target) == 16);
     try std.testing.expect(!packAllEnums(&x86_64_target));
     try std.testing.expect(systemCompiler(&x86_64_target) == .gcc);
+}
+
+test biggestAlignment {
+    const cases = [_]struct { []const u8, u29 }{
+        .{ "wasm32-wasi", 16 },
+        .{ "wasm64-wasi", 16 },
+        .{ "x86-linux-musl", 16 },
+        .{ "x86_64-linux-musl", 16 },
+        .{ "x86_64-windows-gnu", 16 },
+        .{ "aarch64-linux-musl", 16 },
+        .{ "riscv32-linux-musl", 16 },
+        .{ "riscv64-linux-musl", 16 },
+        .{ "arm-linux-musleabihf", 8 },
+        // These differ from `defaultAlignment`.
+        .{ "arm-linux-androideabi", 8 },
+        .{ "arm-ios", 4 },
+        .{ "aarch64-macos", 8 },
+        .{ "x86-linux-android", 4 },
+    };
+    for (cases) |case| {
+        const triple, const expected = case;
+        const query = try std.Target.Query.parse(.{ .arch_os_abi = triple });
+        const target: Target = .fromZigTarget(try std.zig.system.resolveTargetQuery(std.testing.io, query));
+        try std.testing.expectEqual(expected, target.biggestAlignment());
+    }
 }
 
 test "target size/align tests" {

@@ -715,7 +715,7 @@ fn addAlignmentToTypeMap(wip: *Wip, opt_alignment: ?u32) !void {
         else => return,
     }
     const alignment = opt_alignment orelse comp.target.defaultAlignment();
-    const gop = try comp.type_store.requested_aligns.getOrPut(comp.gpa, qt);
+    const gop = try comp.type_store.requested_aligns.getOrPut(comp.gpa, qt.unqualified());
     if (gop.found_existing) {
         gop.value_ptr.* = @max(gop.value_ptr.*, alignment);
     } else {

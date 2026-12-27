@@ -187,6 +187,30 @@ extern "C" int cxx_sum(int x) {
 #endif
 }
 """
+# These WASI headers need support from the C parser for `wint_t` and `__BIGGEST_ALIGNMENT__`.
+TRANSLATE_H = """\
+#include <wchar.h>
+#include <sys/socket.h>
+typedef unsigned int unaligned_u32 __attribute__((aligned(1)));
+struct packet { char tag; unaligned_u32 value; char payload[3]; };
+static inline unsigned int packet_value(const struct packet *p) {
+    return __builtin_rotateleft32(p->value, 8);
+}
+static inline int packet_compare(const struct packet *p, const char *other) {
+    return __builtin_memcmp(p->payload, other, sizeof(p->payload));
+}
+"""
+TRANSLATE_ZIG = """\
+const std = @import("std");
+const c = @import("c");
+pub fn main() void {
+    const p: c.struct_packet = .{ .tag = 1, .value = 0x12345678, .payload = "abc".* };
+    if (c.packet_compare(&p, "abc") != 0) @panic("wrong payload");
+    std.debug.print("size={d} align={d} value={x}\\n", .{
+        @sizeOf(c.struct_packet), @alignOf(c.struct_sockaddr), c.packet_value(&p),
+    });
+}
+"""
 P3_TLS_DEFS_C = """\
 #include <stdint.h>
 _Thread_local int tls_initialized = 3;
@@ -385,6 +409,20 @@ class Smoke:
                     [*self.compiler, "build-exe", *sources, "-target", target, "-OReleaseSafe", "-femit-bin=default.wasm"]
                 )
                 self.run_wasm(wasmtime, target, "default.wasm", expected)
+
+    def translate_c(self, wasmtime: str | None) -> None:
+        (self.work / "translate.h").write_text(TRANSLATE_H, encoding="utf-8")
+        (self.work / "translate.zig").write_text(TRANSLATE_ZIG, encoding="utf-8")
+        for target in WASI_TARGETS:
+            cmd = [*self.compiler, "translate-c", "translate.h", "-lc", "-target", target]
+            log.info("$ %s > c.zig", " ".join(cmd))
+            with (self.work / "c.zig").open("wb") as output:
+                subprocess.run(cmd, cwd=self.work, env=self.env, stdout=output, check=True)
+            self.run(
+                [*self.compiler, "build-exe", "-target", target, "-fno-llvm", "-fno-lld", "-femit-bin=translate.wasm"]
+                + ["--dep", "c", "-Mroot=translate.zig", "-Mc=c.zig"]
+            )
+            self.run_wasm(wasmtime, target, "translate.wasm", "size=8 align=16 value=34567812")
 
     def cc_wasi_target_names(self) -> None:
         (self.work / "target.c").write_text("int value;\n", encoding="utf-8")
@@ -1016,6 +1054,7 @@ def main(argv: list[str] | None = None) -> None:
             if sys.platform == "linux":
                 smoke.static_libc()
         smoke.wasi(wasmtime)
+        smoke.translate_c(wasmtime)
         smoke.component(wasmtime)
     log.info("%s passed (Wasm execution: %s)", archive.name, wasmtime or "skipped, no wasmtime")
 
