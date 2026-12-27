@@ -803,19 +803,15 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     if (diags.hasErrors()) return error.AlreadyReported;
 
     if (is_obj) {
+        var primary_names: std.StringHashMapUnmanaged(void) = .empty;
+        defer primary_names.deinit(gpa);
+        for (wasm.functions.keys()) |resolution| {
+            if (resolution.name(wasm)) |name| try primary_names.put(gpa, name, {});
+        }
         for (wasm.object_function_imports.keys(), wasm.object_function_imports.values()) |name, import| {
             if (import.resolution == .unresolved or import.resolution.unpack(wasm) != .object_function) continue;
             const function_index = Wasm.FunctionIndex.fromResolution(wasm, import.resolution) orelse continue;
-            var is_primary = false;
-            for (wasm.functions.keys()) |resolution| {
-                if (resolution.name(wasm)) |primary_name| {
-                    if (std.mem.eql(u8, primary_name, name.slice(wasm))) {
-                        is_primary = true;
-                        break;
-                    }
-                }
-            }
-            if (is_primary) continue;
+            if (primary_names.contains(name.slice(wasm))) continue;
             try f.function_export_symbols.put(gpa, name, .{
                 .function_index = function_index,
                 .flags = import.flags,

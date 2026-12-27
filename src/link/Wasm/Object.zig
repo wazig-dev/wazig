@@ -1870,6 +1870,7 @@ fn mergeUndefinedSymbolFlags(
     }
     if (!new.visibility_hidden) existing.visibility_hidden = false;
     if (new.no_strip) existing.no_strip = true;
+    if (new.explicit_name) existing.explicit_name = true;
 }
 
 fn readByte(bytes: []const u8, pos: usize) ReadError!struct { u8, usize } {

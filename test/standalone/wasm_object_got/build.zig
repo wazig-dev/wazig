@@ -138,6 +138,8 @@ pub fn build(b: *std.Build) void {
         "mixed-import.wasm",
     );
     const check_import = checkFunctionImport(b, imported);
+    const explicit_import = compileObject(b, b.path("explicit_import.c"), "explicit-import.o");
+    const check_explicit_import = checkFunctionImport(b, linkExplicitImport(b, optimize, explicit_import));
     const zig_weak_export = linkWeakZigExport(b, optimize, zig_weak_refs, false);
     const zig_weak_export_incremental = linkWeakZigExport(b, optimize, zig_weak_refs, true);
     const run_zig_weak_export = b.addSystemCommand(&.{ "wasmtime", "run" });
@@ -203,6 +205,7 @@ pub fn build(b: *std.Build) void {
     link_step.dependOn(&weak_then_strong_error.step);
     link_step.dependOn(&strong_then_weak_error.step);
     link_step.dependOn(&check_import.step);
+    link_step.dependOn(&check_explicit_import.step);
     link_step.dependOn(&zig_strong_missing.step);
     link_step.dependOn(&check_zig_strong_import.step);
     link_step.dependOn(&check_zig_strong_function.step);
@@ -397,6 +400,25 @@ fn linkMixedUndefinedImport(
     command.addFileArg(first);
     command.addFileArg(second);
     return command.addPrefixedOutputFileArg("-femit-bin=", name);
+}
+
+fn linkExplicitImport(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    object: std.Build.LazyPath,
+) std.Build.LazyPath {
+    const command = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build-exe",
+        "-target",
+        "wasm32-freestanding",
+        b.fmt("-O{s}", .{@tagName(optimize)}),
+        "-fno-lld",
+        "-fno-entry",
+        "--export=use_import",
+    });
+    command.addFileArg(object);
+    return command.addPrefixedOutputFileArg("-femit-bin=", "explicit-import.wasm");
 }
 
 fn checkFunctionImport(b: *std.Build, output: std.Build.LazyPath) *std.Build.Step.Run {

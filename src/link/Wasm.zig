@@ -3233,6 +3233,8 @@ pub const FunctionImportId = enum(u32) {
             .object_function_import => |i| {
                 const import = i.value(wasm);
                 if (import.flags.binding == .weak) return true;
+                // An explicit import name means that the host provides the function.
+                if (import.flags.explicit_name) return true;
                 const module_name = import.module_name.unwrap() orelse return false;
                 return module_name != wasm.preloaded_strings.env;
             },
