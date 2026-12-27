@@ -148,6 +148,8 @@ fn newAtom(self: *ZigObject, allocator: Allocator, name: MachO.String, macho_fil
     self.atoms_indexes.appendAssumeCapacity(index);
     const atom = self.getAtom(index).?;
     atom.name = name;
+    // Until it gets its contents: code which names a nav can be followed by an error in that nav.
+    atom.setAlive(false);
 
     const relocs_index = @as(u32, @intCast(self.relocs.items.len));
     self.relocs.addOneAssumeCapacity().* = .empty;
@@ -360,6 +362,58 @@ pub fn claimUnresolved(self: *ZigObject, macho_file: *MachO) void {
     }
 }
 
+/// After an incremental update, code and data which is not part of the program any more is still in the
+/// output. It does not require definitions of the symbols which it uses.
+pub fn removeUnusedUndefs(self: *ZigObject, macho_file: *MachO) !void {
+    const zcu = macho_file.base.comp.zcu.?;
+    if (zcu.generation == 0) return;
+    const gpa = zcu.gpa;
+    const ip = &zcu.intern_pool;
+
+    // Go from everything reachable to what it refers to, for example constants.
+    var used: std.array_hash_map.Auto(Atom.Index, void) = .empty;
+    defer used.deinit(gpa);
+    for (self.navs.keys(), self.navs.values()) |nav_index, metadata| {
+        const atom_index = self.symbols.items[metadata.symbol_index].atom_ref.index;
+        const resolved = ip.getNav(nav_index).resolved orelse continue;
+        if (resolved.value == .none) continue;
+        if (switch (ip.indexToKey(resolved.value)) {
+            .@"extern" => false, // the atom is from before
+            .func => try zcu.isReachable(.wrap(.{ .func = ip.unwrapCoercedFunc(resolved.value) })),
+            else => try zcu.isReachable(.wrap(.{ .nav_val = nav_index })),
+        }) try used.put(gpa, atom_index, {});
+    }
+    var i: usize = 0;
+    while (i < used.count()) : (i += 1) {
+        const atom = self.getAtom(used.keys()[i]) orelse continue;
+        for (atom.getRelocs(macho_file)) |rel| {
+            if (rel.tag != .@"extern") continue;
+            const ref = self.symbols.items[rel.target].atom_ref;
+            if (ref.file == self.index) try used.put(gpa, ref.index, {});
+        }
+    }
+
+    var undef_i: usize = macho_file.undefs.count();
+    while (undef_i > 0) {
+        undef_i -= 1;
+        switch (macho_file.undefs.values()[undef_i]) {
+            .refs => |*refs| {
+                var len: usize = 0;
+                for (refs.items) |ref| {
+                    if (ref.file == self.index and !used.contains(ref.index)) continue;
+                    refs.items[len] = ref;
+                    len += 1;
+                }
+                refs.shrinkRetainingCapacity(len);
+                if (len > 0) continue;
+                refs.deinit(gpa);
+                macho_file.undefs.swapRemoveAt(undef_i);
+            },
+            else => {},
+        }
+    }
+}
+
 pub fn scanRelocs(self: *ZigObject, macho_file: *MachO) !void {
     for (self.getAtoms()) |atom_index| {
         const atom = self.getAtom(atom_index) orelse continue;
@@ -501,6 +555,7 @@ pub fn calcSymtabSize(self: *ZigObject, macho_file: *MachO) void {
     defer tracy.end();
 
     for (self.symbols.items, 0..) |*sym, i| {
+        sym.flags.output_symtab = false;
         const ref = self.getSymbolRef(@intCast(i), macho_file);
         const file = ref.getFile(macho_file) orelse continue;
         if (file.getIndex() != self.index) continue;
@@ -784,57 +839,12 @@ pub fn updateFunc(
     const code = aw.written();
 
     const sect_index = try self.getNavOutputSection(macho_file, zcu, func.owner_nav, code, true);
-    const old_rva, const old_alignment = blk: {
-        const atom = self.symbols.items[sym_index].getAtom(macho_file).?;
-        break :blk .{ atom.value, atom.alignment };
-    };
     try self.updateNavCode(macho_file, pt, func.owner_nav, sym_index, sect_index, code);
-    const new_rva, const new_alignment = blk: {
-        const atom = self.symbols.items[sym_index].getAtom(macho_file).?;
-        break :blk .{ atom.value, atom.alignment };
-    };
-
     if (debug_wip_nav) |*wip_nav| self.dwarf.?.finishWipNavFunc(pt, func.owner_nav, code.len, wip_nav) catch |err|
         return macho_file.base.cgFail(func.owner_nav, "falied to finish dwarf function: {s}", .{@errorName(err)});
 
     // Exports will be updated by `Zcu.processExports` after the update.
-    if (old_rva != new_rva and old_rva > 0) {
-        // If we had to reallocate the function, we re-use the existing slot for a trampoline.
-        // In the rare case that the function has been further overaligned we skip creating a
-        // trampoline and update all symbols referring this function.
-        if (old_alignment.order(new_alignment) == .lt) {
-            @panic("TODO update all symbols referring this function");
-        }
-
-        // Create a trampoline to the new location at `old_rva`.
-        if (!self.symbols.items[sym_index].flags.trampoline) {
-            const name = try std.fmt.allocPrint(gpa, "{s}$trampoline", .{
-                self.symbols.items[sym_index].getName(macho_file),
-            });
-            defer gpa.free(name);
-            const name_off = try self.addString(gpa, name);
-            const tr_size = trampolineSize(macho_file.getTarget().cpu.arch);
-            const tr_sym_index = try self.newSymbolWithAtom(gpa, name_off, macho_file);
-            const tr_sym = &self.symbols.items[tr_sym_index];
-            tr_sym.out_n_sect = macho_file.zig_text_sect_index.?;
-            const tr_nlist = &self.symtab.items(.nlist)[tr_sym.nlist_idx];
-            tr_nlist.n_sect = macho_file.zig_text_sect_index.? + 1;
-            const tr_atom = tr_sym.getAtom(macho_file).?;
-            tr_atom.value = old_rva;
-            tr_atom.setAlive(true);
-            tr_atom.alignment = old_alignment;
-            tr_atom.out_n_sect = macho_file.zig_text_sect_index.?;
-            tr_atom.size = tr_size;
-            self.symtab.items(.size)[tr_sym.nlist_idx] = tr_size;
-            const target_sym = &self.symbols.items[sym_index];
-            target_sym.addExtra(.{ .trampoline = tr_sym_index }, macho_file);
-            target_sym.flags.trampoline = true;
-        }
-        const target_sym = self.symbols.items[sym_index];
-        const source_sym = self.symbols.items[target_sym.getExtra(macho_file).trampoline];
-        writeTrampoline(source_sym, target_sym, macho_file) catch |err|
-            return macho_file.base.cgFail(func.owner_nav, "failed to write trampoline: {s}", .{@errorName(err)});
-    }
+    // A function which moved needs nothing else either: `flush` resolves every relocation again.
 }
 
 pub fn updateNav(
@@ -895,10 +905,17 @@ pub fn updateNav(
         // All-zero bytes still need file contents when relocations fill them in.
         const has_relocs = self.symbols.items[sym_index].getAtom(macho_file).?.getRelocs(macho_file).len > 0;
         const sect_index = try self.getNavOutputSection(macho_file, zcu, nav_index, code, has_relocs);
-        if (isThreadlocal(macho_file, nav_index))
-            try self.updateTlv(macho_file, zcu, nav_index, sym_index, sect_index, code)
-        else
+        if (isThreadlocal(macho_file, nav_index)) {
+            try self.updateTlv(macho_file, zcu, nav_index, sym_index, sect_index, code);
+        } else {
+            // A variable which is not threadlocal any more leaves its initializer behind.
+            if (self.navs.get(nav_index).?.tlv_init) |init_sym_index| {
+                const init_atom = self.symbols.items[init_sym_index].getAtom(macho_file).?;
+                init_atom.freeRelocs(macho_file);
+                init_atom.setAlive(false);
+            }
             try self.updateNavCode(macho_file, pt, nav_index, sym_index, sect_index, code);
+        }
 
         if (debug_wip_nav) |*wip_nav| self.dwarf.?.finishWipNav(pt, nav_index, wip_nav) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled, error.AlreadyReported => |e| return e,
@@ -942,8 +959,7 @@ fn updateNavCode(
     const nlist = &self.symtab.items(.nlist)[sym.nlist_idx];
     const atom = sym.getAtom(macho_file).?;
 
-    sym.out_n_sect = sect_index;
-    atom.out_n_sect = sect_index;
+    self.setOutputSection(macho_file, sym_index, sect_index);
 
     const sym_name = try std.fmt.allocPrintSentinel(gpa, "_{s}", .{nav.fqn.toSlice(ip)}, 0);
     defer gpa.free(sym_name);
@@ -975,8 +991,9 @@ fn updateNavCode(
         } else if (code.len < old_size) {
             atom.shrink(macho_file);
         } else if (self.getAtom(atom.next_index) == null) {
-            const needed_size = atom.value + code.len;
-            sect.size = needed_size;
+            // The last atom grows in place: so does its section, and the segment around it.
+            macho_file.growSection(sect_index, atom.value + code.len) catch |err|
+                return macho_file.base.cgFail(nav_index, "failed to grow section: {s}", .{@errorName(err)});
         }
     } else {
         atom.allocate(macho_file) catch |err|
@@ -992,6 +1009,20 @@ fn updateNavCode(
         macho_file.base.file.?.writePositionalAll(io, code, file_offset) catch |err|
             return macho_file.base.cgFail(nav_index, "failed to write output file: {t}", .{err});
     }
+}
+
+/// Gives the symbol of a nav, and its atom, the output section `sect_index`. An atom which was in
+/// another one has no place in the new one yet, so it is allocated like a new atom.
+fn setOutputSection(self: *ZigObject, macho_file: *MachO, sym_index: Symbol.Index, sect_index: u8) void {
+    const sym = &self.symbols.items[sym_index];
+    const atom = sym.getAtom(macho_file).?;
+    if (atom.out_n_sect != sect_index) {
+        atom.unlink(macho_file);
+        atom.value = 0;
+        atom.size = 0;
+    }
+    sym.out_n_sect = sect_index;
+    atom.out_n_sect = sect_index;
 }
 
 /// Lowering a TLV on macOS involves two stages:
@@ -1014,6 +1045,7 @@ fn updateTlv(
     // 1. Lower TLV initializer
     const init_sym_index = try self.createTlvInitializer(
         macho_file,
+        nav_index,
         nav.fqn.toSlice(ip),
         zcu.navAlignment(nav_index),
         sect_index,
@@ -1039,20 +1071,26 @@ fn updateTlv(
 fn createTlvInitializer(
     self: *ZigObject,
     macho_file: *MachO,
+    nav_index: InternPool.Nav.Index,
     name: []const u8,
     alignment: Atom.Alignment,
     sect_index: u8,
     code: []const u8,
 ) !Symbol.Index {
     const gpa = macho_file.base.comp.gpa;
-    const sym_name = try std.fmt.allocPrint(gpa, "{s}$tlv$init", .{name});
-    defer gpa.free(sym_name);
-    const string = try self.addString(gpa, sym_name);
-
-    const sym_index = try self.newSymbolWithAtom(gpa, string, macho_file);
+    const metadata = self.navs.getPtr(nav_index).?;
+    const sym_index = metadata.tlv_init orelse sym_index: {
+        const sym_name = try std.fmt.allocPrint(gpa, "{s}$tlv$init", .{name});
+        defer gpa.free(sym_name);
+        const string = try self.addString(gpa, sym_name);
+        const sym_index = try self.newSymbolWithAtom(gpa, string, macho_file);
+        metadata.tlv_init = sym_index;
+        break :sym_index sym_index;
+    };
     const sym = &self.symbols.items[sym_index];
     const nlist = &self.symtab.items(.nlist)[sym.nlist_idx];
     const atom = sym.getAtom(macho_file).?;
+    atom.freeRelocs(macho_file);
     sym.out_n_sect = sect_index;
     atom.out_n_sect = sect_index;
     atom.setAlive(true);
@@ -1065,7 +1103,7 @@ fn createTlvInitializer(
     const header = slice.items(.header)[sect_index];
 
     const gop = try self.tlv_initializers.getOrPut(gpa, atom.atom_index);
-    assert(!gop.found_existing); // TODO incremental updates
+    if (gop.found_existing) gop.value_ptr.deinit(gpa);
     gop.value_ptr.* = .{ .symbol_index = sym_index };
 
     // We only store the data for the TLV if it's non-zerofill.
@@ -1095,8 +1133,7 @@ fn createTlvDescriptor(
         try macho_file.addSection("__DATA", "__thread_vars", .{
             .flags = macho.S_THREAD_LOCAL_VARIABLES,
         });
-    sym.out_n_sect = sect_index;
-    atom.out_n_sect = sect_index;
+    self.setOutputSection(macho_file, sym_index, sect_index);
 
     sym.value = 0;
     sym.name = try self.addString(gpa, name);
@@ -1232,6 +1269,26 @@ fn lowerConst(
     return @fromBackingInt(@intCast(sym_index));
 }
 
+/// Takes back the export `nlist_index` names, keeping its symbol as an undefined global of
+/// the same name: code that refers to it (through `getGlobalSymbol`) holds that index, and
+/// finds the definition again when it is exported again (`updateExports` exports everything
+/// anew on every update), or the definition another file has.
+fn unexport(self: *ZigObject, nlist_index: Symbol.Index) void {
+    const nlist = &self.symtab.items(.nlist)[nlist_index];
+    self.symtab.items(.size)[nlist_index] = 0;
+    self.symtab.items(.atom)[nlist_index] = 0;
+    nlist.* = .{
+        .n_strx = nlist.n_strx,
+        .n_type = .{ .bits = .{ .ext = true, .type = .undf, .pext = false, .is_stab = 0 } },
+        .n_sect = 0,
+        .n_desc = @bitCast(@as(u16, 0)),
+        .n_value = 0,
+    };
+    const sym = &self.symbols.items[nlist_index];
+    sym.atom_ref = .{ .index = 0, .file = 0 };
+    sym.flags.weak = false;
+}
+
 pub fn updateExports(
     self: *ZigObject,
     macho_file: *MachO,
@@ -1246,33 +1303,11 @@ pub fn updateExports(
 
     // Delete all existing exports first
     for (self.navs.values()) |*metadata| {
-        for (metadata.exports.items) |nlist_index| {
-            const nlist = &self.symtab.items(.nlist)[nlist_index];
-            self.symtab.items(.size)[nlist_index] = 0;
-            _ = self.globals_lookup.remove(nlist.n_strx);
-            // TODO actually remove the export
-            // const sym_index = macho_file.globals.get(nlist.n_strx).?;
-            // const sym = &self.symbols.items[sym_index];
-            // if (sym.file == self.index) {
-            //     sym.* = .{};
-            // }
-            nlist.* = MachO.null_sym;
-        }
+        for (metadata.exports.items) |nlist_index| self.unexport(nlist_index);
         metadata.exports.clearRetainingCapacity();
     }
     for (self.uavs.values()) |*metadata| {
-        for (metadata.exports.items) |nlist_index| {
-            const nlist = &self.symtab.items(.nlist)[nlist_index];
-            self.symtab.items(.size)[nlist_index] = 0;
-            _ = self.globals_lookup.remove(nlist.n_strx);
-            // TODO actually remove the export
-            // const sym_index = macho_file.globals.get(nlist.n_strx).?;
-            // const sym = &self.symbols.items[sym_index];
-            // if (sym.file == self.index) {
-            //     sym.* = .{};
-            // }
-            nlist.* = MachO.null_sym;
-        }
+        for (metadata.exports.items) |nlist_index| self.unexport(nlist_index);
         metadata.exports.clearRetainingCapacity();
     }
 
@@ -1434,31 +1469,6 @@ pub fn getGlobalSymbol(self: *ZigObject, macho_file: *MachO, name: []const u8, l
         lookup_gop.value_ptr.* = sym.nlist_idx;
     }
     return lookup_gop.value_ptr.*;
-}
-
-const max_trampoline_len = 12;
-
-fn trampolineSize(cpu_arch: std.Target.Cpu.Arch) u64 {
-    const len = switch (cpu_arch) {
-        .x86_64 => 5, // jmp rel32
-        else => @panic("TODO implement trampoline size for this CPU arch"),
-    };
-    comptime assert(len <= max_trampoline_len);
-    return len;
-}
-
-fn writeTrampoline(tr_sym: Symbol, target: Symbol, macho_file: *MachO) !void {
-    const atom = tr_sym.getAtom(macho_file).?;
-    const header = macho_file.sections.items(.header)[atom.out_n_sect];
-    const fileoff = header.offset + atom.value;
-    const source_addr = tr_sym.getAddress(.{}, macho_file);
-    const target_addr = target.getAddress(.{ .trampoline = false }, macho_file);
-    var buf: [max_trampoline_len]u8 = undefined;
-    const out = switch (macho_file.getTarget().cpu.arch) {
-        .x86_64 => try x86_64.writeTrampolineCode(source_addr, target_addr, &buf),
-        else => @panic("TODO implement write trampoline for this CPU arch"),
-    };
-    return macho_file.pwriteAll(out, fileoff);
 }
 
 pub fn getOrCreateMetadataForNav(
@@ -1715,6 +1725,8 @@ const AvMetadata = struct {
     symbol_index: Symbol.Index,
     /// A list of all exports aliases of this Av.
     exports: std.ArrayList(Symbol.Index) = .empty,
+    /// Only used for navs: the initial value of a variable which is, or was, threadlocal.
+    tlv_init: ?Symbol.Index = null,
     /// Only used for `Uav`s: the `Zcu.generation` in which it was generated.
     generation: u32 = 0,
 };
@@ -1742,24 +1754,9 @@ const LazySymbolTable = std.array_hash_map.Auto(InternPool.Index, LazySymbolMeta
 const RelocationTable = std.ArrayList(std.ArrayList(Relocation));
 const TlvInitializerTable = std.array_hash_map.Auto(Atom.Index, TlvInitializer);
 
-const x86_64 = struct {
-    fn writeTrampolineCode(source_addr: u64, target_addr: u64, buf: *[max_trampoline_len]u8) ![]u8 {
-        dev.checkAny(&.{ .llvm_backend, .x86_64_backend });
-        const disp = @as(i64, @intCast(target_addr)) - @as(i64, @intCast(source_addr)) - 5;
-        var bytes = [_]u8{
-            0xe9, 0x00, 0x00, 0x00, 0x00, // jmp rel32
-        };
-        assert(bytes.len == trampolineSize(.x86_64));
-        mem.writeInt(i32, bytes[1..][0..4], @intCast(disp), .little);
-        @memcpy(buf[0..bytes.len], &bytes);
-        return buf[0..bytes.len];
-    }
-};
-
 const assert = std.debug.assert;
 const builtin = @import("builtin");
 const codegen = @import("../../codegen.zig");
-const dev = @import("../../dev.zig");
 const link = @import("../../link.zig");
 const log = std.log.scoped(.link);
 const macho = std.macho;
