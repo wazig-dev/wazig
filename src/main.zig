@@ -2160,7 +2160,8 @@ fn buildOutputType(
             var must_link = false;
             var file_ext: ?Compilation.FileExt = null;
             while (it.has_next) {
-                it.next(io) catch |err| fatal("unable to parse command line parameters: {t}", .{err});
+                if (!(it.next(io) catch |err| fatal("unable to parse command line parameters: {t}", .{err})))
+                    continue;
                 switch (it.zig_equivalent) {
                     .target => target_arch_os_abi = it.only_arg, // example: -target riscv64-linux-unknown
                     .o => {
@@ -5740,6 +5741,7 @@ pub const ClangArgIterator = struct {
         next_index: usize,
         argv: []const []const u8,
         parent: ?*Args,
+        resp_file_path: []const u8,
     };
 
     fn init(arena: Allocator, argv: []const []const u8) ClangArgIterator {
@@ -5757,30 +5759,40 @@ pub const ClangArgIterator = struct {
         };
     }
 
-    fn next(self: *ClangArgIterator, io: Io) !void {
+    fn next(self: *ClangArgIterator, io: Io) !bool {
         assert(self.has_next);
-        assert(self.next_index < self.argv.len);
-        // In this state we know that the parameter we are looking at is a root parameter
-        // rather than an argument to a parameter.
-        // We adjust the len below when necessary.
-        self.other_args = (self.argv.ptr + self.next_index)[0..1];
-        var arg = self.argv[self.next_index];
-        self.incrementArgIndex();
+        next_arg: while (true) {
+            self.resolveRespFileArgs();
+            if (!self.has_next) return false;
+            assert(self.next_index < self.argv.len);
 
-        while (mem.startsWith(u8, arg, "@")) {
-            // This is a "compiler response file". We must parse the file and treat its
-            // contents as command line parameters.
-            const arena = self.arena;
-            const resp_file_path = arg[1..];
+            // In this state we know that the parameter we are looking at is a root parameter
+            // rather than an argument to a parameter.
+            // We adjust the len below when necessary.
+            self.other_args = (self.argv.ptr + self.next_index)[0..1];
+            var arg = self.argv[self.next_index];
+            self.next_index += 1;
+            var frame_exhausted = self.next_index >= self.argv.len;
 
-            self.arg_iterator_response_file = initArgIteratorResponseFile(arena, io, resp_file_path) catch |err|
-                fatal("unable to read response file {q}: {t}", .{ resp_file_path, err });
-            // NOTE: The ArgIteratorResponseFile returns tokens from next() that are slices of an
-            // internal buffer. This internal buffer is arena allocated, so it is not cleaned up here.
+            while (mem.startsWith(u8, arg, "@")) {
+                // This is a "compiler response file". We must parse the file and treat its
+                // contents as command line parameters.
+                const arena = self.arena;
+                const resp_file_path = arg[1..];
+                const resolved_resp_file_path = try fs.path.resolve(arena, &.{resp_file_path});
+                var parent = self.root_args;
+                while (parent) |args| : (parent = args.parent) {
+                    if (mem.eql(u8, resolved_resp_file_path, args.resp_file_path))
+                        fatal("recursive expansion of: {s}", .{resp_file_path});
+                }
 
-            var resp_arg_list = std.array_list.Managed([]const u8).init(arena);
-            defer resp_arg_list.deinit();
-            {
+                self.arg_iterator_response_file = initArgIteratorResponseFile(arena, io, resp_file_path) catch |err|
+                    fatal("unable to read response file {q}: {t}", .{ resp_file_path, err });
+                // NOTE: The ArgIteratorResponseFile returns tokens from next() that are slices of an
+                // internal buffer. This internal buffer is arena allocated, so it is not cleaned up here.
+
+                var resp_arg_list = std.array_list.Managed([]const u8).init(arena);
+                defer resp_arg_list.deinit();
                 while (self.arg_iterator_response_file.next()) |token| {
                     try resp_arg_list.append(token);
                 }
@@ -5791,139 +5803,146 @@ pub const ClangArgIterator = struct {
                     .next_index = self.next_index,
                     .argv = self.argv,
                     .parent = self.root_args,
+                    .resp_file_path = resolved_resp_file_path,
                 };
                 self.root_args = args;
-            }
-            const resp_arg_slice = try resp_arg_list.toOwnedSlice();
-            self.next_index = 0;
-            self.argv = resp_arg_slice;
 
-            if (resp_arg_slice.len == 0) {
-                self.resolveRespFileArgs();
-                return;
-            }
+                const resp_arg_slice = try resp_arg_list.toOwnedSlice();
+                self.next_index = 0;
+                self.argv = resp_arg_slice;
 
-            self.has_next = true;
-            self.other_args = (self.argv.ptr + self.next_index)[0..1]; // We adjust len below when necessary.
-            arg = self.argv[self.next_index];
-            self.incrementArgIndex();
-        }
-
-        if (mem.eql(u8, arg, "-") or !mem.startsWith(u8, arg, "-")) {
-            self.zig_equivalent = .positional;
-            self.only_arg = arg;
-            return;
-        }
-
-        const clang_args: []const std.zig.ClangCliParam = @import("clang_options.zon");
-
-        find_clang_arg: for (clang_args) |clang_arg| switch (clang_arg.syntax) {
-            .flag => {
-                const prefix_len = clang_arg.matchEql(arg);
-                if (prefix_len > 0) {
-                    self.zig_equivalent = clang_arg.ze;
-                    self.only_arg = arg[prefix_len..];
-
-                    break :find_clang_arg;
+                if (resp_arg_slice.len == 0) {
+                    self.resolveRespFileArgs();
+                    continue :next_arg;
                 }
-            },
-            .joined, .comma_joined => {
-                // joined example: --target=foo
-                // comma_joined example: -Wl,-soname,libsoundio.so.2
-                const prefix_len = clang_arg.matchStartsWith(arg);
-                if (prefix_len != 0) {
-                    self.zig_equivalent = clang_arg.ze;
-                    self.only_arg = arg[prefix_len..]; // This will skip over the "--target=" part.
 
-                    break :find_clang_arg;
-                }
-            },
-            .joined_or_separate => {
-                // Examples: `-lfoo`, `-l foo`
-                const prefix_len = clang_arg.matchStartsWith(arg);
-                if (prefix_len == arg.len) {
-                    if (self.next_index >= self.argv.len) {
-                        fatal("Expected parameter after {q}", .{arg});
+                self.has_next = true;
+                self.other_args = (self.argv.ptr + self.next_index)[0..1]; // We adjust len below when necessary.
+                arg = self.argv[self.next_index];
+                self.next_index += 1;
+                frame_exhausted = self.next_index >= self.argv.len;
+            }
+
+            defer self.resolveRespFileArgs();
+
+            if (mem.eql(u8, arg, "-") or !mem.startsWith(u8, arg, "-")) {
+                self.zig_equivalent = .positional;
+                self.only_arg = arg;
+                return true;
+            }
+
+            const clang_args: []const std.zig.ClangCliParam = @import("clang_options.zon");
+
+            find_clang_arg: for (clang_args) |clang_arg| switch (clang_arg.syntax) {
+                .flag => {
+                    const prefix_len = clang_arg.matchEql(arg);
+                    if (prefix_len > 0) {
+                        self.zig_equivalent = clang_arg.ze;
+                        self.only_arg = arg[prefix_len..];
+
+                        break :find_clang_arg;
+                    }
+                },
+                .joined, .comma_joined => {
+                    // joined example: --target=foo
+                    // comma_joined example: -Wl,-soname,libsoundio.so.2
+                    const prefix_len = clang_arg.matchStartsWith(arg);
+                    if (prefix_len != 0) {
+                        self.zig_equivalent = clang_arg.ze;
+                        self.only_arg = arg[prefix_len..]; // This will skip over the "--target=" part.
+
+                        break :find_clang_arg;
+                    }
+                },
+                .joined_or_separate => {
+                    // Examples: `-lfoo`, `-l foo`
+                    const prefix_len = clang_arg.matchStartsWith(arg);
+                    if (prefix_len == arg.len) {
+                        if (frame_exhausted or self.next_index >= self.argv.len) {
+                            fatal("expected parameter after {q}", .{arg});
+                        }
+                        self.only_arg = self.argv[self.next_index];
+                        self.incrementArgIndex();
+                        self.other_args.len += 1;
+                        self.zig_equivalent = clang_arg.ze;
+
+                        break :find_clang_arg;
+                    } else if (prefix_len != 0) {
+                        self.zig_equivalent = clang_arg.ze;
+                        self.only_arg = arg[prefix_len..];
+
+                        break :find_clang_arg;
+                    }
+                },
+                .joined_and_separate => {
+                    // Example: `-Xopenmp-target=riscv64-linux-unknown foo`
+                    const prefix_len = clang_arg.matchStartsWith(arg);
+                    if (prefix_len != 0) {
+                        self.only_arg = arg[prefix_len..];
+                        if (frame_exhausted or self.next_index >= self.argv.len) {
+                            fatal("expected parameter after {q}", .{arg});
+                        }
+                        self.second_arg = self.argv[self.next_index];
+                        self.incrementArgIndex();
+                        self.other_args.len += 1;
+                        self.zig_equivalent = clang_arg.ze;
+                        break :find_clang_arg;
+                    }
+                },
+                .separate => if (clang_arg.matchEql(arg) > 0) {
+                    if (frame_exhausted or self.next_index >= self.argv.len) {
+                        fatal("expected parameter after {q}", .{arg});
                     }
                     self.only_arg = self.argv[self.next_index];
                     self.incrementArgIndex();
                     self.other_args.len += 1;
                     self.zig_equivalent = clang_arg.ze;
-
                     break :find_clang_arg;
-                } else if (prefix_len != 0) {
-                    self.zig_equivalent = clang_arg.ze;
-                    self.only_arg = arg[prefix_len..];
-
-                    break :find_clang_arg;
-                }
-            },
-            .joined_and_separate => {
-                // Example: `-Xopenmp-target=riscv64-linux-unknown foo`
-                const prefix_len = clang_arg.matchStartsWith(arg);
-                if (prefix_len != 0) {
-                    self.only_arg = arg[prefix_len..];
-                    if (self.next_index >= self.argv.len) {
-                        fatal("Expected parameter after {q}", .{arg});
+                },
+                .remaining_args_joined => {
+                    const prefix_len = clang_arg.matchStartsWith(arg);
+                    if (prefix_len != 0) {
+                        @panic("TODO");
                     }
-                    self.second_arg = self.argv[self.next_index];
-                    self.incrementArgIndex();
-                    self.other_args.len += 1;
+                },
+                .multi_arg => |num_args| if (clang_arg.matchEql(arg) > 0) {
+                    // Example `-sectcreate <arg1> <arg2> <arg3>`.
+                    if (frame_exhausted or num_args > self.argv.len - self.next_index)
+                        fatal("expected {d} parameters after {q}", .{ num_args, arg });
+                    var i: usize = 0;
+                    while (i < num_args) : (i += 1) {
+                        self.incrementArgIndex();
+                        self.other_args.len += 1;
+                    }
                     self.zig_equivalent = clang_arg.ze;
                     break :find_clang_arg;
-                }
-            },
-            .separate => if (clang_arg.matchEql(arg) > 0) {
-                if (self.next_index >= self.argv.len) {
-                    fatal("expected parameter after {q}", .{arg});
-                }
-                self.only_arg = self.argv[self.next_index];
-                self.incrementArgIndex();
-                self.other_args.len += 1;
-                self.zig_equivalent = clang_arg.ze;
-                break :find_clang_arg;
-            },
-            .remaining_args_joined => {
-                const prefix_len = clang_arg.matchStartsWith(arg);
-                if (prefix_len != 0) {
-                    @panic("TODO");
-                }
-            },
-            .multi_arg => |num_args| if (clang_arg.matchEql(arg) > 0) {
-                // Example `-sectcreate <arg1> <arg2> <arg3>`.
-                var i: usize = 0;
-                while (i < num_args) : (i += 1) {
-                    self.incrementArgIndex();
-                    self.other_args.len += 1;
-                }
-                self.zig_equivalent = clang_arg.ze;
-                break :find_clang_arg;
-            },
-        } else {
-            fatal("unknown clang option: {q}", .{arg});
+                },
+            } else {
+                fatal("unknown clang option: {q}", .{arg});
+            }
+            return true;
         }
     }
 
     fn incrementArgIndex(self: *ClangArgIterator) void {
         self.next_index += 1;
-        self.resolveRespFileArgs();
     }
 
     fn resolveRespFileArgs(self: *ClangArgIterator) void {
         const arena = self.arena;
-        if (self.next_index >= self.argv.len) {
+        while (self.next_index >= self.argv.len) {
             if (self.root_args) |root_args| {
                 self.next_index = root_args.next_index;
                 self.argv = root_args.argv;
                 self.root_args = root_args.parent;
 
                 arena.destroy(root_args);
-                self.resolveRespFileArgs();
-            }
-            if (self.next_index >= self.argv.len) {
+            } else {
                 self.has_next = false;
+                return;
             }
         }
+        self.has_next = true;
     }
 };
 

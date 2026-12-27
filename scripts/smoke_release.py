@@ -410,6 +410,37 @@ class Smoke:
         for target in ("wasm32-wasip1", "wasm32-wasip2", "wasm32-wasip3"):
             self.run([*self.compiler, "cc", f"--target={target}", "target-link.c", "-lm", "-o", "target-link.wasm"])
 
+        (self.work / "empty.rsp").write_text("# no arguments\n", encoding="utf-8")
+        self.run([*self.compiler, "cc", "@empty.rsp", "-c", "target.c", "-o", "empty-top.o"])
+        (self.work / "empty-first.rsp").write_text(
+            "@empty.rsp -c target.c -o empty-first.o\n",
+            encoding="utf-8",
+        )
+        self.run([*self.compiler, "cc", "@empty-first.rsp"])
+        (self.work / "empty-last.rsp").write_text(
+            "target.c -c -o empty-last.o @empty.rsp\n",
+            encoding="utf-8",
+        )
+        self.run([*self.compiler, "cc", "@empty-last.rsp"])
+
+        (self.work / "recursive.rsp").write_text("@recursive.rsp\n", encoding="utf-8")
+        self.expect(
+            self.run_failing([*self.compiler, "cc", "@recursive.rsp"]),
+            "recursive expansion of: recursive.rsp",
+        )
+        (self.work / "recursive-a.rsp").write_text("@recursive-b.rsp\n", encoding="utf-8")
+        (self.work / "recursive-b.rsp").write_text("@recursive-a.rsp\n", encoding="utf-8")
+        self.expect(
+            self.run_failing([*self.compiler, "cc", "@recursive-a.rsp"]),
+            "recursive expansion of: recursive-a.rsp",
+        )
+
+        (self.work / "missing-value.rsp").write_text("-MF\n", encoding="utf-8")
+        self.expect(
+            self.run_failing([*self.compiler, "cc", "@missing-value.rsp", "deps.d", "-c", "target.c"]),
+            'expected parameter after "-MF"',
+        )
+
     def wasi_sdk_layout(self, wasmtime: str | None) -> None:
         layout = self.work / "WASI SDK layout"
         self.run([*self.compiler, "wasi-sdk", "--target", "wasm32-wasip2", str(layout)])
