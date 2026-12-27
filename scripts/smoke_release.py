@@ -159,7 +159,6 @@ MIXED_CXX = """\
 #include <vector>
 #ifdef __wasi__
 static_assert(std::is_same_v<std::string, std::__2::string>);
-static_assert(_LIBCPP_VERSION == 230100);
 #else
 static_assert(std::is_same_v<std::string, std::__1::string>);
 #endif

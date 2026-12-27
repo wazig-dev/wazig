@@ -510,7 +510,6 @@ pub fn addCxxArgs(
     }));
     if (target.os.tag.isWasi()) {
         // Match the unstable ABI used by WASI SDK 34's LLVM 23.1.0 libc++.
-        try cflags.append("-D_LIBCPP_VERSION=230100");
         try cflags.append("-D_LIBCPP_ABI_VECTOR_LAYOUT_SIZE_BASED");
         try cflags.append("-D_LIBCPP_ABI_USE_SMALL_DEQUE_BLOCK_SIZE");
         try cflags.append("-D_LIBCPP_ABI_VECTORIZED_MERSENNE_TWISTER_ENGINE");
@@ -541,26 +540,19 @@ pub fn addCxxArgs(
     // Compilation.addCCArgs. This option makes it use serial backend which
     // is simple and works everywhere.
     try cflags.append("-D_LIBCPP_PSTL_BACKEND_SERIAL");
-    if (target.os.tag.isWasi()) {
-        try cflags.append("-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_NONE");
-        try cflags.append(
-            "-D_LIBCPP_ASSERTION_SEMANTIC_DEFAULT=_LIBCPP_ASSERTION_SEMANTIC_HARDENING_DEPENDENT",
-        );
-    } else {
-        switch (optimize_mode) {
-            .debug => {
-                try cflags.append("-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_DEBUG");
-                try cflags.append("-D_LIBCPP_ASSERTION_SEMANTIC_DEFAULT=_LIBCPP_ASSERTION_SEMANTIC_ENFORCE");
-            },
-            .fast, .small => {
-                try cflags.append("-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_NONE");
-                try cflags.append("-D_LIBCPP_ASSERTION_SEMANTIC_DEFAULT=_LIBCPP_ASSERTION_SEMANTIC_IGNORE");
-            },
-            .safe => {
-                try cflags.append("-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST");
-                try cflags.append("-D_LIBCPP_ASSERTION_SEMANTIC_DEFAULT=_LIBCPP_ASSERTION_SEMANTIC_ENFORCE");
-            },
-        }
+    switch (optimize_mode) {
+        .debug => {
+            try cflags.append("-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_DEBUG");
+            try cflags.append("-D_LIBCPP_ASSERTION_SEMANTIC_DEFAULT=_LIBCPP_ASSERTION_SEMANTIC_ENFORCE");
+        },
+        .fast, .small => {
+            try cflags.append("-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_NONE");
+            try cflags.append("-D_LIBCPP_ASSERTION_SEMANTIC_DEFAULT=_LIBCPP_ASSERTION_SEMANTIC_IGNORE");
+        },
+        .safe => {
+            try cflags.append("-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST");
+            try cflags.append("-D_LIBCPP_ASSERTION_SEMANTIC_DEFAULT=_LIBCPP_ASSERTION_SEMANTIC_ENFORCE");
+        },
     }
     if (target.isGnuLibC()) {
         // glibc 2.16 introduced aligned_alloc
