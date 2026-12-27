@@ -623,8 +623,14 @@ class Smoke:
         self.run_wasm(wasmtime, "wasm32-wasip2", "sdk-cxx.wasm", "sdk c++=42")
 
     def linker_library_state(self, wasmtime: str | None) -> None:
-        (self.work / "whole.c").write_text("int main(void) { return 1; }\n", encoding="utf-8")
-        (self.work / "whole-main.c").write_text("int main(void) { return 0; }\n", encoding="utf-8")
+        (self.work / "whole.c").write_text(
+            "extern int marker;\n__attribute__((constructor)) static void init(void) { marker = 42; }\n",
+            encoding="utf-8",
+        )
+        (self.work / "whole-main.c").write_text(
+            '#include <stdio.h>\nint marker;\nint main(void) { printf("whole=%d\\n", marker); }\n',
+            encoding="utf-8",
+        )
         (self.work / "foo.c").write_text("int foo(void) { return 42; }\n", encoding="utf-8")
         (self.work / "foo-main.c").write_text(
             '#include <stdio.h>\nint foo(void);\nint main(void) { printf("static=%d\\n", foo()); }\n',
@@ -635,21 +641,19 @@ class Smoke:
         self.run([*self.compiler, "ar", "rcs", "libwhole.a", "whole.o"])
         self.run([*self.compiler, "cc", target, "-c", "foo.c", "-o", "foo.o"])
         self.run([*self.compiler, "ar", "rcs", "libfoo.a", "foo.o"])
-        self.expect(
-            self.run_failing(
-                [
-                    *self.compiler,
-                    "cc",
-                    target,
-                    "whole-main.c",
-                    "-L.",
-                    "-Wl,--whole-archive,-l:libwhole.a,--no-whole-archive",
-                    "-o",
-                    "whole-wl.wasm",
-                ]
-            ),
-            "duplicate symbol: main",
+        self.run(
+            [
+                *self.compiler,
+                "cc",
+                target,
+                "whole-main.c",
+                "-L.",
+                "-Wl,--whole-archive,-l:libwhole.a,--no-whole-archive",
+                "-o",
+                "whole-wl.wasm",
+            ]
         )
+        self.run_wasm(wasmtime, "wasm32-wasip2", "whole-wl.wasm", "whole=42")
         self.run(
             [
                 *self.compiler,
@@ -681,30 +685,42 @@ class Smoke:
                 ]
             )
             self.run_wasm(wasmtime, "wasm32-wasip2", output, "static=42")
-        self.expect(
-            self.run_failing(
+        self.run(
+            [
+                *self.compiler,
+                "cc",
+                target,
+                "whole-main.c",
+                "-L.",
+                "-Xlinker",
+                "--whole-archive",
+                "-Xlinker",
+                "-l",
+                "-Xlinker",
+                ":libwhole.a",
+                "-Xlinker",
+                "--no-whole-archive",
+                "-o",
+                "whole-xlinker.wasm",
+            ]
+        )
+        self.run_wasm(wasmtime, "wasm32-wasip2", "whole-xlinker.wasm", "whole=42")
+
+        if sys.platform == "linux":
+            self.run([*self.compiler, "cc", "-c", "whole.c", "-o", "whole-native.o"])
+            self.run([*self.compiler, "ar", "rcs", "libwhole-native.a", "whole-native.o"])
+            self.run(
                 [
                     *self.compiler,
                     "cc",
-                    target,
                     "whole-main.c",
                     "-L.",
-                    "-Xlinker",
-                    "--whole-archive",
-                    "-Xlinker",
-                    "-l",
-                    "-Xlinker",
-                    ":libwhole.a",
-                    "-Xlinker",
-                    "--no-whole-archive",
+                    "-Wl,--whole-archive,-l:libwhole-native.a,--no-whole-archive",
                     "-o",
-                    "whole-xlinker.wasm",
+                    "native-whole",
                 ]
-            ),
-            "duplicate symbol: main",
-        )
-
-        if sys.platform == "linux":
+            )
+            self.expect(self.run([str(self.work / "native-whole")]), "whole=42")
             self.run([*self.compiler, "cc", "-c", "foo.c", "-o", "foo-native.o"])
             self.run([*self.compiler, "ar", "rcs", "libfoo-native.a", "foo-native.o"])
             self.run(

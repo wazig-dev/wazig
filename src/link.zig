@@ -2468,6 +2468,11 @@ fn resolveLibInput(
     try archive_dedup.ensureUnusedCapacity(gpa, 1);
 
     const lib_name = name_query.name;
+    const resolved_link_mode = if (name_query.name_done) switch (Compilation.classifyFileExt(lib_name)) {
+        .static_library => std.lang.LinkMode.static,
+        .shared_library => std.lang.LinkMode.dynamic,
+        else => link_mode,
+    } else link_mode;
 
     if (target.os.tag.isDarwin() and link_mode == .dynamic and !name_query.name_done) tbd: {
         // Prefer .tbd over .dylib.
@@ -2497,7 +2502,7 @@ fn resolveLibInput(
             .sub_path = if (name_query.name_done) lib_name else try std.fmt.allocPrint(arena, "{s}{s}{s}", .{
                 target.libPrefix(),
                 lib_name,
-                switch (link_mode) {
+                switch (resolved_link_mode) {
                     .static => target.staticLibSuffix(),
                     .dynamic => target.dynamicLibSuffix(),
                 },
@@ -2507,7 +2512,7 @@ fn resolveLibInput(
         switch (try resolvePathInputLib(gpa, arena, io, unresolved_inputs, resolved_inputs, ld_script_bytes, archive_dedup, target, .{
             .path = test_path,
             .query = name_query.query,
-        }, link_mode, color, .basename)) {
+        }, resolved_link_mode, color, .basename)) {
             .no_match => {},
             .ok => return .ok,
         }
