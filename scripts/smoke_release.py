@@ -423,6 +423,35 @@ class Smoke:
         )
         self.run([*self.compiler, "cc", "@empty-last.rsp"])
 
+        (self.work / "output-option.rsp").write_text("-c target.c -o\n", encoding="utf-8")
+        self.run([*self.compiler, "cc", "@output-option.rsp", "output-after.rsp.o"])
+        (self.work / "only-output-option.rsp").write_text("-o\n", encoding="utf-8")
+        self.run([*self.compiler, "cc", "-c", "target.c", "@only-output-option.rsp", "only-output.o"])
+        (self.work / "output-value.rsp").write_text("nested-output.o\n", encoding="utf-8")
+        self.run(
+            [
+                *self.compiler,
+                "cc",
+                "-c",
+                "target.c",
+                "@only-output-option.rsp",
+                "@output-value.rsp",
+            ]
+        )
+        (self.work / "only-xlinker.rsp").write_text("-Xlinker\n", encoding="utf-8")
+        self.run(
+            [
+                *self.compiler,
+                "cc",
+                "--target=wasm32-wasip1",
+                "target-link.c",
+                "@only-xlinker.rsp",
+                "--gc-sections",
+                "-o",
+                "xlinker-after.rsp.wasm",
+            ]
+        )
+
         (self.work / "recursive.rsp").write_text("@recursive.rsp\n", encoding="utf-8")
         self.expect(
             self.run_failing([*self.compiler, "cc", "@recursive.rsp"]),
@@ -436,10 +465,22 @@ class Smoke:
         )
 
         (self.work / "missing-value.rsp").write_text("-MF\n", encoding="utf-8")
-        self.expect(
-            self.run_failing([*self.compiler, "cc", "@missing-value.rsp", "deps.d", "-c", "target.c"]),
-            'expected parameter after "-MF"',
+        self.run(
+            [
+                *self.compiler,
+                "cc",
+                "-MD",
+                "@missing-value.rsp",
+                "deps.d",
+                "-c",
+                "target.c",
+                "-o",
+                "deps.o",
+            ]
         )
+        if not (self.work / "deps.d").is_file():
+            raise FileNotFoundError("deps.d")
+        self.expect(self.run_failing([*self.compiler, "cc", "-MF"]), 'expected parameter after "-MF"')
 
     def wasi_sdk_layout(self, wasmtime: str | None) -> None:
         layout = self.work / "WASI SDK layout"
