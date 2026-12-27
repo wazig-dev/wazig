@@ -324,17 +324,39 @@ fn writeLaunchers(
             \\    const arena = init.arena.allocator();
             \\    const args = try init.minimal.args.toSlice(arena);
             \\    const stem = std.fs.path.stem(std.fs.path.basename(args[0]));
-            \\    const command = if (std.mem.eql(u8, stem, "clang")) "cc"
-            \\        else if (std.mem.eql(u8, stem, "clang++") or std.mem.eql(u8, stem, "wazig-linker")) "c++"
-            \\        else if (std.mem.eql(u8, stem, "llvm-ar") or std.mem.eql(u8, stem, "ar")) "ar"
-            \\        else "ranlib";
+            \\    const eql = std.ascii.eqlIgnoreCase;
+            \\    const Selection = struct {{ command: []const u8, target: ?[]const u8 }};
+            \\    const selection: Selection = if (eql(stem, "clang"))
+            \\        .{{ .command = "cc", .target = "wasm32-wasip1" }}
+            \\    else if (eql(stem, "clang++") or eql(stem, "wazig-linker"))
+            \\        .{{ .command = "c++", .target = "wasm32-wasip1" }}
+            \\    else if (eql(stem, "wasm32-wasip1-clang"))
+            \\        .{{ .command = "cc", .target = "wasm32-wasip1" }}
+            \\    else if (eql(stem, "wasm32-wasip1-clang++"))
+            \\        .{{ .command = "c++", .target = "wasm32-wasip1" }}
+            \\    else if (eql(stem, "wasm32-wasip2-clang"))
+            \\        .{{ .command = "cc", .target = "wasm32-wasip2" }}
+            \\    else if (eql(stem, "wasm32-wasip2-clang++"))
+            \\        .{{ .command = "c++", .target = "wasm32-wasip2" }}
+            \\    else if (eql(stem, "wasm32-wasip3-clang"))
+            \\        .{{ .command = "cc", .target = "wasm32-wasip3" }}
+            \\    else if (eql(stem, "wasm32-wasip3-clang++"))
+            \\        .{{ .command = "c++", .target = "wasm32-wasip3" }}
+            \\    else if (eql(stem, "llvm-ar") or eql(stem, "ar"))
+            \\        .{{ .command = "ar", .target = null }}
+            \\    else if (eql(stem, "llvm-ranlib") or eql(stem, "ranlib"))
+            \\        .{{ .command = "ranlib", .target = null }}
+            \\    else {{
+            \\        std.log.err("unknown wasi-sdk launcher name: {{s}}", .{{stem}});
+            \\        std.process.exit(1);
+            \\    }};
             \\    var child_args: std.ArrayList([]const u8) = .empty;
             \\    try child_args.append(arena, "{f}");
-            \\    try child_args.append(arena, command);
-            \\    if (std.mem.eql(u8, command, "cc") or std.mem.eql(u8, command, "c++"))
-            \\        try child_args.append(arena, "--target=wasm32-wasip1");
-            \\    if (std.mem.eql(u8, command, "cc") or std.mem.eql(u8, command, "c++"))
-            \\        try child_args.append(arena, "-fno-sanitize=all");
+            \\    try child_args.append(arena, selection.command);
+            \\    if (selection.target) |value|
+            \\        try child_args.append(arena, try std.fmt.allocPrint(arena, "--target={{s}}", .{{value}}));
+            \\    if (selection.target != null)
+            \\        try child_args.append(arena, "-fno-sanitize=undefined");
             \\    try child_args.appendSlice(arena, args[1..]);
             \\    var child = try std.process.spawn(init.io, .{{ .argv = child_args.items }});
             \\    const term = try child.wait(init.io);
@@ -364,6 +386,12 @@ fn writeLaunchers(
             "ar.exe",
             "ranlib.exe",
             "wazig-linker.exe",
+            "wasm32-wasip1-clang.exe",
+            "wasm32-wasip1-clang++.exe",
+            "wasm32-wasip2-clang.exe",
+            "wasm32-wasip2-clang++.exe",
+            "wasm32-wasip3-clang.exe",
+            "wasm32-wasip3-clang++.exe",
         }) |name| {
             try Io.Dir.copyFileAbsolute(
                 output_path,
@@ -378,22 +406,29 @@ fn writeLaunchers(
     }
 
     const quoted_zig = try shellQuote(arena, zig);
-    for ([_]struct { name: []const u8, command: []const u8, default_target: bool }{
-        .{ .name = "clang", .command = "cc", .default_target = true },
-        .{ .name = "clang++", .command = "c++", .default_target = true },
-        .{ .name = "llvm-ar", .command = "ar", .default_target = false },
-        .{ .name = "llvm-ranlib", .command = "ranlib", .default_target = false },
-        .{ .name = "ar", .command = "ar", .default_target = false },
-        .{ .name = "ranlib", .command = "ranlib", .default_target = false },
-        .{ .name = "wazig-linker", .command = "c++", .default_target = true },
+    for ([_]struct { name: []const u8, command: []const u8, target: ?[]const u8 }{
+        .{ .name = "clang", .command = "cc", .target = "wasm32-wasip1" },
+        .{ .name = "clang++", .command = "c++", .target = "wasm32-wasip1" },
+        .{ .name = "llvm-ar", .command = "ar", .target = null },
+        .{ .name = "llvm-ranlib", .command = "ranlib", .target = null },
+        .{ .name = "ar", .command = "ar", .target = null },
+        .{ .name = "ranlib", .command = "ranlib", .target = null },
+        .{ .name = "wazig-linker", .command = "c++", .target = "wasm32-wasip1" },
+        .{ .name = "wasm32-wasip1-clang", .command = "cc", .target = "wasm32-wasip1" },
+        .{ .name = "wasm32-wasip1-clang++", .command = "c++", .target = "wasm32-wasip1" },
+        .{ .name = "wasm32-wasip2-clang", .command = "cc", .target = "wasm32-wasip2" },
+        .{ .name = "wasm32-wasip2-clang++", .command = "c++", .target = "wasm32-wasip2" },
+        .{ .name = "wasm32-wasip3-clang", .command = "cc", .target = "wasm32-wasip3" },
+        .{ .name = "wasm32-wasip3-clang++", .command = "c++", .target = "wasm32-wasip3" },
     }) |launcher| {
-        const text = if (launcher.default_target)
+        const text = if (launcher.target) |target|
             try std.fmt.allocPrint(
                 arena,
-                "#!/bin/sh\nexec {s} {s} --target=wasm32-wasip1 -fno-sanitize=all \"$@\"\n",
+                "#!/bin/sh\nexec {s} {s} --target={s} -fno-sanitize=undefined \"$@\"\n",
                 .{
                     quoted_zig,
                     launcher.command,
+                    target,
                 },
             )
         else

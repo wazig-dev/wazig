@@ -467,6 +467,22 @@ class Smoke:
         for path in (clang, clangxx, llvm_ar, llvm_ranlib):
             if not path.is_file():
                 raise FileNotFoundError(path)
+        for target in ("wasm32-wasip1", "wasm32-wasip2", "wasm32-wasip3"):
+            for suffix in ("clang", "clang++"):
+                path = layout / "bin" / f"{target}-{suffix}{exe_suffix}"
+                if not path.is_file():
+                    raise FileNotFoundError(path)
+            self.expect(
+                self.run([str(layout / "bin" / f"{target}-clang{exe_suffix}"), "--version"]),
+                f"Target: wasm32-unknown-{target.removeprefix('wasm32-')}-unknown",
+            )
+        if os.name == "nt":
+            uppercase = layout / "bin" / "WASM32-WASIP2-CLANG.EXE"
+            shutil.copy2(layout / "bin" / "wasm32-wasip2-clang.exe", uppercase)
+            self.expect(self.run([str(uppercase), "--version"]), "Target: wasm32-unknown-wasip2-unknown")
+            unknown = layout / "bin" / "unknown.exe"
+            shutil.copy2(clang, unknown)
+            self.expect(self.run_failing([str(unknown), "--version"]), "unknown wasi-sdk launcher name")
         for library in ("libc++.a", "libc++abi.a", "libunwind.a"):
             path = layout / "share" / "wasi-sysroot" / "lib" / "wasm32-wasip2" / "eh" / library
             if not path.is_file():
@@ -508,6 +524,23 @@ class Smoke:
             self.run([*self.compiler, "wasi-sdk", "--target", "wasm32-wasip2", str(symlink_layout)])
 
         (self.work / "sdk-value.c").write_text("int sdk_value(void) { return 42; }\n", encoding="utf-8")
+        (self.work / "sdk-undefined.c").write_text(
+            "#include <limits.h>\nint value(int n) { return n + INT_MAX; }\n",
+            encoding="utf-8",
+        )
+        self.expect(
+            self.run(
+                [
+                    str(clang),
+                    "--target=wasm32-unknown-wasip2",
+                    "-fsanitize=undefined",
+                    "-###",
+                    "-c",
+                    "sdk-undefined.c",
+                ]
+            ),
+            "-fsanitize=",
+        )
         (self.work / "sdk-main.c").write_text(
             '#include <stdio.h>\nint sdk_value(void);\nint main(void) { printf("sdk c=%d\\n", sdk_value()); }\n',
             encoding="utf-8",

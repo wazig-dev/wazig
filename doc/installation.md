@@ -71,6 +71,8 @@ Run the command again after updating wazig. The launchers use the absolute path 
 
 The layout supports C and C++ compilation, static archives, CMake, response files, and the Preview 1, Preview 2, and experimental Preview 3 targets. It does not provide the WASI SDK's standalone `wasm-component-ld` or LLVM utilities other than `llvm-ar` and `llvm-ranlib`. For the experimental .NET WASI 0.3 work, set `WasiLinkerPath` to `bin/wazig-linker` from the generated layout.
 
+It includes target-prefixed compiler names such as `wasm32-wasip2-clang` and `wasm32-wasip2-clang++`, which tools including Rust's `cc` crate look for.
+
 ## `wazigb`
 
 `wazigb` uses only Zig's self-hosted backends. On Linux it is a static executable. It used to be called `wazigc`.
