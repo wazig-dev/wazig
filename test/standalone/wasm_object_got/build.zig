@@ -48,6 +48,7 @@ pub fn build(b: *std.Build) void {
     const export_name_object = compileFreestandingObject(b, b.path("export_name.c"), "export-name.o");
     const export_name_direct = linkExportName(b, optimize, export_name_object, false);
     const export_name_relocatable = linkExportName(b, optimize, export_name_object, true);
+    const export_name_relocatable_lld = linkExportNameRelocatableLld(b, optimize, export_name_object);
     const check_export_name_direct = checkExports(b, export_name_direct, &.{
         "function:add",
         "function:static_api",
@@ -60,8 +61,19 @@ pub fn build(b: *std.Build) void {
         "!function:wasm_add",
         "!function:static_impl",
     });
+    const check_export_name_relocatable_lld = checkExports(b, export_name_relocatable_lld, &.{
+        "function:add",
+        "!function:wasm_add",
+    });
     const run_export_name_direct = invokeI32(b, export_name_direct, "add", &.{ "3", "4" }, "700\n");
     const run_export_name_relocatable = invokeI32(b, export_name_relocatable, "add", &.{ "3", "4" }, "700\n");
+    const run_export_name_relocatable_lld = invokeI32(
+        b,
+        export_name_relocatable_lld,
+        "add",
+        &.{ "3", "4" },
+        "700\n",
+    );
     const run_static_export = invokeI32(b, export_name_direct, "static_api", &.{}, "23\n");
     const duplicate_a = compileFreestandingObject(b, b.path("duplicate_export_a.c"), "duplicate-export-a.o");
     const duplicate_b = compileFreestandingObject(b, b.path("duplicate_export_b.c"), "duplicate-export-b.o");
@@ -262,6 +274,7 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&run_zig_data_export_pic.step);
     run_step.dependOn(&run_export_name_direct.step);
     run_step.dependOn(&run_export_name_relocatable.step);
+    run_step.dependOn(&run_export_name_relocatable_lld.step);
     run_step.dependOn(&run_static_export.step);
     run_step.dependOn(&run_duplicate_export.step);
     run_step.dependOn(&run_component_p2.step);
@@ -284,6 +297,7 @@ pub fn build(b: *std.Build) void {
     link_step.dependOn(&check_zig_strong_function.step);
     link_step.dependOn(&check_export_name_direct.step);
     link_step.dependOn(&check_export_name_relocatable.step);
+    link_step.dependOn(&check_export_name_relocatable_lld.step);
     link_step.dependOn(&check_stat_export.step);
     link_step.dependOn(&component_p2.step.step);
     link_step.dependOn(&component_p3.step.step);
@@ -553,6 +567,34 @@ fn linkExportName(
         "-femit-bin=",
         if (relocatable) "export-name-relocatable.wasm" else "export-name-direct.wasm",
     );
+}
+
+fn linkExportNameRelocatableLld(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    object: std.Build.LazyPath,
+) std.Build.LazyPath {
+    const relocatable = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build-obj",
+        "-target",
+        "wasm32-freestanding",
+        b.fmt("-O{s}", .{@tagName(optimize)}),
+        "-fno-lld",
+    });
+    relocatable.addFileArg(object);
+    const relocatable_object = relocatable.addPrefixedOutputFileArg("-femit-bin=", "export-name-for-lld.o");
+    const command = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build-exe",
+        "-target",
+        "wasm32-freestanding",
+        b.fmt("-O{s}", .{@tagName(optimize)}),
+        "-flld",
+        "-fno-entry",
+    });
+    command.addFileArg(relocatable_object);
+    return command.addPrefixedOutputFileArg("-femit-bin=", "export-name-relocatable-lld.wasm");
 }
 
 fn linkDuplicateExport(

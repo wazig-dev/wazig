@@ -2037,7 +2037,16 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                         f.function_imports.entries.len + f.intrinsic_function_imports.entries.len..,
                     ) |resolution, function_index| {
                         const name = resolution.name(wasm).?;
-                        const flags = resolution.flags(wasm);
+                        var flags = resolution.flags(wasm);
+                        if (is_obj) {
+                            const index = Wasm.FunctionIndex.fromResolution(wasm, resolution).?;
+                            for (wasm.function_exports.values()) |export_index| {
+                                if (index == export_index) {
+                                    flags.exported = true;
+                                    break;
+                                }
+                            }
+                        }
                         try binary_bytes.append(gpa, @backingInt(Object.Symbol.Tag.function));
                         assert(!flags.undefined);
                         try appendLeb128(gpa, binary_bytes, flags.toAbiInteger());
