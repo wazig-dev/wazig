@@ -103,6 +103,12 @@ object_global_imports: std.array_hash_map.Auto(String, GlobalImport) = .empty,
 /// All globals for all objects.
 object_globals: std.ArrayList(ObjectGlobal) = .empty,
 
+/// Provides a mapping of both imports and provided tags to symbol name.
+/// Local tags may be unnamed.
+object_tag_imports: std.array_hash_map.Auto(String, TagImport) = .empty,
+/// All tags for all objects.
+object_tags: std.ArrayList(ObjectTag) = .empty,
+
 /// All table imports for all objects.
 object_table_imports: std.array_hash_map.Auto(String, TableImport) = .empty,
 /// All parsed table sections for all objects.
@@ -216,6 +222,7 @@ hidden_function_exports: std.array_hash_map.Auto(String, FunctionIndex) = .empty
 global_exports: std.ArrayList(GlobalExport) = .empty,
 /// Tracks the value at the end of prelink.
 global_exports_len: u32 = 0,
+tag_exports: std.ArrayList(TagExport) = .empty,
 
 /// Ordered list of non-import functions that will appear in the final binary.
 /// Empty until prelink.
@@ -265,6 +272,11 @@ globals: std.array_hash_map.Auto(GlobalImport.Resolution, void) = .empty,
 globals_end_prelink: u32 = 0,
 global_imports: std.array_hash_map.Auto(String, GlobalImportId) = .empty,
 
+/// Ordered list of non-import tags that will appear in the final binary.
+/// Empty until prelink.
+tags: std.array_hash_map.Auto(TagImport.Resolution, void) = .empty,
+tag_imports: std.array_hash_map.Auto(String, TagImport.Index) = .empty,
+
 /// Ordered list of non-import tables that will appear in the final binary.
 /// Empty until prelink.
 tables: std.array_hash_map.Auto(TableImport.Resolution, void) = .empty,
@@ -309,6 +321,34 @@ tag_name_offs: std.ArrayList(u32) = .empty,
 pub const TagNameOff = extern struct {
     off: u32,
     len: u32,
+};
+
+/// Index into `tag_imports` followed by `tags`.
+pub const TagIndex = enum(u32) {
+    _,
+
+    pub fn fromResolution(wasm: *const Wasm, resolution: TagImport.Resolution) ?TagIndex {
+        const i = wasm.tags.getIndex(resolution) orelse return null;
+        return @fromBackingInt(@intCast(wasm.flush_buffer.tag_imports.entries.len + i));
+    }
+
+    pub fn fromObjectTag(wasm: *const Wasm, index: ObjectTagIndex) TagIndex {
+        return fromResolution(wasm, .fromObjectTag(index)).?;
+    }
+
+    pub fn fromObjectTagHandlingWeak(wasm: *const Wasm, index: ObjectTagIndex) TagIndex {
+        const tag = index.ptr(wasm);
+        return if (tag.flags.binding == .weak)
+            fromSymbolName(wasm, tag.name.unwrap().?)
+        else
+            fromObjectTag(wasm, index);
+    }
+
+    pub fn fromSymbolName(wasm: *const Wasm, name: String) TagIndex {
+        if (wasm.flush_buffer.tag_imports.getIndex(name)) |i| return @fromBackingInt(@intCast(i));
+        const import = wasm.object_tag_imports.getPtr(name).?;
+        return fromResolution(wasm, import.resolution).?;
+    }
 };
 
 pub const UavFixup = extern struct {
@@ -386,6 +426,11 @@ pub const FunctionIndex = enum(u32) {
 pub const GlobalExport = extern struct {
     name: String,
     global_index: GlobalIndex,
+};
+
+pub const TagExport = extern struct {
+    name: String,
+    resolution: TagImport.Resolution,
 };
 
 pub fn shouldExportStackPointerForConfig(
@@ -1636,6 +1681,91 @@ pub const ObjectGlobal = extern struct {
     }
 };
 
+pub const TagImport = extern struct {
+    flags: SymbolFlags,
+    module_name: OptionalString,
+    /// May be different than the key which is a symbol name.
+    name: String,
+    source_location: SourceLocation,
+    resolution: Resolution,
+    type: FunctionType.Index,
+
+    pub const Resolution = enum(u32) {
+        unresolved,
+        _,
+
+        pub fn fromObjectTag(index: ObjectTagIndex) Resolution {
+            return @fromBackingInt(@backingInt(index) + 1);
+        }
+
+        pub fn unpack(resolution: Resolution) union(enum) {
+            unresolved,
+            object_tag: ObjectTagIndex,
+        } {
+            return switch (resolution) {
+                .unresolved => .unresolved,
+                _ => .{ .object_tag = @fromBackingInt(@backingInt(resolution) - 1) },
+            };
+        }
+
+        pub fn flags(resolution: Resolution, wasm: *const Wasm) SymbolFlags {
+            return switch (resolution.unpack()) {
+                .unresolved => unreachable,
+                .object_tag => |index| index.ptr(wasm).flags,
+            };
+        }
+
+        pub fn name(resolution: Resolution, wasm: *const Wasm) OptionalString {
+            return switch (resolution.unpack()) {
+                .unresolved => unreachable,
+                .object_tag => |index| index.ptr(wasm).name,
+            };
+        }
+
+        pub fn typeIndex(resolution: Resolution, wasm: *const Wasm) FunctionType.Index {
+            return switch (resolution.unpack()) {
+                .unresolved => unreachable,
+                .object_tag => |index| index.ptr(wasm).type_index,
+            };
+        }
+    };
+
+    pub const Index = enum(u32) {
+        _,
+
+        pub fn key(index: Index, wasm: *const Wasm) *String {
+            return &wasm.object_tag_imports.keys()[@backingInt(index)];
+        }
+
+        pub fn value(index: Index, wasm: *const Wasm) *TagImport {
+            return &wasm.object_tag_imports.values()[@backingInt(index)];
+        }
+
+        pub fn symbolName(index: Index, wasm: *const Wasm) String {
+            return index.key(wasm).*;
+        }
+
+        pub fn importName(index: Index, wasm: *const Wasm) String {
+            return index.value(wasm).name;
+        }
+
+        pub fn moduleName(index: Index, wasm: *const Wasm) OptionalString {
+            return index.value(wasm).module_name;
+        }
+
+        pub fn typeIndex(index: Index, wasm: *const Wasm) FunctionType.Index {
+            return index.value(wasm).type;
+        }
+    };
+};
+
+pub const ObjectTag = extern struct {
+    name: OptionalString,
+    flags: SymbolFlags,
+    type_index: FunctionType.Index,
+    object_index: ObjectIndex,
+};
+
 pub const RefType1 = enum(u2) {
     funcref,
     externref,
@@ -1845,6 +1975,24 @@ pub const ObjectGlobalIndex = enum(u32) {
         const import = wasm.object_global_imports.getPtr(import_name).?;
         assert(import.resolution != .unresolved); // otherwise it should resolve to this one.
         return import.resolution.unpack(wasm).object_global;
+    }
+};
+
+/// Index into `Wasm.object_tags`.
+pub const ObjectTagIndex = enum(u32) {
+    _,
+
+    pub fn ptr(index: ObjectTagIndex, wasm: *const Wasm) *ObjectTag {
+        return &wasm.object_tags.items[@backingInt(index)];
+    }
+
+    pub fn chaseWeak(index: ObjectTagIndex, wasm: *const Wasm) ObjectTagIndex {
+        const tag = index.ptr(wasm);
+        if (tag.flags.binding != .weak) return index;
+        const import_name = tag.name.unwrap().?;
+        const import = wasm.object_tag_imports.getPtr(import_name).?;
+        assert(import.resolution != .unresolved);
+        return import.resolution.unpack().object_tag;
     }
 };
 
@@ -3240,6 +3388,10 @@ pub const ObjectRelocation = struct {
         // These use `Pointee.symbol_name`.
         global_import_index_i32,
         global_import_index_leb,
+        // These use `Pointee.tag`.
+        tag_index_leb,
+        // These use `Pointee.symbol_name`.
+        tag_import_index_leb,
         // These use `Pointee.data`.
         memory_addr_i32,
         memory_addr_i64,
@@ -3275,7 +3427,7 @@ pub const ObjectRelocation = struct {
 
         pub fn fromType(t: Object.RelocationType) Tag {
             return switch (t) {
-                .event_index_leb => unreachable,
+                .tag_index_leb => .tag_index_leb,
                 .function_index_i32 => .function_index_i32,
                 .function_index_leb => .function_index_leb,
                 .function_offset_i32 => .function_offset_i32,
@@ -3307,7 +3459,7 @@ pub const ObjectRelocation = struct {
 
         pub fn fromTypeImport(t: Object.RelocationType) Tag {
             return switch (t) {
-                .event_index_leb => unreachable,
+                .tag_index_leb => .tag_import_index_leb,
                 .function_index_i32 => .function_import_index_i32,
                 .function_index_leb => .function_import_index_leb,
                 .function_offset_i32 => .function_import_offset_i32,
@@ -3345,6 +3497,7 @@ pub const ObjectRelocation = struct {
         section: ObjectSectionIndex,
         function: ObjectFunctionIndex,
         global: ObjectGlobalIndex,
+        tag: ObjectTagIndex,
         table: ObjectTableIndex,
     };
 
@@ -3444,7 +3597,7 @@ pub const Comdat = struct {
 
     pub const Symbol = struct {
         kind: Comdat.Symbol.Type,
-        /// Index of the data segment/function/global/event/table within a WASM module.
+        /// Index of the data segment/function/global/tag/table within a WASM module.
         /// The object must not be an import.
         index: u32,
 
@@ -3458,7 +3611,7 @@ pub const Comdat = struct {
             data = 0,
             function = 1,
             global = 2,
-            event = 3,
+            tag = 3,
             table = 4,
             section = 5,
         };
@@ -3804,6 +3957,8 @@ pub fn deinit(wasm: *Wasm) void {
     wasm.object_functions.deinit(gpa);
     wasm.object_global_imports.deinit(gpa);
     wasm.object_globals.deinit(gpa);
+    wasm.object_tag_imports.deinit(gpa);
+    wasm.object_tags.deinit(gpa);
     wasm.object_table_imports.deinit(gpa);
     wasm.object_tables.deinit(gpa);
     wasm.object_memory_imports.deinit(gpa);
@@ -3829,6 +3984,9 @@ pub fn deinit(wasm: *Wasm) void {
     wasm.asm_globals.deinit(gpa);
     wasm.global_exports.deinit(gpa);
     wasm.global_imports.deinit(gpa);
+    wasm.tag_exports.deinit(gpa);
+    wasm.tag_imports.deinit(gpa);
+    wasm.tags.deinit(gpa);
     wasm.table_imports.deinit(gpa);
     wasm.tables.deinit(gpa);
     wasm.data_imports.deinit(gpa);
@@ -4124,6 +4282,10 @@ pub fn prelink(wasm: *Wasm, prog_node: std.Progress.Node) link.Error!void {
                 continue;
             }
         }
+        if (wasm.object_tag_imports.getPtr(exp_name_interned)) |import| {
+            import.flags.exported = true;
+            if (import.resolution != .unresolved) continue;
+        }
         if (wasm.object_table_imports.getPtr(exp_name_interned)) |import| {
             if (import.resolution != .unresolved) {
                 import.flags.exported = true;
@@ -4202,6 +4364,12 @@ pub fn prelink(wasm: *Wasm, prog_node: std.Progress.Node) link.Error!void {
         }
     }
     wasm.global_exports_len = @intCast(wasm.global_exports.items.len);
+
+    for (wasm.object_tag_imports.keys(), wasm.object_tag_imports.values(), 0..) |name, *import, i| {
+        if (import.flags.isIncluded(rdynamic, is_obj)) {
+            try markTagImport(wasm, name, import, @fromBackingInt(@intCast(i)));
+        }
+    }
 
     for (wasm.object_table_imports.keys(), wasm.object_table_imports.values(), 0..) |name, *import, i| {
         if (import.flags.isIncluded(rdynamic, is_obj)) {
@@ -4381,6 +4549,46 @@ fn markGlobal(wasm: *Wasm, i: ObjectGlobalIndex, override_export: bool) link.Err
     try wasm.markRelocations(global.relocations(wasm));
 }
 
+pub fn markTagImport(
+    wasm: *Wasm,
+    name: String,
+    import: *TagImport,
+    tag_index: TagImport.Index,
+) link.Error!void {
+    if (import.flags.alive) return;
+    import.flags.alive = true;
+
+    const gpa = wasm.base.comp.gpa;
+    try wasm.tags.ensureUnusedCapacity(gpa, 1);
+
+    if (import.resolution == .unresolved) {
+        try wasm.tag_imports.put(gpa, name, tag_index);
+    } else {
+        try markTag(wasm, import.resolution.unpack().object_tag, import.flags.exported);
+    }
+}
+
+fn markTag(wasm: *Wasm, index: ObjectTagIndex, override_export: bool) link.Error!void {
+    const comp = wasm.base.comp;
+    const gpa = comp.gpa;
+    const tag = index.ptr(wasm);
+    const should_export = !wasm.base.isRelocatable() and
+        (override_export or tag.flags.isExported(comp.config.rdynamic));
+    const gop = try wasm.tags.getOrPut(gpa, .fromObjectTag(index));
+    if (should_export) {
+        const name = tag.name.unwrap().?;
+        for (wasm.tag_exports.items) |existing| {
+            if (existing.name == name) break;
+        } else try wasm.tag_exports.append(gpa, .{
+            .name = name,
+            .resolution = .fromObjectTag(index),
+        });
+    }
+    if (gop.found_existing) return;
+
+    try markObject(wasm, tag.object_index);
+}
+
 pub fn markTableImport(
     wasm: *Wasm,
     name: String,
@@ -4501,6 +4709,11 @@ fn markRelocations(wasm: *Wasm, relocs: ObjectRelocation.IterableSlice) link.Err
                 const i: GlobalImport.Index = @fromBackingInt(@intCast(wasm.object_global_imports.getIndex(name).?));
                 try markGlobalImport(wasm, name, i.value(wasm), i);
             },
+            .tag_import_index_leb => {
+                const name = pointee.symbol_name;
+                const i: TagImport.Index = @fromBackingInt(@intCast(wasm.object_tag_imports.getIndex(name).?));
+                try markTagImport(wasm, name, i.value(wasm), i);
+            },
             .table_import_number_leb => {
                 const name = pointee.symbol_name;
                 const i: TableImport.Index = @fromBackingInt(@intCast(wasm.object_table_imports.getIndex(name).?));
@@ -4542,6 +4755,7 @@ fn markRelocations(wasm: *Wasm, relocs: ObjectRelocation.IterableSlice) link.Err
             .global_index_leb,
             .global_index_i32,
             => try markGlobal(wasm, pointee.global.chaseWeak(wasm), false),
+            .tag_index_leb => try markTag(wasm, pointee.tag.chaseWeak(wasm), false),
             .table_number_leb,
             => try markTable(wasm, pointee.table.chaseWeak(wasm)),
 
@@ -4621,6 +4835,7 @@ pub fn flush(
     try wasm.flush_buffer.missing_exports.reinit(gpa, wasm.missing_exports.keys(), &.{});
     try wasm.flush_buffer.function_imports.reinit(gpa, wasm.function_imports.keys(), wasm.function_imports.values());
     try wasm.flush_buffer.global_imports.reinit(gpa, wasm.global_imports.keys(), wasm.global_imports.values());
+    try wasm.flush_buffer.tag_imports.reinit(gpa, wasm.tag_imports.keys(), wasm.tag_imports.values());
     try wasm.flush_buffer.data_imports.reinit(gpa, wasm.data_imports.keys(), wasm.data_imports.values());
 
     return wasm.flush_buffer.finish(wasm) catch |err| switch (err) {
