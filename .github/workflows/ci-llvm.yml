@@ -14,6 +14,7 @@ on:
       - lib/**
       - scripts/fetch_release_input.py
       - scripts/smoke_release.py
+      - scripts/tzst.py
       - src/**
       - test/behavior.zig
       - test/behavior/**

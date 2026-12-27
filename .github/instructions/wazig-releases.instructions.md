@@ -4,4 +4,6 @@ Follow `doc/releasing.md`. `wazig` (native, with LLVM), `wazigb` (native, withou
 
 - Release notes include a `### Highlights` section, using unquoted `#<number>` (or `owner/repo#<number>`) references so GitHub auto-links them, plus the install commands, the known limitations, and what is experimental.
 - Install commands need `ghr` v0.11.1 or later. `ghr install wazig-dev/wazig` installs `wazig`, and the others are selected by name, such as `ghr install wazig-dev/wazig/wazigb`.
+- Link to `ghr` as <https://cataggar.github.io/ghr/>.
+- A release has only the 11 files that staging makes: `wazig-<arch>-<os>.tzst`, `wazigb-<arch>-<os>.tzst`, `wazigi.tzst`, and `wazigi.tzst.ghr`. Their names have no version, and every archive is `.tzst`, even for Windows. Do not publish `SHA256SUMS`, `SOURCE.txt`, or other checksum files.
 - Never replace a published file. Publish a new version instead.

@@ -30,10 +30,10 @@ These are bugs, and belong in a normal issue: compiler crashes and hangs on malf
 
 ## Verifying a release
 
-Releases built from `wazig-dev/wazig` include `SHA256SUMS` and GitHub build provenance attestations. The checksums only detect corrupted downloads. The attestation shows which commit and workflow built an archive:
+Releases built from `wazig-dev/wazig` have GitHub build provenance attestations, which show which commit and workflow built each file. `ghr` checks them, and the SHA-256 digest that GitHub keeps for each file, when it installs a release. To check a file yourself:
 
 ```sh
-gh attestation verify wazigi.tar.zst --repo wazig-dev/wazig
+gh attestation verify wazigi.tzst --repo wazig-dev/wazig
 ```
 
 The archives are not signed with minisign, and the macOS and Windows executables are not code signed.

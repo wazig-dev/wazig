@@ -64,8 +64,8 @@ class PackageWazigiBundleTests(unittest.TestCase):
             out_dir = root / "dist"
 
             archive_path, sidecar_path = package_wazigi_bundle.package_bundle("wazigi", prefix, out_dir)
-            self.assertEqual(archive_path, out_dir / "wazigi.tar.zst")
-            self.assertEqual(sidecar_path, out_dir / "wazigi.tar.zst.ghr")
+            self.assertEqual(archive_path, out_dir / "wazigi.tzst")
+            self.assertEqual(sidecar_path, out_dir / "wazigi.tzst.ghr")
 
             members = package_wazigi_bundle.verify_bundle(archive_path, sidecar_path, "wazigi")
             self.assertIn("wazigi.wasm", members)

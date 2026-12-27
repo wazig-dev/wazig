@@ -4,6 +4,7 @@ This document catalogs the compiler, linker, standard library, and C library (`l
 
 ## Unreleased
 
+- **Release files:** every archive is a `.tzst` file, including for Windows, and the names no longer have the version, such as `wazig-x86_64-windows.tzst` and `wazigi.tzst`. Releases no longer include `SHA256SUMS` or `SOURCE.txt`: `ghr` checks the SHA-256 that GitHub keeps for each file and its attestation.
 - **WebAssembly exception flags:** C files compile normally when their module enables `exception_handling` but the file does not use exceptions. In `zig cc` and `zig c++`, `-fwasm-exceptions`, `-mllvm -wasm-enable-eh`, and `-mllvm -wasm-enable-sjlj` enable that target feature automatically.
 - **Waiting for descriptors and waitables together on Preview 3:** `__wasip3_poll_waitables` from `<wasi/poll-waitables.h>` is like `poll`, but also waits for component model waitables, such as an async call in progress.
 - **C++ exceptions on WASI:** with the `exception_handling` CPU feature (for example `-mcpu=generic+exception_handling -fwasm-exceptions`), C++ programs for `wasm32-wasip2` and `wasm32-wasip3` can throw and catch exceptions. libc++ and libc++abi are built with exceptions, libunwind provides the Wasm landing pad and the `__cpp_exception` tag, and C and C++ code uses the standard (exnref) encoding by default; pass `-mllvm -wasm-use-legacy-eh=true` for the legacy one.

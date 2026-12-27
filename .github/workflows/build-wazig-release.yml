@@ -93,7 +93,6 @@ jobs:
           python3 scripts/package_native_bundle.py \
             --flavor wazig \
             --target "${NATIVE_TARGET}" \
-            --version "${VERSION_STRING}" \
             --stage-prefix "$RUNNER_TEMP/stage3-${NATIVE_TARGET}" \
             --out-dir dist
           rm -rf "$RUNNER_TEMP/stage3-${NATIVE_TARGET}"
@@ -120,11 +119,10 @@ jobs:
           python3 scripts/package_native_bundle.py \
             --flavor wazig \
             --target "${CROSS_TARGET}" \
-            --version "${VERSION_STRING}" \
             --stage-prefix "$RUNNER_TEMP/stage3-${CROSS_TARGET}" \
             --out-dir dist
           rm -rf "$RUNNER_TEMP/stage3-${CROSS_TARGET}"
-          ls -lh "dist/wazig-x86_64-linux-${VERSION_STRING}.tar.zst" "dist/wazig-aarch64-linux-${VERSION_STRING}.tar.zst"
+          ls -lh dist/wazig-x86_64-linux.tzst dist/wazig-aarch64-linux.tzst
 
       - name: Smoke-test native Linux wazig
         shell: bash
@@ -139,8 +137,8 @@ jobs:
           rm -rf "$EXTRACT_DIR" "$SMOKE_DIR"
           mkdir -p "$EXTRACT_DIR" "$SMOKE_DIR"
 
-          zstd -dc "dist/wazig-${NATIVE_TARGET}-${VERSION_STRING}.tar.zst" | tar -C "$EXTRACT_DIR" -xf -
-          WAZIG_BIN="$EXTRACT_DIR/wazig-${NATIVE_TARGET}-${VERSION_STRING}/wazig"
+          zstd -dc "dist/wazig-${NATIVE_TARGET}.tzst" | tar -C "$EXTRACT_DIR" -xf -
+          WAZIG_BIN="$EXTRACT_DIR/wazig-${NATIVE_TARGET}/wazig"
 
           (
             cd "$SMOKE_DIR"
@@ -154,7 +152,7 @@ jobs:
 
             ENV_OUT="$("$WAZIG_BIN" env)"
             printf '%s\n' "$ENV_OUT" | grep -Fq ".wazig_version = \"${VERSION_STRING}\""
-            printf '%s\n' "$ENV_OUT" | grep -Fq "/wazig-${NATIVE_TARGET}-${VERSION_STRING}/lib"
+            printf '%s\n' "$ENV_OUT" | grep -Fq "/wazig-${NATIVE_TARGET}/lib"
 
             cat > helper.c <<'EOF'
           #include <stdint.h>
@@ -275,7 +273,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wazig-linux
-          path: dist/wazig-*-linux-*.tar.zst
+          path: dist/wazig-*-linux.tzst
           retention-days: 7
           if-no-files-found: error
 
@@ -320,23 +318,22 @@ jobs:
             -Dno-langref \
             -Dversion-string="$VERSION"
 
-      - name: Package .tar.zst bundle
+      - name: Package .tzst bundle
         shell: bash
         run: |
           set -euxo pipefail
           python3 scripts/package_native_bundle.py \
             --flavor wazig \
             --target "${{ matrix.target }}" \
-            --version "$VERSION" \
             --stage-prefix "$RUNNER_TEMP/stage3-${{ matrix.target }}" \
             --out-dir dist
-          ls -lh "dist/wazig-${{ matrix.target }}-${VERSION}.tar.zst"
+          ls -lh "dist/wazig-${{ matrix.target }}.tzst"
 
       - name: Upload macOS archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wazig-${{ matrix.target }}
-          path: dist/wazig-${{ matrix.target }}-*.tar.zst
+          path: dist/wazig-${{ matrix.target }}.tzst
           retention-days: 7
           if-no-files-found: error
 
@@ -392,18 +389,22 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Remove-Item -Recurse -Force $env:LLVM_PREFIX -ErrorAction SilentlyContinue
 
-      - name: Package .zip bundle
+      # windows-11-arm has no zstd command, so packaging uses Python 3.14's zstd module there.
+      - name: Set up Python 3.14
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Package .tzst bundle
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $versionString = $env:VERSION
           $stagePrefix = "$env:RUNNER_TEMP\stage3-$env:TARGET"
           if (Test-Path dist) { Remove-Item -Recurse -Force dist }
 
           python scripts/package_native_bundle.py `
             --flavor wazig `
             --target "$env:TARGET" `
-            --version "$versionString" `
             --stage-prefix "$stagePrefix" `
             --out-dir dist
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -413,6 +414,6 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wazig-${{ matrix.target }}
-          path: dist/wazig-${{ matrix.target }}-*.zip
+          path: dist/wazig-${{ matrix.target }}.tzst
           retention-days: 7
           if-no-files-found: error

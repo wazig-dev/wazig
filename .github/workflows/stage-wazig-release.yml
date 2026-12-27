@@ -16,6 +16,7 @@ on:
       - scripts/package_wazigi_bundle.py
       - scripts/release_gate.py
       - scripts/smoke_release.py
+      - scripts/tzst.py
 
 permissions:
   contents: read
@@ -53,6 +54,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # 3.14 has the zstd module, so that the tests also cover packaging without the zstd command.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
 
       - name: Test the release scripts
         run: |
@@ -115,12 +121,20 @@ jobs:
           python3 scripts/fetch_release_input.py --out-dir "$RUNNER_TEMP" wasmtime-v52.0.0-x86_64-linux.tar.xz
           echo "$RUNNER_TEMP/wasmtime-v52.0.0-x86_64-linux" >> "$GITHUB_PATH"
 
+      # windows-11-arm has no zstd command, so the archive is extracted with Python 3.14's zstd module.
+      - name: Set up Python 3.14
+        id: python
+        if: runner.os == 'Windows'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
       - name: Run the packaged archive
         shell: bash
+        env:
+          PYTHON: ${{ steps.python.outputs.python-path || 'python3' }}
         run: |
-          python=python3
-          command -v python3 >/dev/null || python=python
-          "$python" scripts/smoke_release.py archives/"${FLAVOR}-${TARGET}-${VERSION}".* \
+          "$PYTHON" scripts/smoke_release.py "archives/${FLAVOR}-${TARGET}.tzst" \
             --flavor "$FLAVOR" --version "$VERSION"
 
   # Separate from the matrix, so that a missing Intel runner does not hide the other results.
@@ -162,7 +176,7 @@ jobs:
         shell: bash
         run: |
           for flavor in wazig wazigb; do
-            python3 scripts/smoke_release.py archives/"${flavor}-aarch64-macos-${VERSION}".* \
+            python3 scripts/smoke_release.py "archives/${flavor}-aarch64-macos.tzst" \
               --flavor "$flavor" --version "$VERSION"
           done
 
@@ -198,7 +212,7 @@ jobs:
           path: candidate
           merge-multiple: true
 
-      - name: Verify the complete candidate and write checksums
+      - name: Verify the complete candidate
         working-directory: candidate
         env:
           REF_NAME: ${{ github.ref_name }}
@@ -206,17 +220,17 @@ jobs:
         run: |
           set -euo pipefail
           expected=(
-            "wazig-aarch64-linux-${VERSION}.tar.zst"
-            "wazig-aarch64-macos-${VERSION}.tar.zst"
-            "wazig-aarch64-windows-${VERSION}.zip"
-            "wazig-x86_64-linux-${VERSION}.tar.zst"
-            "wazig-x86_64-macos-${VERSION}.tar.zst"
-            "wazig-x86_64-windows-${VERSION}.zip"
-            "wazigb-aarch64-linux-${VERSION}.tar.zst"
-            "wazigb-aarch64-macos-${VERSION}.tar.zst"
-            "wazigb-x86_64-linux-${VERSION}.tar.zst"
-            wazigi.tar.zst
-            wazigi.tar.zst.ghr
+            wazig-aarch64-linux.tzst
+            wazig-aarch64-macos.tzst
+            wazig-aarch64-windows.tzst
+            wazig-x86_64-linux.tzst
+            wazig-x86_64-macos.tzst
+            wazig-x86_64-windows.tzst
+            wazigb-aarch64-linux.tzst
+            wazigb-aarch64-macos.tzst
+            wazigb-x86_64-linux.tzst
+            wazigi.tzst
+            wazigi.tzst.ghr
           )
           export LC_ALL=C
           shopt -s dotglob nullglob
@@ -225,8 +239,15 @@ jobs:
           for asset in "${expected[@]}"; do
             test -f "$asset" && test -s "$asset" || { echo "::error::Not a nonempty file: $asset"; exit 1; }
           done
-          sha256sum "${expected[@]}" > SHA256SUMS
-          printf 'Ref: %s\nCommit: %s\nVersion: %s\n' "$REF_NAME" "$GITHUB_SHA" "$VERSION" > SOURCE.txt
+          {
+            echo "### release-candidate-${VERSION}"
+            echo
+            echo "Built from \`${REF_NAME}\` at ${GITHUB_SHA}."
+            echo
+            echo '| File | SHA-256 |'
+            echo '| --- | --- |'
+            sha256sum "${expected[@]}" | awk '{ printf "| `%s` | `%s` |\n", $2, $1 }'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -250,4 +271,4 @@ jobs:
 
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-checksums: candidate/SHA256SUMS
+          subject-path: candidate/*

@@ -256,7 +256,7 @@ jobs:
         run: |
           NOTES="Experimental build of Zig at tag \`${TAG}\` with \`libc\` migrated to Zig (\`lib/c\`).
 
-          Install using [ghr](https://github.com/cataggar/ghr):
+          Install using [ghr](https://cataggar.github.io/ghr/):
 
           \`\`\`sh
           ghr install ${GITHUB_REPOSITORY}@${TAG}

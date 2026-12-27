@@ -73,7 +73,7 @@ jobs:
               -Dversion-string="${VERSION_STRING}"
           done
 
-      - name: Package .tar.zst bundles and smoke-test native wazigb
+      - name: Package .tzst bundles and smoke-test native wazigb
         shell: bash
         run: |
           set -euxo pipefail
@@ -84,12 +84,10 @@ jobs:
             python3 scripts/package_native_bundle.py \
               --flavor wazigb \
               --target "${TARGET}" \
-              --version "${VERSION_STRING}" \
               --stage-prefix "$RUNNER_TEMP/stage3-${TARGET}" \
               --out-dir dist
           done
-          ls -lh "dist/wazigb-x86_64-linux-${VERSION_STRING}.tar.zst" "dist/wazigb-aarch64-linux-${VERSION_STRING}.tar.zst" \
-            "dist/wazigb-aarch64-macos-${VERSION_STRING}.tar.zst"
+          ls -lh dist/wazigb-x86_64-linux.tzst dist/wazigb-aarch64-linux.tzst dist/wazigb-aarch64-macos.tzst
 
           NATIVE_TARGET="${HOST_ARCH}-linux"
           if [ "${HOST_ARCH}" = "x86_64" ]; then
@@ -103,8 +101,8 @@ jobs:
           rm -rf "$EXTRACT_DIR" "$SMOKE_DIR"
           mkdir -p "$EXTRACT_DIR" "$SMOKE_DIR"
 
-          zstd -dc "dist/wazigb-${NATIVE_TARGET}-${VERSION_STRING}.tar.zst" | tar -C "$EXTRACT_DIR" -xf -
-          WAZIGB_BIN="$EXTRACT_DIR/wazigb-${NATIVE_TARGET}-${VERSION_STRING}/wazigb"
+          zstd -dc "dist/wazigb-${NATIVE_TARGET}.tzst" | tar -C "$EXTRACT_DIR" -xf -
+          WAZIGB_BIN="$EXTRACT_DIR/wazigb-${NATIVE_TARGET}/wazigb"
 
           (
             cd "$SMOKE_DIR"
@@ -118,7 +116,7 @@ jobs:
 
             ENV_OUT="$("$WAZIGB_BIN" env)"
             printf '%s\n' "$ENV_OUT" | grep -Fq ".wazig_version = \"${VERSION_STRING}\""
-            printf '%s\n' "$ENV_OUT" | grep -Fq "/wazigb-${NATIVE_TARGET}-${VERSION_STRING}/lib"
+            printf '%s\n' "$ENV_OUT" | grep -Fq "/wazigb-${NATIVE_TARGET}/lib"
 
             cat > helper.c <<'EOF'
           #include <stdint.h>
@@ -217,5 +215,5 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wazigb-release-assets
-          path: dist/wazigb-*.tar.zst
+          path: dist/wazigb-*.tzst
           if-no-files-found: error

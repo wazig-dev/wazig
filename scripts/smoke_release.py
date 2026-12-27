@@ -15,9 +15,9 @@ import re
 import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
-import zipfile
+
+import tzst
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 log = logging.getLogger(__name__)
@@ -250,15 +250,8 @@ int main(void) {
 
 
 def extract(archive: Path, dest: Path) -> None:
-    if archive.suffix == ".zip":
-        with zipfile.ZipFile(archive) as zf:
-            zf.extractall(dest)
-        return
-    with subprocess.Popen(["zstd", "-dc", str(archive)], stdout=subprocess.PIPE) as proc:
-        with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
-            tf.extractall(dest, filter="data")
-    if proc.returncode != 0:
-        raise RuntimeError(f"zstd exited with status {proc.returncode}")
+    with tzst.reader(archive) as tf:
+        tf.extractall(dest, filter="data")
 
 
 def sidecar_command(sidecar: Path, bundle: Path) -> list[str]:

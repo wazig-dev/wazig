@@ -25,7 +25,7 @@ ZIG_LIB_DIR="$PWD/lib" "$HOST_ZIG" build \
   -Dno-langref
 ```
 
-Package `wazigi` into `wazigi.tar.zst` and `wazigi.tar.zst.ghr`:
+Package `wazigi` into `wazigi.tzst` and `wazigi.tzst.ghr`:
 
 ```sh
 python3 scripts/package_wazigi_bundle.py \
@@ -65,7 +65,6 @@ for TARGET in x86_64-linux aarch64-linux aarch64-macos; do
   python3 scripts/package_native_bundle.py \
     --flavor wazigb \
     --target "${TARGET}" \
-    --version 1.0.0-beta.2 \
     --stage-prefix "stage3-${TARGET}" \
     --out-dir dist
 done
@@ -107,7 +106,6 @@ for TARGET in x86_64-linux aarch64-linux; do
   python3 scripts/package_native_bundle.py \
     --flavor wazig \
     --target "${TARGET}" \
-    --version 1.0.0-beta.2 \
     --stage-prefix "stage3-${TARGET}" \
     --out-dir dist
 done

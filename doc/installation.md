@@ -6,7 +6,9 @@
 | [`wazigb`](#wazigb) | Linux x86_64 and aarch64, and macOS aarch64 | No | Projects without C or C++, in a smaller download |
 | [`wazigi`](#wazigi) | [Wasmtime](https://wasmtime.dev/) 52 | No | Compiling Zig to WebAssembly in a sandbox |
 
-Download a [release](https://github.com/wazig-dev/wazig/releases), or install one with [`ghr`](https://github.com/cataggar/ghr) v0.11.1 or later. All three compilers can be installed next to each other and next to `zig`.
+Download a [release](https://github.com/wazig-dev/wazig/releases), or install one with [`ghr`](https://cataggar.github.io/ghr/) v0.11.1 or later. All three compilers can be installed next to each other and next to `zig`.
+
+Each archive is a tar file compressed with zstd, named after the compiler and the computer it runs on, such as `wazig-x86_64-windows.tzst`. To extract one without `ghr`, run `zstd -dc wazig-x86_64-windows.tzst | tar -xf -`. Releases up to `v1.0.0-beta.2` have the version in each name, and use `.tar.zst`, or `.zip` for Windows.
 
 ## Upgrading
 
@@ -105,11 +107,11 @@ It can target WebAssembly and Linux. WASI cannot mark a file as executable, so r
 
 ### Running it directly with Wasmtime
 
-Each release has a `wazigi.tar.zst` archive, which holds `wazigi.wasm` and `lib/`, and a `wazigi.tar.zst.ghr` file, which tells `ghr` how to run it. To run it yourself, extract the archive and mount its `lib/` directory at `/lib`:
+Each release has a `wazigi.tzst` archive, which holds `wazigi.wasm` and `lib/`, and a `wazigi.tzst.ghr` file, which tells `ghr` how to run it. To run it yourself, extract the archive and mount its `lib/` directory at `/lib`:
 
 ```sh
 mkdir wazigi
-zstd -dc wazigi.tar.zst | tar -C wazigi -xf -
+zstd -dc wazigi.tzst | tar -C wazigi -xf -
 wasmtime run \
   -W component-model-memory64=y \
   -W component-model-async=y \

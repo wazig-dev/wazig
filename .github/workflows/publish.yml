@@ -57,7 +57,7 @@ jobs:
             PRERELEASE=""
           fi
 
-          NOTES="Mirrored https://ziglang.org/download/ . Verified with their minisig. Install using [ghr](https://github.com/cataggar/ghr):
+          NOTES="Mirrored https://ziglang.org/download/ . Verified with their minisig. Install using [ghr](https://cataggar.github.io/ghr/):
 
           \`\`\`
           ghr install ${GITHUB_REPOSITORY}@${TAG} RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U

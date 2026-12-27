@@ -12,7 +12,9 @@
    gh workflow run stage-wazig-release.yml --repo wazig-dev/wazig --ref v1.0.0-beta.2
    ```
 
-It builds `wazig`, `wazigb`, and `wazigi`, then runs the finished archives on every host in the [installation table](installation.md). If everything passes, it uploads a `release-candidate-<version>` artifact and attests its files. It cannot create or change a GitHub Release.
+It builds `wazig`, `wazigb`, and `wazigi`, then runs the finished archives on every host in the [installation table](installation.md). If everything passes, it uploads a `release-candidate-<version>` artifact and attests its files. Its summary shows the commit and the SHA-256 of each file. It cannot create or change a GitHub Release.
+
+The candidate has 11 files: `wazig-<arch>-<os>.tzst` for six hosts, `wazigb-<arch>-<os>.tzst` for three, `wazigi.tzst`, and `wazigi.tzst.ghr`. The names have no version, so a link such as <https://github.com/wazig-dev/wazig/releases/latest/download/wazig-x86_64-linux.tzst> always gets the latest release. Do not add checksum files, such as `SHA256SUMS`, or a `SOURCE.txt`: GitHub keeps the SHA-256 of each file, the attestation names the commit, and `ghr` checks both.
 
 GitHub often has no arm64 or Intel macOS runner, so the macOS archives are built on Linux. Each macOS smoke test has its own job. If GitHub gives up on finding a runner, the run continues with a warning that names the archives which still need a manual test. A test that ran and failed still stops the run.
 
@@ -20,25 +22,25 @@ Pull requests that change the pipeline run the same jobs with a `0.0.0-ci.N` ver
 
 ## Publish it
 
-1. Download the artifact and check it. `SOURCE.txt` must name the commit the tag points to.
+1. Check that the run built the commit the tag points to: the first two commands must print the same commit. Then download the artifact. The attestation of every file must verify.
 
    ```sh
+   gh run view <run-id> --repo wazig-dev/wazig --json headSha -q .headSha
+   git rev-parse 'v1.0.0-beta.2^{commit}'
    gh run download <run-id> --repo wazig-dev/wazig --name release-candidate-1.0.0-beta.2 --dir candidate
    cd candidate
-   sha256sum --check SHA256SUMS
-   cat SOURCE.txt
-   gh attestation verify wazigi.tar.zst --repo wazig-dev/wazig
+   for file in *; do gh attestation verify "$file" --repo wazig-dev/wazig; done
    ```
 
 2. Test every archive named by a missing-runner warning on a Mac with Python 3.12 or later, `zstd`, and Wasmtime 52, from the root of this repository. An Apple silicon Mac can test the Intel archive when Rosetta 2 is available. Do not publish if any command fails.
 
    ```sh
-   python3 scripts/smoke_release.py candidate/wazig-aarch64-macos-1.0.0-beta.2.tar.zst --flavor wazig --version 1.0.0-beta.2
-   python3 scripts/smoke_release.py candidate/wazigb-aarch64-macos-1.0.0-beta.2.tar.zst --flavor wazigb --version 1.0.0-beta.2
-   python3 scripts/smoke_release.py candidate/wazig-x86_64-macos-1.0.0-beta.2.tar.zst --flavor wazig --version 1.0.0-beta.2
+   python3 scripts/smoke_release.py candidate/wazig-aarch64-macos.tzst --flavor wazig --version 1.0.0-beta.2
+   python3 scripts/smoke_release.py candidate/wazigb-aarch64-macos.tzst --flavor wazigb --version 1.0.0-beta.2
+   python3 scripts/smoke_release.py candidate/wazig-x86_64-macos.tzst --flavor wazig --version 1.0.0-beta.2
    ```
 
-3. Create a draft release with all 13 files. Do not use `--prerelease`, even for a beta: `ghr install` without a version only finds the latest normal release.
+3. Create a draft release with all 11 files. Do not use `--prerelease`, even for a beta: `ghr install` without a version only finds the latest normal release.
 
    ```sh
    gh release create v1.0.0-beta.2 --repo wazig-dev/wazig --verify-tag --draft --title "wazig v1.0.0-beta.2" --notes-file notes.md *

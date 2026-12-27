@@ -60,7 +60,7 @@ jobs:
             -Dno-langref \
             -Dversion-string="${VERSION}"
 
-      - name: Package .tar.zst bundle, write .tar.zst.ghr sidecar, and smoke-test with wasmtime
+      - name: Package .tzst bundle, write .tzst.ghr sidecar, and smoke-test with wasmtime
         shell: bash
         run: |
           set -euxo pipefail
@@ -70,16 +70,16 @@ jobs:
             --flavor "$FLAVOR" \
             --stage-prefix "$RUNNER_TEMP/stage3-${FLAVOR}" \
             --out-dir dist
-          ls -lh "dist/${FLAVOR}.tar.zst" "dist/${FLAVOR}.tar.zst.ghr"
+          ls -lh "dist/${FLAVOR}.tzst" "dist/${FLAVOR}.tzst.ghr"
 
           BUNDLE_DIR="$RUNNER_TEMP/extracted ${FLAVOR}/_unit"
           SHIM_BIN_DIR="$RUNNER_TEMP/extracted ${FLAVOR}/bin"
           SMOKE_DIR="$RUNNER_TEMP/smoke-${FLAVOR}"
           rm -rf "$RUNNER_TEMP/extracted ${FLAVOR}" "$SMOKE_DIR"
           mkdir -p "$BUNDLE_DIR" "$SHIM_BIN_DIR" "$SMOKE_DIR"
-          zstd -dc "dist/${FLAVOR}.tar.zst" | tar -C "$BUNDLE_DIR" -xf -
+          zstd -dc "dist/${FLAVOR}.tzst" | tar -C "$BUNDLE_DIR" -xf -
 
-          python3 - "$(command -v ghr)" "dist/${FLAVOR}.tar.zst.ghr" "$SHIM_BIN_DIR/${FLAVOR}" "${BUNDLE_DIR}/${FLAVOR}.wasm" <<'PY'
+          python3 - "$(command -v ghr)" "dist/${FLAVOR}.tzst.ghr" "$SHIM_BIN_DIR/${FLAVOR}" "${BUNDLE_DIR}/${FLAVOR}.wasm" <<'PY'
           import pathlib, struct, sys
           ghr_bin, sidecar_path, shim_out, target_wasm = sys.argv[1:5]
           ghr_bytes = pathlib.Path(ghr_bin).read_bytes()
@@ -232,13 +232,13 @@ jobs:
           rm -rf "$RUNNER_TEMP/extracted ${FLAVOR}" "$SMOKE_DIR"
 
       - name: Run the packaged archive
-        run: python3 scripts/smoke_release.py dist/wazigi.tar.zst --flavor wazigi --version "$VERSION"
+        run: python3 scripts/smoke_release.py dist/wazigi.tzst --flavor wazigi --version "$VERSION"
 
       - name: Stage wazigi archives
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wazigi-release-assets
           path: |
-            dist/wazigi.tar.zst
-            dist/wazigi.tar.zst.ghr
+            dist/wazigi.tzst
+            dist/wazigi.tzst.ghr
           if-no-files-found: error

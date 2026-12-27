@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package wazigi, the WASI compiler, with a Wasm-focused lib/ subset into wazigi.tar.zst and wazigi.tar.zst.ghr."""
+"""Package wazigi, the WASI compiler, with a Wasm-focused lib/ subset into wazigi.tzst and wazigi.tzst.ghr."""
 
 from __future__ import annotations
 
@@ -8,9 +8,9 @@ import fnmatch
 import logging
 from pathlib import Path
 import shutil
-import subprocess
-import tarfile
 import tempfile
+
+import tzst
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 log = logging.getLogger(__name__)
@@ -194,43 +194,11 @@ def stage_wasm_lib_subset(installed_lib_dir: Path, dest_lib_dir: Path) -> None:
                 raise ValueError(f"Forbidden file extension {ext!r} found in staged library: {path}")
 
 
-def create_tar_zst(staging_root: Path, flavor: str, archive_path: Path) -> None:
-    """Create a deterministic .tar.zst archive with window size <= 8 MiB (wlog <= 23)."""
-    archive_path.parent.mkdir(parents=True, exist_ok=True)
-    zstd_cmd = [
-        "zstd",
-        "-19",
-        "--zstd=wlog=23",
-        "-T0",
-        "-f",
-        "-o",
-        str(archive_path),
-    ]
-
-    def reset_tarinfo(info: tarfile.TarInfo) -> tarfile.TarInfo:
-        info.uid = 0
-        info.gid = 0
-        info.uname = ""
-        info.gname = ""
-        info.mtime = 0
-        info.pax_headers = {}
-        return info
-
-    def add_sorted(tf: tarfile.TarFile, path: Path, arcname: str) -> None:
-        tf.add(path, arcname=arcname, recursive=False, filter=reset_tarinfo)
-        if path.is_dir() and not path.is_symlink():
-            for child in sorted(path.iterdir(), key=lambda p: p.name):
-                add_sorted(tf, child, f"{arcname}/{child.name}")
-
-    with subprocess.Popen(zstd_cmd, stdin=subprocess.PIPE) as zstd_proc:
-        assert zstd_proc.stdin is not None
-        with tarfile.open(fileobj=zstd_proc.stdin, mode="w|", format=tarfile.PAX_FORMAT) as tf:
-            for top_name in (*LICENSE_FILES, f"{flavor}.wasm", "lib"):
-                add_sorted(tf, staging_root / top_name, top_name)
-        zstd_proc.stdin.close()
-        zstd_rc = zstd_proc.wait()
-    if zstd_rc != 0:
-        raise RuntimeError(f"zstd exited with status {zstd_rc}")
+def create_tzst(staging_root: Path, flavor: str, archive_path: Path) -> None:
+    """Create a deterministic .tzst archive with a window of at most 8 MiB, for ghr."""
+    with tzst.writer(archive_path) as tf:
+        for top_name in (*LICENSE_FILES, f"{flavor}.wasm", "lib"):
+            tzst.add_tree(tf, staging_root / top_name, top_name)
 
 
 def verify_bundle(archive_path: Path, sidecar_path: Path, flavor: str) -> list[str]:
@@ -240,19 +208,9 @@ def verify_bundle(archive_path: Path, sidecar_path: Path, flavor: str) -> list[s
     if not sidecar_path.is_file():
         raise FileNotFoundError(f"Missing sidecar manifest: {sidecar_path}")
 
-    subprocess.run(["zstd", "-t", "-q", str(archive_path)], check=True)
-
-    with subprocess.Popen(
-        ["zstd", "-dc", str(archive_path)],
-        stdout=subprocess.PIPE,
-    ) as zstd_proc:
-        assert zstd_proc.stdout is not None
-        tar_out = subprocess.check_output(["tar", "-tf", "-"], stdin=zstd_proc.stdout, text=True)
-        zstd_proc.stdout.close()
-        if zstd_proc.wait() != 0:
-            raise RuntimeError("zstd decompression failed while listing archive members")
-
-    members = [line.strip().lstrip("./") for line in tar_out.splitlines() if line.strip()]
+    tzst.check_window(archive_path)
+    with tzst.reader(archive_path) as tf:
+        members = [info.name.strip().lstrip("./").rstrip("/") for info in tf if info.name.strip()]
     member_set = set(members)
 
     wasm_member = f"{flavor}.wasm"
@@ -266,7 +224,7 @@ def verify_bundle(archive_path: Path, sidecar_path: Path, flavor: str) -> list[s
     for member in members:
         if member.endswith((".ghr", ".minisig", ".sigstore.json")):
             raise ValueError(f"Archive {archive_path} must not contain sidecar/signature file: {member}")
-        if any(member.startswith(prefix) for prefix in FORBIDDEN_ARCHIVE_PREFIXES):
+        if any(f"{member}/".startswith(prefix) for prefix in FORBIDDEN_ARCHIVE_PREFIXES):
             raise ValueError(f"Archive {archive_path} contains excluded native library path: {member}")
 
     sidecar_text = sidecar_path.read_text(encoding="utf-8")
@@ -279,7 +237,7 @@ def verify_bundle(archive_path: Path, sidecar_path: Path, flavor: str) -> list[s
 
 
 def package_bundle(flavor: str, stage_prefix: Path, out_dir: Path) -> tuple[Path, Path]:
-    """Stage and package wazigi.tar.zst and wazigi.tar.zst.ghr into out_dir."""
+    """Stage and package wazigi.tzst and wazigi.tzst.ghr into out_dir."""
     if flavor not in VALID_FLAVORS:
         raise ValueError(
             f"Unsupported WASI flavor {flavor!r}; expected one of {VALID_FLAVORS} "
@@ -301,10 +259,10 @@ def package_bundle(flavor: str, stage_prefix: Path, out_dir: Path) -> tuple[Path
         for name, repo_path in LICENSE_FILES.items():
             shutil.copyfile(REPO_ROOT / repo_path, staging_root / name)
 
-        archive_path = out_dir / f"{flavor}.tar.zst"
-        sidecar_path = out_dir / f"{flavor}.tar.zst.ghr"
+        archive_path = out_dir / f"{flavor}.tzst"
+        sidecar_path = out_dir / f"{flavor}.tzst.ghr"
 
-        create_tar_zst(staging_root, flavor, archive_path)
+        create_tzst(staging_root, flavor, archive_path)
         sidecar_path.write_text(GHR_MANIFEST_CONTENT, encoding="utf-8")
 
     members = verify_bundle(archive_path, sidecar_path, flavor)
@@ -337,7 +295,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--out-dir",
         default=Path("dist"),
         type=Path,
-        help="Output directory for wazigi.tar.zst and wazigi.tar.zst.ghr",
+        help="Output directory for wazigi.tzst and wazigi.tzst.ghr",
     )
     return parser.parse_args(argv)
 

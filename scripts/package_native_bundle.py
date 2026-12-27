@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package native wazig or wazigb (-Dflat -Dno-langref) into deterministic archives."""
+"""Package native wazig or wazigb (-Dflat -Dno-langref) into deterministic <flavor>-<target>.tzst archives."""
 
 from __future__ import annotations
 
@@ -7,12 +7,10 @@ import argparse
 import logging
 from pathlib import Path
 import shutil
-import stat
 import struct
-import subprocess
-import tarfile
 import tempfile
-import zipfile
+
+import tzst
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 log = logging.getLogger(__name__)
@@ -108,8 +106,8 @@ def exe_filename(flavor: str, target: str) -> str:
     return f"{flavor}.exe" if is_windows_target(target) else flavor
 
 
-def archive_extension(target: str) -> str:
-    return "zip" if is_windows_target(target) else "tar.zst"
+def bundle_name(flavor: str, target: str) -> str:
+    return f"{flavor}-{target}"
 
 
 def validate_flavor_and_target(flavor: str, target: str) -> None:
@@ -118,16 +116,6 @@ def validate_flavor_and_target(flavor: str, target: str) -> None:
     allowed = FLAVOR_TARGETS[flavor]
     if target not in allowed:
         raise ValueError(f"Unsupported target {target!r} for flavor {flavor!r}; expected one of {allowed}")
-
-
-def validate_version(version: str) -> None:
-    """Ensure version string is non-empty and safe for directory/archive naming."""
-    if not version or any(ch in version for ch in ("/", "\\", "\x00")) or any(ch.isspace() for ch in version):
-        raise ValueError(f"Invalid version string: {version!r}")
-    if version.startswith("v"):
-        raise ValueError(
-            f"Version string {version!r} must not start with 'v' (expected e.g. '1.0.0-beta.2')"
-        )
 
 
 def validate_static_elf64_binary(exe_path: Path, target: str) -> None:
@@ -275,8 +263,7 @@ def stage_native_bundle(stage_prefix: Path, bundle_dir: Path, flavor: str, targe
     bundle_dir.mkdir(parents=True, exist_ok=True)
     exe_dst = bundle_dir / dst_exe_name
     shutil.copy2(exe_src, exe_dst)
-    if not is_windows_target(target):
-        exe_dst.chmod(0o755)
+    exe_dst.chmod(0o755)
 
     for top_file in ("LICENSE", "README.md"):
         src = stage_prefix / top_file
@@ -296,113 +283,39 @@ def stage_native_bundle(stage_prefix: Path, bundle_dir: Path, flavor: str, targe
                 raise ValueError(f"Forbidden file extension {ext!r} found in staged library: {path}")
 
 
-def create_tar_zst(staging_root: Path, bundle_name: str, archive_path: Path) -> None:
-    """Create a deterministic .tar.zst archive with window size <= 8 MiB (wlog <= 23) for ghr."""
-    archive_path.parent.mkdir(parents=True, exist_ok=True)
-    zstd_cmd = [
-        "zstd",
-        "-19",
-        "--zstd=wlog=23",
-        "-T0",
-        "-f",
-        "-o",
-        str(archive_path),
-    ]
-
-    def reset_tarinfo(info: tarfile.TarInfo) -> tarfile.TarInfo:
-        info.uid = 0
-        info.gid = 0
-        info.uname = ""
-        info.gname = ""
-        info.mtime = 0
-        info.pax_headers = {}
-        return info
-
-    def add_sorted(tf: tarfile.TarFile, path: Path, arcname: str) -> None:
-        tf.add(path, arcname=arcname, recursive=False, filter=reset_tarinfo)
-        if path.is_dir() and not path.is_symlink():
-            for child in sorted(path.iterdir(), key=lambda p: p.name):
-                add_sorted(tf, child, f"{arcname}/{child.name}")
-
-    with subprocess.Popen(zstd_cmd, stdin=subprocess.PIPE) as zstd_proc:
-        assert zstd_proc.stdin is not None
-        with tarfile.open(fileobj=zstd_proc.stdin, mode="w|", format=tarfile.PAX_FORMAT) as tf:
-            add_sorted(tf, staging_root / bundle_name, bundle_name)
-        zstd_proc.stdin.close()
-        zstd_rc = zstd_proc.wait()
-    if zstd_rc != 0:
-        raise RuntimeError(f"zstd exited with status {zstd_rc}")
+def create_tzst(staging_root: Path, name: str, archive_path: Path) -> None:
+    """Create a deterministic .tzst archive with a window of at most 8 MiB, for ghr."""
+    with tzst.writer(archive_path) as tf:
+        tzst.add_tree(tf, staging_root / name, name)
 
 
-def create_zip(staging_root: Path, bundle_name: str, archive_path: Path) -> None:
-    """Create a deterministic .zip archive for Windows bundles."""
-    archive_path.parent.mkdir(parents=True, exist_ok=True)
-    bundle_root = staging_root / bundle_name
-
-    def iter_sorted(path: Path, rel: str) -> list[tuple[Path, str]]:
-        items: list[tuple[Path, str]] = [(path, rel)]
-        if path.is_dir() and not path.is_symlink():
-            for child in sorted(path.iterdir(), key=lambda p: p.name):
-                items.extend(iter_sorted(child, f"{rel}/{child.name}"))
-        return items
-
-    with zipfile.ZipFile(archive_path, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-        for path, arcname in iter_sorted(bundle_root, bundle_name):
-            if path.is_dir():
-                zi = zipfile.ZipInfo(f"{arcname}/", date_time=(1980, 1, 1, 0, 0, 0))
-                zi.external_attr = (stat.S_IFDIR | 0o755) << 16
-                zf.writestr(zi, b"")
-            else:
-                zi = zipfile.ZipInfo(arcname, date_time=(1980, 1, 1, 0, 0, 0))
-                zi.compress_type = zipfile.ZIP_DEFLATED
-                zi.external_attr = (stat.S_IFREG | 0o644) << 16
-                with path.open("rb") as src, zf.open(zi, mode="w") as dst:
-                    shutil.copyfileobj(src, dst, length=1024 * 1024)
-
-
-def verify_bundle(archive_path: Path, flavor: str, target: str, version: str) -> list[str]:
+def verify_bundle(archive_path: Path, flavor: str, target: str) -> list[str]:
     """Verify archive integrity and expected member layout."""
     validate_flavor_and_target(flavor, target)
-    validate_version(version)
     if not archive_path.is_file():
         raise FileNotFoundError(f"Missing archive: {archive_path}")
+    tzst.check_window(archive_path)
 
-    bundle_name = f"{flavor}-{target}-{version}"
-    bundle_prefix = f"{bundle_name}/"
+    name = bundle_name(flavor, target)
+    bundle_prefix = f"{name}/"
     dst_exe = exe_filename(flavor, target)
     unrenamed_exe = "zig.exe" if is_windows_target(target) else "zig"
 
     members: list[str] = []
     exe_mode: int | None = None
 
-    if is_windows_target(target):
-        with zipfile.ZipFile(archive_path, mode="r") as zf:
-            bad = zf.testzip()
-            if bad is not None:
-                raise ValueError(f"Corrupt zip entry {bad!r} in {archive_path}")
-            members = [name.lstrip("./").rstrip("/") for name in zf.namelist() if name.strip()]
-    else:
-        subprocess.run(["zstd", "-t", "-q", str(archive_path)], check=True)
-        with subprocess.Popen(
-            ["zstd", "-dc", str(archive_path)],
-            stdout=subprocess.PIPE,
-        ) as zstd_proc:
-            assert zstd_proc.stdout is not None
-            with tarfile.open(fileobj=zstd_proc.stdout, mode="r|*") as tf:
-                for info in tf:
-                    norm = info.name.strip().lstrip("./").rstrip("/")
-                    if not norm:
-                        continue
-                    members.append(norm)
-                    if norm == f"{bundle_prefix}{dst_exe}":
-                        exe_mode = info.mode
-            zstd_proc.stdout.close()
-            if zstd_proc.wait() != 0:
-                raise RuntimeError("zstd decompression failed while listing archive members")
+    with tzst.reader(archive_path) as tf:
+        for info in tf:
+            norm = info.name.strip().lstrip("./").rstrip("/")
+            if not norm:
+                continue
+            members.append(norm)
+            if norm == f"{bundle_prefix}{dst_exe}":
+                exe_mode = info.mode
 
     member_set = set(members)
     for member in members:
-        if member != bundle_name and not member.startswith(bundle_prefix):
+        if member != name and not member.startswith(bundle_prefix):
             raise ValueError(f"Archive {archive_path} contains member outside {bundle_prefix}: {member}")
         if member.endswith((".ghr", ".minisig", ".sigstore.json")):
             raise ValueError(f"Archive {archive_path} must not contain sidecar/signature file: {member}")
@@ -417,34 +330,29 @@ def verify_bundle(archive_path: Path, flavor: str, target: str, version: str) ->
         if expected not in member_set:
             raise ValueError(f"Archive {archive_path} is missing required member {expected}")
 
-    if not is_windows_target(target) and (exe_mode is None or (exe_mode & 0o111) == 0):
+    if exe_mode is None or (exe_mode & 0o111) == 0:
         raise ValueError(f"Archive {archive_path} binary {bundle_prefix}{dst_exe} is not executable (mode={exe_mode!r})")
 
     return members
 
 
-def package_bundle(flavor: str, target: str, version: str, stage_prefix: Path, out_dir: Path) -> Path:
-    """Stage and package <flavor>-<target>-<version>.<ext> into out_dir."""
+def package_bundle(flavor: str, target: str, stage_prefix: Path, out_dir: Path) -> Path:
+    """Stage and package <flavor>-<target>.tzst into out_dir."""
     validate_flavor_and_target(flavor, target)
-    validate_version(version)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     for stale in out_dir.glob("*.minisig"):
         raise ValueError(f"Refusing to package while .minisig file exists in {out_dir}: {stale}")
 
-    bundle_name = f"{flavor}-{target}-{version}"
-    ext = archive_extension(target)
-    archive_path = out_dir / f"{bundle_name}.{ext}"
+    name = bundle_name(flavor, target)
+    archive_path = out_dir / f"{name}.tzst"
 
-    with tempfile.TemporaryDirectory(prefix=f"stage-{bundle_name}-", dir=out_dir) as tmp_dir:
+    with tempfile.TemporaryDirectory(prefix=f"stage-{name}-", dir=out_dir) as tmp_dir:
         staging_root = Path(tmp_dir)
-        stage_native_bundle(stage_prefix, staging_root / bundle_name, flavor, target)
-        if is_windows_target(target):
-            create_zip(staging_root, bundle_name, archive_path)
-        else:
-            create_tar_zst(staging_root, bundle_name, archive_path)
+        stage_native_bundle(stage_prefix, staging_root / name, flavor, target)
+        create_tzst(staging_root, name, archive_path)
 
-    members = verify_bundle(archive_path, flavor, target, version)
+    members = verify_bundle(archive_path, flavor, target)
     log.info(
         "Packaged %s (%d bytes, %d archive entries)",
         archive_path,
@@ -459,11 +367,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--flavor", required=True, choices=VALID_FLAVORS, help="Native release flavor (wazig or wazigb)")
     parser.add_argument("--target", required=True, choices=ALL_TARGETS, help="Native target platform")
     parser.add_argument(
-        "--version",
-        required=True,
-        help="Version string without leading 'v' (e.g. 1.0.0-beta.2)",
-    )
-    parser.add_argument(
         "--stage-prefix",
         required=True,
         type=Path,
@@ -473,14 +376,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--out-dir",
         default=Path("dist"),
         type=Path,
-        help="Output directory for <flavor>-<target>-<version>.{tar.zst,zip}",
+        help="Output directory for <flavor>-<target>.tzst",
     )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
-    package_bundle(args.flavor, args.target, args.version, args.stage_prefix, args.out_dir)
+    package_bundle(args.flavor, args.target, args.stage_prefix, args.out_dir)
 
 
 if __name__ == "__main__":
