@@ -106,29 +106,32 @@ fn addSetjmpTests(
     run_step: *std.Build.Step,
 ) void {
     for ([_]std.Target.Os.Tag{ .wasip2, .wasip3 }) |os_tag| {
-        const exe = b.addExecutable(.{
-            .name = b.fmt("setjmp-{t}", .{os_tag}),
-            .root_module = b.createModule(.{
-                .target = b.resolveTargetQuery(.{
-                    .cpu_arch = .wasm32,
-                    .os_tag = os_tag,
-                    .cpu_features_add = std.Target.wasm.featureSet(&.{.exception_handling}),
+        for ([_]bool{ true, false }) |use_lld| {
+            const exe = b.addExecutable(.{
+                .name = b.fmt("setjmp-{t}-{s}", .{ os_tag, if (use_lld) "lld" else "no-lld" }),
+                .root_module = b.createModule(.{
+                    .target = b.resolveTargetQuery(.{
+                        .cpu_arch = .wasm32,
+                        .os_tag = os_tag,
+                        .cpu_features_add = std.Target.wasm.featureSet(&.{.exception_handling}),
+                    }),
+                    .optimize = optimize,
                 }),
-                .optimize = optimize,
-            }),
-        });
-        exe.root_module.addCSourceFile(.{
-            .file = b.path("setjmp.c"),
-            .flags = &.{ "-mllvm", "-wasm-enable-sjlj" },
-        });
-        exe.root_module.linkSystemLibrary("setjmp", .{});
-        link_step.dependOn(&exe.step);
+                .use_lld = use_lld,
+            });
+            exe.root_module.addCSourceFile(.{
+                .file = b.path("setjmp.c"),
+                .flags = &.{ "-mllvm", "-wasm-enable-sjlj" },
+            });
+            exe.root_module.linkSystemLibrary("setjmp", .{});
+            link_step.dependOn(&exe.step);
 
-        const run = if (os_tag == .wasip2)
-            b.addRunArtifact(exe)
-        else
-            addRunPreview3(b, exe);
-        run.expectStdOutEqual("ok\n");
-        run_step.dependOn(&run.step);
+            const run = if (os_tag == .wasip2)
+                b.addRunArtifact(exe)
+            else
+                addRunPreview3(b, exe);
+            run.expectStdOutEqual("ok\n");
+            run_step.dependOn(&run.step);
+        }
     }
 }
