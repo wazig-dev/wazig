@@ -677,17 +677,7 @@ pub const OutputDataIndex = enum(u32) {
 
     pub fn fromSymbolName(wasm: *const Wasm, name: String) OutputDataIndex {
         if (wasm.flush_buffer.data_imports.getIndex(name)) |i| return @fromBackingInt(@intCast(i));
-        if (wasm.object_data_imports.getPtr(name)) |import| {
-            if (import.flags.binding != .weak and import.resolution != .unresolved) {
-                return fromResolution(wasm, import.resolution).?;
-            }
-        }
-        if (wasm.flush_buffer.data_exports.get(name)) |symbol| return fromResolution(wasm, symbol.resolution).?;
-        if (wasm.object_data_imports.getPtr(name)) |import| {
-            if (import.flags.binding == .weak and import.resolution != .unresolved) {
-                return fromResolution(wasm, import.resolution).?;
-            }
-        }
+        if (wasm.dataResolutionByName(name)) |resolution| return fromResolution(wasm, resolution).?;
         if (std.debug.runtime_safety) {
             std.debug.panic("data index for symbol not found: {s}", .{name.slice(wasm)});
         } else unreachable;
@@ -724,6 +714,20 @@ pub const OutputDataIndex = enum(u32) {
         return fromResolution(wasm, resolution).?;
     }
 };
+
+pub fn dataResolutionByName(wasm: *const Wasm, name: String) ?ObjectDataImport.Resolution {
+    if (wasm.object_data_imports.getPtr(name)) |import| {
+        if (import.flags.binding != .weak and import.resolution != .unresolved) return import.resolution;
+    }
+    if (wasm.flush_buffer.data_exports.get(name)) |symbol| {
+        if (symbol.flags.binding != .weak) return symbol.resolution;
+    }
+    if (wasm.object_data_imports.getPtr(name)) |import| {
+        if (import.flags.binding == .weak and import.resolution != .unresolved) return import.resolution;
+    }
+    if (wasm.flush_buffer.data_exports.get(name)) |symbol| return symbol.resolution;
+    return null;
+}
 
 /// Index into `Wasm.globals`.
 pub const GlobalIndex = enum(u32) {
@@ -4970,7 +4974,7 @@ fn markRelocations(wasm: *Wasm, relocs: ObjectRelocation.IterableSlice) link.Err
             .global_data_index_leb,
             .global_data_index_i32,
             => {
-                const data = pointee.data.chaseWeak(wasm);
+                const data = pointee.data;
                 try markData(wasm, data);
                 try markGotGlobal(wasm, .{ .data = data });
             },

@@ -374,9 +374,10 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 // explicit exports become address globals
                 const explicit = f.missing_exports.swapRemove(nav_export.name);
                 const opts = export_index.ptr(zcu).opts;
-                try f.data_exports.put(gpa, nav_export.name, .{
-                    .resolution = .fromIpNav(wasm, nav_export.nav_index),
-                    .flags = if (is_obj) .{
+                const resolution: Wasm.ObjectDataImport.Resolution = .fromIpNav(wasm, nav_export.nav_index);
+                const selected = try registerZigDataExport(f, wasm, nav_export.name, .{
+                    .resolution = resolution,
+                    .flags = .{
                         .binding = switch (opts.linkage) {
                             .strong => .strong,
                             .weak => .weak,
@@ -388,10 +389,10 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                         },
                         .exported = explicit,
                         .tls = ip.getNav(nav_export.nav_index).resolved.?.@"threadlocal",
-                    } else .{},
+                    },
                 });
                 _ = f.data_imports.swapRemove(nav_export.name);
-                if (explicit and !is_obj) {
+                if (selected and explicit and !is_obj) {
                     const global_resolution: Wasm.GlobalImport.Resolution = .fromIpNav(
                         wasm,
                         nav_export.nav_index,
@@ -409,9 +410,10 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             assert(!ip.isFunctionType(ip.typeOf(uav_export.uav_index)));
             const explicit = f.missing_exports.swapRemove(uav_export.name);
             const opts = export_index.ptr(zcu).opts;
-            try f.data_exports.put(gpa, uav_export.name, .{
-                .resolution = .fromIpIndex(wasm, uav_export.uav_index),
-                .flags = if (is_obj) .{
+            const resolution: Wasm.ObjectDataImport.Resolution = .fromIpIndex(wasm, uav_export.uav_index);
+            const selected = try registerZigDataExport(f, wasm, uav_export.name, .{
+                .resolution = resolution,
+                .flags = .{
                     .binding = switch (opts.linkage) {
                         .strong => .strong,
                         .weak => .weak,
@@ -422,10 +424,10 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                         .protected => false,
                     },
                     .exported = explicit,
-                } else .{},
+                },
             });
             _ = f.data_imports.swapRemove(uav_export.name);
-            if (explicit and !is_obj) {
+            if (selected and explicit and !is_obj) {
                 const global_resolution: Wasm.GlobalImport.Resolution = .fromIpIndex(
                     wasm,
                     uav_export.uav_index,
@@ -2696,6 +2698,21 @@ fn replaceSize(bytes: *ArrayList(u8), offset: u32) void {
     bytes.replaceRangeAssumeCapacity(offset, max_size_encoding, w.buffered());
 }
 
+fn registerZigDataExport(
+    f: *Flush,
+    wasm: *Wasm,
+    name: String,
+    symbol: DataExportSymbol,
+) Allocator.Error!bool {
+    if (wasm.object_data_imports.getPtr(name)) |import| {
+        if (import.resolution != .unresolved) {
+            if (import.flags.binding != .weak or symbol.flags.binding == .weak) return false;
+        }
+    }
+    try f.data_exports.put(wasm.base.comp.gpa, name, symbol);
+    return true;
+}
+
 fn emitLimits(
     gpa: Allocator,
     binary_bytes: *ArrayList(u8),
@@ -3129,7 +3146,7 @@ fn processRelocs(
                 const is_obj = wasm.base.isRelocatable();
                 const got: Wasm.GotGlobal = switch (tag) {
                     .global_data_index_i32, .global_data_index_leb => .{
-                        .data = if (is_obj) pointee.data else pointee.data.chaseWeak(wasm),
+                        .data = pointee.data,
                     },
                     .global_data_import_index_i32, .global_data_import_index_leb => .{ .data_import = pointee.symbol_name },
                     else => unreachable,
@@ -3316,10 +3333,10 @@ fn applyRelocs(code: []u8, code_offset: u32, relocs: Wasm.ObjectRelocation.Itera
             .global_import_index_i32 => reloc_u32_global(sliced_code, .fromSymbolName(wasm, pointee.symbol_name)),
             .global_import_index_leb => reloc_leb_global(sliced_code, .fromSymbolName(wasm, pointee.symbol_name)),
             .global_data_index_i32 => reloc_u32_global(sliced_code, gotGlobalIndex(wasm, .{
-                .data = pointee.data.chaseWeak(wasm),
+                .data = pointee.data,
             })),
             .global_data_index_leb => reloc_leb_global(sliced_code, gotGlobalIndex(wasm, .{
-                .data = pointee.data.chaseWeak(wasm),
+                .data = pointee.data,
             })),
             .global_data_import_index_i32 => reloc_u32_global(sliced_code, gotGlobalIndex(wasm, .{ .data_import = pointee.symbol_name })),
             .global_data_import_index_leb => reloc_leb_global(sliced_code, gotGlobalIndex(wasm, .{ .data_import = pointee.symbol_name })),
@@ -3949,14 +3966,7 @@ fn dataAddressFromResolution(wasm: *const Wasm, resolution: Wasm.ObjectDataImpor
 }
 
 fn dataAddressByName(wasm: *const Wasm, name: String) ?u64 {
-    if (wasm.object_data_imports.getPtr(name)) |import| {
-        if (import.flags.binding != .weak) {
-            if (dataAddressFromResolution(wasm, import.resolution)) |addr| return addr;
-        }
-    }
-    if (wasm.flush_buffer.data_exports.get(name)) |symbol| {
-        return dataAddress(wasm, symbol.resolution);
-    }
+    if (wasm.dataResolutionByName(name)) |resolution| return dataAddress(wasm, resolution);
     if (wasm.flush_buffer.data_imports.contains(name) or wasm.data_imports.contains(name)) return 0;
     if (wasm.object_data_imports.getPtr(name)) |import| {
         if (import.flags.binding == .weak) {
@@ -3968,20 +3978,8 @@ fn dataAddressByName(wasm: *const Wasm, name: String) ?u64 {
 }
 
 fn dataSymbolIsTls(wasm: *const Wasm, name: String) bool {
-    if (wasm.object_data_imports.getPtr(name)) |import| {
-        if (import.flags.binding != .weak and import.resolution != .unresolved) {
-            return import.resolution.flags(wasm).tls;
-        }
-    }
-    if (wasm.flush_buffer.data_exports.get(name)) |symbol| {
-        return symbol.resolution.flags(wasm).tls;
-    }
-    if (wasm.object_data_imports.getPtr(name)) |import| {
-        if (import.flags.binding == .weak and import.resolution != .unresolved) {
-            return import.resolution.flags(wasm).tls;
-        }
-    }
-    return false;
+    const resolution = wasm.dataResolutionByName(name) orelse return false;
+    return resolution.flags(wasm).tls;
 }
 
 fn appendGlobal(gpa: Allocator, bytes: *ArrayList(u8), mutable: u8, val: u64, is64: bool) Allocator.Error!void {

@@ -42,6 +42,9 @@ pub fn build(b: *std.Build) void {
     const strong_undefined_ref = compileObject(b, b.path("strong_undefined_ref.c"), "strong-undefined-ref.o");
     const zig_weak_refs = compileObject(b, b.path("zig_weak_refs.c"), "zig-weak-refs.o");
     const weak_call_ctors = compileObject(b, b.path("weak_call_ctors.c"), "weak-call-ctors.o");
+    const weak_data_definer = compileObject(b, b.path("zig_data_definer.c"), "zig-data-definer.o");
+    const weak_data_definer_pic = compilePicObject(b, b.path("zig_data_definer.c"), "zig-data-definer-pic.o");
+    const weak_data_user = compileObject(b, b.path("zig_data_user.c"), "zig-data-user.o");
 
     const compile_assembly = b.addSystemCommand(&.{
         b.graph.zig_exe,
@@ -151,6 +154,24 @@ pub fn build(b: *std.Build) void {
     run_weak_call_ctors.addFileArg(weak_call_ctors_wasm);
     run_weak_call_ctors.expectStdOutEqual("0\n");
     run_weak_call_ctors.expectStdErrMatch("warning: using `--invoke`");
+    const zig_data_export = linkZigDataWinner(
+        b,
+        optimize,
+        weak_data_definer,
+        weak_data_user,
+        "zig-data-winner.wasm",
+    );
+    const zig_data_export_pic = linkZigDataWinner(
+        b,
+        optimize,
+        weak_data_definer_pic,
+        weak_data_user,
+        "zig-data-winner-pic.wasm",
+    );
+    const run_zig_data_export = b.addSystemCommand(&.{ "wasmtime", "run" });
+    run_zig_data_export.addFileArg(zig_data_export);
+    const run_zig_data_export_pic = b.addSystemCommand(&.{ "wasmtime", "run" });
+    run_zig_data_export_pic.addFileArg(zig_data_export_pic);
 
     const run_step = b.step("run", "Run the GOT relocation test");
     run_step.dependOn(&run.step);
@@ -171,6 +192,8 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&run_zig_weak_export.step);
     run_step.dependOn(&run_zig_weak_export_incremental.step);
     run_step.dependOn(&run_weak_call_ctors.step);
+    run_step.dependOn(&run_zig_data_export.step);
+    run_step.dependOn(&run_zig_data_export_pic.step);
 
     // Only link by default, because running needs Wasmtime.
     const link_step = b.step("link", "Link the programs without running them");
@@ -206,6 +229,30 @@ fn linkStrongZigFunction(
     command.addFileArg(b.path("zig_strong_function.zig"));
     command.addFileArg(object);
     return command.addPrefixedOutputFileArg("-femit-bin=", "zig-strong-function.wasm");
+}
+
+fn linkZigDataWinner(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    definer: std.Build.LazyPath,
+    user: std.Build.LazyPath,
+    name: []const u8,
+) std.Build.LazyPath {
+    const command = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build-exe",
+        "-target",
+        "wasm32-wasi",
+        "-O",
+        @tagName(optimize),
+        "-fno-llvm",
+        "-fno-lld",
+    });
+    command.addFileArg(b.path("zig_data_winner.zig"));
+    command.addFileArg(definer);
+    command.addFileArg(user);
+    command.addArg("-lc");
+    return command.addPrefixedOutputFileArg("-femit-bin=", name);
 }
 
 fn linkWeakCallCtors(

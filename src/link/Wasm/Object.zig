@@ -652,10 +652,15 @@ pub fn parse(
                             => {
                                 const addend: i32, pos = try readLeb(i32, bytes, pos);
                                 wasm.object_relocations.appendAssumeCapacity(switch (sym.pointee) {
-                                    .data => |data| .{
+                                    .data => |data| if (sym.flags.binding == .local) .{
                                         .tag = .fromType(tag),
                                         .offset = offset,
                                         .pointee = .{ .data = data },
+                                        .addend = addend,
+                                    } else .{
+                                        .tag = .fromTypeImport(tag),
+                                        .offset = offset,
+                                        .pointee = .{ .symbol_name = sym.name.unwrap().? },
                                         .addend = addend,
                                     },
                                     .data_import => .{
@@ -745,13 +750,21 @@ pub fn parse(
                                         .pointee = .{ .symbol_name = sym.name.unwrap().? },
                                         .addend = undefined,
                                     },
-                                    .data => |data| .{
+                                    .data => |data| if (sym.flags.binding == .local) .{
                                         .tag = if (tag == .global_index_leb)
                                             .global_data_index_leb
                                         else
                                             .global_data_index_i32,
                                         .offset = offset,
                                         .pointee = .{ .data = data },
+                                        .addend = undefined,
+                                    } else .{
+                                        .tag = if (tag == .global_index_leb)
+                                            .global_data_import_index_leb
+                                        else
+                                            .global_data_import_index_i32,
+                                        .offset = offset,
+                                        .pointee = .{ .symbol_name = sym.name.unwrap().? },
                                         .addend = undefined,
                                     },
                                     .data_import => .{
