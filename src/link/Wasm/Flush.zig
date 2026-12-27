@@ -2567,9 +2567,17 @@ const ObjectExports = struct {
 
 const FunctionExport = struct {
     function_index: Wasm.FunctionIndex,
-    /// Exports that the linker adds by itself give way to those of an object.
+    /// Exports that the linker adds by itself, such as those of `-rdynamic` for functions in
+    /// static libraries, give way to those of an object.
     automatic: bool,
 };
+
+fn isArchiveFunction(wasm: *const Wasm, function_index: Wasm.FunctionIndex) bool {
+    return switch (function_index.ptr(wasm).unpack(wasm)) {
+        .object_function => |i| i.ptr(wasm).object_index.ptr(wasm).archive_member_name != .none,
+        else => false,
+    };
+}
 
 /// Every export name with its function. The program's own exports win over those of members
 /// of static libraries, which may be unused, and two of its own with one name are an error.
@@ -2587,7 +2595,7 @@ fn mergeFunctionExports(
         if (object_exports.functions.contains(function_index)) continue;
         try exports.put(gpa, name, .{
             .function_index = function_index,
-            .automatic = name == cabi_realloc,
+            .automatic = name == cabi_realloc or isArchiveFunction(wasm, function_index),
         });
     }
     for ([_]bool{ false, true }) |archive_members| {

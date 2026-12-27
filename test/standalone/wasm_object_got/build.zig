@@ -309,8 +309,10 @@ pub fn build(b: *std.Build) void {
     link_step.dependOn(&check_self_hosted_import_lld.step);
     link_step.dependOn(&check_self_hosted_import_archive.step);
     link_step.dependOn(&check_weak_zig_data.step);
-    const run_archive_export = invokeI32(b, linkArchiveExport(b, optimize), "run", &.{}, "1\n");
-    run_step.dependOn(&run_archive_export.step);
+    for ([_][]const u8{ "archive_export_library.c", "archive_rdynamic_library.c" }) |library| {
+        const run_archive_export = invokeI32(b, linkArchiveExport(b, optimize, library), "run", &.{}, "1\n");
+        run_step.dependOn(&run_archive_export.step);
+    }
     inline for (.{ .wasip2, .wasip3 }) |os| {
         const custom_realloc = linkCustomCabiRealloc(b, optimize, os);
         link_step.dependOn(&custom_realloc.step.step);
@@ -636,7 +638,11 @@ fn linkDuplicateExport(
 }
 
 /// The library member is not used, so its export gives way to the program's.
-fn linkArchiveExport(b: *std.Build, optimize: std.builtin.OptimizeMode) std.Build.LazyPath {
+fn linkArchiveExport(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    library_source: []const u8,
+) std.Build.LazyPath {
     const library = b.addSystemCommand(&.{
         b.graph.zig_exe,
         "build-lib",
@@ -644,7 +650,7 @@ fn linkArchiveExport(b: *std.Build, optimize: std.builtin.OptimizeMode) std.Buil
         "wasm32-freestanding",
         b.fmt("-O{s}", .{@tagName(optimize)}),
     });
-    library.addFileArg(b.path("archive_export_library.c"));
+    library.addFileArg(b.path(library_source));
     const archive = library.addPrefixedOutputFileArg("-femit-bin=", "libarchive-export.a");
 
     const command = b.addSystemCommand(&.{
@@ -655,6 +661,7 @@ fn linkArchiveExport(b: *std.Build, optimize: std.builtin.OptimizeMode) std.Buil
         b.fmt("-O{s}", .{@tagName(optimize)}),
         "-fno-lld",
         "-fno-entry",
+        "-rdynamic",
     });
     command.addFileArg(b.path("archive_export_program.c"));
     command.addFileArg(archive);
