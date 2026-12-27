@@ -1397,20 +1397,34 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                     }
                 },
                 .got_global => |i| switch (i.value(wasm)) {
-                    .data => |data| try appendGlobal(
-                        gpa,
-                        binary_bytes,
-                        0,
-                        dataAddress(wasm, .fromObjectDataIndex(wasm, data)),
-                        is64,
-                    ),
-                    .data_import => |name| try appendGlobal(
-                        gpa,
-                        binary_bytes,
-                        0,
-                        dataAddressByName(wasm, name) orelse 0,
-                        is64,
-                    ),
+                    .data => |data| {
+                        if (data.ptr(wasm).flags.tls) {
+                            return diags.fail("thread-local symbol '{s}' cannot be referenced through a GOT global", .{
+                                data.ptr(wasm).name.slice(wasm),
+                            });
+                        }
+                        try appendGlobal(
+                            gpa,
+                            binary_bytes,
+                            0,
+                            dataAddress(wasm, .fromObjectDataIndex(wasm, data)),
+                            is64,
+                        );
+                    },
+                    .data_import => |name| {
+                        if (dataSymbolIsTls(wasm, name)) {
+                            return diags.fail("thread-local symbol '{s}' cannot be referenced through a GOT global", .{
+                                name.slice(wasm),
+                            });
+                        }
+                        try appendGlobal(
+                            gpa,
+                            binary_bytes,
+                            0,
+                            dataAddressByName(wasm, name) orelse 0,
+                            is64,
+                        );
+                    },
                     .function => |function| try appendGlobal(
                         gpa,
                         binary_bytes,
@@ -3775,6 +3789,23 @@ fn dataAddressByName(wasm: *const Wasm, name: String) ?u64 {
     }
     if (wasm.flush_buffer.data_imports.contains(name) or wasm.data_imports.contains(name)) return 0;
     return null;
+}
+
+fn dataSymbolIsTls(wasm: *const Wasm, name: String) bool {
+    if (wasm.object_data_imports.getPtr(name)) |import| {
+        if (import.flags.binding != .weak and import.resolution != .unresolved) {
+            return import.resolution.flags(wasm).tls;
+        }
+    }
+    if (wasm.flush_buffer.data_exports.get(name)) |symbol| {
+        return symbol.resolution.flags(wasm).tls;
+    }
+    if (wasm.object_data_imports.getPtr(name)) |import| {
+        if (import.flags.binding == .weak and import.resolution != .unresolved) {
+            return import.resolution.flags(wasm).tls;
+        }
+    }
+    return false;
 }
 
 fn appendGlobal(gpa: Allocator, bytes: *ArrayList(u8), mutable: u8, val: u64, is64: bool) Allocator.Error!void {

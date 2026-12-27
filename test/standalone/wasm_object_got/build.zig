@@ -31,6 +31,8 @@ pub fn build(b: *std.Build) void {
     const weak_got = compileObject(b, b.path("weak_got.s"), "weak-got.o");
     const weak_strong = compileObject(b, b.path("weak_strong.c"), "weak-strong.o");
     const weak_main = compileObject(b, b.path("weak_main.c"), "weak-main.o");
+    const tls_got = compileObject(b, b.path("tls_got.s"), "tls-got.o");
+    const tls_data = compileTlsObject(b, b.path("tls_data.c"), "tls-data.o");
 
     const compile_assembly = b.addSystemCommand(&.{
         b.graph.zig_exe,
@@ -73,6 +75,7 @@ pub fn build(b: *std.Build) void {
     const weak = linkWeakGot(b, optimize, weak_got, weak_strong, weak_main);
     const run_weak = b.addSystemCommand(&.{ "wasmtime", "run" });
     run_weak.addFileArg(weak);
+    const tls_error = linkTlsGot(b, optimize, tls_got, tls_data);
 
     const run_step = b.step("run", "Run the GOT relocation test");
     run_step.dependOn(&run.step);
@@ -81,7 +84,58 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&run_missing.step);
     run_step.dependOn(&run_missing_pic.step);
     run_step.dependOn(&run_weak.step);
+    run_step.dependOn(&tls_error.step);
     b.default_step = run_step;
+}
+
+fn compileTlsObject(b: *std.Build, source: std.Build.LazyPath, name: []const u8) std.Build.LazyPath {
+    const command = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "cc",
+        "-target",
+        "wasm32-wasi",
+        "-O2",
+        "-Xclang",
+        "-target-feature",
+        "-Xclang",
+        "+atomics",
+        "-Xclang",
+        "-target-feature",
+        "-Xclang",
+        "+bulk-memory",
+        "-c",
+    });
+    command.addFileArg(source);
+    command.addArg("-o");
+    return command.addOutputFileArg(name);
+}
+
+fn linkTlsGot(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    got: std.Build.LazyPath,
+    data: std.Build.LazyPath,
+) *std.Build.Step.Run {
+    const command = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build-exe",
+        "-target",
+        "wasm32-wasi",
+        "-mcpu=bleeding_edge",
+        "-O",
+        @tagName(optimize),
+        "-fno-single-threaded",
+        "-fno-lld",
+        "-fno-entry",
+        "--export=tls_address",
+    });
+    command.addFileArg(got);
+    command.addFileArg(data);
+    command.addArg("-lc");
+    _ = command.addPrefixedOutputFileArg("-femit-bin=", "tls-got.wasm");
+    command.expectExitCode(1);
+    command.expectStdErrMatch("thread-local symbol 'tls_value' cannot be referenced through a GOT global");
+    return command;
 }
 
 fn linkWeakGot(
