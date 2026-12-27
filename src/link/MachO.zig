@@ -47,6 +47,9 @@ codesig_cmd: macho.linkedit_data_command = .{ .cmd = .CODE_SIGNATURE },
 /// The length the output file was last extended to by `extendFile`, which `flush` cuts back to
 /// the end of the last segment.
 extended_file_len: u64 = 0,
+/// Set by the first `flush`: each later one (an incremental update) first undoes what the
+/// last one built from the link inputs (`resetLinkState`).
+linked_once: bool = false,
 
 pagezero_seg_index: ?u8 = null,
 text_seg_index: ?u8 = null,
@@ -333,6 +336,143 @@ pub fn deinit(self: *MachO) void {
     self.thunks.deinit(gpa);
 }
 
+/// Undoes what `flush` built from the link inputs, so that the next `flush` of an
+/// incremental update links them again around the updated Zig object: the input files are
+/// parsed again (into the same indices, after the Zig object's), and the synthetic sections,
+/// the other sections' contents and the segments other than the Zig object's are made again.
+/// The Zig object, its sections and its segments keep their place in the file.
+fn resetLinkState(self: *MachO) void {
+    const gpa = self.base.comp.gpa;
+
+    if (self.getZigObject()) |zo| {
+        // What the Zig object counted into the output symbol table.
+        zo.output_symtab_ctx = .{};
+        // The places of its symbols in `resolver`.
+        @memset(zo.globals.items, 0);
+        // `gcAtoms` follows the references of an atom only at its first visit.
+        for (zo.atoms.items) |*atom| atom.visited.store(false, .seq_cst);
+        // What the last link decided about its symbols, which can have other definitions now.
+        for (zo.symbols.items) |*sym| {
+            sym.sect_flags.store(0, .seq_cst);
+            sym.flags.import = false;
+            sym.flags.@"export" = false;
+        }
+    }
+
+    const first_input: File.Index = (self.zig_object orelse 0) + 1;
+    for (
+        self.files.items(.tags)[first_input..],
+        self.files.items(.data)[first_input..],
+    ) |tag, *data| switch (tag) {
+        .null => {},
+        .zig_object => unreachable,
+        .internal => data.internal.deinit(gpa),
+        .object => data.object.deinit(gpa),
+        .dylib => data.dylib.deinit(gpa),
+    };
+    self.files.shrinkRetainingCapacity(first_input);
+    self.objects.clearRetainingCapacity();
+    self.dylibs.clearRetainingCapacity();
+    self.internal_object = null;
+    // The handles are the inputs' own files: classifying the inputs adds them again.
+    self.file_handles.clearRetainingCapacity();
+
+    self.resolver.reset();
+    for (self.undefs.values()) |*val| val.deinit(gpa);
+    self.undefs.clearRetainingCapacity();
+    for (self.dupes.values()) |*val| val.deinit(gpa);
+    self.dupes.clearRetainingCapacity();
+
+    self.got.deinit(gpa);
+    self.got = .{};
+    self.stubs.deinit(gpa);
+    self.stubs = .{};
+    self.stubs_helper = .{};
+    self.objc_stubs.deinit(gpa);
+    self.objc_stubs = .{};
+    self.la_symbol_ptr = .{};
+    self.tlv_ptr.deinit(gpa);
+    self.tlv_ptr = .{};
+    self.indsymtab = .{};
+    self.rebase_section.deinit(gpa);
+    self.rebase_section = .{};
+    self.bind_section.deinit(gpa);
+    self.bind_section = .{};
+    self.weak_bind_section.deinit(gpa);
+    self.weak_bind_section = .{};
+    self.lazy_bind_section.deinit(gpa);
+    self.lazy_bind_section = .{};
+    self.export_trie.deinit(gpa);
+    self.export_trie = .{};
+    self.unwind_info.deinit(gpa);
+    self.unwind_info = .{};
+    self.data_in_code.deinit(gpa);
+    self.data_in_code = .{};
+    for (self.thunks.items) |*thunk| thunk.deinit(gpa);
+    self.thunks.clearRetainingCapacity();
+    self.has_tlv.store(false, .seq_cst);
+    self.binds_to_weak.store(false, .seq_cst);
+    self.weak_defines.store(false, .seq_cst);
+
+    // The sections stay (atoms of the Zig object can be in any of them), emptied of what
+    // `flush` put in them; the synthetic ones are found again by name if still needed.
+    for (
+        self.sections.items(.header),
+        self.sections.items(.atoms),
+        self.sections.items(.thunks),
+        self.sections.items(.out),
+        self.sections.items(.relocs),
+        0..,
+    ) |*header, *atoms, *thnks, *out, *relocs, index| {
+        thnks.clearRetainingCapacity();
+        out.clearRetainingCapacity();
+        relocs.clearRetainingCapacity();
+        if (self.isZigSection(@intCast(index))) continue;
+        atoms.clearRetainingCapacity();
+        header.size = 0;
+        header.nreloc = 0;
+    }
+    for (&[_]*?u8{
+        &self.text_sect_index,
+        &self.data_sect_index,
+        &self.got_sect_index,
+        &self.stubs_sect_index,
+        &self.stubs_helper_sect_index,
+        &self.la_symbol_ptr_sect_index,
+        &self.tlv_ptr_sect_index,
+        &self.eh_frame_sect_index,
+        &self.unwind_info_sect_index,
+        &self.objc_stubs_sect_index,
+    }) |index| index.* = null;
+
+    // Only the Zig object's segments stay: their addresses are fixed. `initSegments`
+    // adds the others again and counts every segment's sections.
+    var kept: u8 = 0;
+    for (0..self.segments.items.len) |index| {
+        if (!self.isZigSegment(@intCast(index))) continue;
+        for (self.sections.items(.segment_id)) |*seg_id| {
+            if (seg_id.* == index) seg_id.* = kept;
+        }
+        var seg = self.segments.items[index];
+        seg.cmdsize = @sizeOf(macho.segment_command_64);
+        seg.nsects = 0;
+        for (&[_]*?u8{
+            &self.zig_text_seg_index,
+            &self.zig_const_seg_index,
+            &self.zig_data_seg_index,
+            &self.zig_bss_seg_index,
+        }) |zig_index| {
+            if (zig_index.* == @as(u8, @intCast(index))) zig_index.* = kept;
+        }
+        self.segments.items[kept] = seg;
+        kept += 1;
+    }
+    self.segments.shrinkRetainingCapacity(kept);
+    self.pagezero_seg_index = null;
+    self.text_seg_index = null;
+    self.linkedit_seg_index = null;
+}
+
 pub fn loadInput(self: *MachO, input: link.Input) link.Error!void {
     const gpa = self.base.comp.gpa;
     try self.all_inputs.append(gpa, input);
@@ -384,7 +524,18 @@ pub fn flush(
     // --verbose-link
     if (comp.verbose_link) try self.dumpArgv(comp);
 
+    const is_relink = self.linked_once;
+    if (is_relink) self.resetLinkState();
+    self.linked_once = true;
+
     if (self.getZigObject()) |zo| try zo.flush(self, tid);
+
+    // Everything from here on is done again in every update, so its errors are found again too.
+    const first_msg = diags.msgs.items.len;
+    defer for (diags.msgs.items[first_msg..]) |*msg| {
+        msg.until_next_update = true;
+    };
+
     if (self.base.isStaticLib()) return relocatable.flushStaticLib(self, comp);
     if (self.base.isObject()) return relocatable.flushObject(self, comp);
 
@@ -526,6 +677,8 @@ pub fn flush(
         error.OutOfMemory, error.AlreadyReported => |e| return e,
     };
     try self.writeHeader(ncmds, sizeofcmds);
+    // The UUID and the code signature cover these bytes too. In the first link they are zero already.
+    if (is_relink) try self.clearUnusedRanges(sizeofcmds);
     self.writeUuid(uuid_cmd_offset, self.requiresCodeSig()) catch |err| switch (err) {
         error.OutOfMemory, error.AlreadyReported => |e| return e,
         else => |e| return diags.fail("failed to calculate and write uuid: {s}", .{@errorName(e)}),
@@ -1478,6 +1631,11 @@ fn reportUndefs(self: *MachO) !void {
     if (self.undefs.keys().len == 0) return; // Nothing to do
 
     const gpa = self.base.comp.gpa;
+    if (self.getZigObject()) |zo| {
+        try zo.removeUnusedUndefs(self);
+        if (self.undefs.count() == 0) return;
+    }
+
     const diags = &self.base.comp.link_diags;
     const max_notes = 4;
 
@@ -1565,14 +1723,14 @@ fn initSyntheticSections(self: *MachO) !void {
     const cpu_arch = self.getTarget().cpu.arch;
 
     if (self.got.symbols.items.len > 0) {
-        self.got_sect_index = try self.addSection("__DATA_CONST", "__got", .{
+        self.got_sect_index = try self.getOrAddSection("__DATA_CONST", "__got", .{
             .flags = macho.S_NON_LAZY_SYMBOL_POINTERS,
             .reserved1 = @intCast(self.stubs.symbols.items.len),
         });
     }
 
     if (self.stubs.symbols.items.len > 0) {
-        self.stubs_sect_index = try self.addSection("__TEXT", "__stubs", .{
+        self.stubs_sect_index = try self.getOrAddSection("__TEXT", "__stubs", .{
             .flags = macho.S_SYMBOL_STUBS |
                 macho.S_ATTR_PURE_INSTRUCTIONS | macho.S_ATTR_SOME_INSTRUCTIONS,
             .reserved1 = 0,
@@ -1582,40 +1740,39 @@ fn initSyntheticSections(self: *MachO) !void {
                 else => 0,
             },
         });
-        self.stubs_helper_sect_index = try self.addSection("__TEXT", "__stub_helper", .{
+        self.stubs_helper_sect_index = try self.getOrAddSection("__TEXT", "__stub_helper", .{
             .flags = macho.S_ATTR_PURE_INSTRUCTIONS | macho.S_ATTR_SOME_INSTRUCTIONS,
         });
-        self.la_symbol_ptr_sect_index = try self.addSection("__DATA", "__la_symbol_ptr", .{
+        self.la_symbol_ptr_sect_index = try self.getOrAddSection("__DATA", "__la_symbol_ptr", .{
             .flags = macho.S_LAZY_SYMBOL_POINTERS,
             .reserved1 = @intCast(self.stubs.symbols.items.len + self.got.symbols.items.len),
         });
     }
 
     if (self.objc_stubs.symbols.items.len > 0) {
-        self.objc_stubs_sect_index = try self.addSection("__TEXT", "__objc_stubs", .{
+        self.objc_stubs_sect_index = try self.getOrAddSection("__TEXT", "__objc_stubs", .{
             .flags = macho.S_ATTR_PURE_INSTRUCTIONS | macho.S_ATTR_SOME_INSTRUCTIONS,
         });
     }
 
     if (self.tlv_ptr.symbols.items.len > 0) {
-        self.tlv_ptr_sect_index = try self.addSection("__DATA", "__thread_ptrs", .{
+        self.tlv_ptr_sect_index = try self.getOrAddSection("__DATA", "__thread_ptrs", .{
             .flags = macho.S_THREAD_LOCAL_VARIABLE_POINTERS,
         });
     }
 
     const needs_unwind_info = for (self.objects.items) |index| {
-        if (self.getFile(index).?.object.hasUnwindRecords()) break true;
+        if (self.getFile(index).?.object.hasAliveUnwindRecords()) break true;
     } else false;
     if (needs_unwind_info) {
-        self.unwind_info_sect_index = try self.addSection("__TEXT", "__unwind_info", .{});
+        self.unwind_info_sect_index = try self.getOrAddSection("__TEXT", "__unwind_info", .{});
     }
 
-    const needs_eh_frame = for (self.objects.items) |index| {
+    const needs_eh_frame = needs_unwind_info and for (self.objects.items) |index| {
         if (self.getFile(index).?.object.hasEhFrameRecords()) break true;
     } else false;
     if (needs_eh_frame) {
-        assert(needs_unwind_info);
-        self.eh_frame_sect_index = try self.addSection("__TEXT", "__eh_frame", .{
+        self.eh_frame_sect_index = try self.getOrAddSection("__TEXT", "__eh_frame", .{
             .flags = macho.S_COALESCED | macho.S_ATTR_NO_TOC | macho.S_ATTR_STRIP_STATIC_SYMS | macho.S_ATTR_LIVE_SUPPORT,
         });
     }
@@ -2613,6 +2770,59 @@ fn writeSectionsToFile(self: *MachO) !void {
     }
 }
 
+/// Zeroes what the last link left in the pages of the segments outside of their contents: after
+/// the load commands, between sections, and up to the end of the last page. The kernel maps
+/// whole pages, so the bytes after the last section with contents are the start of the zerofill
+/// sections of the segment (`__thread_bss`, `__bss`).
+fn clearUnusedRanges(self: *MachO, sizeofcmds: usize) !void {
+    const tracy = trace(@src());
+    defer tracy.end();
+
+    const slice = self.sections.slice();
+    for (self.segments.items, 0..) |seg, seg_index| {
+        const seg_id: u8 = @intCast(seg_index);
+        if (seg.filesize == 0 or seg_id == self.linkedit_seg_index) continue;
+
+        var pos = seg.fileoff;
+        if (seg_id == self.text_seg_index) pos += @sizeOf(macho.mach_header_64) + sizeofcmds;
+        for (slice.items(.header), slice.items(.segment_id)) |header, sect_seg_id| {
+            if (sect_seg_id != seg_id or header.isZerofill() or header.size == 0) continue;
+            try self.clearRange(pos, header.offset);
+            pos = header.offset + header.size;
+        }
+
+        var end = mem.alignForward(u64, seg.fileoff + seg.filesize, self.getPageSize());
+        for (self.segments.items) |other| {
+            if (other.filesize != 0 and other.fileoff > seg.fileoff) end = @min(end, other.fileoff);
+        }
+        try self.clearRange(pos, end);
+    }
+
+    const seg = self.getLinkeditSegment();
+    var pos = seg.fileoff;
+    for ([_][2]u64{
+        .{ self.dyld_info_cmd.rebase_off, self.dyld_info_cmd.export_off + self.dyld_info_cmd.export_size },
+        .{ self.data_in_code_cmd.dataoff, self.data_in_code_cmd.dataoff + self.data_in_code_cmd.datasize },
+        .{ self.symtab_cmd.symoff, self.symtab_cmd.symoff + self.symtab_cmd.nsyms * @sizeOf(macho.nlist_64) },
+        .{ self.dysymtab_cmd.indirectsymoff, self.dysymtab_cmd.indirectsymoff + self.dysymtab_cmd.nindirectsyms * @sizeOf(u32) },
+        .{ self.symtab_cmd.stroff, self.symtab_cmd.stroff + self.symtab_cmd.strsize },
+    }) |range| {
+        try self.clearRange(pos, range[0]);
+        pos = range[1];
+    }
+    try self.clearRange(pos, if (self.requiresCodeSig()) self.codesig_cmd.dataoff else seg.fileoff + seg.filesize);
+}
+
+fn clearRange(self: *MachO, start: u64, end: u64) !void {
+    const zeroes: [4096]u8 = @splat(0);
+    var pos = start;
+    while (pos < end) {
+        const len: usize = @intCast(@min(end - pos, zeroes.len));
+        try self.pwriteAll(zeroes[0..len], pos);
+        pos += len;
+    }
+}
+
 fn writeLinkeditSectionsToFile(self: *MachO) !void {
     const tracy = trace(@src());
     defer tracy.end();
@@ -3014,6 +3224,8 @@ pub fn writeCodeSignature(self: *MachO, code_sig: *CodeSignature) !void {
         else => |e| return e,
     };
     assert(buffer.written().len == code_sig.size());
+    // The space is an estimate, and in an incremental update the rest of it is not empty.
+    buffer.writer.splatByteAll(0, self.codesig_cmd.datasize - buffer.written().len) catch return error.OutOfMemory;
 
     log.debug("writing code signature from 0x{x} to 0x{x}", .{
         offset,
@@ -3176,7 +3388,9 @@ pub fn allocatedSizeVirtual(self: *MachO, start: u64) u64 {
         if (header.addr < min_pos) min_pos = header.addr;
     }
 
-    for (self.segments.items) |seg| {
+    for (self.segments.items, 0..) |seg, seg_id| {
+        // Its address is chosen after all others in every link, so it does not limit them.
+        if (self.linkedit_seg_index == @as(u8, @intCast(seg_id))) continue;
         if (seg.vmaddr <= start) continue;
         if (seg.vmaddr < min_pos) min_pos = seg.vmaddr;
     }
@@ -3703,6 +3917,24 @@ pub fn addSection(
             .reserved2 = opts.reserved2,
         },
     });
+    return index;
+}
+
+/// A section `flush` makes: the one an earlier `flush` of an incremental update made, if
+/// any, with the header `opts` give it now.
+fn getOrAddSection(
+    self: *MachO,
+    segname: []const u8,
+    sectname: []const u8,
+    opts: AddSectionOpts,
+) !u8 {
+    const index = self.getSectionByName(segname, sectname) orelse
+        return self.addSection(segname, sectname, opts);
+    const header = &self.sections.items(.header)[index];
+    header.@"align" = opts.alignment;
+    header.flags = opts.flags;
+    header.reserved1 = opts.reserved1;
+    header.reserved2 = opts.reserved2;
     return index;
 }
 

@@ -19,6 +19,7 @@ on:
       - test/behavior/**
       - test/standalone/wasi_libc/**
       - test/standalone/wasm_cxx_exceptions/**
+      - test/standalone/wasm_linker_tags/**
   pull_request:
     paths: *paths
 
@@ -72,7 +73,7 @@ jobs:
       - name: Run the standalone WASI tests
         run: |
           zig="$RUNNER_TEMP/stage3/bin/zig"
-          for test_dir in test/standalone/wasi_libc test/standalone/wasm_cxx_exceptions; do
+          for test_dir in test/standalone/wasi_libc test/standalone/wasm_cxx_exceptions test/standalone/wasm_linker_tags; do
             for mode in Debug ReleaseFast; do
               echo "$test_dir $mode"
               (
