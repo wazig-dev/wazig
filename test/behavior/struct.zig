@@ -2578,3 +2578,17 @@ test "union field of a struct argument copied through a tuple and a function" {
     const c = S.convert(&n, 0x105, .{ .ty = 0x206, .value = .{ .range = .{ .base = 3, .len = 4 } } });
     try expect(c.ty == 0x105 and c.value.singleton == 9);
 }
+
+test "destructure a returned tuple whose struct field crosses a register boundary" {
+    const Range = struct { start: u32, end: u32, ty: u8 };
+    const S = struct {
+        noinline fn pair(slot: u32, offset: u32) struct { u32, Range } {
+            return .{ slot, .{ .start = offset, .end = offset + 4, .ty = 3 } };
+        }
+    };
+    const variable, const range = S.pair(10, 100);
+    try expect(variable == 10);
+    try expect(range.start == 100);
+    try expect(range.end == 104);
+    try expect(range.ty == 3);
+}

@@ -3484,9 +3484,24 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index, block_pred: ?Air.In
                     .@"struct" => {
                         var agg_part_it = agg_vi.field(agg_ty, @divExact(field_bit_offset, 8), @divExact(field_bit_size, 8));
                         while (try agg_part_it.next(isel)) |agg_part| {
-                            var field_part_it = field_vi.value.field(ty_pl.ty, agg_part.offset, agg_part.vi.size(isel));
-                            const field_part_vi = try field_part_it.only(isel);
-                            try field_part_vi.?.copy(isel, field_ty, agg_part.vi);
+                            const agg_part_size = agg_part.vi.size(isel);
+                            var field_part_it = field_vi.value.field(ty_pl.ty, agg_part.offset, agg_part_size);
+                            if (try field_part_it.only(isel)) |field_part_vi| {
+                                try field_part_vi.copy(isel, field_ty, agg_part.vi);
+                                continue;
+                            }
+                            // The aggregate's part spans several parts of the
+                            // field, as when a field crossing a register
+                            // boundary is returned in registers.
+                            try field_vi.value.copyField(
+                                isel,
+                                field_ty,
+                                agg_part.offset,
+                                agg_vi,
+                                agg_ty,
+                                @divExact(field_bit_offset, 8) + agg_part.offset,
+                                agg_part_size,
+                            );
                         }
                     },
                     .@"union" => {
