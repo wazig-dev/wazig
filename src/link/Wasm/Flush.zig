@@ -1410,7 +1410,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                         gpa,
                         binary_bytes,
                         0,
-                        dataAddress(wasm, wasm.object_data_imports.get(name).?.resolution),
+                        dataAddressByName(wasm, name) orelse 0,
                         is64,
                     ),
                     .function => |function| try appendGlobal(
@@ -3295,30 +3295,7 @@ const RelocAddr = struct {
     }
 
     fn fromSymbolName(wasm: *const Wasm, name: String, addend: i32) RelocAddr {
-        const flush = &wasm.flush_buffer;
-        if (wasm.object_data_imports.getPtr(name)) |import| {
-            if (import.flags.binding != .weak and import.resolution != .unresolved) {
-                if (wasm.syntheticDataAddr(import.resolution)) |addr| {
-                    return fromAddr(addr, addend);
-                }
-                return fromDataLoc(flush, import.resolution.dataLoc(wasm), addend);
-            }
-        }
-        if (flush.data_exports.get(name)) |symbol| {
-            return fromDataLoc(flush, symbol.resolution.dataLoc(wasm), addend);
-        }
-        if (wasm.object_data_imports.getPtr(name)) |import| {
-            if (import.flags.binding == .weak and import.resolution != .unresolved) {
-                if (wasm.syntheticDataAddr(import.resolution)) |addr| {
-                    return fromAddr(addr, addend);
-                }
-                return fromDataLoc(flush, import.resolution.dataLoc(wasm), addend);
-            }
-        }
-        if (wasm.data_imports.get(name)) |id| {
-            return fromDataLoc(flush, .fromDataImportId(wasm, id), addend);
-        }
-        unreachable;
+        return fromAddr(dataAddressByName(wasm, name) orelse unreachable, addend);
     }
 
     fn fromDataLoc(flush: *const Flush, data_loc: Wasm.DataLoc, addend: i32) RelocAddr {
@@ -3768,9 +3745,32 @@ fn appendReservedUleb32(bytes: *ArrayList(u8), val: u32) void {
 }
 
 fn dataAddress(wasm: *const Wasm, resolution: Wasm.ObjectDataImport.Resolution) u64 {
+    return dataAddressFromResolution(wasm, resolution).?;
+}
+
+fn dataAddressFromResolution(wasm: *const Wasm, resolution: Wasm.ObjectDataImport.Resolution) ?u64 {
+    if (resolution == .unresolved) return null;
     if (wasm.syntheticDataAddr(resolution)) |addr| return addr;
     const loc = resolution.dataLoc(wasm);
     return wasm.flush_buffer.data_segments.get(loc.segment).? + loc.offset;
+}
+
+fn dataAddressByName(wasm: *const Wasm, name: String) ?u64 {
+    if (wasm.object_data_imports.getPtr(name)) |import| {
+        if (import.flags.binding != .weak) {
+            if (dataAddressFromResolution(wasm, import.resolution)) |addr| return addr;
+        }
+    }
+    if (wasm.flush_buffer.data_exports.get(name)) |symbol| {
+        return dataAddress(wasm, symbol.resolution);
+    }
+    if (wasm.object_data_imports.getPtr(name)) |import| {
+        if (import.flags.binding == .weak) {
+            if (dataAddressFromResolution(wasm, import.resolution)) |addr| return addr;
+        }
+    }
+    if (wasm.flush_buffer.data_imports.contains(name) or wasm.data_imports.contains(name)) return 0;
+    return null;
 }
 
 fn appendGlobal(gpa: Allocator, bytes: *ArrayList(u8), mutable: u8, val: u64, is64: bool) Allocator.Error!void {
