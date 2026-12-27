@@ -106,6 +106,9 @@ pub fn build(b: *std.Build) void {
         "env",
         "host_a",
     );
+    const strong_zig_data = compileFreestandingObject(b, b.path("strong_zig_data.c"), "strong-zig-data.o");
+    const weak_zig_data = linkWeakZigDataExport(b, optimize, strong_zig_data);
+    const check_weak_zig_data = checkExports(b, weak_zig_data, &.{"global:wv"});
 
     const compile_assembly = b.addSystemCommand(&.{
         b.graph.zig_exe,
@@ -291,6 +294,7 @@ pub fn build(b: *std.Build) void {
     link_step.dependOn(&check_self_hosted_import_relocatable.step);
     link_step.dependOn(&check_self_hosted_import_lld.step);
     link_step.dependOn(&check_self_hosted_import_archive.step);
+    link_step.dependOn(&check_weak_zig_data.step);
     b.default_step = link_step;
 }
 
@@ -363,6 +367,27 @@ fn linkDynamicStatExport(
     });
     command.addFileArg(object);
     return command.addPrefixedOutputFileArg("-femit-bin=", "stat-export.wasm");
+}
+
+fn linkWeakZigDataExport(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    strong: std.Build.LazyPath,
+) std.Build.LazyPath {
+    const command = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build-exe",
+        "-target",
+        "wasm32-freestanding",
+        b.fmt("-O{s}", .{@tagName(optimize)}),
+        "-fno-llvm",
+        "-fno-lld",
+        "-fno-entry",
+        "--export=wv",
+    });
+    command.addFileArg(b.path("weak_zig_data.zig"));
+    command.addFileArg(strong);
+    return command.addPrefixedOutputFileArg("-femit-bin=", "weak-zig-data.wasm");
 }
 
 const SelfHostedImportInput = enum {

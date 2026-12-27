@@ -4564,6 +4564,16 @@ pub fn prelink(wasm: *Wasm, prog_node: std.Progress.Node) link.Error!void {
             try markDataImport(wasm, name, import, @fromBackingInt(@intCast(i)));
         }
     }
+    if (!is_obj) {
+        for (wasm.missing_exports.keys()) |name| {
+            const import_index_usize = wasm.object_data_imports.getIndex(name) orelse continue;
+            const import_index: ObjectDataImport.Index = @fromBackingInt(@intCast(import_index_usize));
+            const import = import_index.value(wasm);
+            if (import.resolution == .unresolved) continue;
+            try markDataImport(wasm, name, import, import_index);
+            try markGotGlobal(wasm, .{ .data_import = name });
+        }
+    }
 
     // This is a wild ass guess at how to merge memories, haven't checked yet
     // what the proper way to do this is.

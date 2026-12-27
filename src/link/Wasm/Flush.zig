@@ -392,16 +392,20 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                     },
                 });
                 _ = f.data_imports.swapRemove(nav_export.name);
-                if (selected and explicit and !is_obj) {
-                    const global_resolution: Wasm.GlobalImport.Resolution = .fromIpNav(
-                        wasm,
-                        nav_export.nav_index,
-                    );
-                    try wasm.globals.put(gpa, global_resolution, {});
-                    try wasm.appendGlobalExportUnique(gpa, .{
-                        .name = nav_export.name,
-                        .global_index = Wasm.GlobalIndex.fromResolution(wasm, global_resolution).?,
-                    });
+                if (explicit and !is_obj) {
+                    if (selected) {
+                        const global_resolution: Wasm.GlobalImport.Resolution = .fromIpNav(
+                            wasm,
+                            nav_export.nav_index,
+                        );
+                        try wasm.globals.put(gpa, global_resolution, {});
+                        try wasm.appendGlobalExportUnique(gpa, .{
+                            .name = nav_export.name,
+                            .global_index = Wasm.GlobalIndex.fromResolution(wasm, global_resolution).?,
+                        });
+                    } else {
+                        try exportObjectDataAddress(wasm, nav_export.name);
+                    }
                 }
             }
         }
@@ -427,16 +431,20 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 },
             });
             _ = f.data_imports.swapRemove(uav_export.name);
-            if (selected and explicit and !is_obj) {
-                const global_resolution: Wasm.GlobalImport.Resolution = .fromIpIndex(
-                    wasm,
-                    uav_export.uav_index,
-                );
-                try wasm.globals.put(gpa, global_resolution, {});
-                try wasm.appendGlobalExportUnique(gpa, .{
-                    .name = uav_export.name,
-                    .global_index = Wasm.GlobalIndex.fromResolution(wasm, global_resolution).?,
-                });
+            if (explicit and !is_obj) {
+                if (selected) {
+                    const global_resolution: Wasm.GlobalImport.Resolution = .fromIpIndex(
+                        wasm,
+                        uav_export.uav_index,
+                    );
+                    try wasm.globals.put(gpa, global_resolution, {});
+                    try wasm.appendGlobalExportUnique(gpa, .{
+                        .name = uav_export.name,
+                        .global_index = Wasm.GlobalIndex.fromResolution(wasm, global_resolution).?,
+                    });
+                } else {
+                    try exportObjectDataAddress(wasm, uav_export.name);
+                }
             }
         }
 
@@ -2707,6 +2715,23 @@ fn registerZigDataExport(
     }
     try f.data_exports.put(wasm.base.comp.gpa, name, symbol);
     return true;
+}
+
+fn exportObjectDataAddress(wasm: *Wasm, name: String) !void {
+    const gpa = wasm.base.comp.gpa;
+    const import_index_usize = wasm.object_data_imports.getIndex(name).?;
+    const import_index: Wasm.ObjectDataImport.Index = @fromBackingInt(@intCast(import_index_usize));
+    try wasm.markDataImport(name, import_index.value(wasm), import_index);
+
+    const got: Wasm.GotGlobal = .{ .data_import = name };
+    const got_index = wasm.got_globals.getIndex(got).?;
+    const resolution: Wasm.GlobalImport.Resolution = .pack(wasm, .{
+        .got_global = @fromBackingInt(@intCast(got_index)),
+    });
+    try wasm.appendGlobalExportUnique(gpa, .{
+        .name = name,
+        .global_index = Wasm.GlobalIndex.fromResolution(wasm, resolution).?,
+    });
 }
 
 fn emitLimits(
