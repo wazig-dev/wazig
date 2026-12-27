@@ -78,6 +78,10 @@ const FunctionSymbolIndex = enum(u32) {
         return fromOutputFunctionIndex(.fromObjectFunctionHandlingWeak(wasm, index));
     }
 
+    fn fromObjectFunction(wasm: *const Wasm, index: Wasm.ObjectFunctionIndex) FunctionSymbolIndex {
+        return fromOutputFunctionIndex(.fromObjectFunction(wasm, index));
+    }
+
     fn fromIpNav(wasm: *const Wasm, nav_index: InternPool.Nav.Index) FunctionSymbolIndex {
         return fromOutputFunctionIndex(.fromIpNav(wasm, nav_index));
     }
@@ -142,6 +146,10 @@ const IndirectFunctionTableIndex = enum(u32) {
         return fromOutputFunctionIndex(&wasm.flush_buffer, .fromObjectFunctionHandlingWeak(wasm, index));
     }
 
+    fn fromObjectFunction(wasm: *const Wasm, index: Wasm.ObjectFunctionIndex) IndirectFunctionTableIndex {
+        return fromOutputFunctionIndex(&wasm.flush_buffer, .fromObjectFunction(wasm, index));
+    }
+
     fn fromSymbolName(wasm: *const Wasm, name: String) IndirectFunctionTableIndex {
         return fromOutputFunctionIndex(&wasm.flush_buffer, .fromSymbolName(wasm, name));
     }
@@ -188,6 +196,7 @@ const Relocation = struct {
         type_index: FuncTypeIndex,
         section: Wasm.ObjectSectionIndex,
         function: FunctionSymbolIndex,
+        function_symbol: String,
         global: Wasm.GlobalIndex,
         got_data: Wasm.OutputDataIndex,
         got_function: Wasm.OutputFunctionIndex,
@@ -791,6 +800,27 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
 
     if (diags.hasErrors()) return error.AlreadyReported;
 
+    if (is_obj) {
+        for (wasm.object_function_imports.keys(), wasm.object_function_imports.values()) |name, import| {
+            if (import.resolution == .unresolved or import.resolution.unpack(wasm) != .object_function) continue;
+            const function_index = Wasm.FunctionIndex.fromResolution(wasm, import.resolution) orelse continue;
+            var is_primary = false;
+            for (wasm.functions.keys()) |resolution| {
+                if (resolution.name(wasm)) |primary_name| {
+                    if (std.mem.eql(u8, primary_name, name.slice(wasm))) {
+                        is_primary = true;
+                        break;
+                    }
+                }
+            }
+            if (is_primary) continue;
+            try f.function_export_symbols.put(gpa, name, .{
+                .function_index = function_index,
+                .flags = import.flags,
+            });
+        }
+    }
+
     // Merge indirect function tables.
     try f.indirect_function_table.ensureUnusedCapacity(gpa, wasm.zcu_indirect_function_set.entries.len +
         wasm.object_indirect_function_import_set.entries.len + wasm.object_indirect_function_set.entries.len);
@@ -802,7 +832,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     for (wasm.object_indirect_function_import_set.keys()) |symbol_name|
         f.indirect_function_table.putAssumeCapacity(.fromSymbolName(wasm, symbol_name), {});
     for (wasm.object_indirect_function_set.keys()) |object_function_index|
-        f.indirect_function_table.putAssumeCapacity(.fromObjectFunctionHandlingWeak(wasm, object_function_index), {});
+        f.indirect_function_table.putAssumeCapacity(.fromObjectFunction(wasm, object_function_index), {});
 
     try f.sorted_init_funcs.ensureUnusedCapacity(gpa, wasm.object_init_funcs.items.len);
     for (wasm.object_init_funcs.items) |init_func| {
@@ -1489,7 +1519,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                         gpa,
                         binary_bytes,
                         0,
-                        IndirectFunctionTableIndex.fromObjectFunctionHandlingWeak(wasm, function).toAbi(wasm),
+                        IndirectFunctionTableIndex.fromObjectFunction(wasm, function).toAbi(wasm),
                         is64,
                     ),
                     .function_import => |name| try appendGlobal(
@@ -1764,12 +1794,15 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             }
         }
         for (wasm.func_table_fixups.items) |fixup| {
-            const out_index = Wasm.OutputFunctionIndex.fromIpNavOptional(wasm, fixup.nav_index) orelse continue;
-            const table_index: IndirectFunctionTableIndex = .fromOutputFunctionIndex(&wasm.flush_buffer, out_index);
+            const out_index = Wasm.OutputFunctionIndex.fromIpNavOptional(wasm, fixup.nav_index);
+            const table_index: u32 = if (out_index) |index|
+                IndirectFunctionTableIndex.fromOutputFunctionIndex(&wasm.flush_buffer, index).toAbi(wasm)
+            else
+                0;
             if (!is64) {
-                mem.writeInt(u32, wasm.string_bytes.items[fixup.offset..][0..4], table_index.toAbi(wasm), .little);
+                mem.writeInt(u32, wasm.string_bytes.items[fixup.offset..][0..4], table_index, .little);
             } else {
-                mem.writeInt(u64, wasm.string_bytes.items[fixup.offset..][0..8], table_index.toAbi(wasm), .little);
+                mem.writeInt(u64, wasm.string_bytes.items[fixup.offset..][0..8], table_index, .little);
             }
         }
     }
@@ -2848,7 +2881,11 @@ fn emitRelocSection(
             .table_index_rel_sleb,
             .table_index_rel_sleb64,
             => {
-                const symbol_index: u32 = symbol_table_offsets.function + @backingInt(r.pointee.function);
+                const symbol_index: u32 = switch (r.pointee) {
+                    .function => |function| symbol_table_offsets.function + @backingInt(function),
+                    .function_symbol => |name| functionSymbolTableIndex(wasm, symbol_table_offsets, name),
+                    else => unreachable,
+                };
                 try appendLeb128(gpa, binary_bytes, symbol_index);
             },
             .global_index_leb, .global_index_i32 => {
@@ -2890,6 +2927,23 @@ fn emitRelocSection(
             else => {},
         }
     }
+}
+
+fn functionSymbolTableIndex(
+    wasm: *const Wasm,
+    offsets: SymbolTableOffsets,
+    name: String,
+) u32 {
+    const f = &wasm.flush_buffer;
+    if (f.function_imports.getIndex(name)) |i| return offsets.function + @as(u32, @intCast(i));
+    if (f.function_export_symbols.getIndex(name)) |i| {
+        return offsets.function + @as(u32, @intCast(
+            f.function_imports.entries.len +
+                f.intrinsic_function_imports.entries.len +
+                wasm.functions.entries.len + i,
+        ));
+    }
+    return offsets.function + @backingInt(Wasm.OutputFunctionIndex.fromSymbolName(wasm, name));
 }
 
 fn processZcuRelocs(
@@ -2947,90 +3001,98 @@ fn processRelocs(
             .function_index_i32 => out.appendAssumeCapacity(.{
                 .tag = .function_index_i32,
                 .offset = rebased_offset,
-                .pointee = .{ .function = .fromObjectFunctionHandlingWeak(wasm, pointee.function) },
+                .pointee = .{ .function = .fromObjectFunction(wasm, pointee.function) },
                 .addend = addend,
             }),
             .function_index_leb => out.appendAssumeCapacity(.{
                 .tag = .function_index_leb,
                 .offset = rebased_offset,
-                .pointee = .{ .function = .fromObjectFunctionHandlingWeak(wasm, pointee.function) },
+                .pointee = .{ .function = .fromObjectFunction(wasm, pointee.function) },
                 .addend = addend,
             }),
-            .function_offset_i32 => @panic("TODO this value is not known yet"),
-            .function_offset_i64 => @panic("TODO this value is not known yet"),
+            .function_offset_i32, .function_offset_i64 => out.appendAssumeCapacity(.{
+                .tag = if (tag == .function_offset_i32) .function_offset_i32 else .function_offset_i64,
+                .offset = rebased_offset,
+                .pointee = .{ .function = .fromObjectFunction(wasm, pointee.function) },
+                .addend = addend,
+            }),
             .table_index_i32 => out.appendAssumeCapacity(.{
                 .tag = .table_index_i32,
                 .offset = rebased_offset,
-                .pointee = .{ .function = .fromObjectFunctionHandlingWeak(wasm, pointee.function) },
+                .pointee = .{ .function = .fromObjectFunction(wasm, pointee.function) },
                 .addend = addend,
             }),
             .table_index_i64 => out.appendAssumeCapacity(.{
                 .tag = .table_index_i64,
                 .offset = rebased_offset,
-                .pointee = .{ .function = .fromObjectFunctionHandlingWeak(wasm, pointee.function) },
+                .pointee = .{ .function = .fromObjectFunction(wasm, pointee.function) },
                 .addend = addend,
             }),
             .table_index_rel_sleb, .table_index_rel_sleb64 => out.appendAssumeCapacity(.{
                 .tag = if (tag == .table_index_rel_sleb) .table_index_rel_sleb else .table_index_rel_sleb64,
                 .offset = rebased_offset,
-                .pointee = .{ .function = .fromObjectFunctionHandlingWeak(wasm, pointee.function) },
+                .pointee = .{ .function = .fromObjectFunction(wasm, pointee.function) },
                 .addend = addend,
             }),
             .table_index_sleb => out.appendAssumeCapacity(.{
                 .tag = .table_index_sleb,
                 .offset = rebased_offset,
-                .pointee = .{ .function = .fromObjectFunctionHandlingWeak(wasm, pointee.function) },
+                .pointee = .{ .function = .fromObjectFunction(wasm, pointee.function) },
                 .addend = addend,
             }),
             .table_index_sleb64 => out.appendAssumeCapacity(.{
                 .tag = .table_index_sleb64,
                 .offset = rebased_offset,
-                .pointee = .{ .function = .fromObjectFunctionHandlingWeak(wasm, pointee.function) },
+                .pointee = .{ .function = .fromObjectFunction(wasm, pointee.function) },
                 .addend = addend,
             }),
 
             .function_import_index_i32 => out.appendAssumeCapacity(.{
                 .tag = .function_index_i32,
                 .offset = rebased_offset,
-                .pointee = .{ .function = .fromSymbolName(wasm, pointee.symbol_name) },
+                .pointee = .{ .function_symbol = pointee.symbol_name },
                 .addend = addend,
             }),
             .function_import_index_leb => out.appendAssumeCapacity(.{
                 .tag = .function_index_leb,
                 .offset = rebased_offset,
-                .pointee = .{ .function = .fromSymbolName(wasm, pointee.symbol_name) },
+                .pointee = .{ .function_symbol = pointee.symbol_name },
                 .addend = addend,
             }),
-            .function_import_offset_i32 => @panic("TODO this value is not known yet"),
-            .function_import_offset_i64 => @panic("TODO this value is not known yet"),
+            .function_import_offset_i32, .function_import_offset_i64 => out.appendAssumeCapacity(.{
+                .tag = if (tag == .function_import_offset_i32) .function_offset_i32 else .function_offset_i64,
+                .offset = rebased_offset,
+                .pointee = .{ .function_symbol = pointee.symbol_name },
+                .addend = addend,
+            }),
             .table_import_index_i32 => out.appendAssumeCapacity(.{
                 .tag = .table_index_i32,
                 .offset = rebased_offset,
-                .pointee = .{ .function = .fromSymbolName(wasm, pointee.symbol_name) },
+                .pointee = .{ .function_symbol = pointee.symbol_name },
                 .addend = addend,
             }),
             .table_import_index_i64 => out.appendAssumeCapacity(.{
                 .tag = .table_index_i64,
                 .offset = rebased_offset,
-                .pointee = .{ .function = .fromSymbolName(wasm, pointee.symbol_name) },
+                .pointee = .{ .function_symbol = pointee.symbol_name },
                 .addend = addend,
             }),
             .table_import_index_rel_sleb, .table_import_index_rel_sleb64 => out.appendAssumeCapacity(.{
                 .tag = if (tag == .table_import_index_rel_sleb) .table_index_rel_sleb else .table_index_rel_sleb64,
                 .offset = rebased_offset,
-                .pointee = .{ .function = .fromSymbolName(wasm, pointee.symbol_name) },
+                .pointee = .{ .function_symbol = pointee.symbol_name },
                 .addend = addend,
             }),
             .table_import_index_sleb => out.appendAssumeCapacity(.{
                 .tag = .table_index_sleb,
                 .offset = rebased_offset,
-                .pointee = .{ .function = .fromSymbolName(wasm, pointee.symbol_name) },
+                .pointee = .{ .function_symbol = pointee.symbol_name },
                 .addend = addend,
             }),
             .table_import_index_sleb64 => out.appendAssumeCapacity(.{
                 .tag = .table_index_sleb64,
                 .offset = rebased_offset,
-                .pointee = .{ .function = .fromSymbolName(wasm, pointee.symbol_name) },
+                .pointee = .{ .function_symbol = pointee.symbol_name },
                 .addend = addend,
             }),
 
@@ -3113,7 +3175,7 @@ fn processRelocs(
                     .offset = rebased_offset,
                     .pointee = if (is_obj) .{
                         .got_function = switch (got) {
-                            .function => |function| .fromObjectFunctionHandlingWeak(wasm, function),
+                            .function => |function| .fromObjectFunction(wasm, function),
                             .function_import => |name| .fromSymbolName(wasm, name),
                             else => unreachable,
                         },
@@ -3226,16 +3288,16 @@ fn applyRelocs(code: []u8, code_offset: u32, relocs: Wasm.ObjectRelocation.Itera
         if (offset >= relocs.end) break;
         const sliced_code = code[offset - code_offset ..];
         switch (tag) {
-            .function_index_i32 => reloc_u32_function(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function)),
-            .function_index_leb => reloc_leb_function(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function)),
+            .function_index_i32 => reloc_u32_function(sliced_code, .fromObjectFunction(wasm, pointee.function)),
+            .function_index_leb => reloc_leb_function(sliced_code, .fromObjectFunction(wasm, pointee.function)),
             .function_offset_i32 => @panic("TODO this value is not known yet"),
             .function_offset_i64 => @panic("TODO this value is not known yet"),
-            .table_index_i32 => reloc_u32_table_index(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function), wasm),
-            .table_index_i64 => reloc_u64_table_index(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function), wasm),
-            .table_index_rel_sleb => reloc_sleb_table_index_rel(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function)),
-            .table_index_rel_sleb64 => reloc_sleb64_table_index_rel(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function)),
-            .table_index_sleb => reloc_sleb_table_index(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function), wasm),
-            .table_index_sleb64 => reloc_sleb64_table_index(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function), wasm),
+            .table_index_i32 => reloc_u32_table_index(sliced_code, .fromObjectFunction(wasm, pointee.function), wasm),
+            .table_index_i64 => reloc_u64_table_index(sliced_code, .fromObjectFunction(wasm, pointee.function), wasm),
+            .table_index_rel_sleb => reloc_sleb_table_index_rel(sliced_code, .fromObjectFunction(wasm, pointee.function)),
+            .table_index_rel_sleb64 => reloc_sleb64_table_index_rel(sliced_code, .fromObjectFunction(wasm, pointee.function)),
+            .table_index_sleb => reloc_sleb_table_index(sliced_code, .fromObjectFunction(wasm, pointee.function), wasm),
+            .table_index_sleb64 => reloc_sleb64_table_index(sliced_code, .fromObjectFunction(wasm, pointee.function), wasm),
 
             .function_import_index_i32 => reloc_u32_function(sliced_code, .fromSymbolName(wasm, pointee.symbol_name)),
             .function_import_index_leb => reloc_leb_function(sliced_code, .fromSymbolName(wasm, pointee.symbol_name)),

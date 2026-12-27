@@ -27,6 +27,11 @@ pub fn build(b: *std.Build) void {
         exe.root_module.export_symbol_names = &.{"__cpp_exception"};
         const run = b.addRunArtifact(exe);
         run_step.dependOn(&run.step);
+
+        for ([_]bool{ false, true }) |override_a| {
+            addAliasTest(b, run_step, target, optimize, use_lld, override_a, false);
+            addAliasTest(b, run_step, target, optimize, use_lld, override_a, true);
+        }
     }
 
     // Only link by default, because running needs Wasmtime.
@@ -35,4 +40,49 @@ pub fn build(b: *std.Build) void {
         for (run_program.dependencies.items) |link_program| link_step.dependOn(link_program);
     }
     b.default_step = link_step;
+}
+
+fn addAliasTest(
+    b: *std.Build,
+    run_step: *std.Build.Step,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    use_lld: bool,
+    override_a: bool,
+    relocatable: bool,
+) void {
+    const name = b.fmt("alias-{s}-{s}-{s}", .{
+        if (use_lld) "lld" else "own",
+        if (override_a) "a" else "b",
+        if (relocatable) "reloc" else "direct",
+    });
+    const exe = b.addExecutable(.{
+        .name = name,
+        .root_module = b.createModule(.{
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+        .use_lld = use_lld,
+    });
+    const override = if (override_a) "override_a.c" else "override_b.c";
+    const main = if (override_a) "alias_main_a.c" else "alias_main_b.c";
+    if (relocatable) {
+        const obj = b.addObject(.{
+            .name = b.fmt("{s}-obj", .{name}),
+            .root_module = b.createModule(.{
+                .target = target,
+                .optimize = optimize,
+            }),
+            .use_lld = false,
+        });
+        obj.root_module.addCSourceFiles(.{ .files = &.{ "aliases.c", override } });
+        exe.root_module.addObject(obj);
+        exe.root_module.addCSourceFile(.{ .file = b.path(main) });
+    } else {
+        exe.root_module.addCSourceFiles(.{ .files = &.{ "aliases.c", override, main } });
+    }
+    exe.root_module.export_symbol_names = &.{ "hook_a", "hook_b" };
+    const run = b.addRunArtifact(exe);
+    run_step.dependOn(&run.step);
 }

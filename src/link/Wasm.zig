@@ -3737,6 +3737,7 @@ pub const Alignment = InternPool.Alignment;
 pub const InitFunc = extern struct {
     priority: u32,
     function_index: ObjectFunctionIndex,
+    symbol_name: OptionalString,
 
     pub fn lessThan(ctx: void, lhs: InitFunc, rhs: InitFunc) bool {
         _ = ctx;
@@ -4592,7 +4593,13 @@ pub fn markFunctionImport(
             try wasm.function_imports.put(gpa, name, .fromObject(func_index, wasm));
         }
     } else switch (import.resolution.unpack(wasm)) {
-        .object_function => try markFunction(wasm, import.resolution.unpack(wasm).object_function, import.flags.exported),
+        .object_function => |object_function| {
+            try markFunction(wasm, object_function, false);
+            if (!is_obj and import.flags.exported) {
+                const function_index = FunctionIndex.fromResolution(wasm, import.resolution).?;
+                try wasm.function_exports.put(gpa, name, function_index);
+            }
+        },
         .weak_function => try wasm.functions.put(gpa, import.resolution, {}),
         else => return,
     }
@@ -4637,7 +4644,14 @@ fn markObject(wasm: *Wasm, i: ObjectIndex) link.Error!void {
     object.is_included = true;
 
     const init_funcs = wasm.object_init_funcs.items[object.init_funcs.off..][0..object.init_funcs.len];
-    for (init_funcs) |init_func| {
+    for (init_funcs) |*init_func| {
+        if (init_func.symbol_name.unwrap()) |name| {
+            if (wasm.object_function_imports.getPtr(name)) |import| {
+                if (import.resolution != .unresolved and import.resolution.unpack(wasm) == .object_function) {
+                    init_func.function_index = import.resolution.unpack(wasm).object_function;
+                }
+            }
+        }
         try markFunction(wasm, init_func.function_index, false);
     }
 }
@@ -4938,7 +4952,7 @@ fn markRelocations(wasm: *Wasm, relocs: ObjectRelocation.IterableSlice) link.Err
             .function_index_i32,
             .function_offset_i32,
             .function_offset_i64,
-            => try markFunction(wasm, pointee.function.chaseWeak(wasm), false),
+            => try markFunction(wasm, pointee.function, false),
             .table_index_sleb,
             .table_index_i32,
             .table_index_sleb64,
@@ -4946,7 +4960,7 @@ fn markRelocations(wasm: *Wasm, relocs: ObjectRelocation.IterableSlice) link.Err
             .table_index_rel_sleb,
             .table_index_rel_sleb64,
             => {
-                const function = pointee.function.chaseWeak(wasm);
+                const function = pointee.function;
                 try wasm.object_indirect_function_set.put(gpa, function, {});
                 try markFunction(wasm, function, false);
             },
@@ -4963,7 +4977,7 @@ fn markRelocations(wasm: *Wasm, relocs: ObjectRelocation.IterableSlice) link.Err
             .global_function_index_leb,
             .global_function_index_i32,
             => {
-                const function = pointee.function.chaseWeak(wasm);
+                const function = pointee.function;
                 try wasm.object_indirect_function_set.put(gpa, function, {});
                 try markFunction(wasm, function, false);
                 try markGotGlobal(wasm, .{ .function = function });
