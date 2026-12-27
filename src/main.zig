@@ -2158,6 +2158,7 @@ fn buildOutputType(
             var emit_llvm = false;
             var needed = false;
             var must_link = false;
+            var pending_linker_library = false;
             var file_ext: ?Compilation.FileExt = null;
             while (it.has_next) {
                 if (!(it.next(io) catch |err| fatal("unable to parse command line parameters: {t}", .{err})))
@@ -2258,54 +2259,17 @@ fn buildOutputType(
                         // -l
                         // We don't know whether this library is part of libc or libc++ until
                         // we resolve the target, so we simply append to the list for now.
-                        if (mem.startsWith(u8, it.only_arg, ":")) {
-                            // -l :path/to/filename indicates:
-                            // * No extra rpaths.
-                            // * NEEDED entry should be exactly the string
-                            //   after the colon. No file system paths prepended.
-                            // * The DSO still must be found at compile/link
-                            //   time and its entries used to resolve symbols.
-                            // CGo compilation depends on this.
-                            try create_module.cli_link_inputs.append(arena, .{ .name_query = .{
-                                .name = it.only_arg[1..],
-                                .query = .{
-                                    .must_link = must_link,
-                                    .needed = needed,
-                                    .weak = false,
-                                    .preferred_mode = lib_preferred_mode,
-                                    .search_strategy = lib_search_strategy,
-                                    .allow_so_scripts = allow_so_scripts,
-                                },
-                                .name_done = true,
-                            } });
-                        } else {
-                            const compiler_rt_classification = target_util.classifyCompilerRtLibName(it.only_arg);
-                            switch (compiler_rt_classification) {
-                                .only_compiler_rt, .both => {
-                                    // We need this variable separately from `want_compiler_rt` because of
-                                    // invocations such as `zig cc -lcompiler_rt -nostdlib`. If we just set
-                                    // `want_compiler_rt = true` here, processing of the later `-nostdlib`
-                                    // would undo that.
-                                    zig_cc_explicitly_link_compiler_rt = true;
-                                },
-                                .none, .only_libunwind => {},
-                            }
-                            if (compiler_rt_classification != .only_compiler_rt) {
-                                // The case in which this arg wants to link libunwind is handled in createModule.
-                                try create_module.cli_link_inputs.append(arena, .{ .name_query = .{
-                                    .name = it.only_arg,
-                                    .query = .{
-                                        .must_link = must_link,
-                                        .needed = needed,
-                                        .weak = false,
-                                        .preferred_mode = lib_preferred_mode,
-                                        .search_strategy = lib_search_strategy,
-                                        .allow_so_scripts = allow_so_scripts,
-                                    },
-                                    .name_done = false,
-                                } });
-                            }
-                        }
+                        try addLibraryInput(
+                            arena,
+                            &create_module,
+                            it.only_arg,
+                            must_link,
+                            needed,
+                            lib_preferred_mode,
+                            lib_search_strategy,
+                            allow_so_scripts,
+                            &zig_cc_explicitly_link_compiler_rt,
+                        );
                     },
                     .ignore => {},
                     .driver_punt => {
@@ -2477,6 +2441,31 @@ fn buildOutputType(
                             } else if (mem.eql(u8, linker_arg, "-search_dylibs_first")) {
                                 lib_search_strategy = .mode_first;
                                 lib_preferred_mode = .dynamic;
+                            } else if (mem.eql(u8, linker_arg, "-l")) {
+                                const name = split_it.next() orelse fatal("expected library name after -Wl,-l", .{});
+                                try addLibraryInput(
+                                    arena,
+                                    &create_module,
+                                    name,
+                                    must_link,
+                                    needed,
+                                    lib_preferred_mode,
+                                    lib_search_strategy,
+                                    allow_so_scripts,
+                                    &zig_cc_explicitly_link_compiler_rt,
+                                );
+                            } else if (mem.cutPrefix(u8, linker_arg, "-l")) |name| {
+                                try addLibraryInput(
+                                    arena,
+                                    &create_module,
+                                    name,
+                                    must_link,
+                                    needed,
+                                    lib_preferred_mode,
+                                    lib_search_strategy,
+                                    allow_so_scripts,
+                                    &zig_cc_explicitly_link_compiler_rt,
+                                );
                             } else {
                                 try linker_args.append(linker_arg);
                             }
@@ -2627,6 +2616,21 @@ fn buildOutputType(
                     },
                     .for_linker => blk: {
                         // Unfortunately duplicated with the `wl` handling above.
+                        if (pending_linker_library) {
+                            try addLibraryInput(
+                                arena,
+                                &create_module,
+                                it.only_arg,
+                                must_link,
+                                needed,
+                                lib_preferred_mode,
+                                lib_search_strategy,
+                                allow_so_scripts,
+                                &zig_cc_explicitly_link_compiler_rt,
+                            );
+                            pending_linker_library = false;
+                            break :blk;
+                        }
 
                         // Handle joined args like `--dependency-file=foo.d`.
                         // Must be prefixed with 1 or 2 dashes.
@@ -2687,6 +2691,20 @@ fn buildOutputType(
                         } else if (mem.eql(u8, it.only_arg, "-search_dylibs_first")) {
                             lib_search_strategy = .mode_first;
                             lib_preferred_mode = .dynamic;
+                        } else if (mem.eql(u8, it.only_arg, "-l")) {
+                            pending_linker_library = true;
+                        } else if (mem.cutPrefix(u8, it.only_arg, "-l")) |name| {
+                            try addLibraryInput(
+                                arena,
+                                &create_module,
+                                name,
+                                must_link,
+                                needed,
+                                lib_preferred_mode,
+                                lib_search_strategy,
+                                allow_so_scripts,
+                                &zig_cc_explicitly_link_compiler_rt,
+                            );
                         } else {
                             try linker_args.append(it.only_arg);
                         }
@@ -2794,6 +2812,7 @@ fn buildOutputType(
                     },
                 }
             }
+            if (pending_linker_library) fatal("expected library name after -Xlinker -l", .{});
             // Parse linker args.
             var linker_args_it = ArgsIterator{
                 .args = linker_args.items,
@@ -5945,6 +5964,62 @@ pub const ClangArgIterator = struct {
         self.has_next = true;
     }
 };
+
+fn addLibraryInput(
+    arena: Allocator,
+    create_module: *CreateModule,
+    name: []const u8,
+    must_link: bool,
+    needed: bool,
+    preferred_mode: std.lang.LinkMode,
+    search_strategy: link.UnresolvedInput.SearchStrategy,
+    allow_so_scripts: bool,
+    zig_cc_explicitly_link_compiler_rt: *bool,
+) Allocator.Error!void {
+    if (mem.startsWith(u8, name, ":")) {
+        // -l :path/to/filename indicates:
+        // * No extra rpaths.
+        // * NEEDED entry should be exactly the string after the colon.
+        // * The DSO still must be found at link time to resolve symbols.
+        try create_module.cli_link_inputs.append(arena, .{ .name_query = .{
+            .name = name[1..],
+            .query = .{
+                .must_link = must_link,
+                .needed = needed,
+                .weak = false,
+                .preferred_mode = preferred_mode,
+                .search_strategy = search_strategy,
+                .allow_so_scripts = allow_so_scripts,
+            },
+            .name_done = true,
+        } });
+        return;
+    }
+
+    const compiler_rt_classification = target_util.classifyCompilerRtLibName(name);
+    switch (compiler_rt_classification) {
+        .only_compiler_rt, .both => {
+            // This stays set even if a later -nostdlib clears want_compiler_rt.
+            zig_cc_explicitly_link_compiler_rt.* = true;
+        },
+        .none, .only_libunwind => {},
+    }
+    if (compiler_rt_classification == .only_compiler_rt) return;
+
+    // The case in which this arg wants to link libunwind is handled in createModule.
+    try create_module.cli_link_inputs.append(arena, .{ .name_query = .{
+        .name = name,
+        .query = .{
+            .must_link = must_link,
+            .needed = needed,
+            .weak = false,
+            .preferred_mode = preferred_mode,
+            .search_strategy = search_strategy,
+            .allow_so_scripts = allow_so_scripts,
+        },
+        .name_done = false,
+    } });
+}
 
 fn parseCodeModel(arg: []const u8) std.lang.CodeModel {
     return stringToEnum(std.lang.CodeModel, arg) orelse

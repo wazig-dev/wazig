@@ -504,6 +504,86 @@ class Smoke:
         self.run([str(clangxx), "@sdk-cxx.rsp"])
         self.run_wasm(wasmtime, "wasm32-wasip2", "sdk-cxx.wasm", "sdk c++=42")
 
+    def linker_library_state(self, wasmtime: str | None) -> None:
+        (self.work / "whole.c").write_text("int main(void) { return 1; }\n", encoding="utf-8")
+        (self.work / "whole-main.c").write_text("int main(void) { return 0; }\n", encoding="utf-8")
+        (self.work / "foo.c").write_text("int foo(void) { return 42; }\n", encoding="utf-8")
+        (self.work / "foo-main.c").write_text(
+            '#include <stdio.h>\nint foo(void);\nint main(void) { printf("static=%d\\n", foo()); }\n',
+            encoding="utf-8",
+        )
+        target = "--target=wasm32-wasip2"
+        self.run([*self.compiler, "cc", target, "-c", "whole.c", "-o", "whole.o"])
+        self.run([*self.compiler, "ar", "rcs", "libwhole.a", "whole.o"])
+        self.run([*self.compiler, "cc", target, "-c", "foo.c", "-o", "foo.o"])
+        self.run([*self.compiler, "ar", "rcs", "libfoo.a", "foo.o"])
+        self.expect(
+            self.run_failing(
+                [
+                    *self.compiler,
+                    "cc",
+                    target,
+                    "whole-main.c",
+                    "-L.",
+                    "-Wl,--whole-archive,-l:libwhole.a,--no-whole-archive",
+                    "-o",
+                    "whole-wl.wasm",
+                ]
+            ),
+            "duplicate symbol: main",
+        )
+        self.run(
+            [
+                *self.compiler,
+                "cc",
+                target,
+                "foo-main.c",
+                "-L.",
+                "-Wl,-Bstatic,-lfoo,-Bdynamic",
+                "-o",
+                "static-wl.wasm",
+            ]
+        )
+        self.run_wasm(wasmtime, "wasm32-wasip2", "static-wl.wasm", "static=42")
+        self.expect(
+            self.run_failing(
+                [
+                    *self.compiler,
+                    "cc",
+                    target,
+                    "whole-main.c",
+                    "-L.",
+                    "-Xlinker",
+                    "--whole-archive",
+                    "-Xlinker",
+                    "-l",
+                    "-Xlinker",
+                    ":libwhole.a",
+                    "-Xlinker",
+                    "--no-whole-archive",
+                    "-o",
+                    "whole-xlinker.wasm",
+                ]
+            ),
+            "duplicate symbol: main",
+        )
+
+        if sys.platform == "linux":
+            self.run([*self.compiler, "cc", "-c", "foo.c", "-o", "foo-native.o"])
+            self.run([*self.compiler, "ar", "rcs", "libfoo-native.a", "foo-native.o"])
+            self.run(
+                [
+                    *self.compiler,
+                    "cc",
+                    "foo-main.c",
+                    "-L.",
+                    "-Wl,-Bstatic,-lfoo-native,-Bdynamic",
+                    "-o",
+                    "native-linker-state",
+                ]
+            )
+            self.expect(self.run([str(self.work / "native-linker-state")]), "static=42")
+
     def wasip3_tls(self, wasmtime: str | None) -> None:
         (self.work / "tls_defs.c").write_text(P3_TLS_DEFS_C, encoding="utf-8")
         (self.work / "tls_use.c").write_text(P3_TLS_USE_C, encoding="utf-8")
@@ -692,6 +772,7 @@ def main(argv: list[str] | None = None) -> None:
         if args.flavor == "wazig":
             smoke.mixed_languages(wasmtime)
             smoke.cc_wasi_target_names()
+            smoke.linker_library_state(wasmtime)
             smoke.wasi_sdk_layout(wasmtime)
             smoke.wasip3_tls(wasmtime)
             if sys.platform == "linux":
