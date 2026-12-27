@@ -502,6 +502,7 @@ fn mainArgs(
                 .cmd_name = "wasi-sdk",
                 .root_src_path = "wasi-sdk.zig",
                 .prepend_zig_exe_path = true,
+                .prepend_global_cache_path = true,
                 .release_mode = .safe,
             });
         },

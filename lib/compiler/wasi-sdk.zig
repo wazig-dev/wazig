@@ -9,6 +9,10 @@ const mem = std.mem;
 const process = std.process;
 
 const compatible_sdk_version = "34.0";
+const lock_name = ".wazig-layout.lock";
+const staging_prefix = ".wazig-stage-";
+
+const RunError = error{Reported};
 
 const usage =
     \\Usage: wazig wasi-sdk [options] <directory>
@@ -39,12 +43,6 @@ const Variant = enum {
     eh,
 };
 
-const DestinationState = enum {
-    missing,
-    empty,
-    owned,
-};
-
 const BuildJob = struct {
     child: process.Child,
     target: Target,
@@ -53,11 +51,19 @@ const BuildJob = struct {
 };
 
 pub fn main(init: process.Init) !void {
+    run(init) catch |err| switch (err) {
+        error.Reported => process.exit(1),
+        else => |e| return e,
+    };
+}
+
+fn run(init: process.Init) !void {
     const arena = init.arena.allocator();
     const io = init.io;
     const args = try init.minimal.args.toSlice(arena);
 
     var zig_exe: ?[]const u8 = null;
+    var global_cache_dir: ?[]const u8 = null;
     var sdk_version: []const u8 = compatible_sdk_version;
     var destination_arg: ?[]const u8 = null;
     var selected: [targets.len]bool = @splat(false);
@@ -68,6 +74,8 @@ pub fn main(init: process.Init) !void {
         const arg = args[i];
         if (mem.cutPrefix(u8, arg, "--zig=")) |value| {
             zig_exe = value;
+        } else if (mem.cutPrefix(u8, arg, "--global-cache=")) |value| {
+            global_cache_dir = value;
         } else if (mem.eql(u8, arg, "-h") or mem.eql(u8, arg, "--help")) {
             return Io.File.stdout().writeStreamingAll(io, usage);
         } else if (mem.eql(u8, arg, "--sdk-version")) {
@@ -92,6 +100,7 @@ pub fn main(init: process.Init) !void {
     }
 
     const zig = zig_exe orelse fatal("internal error: missing wazig executable path", .{});
+    const global_cache = global_cache_dir orelse fatal("internal error: missing global cache path", .{});
     const destination_input = destination_arg orelse {
         std.log.info("{s}", .{usage});
         fatal("expected an output directory", .{});
@@ -107,18 +116,43 @@ pub fn main(init: process.Init) !void {
     }
 
     const destination = try fs.path.resolve(arena, &.{destination_input});
-    const destination_state = inspectDestination(arena, io, destination);
+    const cwd = Io.Dir.cwd();
+    var destination_dir = cwd.openDir(io, destination, .{ .iterate = true }) catch |open_err| switch (open_err) {
+        error.FileNotFound => blk: {
+            cwd.createDirPath(io, destination) catch |err|
+                return fail("unable to create output directory '{s}': {t}", .{ destination, err });
+            break :blk cwd.openDir(io, destination, .{ .iterate = true }) catch |err|
+                return fail("unable to open output directory '{s}': {t}", .{ destination, err });
+        },
+        else => |err| return fail("unable to open output directory '{s}': {t}", .{ destination, err }),
+    };
+    defer destination_dir.close(io);
+
+    var lock_file = destination_dir.createFile(io, lock_name, .{
+        .read = true,
+        .truncate = false,
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+    }) catch |err| switch (err) {
+        error.WouldBlock => return fail("another wasi-sdk command is writing '{s}'", .{destination}),
+        else => return fail("unable to lock output directory '{s}': {t}", .{ destination, err }),
+    };
+    defer {
+        lock_file.close(io);
+        destination_dir.deleteFile(io, lock_name) catch {};
+    }
+
+    try removeStaleStaging(arena, io, destination_dir, destination);
+    try inspectDestination(arena, io, destination_dir, destination);
+
     var staging_nonce: u64 = undefined;
     io.random(mem.asBytes(&staging_nonce));
-    const staging = try std.fmt.allocPrint(
-        arena,
-        "{s}.wazig-{x}",
-        .{ destination, staging_nonce },
-    );
-    const cwd = Io.Dir.cwd();
-    try cwd.createDirPath(io, staging);
-    var keep_staging = false;
-    defer if (!keep_staging) cwd.deleteTree(io, staging) catch {};
+    const staging_name = try std.fmt.allocPrint(arena, "{s}{x}", .{ staging_prefix, staging_nonce });
+    var staging_dir = destination_dir.createDirPathOpen(io, staging_name, .{}) catch |err|
+        return fail("unable to create staging directory in '{s}': {t}", .{ destination, err });
+    staging_dir.close(io);
+    defer destination_dir.deleteTree(io, staging_name) catch {};
+    const staging = try fs.path.join(arena, &.{ destination, staging_name });
 
     const probe_source = try fs.path.join(arena, &.{ staging, "wazig-sdk-probe.cpp" });
     try writeFile(
@@ -134,12 +168,21 @@ pub fn main(init: process.Init) !void {
         false,
     );
 
-    try writeLaunchers(arena, io, init.minimal.environ, zig, staging);
+    try writeLaunchers(arena, io, init.minimal.environ, zig, lock_file, staging);
     try writeCmakeFiles(arena, io, staging);
-    try buildLibraries(arena, io, init.minimal.environ, zig, staging, probe_source, selected);
+    try buildLibraries(
+        arena,
+        io,
+        init.minimal.environ,
+        zig,
+        lock_file,
+        global_cache,
+        staging,
+        probe_source,
+        selected,
+    );
 
     cwd.deleteFile(io, probe_source) catch {};
-    cwd.deleteTree(io, try fs.path.join(arena, &.{ staging, ".cache" })) catch {};
     for (targets, selected) |target, enabled| {
         if (!enabled) continue;
         inline for (.{ Variant.noeh, Variant.eh }) |variant| {
@@ -165,8 +208,8 @@ pub fn main(init: process.Init) !void {
     );
     try writeFile(io, try fs.path.join(arena, &.{ staging, "VERSION" }), version_text, false);
 
-    try installStaging(arena, io, staging, destination, destination_state);
-    keep_staging = true;
+    installStaging(arena, io, staging, destination, destination_dir, selected) catch |err|
+        return fail("unable to install layout in '{s}': {t}", .{ destination, err });
     std.log.info("WASI SDK {s} layout written to {s}", .{
         sdk_version,
         try pathWithTrailingSeparator(arena, destination),
@@ -200,33 +243,61 @@ fn validateSdkVersion(version: []const u8) void {
     if (!saw_dot) fatal("invalid WASI SDK version: {s}", .{version});
 }
 
-fn inspectDestination(arena: Allocator, io: Io, destination: []const u8) DestinationState {
-    const cwd = Io.Dir.cwd();
-    var dir = cwd.openDir(io, destination, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound => return .missing,
-        else => fatal("unable to open output directory '{s}': {t}", .{ destination, err }),
-    };
-    defer dir.close(io);
+fn fail(comptime format: []const u8, args: anytype) RunError {
+    std.log.err(format, args);
+    return error.Reported;
+}
 
-    var iterator = dir.iterate();
-    if ((iterator.next(io) catch |err|
-        fatal("unable to inspect output directory '{s}': {t}", .{ destination, err })) == null)
+fn removeStaleStaging(
+    arena: Allocator,
+    io: Io,
+    destination_dir: Io.Dir,
+    destination: []const u8,
+) !void {
+    var stale: std.ArrayList([]const u8) = .empty;
+    var iterator = destination_dir.iterate();
+    while (iterator.next(io) catch |err|
+        return fail("unable to inspect output directory '{s}': {t}", .{ destination, err })) |entry|
     {
-        return .empty;
+        if (mem.startsWith(u8, entry.name, staging_prefix))
+            try stale.append(arena, try arena.dupe(u8, entry.name));
     }
+    for (stale.items) |name| {
+        destination_dir.deleteTree(io, name) catch |err|
+            return fail("unable to remove stale staging directory '{s}{c}{s}': {t}", .{
+                destination, fs.path.sep, name, err,
+            });
+    }
+}
 
-    const version_path = fs.path.join(arena, &.{ destination, "VERSION" }) catch
-        fatal("out of memory", .{});
-    const version = cwd.readFileAlloc(io, version_path, arena, .limited(64 * 1024)) catch |err|
-        fatal(
+fn inspectDestination(
+    arena: Allocator,
+    io: Io,
+    destination_dir: Io.Dir,
+    destination: []const u8,
+) !void {
+    var has_user_entry = false;
+    var iterator = destination_dir.iterate();
+    while (iterator.next(io) catch |err|
+        return fail("unable to inspect output directory '{s}': {t}", .{ destination, err })) |entry|
+    {
+        if (mem.eql(u8, entry.name, lock_name) or mem.startsWith(u8, entry.name, staging_prefix))
+            continue;
+        has_user_entry = true;
+        break;
+    }
+    if (!has_user_entry) return;
+
+    const version = destination_dir.readFileAlloc(io, "VERSION", arena, .limited(64 * 1024)) catch |err|
+        return fail(
             "refusing to write into non-empty directory '{s}': it was not created by this command ({t})",
             .{ destination, err },
         );
     var lines = mem.splitScalar(u8, version, '\n');
     while (lines.next()) |line| {
-        if (mem.startsWith(u8, line, "wazig:")) return .owned;
+        if (mem.startsWith(u8, line, "wazig:")) return;
     }
-    fatal(
+    return fail(
         "refusing to write into non-empty directory '{s}': VERSION has no wazig: line",
         .{destination},
     );
@@ -237,6 +308,7 @@ fn writeLaunchers(
     io: Io,
     environ: process.Environ,
     zig: []const u8,
+    lock_file: Io.File,
     staging: []const u8,
 ) !void {
     const bin_dir = try fs.path.join(arena, &.{ staging, "bin" });
@@ -276,7 +348,7 @@ fn writeLaunchers(
             .{std.zig.fmtString(zig)},
         );
         try writeFile(io, source_path, source, false);
-        try runChecked(arena, io, environ, &.{
+        try runChecked(arena, io, environ, lock_file, &.{
             zig,
             "build-exe",
             source_path,
@@ -405,17 +477,24 @@ fn buildLibraries(
     io: Io,
     environ: process.Environ,
     zig: []const u8,
+    lock_file: Io.File,
+    global_cache_base: []const u8,
     staging: []const u8,
     probe_source: []const u8,
     selected: [targets.len]bool,
 ) !void {
+    const compiler_cache_key = try std.fmt.allocPrint(arena, "{x}", .{
+        std.hash.Wyhash.hash(0, zig),
+    });
     for (targets, selected) |target, enabled| {
         if (!enabled) continue;
         var jobs: std.ArrayList(BuildJob) = .empty;
+        defer for (jobs.items) |*job| job.child.kill(io);
         inline for (.{ Variant.noeh, Variant.eh }) |variant| {
             const cache_root = try fs.path.join(arena, &.{
-                staging,
-                ".cache",
+                global_cache_base,
+                "wasi-sdk-layout",
+                compiler_cache_key,
                 target.name,
                 @tagName(variant),
             });
@@ -455,7 +534,8 @@ fn buildLibraries(
                 .stdin = .ignore,
                 .stdout = .inherit,
                 .stderr = .inherit,
-            }) catch |err| fatal("unable to start wazig for {s}/{s}: {t}", .{
+                .inherit_files = &.{lock_file},
+            }) catch |err| return fail("unable to start wazig for {s}/{s}: {t}", .{
                 target.name, @tagName(variant), err,
             });
             try jobs.append(arena, .{
@@ -468,7 +548,7 @@ fn buildLibraries(
 
         for (jobs.items) |*job| {
             const term = try job.child.wait(io);
-            if (!term.success()) fatal("building {s}/{s} libraries {f}", .{
+            if (!term.success()) return fail("building {s}/{s} libraries {f}", .{
                 job.target.name, @tagName(job.variant), term,
             });
             const library_dir = try fs.path.join(arena, &.{
@@ -511,12 +591,18 @@ fn copyCachedArchive(
     defer walker.deinit();
 
     var found: ?[]const u8 = null;
+    var found_mtime: i96 = std.math.minInt(i96);
     while (try walker.next(io)) |entry| {
         if (entry.kind != .file or !mem.eql(u8, entry.basename, basename)) continue;
-        if (found != null) fatal("multiple {s} archives found in the compiler cache", .{basename});
-        found = try arena.dupe(u8, entry.path);
+        var file = try entry.dir.openFile(io, entry.basename, .{});
+        defer file.close(io);
+        const mtime = (try file.stat(io)).mtime.nanoseconds;
+        if (mtime >= found_mtime) {
+            found = try arena.dupe(u8, entry.path);
+            found_mtime = mtime;
+        }
     }
-    const source = found orelse fatal("wazig did not produce {s}", .{basename});
+    const source = found orelse return fail("wazig did not produce {s}", .{basename});
     try cache_dir.copyFile(
         source,
         cwd,
@@ -543,11 +629,12 @@ fn getLlvmInfo(
         .environ_map = &env,
         .stdout_limit = .limited(64 * 1024),
         .stderr_limit = .limited(64 * 1024),
-    }) catch |err| fatal("unable to query the bundled LLVM version: {t}", .{err});
-    if (!result.term.success()) fatal("unable to query the bundled LLVM version: {f}", .{result.term});
+    }) catch |err| return fail("unable to query the bundled LLVM version: {t}", .{err});
+    if (!result.term.success())
+        return fail("unable to query the bundled LLVM version: {f}", .{result.term});
     const prefix = "clang version ";
     const start = mem.indexOf(u8, result.stdout, prefix) orelse
-        fatal("unrecognized clang --version output", .{});
+        return fail("unrecognized clang --version output", .{});
     const rest = result.stdout[start + prefix.len ..];
     const end = mem.indexOfAny(u8, rest, " \r\n") orelse rest.len;
     const revision = revision: {
@@ -568,6 +655,7 @@ fn runChecked(
     arena: Allocator,
     io: Io,
     environ: process.Environ,
+    lock_file: Io.File,
     argv: []const []const u8,
 ) !void {
     var env = try environ.createMap(arena);
@@ -577,9 +665,10 @@ fn runChecked(
         .stdin = .ignore,
         .stdout = .inherit,
         .stderr = .inherit,
-    }) catch |err| fatal("unable to run {s}: {t}", .{ argv[0], err });
+        .inherit_files = &.{lock_file},
+    }) catch |err| return fail("unable to run {s}: {t}", .{ argv[0], err });
     const term = try child.wait(io);
-    if (!term.success()) fatal("{s} {f}", .{ argv[0], term });
+    if (!term.success()) return fail("{s} {f}", .{ argv[0], term });
 }
 
 fn installStaging(
@@ -587,37 +676,69 @@ fn installStaging(
     io: Io,
     staging: []const u8,
     destination: []const u8,
-    state: DestinationState,
+    destination_dir: Io.Dir,
+    selected: [targets.len]bool,
 ) !void {
     const cwd = Io.Dir.cwd();
-    switch (state) {
-        .missing => try cwd.rename(staging, cwd, destination, io),
-        .empty => {
-            try cwd.deleteDir(io, destination);
-            try cwd.rename(staging, cwd, destination, io);
-        },
-        .owned => {
-            var source = try cwd.openDir(io, staging, .{ .iterate = true });
-            defer source.close(io);
-            var walker = try source.walk(arena);
-            defer walker.deinit();
-            while (try walker.next(io)) |entry| {
-                const output = try fs.path.join(arena, &.{ destination, entry.path });
-                switch (entry.kind) {
-                    .directory => try cwd.createDirPath(io, output),
-                    .file => try source.copyFile(
-                        entry.path,
-                        cwd,
-                        output,
-                        io,
-                        .{ .make_path = true, .replace = true },
-                    ),
-                    else => fatal("unexpected file type in generated layout: {s}", .{entry.path}),
-                }
-            }
-            try cwd.deleteTree(io, staging);
-        },
+    var source = try cwd.openDir(io, staging, .{ .iterate = true });
+    defer source.close(io);
+    var walker = try source.walk(arena);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (mem.eql(u8, entry.path, "VERSION")) continue;
+        const output = try fs.path.join(arena, &.{ destination, entry.path });
+        switch (entry.kind) {
+            .directory => try cwd.createDirPath(io, output),
+            .file => try source.copyFile(
+                entry.path,
+                cwd,
+                output,
+                io,
+                .{ .make_path = true, .replace = true },
+            ),
+            else => return fail("unexpected file type in generated layout: {s}", .{entry.path}),
+        }
     }
+
+    for (targets, selected) |target, enabled| {
+        if (!enabled) try removeGeneratedTarget(arena, io, destination_dir, target);
+    }
+
+    try source.copyFile(
+        "VERSION",
+        cwd,
+        try fs.path.join(arena, &.{ destination, "VERSION" }),
+        io,
+        .{ .make_path = true, .replace = true },
+    );
+}
+
+fn removeGeneratedTarget(arena: Allocator, io: Io, destination_dir: Io.Dir, target: Target) !void {
+    const target_dir = try fs.path.join(arena, &.{ "share", "wasi-sysroot", "lib", target.name });
+    for ([_][]const u8{
+        "libc++.a",
+        "libc++abi.a",
+        "eh/libc++.a",
+        "eh/libc++abi.a",
+        "eh/libunwind.a",
+        "noeh/libc++.a",
+        "noeh/libc++abi.a",
+    }) |name| {
+        destination_dir.deleteFile(io, try fs.path.join(arena, &.{ target_dir, name })) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => |e| return e,
+        };
+    }
+    for ([_][]const u8{ "eh", "noeh" }) |variant| {
+        destination_dir.deleteDir(io, try fs.path.join(arena, &.{ target_dir, variant })) catch |err| switch (err) {
+            error.FileNotFound, error.DirNotEmpty => {},
+            else => |e| return e,
+        };
+    }
+    destination_dir.deleteDir(io, target_dir) catch |err| switch (err) {
+        error.FileNotFound, error.DirNotEmpty => {},
+        else => |e| return e,
+    };
 }
 
 fn writeFile(io: Io, path: []const u8, contents: []const u8, executable: bool) !void {

@@ -443,7 +443,17 @@ class Smoke:
 
     def wasi_sdk_layout(self, wasmtime: str | None) -> None:
         layout = self.work / "WASI SDK layout"
-        self.run([*self.compiler, "wasi-sdk", "--target", "wasm32-wasip2", str(layout)])
+        self.run(
+            [
+                *self.compiler,
+                "wasi-sdk",
+                "--target",
+                "wasm32-wasip1",
+                "--target",
+                "wasm32-wasip2",
+                str(layout),
+            ]
+        )
         version = (layout / "VERSION").read_text(encoding="utf-8")
         if not version.startswith("34.0\n"):
             raise RuntimeError(f"Unexpected WASI SDK VERSION:\n{version}")
@@ -465,6 +475,37 @@ class Smoke:
             path = layout / "share" / "wasi-sysroot" / "lib" / "wasm32-wasip2" / library
             if not path.is_file():
                 raise FileNotFoundError(path)
+
+        old_target = layout / "share" / "wasi-sysroot" / "lib" / "wasm32-wasip1"
+        user_file = old_target / "user-file.txt"
+        user_file.write_text("keep\n", encoding="utf-8")
+        self.run([*self.compiler, "wasi-sdk", "--target", "wasm32-wasip2", str(layout)])
+        if (old_target / "eh" / "libc++.a").exists():
+            raise RuntimeError("Updating a target subset kept a generated library from an unselected target")
+        if user_file.read_text(encoding="utf-8") != "keep\n":
+            raise RuntimeError("Updating a target subset removed a user file")
+        leftovers = [path.name for path in layout.iterdir() if path.name.startswith(".wazig-")]
+        if leftovers:
+            raise RuntimeError(f"Generated layout kept temporary files: {leftovers}")
+
+        if os.name != "nt":
+            no_parent_write = self.work / "no parent write"
+            empty_layout = no_parent_write / "empty"
+            existing_layout = no_parent_write / "existing"
+            empty_layout.mkdir(parents=True)
+            self.run([*self.compiler, "wasi-sdk", "--target", "wasm32-wasip2", str(existing_layout)])
+            no_parent_write.chmod(0o555)
+            try:
+                self.run([*self.compiler, "wasi-sdk", "--target", "wasm32-wasip2", str(empty_layout)])
+                self.run([*self.compiler, "wasi-sdk", "--target", "wasm32-wasip2", str(existing_layout)])
+            finally:
+                no_parent_write.chmod(0o755)
+
+            symlink_target = self.work / "symlink target"
+            symlink_target.mkdir()
+            symlink_layout = self.work / "symlink layout"
+            symlink_layout.symlink_to(symlink_target, target_is_directory=True)
+            self.run([*self.compiler, "wasi-sdk", "--target", "wasm32-wasip2", str(symlink_layout)])
 
         (self.work / "sdk-value.c").write_text("int sdk_value(void) { return 42; }\n", encoding="utf-8")
         (self.work / "sdk-main.c").write_text(
