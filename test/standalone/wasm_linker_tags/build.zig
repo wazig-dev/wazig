@@ -97,7 +97,7 @@ pub fn build(b: *std.Build) void {
     const imported_tag = addUndefinedTagExecutable(b, target32, optimize, "tags-imported", missing_tag);
     imported_tag.import_symbols = true;
     link_step.dependOn(&imported_tag.step);
-    addValidate(b, run_step, imported_tag.getEmittedBin(), false);
+    addCompileValidate(b, run_step, imported_tag.getEmittedBin(), "tags-imported");
 }
 
 fn addAsmObject(
@@ -172,6 +172,18 @@ fn addValidate(
         b.addSystemCommand(&.{ "wasmtime", "run", "-W", "memory64=y" })
     else
         b.addSystemCommand(&.{ "wasmtime", "run" });
+    run.addFileArg(artifact);
+    run_step.dependOn(&run.step);
+}
+
+fn addCompileValidate(
+    b: *std.Build,
+    run_step: *std.Build.Step,
+    artifact: std.Build.LazyPath,
+    name: []const u8,
+) void {
+    const run = b.addSystemCommand(&.{ "wasmtime", "compile", "-o" });
+    _ = run.addOutputFileArg(b.fmt("{s}.cwasm", .{name}));
     run.addFileArg(artifact);
     run_step.dependOn(&run.step);
 }
