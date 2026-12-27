@@ -124,7 +124,6 @@ GHR_MANIFEST_CONTENT = """.{
         "run",
         "-W", "component-model-memory64=y",
         "-W", "component-model-async=y",
-        "-W", "component-model-async-stackful=y",
         "-W", "component-model-more-async-builtins=y",
         "-W", "component-model-error-context=y",
         "-W", "max-wasm-stack=67108864",

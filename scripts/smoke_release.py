@@ -27,7 +27,7 @@ FLAVORS = ("wazig", "wazigb", "wazigi")
 WASI_TARGETS = ("wasm32-wasi", "wasm32-wasip2", "wasm32-wasip3")
 P3_RUN_FLAGS = [
     "-W",
-    "component-model-async=y,component-model-async-stackful=y,component-model-more-async-builtins=y",
+    "component-model-async=y,component-model-more-async-builtins=y",
     "-S",
     "p3=y",
 ]
@@ -339,7 +339,7 @@ class Smoke:
         (self.work / "tls_defs.c").write_text(P3_TLS_DEFS_C, encoding="utf-8")
         (self.work / "tls_use.c").write_text(P3_TLS_USE_C, encoding="utf-8")
         for target in ("wasm32-wasip3", "wasm64-wasip3"):
-            run_features = "component-model-async=y,component-model-async-stackful=y,component-model-more-async-builtins=y,component-model-threading=y"
+            run_features = "component-model-async=y,component-model-more-async-builtins=y,component-model-threading=y"
             if target == "wasm64-wasip3":
                 run_features = f"component-model-memory64=y,{run_features}"
             for mode in ("Debug", "ReleaseFast"):

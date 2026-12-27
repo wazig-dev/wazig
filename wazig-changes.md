@@ -23,6 +23,7 @@ This document catalogs the compiler, linker, standard library, and C library (`l
   - Integer arithmetic in a scope with `@setFloatMode(.optimized)`.
   - A pointer to a zero-length value, such as `&.{}` as a slice's default, in a constant: it could differ from the same pointer elsewhere.
 - **Custom WIT components:** these programs built a component that did not load, could not be linked to another one, or could not be turned back into WIT. Now they work:
+  - Core export names choose how a function is lifted, as with `wit-component`: the plain name is synchronous, `[async-lift]` plus `[callback][async-lift]` is asynchronous with a callback, and `[async-lift-stackful]` is stackful asynchronous. Preview 3 commands now export a synchronous `wasi:cli/run@0.3.0#run`, so they no longer need Wasmtime's `component-model-async-stackful` feature. This breaks async functions that used the plain name and called `task.return`; the build now tells you to use `[async-lift-stackful]`.
   - Interfaces that get types from other interfaces with `use`, or that name a type again with `type a = b;`. They now export these types too.
   - Worlds that import and export the same interface, such as middleware.
   - Interfaces that have both async functions and resources, on Preview 3.
@@ -138,7 +139,7 @@ Implements the Canonical ABI guest layers for WASI 0.2.6 and WASI 0.3.0, Compone
   - Caches sequential `read_stream` and `write_stream` handles and stream byte offsets on `FdEntry` across `p2.zig` and `p3.zig` (and stdio streams on `State` in `p3.zig`), invalidating cached streams only on position-changing `fd_seek`, `fd_close`, `fd_renumber`, `fd_sync`, `fd_datasync`, `fd_filestat_set_size`, `fd_fdstat_set_flags`, or same-handle writes so sequential read/write and file-to-file copy loops reuse stream handles without per-call `[method]descriptor.read-via-stream` / `write-via-stream` / `[resource-drop]` overhead.
   - Uncaps 4 KiB write flush chunks in `p2.zig` `writeOutputStreamIovs`: keeps the single-hostcall `blocking-write-and-flush` fast path for single-iov writes `<= 4096` bytes and uses `check-write` + `write` up to the full permit with a single trailing `blocking-flush` for larger or multi-iov writes.
 - **Component Entrypoints & `cabi_realloc` (`lib/std/start.zig`)**:
-  - Exports `wasi:cli/run@0.2.6#run` on `wasip2` and `wasi:cli/run@0.3.0#run` (with `[task-return]` async completion and `proc_exit` propagation for non-zero exit codes) on `wasip3`.
+  - Exports `wasi:cli/run@0.2.6#run` on `wasip2` and the synchronous core export `wasi:cli/run@0.3.0#run` on `wasip3`; both return the command result, while non-zero Preview 3 exit codes still use `proc_exit`.
   - Exports `cabi_realloc` backed by `std.heap.wasm_allocator` only when `builtin.output_mode == .Exe` or `(.Lib and .dynamic)` so static archives (`libcompiler_rt.a`) and `.o` objects do not emit duplicate symbols.
 - **WASI 0.2.6 Canonical ABI Layer (`lib/std/os/wasi/p2.zig`, `lib/std/os/wasi.zig`)**:
   - Implements WASI 0.2.6 Canonical ABI externs and Preview 1-compatible wrappers for stdio streams, preopens, filesystem descriptors, CLI args/environ, clocks, random, exit, and `poll_oneoff` so non-libc `wasip2` binaries emit zero `wasi_snapshot_preview1` imports.

@@ -157,7 +157,7 @@ zig test --zig-lib-dir lib -fno-llvm -fno-lld -target wasm32-wasip2 \
 # WASI Preview 3 (64-bit cm64) E2E test suite
 zig test --zig-lib-dir lib -fno-llvm -fno-lld -target wasm64-wasip3 \
   --test-cmd wasmtime \
-  --test-cmd=-W --test-cmd=component-model-memory64=y,component-model-async=y,component-model-async-stackful=y,component-model-more-async-builtins=y \
+  --test-cmd=-W --test-cmd=component-model-memory64=y,component-model-async=y,component-model-more-async-builtins=y \
   --test-cmd=-S --test-cmd=p3=y \
   --test-cmd=--dir=. --test-cmd-bin test/wasip3_e2e.zig
 ```

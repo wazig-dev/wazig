@@ -92,7 +92,7 @@ jobs:
           for target in wasm32-wasi wasm64-wasip3; do
             runner=(--test-cmd wasmtime)
             if [ "$target" = wasm64-wasip3 ]; then
-              runner+=(--test-cmd=-W --test-cmd=component-model-memory64=y,component-model-async=y,component-model-async-stackful=y,component-model-more-async-builtins=y --test-cmd=-S --test-cmd=p3=y)
+              runner+=(--test-cmd=-W --test-cmd=component-model-memory64=y,component-model-async=y,component-model-more-async-builtins=y --test-cmd=-S --test-cmd=p3=y)
             fi
             for mode in Debug ReleaseFast; do
               flags=(--zig-lib-dir lib -fno-llvm -target "$target" "-O$mode")
