@@ -52,9 +52,9 @@ wazig env
 
 On macOS, do not pass `-fno-llvm` for native programs: macOS refuses to load the result.
 
-C++ exceptions work on WASI when the target enables the `exception_handling` CPU feature. Pass `-fwasm-exceptions` to `wazig c++`, or use `-mcpu=generic+exception_handling` with `-fwasm-exceptions` in other commands. libc++, libc++abi, and libunwind are then built with exceptions, using the standard (exnref) encoding that Wasmtime runs.
+C++ exceptions work on WASI when the target enables the `exception_handling` CPU feature. Pass `-fwasm-exceptions` to `wazig cc` or `wazig c++`; other commands also need `-mcpu=generic+exception_handling`. libc++, libc++abi, and libunwind are then built with exceptions, using the standard (exnref) encoding that Wasmtime runs.
 
-Without that feature, wazig compiles C++ files for WASI with `-fno-exceptions` by default, matching how it builds libc++ and libc++abi. Standard library operations that would throw abort instead, and a `throw` or `try` in the program is a compile error. `__cpp_exceptions` and `__EXCEPTIONS` are not defined; RTTI and the C++ ABI are unchanged. An explicit exception option overrides the default.
+Without that feature, direct wazig commands compile C++ files for WASI with `-fno-exceptions`, matching libc++. Standard library operations that would throw abort, and any `throw` or `try`, even in unused code, is a compile error. Pass `-fexceptions` for the earlier behavior, which links while no throwing code is reachable, or `-fwasm-exceptions` for working exceptions. RTTI and the C++ ABI are unchanged.
 
 ### Using wazig as a WASI SDK
 
@@ -72,6 +72,8 @@ The default `VERSION` is 34.0, whose C++ ABI wazig matches. Use `--sdk-version <
 Run the command again after updating wazig. The launchers use the absolute path of the wazig executable that created them, and `ghr` installs each wazig version in a different directory.
 
 The layout supports C and C++ compilation, static archives, CMake, response files, and the Preview 1, Preview 2, and experimental Preview 3 targets. It does not provide the WASI SDK's standalone `wasm-component-ld` or LLVM utilities other than `llvm-ar` and `llvm-ranlib`. For the experimental .NET WASI 0.3 work, set `WasiLinkerPath` to `bin/wazig-linker` from the generated layout.
+
+Its compiler launchers keep the WASI SDK default of compiling C++ with `-fexceptions`; explicit options such as `-fno-exceptions` and `-fwasm-exceptions` still win.
 
 It includes target-prefixed compiler names such as `wasm32-wasip2-clang` and `wasm32-wasip2-clang++`, which tools including Rust's `cc` crate look for.
 
