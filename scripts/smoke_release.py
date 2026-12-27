@@ -482,6 +482,29 @@ class Smoke:
             raise FileNotFoundError("deps.d")
         self.expect(self.run_failing([*self.compiler, "cc", "-MF"]), 'expected parameter after "-MF"')
 
+        # A value that starts with @ is only a response file if that file exists.
+        self.run(
+            [
+                *self.compiler,
+                "cc",
+                "--target=aarch64-macos",
+                "-shared",
+                "target.c",
+                "-install_name",
+                "@rpath/libvalue.dylib",
+                "-Xlinker",
+                "-rpath",
+                "-Xlinker",
+                "@loader_path/value",
+                "-o",
+                "libvalue.dylib",
+            ]
+        )
+        library = (self.work / "libvalue.dylib").read_bytes()
+        for value in (b"@rpath/libvalue.dylib", b"@loader_path/value"):
+            if value not in library:
+                raise RuntimeError(f"libvalue.dylib does not contain {value!r}")
+
     def wasi_sdk_layout(self, wasmtime: str | None) -> None:
         layout = self.work / "WASI SDK layout"
         self.run(

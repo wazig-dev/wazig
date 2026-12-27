@@ -5799,7 +5799,7 @@ pub const ClangArgIterator = struct {
 
     fn next(self: *ClangArgIterator, io: Io) !bool {
         assert(self.has_next);
-        const arg = (try self.nextExpandedArg(io)) orelse return false;
+        const arg = (try self.nextExpandedArg(io, .option)) orelse return false;
         try self.setOtherArgs(arg, &.{});
 
         if (mem.eql(u8, arg, "-") or !mem.startsWith(u8, arg, "-")) {
@@ -5835,7 +5835,7 @@ pub const ClangArgIterator = struct {
                 // Examples: `-lfoo`, `-l foo`
                 const prefix_len = clang_arg.matchStartsWith(arg);
                 if (prefix_len == arg.len) {
-                    const value = (try self.nextExpandedArg(io)) orelse
+                    const value = (try self.nextExpandedArg(io, .value)) orelse
                         fatal("expected parameter after {q}", .{arg});
                     self.only_arg = value;
                     try self.setOtherArgs(arg, &.{value});
@@ -5854,7 +5854,7 @@ pub const ClangArgIterator = struct {
                 const prefix_len = clang_arg.matchStartsWith(arg);
                 if (prefix_len != 0) {
                     self.only_arg = arg[prefix_len..];
-                    const value = (try self.nextExpandedArg(io)) orelse
+                    const value = (try self.nextExpandedArg(io, .value)) orelse
                         fatal("expected parameter after {q}", .{arg});
                     self.second_arg = value;
                     try self.setOtherArgs(arg, &.{value});
@@ -5863,7 +5863,7 @@ pub const ClangArgIterator = struct {
                 }
             },
             .separate => if (clang_arg.matchEql(arg) > 0) {
-                const value = (try self.nextExpandedArg(io)) orelse
+                const value = (try self.nextExpandedArg(io, .value)) orelse
                     fatal("expected parameter after {q}", .{arg});
                 self.only_arg = value;
                 try self.setOtherArgs(arg, &.{value});
@@ -5880,7 +5880,7 @@ pub const ClangArgIterator = struct {
                 // Example `-sectcreate <arg1> <arg2> <arg3>`.
                 const values = try self.arena.alloc([]const u8, num_args);
                 for (values, 0..) |*value, i| {
-                    value.* = (try self.nextExpandedArg(io)) orelse
+                    value.* = (try self.nextExpandedArg(io, .value)) orelse
                         fatal("expected parameter {d} of {d} after {q}", .{ i + 1, num_args, arg });
                 }
                 try self.setOtherArgs(arg, values);
@@ -5893,7 +5893,7 @@ pub const ClangArgIterator = struct {
         return true;
     }
 
-    fn nextExpandedArg(self: *ClangArgIterator, io: Io) !?[]const u8 {
+    fn nextExpandedArg(self: *ClangArgIterator, io: Io, kind: enum { option, value }) !?[]const u8 {
         while (true) {
             self.resolveRespFileArgs();
             if (!self.has_next) return null;
@@ -5911,8 +5911,15 @@ pub const ClangArgIterator = struct {
                     fatal("recursive expansion of: {s}", .{resp_file_path});
             }
 
-            self.arg_iterator_response_file = initArgIteratorResponseFile(arena, io, resp_file_path) catch |err|
-                fatal("unable to read response file {q}: {t}", .{ resp_file_path, err });
+            self.arg_iterator_response_file = initArgIteratorResponseFile(arena, io, resp_file_path) catch |err| switch (err) {
+                // Like Clang, keep values that only look like response files, for example in
+                // `-install_name @rpath/libfoo.dylib`.
+                error.FileNotFound, error.NotDir => if (kind == .value) return arg else fatal(
+                    "unable to read response file {q}: {t}",
+                    .{ resp_file_path, err },
+                ),
+                else => fatal("unable to read response file {q}: {t}", .{ resp_file_path, err }),
+            };
             // NOTE: The ArgIteratorResponseFile returns tokens from next() that are slices of an
             // internal buffer. This internal buffer is arena allocated, so it is not cleaned up here.
             var resp_arg_list = std.array_list.Managed([]const u8).init(arena);

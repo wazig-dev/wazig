@@ -730,16 +730,20 @@ fn installStaging(
 
     var source = try cwd.openDir(io, staging, .{ .iterate = true });
     defer source.close(io);
+    // Moving files out of a directory while it is iterated could skip entries.
+    var files: std.ArrayList([]const u8) = .empty;
     var walker = try source.walk(arena);
     defer walker.deinit();
     while (try walker.next(io)) |entry| {
         if (mem.eql(u8, entry.path, "VERSION")) continue;
-        const output = try fs.path.join(arena, &.{ destination, entry.path });
         switch (entry.kind) {
-            .directory => try cwd.createDirPath(io, output),
-            .file => try moveStagedFile(io, source, entry.path, cwd, output),
+            .directory => try cwd.createDirPath(io, try fs.path.join(arena, &.{ destination, entry.path })),
+            .file => try files.append(arena, try arena.dupe(u8, entry.path)),
             else => return fail("unexpected file type in generated layout: {s}", .{entry.path}),
         }
+    }
+    for (files.items) |path| {
+        try moveStagedFile(io, source, path, cwd, try fs.path.join(arena, &.{ destination, path }));
     }
 
     for (targets, selected) |target, enabled| {
