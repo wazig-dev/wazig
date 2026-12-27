@@ -342,13 +342,19 @@ fn extractResourceName(field_name: []const u8) ?[]const u8 {
     return null;
 }
 
-fn parseAsyncChannelFuncRef(module_name: []const u8) ?struct { iface: []const u8, func_name: []const u8 } {
-    const spec = if (std.mem.startsWith(u8, module_name, "[stream]"))
+fn parseAsyncChannelFuncRef(module_name: []const u8) ?struct {
+    iface: []const u8,
+    func_name: []const u8,
+    is_export: bool,
+} {
+    const raw_spec = if (std.mem.startsWith(u8, module_name, "[stream]"))
         module_name["[stream]".len..]
     else if (std.mem.startsWith(u8, module_name, "[future]"))
         module_name["[future]".len..]
     else
         return null;
+    const is_export = std.mem.startsWith(u8, raw_spec, "[export]");
+    const spec = if (is_export) raw_spec["[export]".len..] else raw_spec;
     const h1 = std.mem.indexOfScalar(u8, spec, '#') orelse return null;
     const tail = spec[h1 + 1 ..];
     const h2 = std.mem.lastIndexOfScalar(u8, tail, '#') orelse return null;
@@ -356,6 +362,7 @@ fn parseAsyncChannelFuncRef(module_name: []const u8) ?struct { iface: []const u8
     return .{
         .iface = spec[0..h1],
         .func_name = tail[0..h2],
+        .is_export = is_export,
     };
 }
 
@@ -455,6 +462,25 @@ fn parseQualifiedInterfaceRef(qualified: []const u8) ?wit.ast.InterfaceRef {
     };
 }
 
+fn coreExportsInterface(
+    core_iface: *const adapter.core_imports.CoreInterface,
+    iface: []const u8,
+) bool {
+    for (core_iface.exports) |exp| {
+        if (exp.kind != .func) continue;
+        const name = if (std.mem.startsWith(u8, exp.name, "[async-lift]"))
+            exp.name["[async-lift]".len..]
+        else if (std.mem.startsWith(u8, exp.name, "[async-lift-stackful]"))
+            exp.name["[async-lift-stackful]".len..]
+        else
+            exp.name;
+        if (std.mem.startsWith(u8, name, iface) and
+            name.len > iface.len and name[iface.len] == '#')
+            return true;
+    }
+    return false;
+}
+
 fn encodeWorldForCore(
     arena: Allocator,
     world: SelectedWorld,
@@ -465,17 +491,8 @@ fn encodeWorldForCore(
         if (std.mem.startsWith(u8, imp.module_name, "wasi:")) {
             try appendUniqueString(arena, &wasi_imports, imp.module_name);
         } else if (parseAsyncChannelFuncRef(imp.module_name)) |ref| {
-            if (std.mem.startsWith(u8, ref.iface, "wasi:")) {
-                var is_exported_iface = false;
-                for (core_iface.exports) |exp| {
-                    if (exp.kind == .func and std.mem.startsWith(u8, exp.name, ref.iface) and
-                        exp.name.len > ref.iface.len and exp.name[ref.iface.len] == '#')
-                    {
-                        is_exported_iface = true;
-                        break;
-                    }
-                }
-                if (!is_exported_iface) {
+            if (!ref.is_export and std.mem.startsWith(u8, ref.iface, "wasi:")) {
+                if (!coreExportsInterface(core_iface, ref.iface)) {
                     try appendUniqueString(arena, &wasi_imports, ref.iface);
                 }
             }
@@ -1055,6 +1072,33 @@ test "worldExportSymbols: functions, destructors, and post-return functions" {
             return error.TestExpectedSymbol;
         }
     }
+}
+
+test "async channel export names count as exported interfaces" {
+    const testing = std.testing;
+    const iface_name = "wasi:foo/api@0.3.0";
+    for ([_][]const u8{
+        "wasi:foo/api@0.3.0#st",
+        "[async-lift]wasi:foo/api@0.3.0#st",
+        "[async-lift-stackful]wasi:foo/api@0.3.0#st",
+    }) |export_name| {
+        const exports = [_]adapter.core_imports.ExportEntry{.{
+            .name = export_name,
+            .kind = .func,
+            .sig = null,
+        }};
+        const core_iface = adapter.core_imports.CoreInterface{
+            .imports = &.{},
+            .exports = &exports,
+        };
+        try testing.expect(coreExportsInterface(&core_iface, iface_name));
+    }
+
+    const export_ref = parseAsyncChannelFuncRef(
+        "[stream][export]wasi:foo/api@0.3.0#st#0",
+    ).?;
+    try testing.expect(export_ref.is_export);
+    try testing.expectEqualStrings(iface_name, export_ref.iface);
 }
 
 test "linkComponent: names the export that a core module is missing" {
