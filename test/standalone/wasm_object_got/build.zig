@@ -685,7 +685,12 @@ fn linkWeakZigExport(
         "-fno-llvm",
         "-fno-lld",
     });
-    if (incremental) command.addArg("-fincremental");
+    if (incremental) {
+        command.addArg("-fincremental");
+        const work_dir = b.addWriteFiles();
+        _ = work_dir.add("keep", "");
+        command.setCwd(work_dir.getDirectory());
+    }
     command.addFileArg(b.path("zig_weak_export.zig"));
     command.addFileArg(object);
     command.addArg("-lc");
