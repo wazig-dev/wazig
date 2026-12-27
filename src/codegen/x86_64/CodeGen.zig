@@ -62803,10 +62803,15 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }
                 try res[0].finish(inst, &.{ bin_op.lhs, bin_op.rhs }, &ops, cg);
             },
-            .shl_sat => |air_tag| {
+            .shl_sat => |air_tag| shl_sat: {
                 const bin_op = air_datas[@backingInt(inst)].bin_op;
                 const lhs_ty = cg.typeOf(bin_op.lhs);
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
+                // The constants for an amount of 0 do not fit in the instructions below.
+                if (ops[1].tracking(cg).short == .immediate and ops[1].tracking(cg).short.immediate == 0) {
+                    try ops[0].finish(inst, &.{ bin_op.lhs, bin_op.rhs }, &ops, cg);
+                    break :shl_sat;
+                }
                 var res: [1]Temp = undefined;
                 switch (ops[1].tracking(cg).short) {
                     .immediate => |rhs_imm| res[0] = try cg.tempInit(
@@ -64340,7 +64345,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .each = .{ .once = &.{
                         .{ ._, ._, .mov, .tmp0q, .src0q, ._, ._ },
                         .{ ._, ._r, .sa, .tmp0q, .ui(63), ._, ._ },
-                        .{ ._, ._, .lea, .tmp1q, .leaad(.src0, .add_smax_shr_src1, 1), ._, ._ },
+                        .{ ._, ._, .mov, .tmp2q, .ua(.src0, .add_smax_shr_src1), ._, ._ },
+                        .{ ._, ._, .lea, .tmp1q, .leaid(.src0, .tmp2, 1), ._, ._ },
                         .{ ._, ._l, .sa, .dst0q, .src1b, ._, ._ },
                         .{ ._, ._, .mov, .tmp2q, .ua(.src0, .add_smax), ._, ._ },
                         .{ ._, ._, .xor, .tmp0q, .tmp2q, ._, ._ },
@@ -64368,7 +64374,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     },
                     .dst_temps = .{ .{ .ref = .src0 }, .unused },
                     .each = .{ .once = &.{
-                        .{ ._, ._, .lea, .tmp0q, .leaad(.src0, .add_smax_shr_src1, 1), ._, ._ },
+                        .{ ._, ._, .mov, .tmp1q, .ua(.src0, .add_smax_shr_src1), ._, ._ },
+                        .{ ._, ._, .lea, .tmp0q, .leaid(.src0, .tmp1, 1), ._, ._ },
                         .{ ._, ._, .mov, .tmp1q, .ua(.src0, .add_umax_shr_src1), ._, ._ },
                         .{ ._, ._, .cmp, .tmp0q, .tmp1q, ._, ._ },
                         .{ ._, ._na, .j, .@"1f", ._, ._, ._ },

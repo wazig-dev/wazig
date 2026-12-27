@@ -397,6 +397,31 @@ test "saturating shift-left by the number of bits or more" {
     }
 }
 
+test "saturating shift-left of the first values that do not fit by a constant" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn shl(comptime T: type, comptime amount: u8, x: T) T {
+            return x <<| amount;
+        }
+    };
+    inline for (.{ i8, i32, i33, i50, i64 }) |T| {
+        inline for (.{ 1, 2, 4, 17, 18, 31, 32, 33, @bitSizeOf(T) - 1 }) |amount| {
+            if (amount >= @bitSizeOf(T)) continue;
+            const max: T = maxInt(T) >> amount;
+            const min: T = minInt(T) >> amount;
+            try expect(S.shl(T, amount, max) == max << amount);
+            try expect(S.shl(T, amount, max + 1) == maxInt(T));
+            try expect(S.shl(T, amount, min + 1) == (min + 1) << amount);
+            try expect(S.shl(T, amount, min) == minInt(T));
+            try expect(S.shl(T, amount, min - 1) == minInt(T));
+        }
+    }
+}
+
 test "saturating shl uses the LHS type" {
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
