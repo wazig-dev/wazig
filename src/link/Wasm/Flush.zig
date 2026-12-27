@@ -810,7 +810,8 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
 
     var object_exports = try ObjectExports.init(gpa, wasm);
     defer object_exports.deinit(gpa);
-    try validateFunctionExports(wasm, &object_exports);
+    var function_exports = try mergeFunctionExports(wasm, &object_exports);
+    defer function_exports.deinit(gpa);
 
     if (diags.hasErrors()) return error.AlreadyReported;
 
@@ -1565,33 +1566,16 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     {
         const header_offset = try reserveVecSectionHeader(gpa, binary_bytes);
         var exports_len: usize = 0;
-        var emitted_names: std.StringHashMapUnmanaged(void) = .empty;
-        defer emitted_names.deinit(gpa);
 
-        for (wasm.function_exports.keys(), wasm.function_exports.values()) |exp_name, function_index| {
-            if (object_exports.functions.contains(function_index)) continue;
+        for (function_exports.keys(), function_exports.values()) |exp_name, exp| {
             const name = exp_name.slice(wasm);
             try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(name.len)));
             try binary_bytes.appendSlice(gpa, name);
             try binary_bytes.append(gpa, @backingInt(std.wasm.ExternalKind.function));
-            const func_index = Wasm.OutputFunctionIndex.fromFunctionIndex(wasm, function_index);
+            const func_index = Wasm.OutputFunctionIndex.fromFunctionIndex(wasm, exp.function_index);
             try appendLeb128(gpa, binary_bytes, @backingInt(func_index));
-            try emitted_names.put(gpa, name, {});
-            exports_len += 1;
         }
-
-        for (wasm.object_function_exports.items) |exp| {
-            const function_index = exp.functionIndex(wasm) orelse continue;
-            const name = exp.name.slice(wasm);
-            if (emitted_names.contains(name)) continue;
-            try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(name.len)));
-            try binary_bytes.appendSlice(gpa, name);
-            try binary_bytes.append(gpa, @backingInt(std.wasm.ExternalKind.function));
-            const func_index = Wasm.OutputFunctionIndex.fromFunctionIndex(wasm, function_index);
-            try appendLeb128(gpa, binary_bytes, @backingInt(func_index));
-            try emitted_names.put(gpa, name, {});
-            exports_len += 1;
-        }
+        exports_len += function_exports.count();
 
         if ((wasm.export_table or wasm.shouldExportTable()) and f.indirect_function_table.entries.len > 0) {
             const name = "__indirect_function_table";
@@ -2581,25 +2565,45 @@ const ObjectExports = struct {
     }
 };
 
-fn validateFunctionExports(wasm: *Wasm, object_exports: *const ObjectExports) Allocator.Error!void {
+const FunctionExport = struct {
+    function_index: Wasm.FunctionIndex,
+    /// Exports that the linker adds by itself give way to those of an object.
+    automatic: bool,
+};
+
+/// Every export name with its function. The program's own exports win over those of members
+/// of static libraries, which may be unused, and two of its own with one name are an error.
+fn mergeFunctionExports(
+    wasm: *Wasm,
+    object_exports: *const ObjectExports,
+) Allocator.Error!std.array_hash_map.Auto(String, FunctionExport) {
     const gpa = wasm.base.comp.gpa;
     const diags = &wasm.base.comp.link_diags;
-    var exports: std.AutoHashMapUnmanaged(String, Wasm.FunctionIndex) = .empty;
-    defer exports.deinit(gpa);
+    const cabi_realloc = wasm.getExistingString("cabi_realloc");
+    var exports: std.array_hash_map.Auto(String, FunctionExport) = .empty;
+    errdefer exports.deinit(gpa);
 
     for (wasm.function_exports.keys(), wasm.function_exports.values()) |name, function_index| {
         if (object_exports.functions.contains(function_index)) continue;
-        try exports.put(gpa, name, function_index);
+        try exports.put(gpa, name, .{
+            .function_index = function_index,
+            .automatic = name == cabi_realloc,
+        });
     }
-    for (wasm.object_function_exports.items) |exp| {
-        const function_index = exp.functionIndex(wasm) orelse continue;
-        const gop = try exports.getOrPut(gpa, exp.name);
-        if (!gop.found_existing) {
-            gop.value_ptr.* = function_index;
-        } else if (gop.value_ptr.* != function_index) {
-            diags.addError("symbol collision: {s}", .{exp.name.slice(wasm)});
+    for ([_]bool{ false, true }) |archive_members| {
+        for (wasm.object_function_exports.items) |exp| {
+            const object = exp.function_index.ptr(wasm).object_index.ptr(wasm);
+            if ((object.archive_member_name != .none) != archive_members) continue;
+            const function_index = exp.functionIndex(wasm) orelse continue;
+            const gop = try exports.getOrPut(gpa, exp.name);
+            if (!gop.found_existing or gop.value_ptr.automatic) {
+                gop.value_ptr.* = .{ .function_index = function_index, .automatic = false };
+            } else if (gop.value_ptr.function_index != function_index and !archive_members) {
+                diags.addError("symbol collision: {s}", .{exp.name.slice(wasm)});
+            }
         }
     }
+    return exports;
 }
 
 fn emitFeaturesSection(
