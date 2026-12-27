@@ -625,45 +625,48 @@ pub const Memory = struct {
 /// Wasm module sections as per spec:
 /// https://webassembly.github.io/spec/core/binary/modules.html
 pub const Section = enum(u8) {
-    custom,
-    type,
-    import,
-    function,
-    table,
-    memory,
-    global,
-    @"export",
-    start,
-    element,
-    code,
-    data,
-    data_count,
+    custom = 0,
+    type = 1,
+    import = 2,
+    function = 3,
+    table = 4,
+    memory = 5,
+    global = 6,
+    @"export" = 7,
+    start = 8,
+    element = 9,
+    code = 10,
+    data = 11,
+    data_count = 12,
+    tag = 13,
     _,
 };
 
 /// The kind of the type when importing or exporting to/from the host environment.
 /// https://webassembly.github.io/spec/core/syntax/modules.html
 pub const ExternalKind = enum(u8) {
-    function,
-    table,
-    memory,
-    global,
+    function = 0,
+    table = 1,
+    memory = 2,
+    global = 3,
+    tag = 4,
 };
 
 /// Defines the enum values for each subsection id for the "Names" custom section
 /// as described by:
 /// https://webassembly.github.io/spec/core/appendix/custom.html?highlight=name#name-section
 pub const NameSubsection = enum(u8) {
-    module,
-    function,
-    local,
-    label,
-    type,
-    table,
-    memory,
-    global,
-    elem_segment,
-    data_segment,
+    module = 0,
+    function = 1,
+    local = 2,
+    label = 3,
+    type = 4,
+    table = 5,
+    memory = 6,
+    global = 7,
+    elem_segment = 8,
+    data_segment = 9,
+    tag = 11,
 };
 
 // type constants

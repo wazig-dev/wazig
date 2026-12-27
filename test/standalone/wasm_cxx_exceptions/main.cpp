@@ -1,17 +1,8 @@
 #include <cstdio>
 #include <stdexcept>
 
-static void thrower(int x) {
-    if (x) throw std::runtime_error("boom");
-}
-
-static int rethrower() {
-    try {
-        throw 42;
-    } catch (...) {
-        throw;
-    }
-}
+void thrower(int);
+int rethrower();
 
 int main(int argc, char **) {
     try {

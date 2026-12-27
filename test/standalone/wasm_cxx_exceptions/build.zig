@@ -75,32 +75,36 @@ pub fn build(b: *std.Build) void {
             .os_tag = os_tag,
             .cpu_features_add = std.Target.wasm.featureSet(&.{.exception_handling}),
         });
-        const exe = b.addExecutable(.{
-            .name = b.fmt("eh-{t}", .{os_tag}),
-            .root_module = b.createModule(.{
-                .target = target,
-                .optimize = optimize,
-                .link_libc = true,
-                .link_libcpp = true,
-            }),
-        });
-        exe.root_module.addCSourceFile(.{ .file = b.path("main.cpp"), .flags = &.{"-fwasm-exceptions"} });
-        link_step.dependOn(&exe.step);
+        for ([_]std.zig.LtoMode{.none}) |lto| {
+            const exe = addExecutable(b, target, optimize, b.fmt("eh-{t}-{t}", .{ os_tag, lto }));
+            exe.lto = lto;
+            link_step.dependOn(&exe.step);
+            addRun(b, run_step, exe, os_tag);
+        }
 
-        const run = if (os_tag == .wasip3) run: {
-            const run = b.addSystemCommand(&.{
-                "wasmtime",
-                "run",
-                "-W",
-                "component-model-async=y,component-model-more-async-builtins=y",
-                "-S",
-                "p3=y,inherit-network=y,allow-ip-name-lookup=y",
-            });
-            run.addArtifactArg(exe);
-            break :run run;
-        } else b.addRunArtifact(exe);
-        run.expectStdOutEqual("caught: boom\nrethrown: 42\n");
-        run_step.dependOn(&run.step);
+        const no_lld = addExecutable(b, target, optimize, b.fmt("eh-{t}-no-lld", .{os_tag}));
+        no_lld.use_lld = false;
+        link_step.dependOn(&no_lld.step);
+        addRun(b, run_step, no_lld, os_tag);
+
+        const archive = b.addLibrary(.{
+            .linkage = .static,
+            .name = b.fmt("eh-archive-{t}", .{os_tag}),
+            .root_module = createModule(b, target, optimize),
+            .use_lld = false,
+        });
+        archive.root_module.addCSourceFile(.{ .file = b.path("archive_exceptions.cpp"), .flags = &.{"-fwasm-exceptions"} });
+
+        const archive_exe = b.addExecutable(.{
+            .name = b.fmt("eh-{t}-archive-no-lld", .{os_tag}),
+            .root_module = createModule(b, target, optimize),
+            .use_lld = false,
+        });
+        archive_exe.root_module.addCSourceFile(.{ .file = b.path("main.cpp"), .flags = &.{"-fwasm-exceptions"} });
+        archive_exe.root_module.export_symbol_names = &.{"__cpp_exception"};
+        archive_exe.root_module.linkLibrary(archive);
+        link_step.dependOn(&archive_exe.step);
+        addRun(b, run_step, archive_exe, os_tag);
     }
 
     const auto_feature = b.addSystemCommand(&.{
@@ -116,6 +120,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     auto_feature.addFileArg(b.path("main.cpp"));
+    auto_feature.addFileArg(b.path("archive_exceptions.cpp"));
     auto_feature.addArg("-o");
     const auto_feature_wasm = auto_feature.addOutputFileArg("auto-feature.wasm");
     const run_auto_feature = b.addSystemCommand(&.{ "wasmtime", "run" });
@@ -253,4 +258,51 @@ fn expectAssemblyMatch(
     grep.addFileArg(assembly);
     if (!should_match) grep.expectExitCode(1);
     run_step.dependOn(&grep.step);
+}
+
+fn addExecutable(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    name: []const u8,
+) *std.Build.Step.Compile {
+    const exe = b.addExecutable(.{
+        .name = name,
+        .root_module = createModule(b, target, optimize),
+    });
+    exe.root_module.addCSourceFile(.{ .file = b.path("main.cpp"), .flags = &.{"-fwasm-exceptions"} });
+    exe.root_module.addCSourceFile(.{ .file = b.path("archive_exceptions.cpp"), .flags = &.{"-fwasm-exceptions"} });
+    return exe;
+}
+
+fn createModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Module {
+    return b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .link_libcpp = true,
+    });
+}
+
+fn addRun(
+    b: *std.Build,
+    run_step: *std.Build.Step,
+    exe: *std.Build.Step.Compile,
+    os_tag: std.Target.Os.Tag,
+) void {
+    const run = if (os_tag == .wasip3) b.addSystemCommand(&.{
+        "wasmtime",
+        "run",
+        "-W",
+        "component-model-async=y,component-model-more-async-builtins=y",
+        "-S",
+        "p3=y,inherit-network=y,allow-ip-name-lookup=y",
+    }) else b.addRunArtifact(exe);
+    if (os_tag == .wasip3) run.addArtifactArg(exe);
+    run.expectStdOutEqual("caught: boom\nrethrown: 42\n");
+    run_step.dependOn(&run.step);
 }

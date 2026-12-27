@@ -171,7 +171,7 @@ pub const Builder = struct {
                                 _ = try symtab.takeLeb128(u32);
                                 continue;
                             },
-                            .function, .global, .event, .table => {
+                            .function, .global, .tag, .table => {
                                 _ = try symtab.takeLeb128(u32);
                                 if (!symbol_flags.undefined or symbol_flags.explicit_name) {
                                     name = try readBytes(&symtab);
