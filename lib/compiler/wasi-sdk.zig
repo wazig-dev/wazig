@@ -361,8 +361,10 @@ fn writeLaunchers(
             \\    try child_args.append(arena, selection.command);
             \\    if (selection.target) |value|
             \\        try child_args.append(arena, try std.fmt.allocPrint(arena, "--target={{s}}", .{{value}}));
-            \\    if (selection.target != null)
+            \\    if (selection.target != null) {{
             \\        try child_args.append(arena, "-fno-sanitize=undefined");
+            \\        try child_args.append(arena, "-fexceptions");
+            \\    }}
             \\    try child_args.appendSlice(arena, args[1..]);
             \\    var child = try std.process.spawn(init.io, .{{ .argv = child_args.items }});
             \\    const term = try child.wait(init.io);
@@ -430,7 +432,7 @@ fn writeLaunchers(
         const text = if (launcher.target) |target|
             try std.fmt.allocPrint(
                 arena,
-                "#!/bin/sh\nexec {s} {s} --target={s} -fno-sanitize=undefined \"$@\"\n",
+                "#!/bin/sh\nexec {s} {s} --target={s} -fno-sanitize=undefined -fexceptions \"$@\"\n",
                 .{
                     quoted_zig,
                     launcher.command,

@@ -4,6 +4,7 @@ This document catalogs the compiler, linker, standard library, and C library (`l
 
 ## Unreleased
 
+- **C++ without exceptions on WASI:** direct wazig commands compile C++ with exceptions disabled when libc++ has no exception handling, so standard library programs link at every optimization level. Code containing `throw` or `try` now needs `-fexceptions` for the earlier compile-only behavior or `-fwasm-exceptions` for working exceptions. The generated WASI SDK layout keeps the WASI SDK default.
 - **WASI SDK objects with `-fno-lld`:** wazig's own WebAssembly linker accepts global-index relocations against data and function symbols, including the objects in .NET's zstd library.
 - **Static PIC objects with `-fno-lld`:** the linker defines `__memory_base`, `__table_base`, stack, and GOT globals as required by the WebAssembly PIC ABI, including archives whose objects disagree about the input globals' mutability.
 - **WebAssembly memory limits with `-fno-lld`:** initial and maximum memories can use the full 4 GiB wasm32 address space, and wasm64 memory limits are encoded without narrowing their page counts.
