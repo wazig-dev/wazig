@@ -335,6 +335,25 @@ class Smoke:
                 )
                 self.run_wasm(wasmtime, target, "default.wasm", expected)
 
+    def cc_wasi_target_names(self) -> None:
+        (self.work / "target.c").write_text("int value;\n", encoding="utf-8")
+        (self.work / "target.cpp").write_text("int value;\n", encoding="utf-8")
+        (self.work / "target.rsp").write_text(
+            "--target=wasm32-unknown-wasip2 -c target.c -o target-rsp.o\n",
+            encoding="utf-8",
+        )
+        self.run([*self.compiler, "cc", "@target.rsp"])
+        self.run(
+            [*self.compiler, "c++", "--target=wasm64-unknown-wasip3", "-E", "target.cpp", "-o", "target.i"]
+        )
+        self.run([*self.compiler, "cc", "--target=wasm32-wasip1", "-S", "target.c", "-o", "target.s"])
+        self.run([*self.compiler, "cc", "--target=wasm64-unknown-wasi-musl", "-c", "target.c", "-o", "target.o"])
+        self.run([*self.compiler, "cc", "--target=wasm32-unknown-wasip2", "--version"])
+        error_output = self.run_failing(
+            [*self.compiler, "cc", "--target=wasm32-wasip1-threads", "-c", "target.c"]
+        )
+        self.expect(error_output, "threads on WASI Preview 1 are not supported")
+
     def wasip3_tls(self, wasmtime: str | None) -> None:
         (self.work / "tls_defs.c").write_text(P3_TLS_DEFS_C, encoding="utf-8")
         (self.work / "tls_use.c").write_text(P3_TLS_USE_C, encoding="utf-8")
@@ -522,6 +541,7 @@ def main(argv: list[str] | None = None) -> None:
             smoke.linux_executable()
         if args.flavor == "wazig":
             smoke.mixed_languages(wasmtime)
+            smoke.cc_wasi_target_names()
             smoke.wasip3_tls(wasmtime)
             if sys.platform == "linux":
                 smoke.static_libc()

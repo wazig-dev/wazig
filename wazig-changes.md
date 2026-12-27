@@ -4,6 +4,7 @@ This document catalogs the compiler, linker, standard library, and C library (`l
 
 ## Unreleased
 
+- **WASI target names in C and C++ builds:** `wazig cc` and `wazig c++` accept the `wasip1` name used by wasi-sdk and an `unknown` vendor in WASI targets, including names passed in response files.
 - **C++ exceptions on WASI:** with the `exception_handling` CPU feature (for example `-mcpu=generic+exception_handling -fwasm-exceptions`), C++ programs for `wasm32-wasip2` and `wasm32-wasip3` can throw and catch exceptions. libc++ and libc++abi are built with exceptions, libunwind provides the Wasm landing pad and the `__cpp_exception` tag, and C and C++ code uses the standard (exnref) encoding by default; pass `-mllvm -wasm-use-legacy-eh=true` for the legacy one.
 - **Linker flags from other WASI toolchains:** `wazig cc` accepts `--table-base`, `--error-limit`, `--component-type <wit>` (as with `wasm-component-ld`), memory sizes of 4 GiB, and `-ldl`, so link commands written for wasi-sdk need fewer changes. `--component-type` can be repeated, and each world is added to the default one.
 - **WIT files with nested packages:** a WIT file can declare more packages inside `package x { ... }` blocks, and worlds can use them.
