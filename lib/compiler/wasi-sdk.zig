@@ -198,14 +198,10 @@ fn run(init: process.Init) !void {
     }
 
     const llvm = try getLlvmInfo(arena, io, init.minimal.environ, zig);
-    const wazig_version = if (@hasDecl(builtin, "wazig_version_string"))
-        builtin.wazig_version_string
-    else
-        "development";
     const version_text = try std.fmt.allocPrint(
         arena,
         "{s}\nwasi-libc: wazig\nllvm: {s}\nllvm-version: {s}\nwazig: {s}\n",
-        .{ sdk_version, llvm.revision, llvm.version, wazig_version },
+        .{ sdk_version, llvm.revision, llvm.version, builtin.wazig_version_string },
     );
     try writeFile(io, try fs.path.join(arena, &.{ staging, "VERSION" }), version_text, false);
 
@@ -522,8 +518,9 @@ fn buildLibraries(
     probe_source: []const u8,
     selected: [targets.len]bool,
 ) !void {
-    const compiler_cache_key = try std.fmt.allocPrint(arena, "{x}", .{
-        std.hash.Wyhash.hash(0, zig),
+    // Another version of the compiler at the same path must not find these libraries.
+    const compiler_cache_key = try std.fmt.allocPrint(arena, "{s}-{x}", .{
+        builtin.wazig_version_string, std.hash.Wyhash.hash(0, zig),
     });
     for (targets, selected) |target, enabled| {
         if (!enabled) continue;

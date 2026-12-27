@@ -477,10 +477,10 @@ class Smoke:
                 f"Target: wasm32-unknown-{target.removeprefix('wasm32-')}-unknown",
             )
         if os.name == "nt":
-            uppercase = layout / "bin" / "WASM32-WASIP2-CLANG.EXE"
+            uppercase = self.work / "WASM32-WASIP2-CLANG.EXE"
             shutil.copy2(layout / "bin" / "wasm32-wasip2-clang.exe", uppercase)
             self.expect(self.run([str(uppercase), "--version"]), "Target: wasm32-unknown-wasip2-unknown")
-            unknown = layout / "bin" / "unknown.exe"
+            unknown = self.work / "unknown.exe"
             shutil.copy2(clang, unknown)
             self.expect(self.run_failing([str(unknown), "--version"]), "unknown wasi-sdk launcher name")
         for library in ("libc++.a", "libc++abi.a", "libunwind.a"):
