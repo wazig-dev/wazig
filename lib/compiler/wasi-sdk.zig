@@ -30,12 +30,13 @@ const usage =
 const Target = struct {
     name: []const u8,
     triple: []const u8,
+    cmake_triple: []const u8,
 };
 
 const targets = [_]Target{
-    .{ .name = "wasm32-wasip1", .triple = "wasm32-wasip1" },
-    .{ .name = "wasm32-wasip2", .triple = "wasm32-unknown-wasip2" },
-    .{ .name = "wasm32-wasip3", .triple = "wasm32-wasip3" },
+    .{ .name = "wasm32-wasip1", .triple = "wasm32-wasip1", .cmake_triple = "wasm32-wasip1" },
+    .{ .name = "wasm32-wasip2", .triple = "wasm32-unknown-wasip2", .cmake_triple = "wasm32-wasip2" },
+    .{ .name = "wasm32-wasip3", .triple = "wasm32-wasip3", .cmake_triple = "wasm32-wasip3" },
 };
 
 const Variant = enum {
@@ -472,27 +473,30 @@ fn writeCmakeFiles(arena: Allocator, io: Io, staging: []const u8) !void {
             \\set(CMAKE_SYSTEM_VERSION 1)
             \\set(CMAKE_SYSTEM_PROCESSOR wasm32)
             \\set(CMAKE_EXECUTABLE_SUFFIX .wasm)
-            \\get_filename_component(WASI_SDK_PREFIX "${{CMAKE_CURRENT_LIST_DIR}}/../.." ABSOLUTE)
+            \\set(triple {s})
             \\if(WIN32)
             \\  set(WASI_HOST_EXE_SUFFIX ".exe")
             \\else()
             \\  set(WASI_HOST_EXE_SUFFIX "")
+            \\endif()
+            \\if(NOT WASI_SDK_PREFIX)
+            \\  set(WASI_SDK_PREFIX "${{CMAKE_CURRENT_LIST_DIR}}/../..")
             \\endif()
             \\set(CMAKE_C_COMPILER "${{WASI_SDK_PREFIX}}/bin/clang${{WASI_HOST_EXE_SUFFIX}}")
             \\set(CMAKE_CXX_COMPILER "${{WASI_SDK_PREFIX}}/bin/clang++${{WASI_HOST_EXE_SUFFIX}}")
             \\set(CMAKE_ASM_COMPILER "${{CMAKE_C_COMPILER}}")
             \\set(CMAKE_AR "${{WASI_SDK_PREFIX}}/bin/llvm-ar${{WASI_HOST_EXE_SUFFIX}}")
             \\set(CMAKE_RANLIB "${{WASI_SDK_PREFIX}}/bin/llvm-ranlib${{WASI_HOST_EXE_SUFFIX}}")
-            \\set(CMAKE_C_COMPILER_TARGET {s})
-            \\set(CMAKE_CXX_COMPILER_TARGET {s})
-            \\set(CMAKE_ASM_COMPILER_TARGET {s})
+            \\set(CMAKE_C_COMPILER_TARGET "${{triple}}")
+            \\set(CMAKE_CXX_COMPILER_TARGET "${{triple}}")
+            \\set(CMAKE_ASM_COMPILER_TARGET "${{triple}}")
             \\set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
             \\set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
             \\set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
             \\set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
             \\
         ,
-            .{ target.triple, target.triple, target.triple },
+            .{target.cmake_triple},
         );
         const suffix = target.name[target.name.len - 2 ..];
         try writeFile(

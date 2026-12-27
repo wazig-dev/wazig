@@ -491,6 +491,9 @@ class Smoke:
             path = layout / "share" / "wasi-sysroot" / "lib" / "wasm32-wasip2" / library
             if not path.is_file():
                 raise FileNotFoundError(path)
+        p2_toolchain = (layout / "share" / "cmake" / "wasi-sdk-p2.cmake").read_text(encoding="utf-8")
+        self.expect(p2_toolchain, "set(triple wasm32-wasip2)")
+        self.expect(p2_toolchain, "if(NOT WASI_SDK_PREFIX)")
 
         old_target = layout / "share" / "wasi-sysroot" / "lib" / "wasm32-wasip1"
         user_file = old_target / "user-file.txt"
