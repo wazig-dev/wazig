@@ -7,6 +7,7 @@ CI also passes the prefix of a `zig build` instead of an archive.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import logging
 import os
 from pathlib import Path
@@ -505,6 +506,73 @@ class Smoke:
             if value not in library:
                 raise RuntimeError(f"libvalue.dylib does not contain {value!r}")
 
+    def cc_wasi_nostdlib(self, wasmtime: str | None) -> None:
+        """-nostdlib only matters for linking: -S, -E and -c still find the headers of libc and libc++."""
+        (self.work / "nostdlib.c").write_text(
+            "#include <stdlib.h>\n#include <string.h>\n"
+            "int parse(const char *text) { char copy[16]; strcpy(copy, text); return atoi(copy); }\n",
+            encoding="utf-8",
+        )
+        (self.work / "nostdlib.cpp").write_text(
+            '#include <cstdio>\n#include <vector>\nextern "C" int parse(const char *);\n'
+            'int main() { std::vector<int> n = {parse("40"), 2}; std::printf("nostdlib=%d\\n", n[0] + n[1]); }\n',
+            encoding="utf-8",
+        )
+        (self.work / "nostdlib.zig").write_text(
+            'comptime { if (@import("builtin").link_libc) @compileError("-nostdlib linked libc"); }\n',
+            encoding="utf-8",
+        )
+        for target in ("wasm32-wasip1", "wasm32-wasip2", "wasm32-wasip3"):
+            objects = []
+            for source, compiler in (("nostdlib.c", ["cc"]), ("nostdlib.cpp", ["c++", "-fno-exceptions"])):
+                command = [*self.compiler, *compiler, f"--target={target}", "-nostdlib", source]
+                for mode in ("-S", "-E", "-c"):
+                    output = f"{source}{mode}.o"
+                    self.run([*command, mode, "-o", output])
+                objects.append(output)
+                self.expect(self.run_failing([*command, "-c", "-nostdinc"]), "file not found")
+            # Its functions are in compiler_rt, which -nostdlib leaves out of a program.
+            if b"__stack_chk" in (self.work / objects[0]).read_bytes():
+                raise RuntimeError(f"-c -nostdlib turned on the stack protector for {target}")
+            self.run([*self.compiler, "cc", f"--target={target}", "-c", "-nostdlib", "nostdlib.zig", "-o", "zig.o"])
+
+            link = [*self.compiler, "c++", f"--target={target}", *objects, "-o", "nostdlib.wasm"]
+            self.run(link)
+            self.run_wasm(wasmtime, target, "nostdlib.wasm", "nostdlib=42")
+            self.expect(
+                self.run_failing([*link, "-nostdlib", "-Wl,--no-entry,--export=parse"]), "undefined symbol: atoi"
+            )
+
+    def wasi_sdk_cmake(self, layout: Path) -> None:
+        """CMake stops at a check that has to run a program, unless the toolchain file has its exit code."""
+        cmake = shutil.which("cmake")
+        ninja = shutil.which("ninja")
+        # Without Ninja, CMake uses Make, but on Windows it uses Visual Studio, which needs its own compiler.
+        if cmake is None or (os.name == "nt" and ninja is None):
+            log.warning("Skipped the CMake toolchain files: CMake or Ninja is missing")
+            return
+        project = self.work / "cmake project"
+        project.mkdir()
+        (project / "CMakeLists.txt").write_text(
+            """cmake_minimum_required(VERSION 3.26)
+project(procfs CXX)
+include(CheckCXXSourceRuns)
+foreach(name HAVE_PROCFS_CTL HAVE_PROCFS_STAT)
+  check_cxx_source_runs("int main(void) { return 1; }" ${name})
+  if(NOT ${name}_COMPILED OR ${name})
+    message(FATAL_ERROR "${name}: compiled '${${name}_COMPILED}', result '${${name}}'")
+  endif()
+endforeach()
+""",
+            encoding="utf-8",
+        )
+        for preview in ("p1", "p2", "p3"):
+            toolchain = layout / "share" / "cmake" / f"wasi-sdk-{preview}.cmake"
+            self.run(
+                [cmake, *(["-G", "Ninja"] if ninja else []), f"-DCMAKE_TOOLCHAIN_FILE={toolchain}"]
+                + ["-S", str(project), "-B", str(project / preview)]
+            )
+
     def wasi_sdk_layout(self, wasmtime: str | None) -> None:
         layout = self.work / "WASI SDK layout"
         self.run(
@@ -547,6 +615,15 @@ class Smoke:
             unknown = self.work / "unknown.exe"
             shutil.copy2(clang, unknown)
             self.expect(self.run_failing([str(unknown), "--version"]), "unknown wasi-sdk launcher name")
+            # Some versions of CMake call it by its short name, CLANG_~1.EXE, because the path contains a space.
+            short = ctypes.create_unicode_buffer(32768)
+            if ctypes.windll.kernel32.GetShortPathNameW(str(clangxx), short, len(short)) == 0:
+                raise ctypes.WinError()
+            if "~" in Path(short.value).name:
+                (self.work / "sdk-short.cpp").write_text("#include <vector>\n", encoding="utf-8")
+                self.run([short.value, "-fno-exceptions", "-c", "sdk-short.cpp"])
+            else:
+                log.warning("Skipped the short names of the launchers: the volume has none")
         for library in ("libc++.a", "libc++abi.a", "libunwind.a"):
             path = layout / "share" / "wasi-sysroot" / "lib" / "wasm32-wasip2" / "eh" / library
             if not path.is_file():
@@ -558,6 +635,7 @@ class Smoke:
         p2_toolchain = (layout / "share" / "cmake" / "wasi-sdk-p2.cmake").read_text(encoding="utf-8")
         self.expect(p2_toolchain, "set(triple wasm32-wasip2)")
         self.expect(p2_toolchain, "if(NOT WASI_SDK_PREFIX)")
+        self.wasi_sdk_cmake(layout)
 
         old_target = layout / "share" / "wasi-sysroot" / "lib" / "wasm32-wasip1"
         user_file = old_target / "user-file.txt"
@@ -1010,6 +1088,7 @@ def main(argv: list[str] | None = None) -> None:
         if args.flavor == "wazig":
             smoke.mixed_languages(wasmtime)
             smoke.cc_wasi_target_names()
+            smoke.cc_wasi_nostdlib(wasmtime)
             smoke.linker_library_state(wasmtime)
             smoke.wasi_sdk_layout(wasmtime)
             smoke.wasip3_tls(wasmtime)

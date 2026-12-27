@@ -326,10 +326,21 @@ fn writeLaunchers(
         const source = try std.fmt.allocPrint(
             arena,
             \\const std = @import("std");
+            \\const windows = std.os.windows;
+            \\extern "kernel32" fn GetLongPathNameW([*:0]const u16, [*]u16, u32) callconv(.winapi) u32;
+            \\/// The name that this was called by. If the path contains a space, some versions of CMake
+            \\/// call it by its short name, such as CLANG_~1.EXE, so get the long one.
+            \\fn launcherPath(arena: std.mem.Allocator) ![]const u8 {{
+            \\    const path = windows.peb().ProcessParameters.ImagePathName.sliceZ();
+            \\    var buffer: [windows.PATH_MAX_WIDE]u16 = undefined;
+            \\    const len = GetLongPathNameW(path, &buffer, buffer.len);
+            \\    const long_path = if (len == 0 or len > buffer.len) path else buffer[0..len];
+            \\    return std.unicode.wtf16LeToWtf8Alloc(arena, long_path);
+            \\}}
             \\pub fn main(init: std.process.Init) !void {{
             \\    const arena = init.arena.allocator();
             \\    const args = try init.minimal.args.toSlice(arena);
-            \\    const stem = std.fs.path.stem(std.fs.path.basename(args[0]));
+            \\    const stem = std.fs.path.stem(try launcherPath(arena));
             \\    const eql = std.ascii.eqlIgnoreCase;
             \\    const Selection = struct {{ command: []const u8, target: ?[]const u8 }};
             \\    const selection: Selection = if (eql(stem, "clang"))
@@ -501,6 +512,13 @@ fn writeCmakeFiles(arena: Allocator, io: Io, staging: []const u8) !void {
             \\set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
             \\set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
             \\set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+            \\
+            \\# .NET runs programs that call getpid to look for /proc/<pid>/ctl and /proc/<pid>/stat.
+            \\# CMake can't run them when it cross-compiles, and stops if they link. They don't link with
+            \\# the WASI SDK, which needs -lwasi-emulated-getpid for getpid, but they do with wazig.
+            \\# WASI has no /proc, so they would exit with 1.
+            \\set(HAVE_PROCFS_CTL_EXITCODE 1 CACHE STRING "")
+            \\set(HAVE_PROCFS_STAT_EXITCODE 1 CACHE STRING "")
             \\
         ,
             .{target.cmake_triple},

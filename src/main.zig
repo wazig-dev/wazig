@@ -1229,6 +1229,7 @@ fn buildOutputType(
 
         .llvm_m_args = .empty,
         .cli_wasm_exception_handling = false,
+        .cli_nostdlib = false,
         .sysroot = null,
         .lib_dir_args = .empty, // populated from CLI arg parsing
         .lib_directories = .empty, // populated by createModule()
@@ -2345,8 +2346,7 @@ fn buildOutputType(
                             };
                     },
                     .nostdlib => {
-                        create_module.opts.ensure_libc_on_non_freestanding = false;
-                        create_module.opts.ensure_libcpp_on_non_freestanding = false;
+                        create_module.cli_nostdlib = true;
                         want_compiler_rt = false;
                         want_ubsan_rt = false;
                     },
@@ -4300,6 +4300,8 @@ const CreateModule = struct {
     /// CPU features.
     llvm_m_args: std.ArrayList([]const u8),
     cli_wasm_exception_handling: bool,
+    /// Whether zig cc got -nostdlib. What it does depends on the target.
+    cli_nostdlib: bool,
     sysroot: ?[]const u8,
     lib_dir_args: std.ArrayList([]const u8),
     lib_directories: std.ArrayList(Directory),
@@ -4434,6 +4436,24 @@ fn createModule(
         create_module.opts.root_strip = cli_mod.inherited.strip;
         create_module.opts.root_error_tracing = cli_mod.inherited.error_tracing;
         const target = &resolved_target.result;
+
+        if (create_module.cli_nostdlib) {
+            // Clang uses -nostdlib only for linking. So if nothing is linked, C and C++ files for WASI
+            // still find the headers of libc and libc++, unless -nostdinc was used too. Zig code does
+            // not get libc, because it can see whether libc is linked and would then depend on it.
+            if (target.os.tag.isWasi() and
+                create_module.opts.output_mode == .Obj and
+                create_module.want_native_include_dirs and
+                !create_module.opts.have_zcu)
+            {
+                // libc turns on the stack protector by default, but its functions are in compiler_rt,
+                // which -nostdlib leaves out.
+                if (cli_mod.inherited.stack_protector == null) cli_mod.inherited.stack_protector = 0;
+            } else {
+                create_module.opts.ensure_libc_on_non_freestanding = false;
+                create_module.opts.ensure_libcpp_on_non_freestanding = false;
+            }
+        }
 
         // First, remove libc, libc++, and compiler_rt libraries from the system libraries list.
         // We need to know whether the set of system libraries contains anything besides these
