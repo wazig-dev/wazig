@@ -381,7 +381,9 @@ pub fn buildLibCxxAbi(comp: *Compilation, prog_node: std.Progress.Node) BuildErr
     var c_source_files = try std.array_list.Managed(Compilation.CSourceFile).initCapacity(arena, libcxxabi_files.len);
 
     for (libcxxabi_files) |cxxabi_src| {
-        if (!comp.config.any_non_single_threaded and std.mem.eql(u8, cxxabi_src, "src/cxa_thread_atexit.cpp"))
+        if (!comp.config.any_non_single_threaded and
+            !target.isWasiLibC() and
+            std.mem.eql(u8, cxxabi_src, "src/cxa_thread_atexit.cpp"))
             continue;
         const no_exceptions = target.os.tag.isWasi() and !wasiHasExceptions(target);
         if (no_exceptions and
@@ -398,7 +400,7 @@ pub fn buildLibCxxAbi(comp: *Compilation, prog_node: std.Progress.Node) BuildErr
         try cflags.append("-DNDEBUG");
         try cflags.append("-D_LIBCPP_BUILDING_LIBRARY");
         try cflags.append("-D_LIBCXXABI_BUILDING_LIBRARY");
-        if (!comp.config.any_non_single_threaded) {
+        if (!comp.config.any_non_single_threaded and !target.isWasiLibC()) {
             try cflags.append("-D_LIBCXXABI_HAS_NO_THREADS");
         }
         if (target.abi.isGnu()) {
