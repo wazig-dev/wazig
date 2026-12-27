@@ -4575,9 +4575,7 @@ pub fn markFunctionImport(
 
     if (import.resolution == .unresolved) {
         if (!is_obj) {
-            if (import.flags.binding == .weak) {
-                return;
-            } else if (name == wasm.preloaded_strings.__wasm_init_memory) {
+            if (name == wasm.preloaded_strings.__wasm_init_memory) {
                 try wasm.resolveFunctionSynthetic(import, .__wasm_init_memory, &.{}, &.{});
             } else if (name == wasm.preloaded_strings.__wasm_apply_global_tls_relocs) {
                 try wasm.resolveFunctionSynthetic(import, .__wasm_apply_global_tls_relocs, &.{}, &.{});
@@ -4585,6 +4583,8 @@ pub fn markFunctionImport(
                 try wasm.resolveFunctionSynthetic(import, .__wasm_call_ctors, &.{}, &.{});
             } else if (name == wasm.preloaded_strings.__wasm_init_tls) {
                 try wasm.resolveFunctionSynthetic(import, .__wasm_init_tls, &.{if (wasm.pointerSize() == 8) .i64 else .i32}, &.{});
+            } else if (import.flags.binding == .weak) {
+                return;
             } else {
                 try wasm.function_imports.put(gpa, name, .fromObject(func_index, wasm));
             }

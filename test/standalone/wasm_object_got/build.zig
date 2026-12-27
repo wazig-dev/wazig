@@ -41,6 +41,7 @@ pub fn build(b: *std.Build) void {
     const weak_undefined_ref = compileObject(b, b.path("weak_undefined_ref.c"), "weak-undefined-ref.o");
     const strong_undefined_ref = compileObject(b, b.path("strong_undefined_ref.c"), "strong-undefined-ref.o");
     const zig_weak_refs = compileObject(b, b.path("zig_weak_refs.c"), "zig-weak-refs.o");
+    const weak_call_ctors = compileObject(b, b.path("weak_call_ctors.c"), "weak-call-ctors.o");
 
     const compile_assembly = b.addSystemCommand(&.{
         b.graph.zig_exe,
@@ -145,6 +146,11 @@ pub fn build(b: *std.Build) void {
     const check_zig_strong_import = checkFunctionImport(b, zig_strong_import);
     const zig_strong_function = linkStrongZigFunction(b, optimize, zig_weak_refs);
     const check_zig_strong_function = checkFunctionImport(b, zig_strong_function);
+    const weak_call_ctors_wasm = linkWeakCallCtors(b, optimize, weak_call_ctors);
+    const run_weak_call_ctors = b.addSystemCommand(&.{ "wasmtime", "run", "--invoke", "check" });
+    run_weak_call_ctors.addFileArg(weak_call_ctors_wasm);
+    run_weak_call_ctors.expectStdOutEqual("0\n");
+    run_weak_call_ctors.expectStdErrMatch("warning: using `--invoke`");
 
     const run_step = b.step("run", "Run the GOT relocation test");
     run_step.dependOn(&run.step);
@@ -164,6 +170,7 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&run_strong_override.step);
     run_step.dependOn(&run_zig_weak_export.step);
     run_step.dependOn(&run_zig_weak_export_incremental.step);
+    run_step.dependOn(&run_weak_call_ctors.step);
 
     // Only link by default, because running needs Wasmtime.
     const link_step = b.step("link", "Link the programs without running them");
@@ -199,6 +206,26 @@ fn linkStrongZigFunction(
     command.addFileArg(b.path("zig_strong_function.zig"));
     command.addFileArg(object);
     return command.addPrefixedOutputFileArg("-femit-bin=", "zig-strong-function.wasm");
+}
+
+fn linkWeakCallCtors(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    object: std.Build.LazyPath,
+) std.Build.LazyPath {
+    const command = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build-exe",
+        "-target",
+        "wasm32-freestanding",
+        "-O",
+        @tagName(optimize),
+        "-fno-lld",
+        "-fno-entry",
+        "--export=check",
+    });
+    command.addFileArg(object);
+    return command.addPrefixedOutputFileArg("-femit-bin=", "weak-call-ctors.wasm");
 }
 
 fn linkWeakZigExport(
