@@ -2378,6 +2378,21 @@ fn buildOutputType(
                         var split_it = mem.splitScalar(u8, it.only_arg, ',');
                         while (split_it.next()) |linker_arg| {
                             // Unfortunately duplicated with the `for_linker` handling below.
+                            if (pending_linker_library) {
+                                try addLibraryInput(
+                                    arena,
+                                    &create_module,
+                                    linker_arg,
+                                    must_link,
+                                    needed,
+                                    lib_preferred_mode,
+                                    lib_search_strategy,
+                                    allow_so_scripts,
+                                    &zig_cc_explicitly_link_compiler_rt,
+                                );
+                                pending_linker_library = false;
+                                continue;
+                            }
 
                             // Handle nested-joined args like `-Wl,-rpath=foo`.
                             // Must be prefixed with 1 or 2 dashes.
@@ -2443,18 +2458,21 @@ fn buildOutputType(
                                 lib_search_strategy = .mode_first;
                                 lib_preferred_mode = .dynamic;
                             } else if (mem.eql(u8, linker_arg, "-l")) {
-                                const name = split_it.next() orelse fatal("expected library name after -Wl,-l", .{});
-                                try addLibraryInput(
-                                    arena,
-                                    &create_module,
-                                    name,
-                                    must_link,
-                                    needed,
-                                    lib_preferred_mode,
-                                    lib_search_strategy,
-                                    allow_so_scripts,
-                                    &zig_cc_explicitly_link_compiler_rt,
-                                );
+                                if (split_it.next()) |name| {
+                                    try addLibraryInput(
+                                        arena,
+                                        &create_module,
+                                        name,
+                                        must_link,
+                                        needed,
+                                        lib_preferred_mode,
+                                        lib_search_strategy,
+                                        allow_so_scripts,
+                                        &zig_cc_explicitly_link_compiler_rt,
+                                    );
+                                } else {
+                                    pending_linker_library = true;
+                                }
                             } else if (mem.cutPrefix(u8, linker_arg, "-l")) |name| {
                                 try addLibraryInput(
                                     arena,

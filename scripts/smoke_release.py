@@ -663,6 +663,24 @@ class Smoke:
             ]
         )
         self.run_wasm(wasmtime, "wasm32-wasip2", "static-wl.wasm", "static=42")
+        for output, args in (
+            ("split-wl.wasm", ["-Wl,-l", "-Wl,foo"]),
+            ("xlinker-wl.wasm", ["-Xlinker", "-l", "-Wl,foo"]),
+            ("wl-xlinker.wasm", ["-Wl,-l", "-Xlinker", "foo"]),
+        ):
+            self.run(
+                [
+                    *self.compiler,
+                    "cc",
+                    target,
+                    "foo-main.c",
+                    "-L.",
+                    *args,
+                    "-o",
+                    output,
+                ]
+            )
+            self.run_wasm(wasmtime, "wasm32-wasip2", output, "static=42")
         self.expect(
             self.run_failing(
                 [
