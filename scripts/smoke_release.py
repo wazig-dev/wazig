@@ -606,10 +606,12 @@ class Smoke:
             encoding="utf-8",
         )
         for flags, sanitized in (([], False), (["-fsanitize=undefined"], True)):
-            self.run([str(clang), *flags, "-c", "sdk-undefined.c", "-o", "sdk-undefined.o"])
+            self.run([str(clang), "-Werror", *flags, "-c", "sdk-undefined.c", "-o", "sdk-undefined.o"])
             found = b"__ubsan_handle_add_overflow" in (self.work / "sdk-undefined.o").read_bytes()
             if found != sanitized:
                 raise RuntimeError(f"Undefined behavior checks with {flags}: {found}, expected {sanitized}")
+        (self.work / "sdk-empty.s").write_text(".text\n", encoding="utf-8")
+        self.run([str(clang), "-Werror", "-c", "sdk-empty.s", "-o", "sdk-empty.o"])
         (self.work / "sdk-main.c").write_text(
             '#include <stdio.h>\nint sdk_value(void);\nint main(void) { printf("sdk c=%d\\n", sdk_value()); }\n',
             encoding="utf-8",
@@ -624,8 +626,20 @@ class Smoke:
         self.run(
             [
                 str(clang),
+                "-Werror",
                 "--target=wasm32-unknown-wasip2",
+                "-c",
                 "sdk-main.c",
+                "-o",
+                "sdk-main.o",
+            ]
+        )
+        self.run(
+            [
+                str(clang),
+                "-Werror",
+                "--target=wasm32-unknown-wasip2",
+                "sdk-main.o",
                 "libsdk-value.a",
                 "-o",
                 "sdk-c.wasm",
@@ -646,6 +660,53 @@ class Smoke:
         (self.work / "sdk-cxx.rsp").write_text("@sdk-cxx-inner.rsp\n", encoding="utf-8")
         self.run([str(clangxx), "@sdk-cxx.rsp"])
         self.run_wasm(wasmtime, "wasm32-wasip2", "sdk-cxx.wasm", "sdk c++=42")
+
+        (self.work / "sdk-unused-throw.cpp").write_text(
+            "int unused_throw() { throw 42; }\n",
+            encoding="utf-8",
+        )
+        (self.work / "sdk-no-throw.cpp").write_text(
+            '#include <cstdio>\nint main() { std::printf("sdk unused throw=ok\\n"); }\n',
+            encoding="utf-8",
+        )
+        self.run(
+            [
+                str(clangxx),
+                "-Werror",
+                "--target=wasm32-unknown-wasip2",
+                "-c",
+                "sdk-unused-throw.cpp",
+                "-o",
+                "sdk-unused-throw.o",
+            ]
+        )
+        self.run([str(llvm_ar), "rcs", "libsdk-unused-throw.a", "sdk-unused-throw.o"])
+        self.run(
+            [
+                str(clangxx),
+                "-Werror",
+                "--target=wasm32-unknown-wasip2",
+                "sdk-no-throw.cpp",
+                "libsdk-unused-throw.a",
+                "-o",
+                "sdk-unused-throw.wasm",
+            ]
+        )
+        self.run_wasm(wasmtime, "wasm32-wasip2", "sdk-unused-throw.wasm", "sdk unused throw=ok")
+        self.expect(
+            self.run_failing(
+                [
+                    str(clangxx),
+                    "--target=wasm32-unknown-wasip2",
+                    "-fno-exceptions",
+                    "-c",
+                    "sdk-unused-throw.cpp",
+                    "-o",
+                    "sdk-unused-throw-disabled.o",
+                ]
+            ),
+            "cannot use 'throw' with exceptions disabled",
+        )
 
     def linker_library_state(self, wasmtime: str | None) -> None:
         (self.work / "whole.c").write_text(
