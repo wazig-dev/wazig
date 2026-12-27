@@ -12,6 +12,7 @@ const log = std.log.scoped(.compilation);
 const Target = std.Target;
 const ErrorBundle = std.zig.ErrorBundle;
 const fatal = std.process.fatal;
+const CxxResponseFile = std.process.Args.IteratorGeneral(.{ .comments = true, .single_quotes = true });
 
 const Value = @import("Value.zig");
 const Type = @import("Type.zig");
@@ -5747,7 +5748,7 @@ fn updateCObject(
         if (std.process.can_replace and direct_o and
             comp.disable_c_depfile and comp.clang_passthrough_mode)
         {
-            try comp.addCCArgs(arena, &argv, ext, null, c_object.src.owner);
+            try comp.addCCArgs(arena, &argv, ext, null, c_object.src.owner, c_object.src.extra_flags);
             try argv.appendSlice(c_object.src.extra_flags);
             try argv.appendSlice(c_object.src.cache_exempt_flags);
 
@@ -5803,7 +5804,7 @@ fn updateCObject(
         else
             try std.fmt.allocPrint(arena, "{s}.d", .{out_obj_path});
 
-        try comp.addCCArgs(arena, &argv, ext, out_dep_path, c_object.src.owner);
+        try comp.addCCArgs(arena, &argv, ext, out_dep_path, c_object.src.owner, c_object.src.extra_flags);
         try argv.appendSlice(c_object.src.extra_flags);
         try argv.appendSlice(c_object.src.cache_exempt_flags);
 
@@ -6821,6 +6822,7 @@ pub fn addCCArgs(
     ext: FileExt,
     out_dep_path: ?[]const u8,
     mod: *Module,
+    extra_flags: []const []const u8,
 ) !void {
     const target = &mod.resolved_target.result;
 
@@ -6873,7 +6875,12 @@ pub fn addCCArgs(
         });
     }
 
-    if (!libcxx.hasExceptions(target) and ext.isCpp()) {
+    if (!libcxx.hasExceptions(target) and
+        ext.isCpp() and
+        !try cxxExceptionsRequested(arena, comp.io, comp.global_cc_argv) and
+        !try cxxExceptionsRequested(arena, comp.io, mod.cc_argv) and
+        !try cxxExceptionsRequested(arena, comp.io, extra_flags))
+    {
         try argv.append("-fno-exceptions");
     }
 
@@ -7026,6 +7033,67 @@ pub fn addCCArgs(
 
     try argv.appendSlice(comp.global_cc_argv);
     try argv.appendSlice(mod.cc_argv);
+}
+
+fn cxxExceptionsRequested(arena: Allocator, io: Io, argv: []const []const u8) !bool {
+    return cxxExceptionsRequestedInner(arena, io, argv, 0);
+}
+
+fn cxxExceptionsRequestedInner(
+    arena: Allocator,
+    io: Io,
+    argv: []const []const u8,
+    depth: u8,
+) !bool {
+    var i: usize = 0;
+    while (i < argv.len) : (i += 1) {
+        const arg = mem.cutPrefix(u8, argv[i], "-Xclang=") orelse argv[i];
+        if (depth < 8) {
+            if (mem.cutPrefix(u8, arg, "@")) |response_path| {
+                const contents = Io.Dir.cwd().readFileAlloc(
+                    io,
+                    response_path,
+                    arena,
+                    .limited(10 * 1024 * 1024),
+                ) catch continue;
+                var response = try CxxResponseFile.initTakeOwnership(arena, contents);
+                var response_args: std.ArrayList([]const u8) = .empty;
+                while (response.next()) |response_arg| {
+                    try response_args.append(arena, response_arg);
+                }
+                if (try cxxExceptionsRequestedInner(arena, io, response_args.items, depth + 1)) return true;
+                continue;
+            }
+        }
+        if (mem.eql(u8, arg, "-fexceptions") or
+            mem.eql(u8, arg, "-fcxx-exceptions") or
+            mem.eql(u8, arg, "-fwasm-exceptions"))
+        {
+            return true;
+        }
+
+        const joined_mllvm = if (mem.cutPrefix(u8, arg, "-mllvm=")) |mllvm_arg|
+            mllvm_arg
+        else
+            mem.cutPrefix(u8, arg, "--mllvm=");
+        const mllvm_arg = joined_mllvm orelse mllvm_arg: {
+            if (!mem.eql(u8, arg, "-mllvm") and !mem.eql(u8, arg, "--mllvm")) continue;
+            if (i + 1 == argv.len) continue;
+            i += 1;
+            if (mem.eql(u8, argv[i], "-Xclang")) {
+                if (i + 1 == argv.len) continue;
+                i += 1;
+            }
+            break :mllvm_arg mem.cutPrefix(u8, argv[i], "-Xclang=") orelse argv[i];
+        };
+
+        const option = mem.cutPrefix(u8, mllvm_arg, "-wasm-enable-eh") orelse continue;
+        if (option.len == 0) return true;
+        if (option[0] != '=') continue;
+        const value = option[1..];
+        if (std.ascii.eqlIgnoreCase(value, "true") or mem.eql(u8, value, "1")) return true;
+    }
+    return false;
 }
 
 fn failCObjRetryable(

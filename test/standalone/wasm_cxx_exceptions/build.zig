@@ -330,7 +330,10 @@ pub fn build(b: *std.Build) void {
         }),
     });
     ordinary_bitcode.lto = .full;
-    ordinary_bitcode.root_module.addCSourceFile(.{ .file = b.path("ordinary_exceptions.cpp") });
+    ordinary_bitcode.root_module.addCSourceFile(.{
+        .file = b.path("ordinary_exceptions.cpp"),
+        .flags = &.{"-fexceptions"},
+    });
 
     const ordinary_object = b.addObject(.{
         .name = "ordinary-exceptions-object",
@@ -339,7 +342,10 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
-    ordinary_object.root_module.addCSourceFile(.{ .file = b.path("ordinary_exceptions.cpp") });
+    ordinary_object.root_module.addCSourceFile(.{
+        .file = b.path("ordinary_exceptions.cpp"),
+        .flags = &.{"-fexceptions"},
+    });
     const compatible = b.addExecutable(.{
         .name = "ordinary-exceptions-with-wasm-eh-object",
         .root_module = b.createModule(.{
@@ -394,7 +400,10 @@ pub fn build(b: *std.Build) void {
         }),
     });
     ordinary_archive.lto = .full;
-    ordinary_archive.root_module.addCSourceFile(.{ .file = b.path("ordinary_archive.cpp") });
+    ordinary_archive.root_module.addCSourceFile(.{
+        .file = b.path("ordinary_archive.cpp"),
+        .flags = &.{"-fexceptions"},
+    });
 
     const unused_archive = addExecutable(b, target_with_exceptions, optimize, "unused-ordinary-exceptions-archive");
     unused_archive.root_module.linkLibrary(ordinary_archive);

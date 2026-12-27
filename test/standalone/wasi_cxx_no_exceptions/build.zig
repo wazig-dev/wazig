@@ -83,6 +83,41 @@ pub fn build(b: *std.Build) void {
     run_exceptions.addFileArg(exceptions_wasm);
     run_exceptions.expectStdOutEqual("caught=42\n");
     run_step.dependOn(&run_exceptions.step);
+
+    const response_exceptions = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build-exe",
+        "-target",
+        "wasm32-wasip2",
+        "-mcpu=generic+exception_handling",
+        "-lc++",
+        "-lc",
+        "-cflags",
+        "@exceptions.rsp",
+        "--",
+    });
+    response_exceptions.addFileArg(b.path("exceptions.cpp"));
+    const response_wasm = response_exceptions.addPrefixedOutputFileArg("-femit-bin=", "response-exceptions.wasm");
+    link_step.dependOn(&response_exceptions.step);
+
+    const run_response = b.addSystemCommand(&.{ "wasmtime", "run" });
+    run_response.addFileArg(response_wasm);
+    run_response.expectStdOutEqual("caught=42\n");
+    run_step.dependOn(&run_response.step);
+
+    const cxx_exceptions = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build-obj",
+        "-target",
+        "wasm32-wasi",
+        "-lc++",
+        "-cflags",
+        "-fcxx-exceptions",
+        "--",
+    });
+    cxx_exceptions.addFileArg(b.path("exceptions.cpp"));
+    _ = cxx_exceptions.addPrefixedOutputFileArg("-femit-bin=", "cxx-exceptions.o");
+    link_step.dependOn(&cxx_exceptions.step);
 }
 
 fn addRunPreview3(
