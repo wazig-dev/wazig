@@ -23,7 +23,7 @@ const ArrayList = std.ArrayList;
 /// Ordered list of data segments that will appear in the final binary.
 /// When sorted, to-be-merged segments will be made adjacent.
 /// Values are virtual address.
-data_segments: std.array_hash_map.Auto(Wasm.DataSegmentId, u32) = .empty,
+data_segments: std.array_hash_map.Auto(Wasm.DataSegmentId, u64) = .empty,
 /// Each time a `data_segment` offset equals zero it indicates a new group, and
 /// the next element in this array will contain the total merged segment size.
 /// Value is the virtual memory address of the end of the segment.
@@ -198,7 +198,7 @@ const Relocation = struct {
 
 const DataSegmentGroup = struct {
     first_segment: Wasm.DataSegmentId,
-    end_addr: u32,
+    end_addr: u64,
 };
 
 pub fn clear(f: *Flush) void {
@@ -256,6 +256,15 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     const is_obj = wasm.base.isRelocatable();
     const allow_undefined = is_obj or wasm.import_symbols;
     const zcu_references = if (comp.zcu) |zcu| try zcu.resolveReferences() else null;
+
+    if (wasm.table_base) |table_base| {
+        if (table_base > std.math.maxInt(u32)) {
+            diags.addError("table base value {d} exceeds maximum {d}", .{
+                table_base, std.math.maxInt(u32),
+            });
+            return error.AlreadyReported;
+        }
+    }
 
     const entry_name = if (wasm.entry_resolution.isNavOrUnresolved(wasm)) wasm.entry_name else .none;
 
@@ -958,15 +967,22 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
 
     if (place_stack_first and !is_obj) {
         memory_ptr = stack_alignment.forward(memory_ptr);
-        memory_ptr += wasm.base.stack_size;
-        virtual_addrs.stack_pointer = @intCast(memory_ptr);
+        memory_ptr = std.math.add(u64, memory_ptr, wasm.base.stack_size) catch {
+            diags.addError("stack size {d} overflows the memory address space", .{wasm.base.stack_size});
+            return error.AlreadyReported;
+        };
+        if (!is64 and memory_ptr > std.math.maxInt(u32)) {
+            diags.addError("stack end address {d} exceeds the 32-bit address space", .{memory_ptr});
+            return error.AlreadyReported;
+        }
+        virtual_addrs.stack_pointer = memory_ptr;
     }
 
     if (!is64 and memory_ptr > std.math.maxInt(u32)) {
         diags.addError("memory layout address {d} exceeds 32-bit address space", .{memory_ptr});
         return error.AlreadyReported;
     }
-    const data_vaddr: u32 = @intCast(memory_ptr);
+    const data_vaddr = memory_ptr;
     virtual_addrs.global_base = data_vaddr;
 
     const segment_ids = f.data_segments.keys();
@@ -974,7 +990,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     assert(f.data_segment_groups.items.len == 0);
     if (segment_ids.len > 0) {
         var seen_tls: enum { before, during, after } = .before;
-        var tls_start_addr: u32 = 0;
+        var tls_start_addr: u64 = 0;
         var category: Wasm.DataSegmentId.Category = undefined;
         var first_segment: Wasm.DataSegmentId = segment_ids[0];
         for (segment_ids, segment_vaddrs, 0..) |segment_id, *segment_vaddr, i| {
@@ -987,8 +1003,8 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 switch (seen_tls) {
                     .before => switch (category) {
                         .tls => {
-                            tls_start_addr = @intCast(start_addr);
-                            virtual_addrs.tls_base = if (shared_memory) 0 else @intCast(start_addr);
+                            tls_start_addr = start_addr;
+                            virtual_addrs.tls_base = if (shared_memory) 0 else start_addr;
                             virtual_addrs.tls_align = alignment;
                             seen_tls = .during;
                             break :b f.data_segment_groups.items.len > 0;
@@ -998,11 +1014,11 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                     .during => switch (category) {
                         .tls => {
                             virtual_addrs.tls_align = virtual_addrs.tls_align.maxStrict(alignment);
-                            virtual_addrs.tls_size = @intCast(memory_ptr - tls_start_addr);
+                            virtual_addrs.tls_size = memory_ptr - tls_start_addr;
                             break :b false;
                         },
                         else => {
-                            virtual_addrs.tls_size = @intCast(memory_ptr - tls_start_addr);
+                            virtual_addrs.tls_size = memory_ptr - tls_start_addr;
                             seen_tls = .after;
                             break :b true;
                         },
@@ -1014,23 +1030,26 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             if (want_new_segment) {
                 log.debug("new segment group at 0x{x} {} {s} {}", .{ start_addr, segment_id, segment_id.name(wasm), category });
                 try f.data_segment_groups.append(gpa, .{
-                    .end_addr = @intCast(memory_ptr),
+                    .end_addr = memory_ptr,
                     .first_segment = first_segment,
                 });
                 first_segment = segment_id;
             }
 
             const size = segment_id.size(wasm);
-            segment_vaddr.* = @intCast(start_addr);
+            segment_vaddr.* = start_addr;
             log.debug("0x{x} {d} {s}", .{ start_addr, @backingInt(segment_id), segment_id.name(wasm) });
-            memory_ptr = start_addr + size;
+            memory_ptr = std.math.add(u64, start_addr, size) catch {
+                diags.addError("data segment '{s}' overflows the memory address space", .{segment_id.name(wasm)});
+                return error.AlreadyReported;
+            };
         }
         if (is_obj or category != .zero) try f.data_segment_groups.append(gpa, .{
             .first_segment = first_segment,
-            .end_addr = @intCast(memory_ptr),
+            .end_addr = memory_ptr,
         });
         if (seen_tls == .during) {
-            virtual_addrs.tls_size = @intCast(memory_ptr - tls_start_addr);
+            virtual_addrs.tls_size = memory_ptr - tls_start_addr;
         }
     }
 
@@ -1059,14 +1078,24 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
 
     if (shared_memory and wasm.any_passive_inits) {
         memory_ptr = pointer_alignment.forward(memory_ptr);
-        virtual_addrs.init_memory_flag = @intCast(memory_ptr);
-        memory_ptr += 4;
+        virtual_addrs.init_memory_flag = memory_ptr;
+        memory_ptr = std.math.add(u64, memory_ptr, 4) catch {
+            diags.addError("memory initialization flag overflows the memory address space", .{});
+            return error.AlreadyReported;
+        };
     }
 
     if (!place_stack_first and !is_obj) {
         memory_ptr = stack_alignment.forward(memory_ptr);
-        memory_ptr += wasm.base.stack_size;
-        virtual_addrs.stack_pointer = @intCast(memory_ptr);
+        memory_ptr = std.math.add(u64, memory_ptr, wasm.base.stack_size) catch {
+            diags.addError("stack size {d} overflows the memory address space", .{wasm.base.stack_size});
+            return error.AlreadyReported;
+        };
+        if (!is64 and memory_ptr > std.math.maxInt(u32)) {
+            diags.addError("stack end address {d} exceeds the 32-bit address space", .{memory_ptr});
+            return error.AlreadyReported;
+        }
+        virtual_addrs.stack_pointer = memory_ptr;
     }
 
     memory_ptr = heap_alignment.forward(memory_ptr);
@@ -1074,7 +1103,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         diags.addError("memory layout address {d} exceeds 32-bit address space", .{memory_ptr});
         return error.AlreadyReported;
     }
-    virtual_addrs.heap_base = @intCast(memory_ptr);
+    virtual_addrs.heap_base = memory_ptr;
 
     if (wasm.initial_memory) |initial_memory| {
         if (!mem.isAlignedGeneric(u64, initial_memory, page_size)) {
@@ -1679,7 +1708,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             const ds_id: Wasm.DataSegmentId = .pack(wasm, .{ .uav_exe = uav_fixup.uavs_exe_index });
             const vaddr = f.data_segments.get(ds_id).? + uav_fixup.addend;
             if (!is64) {
-                mem.writeInt(u32, wasm.string_bytes.items[uav_fixup.offset..][0..4], vaddr, .little);
+                mem.writeInt(u32, wasm.string_bytes.items[uav_fixup.offset..][0..4], @intCast(vaddr), .little);
             } else {
                 mem.writeInt(u64, wasm.string_bytes.items[uav_fixup.offset..][0..8], vaddr, .little);
             }
@@ -1687,7 +1716,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         for (wasm.nav_fixups.items) |nav_fixup| {
             const vaddr = wasm.navAddr(nav_fixup.nav_index) + nav_fixup.addend;
             if (!is64) {
-                mem.writeInt(u32, wasm.string_bytes.items[nav_fixup.offset..][0..4], vaddr, .little);
+                mem.writeInt(u32, wasm.string_bytes.items[nav_fixup.offset..][0..4], @intCast(vaddr), .little);
             } else {
                 mem.writeInt(u64, wasm.string_bytes.items[nav_fixup.offset..][0..8], vaddr, .little);
             }
@@ -1709,13 +1738,13 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         const section_offset = binary_bytes.items.len - uleb128size(@intCast(f.data_segment_groups.items.len));
 
         var group_index: u32 = 0;
-        var segment_offset: u32 = 0;
-        var group_start_addr: u32 = segment_vaddrs[0];
+        var segment_offset: u64 = 0;
+        var group_start_addr: u64 = segment_vaddrs[0];
         var group_end_addr = f.data_segment_groups.items[group_index].end_addr;
         var first_segment_in_group = true;
         for (segment_ids, segment_vaddrs) |segment_id, segment_vaddr| {
             if (segment_vaddr >= group_end_addr) {
-                try binary_bytes.appendNTimes(gpa, 0, group_end_addr - group_start_addr - segment_offset);
+                try binary_bytes.appendNTimes(gpa, 0, @intCast(group_end_addr - group_start_addr - segment_offset));
                 group_index += 1;
                 if (group_index >= f.data_segment_groups.items.len) {
                     // All remaining segments are zero.
@@ -1737,16 +1766,16 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                     var aw: std.Io.Writer.Allocating = .fromArrayList(gpa, binary_bytes);
                     defer binary_bytes.* = aw.toArrayList();
                     try emitInit(&aw.writer, if (is64)
-                        .{ .i64_const = @intCast(group_start_addr) }
+                        .{ .i64_const = @bitCast(group_start_addr) }
                     else
-                        .{ .i32_const = @as(i32, @bitCast(group_start_addr)) });
+                        .{ .i32_const = @bitCast(@as(u32, @intCast(group_start_addr))) });
                 }
                 try appendLeb128(gpa, binary_bytes, group_size);
             }
             if (segment_id.isEmpty(wasm)) {
                 if (is_obj) {
                     const group_size = group_end_addr - group_start_addr;
-                    try binary_bytes.appendNTimes(gpa, 0, group_size - segment_offset);
+                    try binary_bytes.appendNTimes(gpa, 0, @intCast(group_size - segment_offset));
                     segment_offset = group_size;
                 }
                 continue;
@@ -1754,7 +1783,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
 
             // Padding for alignment.
             const needed_offset = segment_vaddr - group_start_addr;
-            try binary_bytes.appendNTimes(gpa, 0, needed_offset - segment_offset);
+            try binary_bytes.appendNTimes(gpa, 0, @intCast(needed_offset - segment_offset));
             segment_offset = needed_offset;
 
             const code_start = binary_bytes.items.len;
@@ -1835,10 +1864,10 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 };
                 try binary_bytes.appendSlice(gpa, code.slice(wasm));
             }
-            segment_offset += @intCast(binary_bytes.items.len - code_start);
+            segment_offset += binary_bytes.items.len - code_start;
         }
         if (group_index < f.data_segment_groups.items.len) {
-            try binary_bytes.appendNTimes(gpa, 0, group_end_addr - group_start_addr - segment_offset);
+            try binary_bytes.appendNTimes(gpa, 0, @intCast(group_end_addr - group_start_addr - segment_offset));
         }
 
         replaceVecSectionHeader(binary_bytes, header_offset, .data, @intCast(f.data_segment_groups.items.len));
@@ -2275,15 +2304,15 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
 }
 
 const VirtualAddrs = struct {
-    global_base: u32,
-    stack_pointer: u32,
-    heap_base: u32,
+    global_base: u64,
+    stack_pointer: u64,
+    heap_base: u64,
     heap_end: u64,
-    wasm_first_page_end: u32,
-    tls_base: ?u32,
+    wasm_first_page_end: u64,
+    tls_base: ?u64,
     tls_align: Alignment,
-    tls_size: ?u32,
-    init_memory_flag: ?u32,
+    tls_size: ?u64,
+    init_memory_flag: ?u64,
 };
 
 fn emitNameSection(
@@ -2659,7 +2688,7 @@ fn emitTagNameTable(
     code: *ArrayList(u8),
     tag_name_offs: []const u32,
     tag_name_bytes: []const u8,
-    base: u32,
+    base: u64,
     is64: bool,
 ) error{OutOfMemory}!void {
     const gpa = wasm.base.comp.gpa;
@@ -2671,7 +2700,7 @@ fn emitTagNameTable(
             mem.writeInt(u64, code.addManyAsArrayAssumeCapacity(8), base + off, .little);
             mem.writeInt(u64, code.addManyAsArrayAssumeCapacity(8), name_len, .little);
         } else {
-            mem.writeInt(u32, code.addManyAsArrayAssumeCapacity(4), base + off, .little);
+            mem.writeInt(u32, code.addManyAsArrayAssumeCapacity(4), @intCast(base + off), .little);
             mem.writeInt(u32, code.addManyAsArrayAssumeCapacity(4), name_len, .little);
         }
     }
@@ -3246,7 +3275,7 @@ fn reloc_sleb64_table_index(code: []u8, i: IndirectFunctionTableIndex, wasm: *co
 }
 
 fn reloc_sleb_table_index_rel(code: []u8, i: IndirectFunctionTableIndex) void {
-    leb.writeSignedFixed(5, code[0..5], @backingInt(i));
+    leb.writeSignedFixed(5, code[0..5], @as(i32, @bitCast(@backingInt(i))));
 }
 
 fn reloc_sleb64_table_index_rel(code: []u8, i: IndirectFunctionTableIndex) void {
@@ -3343,7 +3372,7 @@ fn reloc_leb64_addr(code: []u8, ra: RelocAddr) void {
 }
 
 fn reloc_sleb_addr(code: []u8, ra: RelocAddr) void {
-    leb.writeSignedFixed(5, code[0..5], @as(u32, @truncate(ra.addr)));
+    leb.writeSignedFixed(5, code[0..5], @as(i32, @bitCast(@as(u32, @truncate(ra.addr)))));
 }
 
 fn reloc_sleb64_addr(code: []u8, ra: RelocAddr) void {
@@ -3435,7 +3464,7 @@ fn emitInitMemoryFunction(wasm: *const Wasm, binary_bytes: *ArrayList(u8)) Alloc
         if (!segment.isPassive(wasm)) continue;
 
         const start_addr = wasm.flush_buffer.data_segments.get(segment).?;
-        const segment_size: u32 = group.end_addr - start_addr;
+        const segment_size = group.end_addr - start_addr;
 
         try binary_bytes.ensureUnusedCapacity(gpa, 11 + 11 + 1 + 5 + 6 + 11 + 1 + 6 * 2 + 1 + 1);
 
@@ -3461,7 +3490,7 @@ fn emitInitMemoryFunction(wasm: *const Wasm, binary_bytes: *ArrayList(u8)) Alloc
             // fill bss segment with zeroes
             appendReservedUleb32(binary_bytes, @backingInt(std.wasm.MiscOpcode.memory_fill));
         } else {
-            appendReservedI32Const(binary_bytes, segment_size);
+            appendReservedI32Const(binary_bytes, @intCast(segment_size));
             binary_bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.misc_prefix));
             // initialize the segment
             appendReservedUleb32(binary_bytes, @backingInt(std.wasm.MiscOpcode.memory_init));
@@ -3563,7 +3592,7 @@ fn emitInitTlsFunction(wasm: *const Wasm, bytes: *ArrayList(u8)) Allocator.Error
             appendReservedUleb32(bytes, param_local);
 
             appendReservedI32Const(bytes, 0); // segment offset
-            appendReservedI32Const(bytes, @bitCast(group_size)); // byte count
+            appendReservedI32Const(bytes, @intCast(group_size)); // byte count
         }
 
         // perform the bulk-memory operation to initialize the data segment
@@ -3746,11 +3775,11 @@ fn appendReservedI64Const(bytes: *ArrayList(u8), val: u64) void {
     };
 }
 
-fn appendReservedAddrConst(bytes: *ArrayList(u8), val: u32, is64: bool) void {
+fn appendReservedAddrConst(bytes: *ArrayList(u8), val: u64, is64: bool) void {
     if (is64) {
         appendReservedI64Const(bytes, val);
     } else {
-        appendReservedI32Const(bytes, val);
+        appendReservedI32Const(bytes, @intCast(val));
     }
 }
 

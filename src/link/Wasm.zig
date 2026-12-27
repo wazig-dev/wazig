@@ -3883,14 +3883,6 @@ pub fn createEmpty(
     const target = &comp.root_mod.resolved_target.result;
     assert(target.ofmt == .wasm);
 
-    if (options.table_base) |table_base| {
-        if (table_base > std.math.maxInt(u32)) {
-            return comp.link_diags.fail("table base value {d} exceeds maximum {d}", .{
-                table_base, std.math.maxInt(u32),
-            });
-        }
-    }
-
     const output_mode = comp.config.output_mode;
     const is_relocatable = output_mode == .Obj or (output_mode == .Lib and comp.config.link_mode == .static);
     const wasi_exec_model = comp.config.wasi_exec_model;
@@ -5524,7 +5516,7 @@ pub fn refNavExe(wasm: *Wasm, nav_index: InternPool.Nav.Index) !NavsExeIndex {
 }
 
 /// Asserts it is called after `Flush.data_segments` is fully populated and sorted.
-pub fn uavAddr(wasm: *const Wasm, ip_index: InternPool.Index) u32 {
+pub fn uavAddr(wasm: *const Wasm, ip_index: InternPool.Index) u64 {
     assert(wasm.flush_buffer.memory_layout_finished);
     assert(!wasm.base.isRelocatable());
     const uav_index: UavsExeIndex = @fromBackingInt(@intCast(wasm.uavs_exe.getIndex(ip_index).?));
@@ -5544,14 +5536,14 @@ pub fn syntheticDataAddr(wasm: *const Wasm, resolution: ObjectDataImport.Resolut
 }
 
 /// Asserts it is called after `Flush.data_segments` is fully populated and sorted.
-pub fn navTlsOffset(wasm: *const Wasm, nav_index: InternPool.Nav.Index) u32 {
+pub fn navTlsOffset(wasm: *const Wasm, nav_index: InternPool.Nav.Index) u64 {
     const addr = wasm.navAddr(nav_index);
     const tls_start_addr = wasm.flush_buffer.data_segments.values()[0];
     return addr - tls_start_addr;
 }
 
 /// Asserts it is called after `Flush.data_segments` is fully populated and sorted.
-pub fn navAddr(wasm: *const Wasm, nav_index: InternPool.Nav.Index) u32 {
+pub fn navAddr(wasm: *const Wasm, nav_index: InternPool.Nav.Index) u64 {
     assert(wasm.flush_buffer.memory_layout_finished);
     const comp = wasm.base.comp;
     assert(!wasm.base.isRelocatable());
@@ -5584,7 +5576,7 @@ pub fn navAddr(wasm: *const Wasm, nav_index: InternPool.Nav.Index) u32 {
                     .__heap_base,
                     .__heap_end,
                     .__wasm_first_page_end,
-                    => return @truncate(wasm.syntheticDataAddr(import.resolution).?),
+                    => return wasm.syntheticDataAddr(import.resolution).?,
                     .uav_exe,
                     .nav_exe,
                     => {
@@ -5612,13 +5604,13 @@ pub fn navAddr(wasm: *const Wasm, nav_index: InternPool.Nav.Index) u32 {
 }
 
 /// Asserts it is called after `Flush.data_segments` is fully populated and sorted.
-pub fn errorNameTableAddr(wasm: *Wasm) u32 {
+pub fn errorNameTableAddr(wasm: *Wasm) u64 {
     assert(wasm.flush_buffer.memory_layout_finished);
     assert(!wasm.base.isRelocatable());
     return wasm.flush_buffer.data_segments.get(.__zig_error_name_table).?;
 }
 
-pub fn tagIndexTableAddr(wasm: *Wasm, ip_index: InternPool.Index) u32 {
+pub fn tagIndexTableAddr(wasm: *Wasm, ip_index: InternPool.Index) u64 {
     assert(wasm.flush_buffer.memory_layout_finished);
     assert(!wasm.base.isRelocatable());
     const f = &wasm.flush_buffer;

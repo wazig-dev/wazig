@@ -61,6 +61,20 @@ pub fn build(b: *std.Build) void {
     overflow.expectExitCode(1);
     overflow.expectStdErrMatch("table base value 4294967295 leaves insufficient room for");
 
+    const too_large = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build-exe",
+        "-target",
+        "wasm32-freestanding",
+        "-fno-lld",
+        "-fno-entry",
+        "--table-base=4294967296",
+    });
+    too_large.addFileArg(b.path("table.c"));
+    _ = too_large.addPrefixedOutputFileArg("-femit-bin=", "too-large.wasm");
+    too_large.expectExitCode(1);
+    too_large.expectStdErrMatch("table base value 4294967296 exceeds maximum 4294967295");
+
     const run_step = b.step("run", "Run table base tests");
     run_step.dependOn(&invoke.step);
     run_step.dependOn(&invoke_self_hosted.step);
@@ -71,6 +85,7 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&check_imported.step);
     run_step.dependOn(&check_imported_growable.step);
     run_step.dependOn(&overflow.step);
+    run_step.dependOn(&too_large.step);
     b.default_step = run_step;
 }
 
