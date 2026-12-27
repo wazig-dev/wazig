@@ -494,7 +494,8 @@ pub fn shouldExportTable(wasm: *const Wasm) bool {
 }
 
 pub fn functionTableBase(wasm: *const Wasm) u32 {
-    return @intCast(wasm.table_base orelse 1);
+    const table_base = wasm.table_base orelse 1;
+    return @intCast(if (table_base == 0) 1 else table_base);
 }
 
 /// Returns true when `wasip3` cooperative threads require non-shared-memory

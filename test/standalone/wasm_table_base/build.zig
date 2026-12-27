@@ -18,6 +18,7 @@ pub fn build(b: *std.Build) void {
         "--growable-table",
     });
     const self_hosted = compileSelfHosted(b, optimize);
+    const zero = compileZeroBase(b, optimize);
 
     const invoke = b.addSystemCommand(&.{ "wasmtime", "run", "--invoke", "check" });
     invoke.addFileArg(normal);
@@ -30,6 +31,12 @@ pub fn build(b: *std.Build) void {
     invoke_self_hosted.addArg("1");
     invoke_self_hosted.expectStdOutEqual("0\n");
     invoke_self_hosted.expectStdErrMatch("warning: using `--invoke`");
+
+    const invoke_zero = b.addSystemCommand(&.{ "wasmtime", "run", "--invoke", "check" });
+    invoke_zero.addFileArg(zero);
+    invoke_zero.addArg("1");
+    invoke_zero.expectStdOutEqual("0\n");
+    invoke_zero.expectStdErrMatch("warning: using `--invoke`");
 
     const validate_growable = validate(b, growable, "growable.cwasm");
     const validate_imported = validate(b, imported, "imported.cwasm");
@@ -57,6 +64,7 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run table base tests");
     run_step.dependOn(&invoke.step);
     run_step.dependOn(&invoke_self_hosted.step);
+    run_step.dependOn(&invoke_zero.step);
     run_step.dependOn(&validate_growable.step);
     run_step.dependOn(&validate_imported.step);
     run_step.dependOn(&validate_imported_growable.step);
@@ -64,6 +72,23 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&check_imported_growable.step);
     run_step.dependOn(&overflow.step);
     b.default_step = run_step;
+}
+
+fn compileZeroBase(b: *std.Build, optimize: std.builtin.OptimizeMode) std.Build.LazyPath {
+    const compile = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build-exe",
+        "-target",
+        "wasm32-freestanding",
+        "-O",
+        @tagName(optimize),
+        "-fno-lld",
+        "-fno-entry",
+        "--export=check",
+        "--table-base=0",
+    });
+    compile.addFileArg(b.path("table_zero.c"));
+    return compile.addPrefixedOutputFileArg("-femit-bin=", "zero.wasm");
 }
 
 fn checkImportedTable(b: *std.Build, input: std.Build.LazyPath) *std.Build.Step.Run {
