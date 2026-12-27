@@ -255,6 +255,7 @@ pub fn build(b: *std.Build) void {
         "-wasm-use-legacy-eh=true",
     });
     legacy_link.addFileArg(b.path("main.cpp"));
+    legacy_link.addFileArg(b.path("archive_exceptions.cpp"));
     legacy_link.addArg("-o");
     _ = legacy_link.addOutputFileArg("legacy.wasm");
     run_step.dependOn(&legacy_link.step);
@@ -306,7 +307,9 @@ pub fn build(b: *std.Build) void {
         }),
     });
     compatible.root_module.addObject(ordinary_object);
-    link_step.dependOn(&compatible.step);
+    // Without a user of the binary, `build` does not link it.
+    compatible.getEmittedBin().addStepDependencies(link_step);
+    compatible.getEmittedBin().addStepDependencies(run_step);
 
     const incompatible = b.addExecutable(.{
         .name = "ordinary-exceptions-with-wasm-eh",
@@ -319,10 +322,10 @@ pub fn build(b: *std.Build) void {
     });
     incompatible.root_module.addObject(ordinary_bitcode);
     incompatible.expect_errors = .{
-        .contains = "uses ordinary C++ exceptions; compile it with -fwasm-exceptions or -fno-exceptions",
+        .contains = "which uses ordinary C++ exceptions; compile it with -fwasm-exceptions or -fno-exceptions when targeting WebAssembly exception handling",
     };
-    link_step.dependOn(&incompatible.step);
-    run_step.dependOn(&incompatible.step);
+    incompatible.getEmittedBin().addStepDependencies(link_step);
+    incompatible.getEmittedBin().addStepDependencies(run_step);
 
     const incompatible_cxx = b.addSystemCommand(&.{
         b.graph.zig_exe,
@@ -367,10 +370,10 @@ pub fn build(b: *std.Build) void {
     incompatible_archive.root_module.addCSourceFile(.{ .file = b.path("ordinary_archive_main.cpp") });
     incompatible_archive.root_module.linkLibrary(ordinary_archive);
     incompatible_archive.expect_errors = .{
-        .contains = "uses ordinary C++ exceptions; compile it with -fwasm-exceptions or -fno-exceptions",
+        .contains = "which uses ordinary C++ exceptions; compile it with -fwasm-exceptions or -fno-exceptions when targeting WebAssembly exception handling",
     };
-    link_step.dependOn(&incompatible_archive.step);
-    run_step.dependOn(&incompatible_archive.step);
+    incompatible_archive.getEmittedBin().addStepDependencies(link_step);
+    incompatible_archive.getEmittedBin().addStepDependencies(run_step);
 }
 
 fn compileToAssembly(

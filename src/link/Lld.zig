@@ -2207,7 +2207,7 @@ fn spawnLldExtra(
             return error.AlreadyReported;
         },
         .signal => |sig| {
-            if (options.diagnose_wasm_cxx_bitcode and result.stderr.len == 0) {
+            if (options.diagnose_wasm_cxx_bitcode) {
                 if (try findOrdinaryCxxBitcodeInput(comp, arena)) |input| {
                     const format = "wasm-ld crashed while compiling LLVM bitcode input '{s}', which uses ordinary C++ exceptions; compile it with -fwasm-exceptions or -fno-exceptions when targeting WebAssembly exception handling";
                     if (comp.clang_passthrough_mode) {
