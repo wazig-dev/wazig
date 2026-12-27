@@ -33,6 +33,9 @@
         .wasm_linker_tags = .{
             .path = "wasm_linker_tags",
         },
+        .wasm_cxx_thread_local = .{
+            .path = "wasm_cxx_thread_local",
+        },
         .global_linkage = .{
             .path = "global_linkage",
         },
