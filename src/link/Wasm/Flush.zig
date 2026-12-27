@@ -154,8 +154,8 @@ const IndirectFunctionTableIndex = enum(u32) {
         return fromOutputFunctionIndex(&wasm.flush_buffer, .fromIpNav(wasm, nav_index));
     }
 
-    fn toAbi(i: IndirectFunctionTableIndex) u32 {
-        return @backingInt(i) + 1;
+    fn toAbi(i: IndirectFunctionTableIndex, wasm: *const Wasm) u32 {
+        return wasm.functionTableBase() + @backingInt(i);
     }
 };
 
@@ -823,27 +823,39 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     try wasm.tables.ensureUnusedCapacity(gpa, 1);
 
     if (f.indirect_function_table.entries.len > 0 or (!is_obj and wasm.import_table)) {
+        const table_size = std.math.add(
+            u32,
+            wasm.functionTableBase(),
+            @intCast(f.indirect_function_table.entries.len),
+        ) catch {
+            diags.addError("table base value {d} leaves insufficient room for {d} function(s)", .{
+                wasm.functionTableBase(), f.indirect_function_table.entries.len,
+            });
+            return error.AlreadyReported;
+        };
         if (is_obj or wasm.import_table) {
             const name = wasm.preloaded_strings.__indirect_function_table;
             const gop = try wasm.object_table_imports.getOrPut(gpa, name);
-            const limits_min: u32 = if (is_obj) 1 else @intCast(f.indirect_function_table.entries.len + 1);
+            const limits_min: u32 = if (is_obj) 1 else table_size;
+            const limits_has_max = !is_obj and !wasm.growable_table;
             if (!gop.found_existing) {
                 gop.value_ptr.* = .{
                     .flags = .{
                         .undefined = true,
                         .no_strip = true,
+                        .limits_has_max = limits_has_max,
                     },
                     .module_name = wasm.object_host_name.unwrap() orelse wasm.preloaded_strings.env,
                     .name = name,
                     .source_location = .zig_object_nofile,
                     .resolution = .unresolved,
                     .limits_min = limits_min,
-                    .limits_max = 0,
+                    .limits_max = if (limits_has_max) limits_min else 0,
                 };
             } else if (!is_obj) {
                 gop.value_ptr.limits_min = limits_min;
-                gop.value_ptr.limits_max = 0;
-                gop.value_ptr.flags.limits_has_max = false;
+                gop.value_ptr.limits_max = if (limits_has_max) limits_min else 0;
+                gop.value_ptr.flags.limits_has_max = limits_has_max;
             }
             const import_index: Wasm.TableImport.Index = @fromBackingInt(@intCast(gop.index));
             try wasm.markTableImport(name, gop.value_ptr, import_index);
@@ -1343,6 +1355,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 .__heap_base => try appendGlobal(gpa, binary_bytes, 0, virtual_addrs.heap_base, is64),
                 .__heap_end => try appendGlobal(gpa, binary_bytes, 0, virtual_addrs.heap_end, is64),
                 .__stack_pointer => try appendGlobal(gpa, binary_bytes, 1, virtual_addrs.stack_pointer, is64),
+                .__table_base => try appendGlobal(gpa, binary_bytes, 0, wasm.functionTableBase(), is64),
                 .__tls_align => try appendGlobal(gpa, binary_bytes, 0, @intCast(virtual_addrs.tls_align.toByteUnits() orelse 1), is64),
                 .__tls_base => try appendGlobal(gpa, binary_bytes, 1, virtual_addrs.tls_base orelse 0, is64),
                 .__tls_size => try appendGlobal(gpa, binary_bytes, 0, virtual_addrs.tls_size orelse 0, is64),
@@ -1394,14 +1407,14 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                         gpa,
                         binary_bytes,
                         0,
-                        IndirectFunctionTableIndex.fromObjectFunctionHandlingWeak(wasm, function).toAbi(),
+                        IndirectFunctionTableIndex.fromObjectFunctionHandlingWeak(wasm, function).toAbi(wasm),
                         is64,
                     ),
                     .function_import => |name| try appendGlobal(
                         gpa,
                         binary_bytes,
                         0,
-                        IndirectFunctionTableIndex.fromSymbolName(wasm, name).toAbi(),
+                        IndirectFunctionTableIndex.fromSymbolName(wasm, name).toAbi(wasm),
                         is64,
                     ),
                 },
@@ -1507,11 +1520,14 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         if (flags == 0x02) {
             try appendLeb128(gpa, binary_bytes, table_index);
         }
-        // We start at index 1, so unresolved function pointers are invalid
+        // By default we start at index 1, so unresolved function pointers are invalid.
         {
             var aw: std.Io.Writer.Allocating = .fromArrayList(gpa, binary_bytes);
             defer binary_bytes.* = aw.toArrayList();
-            try emitInit(&aw.writer, if (is64) .{ .i64_const = 1 } else .{ .i32_const = 1 });
+            try emitInit(&aw.writer, if (is64)
+                .{ .i64_const = wasm.functionTableBase() }
+            else
+                .{ .i32_const = @bitCast(wasm.functionTableBase()) });
         }
         if (flags == 0x02) {
             try appendLeb128(gpa, binary_bytes, @as(u8, 0)); // represents funcref
@@ -1658,9 +1674,9 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             const out_index = Wasm.OutputFunctionIndex.fromIpNavOptional(wasm, fixup.nav_index) orelse continue;
             const table_index: IndirectFunctionTableIndex = .fromOutputFunctionIndex(&wasm.flush_buffer, out_index);
             if (!is64) {
-                mem.writeInt(u32, wasm.string_bytes.items[fixup.offset..][0..4], table_index.toAbi(), .little);
+                mem.writeInt(u32, wasm.string_bytes.items[fixup.offset..][0..4], table_index.toAbi(wasm), .little);
             } else {
-                mem.writeInt(u64, wasm.string_bytes.items[fixup.offset..][0..8], table_index.toAbi(), .little);
+                mem.writeInt(u64, wasm.string_bytes.items[fixup.offset..][0..8], table_index.toAbi(wasm), .little);
             }
         }
     }
@@ -3103,23 +3119,23 @@ fn applyRelocs(code: []u8, code_offset: u32, relocs: Wasm.ObjectRelocation.Itera
             .function_index_leb => reloc_leb_function(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function)),
             .function_offset_i32 => @panic("TODO this value is not known yet"),
             .function_offset_i64 => @panic("TODO this value is not known yet"),
-            .table_index_i32 => reloc_u32_table_index(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function)),
-            .table_index_i64 => reloc_u64_table_index(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function)),
+            .table_index_i32 => reloc_u32_table_index(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function), wasm),
+            .table_index_i64 => reloc_u64_table_index(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function), wasm),
             .table_index_rel_sleb => @panic("TODO what does this reloc tag mean?"),
             .table_index_rel_sleb64 => @panic("TODO what does this reloc tag mean?"),
-            .table_index_sleb => reloc_sleb_table_index(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function)),
-            .table_index_sleb64 => reloc_sleb64_table_index(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function)),
+            .table_index_sleb => reloc_sleb_table_index(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function), wasm),
+            .table_index_sleb64 => reloc_sleb64_table_index(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function), wasm),
 
             .function_import_index_i32 => reloc_u32_function(sliced_code, .fromSymbolName(wasm, pointee.symbol_name)),
             .function_import_index_leb => reloc_leb_function(sliced_code, .fromSymbolName(wasm, pointee.symbol_name)),
             .function_import_offset_i32 => @panic("TODO this value is not known yet"),
             .function_import_offset_i64 => @panic("TODO this value is not known yet"),
-            .table_import_index_i32 => reloc_u32_table_index(sliced_code, .fromSymbolName(wasm, pointee.symbol_name)),
-            .table_import_index_i64 => reloc_u64_table_index(sliced_code, .fromSymbolName(wasm, pointee.symbol_name)),
+            .table_import_index_i32 => reloc_u32_table_index(sliced_code, .fromSymbolName(wasm, pointee.symbol_name), wasm),
+            .table_import_index_i64 => reloc_u64_table_index(sliced_code, .fromSymbolName(wasm, pointee.symbol_name), wasm),
             .table_import_index_rel_sleb => @panic("TODO what does this reloc tag mean?"),
             .table_import_index_rel_sleb64 => @panic("TODO what does this reloc tag mean?"),
-            .table_import_index_sleb => reloc_sleb_table_index(sliced_code, .fromSymbolName(wasm, pointee.symbol_name)),
-            .table_import_index_sleb64 => reloc_sleb64_table_index(sliced_code, .fromSymbolName(wasm, pointee.symbol_name)),
+            .table_import_index_sleb => reloc_sleb_table_index(sliced_code, .fromSymbolName(wasm, pointee.symbol_name), wasm),
+            .table_import_index_sleb64 => reloc_sleb64_table_index(sliced_code, .fromSymbolName(wasm, pointee.symbol_name), wasm),
 
             .global_index_i32 => reloc_u32_global(sliced_code, .fromObjectGlobalHandlingWeak(wasm, pointee.global)),
             .global_index_leb => reloc_leb_global(sliced_code, .fromObjectGlobalHandlingWeak(wasm, pointee.global)),
@@ -3177,20 +3193,20 @@ fn gotGlobalIndex(wasm: *const Wasm, got: Wasm.GotGlobal) Wasm.GlobalIndex {
     })).?;
 }
 
-fn reloc_u32_table_index(code: []u8, i: IndirectFunctionTableIndex) void {
-    mem.writeInt(u32, code[0..4], i.toAbi(), .little);
+fn reloc_u32_table_index(code: []u8, i: IndirectFunctionTableIndex, wasm: *const Wasm) void {
+    mem.writeInt(u32, code[0..4], i.toAbi(wasm), .little);
 }
 
-fn reloc_u64_table_index(code: []u8, i: IndirectFunctionTableIndex) void {
-    mem.writeInt(u64, code[0..8], i.toAbi(), .little);
+fn reloc_u64_table_index(code: []u8, i: IndirectFunctionTableIndex, wasm: *const Wasm) void {
+    mem.writeInt(u64, code[0..8], i.toAbi(wasm), .little);
 }
 
-fn reloc_sleb_table_index(code: []u8, i: IndirectFunctionTableIndex) void {
-    leb.writeSignedFixed(5, code[0..5], i.toAbi());
+fn reloc_sleb_table_index(code: []u8, i: IndirectFunctionTableIndex, wasm: *const Wasm) void {
+    leb.writeSignedFixed(5, code[0..5], i.toAbi(wasm));
 }
 
-fn reloc_sleb64_table_index(code: []u8, i: IndirectFunctionTableIndex) void {
-    leb.writeSignedFixed(10, code[0..10], i.toAbi());
+fn reloc_sleb64_table_index(code: []u8, i: IndirectFunctionTableIndex, wasm: *const Wasm) void {
+    leb.writeSignedFixed(10, code[0..10], i.toAbi(wasm));
 }
 
 fn reloc_u32_function(code: []u8, function: Wasm.OutputFunctionIndex) void {

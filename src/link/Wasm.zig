@@ -69,6 +69,8 @@ import_symbols: bool,
 export_symbol_names: []const []const u8,
 /// When defined, sets the start of the data section.
 global_base: ?u64,
+/// When defined, sets the first occupied indirect function table index.
+table_base: ?u64,
 /// When defined, sets the initial memory size of the memory.
 initial_memory: ?u64,
 /// When defined, sets the maximum memory size of the memory.
@@ -491,6 +493,10 @@ pub fn shouldExportTable(wasm: *const Wasm) bool {
     );
 }
 
+pub fn functionTableBase(wasm: *const Wasm) u32 {
+    return @intCast(wasm.table_base orelse 1);
+}
+
 /// Returns true when `wasip3` cooperative threads require non-shared-memory
 /// TLS (`__tls_base`/`__wasm_init_tls` with a passive TLS data segment).
 pub fn hasCooperativeTls(wasm: *const Wasm) bool {
@@ -518,6 +524,7 @@ pub fn exportSyntheticObjectGlobals(
             .__heap_base,
             .__heap_end,
             .__stack_pointer,
+            .__table_base,
             .__tls_align,
             .__tls_base,
             .__tls_size,
@@ -528,6 +535,8 @@ pub fn exportSyntheticObjectGlobals(
                 .__heap_end
             else if (name == wasm.preloaded_strings.__stack_pointer)
                 .__stack_pointer
+            else if (name == wasm.preloaded_strings.__table_base)
+                .__table_base
             else if (name == wasm.preloaded_strings.__tls_align)
                 .__tls_align
             else if (name == wasm.preloaded_strings.__tls_base)
@@ -546,6 +555,13 @@ pub fn exportSyntheticObjectGlobals(
             });
             _ = missing_exports.swapRemove(name);
         }
+    }
+    if (wasm.table_base != null and missing_exports.swapRemove(wasm.preloaded_strings.__table_base)) {
+        try wasm.globals.put(gpa, .__table_base, {});
+        try wasm.appendGlobalExportUnique(gpa, .{
+            .name = wasm.preloaded_strings.__table_base,
+            .global_index = GlobalIndex.fromResolution(wasm, .__table_base).?,
+        });
     }
 }
 
@@ -724,6 +740,7 @@ pub const GlobalIndex = enum(u32) {
         if (name == wasm.preloaded_strings.__heap_base) return fromResolution(wasm, .__heap_base).?;
         if (name == wasm.preloaded_strings.__heap_end) return fromResolution(wasm, .__heap_end).?;
         if (name == wasm.preloaded_strings.__stack_pointer) return fromResolution(wasm, .__stack_pointer).?;
+        if (name == wasm.preloaded_strings.__table_base) return fromResolution(wasm, .__table_base).?;
         if (name == wasm.preloaded_strings.__tls_align) return fromResolution(wasm, .__tls_align).?;
         if (name == wasm.preloaded_strings.__tls_base) return fromResolution(wasm, .__tls_base).?;
         if (name == wasm.preloaded_strings.__tls_size) return fromResolution(wasm, .__tls_size).?;
@@ -1462,6 +1479,7 @@ pub const GlobalImport = extern struct {
         __heap_base,
         __heap_end,
         __stack_pointer,
+        __table_base,
         __tls_align,
         __tls_base,
         __tls_size,
@@ -1478,6 +1496,7 @@ pub const GlobalImport = extern struct {
             __heap_base,
             __heap_end,
             __stack_pointer,
+            __table_base,
             __tls_align,
             __tls_base,
             __tls_size,
@@ -1496,6 +1515,7 @@ pub const GlobalImport = extern struct {
                 .__heap_base => .__heap_base,
                 .__heap_end => .__heap_end,
                 .__stack_pointer => .__stack_pointer,
+                .__table_base => .__table_base,
                 .__tls_align => .__tls_align,
                 .__tls_base => .__tls_base,
                 .__tls_size => .__tls_size,
@@ -1547,6 +1567,7 @@ pub const GlobalImport = extern struct {
                 .__heap_base => .__heap_base,
                 .__heap_end => .__heap_end,
                 .__stack_pointer => .__stack_pointer,
+                .__table_base => .__table_base,
                 .__tls_align => .__tls_align,
                 .__tls_base => .__tls_base,
                 .__tls_size => .__tls_size,
@@ -1608,6 +1629,7 @@ pub const GlobalImport = extern struct {
                 .__heap_base,
                 .__heap_end,
                 .__stack_pointer,
+                .__table_base,
                 .__tls_align,
                 .__tls_base,
                 .__tls_size,
@@ -1628,6 +1650,7 @@ pub const GlobalImport = extern struct {
                 .__heap_base => @tagName(Unpacked.__heap_base),
                 .__heap_end => @tagName(Unpacked.__heap_end),
                 .__stack_pointer => @tagName(Unpacked.__stack_pointer),
+                .__table_base => @tagName(Unpacked.__table_base),
                 .__tls_align => @tagName(Unpacked.__tls_align),
                 .__tls_base => @tagName(Unpacked.__tls_base),
                 .__tls_size => @tagName(Unpacked.__tls_size),
@@ -1909,8 +1932,16 @@ pub const TableImport = extern struct {
                         .is_shared = false,
                         .is_64 = wasm.base.comp.root_mod.resolved_target.result.cpu.arch == .wasm64,
                     },
-                    .min = @intCast(wasm.flush_buffer.indirect_function_table.entries.len + 1),
-                    .max = @intCast(wasm.flush_buffer.indirect_function_table.entries.len + 1),
+                    .min = std.math.add(
+                        u32,
+                        wasm.functionTableBase(),
+                        @intCast(wasm.flush_buffer.indirect_function_table.entries.len),
+                    ) catch unreachable,
+                    .max = std.math.add(
+                        u32,
+                        wasm.functionTableBase(),
+                        @intCast(wasm.flush_buffer.indirect_function_table.entries.len),
+                    ) catch unreachable,
                 },
                 .object_table => |i| i.ptr(wasm).limits(),
             };
@@ -2885,6 +2916,7 @@ const PreloadedStrings = struct {
     __indirect_function_table: String,
     __linear_memory: String,
     __stack_pointer: String,
+    __table_base: String,
     __tls_align: String,
     __tls_base: String,
     __tls_size: String,
@@ -3834,8 +3866,12 @@ pub fn createEmpty(
     const target = &comp.root_mod.resolved_target.result;
     assert(target.ofmt == .wasm);
 
-    if (options.table_base != null) {
-        return comp.link_diags.fail("--table-base is only supported when linking with LLD", .{});
+    if (options.table_base) |table_base| {
+        if (table_base > std.math.maxInt(u32)) {
+            return comp.link_diags.fail("table base value {d} exceeds maximum {d}", .{
+                table_base, std.math.maxInt(u32),
+            });
+        }
     }
 
     const output_mode = comp.config.output_mode;
@@ -3877,6 +3913,7 @@ pub fn createEmpty(
         .import_symbols = options.import_symbols,
         .export_symbol_names = options.export_symbol_names,
         .global_base = options.global_base,
+        .table_base = options.table_base,
         .initial_memory = options.initial_memory,
         .max_memory = options.max_memory,
 
@@ -4565,6 +4602,9 @@ pub fn markGlobalImport(
             } else if (name == wasm.preloaded_strings.__stack_pointer) {
                 import.resolution = .__stack_pointer;
                 wasm.globals.putAssumeCapacity(.__stack_pointer, {});
+            } else if (name == wasm.preloaded_strings.__table_base) {
+                import.resolution = .__table_base;
+                wasm.globals.putAssumeCapacity(.__table_base, {});
             } else if (name == wasm.preloaded_strings.__tls_align) {
                 import.resolution = .__tls_align;
                 wasm.globals.putAssumeCapacity(.__tls_align, {});
