@@ -386,6 +386,7 @@ fn collectLiveMethodsForCore(
         }
         if (std.mem.startsWith(u8, imp.module_name, "[")) {
             if (parseAsyncChannelFuncRef(imp.module_name)) |ref| {
+                if (ref.is_export) continue;
                 try appendUniqueString(arena, &ns_list, ref.iface);
             }
             continue;
@@ -400,6 +401,7 @@ fn collectLiveMethodsForCore(
         for (core_iface.imports) |imp| {
             if (std.mem.startsWith(u8, imp.module_name, "[")) {
                 if (parseAsyncChannelFuncRef(imp.module_name)) |ref| {
+                    if (ref.is_export) continue;
                     if (std.mem.eql(u8, ref.iface, ns)) {
                         try appendUniqueString(arena, &methods, ref.func_name);
                         if (extractResourceName(ref.func_name)) |rname| {
@@ -1099,6 +1101,50 @@ test "async channel export names count as exported interfaces" {
     ).?;
     try testing.expect(export_ref.is_export);
     try testing.expectEqualStrings(iface_name, export_ref.iface);
+}
+
+test "export-side async channel references do not keep imports alive" {
+    const testing = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const export_only_imports = [_]adapter.core_imports.ImportEntry{.{
+        .module_name = "[stream][export]test:both/api@0.1.0#st#0",
+        .field_name = "drop-readable",
+        .kind = .func,
+        .sig = null,
+    }};
+    const export_only = adapter.core_imports.CoreInterface{
+        .imports = &export_only_imports,
+        .exports = &.{},
+    };
+    const no_live_imports = try collectLiveMethodsForCore(arena, &export_only);
+    try testing.expectEqual(@as(usize, 0), no_live_imports.namespaces.len);
+
+    const both_imports = [_]adapter.core_imports.ImportEntry{
+        .{
+            .module_name = "[stream]test:both/api@0.1.0#st#0",
+            .field_name = "drop-readable",
+            .kind = .func,
+            .sig = null,
+        },
+        .{
+            .module_name = "[stream][export]test:both/api@0.1.0#st#0",
+            .field_name = "drop-readable",
+            .kind = .func,
+            .sig = null,
+        },
+    };
+    const both = adapter.core_imports.CoreInterface{
+        .imports = &both_imports,
+        .exports = &.{},
+    };
+    const one_live_import = try collectLiveMethodsForCore(arena, &both);
+    try testing.expectEqual(@as(usize, 1), one_live_import.namespaces.len);
+    try testing.expectEqualStrings("test:both/api@0.1.0", one_live_import.namespaces[0]);
+    try testing.expectEqual(@as(usize, 1), one_live_import.methods_by_namespace[0].methods.len);
+    try testing.expectEqualStrings("st", one_live_import.methods_by_namespace[0].methods[0]);
 }
 
 test "linkComponent: names the export that a core module is missing" {

@@ -1523,14 +1523,28 @@ fn resolveAsyncRef(
     externs: []const metadata_decode.WorldExtern,
     spec: []const u8,
 ) error{OutOfMemory}!?AsyncElemRef {
-    const is_export = std.mem.startsWith(u8, spec, "[export]");
-    const qualified = if (is_export) spec["[export]".len..] else spec;
+    const explicit_export = std.mem.startsWith(u8, spec, "[export]");
+    const qualified = if (explicit_export) spec["[export]".len..] else spec;
     const h1 = std.mem.indexOfScalar(u8, qualified, '#') orelse return null;
     const tail = qualified[h1 + 1 ..];
     const h2 = std.mem.lastIndexOfScalar(u8, tail, '#') orelse return null;
     const iface = qualified[0..h1];
     const fn_name = tail[0..h2];
     const idx = std.fmt.parseInt(u32, tail[h2 + 1 ..], 10) catch return null;
+    if (!explicit_export) {
+        if (try resolveAsyncRefSide(ar, externs, iface, fn_name, idx, false)) |resolved| return resolved;
+    }
+    return resolveAsyncRefSide(ar, externs, iface, fn_name, idx, true);
+}
+
+fn resolveAsyncRefSide(
+    ar: std.mem.Allocator,
+    externs: []const metadata_decode.WorldExtern,
+    iface: []const u8,
+    fn_name: []const u8,
+    idx: u32,
+    is_export: bool,
+) error{OutOfMemory}!?AsyncElemRef {
     for (externs) |ext| {
         if (ext.is_export != is_export) continue;
         if (!std.mem.eql(u8, ext.qualified_name, iface)) continue;
@@ -7601,6 +7615,81 @@ test "buildComponent: wit-bindgen export-side async intrinsics work on both path
             defer testing.allocator.free(component);
             try expectLiftOpts(component, true, true);
         }
+    }
+}
+
+test "buildComponent: legacy unmarked channel name falls back to export-only interface" {
+    const wit_source =
+        \\package test:legacy-export@0.1.0;
+        \\interface api { st: async func(input: stream<u8>) -> future<u32>; }
+        \\world w { export api; }
+    ;
+    for ([_]bool{ false, true }) |shim_path| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const ar = arena.allocator();
+        var imports = std.ArrayList(ExportTestImport).empty;
+        try imports.appendSlice(ar, &.{
+            .{
+                .module = "[export]test:legacy-export/api@0.1.0",
+                .field = "[task-return]st",
+                .params = &.{.i32},
+                .results = &.{},
+            },
+            .{
+                .module = "[export]$root",
+                .field = "[task-cancel]",
+                .params = &.{},
+                .results = &.{},
+            },
+            .{
+                .module = "[stream]test:legacy-export/api@0.1.0#st#0",
+                .field = "drop-readable",
+                .params = &.{.i32},
+                .results = &.{},
+            },
+            .{
+                .module = "[future]test:legacy-export/api@0.1.0#st#1",
+                .field = "drop-writable",
+                .params = &.{.i32},
+                .results = &.{},
+            },
+        });
+        if (shim_path) try imports.append(ar, .{
+            .module = "[stream]test:legacy-export/api@0.1.0#st#0",
+            .field = "read-async",
+            .params = &.{ .i32, .i32, .i32 },
+            .results = &.{.i32},
+        });
+        const funcs = [_]ExportTestFunc{
+            .{
+                .name = "[async-lift]test:legacy-export/api@0.1.0#st",
+                .params = &.{.i32},
+                .results = &.{.i32},
+            },
+            .{
+                .name = "[callback][async-lift]test:legacy-export/api@0.1.0#st",
+                .params = &.{ .i32, .i32, .i32 },
+                .results = &.{.i32},
+            },
+            .{
+                .name = "cabi_realloc",
+                .params = &.{ .i32, .i32, .i32, .i32 },
+                .results = &.{.i32},
+            },
+        };
+        const core = try buildExportTestCoreWithOptions(
+            testing.allocator,
+            wit_source,
+            "w",
+            imports.items,
+            &funcs,
+            .{ .export_memory = shim_path },
+        );
+        defer testing.allocator.free(core);
+        const component = try buildComponent(testing.allocator, core);
+        defer testing.allocator.free(component);
+        try expectLiftOpts(component, true, true);
     }
 }
 
