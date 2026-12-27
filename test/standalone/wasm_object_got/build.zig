@@ -28,6 +28,9 @@ pub fn build(b: *std.Build) void {
     const zig_export_get = compilePicObject(b, b.path("zig_export_get.c"), "zig-export-get.o");
     const undefined_data = compileObject(b, b.path("undefined_data.c"), "undefined-data.o");
     const undefined_data_pic = compilePicObject(b, b.path("undefined_data.c"), "undefined-data-pic.o");
+    const weak_got = compileObject(b, b.path("weak_got.s"), "weak-got.o");
+    const weak_strong = compileObject(b, b.path("weak_strong.c"), "weak-strong.o");
+    const weak_main = compileObject(b, b.path("weak_main.c"), "weak-main.o");
 
     const compile_assembly = b.addSystemCommand(&.{
         b.graph.zig_exe,
@@ -67,6 +70,9 @@ pub fn build(b: *std.Build) void {
     const missing_pic = linkUndefinedData(b, optimize, undefined_data_pic, "missing-pic.wasm");
     const run_missing = invokeMissingAddress(b, missing);
     const run_missing_pic = invokeMissingAddress(b, missing_pic);
+    const weak = linkWeakGot(b, optimize, weak_got, weak_strong, weak_main);
+    const run_weak = b.addSystemCommand(&.{ "wasmtime", "run" });
+    run_weak.addFileArg(weak);
 
     const run_step = b.step("run", "Run the GOT relocation test");
     run_step.dependOn(&run.step);
@@ -74,7 +80,31 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&run_zig_export.step);
     run_step.dependOn(&run_missing.step);
     run_step.dependOn(&run_missing_pic.step);
+    run_step.dependOn(&run_weak.step);
     b.default_step = run_step;
+}
+
+fn linkWeakGot(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    weak: std.Build.LazyPath,
+    strong: std.Build.LazyPath,
+    main: std.Build.LazyPath,
+) std.Build.LazyPath {
+    const command = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build-exe",
+        "-target",
+        "wasm32-wasi",
+        "-O",
+        @tagName(optimize),
+        "-fno-lld",
+    });
+    command.addFileArg(weak);
+    command.addFileArg(strong);
+    command.addFileArg(main);
+    command.addArg("-lc");
+    return command.addPrefixedOutputFileArg("-femit-bin=", "weak-got.wasm");
 }
 
 fn linkSelfHostedDataExport(

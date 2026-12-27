@@ -3008,7 +3008,9 @@ fn processRelocs(
             => {
                 const is_obj = wasm.base.isRelocatable();
                 const got: Wasm.GotGlobal = switch (tag) {
-                    .global_function_index_i32, .global_function_index_leb => .{ .function = pointee.function },
+                    .global_function_index_i32, .global_function_index_leb => .{
+                        .function = if (is_obj) pointee.function else pointee.function.chaseWeak(wasm),
+                    },
                     .global_function_import_index_i32, .global_function_import_index_leb => .{ .function_import = pointee.symbol_name },
                     else => unreachable,
                 };
@@ -3164,8 +3166,12 @@ fn applyRelocs(code: []u8, code_offset: u32, relocs: Wasm.ObjectRelocation.Itera
             .global_data_index_leb => reloc_leb_global(sliced_code, gotGlobalIndex(wasm, .{ .data = pointee.data })),
             .global_data_import_index_i32 => reloc_u32_global(sliced_code, gotGlobalIndex(wasm, .{ .data_import = pointee.symbol_name })),
             .global_data_import_index_leb => reloc_leb_global(sliced_code, gotGlobalIndex(wasm, .{ .data_import = pointee.symbol_name })),
-            .global_function_index_i32 => reloc_u32_global(sliced_code, gotGlobalIndex(wasm, .{ .function = pointee.function })),
-            .global_function_index_leb => reloc_leb_global(sliced_code, gotGlobalIndex(wasm, .{ .function = pointee.function })),
+            .global_function_index_i32 => reloc_u32_global(sliced_code, gotGlobalIndex(wasm, .{
+                .function = pointee.function.chaseWeak(wasm),
+            })),
+            .global_function_index_leb => reloc_leb_global(sliced_code, gotGlobalIndex(wasm, .{
+                .function = pointee.function.chaseWeak(wasm),
+            })),
             .global_function_import_index_i32 => reloc_u32_global(sliced_code, gotGlobalIndex(wasm, .{ .function_import = pointee.symbol_name })),
             .global_function_import_index_leb => reloc_leb_global(sliced_code, gotGlobalIndex(wasm, .{ .function_import = pointee.symbol_name })),
             .tag_index_leb => reloc_leb_tag(sliced_code, .fromObjectTagHandlingWeak(wasm, pointee.tag)),
