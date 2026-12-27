@@ -1,0 +1,627 @@
+const builtin = @import("builtin");
+const std = @import("std");
+
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const fatal = std.process.fatal;
+const fs = std.fs;
+const mem = std.mem;
+const process = std.process;
+
+const compatible_sdk_version = "34.0";
+
+const usage =
+    \\Usage: wazig wasi-sdk [options] <directory>
+    \\
+    \\Write a WASI SDK-compatible directory that uses this wazig executable.
+    \\
+    \\Options:
+    \\  --sdk-version <version>  VERSION first line (default: 34.0)
+    \\  --target <target>        Build only this target; may be repeated
+    \\                           (wasm32-wasip1, wasm32-wasip2, wasm32-wasip3)
+    \\  -h, --help               Print this help and exit
+    \\
+;
+
+const Target = struct {
+    name: []const u8,
+    triple: []const u8,
+};
+
+const targets = [_]Target{
+    .{ .name = "wasm32-wasip1", .triple = "wasm32-wasip1" },
+    .{ .name = "wasm32-wasip2", .triple = "wasm32-unknown-wasip2" },
+    .{ .name = "wasm32-wasip3", .triple = "wasm32-wasip3" },
+};
+
+const Variant = enum {
+    noeh,
+    eh,
+};
+
+const DestinationState = enum {
+    missing,
+    empty,
+    owned,
+};
+
+const BuildJob = struct {
+    child: process.Child,
+    target: Target,
+    variant: Variant,
+    global_cache: []const u8,
+};
+
+pub fn main(init: process.Init) !void {
+    const arena = init.arena.allocator();
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(arena);
+
+    var zig_exe: ?[]const u8 = null;
+    var sdk_version: []const u8 = compatible_sdk_version;
+    var destination_arg: ?[]const u8 = null;
+    var selected: [targets.len]bool = @splat(false);
+    var any_target = false;
+
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (mem.cutPrefix(u8, arg, "--zig=")) |value| {
+            zig_exe = value;
+        } else if (mem.eql(u8, arg, "-h") or mem.eql(u8, arg, "--help")) {
+            return Io.File.stdout().writeStreamingAll(io, usage);
+        } else if (mem.eql(u8, arg, "--sdk-version")) {
+            i += 1;
+            if (i == args.len) fatal("expected a version after --sdk-version", .{});
+            sdk_version = args[i];
+        } else if (mem.cutPrefix(u8, arg, "--sdk-version=")) |value| {
+            sdk_version = value;
+        } else if (mem.eql(u8, arg, "--target")) {
+            i += 1;
+            if (i == args.len) fatal("expected a target after --target", .{});
+            selectTarget(args[i], &selected, &any_target);
+        } else if (mem.cutPrefix(u8, arg, "--target=")) |value| {
+            selectTarget(value, &selected, &any_target);
+        } else if (mem.startsWith(u8, arg, "-")) {
+            fatal("unrecognized argument: {s}", .{arg});
+        } else if (destination_arg == null) {
+            destination_arg = arg;
+        } else {
+            fatal("unexpected positional argument: {s}", .{arg});
+        }
+    }
+
+    const zig = zig_exe orelse fatal("internal error: missing wazig executable path", .{});
+    const destination_input = destination_arg orelse {
+        std.log.info("{s}", .{usage});
+        fatal("expected an output directory", .{});
+    };
+    validateSdkVersion(sdk_version);
+    if (!any_target) selected = @splat(true);
+
+    if (!mem.eql(u8, sdk_version, compatible_sdk_version)) {
+        std.log.warn(
+            "wazig's C++ ABI matches WASI SDK {s}, not {s}; writing the requested version because consumers require an exact match",
+            .{ compatible_sdk_version, sdk_version },
+        );
+    }
+
+    const destination = try fs.path.resolve(arena, &.{destination_input});
+    const destination_state = inspectDestination(arena, io, destination);
+    var staging_nonce: u64 = undefined;
+    io.random(mem.asBytes(&staging_nonce));
+    const staging = try std.fmt.allocPrint(
+        arena,
+        "{s}.wazig-{x}",
+        .{ destination, staging_nonce },
+    );
+    const cwd = Io.Dir.cwd();
+    try cwd.createDirPath(io, staging);
+    var keep_staging = false;
+    defer if (!keep_staging) cwd.deleteTree(io, staging) catch {};
+
+    const probe_source = try fs.path.join(arena, &.{ staging, "wazig-sdk-probe.cpp" });
+    try writeFile(
+        io,
+        probe_source,
+        \\#include <vector>
+        \\int main() {
+        \\    std::vector<int> values = { 40, 2 };
+        \\    return values[0] + values[1] == 42 ? 0 : 1;
+        \\}
+        \\
+    ,
+        false,
+    );
+
+    try writeLaunchers(arena, io, init.minimal.environ, zig, staging);
+    try writeCmakeFiles(arena, io, staging);
+    try buildLibraries(arena, io, init.minimal.environ, zig, staging, probe_source, selected);
+
+    cwd.deleteFile(io, probe_source) catch {};
+    cwd.deleteTree(io, try fs.path.join(arena, &.{ staging, ".cache" })) catch {};
+    for (targets, selected) |target, enabled| {
+        if (!enabled) continue;
+        inline for (.{ Variant.noeh, Variant.eh }) |variant| {
+            cwd.deleteFile(
+                io,
+                try fs.path.join(arena, &.{
+                    staging,
+                    try std.fmt.allocPrint(arena, "probe-{s}-{s}.wasm", .{ target.name, @tagName(variant) }),
+                }),
+            ) catch {};
+        }
+    }
+
+    const llvm = try getLlvmInfo(arena, io, init.minimal.environ, zig);
+    const wazig_version = if (@hasDecl(builtin, "wazig_version_string"))
+        builtin.wazig_version_string
+    else
+        "development";
+    const version_text = try std.fmt.allocPrint(
+        arena,
+        "{s}\nwasi-libc: wazig\nllvm: {s}\nllvm-version: {s}\nwazig: {s}\n",
+        .{ sdk_version, llvm.revision, llvm.version, wazig_version },
+    );
+    try writeFile(io, try fs.path.join(arena, &.{ staging, "VERSION" }), version_text, false);
+
+    try installStaging(arena, io, staging, destination, destination_state);
+    keep_staging = true;
+    std.log.info("WASI SDK {s} layout written to {s}", .{ sdk_version, destination });
+}
+
+fn selectTarget(value: []const u8, selected: *[targets.len]bool, any_target: *bool) void {
+    for (targets, 0..) |target, index| {
+        if (mem.eql(u8, value, target.name) or mem.eql(u8, value, target.triple)) {
+            selected[index] = true;
+            any_target.* = true;
+            return;
+        }
+    }
+    fatal("unsupported WASI SDK target: {s}", .{value});
+}
+
+fn validateSdkVersion(version: []const u8) void {
+    if (version.len == 0) fatal("WASI SDK version cannot be empty", .{});
+    var saw_dot = false;
+    for (version) |c| switch (c) {
+        '0'...'9' => {},
+        '.' => saw_dot = true,
+        else => fatal("invalid WASI SDK version: {s}", .{version}),
+    };
+    if (!saw_dot) fatal("invalid WASI SDK version: {s}", .{version});
+}
+
+fn inspectDestination(arena: Allocator, io: Io, destination: []const u8) DestinationState {
+    const cwd = Io.Dir.cwd();
+    var dir = cwd.openDir(io, destination, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return .missing,
+        else => fatal("unable to open output directory '{s}': {t}", .{ destination, err }),
+    };
+    defer dir.close(io);
+
+    var iterator = dir.iterate();
+    if ((iterator.next(io) catch |err|
+        fatal("unable to inspect output directory '{s}': {t}", .{ destination, err })) == null)
+    {
+        return .empty;
+    }
+
+    const version_path = fs.path.join(arena, &.{ destination, "VERSION" }) catch
+        fatal("out of memory", .{});
+    const version = cwd.readFileAlloc(io, version_path, arena, .limited(64 * 1024)) catch |err|
+        fatal(
+            "refusing to write into non-empty directory '{s}': it was not created by this command ({t})",
+            .{ destination, err },
+        );
+    var lines = mem.splitScalar(u8, version, '\n');
+    while (lines.next()) |line| {
+        if (mem.startsWith(u8, line, "wazig:")) return .owned;
+    }
+    fatal(
+        "refusing to write into non-empty directory '{s}': VERSION has no wazig: line",
+        .{destination},
+    );
+}
+
+fn writeLaunchers(
+    arena: Allocator,
+    io: Io,
+    environ: process.Environ,
+    zig: []const u8,
+    staging: []const u8,
+) !void {
+    const bin_dir = try fs.path.join(arena, &.{ staging, "bin" });
+    try Io.Dir.cwd().createDirPath(io, bin_dir);
+
+    if (builtin.os.tag == .windows) {
+        const source_path = try fs.path.join(arena, &.{ staging, "wazig-sdk-launcher.zig" });
+        const output_path = try fs.path.join(arena, &.{ staging, "wazig-sdk-launcher.exe" });
+        const source = try std.fmt.allocPrint(
+            arena,
+            \\const std = @import("std");
+            \\pub fn main(init: std.process.Init) !void {{
+            \\    const arena = init.arena.allocator();
+            \\    const args = try init.minimal.args.toSlice(arena);
+            \\    const stem = std.fs.path.stem(std.fs.path.basename(args[0]));
+            \\    const command = if (std.mem.eql(u8, stem, "clang")) "cc"
+            \\        else if (std.mem.eql(u8, stem, "clang++") or std.mem.eql(u8, stem, "wazig-linker")) "c++"
+            \\        else if (std.mem.eql(u8, stem, "llvm-ar") or std.mem.eql(u8, stem, "ar")) "ar"
+            \\        else "ranlib";
+            \\    var child_args: std.ArrayList([]const u8) = .empty;
+            \\    try child_args.append(arena, "{f}");
+            \\    try child_args.append(arena, command);
+            \\    if (std.mem.eql(u8, command, "cc") or std.mem.eql(u8, command, "c++"))
+            \\        try child_args.append(arena, "--target=wasm32-wasip1");
+            \\    if (std.mem.eql(u8, command, "cc") or std.mem.eql(u8, command, "c++"))
+            \\        try child_args.append(arena, "-fno-sanitize=all");
+            \\    try child_args.appendSlice(arena, args[1..]);
+            \\    var child = try std.process.spawn(init.io, .{{ .argv = child_args.items }});
+            \\    const term = try child.wait(init.io);
+            \\    switch (term) {{
+            \\        .exited => |code| std.process.exit(code),
+            \\        else => std.process.exit(1),
+            \\    }}
+            \\}}
+            \\
+        ,
+            .{std.zig.fmtString(zig)},
+        );
+        try writeFile(io, source_path, source, false);
+        try runChecked(arena, io, environ, &.{
+            zig,
+            "build-exe",
+            source_path,
+            "-OReleaseSmall",
+            "-fstrip",
+            try std.fmt.allocPrint(arena, "-femit-bin={s}", .{output_path}),
+        });
+        for ([_][]const u8{
+            "clang.exe",
+            "clang++.exe",
+            "llvm-ar.exe",
+            "llvm-ranlib.exe",
+            "ar.exe",
+            "ranlib.exe",
+            "wazig-linker.exe",
+        }) |name| {
+            try Io.Dir.copyFileAbsolute(
+                output_path,
+                try fs.path.join(arena, &.{ bin_dir, name }),
+                io,
+                .{ .replace = true },
+            );
+        }
+        Io.Dir.cwd().deleteFile(io, source_path) catch {};
+        Io.Dir.cwd().deleteFile(io, output_path) catch {};
+        return;
+    }
+
+    const quoted_zig = try shellQuote(arena, zig);
+    for ([_]struct { name: []const u8, command: []const u8, default_target: bool }{
+        .{ .name = "clang", .command = "cc", .default_target = true },
+        .{ .name = "clang++", .command = "c++", .default_target = true },
+        .{ .name = "llvm-ar", .command = "ar", .default_target = false },
+        .{ .name = "llvm-ranlib", .command = "ranlib", .default_target = false },
+        .{ .name = "ar", .command = "ar", .default_target = false },
+        .{ .name = "ranlib", .command = "ranlib", .default_target = false },
+        .{ .name = "wazig-linker", .command = "c++", .default_target = true },
+    }) |launcher| {
+        const text = if (launcher.default_target)
+            try std.fmt.allocPrint(
+                arena,
+                "#!/bin/sh\nexec {s} {s} --target=wasm32-wasip1 -fno-sanitize=all \"$@\"\n",
+                .{
+                    quoted_zig,
+                    launcher.command,
+                },
+            )
+        else
+            try std.fmt.allocPrint(
+                arena,
+                "#!/bin/sh\nexec {s} {s} \"$@\"\n",
+                .{ quoted_zig, launcher.command },
+            );
+        try writeFile(io, try fs.path.join(arena, &.{ bin_dir, launcher.name }), text, true);
+    }
+}
+
+fn shellQuote(arena: Allocator, value: []const u8) ![]const u8 {
+    var result: std.ArrayList(u8) = .empty;
+    try result.append(arena, '\'');
+    for (value) |c| {
+        if (c == '\'') {
+            try result.appendSlice(arena, "'\"'\"'");
+        } else {
+            try result.append(arena, c);
+        }
+    }
+    try result.append(arena, '\'');
+    return result.items;
+}
+
+fn writeCmakeFiles(arena: Allocator, io: Io, staging: []const u8) !void {
+    const cmake_dir = try fs.path.join(arena, &.{ staging, "share", "cmake" });
+    try Io.Dir.cwd().createDirPath(io, try fs.path.join(arena, &.{ staging, "share", "wasi-sysroot", "include" }));
+    try writeFile(
+        io,
+        try fs.path.join(arena, &.{ cmake_dir, "Platform", "WASI.cmake" }),
+        "set(WASI 1)\n",
+        false,
+    );
+    for (targets) |target| {
+        const text = try std.fmt.allocPrint(
+            arena,
+            \\list(APPEND CMAKE_MODULE_PATH "${{CMAKE_CURRENT_LIST_DIR}}")
+            \\set(CMAKE_SYSTEM_NAME WASI)
+            \\set(CMAKE_SYSTEM_VERSION 1)
+            \\set(CMAKE_SYSTEM_PROCESSOR wasm32)
+            \\set(CMAKE_EXECUTABLE_SUFFIX .wasm)
+            \\get_filename_component(WASI_SDK_PREFIX "${{CMAKE_CURRENT_LIST_DIR}}/../.." ABSOLUTE)
+            \\if(WIN32)
+            \\  set(WASI_HOST_EXE_SUFFIX ".exe")
+            \\else()
+            \\  set(WASI_HOST_EXE_SUFFIX "")
+            \\endif()
+            \\set(CMAKE_C_COMPILER "${{WASI_SDK_PREFIX}}/bin/clang${{WASI_HOST_EXE_SUFFIX}}")
+            \\set(CMAKE_CXX_COMPILER "${{WASI_SDK_PREFIX}}/bin/clang++${{WASI_HOST_EXE_SUFFIX}}")
+            \\set(CMAKE_ASM_COMPILER "${{CMAKE_C_COMPILER}}")
+            \\set(CMAKE_AR "${{WASI_SDK_PREFIX}}/bin/llvm-ar${{WASI_HOST_EXE_SUFFIX}}")
+            \\set(CMAKE_RANLIB "${{WASI_SDK_PREFIX}}/bin/llvm-ranlib${{WASI_HOST_EXE_SUFFIX}}")
+            \\set(CMAKE_C_COMPILER_TARGET {s})
+            \\set(CMAKE_CXX_COMPILER_TARGET {s})
+            \\set(CMAKE_ASM_COMPILER_TARGET {s})
+            \\set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+            \\set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+            \\set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+            \\set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+            \\
+        ,
+            .{ target.triple, target.triple, target.triple },
+        );
+        const suffix = target.name[target.name.len - 2 ..];
+        try writeFile(
+            io,
+            try fs.path.join(arena, &.{
+                cmake_dir,
+                try std.fmt.allocPrint(arena, "wasi-sdk-{s}.cmake", .{suffix}),
+            }),
+            text,
+            false,
+        );
+    }
+}
+
+fn buildLibraries(
+    arena: Allocator,
+    io: Io,
+    environ: process.Environ,
+    zig: []const u8,
+    staging: []const u8,
+    probe_source: []const u8,
+    selected: [targets.len]bool,
+) !void {
+    for (targets, selected) |target, enabled| {
+        if (!enabled) continue;
+        var jobs: std.ArrayList(BuildJob) = .empty;
+        inline for (.{ Variant.noeh, Variant.eh }) |variant| {
+            const cache_root = try fs.path.join(arena, &.{
+                staging,
+                ".cache",
+                target.name,
+                @tagName(variant),
+            });
+            const global_cache = try fs.path.join(arena, &.{ cache_root, "global" });
+            const local_cache = try fs.path.join(arena, &.{ cache_root, "local" });
+            var env = try environ.createMap(arena);
+            try env.put("ZIG_GLOBAL_CACHE_DIR", global_cache);
+            try env.put("ZIG_LOCAL_CACHE_DIR", local_cache);
+
+            const output = try fs.path.join(arena, &.{
+                staging,
+                try std.fmt.allocPrint(arena, "probe-{s}-{s}.wasm", .{ target.name, @tagName(variant) }),
+            });
+            var argv: std.ArrayList([]const u8) = .empty;
+            try argv.appendSlice(arena, &.{
+                zig,
+                "c++",
+                try std.fmt.allocPrint(arena, "--target={s}", .{target.triple}),
+                "-O2",
+            });
+            switch (variant) {
+                .noeh => try argv.append(arena, "-fno-exceptions"),
+                .eh => try argv.appendSlice(arena, &.{
+                    "-mcpu=generic+exception_handling",
+                    "-fwasm-exceptions",
+                }),
+            }
+            try argv.appendSlice(arena, &.{
+                probe_source,
+                "-o",
+                output,
+            });
+            std.log.info("building {s}/{s} C++ libraries", .{ target.name, @tagName(variant) });
+            const child = process.spawn(io, .{
+                .argv = argv.items,
+                .environ_map = &env,
+                .stdin = .ignore,
+                .stdout = .inherit,
+                .stderr = .inherit,
+            }) catch |err| fatal("unable to start wazig for {s}/{s}: {t}", .{
+                target.name, @tagName(variant), err,
+            });
+            try jobs.append(arena, .{
+                .child = child,
+                .target = target,
+                .variant = variant,
+                .global_cache = global_cache,
+            });
+        }
+
+        for (jobs.items) |*job| {
+            const term = try job.child.wait(io);
+            if (!term.success()) fatal("building {s}/{s} libraries {f}", .{
+                job.target.name, @tagName(job.variant), term,
+            });
+            const library_dir = try fs.path.join(arena, &.{
+                staging,
+                "share",
+                "wasi-sysroot",
+                "lib",
+                job.target.name,
+                @tagName(job.variant),
+            });
+            for ([_][]const u8{ "libc++.a", "libc++abi.a" }) |library| {
+                try copyCachedArchive(arena, io, job.global_cache, library, library_dir);
+                if (job.variant == .noeh) {
+                    try copyCachedArchive(
+                        arena,
+                        io,
+                        job.global_cache,
+                        library,
+                        fs.path.dirname(library_dir).?,
+                    );
+                }
+            }
+            if (job.variant == .eh)
+                try copyCachedArchive(arena, io, job.global_cache, "libunwind.a", library_dir);
+        }
+    }
+}
+
+fn copyCachedArchive(
+    arena: Allocator,
+    io: Io,
+    global_cache: []const u8,
+    basename: []const u8,
+    destination_dir: []const u8,
+) !void {
+    const cwd = Io.Dir.cwd();
+    var cache_dir = try cwd.openDir(io, global_cache, .{ .iterate = true });
+    defer cache_dir.close(io);
+    var walker = try cache_dir.walk(arena);
+    defer walker.deinit();
+
+    var found: ?[]const u8 = null;
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file or !mem.eql(u8, entry.basename, basename)) continue;
+        if (found != null) fatal("multiple {s} archives found in the compiler cache", .{basename});
+        found = try arena.dupe(u8, entry.path);
+    }
+    const source = found orelse fatal("wazig did not produce {s}", .{basename});
+    try cache_dir.copyFile(
+        source,
+        cwd,
+        try fs.path.join(arena, &.{ destination_dir, basename }),
+        io,
+        .{ .make_path = true, .replace = true },
+    );
+}
+
+const LlvmInfo = struct {
+    version: []const u8,
+    revision: []const u8,
+};
+
+fn getLlvmInfo(
+    arena: Allocator,
+    io: Io,
+    environ: process.Environ,
+    zig: []const u8,
+) !LlvmInfo {
+    var env = try environ.createMap(arena);
+    const result = process.run(arena, io, .{
+        .argv = &.{ zig, "clang", "--version" },
+        .environ_map = &env,
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    }) catch |err| fatal("unable to query the bundled LLVM version: {t}", .{err});
+    if (!result.term.success()) fatal("unable to query the bundled LLVM version: {f}", .{result.term});
+    const prefix = "clang version ";
+    const start = mem.indexOf(u8, result.stdout, prefix) orelse
+        fatal("unrecognized clang --version output", .{});
+    const rest = result.stdout[start + prefix.len ..];
+    const end = mem.indexOfAny(u8, rest, " \r\n") orelse rest.len;
+    const revision = revision: {
+        const revision_prefix = "llvm-project ";
+        const revision_start = mem.indexOf(u8, result.stdout, revision_prefix) orelse
+            break :revision "bundled with wazig";
+        const revision_rest = result.stdout[revision_start + revision_prefix.len ..];
+        const revision_end = mem.indexOfAny(u8, revision_rest, " )\r\n") orelse revision_rest.len;
+        break :revision revision_rest[0..revision_end];
+    };
+    return .{
+        .version = try arena.dupe(u8, rest[0..end]),
+        .revision = try arena.dupe(u8, revision),
+    };
+}
+
+fn runChecked(
+    arena: Allocator,
+    io: Io,
+    environ: process.Environ,
+    argv: []const []const u8,
+) !void {
+    var env = try environ.createMap(arena);
+    var child = process.spawn(io, .{
+        .argv = argv,
+        .environ_map = &env,
+        .stdin = .ignore,
+        .stdout = .inherit,
+        .stderr = .inherit,
+    }) catch |err| fatal("unable to run {s}: {t}", .{ argv[0], err });
+    const term = try child.wait(io);
+    if (!term.success()) fatal("{s} {f}", .{ argv[0], term });
+}
+
+fn installStaging(
+    arena: Allocator,
+    io: Io,
+    staging: []const u8,
+    destination: []const u8,
+    state: DestinationState,
+) !void {
+    const cwd = Io.Dir.cwd();
+    switch (state) {
+        .missing => try cwd.rename(staging, cwd, destination, io),
+        .empty => {
+            try cwd.deleteDir(io, destination);
+            try cwd.rename(staging, cwd, destination, io);
+        },
+        .owned => {
+            var source = try cwd.openDir(io, staging, .{ .iterate = true });
+            defer source.close(io);
+            var walker = try source.walk(arena);
+            defer walker.deinit();
+            while (try walker.next(io)) |entry| {
+                const output = try fs.path.join(arena, &.{ destination, entry.path });
+                switch (entry.kind) {
+                    .directory => try cwd.createDirPath(io, output),
+                    .file => try source.copyFile(
+                        entry.path,
+                        cwd,
+                        output,
+                        io,
+                        .{ .make_path = true, .replace = true },
+                    ),
+                    else => fatal("unexpected file type in generated layout: {s}", .{entry.path}),
+                }
+            }
+            try cwd.deleteTree(io, staging);
+        },
+    }
+}
+
+fn writeFile(io: Io, path: []const u8, contents: []const u8, executable: bool) !void {
+    var atomic_file = try Io.Dir.cwd().createFileAtomic(io, path, .{
+        .permissions = if (executable) .executable_file else .default_file,
+        .make_path = true,
+        .replace = true,
+    });
+    defer atomic_file.deinit(io);
+    var buffer: [4096]u8 = undefined;
+    var writer = atomic_file.file.writer(io, &buffer);
+    try writer.interface.writeAll(contents);
+    try writer.interface.flush();
+    try atomic_file.replace(io);
+}

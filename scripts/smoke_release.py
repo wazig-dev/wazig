@@ -407,6 +407,69 @@ class Smoke:
         )
         self.expect(error_output, "threads on WASI Preview 1 are not supported")
 
+    def wasi_sdk_layout(self, wasmtime: str | None) -> None:
+        layout = self.work / "WASI SDK layout"
+        self.run([*self.compiler, "wasi-sdk", "--target", "wasm32-wasip2", str(layout)])
+        version = (layout / "VERSION").read_text(encoding="utf-8")
+        if not version.startswith("34.0\n"):
+            raise RuntimeError(f"Unexpected WASI SDK VERSION:\n{version}")
+        self.expect(version, f"wazig: {self.version}")
+
+        exe_suffix = ".exe" if os.name == "nt" else ""
+        clang = layout / "bin" / f"clang{exe_suffix}"
+        clangxx = layout / "bin" / f"clang++{exe_suffix}"
+        llvm_ar = layout / "bin" / f"llvm-ar{exe_suffix}"
+        llvm_ranlib = layout / "bin" / f"llvm-ranlib{exe_suffix}"
+        for path in (clang, clangxx, llvm_ar, llvm_ranlib):
+            if not path.is_file():
+                raise FileNotFoundError(path)
+        for library in ("libc++.a", "libc++abi.a", "libunwind.a"):
+            path = layout / "share" / "wasi-sysroot" / "lib" / "wasm32-wasip2" / "eh" / library
+            if not path.is_file():
+                raise FileNotFoundError(path)
+        for library in ("libc++.a", "libc++abi.a"):
+            path = layout / "share" / "wasi-sysroot" / "lib" / "wasm32-wasip2" / library
+            if not path.is_file():
+                raise FileNotFoundError(path)
+
+        (self.work / "sdk-value.c").write_text("int sdk_value(void) { return 42; }\n", encoding="utf-8")
+        (self.work / "sdk-main.c").write_text(
+            '#include <stdio.h>\nint sdk_value(void);\nint main(void) { printf("sdk c=%d\\n", sdk_value()); }\n',
+            encoding="utf-8",
+        )
+        (self.work / "sdk-c.rsp").write_text(
+            "--target=wasm32-unknown-wasip2 -c sdk-value.c -o sdk-value.o\n",
+            encoding="utf-8",
+        )
+        self.run([str(clang), "@sdk-c.rsp"])
+        self.run([str(llvm_ar), "rcs", "libsdk-value.a", "sdk-value.o"])
+        self.run([str(llvm_ranlib), "libsdk-value.a"])
+        self.run(
+            [
+                str(clang),
+                "--target=wasm32-unknown-wasip2",
+                "sdk-main.c",
+                "libsdk-value.a",
+                "-o",
+                "sdk-c.wasm",
+            ]
+        )
+        self.run_wasm(wasmtime, "wasm32-wasip2", "sdk-c.wasm", "sdk c=42")
+
+        (self.work / "sdk-exception.cpp").write_text(
+            '#include <cstdio>\nint main() { try { throw 42; } catch (int n) { std::printf("sdk c++=%d\\n", n); } }\n',
+            encoding="utf-8",
+        )
+        (self.work / "sdk-cxx-inner.rsp").write_text(
+            "--target=wasm32-unknown-wasip2 -mcpu=generic+exception_handling -fwasm-exceptions "
+            "-lsetjmp -Wl,-lwasi-emulated-process-clocks,-lwasi-emulated-signal,-lwasi-emulated-mman,"
+            "-lwasi-emulated-getpid,-lwasi-emulated-pthread sdk-exception.cpp -o sdk-cxx.wasm\n",
+            encoding="utf-8",
+        )
+        (self.work / "sdk-cxx.rsp").write_text("@sdk-cxx-inner.rsp\n", encoding="utf-8")
+        self.run([str(clangxx), "@sdk-cxx.rsp"])
+        self.run_wasm(wasmtime, "wasm32-wasip2", "sdk-cxx.wasm", "sdk c++=42")
+
     def wasip3_tls(self, wasmtime: str | None) -> None:
         (self.work / "tls_defs.c").write_text(P3_TLS_DEFS_C, encoding="utf-8")
         (self.work / "tls_use.c").write_text(P3_TLS_USE_C, encoding="utf-8")
@@ -595,6 +658,7 @@ def main(argv: list[str] | None = None) -> None:
         if args.flavor == "wazig":
             smoke.mixed_languages(wasmtime)
             smoke.cc_wasi_target_names()
+            smoke.wasi_sdk_layout(wasmtime)
             smoke.wasip3_tls(wasmtime)
             if sys.platform == "linux":
                 smoke.static_libc()

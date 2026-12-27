@@ -106,6 +106,7 @@ const normal_usage =
     \\  rc               Use Zig as a drop-in rc.exe
     \\
     \\  env              Print lib path, std path, cache directory, and version
+    \\  wasi-sdk         Write a WASI SDK-compatible directory
     \\  help             Print this help and exit
     \\  cache-cat        Print a zig-cache manifest file as zon
     \\  std              View standard library documentation in a browser
@@ -276,6 +277,7 @@ const Cmd = enum {
     targets,
     version,
     env,
+    @"wasi-sdk",
     reduce,
     zen,
     @"ast-check",
@@ -492,6 +494,16 @@ fn mainArgs(
                 self_exe_path,
             );
             return stdout_writer.interface.flush();
+        },
+        .@"wasi-sdk" => {
+            if (!build_options.have_llvm)
+                fatal("the wasi-sdk command requires a compiler built with LLVM extensions", .{});
+            return jitCmd(gpa, arena, io, cmd_args, environ_map, .{
+                .cmd_name = "wasi-sdk",
+                .root_src_path = "wasi-sdk.zig",
+                .prepend_zig_exe_path = true,
+                .release_mode = .safe,
+            });
         },
         .reduce => {
             return jitCmd(gpa, arena, io, cmd_args, environ_map, .{
@@ -3142,6 +3154,30 @@ fn buildOutputType(
                         },
                         .name_done = false,
                     } });
+                } else if (mem.eql(u8, arg, "-l")) {
+                    try create_module.cli_link_inputs.append(arena, .{ .name_query = .{
+                        .name = linker_args_it.nextOrFatal(),
+                        .query = .{
+                            .weak = false,
+                            .needed = false,
+                            .preferred_mode = lib_preferred_mode,
+                            .search_strategy = lib_search_strategy,
+                            .allow_so_scripts = allow_so_scripts,
+                        },
+                        .name_done = false,
+                    } });
+                } else if (mem.cutPrefix(u8, arg, "-l")) |name| {
+                    try create_module.cli_link_inputs.append(arena, .{ .name_query = .{
+                        .name = name,
+                        .query = .{
+                            .weak = false,
+                            .needed = false,
+                            .preferred_mode = lib_preferred_mode,
+                            .search_strategy = lib_search_strategy,
+                            .allow_so_scripts = allow_so_scripts,
+                        },
+                        .name_done = false,
+                    } });
                 } else if (mem.cutPrefix(u8, arg, "-weak-l")) |rest| {
                     try create_module.cli_link_inputs.append(arena, .{ .name_query = .{
                         .name = rest,
@@ -5703,6 +5739,7 @@ pub const ClangArgIterator = struct {
     const Args = struct {
         next_index: usize,
         argv: []const []const u8,
+        parent: ?*Args,
     };
 
     fn init(arena: Allocator, argv: []const []const u8) ClangArgIterator {
@@ -5730,9 +5767,7 @@ pub const ClangArgIterator = struct {
         var arg = self.argv[self.next_index];
         self.incrementArgIndex();
 
-        if (mem.startsWith(u8, arg, "@")) {
-            if (self.root_args != null) return error.NestedResponseFile;
-
+        while (mem.startsWith(u8, arg, "@")) {
             // This is a "compiler response file". We must parse the file and treat its
             // contents as command line parameters.
             const arena = self.arena;
@@ -5755,6 +5790,7 @@ pub const ClangArgIterator = struct {
                 args.* = .{
                     .next_index = self.next_index,
                     .argv = self.argv,
+                    .parent = self.root_args,
                 };
                 self.root_args = args;
             }
@@ -5879,9 +5915,10 @@ pub const ClangArgIterator = struct {
             if (self.root_args) |root_args| {
                 self.next_index = root_args.next_index;
                 self.argv = root_args.argv;
+                self.root_args = root_args.parent;
 
                 arena.destroy(root_args);
-                self.root_args = null;
+                self.resolveRespFileArgs();
             }
             if (self.next_index >= self.argv.len) {
                 self.has_next = false;

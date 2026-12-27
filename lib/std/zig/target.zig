@@ -415,6 +415,8 @@ pub fn isLibCLibName(target: *const std.Target, name: []const u8) bool {
                 return true;
             if (eqlIgnoreCase(ignore_case, name, "wasi-emulated-process-clocks"))
                 return true;
+            if (eqlIgnoreCase(ignore_case, name, "wasi-emulated-pthread"))
+                return true;
             if (eqlIgnoreCase(ignore_case, name, "wasi-emulated-signal"))
                 return true;
         }
@@ -428,6 +430,8 @@ pub fn isLibCLibName(target: *const std.Target, name: []const u8) bool {
         if (eqlIgnoreCase(ignore_case, name, "wasi-emulated-mman"))
             return true;
         if (eqlIgnoreCase(ignore_case, name, "wasi-emulated-process-clocks"))
+            return true;
+        if (eqlIgnoreCase(ignore_case, name, "wasi-emulated-pthread"))
             return true;
         if (eqlIgnoreCase(ignore_case, name, "wasi-emulated-signal"))
             return true;

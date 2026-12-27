@@ -54,6 +54,21 @@ On macOS, do not pass `-fno-llvm` for native programs: macOS refuses to load the
 
 C++ exceptions work on WASI when the target enables the `exception_handling` CPU feature, for example `-mcpu=generic+exception_handling` with `-fwasm-exceptions`. libc++, libc++abi, and libunwind are then built with exceptions, using the standard (exnref) encoding that Wasmtime runs. Without that feature, C++ exceptions do not work: pass `-cflags -fno-exceptions --` before C++ source files, or the link fails with an undefined `__cxa_allocate_exception` symbol.
 
+### Using wazig as a WASI SDK
+
+Projects that require `WASI_SDK_PATH`, including .NET's WASI workload, can use a generated layout:
+
+```sh
+wazig wasi-sdk /path/to/wazig-wasi-sdk
+export WASI_SDK_PATH=/path/to/wazig-wasi-sdk
+```
+
+The default `VERSION` is 34.0, whose C++ ABI wazig matches. Use `--sdk-version <version>` when a consumer pins another exact version; the command warns that the C++ ABI may not match but writes the requested version. Use `--target wasm32-wasip2` to build only one target when the other Preview versions are not needed.
+
+Run the command again after updating wazig. The launchers use the absolute path of the wazig executable that created them, and `ghr` installs each wazig version in a different directory.
+
+The layout supports C and C++ compilation, static archives, CMake, response files, and the Preview 1, Preview 2, and experimental Preview 3 targets. It does not provide the WASI SDK's standalone `wasm-component-ld` or LLVM utilities other than `llvm-ar` and `llvm-ranlib`. For the experimental .NET WASI 0.3 work, set `WasiLinkerPath` to `bin/wazig-linker` from the generated layout.
+
 ## `wazigb`
 
 `wazigb` uses only Zig's self-hosted backends. On Linux it is a static executable. It used to be called `wazigc`.
