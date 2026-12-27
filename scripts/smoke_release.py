@@ -389,6 +389,7 @@ class Smoke:
     def cc_wasi_target_names(self) -> None:
         (self.work / "target.c").write_text("int value;\n", encoding="utf-8")
         (self.work / "target.cpp").write_text("int value;\n", encoding="utf-8")
+        (self.work / "target-link.c").write_text("int main(void) { return 0; }\n", encoding="utf-8")
         (self.work / "target.rsp").write_text(
             "--target=wasm32-unknown-wasip2 -c target.c -o target-rsp.o\n",
             encoding="utf-8",
@@ -406,6 +407,8 @@ class Smoke:
             [*self.compiler, "cc", threads, "-c", "target.c"]
         )
         self.expect(error_output, "threads on WASI Preview 1 are not supported")
+        for target in ("wasm32-wasip1", "wasm32-wasip2", "wasm32-wasip3"):
+            self.run([*self.compiler, "cc", f"--target={target}", "target-link.c", "-lm", "-o", "target-link.wasm"])
 
     def wasi_sdk_layout(self, wasmtime: str | None) -> None:
         layout = self.work / "WASI SDK layout"
