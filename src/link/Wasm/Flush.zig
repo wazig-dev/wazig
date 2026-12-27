@@ -3018,7 +3018,9 @@ fn processRelocs(
             => {
                 const is_obj = wasm.base.isRelocatable();
                 const got: Wasm.GotGlobal = switch (tag) {
-                    .global_data_index_i32, .global_data_index_leb => .{ .data = pointee.data },
+                    .global_data_index_i32, .global_data_index_leb => .{
+                        .data = if (is_obj) pointee.data else pointee.data.chaseWeak(wasm),
+                    },
                     .global_data_import_index_i32, .global_data_import_index_leb => .{ .data_import = pointee.symbol_name },
                     else => unreachable,
                 };
@@ -3203,8 +3205,12 @@ fn applyRelocs(code: []u8, code_offset: u32, relocs: Wasm.ObjectRelocation.Itera
 
             .global_import_index_i32 => reloc_u32_global(sliced_code, .fromSymbolName(wasm, pointee.symbol_name)),
             .global_import_index_leb => reloc_leb_global(sliced_code, .fromSymbolName(wasm, pointee.symbol_name)),
-            .global_data_index_i32 => reloc_u32_global(sliced_code, gotGlobalIndex(wasm, .{ .data = pointee.data })),
-            .global_data_index_leb => reloc_leb_global(sliced_code, gotGlobalIndex(wasm, .{ .data = pointee.data })),
+            .global_data_index_i32 => reloc_u32_global(sliced_code, gotGlobalIndex(wasm, .{
+                .data = pointee.data.chaseWeak(wasm),
+            })),
+            .global_data_index_leb => reloc_leb_global(sliced_code, gotGlobalIndex(wasm, .{
+                .data = pointee.data.chaseWeak(wasm),
+            })),
             .global_data_import_index_i32 => reloc_u32_global(sliced_code, gotGlobalIndex(wasm, .{ .data_import = pointee.symbol_name })),
             .global_data_import_index_leb => reloc_leb_global(sliced_code, gotGlobalIndex(wasm, .{ .data_import = pointee.symbol_name })),
             .global_function_index_i32 => reloc_u32_global(sliced_code, gotGlobalIndex(wasm, .{

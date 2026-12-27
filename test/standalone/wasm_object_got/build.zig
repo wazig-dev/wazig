@@ -33,6 +33,9 @@ pub fn build(b: *std.Build) void {
     const weak_main = compileObject(b, b.path("weak_main.c"), "weak-main.o");
     const tls_got = compileObject(b, b.path("tls_got.s"), "tls-got.o");
     const tls_data = compileTlsObject(b, b.path("tls_data.c"), "tls-data.o");
+    const weak_data_first = compileObject(b, b.path("weak_data_first.c"), "weak-data-first.o");
+    const weak_data_second = compileObject(b, b.path("weak_data_second.c"), "weak-data-second.o");
+    const strong_data = compileObject(b, b.path("strong_data.c"), "strong-data.o");
 
     const compile_assembly = b.addSystemCommand(&.{
         b.graph.zig_exe,
@@ -76,6 +79,26 @@ pub fn build(b: *std.Build) void {
     const run_weak = b.addSystemCommand(&.{ "wasmtime", "run" });
     run_weak.addFileArg(weak);
     const tls_error = linkTlsGot(b, optimize, tls_got, tls_data);
+    const weak_first = linkSelfHostedWeakData(
+        b,
+        optimize,
+        b.path("zig_weak_first.zig"),
+        weak_data_first,
+        weak_data_second,
+        "weak-data-first.wasm",
+    );
+    const strong_override = linkSelfHostedWeakData(
+        b,
+        optimize,
+        b.path("zig_strong_override.zig"),
+        weak_data_first,
+        strong_data,
+        "strong-data-override.wasm",
+    );
+    const run_weak_first = b.addSystemCommand(&.{ "wasmtime", "run" });
+    run_weak_first.addFileArg(weak_first);
+    const run_strong_override = b.addSystemCommand(&.{ "wasmtime", "run" });
+    run_strong_override.addFileArg(strong_override);
 
     const run_step = b.step("run", "Run the GOT relocation test");
     run_step.dependOn(&run.step);
@@ -85,7 +108,34 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&run_missing_pic.step);
     run_step.dependOn(&run_weak.step);
     run_step.dependOn(&tls_error.step);
+    run_step.dependOn(&run_weak_first.step);
+    run_step.dependOn(&run_strong_override.step);
     b.default_step = run_step;
+}
+
+fn linkSelfHostedWeakData(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    root: std.Build.LazyPath,
+    first: std.Build.LazyPath,
+    second: std.Build.LazyPath,
+    name: []const u8,
+) std.Build.LazyPath {
+    const command = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build-exe",
+        "-target",
+        "wasm32-wasi",
+        "-O",
+        @tagName(optimize),
+        "-fno-llvm",
+        "-fno-lld",
+    });
+    command.addFileArg(root);
+    command.addFileArg(first);
+    command.addFileArg(second);
+    command.addArg("-lc");
+    return command.addPrefixedOutputFileArg("-femit-bin=", name);
 }
 
 fn compileTlsObject(b: *std.Build, source: std.Build.LazyPath, name: []const u8) std.Build.LazyPath {

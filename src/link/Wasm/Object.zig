@@ -1465,8 +1465,9 @@ pub fn parse(
                         continue;
                     }
                 }
-                if (gop.value_ptr.resolution == .unresolved or gop.value_ptr.flags.binding == .weak) {
-                    // Intentional: if they're both weak, take the last one.
+                if (gop.value_ptr.resolution == .unresolved or
+                    (gop.value_ptr.flags.binding == .weak and ptr.flags.binding != .weak))
+                {
                     gop.value_ptr.source_location = source_location;
                     gop.value_ptr.module_name = host_name;
                     gop.value_ptr.resolution = .fromObjectFunction(wasm, index);
@@ -1612,8 +1613,9 @@ pub fn parse(
             if (symbol.flags.binding == .local) continue; // No participation in symbol resolution.
             const gop = try wasm.object_data_imports.getOrPut(gpa, name);
             if (gop.found_existing) {
-                if (gop.value_ptr.resolution == .unresolved or gop.value_ptr.flags.binding == .weak) {
-                    // Intentional: if they're both weak, take the last one.
+                if (gop.value_ptr.resolution == .unresolved or
+                    (gop.value_ptr.flags.binding == .weak and ptr.flags.binding != .weak))
+                {
                     gop.value_ptr.source_location = source_location;
                     gop.value_ptr.resolution = .fromObjectDataIndex(wasm, index);
                     gop.value_ptr.flags = symbol.flags;

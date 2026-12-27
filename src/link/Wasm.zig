@@ -679,7 +679,7 @@ pub const OutputDataIndex = enum(u32) {
     }
 
     pub fn fromObjectData(wasm: *const Wasm, index: ObjectData.Index) OutputDataIndex {
-        return fromResolution(wasm, .fromObjectDataIndex(wasm, index)).?;
+        return fromResolution(wasm, .fromObjectDataIndex(wasm, index.chaseWeak(wasm))).?;
     }
 
     pub fn fromResolution(wasm: *const Wasm, resolution: ObjectDataImport.Resolution) ?OutputDataIndex {
@@ -2204,6 +2204,16 @@ pub const ObjectData = extern struct {
         pub fn ptr(i: Index, wasm: *const Wasm) *ObjectData {
             return &wasm.object_datas.items[@backingInt(i)];
         }
+
+        pub fn chaseWeak(i: Index, wasm: *const Wasm) Index {
+            const data = i.ptr(wasm);
+            if (data.flags.binding != .weak) return i;
+            const import = wasm.object_data_imports.getPtr(data.name).?;
+            return switch (import.resolution.unpack(wasm)) {
+                .object => |winner| winner,
+                else => i,
+            };
+        }
     };
 };
 
@@ -2798,7 +2808,7 @@ pub const DataLoc = struct {
     offset: u32,
 
     pub fn fromObjectDataIndex(wasm: *const Wasm, i: Wasm.ObjectData.Index) DataLoc {
-        const ptr = i.ptr(wasm);
+        const ptr = i.chaseWeak(wasm).ptr(wasm);
         return .{
             .segment = .fromObjectDataSegment(wasm, ptr.segment),
             .offset = ptr.offset,
@@ -4788,11 +4798,12 @@ pub fn markDataImport(
 }
 
 fn markData(wasm: *Wasm, i: ObjectData.Index) link.Error!void {
+    const resolved = i.chaseWeak(wasm);
     const gpa = wasm.base.comp.gpa;
-    const gop = try wasm.datas.getOrPut(gpa, .fromObjectDataIndex(wasm, i));
+    const gop = try wasm.datas.getOrPut(gpa, .fromObjectDataIndex(wasm, resolved));
     if (gop.found_existing) return;
 
-    try markDataSegment(wasm, i.ptr(wasm).segment);
+    try markDataSegment(wasm, resolved.ptr(wasm).segment);
 }
 
 fn markRelocations(wasm: *Wasm, relocs: ObjectRelocation.IterableSlice) link.Error!void {
@@ -4888,7 +4899,7 @@ fn markRelocations(wasm: *Wasm, relocs: ObjectRelocation.IterableSlice) link.Err
             .global_data_index_leb,
             .global_data_index_i32,
             => {
-                const data = pointee.data;
+                const data = pointee.data.chaseWeak(wasm);
                 try markData(wasm, data);
                 try markGotGlobal(wasm, .{ .data = data });
             },
