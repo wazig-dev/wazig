@@ -643,6 +643,37 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     }
 
     if (!is_obj) {
+        for (wasm.object_function_imports.keys(), wasm.object_function_imports.values(), 0..) |name, *import, i| {
+            if (!import.flags.alive or import.flags.binding != .weak) continue;
+            const has_export = wasm.function_exports.contains(name) or wasm.hidden_function_exports.contains(name);
+            const has_strong_import = if (f.function_imports.get(name)) |id|
+                id.flags(wasm).binding == .strong
+            else
+                false;
+            if (has_export or has_strong_import) {
+                if (import.resolution != .unresolved and import.resolution.unpack(wasm) == .weak_function) {
+                    import.resolution = .unresolved;
+                }
+                continue;
+            }
+            if (import.resolution == .unresolved) {
+                const import_index: Wasm.FunctionImport.Index = @fromBackingInt(@intCast(i));
+                try wasm.markFunctionImport(name, import, import_index);
+                if (import.resolution == .unresolved) {
+                    try wasm.resolveWeakFunctionStub(import);
+                    if (import.flags.exported) {
+                        try wasm.function_exports.put(
+                            gpa,
+                            name,
+                            Wasm.FunctionIndex.fromResolution(wasm, import.resolution).?,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if (!is_obj) {
         try wasm.exportSyntheticObjectGlobals(gpa, &f.missing_exports);
 
         if (wasm.shouldExportStackPointer()) {
@@ -3864,13 +3895,13 @@ fn dataAddressByName(wasm: *const Wasm, name: String) ?u64 {
     if (wasm.flush_buffer.data_exports.get(name)) |symbol| {
         return dataAddress(wasm, symbol.resolution);
     }
+    if (wasm.flush_buffer.data_imports.contains(name) or wasm.data_imports.contains(name)) return 0;
     if (wasm.object_data_imports.getPtr(name)) |import| {
         if (import.flags.binding == .weak) {
             if (dataAddressFromResolution(wasm, import.resolution)) |addr| return addr;
             return 0;
         }
     }
-    if (wasm.flush_buffer.data_imports.contains(name) or wasm.data_imports.contains(name)) return 0;
     return null;
 }
 

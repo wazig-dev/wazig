@@ -501,6 +501,10 @@ pub fn functionTableBase(wasm: *const Wasm) u32 {
 }
 
 pub fn isUndefinedWeakFunction(wasm: *const Wasm, name: String) bool {
+    if (wasm.flush_buffer.function_imports.get(name)) |id| {
+        if (id.flags(wasm).binding == .strong) return false;
+    }
+    if (wasm.function_exports.contains(name) or wasm.hidden_function_exports.contains(name)) return false;
     const import = wasm.object_function_imports.getPtr(name) orelse return false;
     if (import.flags.binding != .weak) return false;
     return switch (import.resolution.unpack(wasm)) {
@@ -3224,7 +3228,9 @@ pub const FunctionImportId = enum(u32) {
         return switch (unpack(id, wasm)) {
             .object_function_import => |i| {
                 const import = i.value(wasm);
-                return import.flags.binding == .weak;
+                if (import.flags.binding == .weak) return true;
+                const module_name = import.module_name.unwrap() orelse return false;
+                return module_name != wasm.preloaded_strings.env;
             },
             .zcu_import => |i| {
                 const zcu = wasm.base.comp.zcu.?;
@@ -4570,10 +4576,7 @@ pub fn markFunctionImport(
     if (import.resolution == .unresolved) {
         if (!is_obj) {
             if (import.flags.binding == .weak) {
-                const gop = try wasm.weak_functions.getOrPut(gpa, import.type);
-                const weak_index: WeakFunctionIndex = @fromBackingInt(@intCast(gop.index));
-                import.resolution = .pack(wasm, .{ .weak_function = weak_index });
-                try wasm.functions.put(gpa, import.resolution, {});
+                return;
             } else if (name == wasm.preloaded_strings.__wasm_init_memory) {
                 try wasm.resolveFunctionSynthetic(import, .__wasm_init_memory, &.{}, &.{});
             } else if (name == wasm.preloaded_strings.__wasm_apply_global_tls_relocs) {
@@ -4593,6 +4596,15 @@ pub fn markFunctionImport(
         .weak_function => try wasm.functions.put(gpa, import.resolution, {}),
         else => return,
     }
+}
+
+pub fn resolveWeakFunctionStub(wasm: *Wasm, import: *FunctionImport) link.Error!void {
+    assert(import.flags.binding == .weak);
+    const gpa = wasm.base.comp.gpa;
+    const gop = try wasm.weak_functions.getOrPut(gpa, import.type);
+    const weak_index: WeakFunctionIndex = @fromBackingInt(@intCast(gop.index));
+    import.resolution = .pack(wasm, .{ .weak_function = weak_index });
+    try wasm.functions.put(gpa, import.resolution, {});
 }
 
 /// Recursively mark alive everything referenced by the function.

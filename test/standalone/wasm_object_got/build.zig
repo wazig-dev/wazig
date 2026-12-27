@@ -40,6 +40,7 @@ pub fn build(b: *std.Build) void {
     const strong_data = compileObject(b, b.path("strong_data.c"), "strong-data.o");
     const weak_undefined_ref = compileObject(b, b.path("weak_undefined_ref.c"), "weak-undefined-ref.o");
     const strong_undefined_ref = compileObject(b, b.path("strong_undefined_ref.c"), "strong-undefined-ref.o");
+    const zig_weak_refs = compileObject(b, b.path("zig_weak_refs.c"), "zig-weak-refs.o");
 
     const compile_assembly = b.addSystemCommand(&.{
         b.graph.zig_exe,
@@ -133,6 +134,17 @@ pub fn build(b: *std.Build) void {
         "mixed-import.wasm",
     );
     const check_import = checkFunctionImport(b, imported);
+    const zig_weak_export = linkWeakZigExport(b, optimize, zig_weak_refs, false);
+    const zig_weak_export_incremental = linkWeakZigExport(b, optimize, zig_weak_refs, true);
+    const run_zig_weak_export = b.addSystemCommand(&.{ "wasmtime", "run" });
+    run_zig_weak_export.addFileArg(zig_weak_export);
+    const run_zig_weak_export_incremental = b.addSystemCommand(&.{ "wasmtime", "run" });
+    run_zig_weak_export_incremental.addFileArg(zig_weak_export_incremental);
+    const zig_strong_missing = linkStrongZigMissing(b, optimize, zig_weak_refs);
+    const zig_strong_import = linkStrongZigImport(b, optimize, zig_weak_refs);
+    const check_zig_strong_import = checkFunctionImport(b, zig_strong_import);
+    const zig_strong_function = linkStrongZigFunction(b, optimize, zig_weak_refs);
+    const check_zig_strong_function = checkFunctionImport(b, zig_strong_function);
 
     const run_step = b.step("run", "Run the GOT relocation test");
     run_step.dependOn(&run.step);
@@ -150,6 +162,8 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&run_weak_call_pic.step);
     run_step.dependOn(&run_weak_first.step);
     run_step.dependOn(&run_strong_override.step);
+    run_step.dependOn(&run_zig_weak_export.step);
+    run_step.dependOn(&run_zig_weak_export_incremental.step);
 
     // Only link by default, because running needs Wasmtime.
     const link_step = b.step("link", "Link the programs without running them");
@@ -159,7 +173,103 @@ pub fn build(b: *std.Build) void {
     link_step.dependOn(&weak_then_strong_error.step);
     link_step.dependOn(&strong_then_weak_error.step);
     link_step.dependOn(&check_import.step);
+    link_step.dependOn(&zig_strong_missing.step);
+    link_step.dependOn(&check_zig_strong_import.step);
+    link_step.dependOn(&check_zig_strong_function.step);
     b.default_step = link_step;
+}
+
+fn linkStrongZigFunction(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    object: std.Build.LazyPath,
+) std.Build.LazyPath {
+    const command = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build-exe",
+        "-target",
+        "wasm32-freestanding",
+        "-O",
+        @tagName(optimize),
+        "-fno-llvm",
+        "-fno-lld",
+        "-fno-entry",
+        "--export=use_missing",
+    });
+    command.addFileArg(b.path("zig_strong_function.zig"));
+    command.addFileArg(object);
+    return command.addPrefixedOutputFileArg("-femit-bin=", "zig-strong-function.wasm");
+}
+
+fn linkWeakZigExport(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    object: std.Build.LazyPath,
+    incremental: bool,
+) std.Build.LazyPath {
+    const command = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build-exe",
+        "-target",
+        "wasm32-wasi",
+        "-O",
+        @tagName(optimize),
+        "-fno-llvm",
+        "-fno-lld",
+    });
+    if (incremental) command.addArg("-fincremental");
+    command.addFileArg(b.path("zig_weak_export.zig"));
+    command.addFileArg(object);
+    command.addArg("-lc");
+    return command.addPrefixedOutputFileArg(
+        "-femit-bin=",
+        if (incremental) "zig-weak-export-incremental.wasm" else "zig-weak-export.wasm",
+    );
+}
+
+fn linkStrongZigMissing(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    object: std.Build.LazyPath,
+) *std.Build.Step.Run {
+    const command = strongZigMissingCommand(b, optimize, object);
+    _ = command.addPrefixedOutputFileArg("-femit-bin=", "zig-strong-missing.wasm");
+    command.expectExitCode(1);
+    command.expectStdErrMatch("undefined data: d_missing");
+    return command;
+}
+
+fn linkStrongZigImport(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    object: std.Build.LazyPath,
+) std.Build.LazyPath {
+    const command = strongZigMissingCommand(b, optimize, object);
+    command.addArg("--import-symbols");
+    return command.addPrefixedOutputFileArg("-femit-bin=", "zig-strong-import.wasm");
+}
+
+fn strongZigMissingCommand(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    object: std.Build.LazyPath,
+) *std.Build.Step.Run {
+    const command = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build-exe",
+        "-target",
+        "wasm32-freestanding",
+        "-O",
+        @tagName(optimize),
+        "-fno-llvm",
+        "-fno-lld",
+        "-fno-entry",
+        "--export=use_missing",
+        "--export=use_data_missing",
+    });
+    command.addFileArg(b.path("zig_strong_missing.zig"));
+    command.addFileArg(object);
+    return command;
 }
 
 fn linkMixedUndefined(
