@@ -161,7 +161,7 @@ pub fn build(b: *std.Build) void {
     const auto_feature_wasm = auto_feature.addOutputFileArg("auto-feature.wasm");
     const run_auto_feature = b.addSystemCommand(&.{ "wasmtime", "run" });
     run_auto_feature.addFileArg(auto_feature_wasm);
-    run_auto_feature.expectStdOutEqual("caught: boom\nrethrown: 42\n");
+    run_auto_feature.expectStdOutEqual("caught: boom\nrethrown: 42\nvariant: std::get: wrong alternative for variant\n");
     run_step.dependOn(&run_auto_feature.step);
 
     const explicitly_disabled = b.addSystemCommand(&.{
@@ -379,6 +379,6 @@ fn addRun(
         "p3=y,inherit-network=y,allow-ip-name-lookup=y",
     }) else b.addRunArtifact(exe);
     if (os_tag == .wasip3) run.addArtifactArg(exe);
-    run.expectStdOutEqual("caught: boom\nrethrown: 42\n");
+    run.expectStdOutEqual("caught: boom\nrethrown: 42\nvariant: std::get: wrong alternative for variant\n");
     run_step.dependOn(&run.step);
 }

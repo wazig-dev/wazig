@@ -238,9 +238,9 @@ private:
 template <class _Tp, class _Alloc>
 _LIBCPP_CONSTEXPR_SINCE_CXX20 __vector_layout<_Tp, _Alloc>::__vector_layout(__vector_layout&& __other)
     _NOEXCEPT_(is_nothrow_move_constructible<allocator_type>::value)
-    : __begin_(std::exchange(__other.__begin_, nullptr)),
-      __size_(std::exchange(__other.__size_, 0)),
-      __capacity_(std::exchange(__other.__capacity_, 0)),
+    : __begin_(std::__exchange(__other.__begin_, nullptr)),
+      __size_(std::__exchange(__other.__size_, 0)),
+      __capacity_(std::__exchange(__other.__capacity_, 0)),
       __alloc_(std::move(__other.__alloc_)) {}
 
 template <class _Tp, class _Alloc>
@@ -355,9 +355,9 @@ _LIBCPP_CONSTEXPR_SINCE_CXX20 bool __vector_layout<_Tp, _Alloc>::__invariants() 
 template <class _Tp, class _Alloc>
 _LIBCPP_CONSTEXPR_SINCE_CXX20 __vector_layout<_Tp, _Alloc>::__vector_layout(__vector_layout&& __other)
     _NOEXCEPT_(is_nothrow_move_constructible<allocator_type>::value)
-    : __begin_(std::exchange(__other.__begin_, nullptr)),
-      __end_(std::exchange(__other.__end_, nullptr)),
-      __capacity_(std::exchange(__other.__capacity_, nullptr)),
+    : __begin_(std::__exchange(__other.__begin_, nullptr)),
+      __end_(std::__exchange(__other.__end_, nullptr)),
+      __capacity_(std::__exchange(__other.__capacity_, nullptr)),
       __alloc_(std::move(__other.__alloc_)) {}
 
 template <class _Tp, class _Alloc>

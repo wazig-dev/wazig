@@ -12,4 +12,8 @@ namespace std {
 
 const char* bad_variant_access::what() const noexcept { return "bad_variant_access"; }
 
+#if defined(__wasi__)
+const char* __bad_variant_access_with_msg::what() const noexcept { return __msg_; }
+#endif
+
 } // namespace std

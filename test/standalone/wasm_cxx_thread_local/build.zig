@@ -2,15 +2,18 @@ const std = @import("std");
 
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
+    const link_step = b.step("link", "Link C++ thread-local destructor tests");
     const run_step = b.step("run", "Run C++ thread-local destructor tests");
-    b.default_step = run_step;
+    b.default_step = link_step;
 
     const single = addTest(b, "single", .wasip2, optimize, true, &.{"-fno-exceptions"});
+    link_step.dependOn(&single.step);
     const run_single = b.addRunArtifact(single);
     run_single.expectStdOutEqual("single tls dtor ok\n");
     run_step.dependOn(&run_single.step);
 
     const threaded = addTest(b, "threaded", .wasip3, optimize, false, &.{ "-DCOOP_THREADS", "-fno-exceptions" });
+    link_step.dependOn(&threaded.step);
     const run_threaded = b.addSystemCommand(&.{
         "wasmtime",
         "run",
