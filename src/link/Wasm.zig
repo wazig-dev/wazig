@@ -3114,7 +3114,7 @@ pub const ZcuImportIndex = enum(u32) {
             },
             .undefined = true,
             .exported = wasm.missing_exports.contains(name_string),
-            .explicit_name = index.symbolName(wasm) != name_string,
+            .explicit_name = wasm.base.isRelocatable() or index.symbolName(wasm) != name_string,
             .no_strip = false,
             .tls = wasm.base.comp.config.any_non_single_threaded and ext.is_threadlocal,
             .absolute = false,

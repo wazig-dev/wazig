@@ -3,6 +3,8 @@ const std = @import("std");
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, args[1], init.arena.allocator(), .unlimited);
+    const expected_module = if (args.len > 2) args[2] else "env";
+    const expected_name = if (args.len > 3) args[3] else "g_missing";
     if (bytes.len < 8 or !std.mem.eql(u8, bytes[0..4], &std.wasm.magic)) return error.InvalidWasm;
 
     var pos: usize = 8;
@@ -22,7 +24,9 @@ pub fn main(init: std.process.Init) !void {
             const name = try readName(bytes, &pos);
             const kind: std.wasm.ExternalKind = @fromBackingInt(@intCast(bytes[pos]));
             pos += 1;
-            if (kind == .function and std.mem.eql(u8, module, "env") and std.mem.eql(u8, name, "g_missing")) return;
+            if (kind == .function and
+                std.mem.eql(u8, module, expected_module) and
+                std.mem.eql(u8, name, expected_name)) return;
             try skipDescriptor(bytes, &pos, kind);
         }
         return error.MissingFunctionImport;

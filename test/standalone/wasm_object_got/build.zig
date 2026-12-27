@@ -86,6 +86,26 @@ pub fn build(b: *std.Build) void {
     const run_rdynamic_direct = invokeI32(b, rdynamic_direct, "go", &.{}, "77\n");
     const run_rdynamic_object = invokeI32(b, rdynamic_object, "go", &.{}, "77\n");
     const run_rdynamic_library = invokeI32(b, rdynamic_library, "go", &.{}, "77\n");
+    const self_hosted_import_object = compileSelfHostedImport(b, optimize, .object);
+    const self_hosted_import_direct = linkSelfHostedImport(b, optimize, self_hosted_import_object, false, false);
+    const self_hosted_import_relocatable = linkSelfHostedImport(b, optimize, self_hosted_import_object, true, false);
+    const self_hosted_import_lld = linkSelfHostedImport(b, optimize, self_hosted_import_object, false, true);
+    const self_hosted_import_library = compileSelfHostedImport(b, optimize, .library);
+    const self_hosted_import_archive = linkSelfHostedImport(b, optimize, self_hosted_import_library, false, false);
+    const check_self_hosted_import = checkFunctionImportNamed(b, self_hosted_import_direct, "env", "host_a");
+    const check_self_hosted_import_relocatable = checkFunctionImportNamed(
+        b,
+        self_hosted_import_relocatable,
+        "env",
+        "host_a",
+    );
+    const check_self_hosted_import_lld = checkFunctionImportNamed(b, self_hosted_import_lld, "env", "host_a");
+    const check_self_hosted_import_archive = checkFunctionImportNamed(
+        b,
+        self_hosted_import_archive,
+        "env",
+        "host_a",
+    );
 
     const compile_assembly = b.addSystemCommand(&.{
         b.graph.zig_exe,
@@ -267,6 +287,10 @@ pub fn build(b: *std.Build) void {
     link_step.dependOn(&check_rdynamic_direct.step);
     link_step.dependOn(&check_rdynamic_object.step);
     link_step.dependOn(&check_rdynamic_library.step);
+    link_step.dependOn(&check_self_hosted_import.step);
+    link_step.dependOn(&check_self_hosted_import_relocatable.step);
+    link_step.dependOn(&check_self_hosted_import_lld.step);
+    link_step.dependOn(&check_self_hosted_import_archive.step);
     b.default_step = link_step;
 }
 
@@ -339,6 +363,73 @@ fn linkDynamicStatExport(
     });
     command.addFileArg(object);
     return command.addPrefixedOutputFileArg("-femit-bin=", "stat-export.wasm");
+}
+
+const SelfHostedImportInput = enum {
+    object,
+    library,
+};
+
+fn compileSelfHostedImport(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    input_kind: SelfHostedImportInput,
+) std.Build.LazyPath {
+    const command = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        if (input_kind == .object) "build-obj" else "build-lib",
+        "-target",
+        "wasm32-freestanding",
+        b.fmt("-O{s}", .{@tagName(optimize)}),
+        "-fno-llvm",
+        "-fno-lld",
+    });
+    command.addFileArg(b.path("self_hosted_import.zig"));
+    return command.addPrefixedOutputFileArg(
+        "-femit-bin=",
+        if (input_kind == .object) "self-hosted-import.o" else "self-hosted-import.a",
+    );
+}
+
+fn linkSelfHostedImport(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    input: std.Build.LazyPath,
+    relocatable: bool,
+    use_lld: bool,
+) std.Build.LazyPath {
+    const final_input = if (relocatable) final_input: {
+        const command = b.addSystemCommand(&.{
+            b.graph.zig_exe,
+            "build-obj",
+            "-target",
+            "wasm32-freestanding",
+            b.fmt("-O{s}", .{@tagName(optimize)}),
+            "-fno-lld",
+        });
+        command.addFileArg(input);
+        break :final_input command.addPrefixedOutputFileArg("-femit-bin=", "self-hosted-import-relocatable.o");
+    } else input;
+    const command = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build-exe",
+        "-target",
+        "wasm32-freestanding",
+        b.fmt("-O{s}", .{@tagName(optimize)}),
+        if (use_lld) "-flld" else "-fno-lld",
+        "-fno-entry",
+        "-rdynamic",
+    });
+    command.addFileArg(final_input);
+    return command.addPrefixedOutputFileArg(
+        "-femit-bin=",
+        if (use_lld)
+            "self-hosted-import-lld.wasm"
+        else if (relocatable)
+            "self-hosted-import-relocatable.wasm"
+        else
+            "self-hosted-import.wasm",
+    );
 }
 
 const RdynamicInput = enum {
@@ -697,10 +788,20 @@ fn linkExplicitImport(
 }
 
 fn checkFunctionImport(b: *std.Build, output: std.Build.LazyPath) *std.Build.Step.Run {
+    return checkFunctionImportNamed(b, output, "env", "g_missing");
+}
+
+fn checkFunctionImportNamed(
+    b: *std.Build,
+    output: std.Build.LazyPath,
+    module: []const u8,
+    name: []const u8,
+) *std.Build.Step.Run {
     const command = b.addSystemCommand(&.{ b.graph.zig_exe, "run" });
     command.addFileArg(b.path("check_function_import.zig"));
     command.addArg("--");
     command.addFileArg(output);
+    command.addArgs(&.{ module, name });
     return command;
 }
 
