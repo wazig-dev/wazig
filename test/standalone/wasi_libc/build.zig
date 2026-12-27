@@ -114,6 +114,22 @@ fn addSetjmpTests(
     link_step: *std.Build.Step,
     run_step: *std.Build.Step,
 ) void {
+    const no_libc = b.addExecutable(.{
+        .name = "exception-feature-no-libc",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("exception_feature_no_libc.zig"),
+            .target = b.resolveTargetQuery(.{
+                .cpu_arch = .wasm32,
+                .os_tag = .wasip2,
+                .cpu_features_add = std.Target.wasm.featureSet(&.{.exception_handling}),
+            }),
+            .optimize = optimize,
+        }),
+    });
+    link_step.dependOn(&no_libc.step);
+    const run_no_libc = b.addRunArtifact(no_libc);
+    run_step.dependOn(&run_no_libc.step);
+
     for ([_]std.Target.Os.Tag{ .wasip2, .wasip3 }) |os_tag| {
         const exe = b.addExecutable(.{
             .name = b.fmt("setjmp-{t}", .{os_tag}),
@@ -131,13 +147,37 @@ fn addSetjmpTests(
             .flags = &.{ "-mllvm", "-wasm-enable-sjlj" },
         });
         exe.root_module.linkSystemLibrary("setjmp", .{});
+        exe.rdynamic = true;
         link_step.dependOn(&exe.step);
 
         const run = if (os_tag == .wasip2)
             b.addRunArtifact(exe)
         else
-            addRunPreview3(b, exe);
+            addRunPreview3(b, exe, null);
         run.expectStdOutEqual("ok\n");
         run_step.dependOn(&run.step);
     }
+
+    const workaround = b.addExecutable(.{
+        .name = "setjmp-external-tag",
+        .root_module = b.createModule(.{
+            .target = b.resolveTargetQuery(.{
+                .cpu_arch = .wasm32,
+                .os_tag = .wasip2,
+                .cpu_features_add = std.Target.wasm.featureSet(&.{.exception_handling}),
+            }),
+            .optimize = optimize,
+        }),
+    });
+    workaround.root_module.addCSourceFile(.{
+        .file = b.path("setjmp.c"),
+        .flags = &.{ "-mllvm", "-wasm-enable-sjlj" },
+    });
+    workaround.root_module.addCSourceFile(.{ .file = b.path("setjmp_tag.c") });
+    workaround.root_module.linkSystemLibrary("setjmp", .{});
+    link_step.dependOn(&workaround.step);
+
+    const run_workaround = b.addRunArtifact(workaround);
+    run_workaround.expectStdOutEqual("ok\n");
+    run_step.dependOn(&run_workaround.step);
 }

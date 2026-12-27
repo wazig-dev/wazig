@@ -82,7 +82,8 @@ __wasm_longjmp(void *env, int val)
         __builtin_wasm_throw(1, arg); /* 1 == C_LONGJMP */
 }
 
-__asm__(".globl __c_longjmp\n"
+__asm__(".weak __c_longjmp\n"
+        ".hidden __c_longjmp\n"
 #if defined(__wasm32__)
         ".tagtype __c_longjmp i32\n"
 #elif defined(__wasm64__)
