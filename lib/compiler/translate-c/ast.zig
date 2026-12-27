@@ -718,6 +718,8 @@ pub const Payload = struct {
             is_const: bool,
             is_volatile: bool,
             is_allowzero: bool,
+            /// Only set if it differs from the alignment of `elem_type`.
+            alignment: ?u32 = null,
         },
     };
 
@@ -1640,6 +1642,17 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
                 _ = try c.addToken(.r_bracket, "]");
                 break :blk res;
             };
+            const align_node: std.zig.Ast.Node.OptionalIndex = if (payload.alignment) |some| blk: {
+                _ = try c.addToken(.keyword_align, "align");
+                _ = try c.addToken(.l_paren, "(");
+                const align_expr = try c.addNode(.{
+                    .tag = .number_literal,
+                    .main_token = try c.addTokenFmt(.number_literal, "{d}", .{some}),
+                    .data = undefined,
+                });
+                _ = try c.addToken(.r_paren, ")");
+                break :blk align_expr.toOptional();
+            } else .none;
             if (payload.is_const) _ = try c.addToken(.keyword_const, "const");
             if (payload.is_volatile) _ = try c.addToken(.keyword_volatile, "volatile");
             if (payload.is_allowzero) _ = try c.addToken(.keyword_allowzero, "allowzero");
@@ -1650,7 +1663,7 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
                 .main_token = main_token,
                 .data = .{
                     .opt_node_and_node = .{
-                        .none, // Align node
+                        align_node,
                         elem_type,
                     },
                 },

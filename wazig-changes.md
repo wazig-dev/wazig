@@ -5,6 +5,13 @@ This document catalogs the compiler, linker, standard library, and C library (`l
 ## Unreleased
 
 - **C++ without exceptions on WASI:** direct wazig commands compile C++ with exceptions disabled when libc++ has no exception handling, so standard library programs link at every optimization level. Code containing `throw` or `try` now needs `-fexceptions` for the earlier compile-only behavior or `-fwasm-exceptions` for working exceptions. The generated WASI SDK layout keeps the WASI SDK default.
+- **`translate-c`:** updated to version 2.0.2 with fixes from [wazig-dev/translate-c](https://github.com/wazig-dev/translate-c) and [wazig-dev/arocc](https://github.com/wazig-dev/arocc):
+  - `wchar.h`, `wctype.h`, and the socket headers translate for WASI, and so does CPython's `Python.h`.
+  - Structs with alignment from a typedef, or with both `packed` and `aligned`, had the wrong size without a warning. Now they have the same layout as in C.
+  - Code that reads an array member through a pointer to `const` compiles.
+  - Functions that use `__builtin_rotateleft32`, `__builtin_clzll`, `__builtin_memmove`, `__builtin_prefetch`, or similar builtins are translated.
+  - Valid code that reads `_Atomic` pointers is no longer rejected.
+  - Aro's headers come before all other system headers.
 - **WebAssembly exception flags:** C files compile normally when their module enables `exception_handling` but the file does not use exceptions. In `zig cc` and `zig c++`, `-fwasm-exceptions`, `-mllvm -wasm-enable-eh`, and `-mllvm -wasm-enable-sjlj` enable that target feature automatically.
 - **Waiting for descriptors and waitables together on Preview 3:** `__wasip3_poll_waitables` from `<wasi/poll-waitables.h>` is like `poll`, but also waits for component model waitables, such as an async call in progress.
 - **C++ exceptions on WASI:** with the `exception_handling` CPU feature (for example `-mcpu=generic+exception_handling -fwasm-exceptions`), C++ programs for `wasm32-wasip2` and `wasm32-wasip3` can throw and catch exceptions. libc++ and libc++abi are built with exceptions, libunwind provides the Wasm landing pad and the `__cpp_exception` tag, and C and C++ code uses the standard (exnref) encoding by default; pass `-mllvm -wasm-use-legacy-eh=true` for the legacy one.

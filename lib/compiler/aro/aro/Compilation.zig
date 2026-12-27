@@ -1380,6 +1380,8 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
     // int widths
     try w.print("#define __BITINT_MAXWIDTH__ {d}\n", .{bit_int_max_bits});
 
+    try w.print("#define __BIGGEST_ALIGNMENT__ {d}\n", .{target.biggestAlignment()});
+
     // sizeof types
     try comp.generateSizeofType(w, "__SIZEOF_FLOAT__", .float);
     try comp.generateSizeofType(w, "__SIZEOF_DOUBLE__", .double);
