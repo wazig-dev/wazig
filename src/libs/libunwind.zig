@@ -29,6 +29,7 @@ pub fn buildStaticLib(comp: *Compilation, prog_node: std.Progress.Node) BuildErr
     const io = comp.io;
     const output_mode = .Lib;
     const target = &comp.root_mod.resolved_target.result;
+    const is_wasm = target.cpu.arch.isWasm();
     const unwind_tables: std.lang.UnwindTables =
         if (target.cpu.arch == .x86 and target.os.tag == .windows) .none else .async;
     const config = Compilation.Config.resolve(.{
@@ -41,7 +42,9 @@ pub fn buildStaticLib(comp: *Compilation, prog_node: std.Progress.Node) BuildErr
         .root_strip = comp.compilerRtStrip(),
         .link_libc = true,
         .any_unwind_tables = unwind_tables != .none,
-        .lto = comp.config.lto,
+        // LLVM bitcode exposes libunwind's module-assembly exception tag as a
+        // function symbol, which conflicts with the tag produced by LTO.
+        .lto = if (is_wasm) .none else comp.config.lto,
     }) catch |err| {
         comp.lockAndSetMiscFailure(
             .libunwind,
@@ -86,7 +89,6 @@ pub fn buildStaticLib(comp: *Compilation, prog_node: std.Progress.Node) BuildErr
     };
 
     const root_name = "unwind";
-    const is_wasm = target.cpu.arch.isWasm();
     // Wasm only needs the landing pad support used by Wasm exception handling.
     const src_list: []const []const u8 = if (is_wasm) &wasm_unwind_src_list else &unwind_src_list;
     var c_source_files_buf: [unwind_src_list.len]Compilation.CSourceFile = undefined;

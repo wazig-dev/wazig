@@ -96,7 +96,7 @@ fn addRunPreview3(
         "wasmtime",
         "run",
         "-W",
-        "component-model-async=y,component-model-async-stackful=y,component-model-more-async-builtins=y",
+        "component-model-async=y,component-model-more-async-builtins=y",
         "-S",
         "p3=y,inherit-network=y,allow-ip-name-lookup=y",
     });
@@ -131,9 +131,14 @@ fn addSetjmpTests(
     run_step.dependOn(&run_no_libc.step);
 
     for ([_]std.Target.Os.Tag{ .wasip2, .wasip3 }) |os_tag| {
-        for ([_]bool{ true, false }) |use_lld| {
+        for ([_]struct { name: []const u8, use_lld: bool, lto: std.zig.LtoMode }{
+            .{ .name = "lld", .use_lld = true, .lto = .none },
+            .{ .name = "no-lld", .use_lld = false, .lto = .none },
+            .{ .name = "full-lto", .use_lld = true, .lto = .full },
+            .{ .name = "thin-lto", .use_lld = true, .lto = .thin },
+        }) |variant| {
             const exe = b.addExecutable(.{
-                .name = b.fmt("setjmp-{t}-{s}", .{ os_tag, if (use_lld) "lld" else "no-lld" }),
+                .name = b.fmt("setjmp-{t}-{s}", .{ os_tag, variant.name }),
                 .root_module = b.createModule(.{
                     .target = b.resolveTargetQuery(.{
                         .cpu_arch = .wasm32,
@@ -142,8 +147,9 @@ fn addSetjmpTests(
                     }),
                     .optimize = optimize,
                 }),
-                .use_lld = use_lld,
+                .use_lld = variant.use_lld,
             });
+            exe.lto = variant.lto;
             exe.root_module.addCSourceFile(.{
                 .file = b.path("setjmp.c"),
                 .flags = &.{ "-mllvm", "-wasm-enable-sjlj" },

@@ -1,5 +1,7 @@
 const std = @import("std");
 
+const main_output = "caught: boom\nrethrown: 42\nvariant: std::get: wrong alternative for variant\n";
+
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
@@ -75,17 +77,17 @@ pub fn build(b: *std.Build) void {
             .os_tag = os_tag,
             .cpu_features_add = std.Target.wasm.featureSet(&.{.exception_handling}),
         });
-        for ([_]std.zig.LtoMode{.none}) |lto| {
+        for ([_]std.zig.LtoMode{ .none, .full, .thin }) |lto| {
             const exe = addExecutable(b, target, optimize, b.fmt("eh-{t}-{t}", .{ os_tag, lto }));
             exe.lto = lto;
             link_step.dependOn(&exe.step);
-            addRun(b, run_step, exe, os_tag);
+            addRun(b, run_step, exe, os_tag, main_output);
         }
 
         const no_lld = addExecutable(b, target, optimize, b.fmt("eh-{t}-no-lld", .{os_tag}));
         no_lld.use_lld = false;
         link_step.dependOn(&no_lld.step);
-        addRun(b, run_step, no_lld, os_tag);
+        addRun(b, run_step, no_lld, os_tag, main_output);
 
         const archive = b.addLibrary(.{
             .linkage = .static,
@@ -104,7 +106,71 @@ pub fn build(b: *std.Build) void {
         archive_exe.root_module.export_symbol_names = &.{"__cpp_exception"};
         archive_exe.root_module.linkLibrary(archive);
         link_step.dependOn(&archive_exe.step);
-        addRun(b, run_step, archive_exe, os_tag);
+        addRun(b, run_step, archive_exe, os_tag, main_output);
+
+        const bitcode = b.addObject(.{
+            .name = b.fmt("eh-bitcode-{t}", .{os_tag}),
+            .root_module = createModule(b, target, optimize),
+        });
+        bitcode.lto = .full;
+        bitcode.root_module.addCSourceFile(.{
+            .file = b.path("bitcode_throw.cpp"),
+            .flags = &.{"-fwasm-exceptions"},
+        });
+
+        const bitcode_exe = b.addExecutable(.{
+            .name = b.fmt("eh-bitcode-link-{t}", .{os_tag}),
+            .root_module = createModule(b, target, optimize),
+        });
+        bitcode_exe.root_module.addCSourceFile(.{
+            .file = b.path("bitcode_main.cpp"),
+            .flags = &.{"-fwasm-exceptions"},
+        });
+        bitcode_exe.root_module.addObject(bitcode);
+        link_step.dependOn(&bitcode_exe.step);
+        addRun(
+            b,
+            run_step,
+            bitcode_exe,
+            os_tag,
+            "destroyed bitcode guard\ncaught bitcode: 42\n",
+        );
+    }
+
+    for ([_]std.Target.Cpu.Arch{ .wasm32, .wasm64 }) |cpu_arch| {
+        const target = b.resolveTargetQuery(.{
+            .cpu_arch = cpu_arch,
+            .os_tag = .wasip3,
+            .cpu_features_add = std.Target.wasm.featureSet(&.{.exception_handling}),
+        });
+
+        const threads = addThreadedExecutable(b, target, optimize, b.fmt("eh-threads-{t}", .{cpu_arch}), "threads.cpp");
+        link_step.dependOn(&threads.step);
+        addThreadedRun(b, run_step, threads, cpu_arch, null);
+
+        const terminate = addThreadedExecutable(b, target, optimize, b.fmt("eh-thread-terminate-{t}", .{cpu_arch}), "thread_terminate.cpp");
+        link_step.dependOn(&terminate.step);
+        addThreadedRun(b, run_step, terminate, cpu_arch, "terminated: boom\n");
+
+        const setjmp_threads = b.addExecutable(.{
+            .name = b.fmt("setjmp-threads-{t}", .{cpu_arch}),
+            .root_module = b.createModule(.{
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .single_threaded = false,
+            }),
+            .use_llvm = true,
+            .use_lld = false,
+        });
+        setjmp_threads.root_module.addCSourceFile(.{
+            .file = b.path("thread_setjmp.c"),
+            .flags = &.{ "-mllvm", "-wasm-enable-sjlj" },
+        });
+        setjmp_threads.root_module.linkSystemLibrary("setjmp", .{});
+        setjmp_threads.rdynamic = true;
+        link_step.dependOn(&setjmp_threads.step);
+        addThreadedRun(b, run_step, setjmp_threads, cpu_arch, null);
     }
 
     const auto_feature = b.addSystemCommand(&.{
@@ -125,7 +191,7 @@ pub fn build(b: *std.Build) void {
     const auto_feature_wasm = auto_feature.addOutputFileArg("auto-feature.wasm");
     const run_auto_feature = b.addSystemCommand(&.{ "wasmtime", "run" });
     run_auto_feature.addFileArg(auto_feature_wasm);
-    run_auto_feature.expectStdOutEqual("caught: boom\nrethrown: 42\n");
+    run_auto_feature.expectStdOutEqual(main_output);
     run_step.dependOn(&run_auto_feature.step);
 
     const explicitly_disabled = b.addSystemCommand(&.{
@@ -215,6 +281,28 @@ pub fn build(b: *std.Build) void {
     expectAssemblyMatch(b, run_step, legacy_asm, "try_table", false);
     expectAssemblyMatch(b, run_step, legacy_asm, "^[[:space:]]+try([[:space:]]|$)", true);
 
+    const legacy_link = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "c++",
+        "-target",
+        "wasm32-wasip2",
+        "-mcpu=generic+exception_handling",
+        "-fwasm-exceptions",
+        "-flto",
+        "-mllvm",
+        "-wasm-use-legacy-eh=TRUE",
+    });
+    legacy_link.addFileArg(b.path("main.cpp"));
+    legacy_link.addFileArg(b.path("archive_exceptions.cpp"));
+    legacy_link.addArg("-o");
+    const legacy_wasm = legacy_link.addOutputFileArg("legacy.wasm");
+    const legacy_encoding = b.addSystemCommand(&.{ "wasmtime", "compile", "-o" });
+    _ = legacy_encoding.addOutputFileArg("legacy.cwasm");
+    legacy_encoding.addFileArg(legacy_wasm);
+    legacy_encoding.expectExitCode(1);
+    legacy_encoding.expectStdErrMatch("legacy_exceptions feature required for try instruction");
+    run_step.dependOn(&legacy_encoding.step);
+
     const response_file = b.addSystemCommand(&.{
         b.graph.zig_exe,
         "build-obj",
@@ -229,6 +317,106 @@ pub fn build(b: *std.Build) void {
     response_file.addFileArg(b.path("sjlj.c"));
     _ = response_file.addPrefixedOutputFileArg("-femit-bin=", "response-file.o");
     run_step.dependOn(&response_file.step);
+
+    const ordinary_target = b.resolveTargetQuery(.{
+        .cpu_arch = .wasm32,
+        .os_tag = .wasip2,
+    });
+    const ordinary_bitcode = b.addObject(.{
+        .name = "ordinary-exceptions",
+        .root_module = b.createModule(.{
+            .target = ordinary_target,
+            .optimize = optimize,
+        }),
+    });
+    ordinary_bitcode.lto = .full;
+    ordinary_bitcode.root_module.addCSourceFile(.{ .file = b.path("ordinary_exceptions.cpp") });
+
+    const ordinary_object = b.addObject(.{
+        .name = "ordinary-exceptions-object",
+        .root_module = b.createModule(.{
+            .target = ordinary_target,
+            .optimize = optimize,
+        }),
+    });
+    ordinary_object.root_module.addCSourceFile(.{ .file = b.path("ordinary_exceptions.cpp") });
+    const compatible = b.addExecutable(.{
+        .name = "ordinary-exceptions-with-wasm-eh-object",
+        .root_module = b.createModule(.{
+            .target = target_with_exceptions,
+            .optimize = optimize,
+            .link_libc = true,
+            .link_libcpp = true,
+        }),
+    });
+    compatible.root_module.addObject(ordinary_object);
+    // Without a user of the binary, `build` does not link it.
+    compatible.getEmittedBin().addStepDependencies(link_step);
+    compatible.getEmittedBin().addStepDependencies(run_step);
+
+    const incompatible = b.addExecutable(.{
+        .name = "ordinary-exceptions-with-wasm-eh",
+        .root_module = b.createModule(.{
+            .target = target_with_exceptions,
+            .optimize = optimize,
+            .link_libc = true,
+            .link_libcpp = true,
+        }),
+    });
+    incompatible.root_module.addObject(ordinary_bitcode);
+    incompatible.expect_errors = .{
+        .contains = "uses ordinary C++ exceptions; compile it with -fwasm-exceptions or -fno-exceptions when targeting WebAssembly exception handling",
+    };
+    incompatible.getEmittedBin().addStepDependencies(link_step);
+    incompatible.getEmittedBin().addStepDependencies(run_step);
+
+    const incompatible_cxx = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "c++",
+        "-target",
+        "wasm32-wasip2",
+        "-mcpu=generic+exception_handling",
+        "-flto",
+    });
+    incompatible_cxx.addFileArg(ordinary_bitcode.getEmittedBin());
+    incompatible_cxx.addArg("-o");
+    _ = incompatible_cxx.addOutputFileArg("ordinary-exceptions.wasm");
+    incompatible_cxx.expectExitCode(1);
+    incompatible_cxx.expectStdErrMatch("uses ordinary C++ exceptions");
+    run_step.dependOn(&incompatible_cxx.step);
+
+    const ordinary_archive = b.addLibrary(.{
+        .name = "ordinary-exceptions-archive",
+        .linkage = .static,
+        .root_module = b.createModule(.{
+            .target = ordinary_target,
+            .optimize = optimize,
+        }),
+    });
+    ordinary_archive.lto = .full;
+    ordinary_archive.root_module.addCSourceFile(.{ .file = b.path("ordinary_archive.cpp") });
+
+    const unused_archive = addExecutable(b, target_with_exceptions, optimize, "unused-ordinary-exceptions-archive");
+    unused_archive.root_module.linkLibrary(ordinary_archive);
+    link_step.dependOn(&unused_archive.step);
+    addRun(b, run_step, unused_archive, .wasip2, main_output);
+
+    const incompatible_archive = b.addExecutable(.{
+        .name = "ordinary-exceptions-archive-with-wasm-eh",
+        .root_module = b.createModule(.{
+            .target = target_with_exceptions,
+            .optimize = optimize,
+            .link_libc = true,
+            .link_libcpp = true,
+        }),
+    });
+    incompatible_archive.root_module.addCSourceFile(.{ .file = b.path("ordinary_archive_main.cpp") });
+    incompatible_archive.root_module.linkLibrary(ordinary_archive);
+    incompatible_archive.expect_errors = .{
+        .contains = "uses ordinary C++ exceptions; compile it with -fwasm-exceptions or -fno-exceptions when targeting WebAssembly exception handling",
+    };
+    incompatible_archive.getEmittedBin().addStepDependencies(link_step);
+    incompatible_archive.getEmittedBin().addStepDependencies(run_step);
 }
 
 fn compileToAssembly(
@@ -288,21 +476,62 @@ fn createModule(
     });
 }
 
+fn addThreadedExecutable(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    name: []const u8,
+    source: []const u8,
+) *std.Build.Step.Compile {
+    const exe = b.addExecutable(.{
+        .name = name,
+        .root_module = b.createModule(.{
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .link_libcpp = true,
+            .single_threaded = false,
+        }),
+        .use_llvm = true,
+        .use_lld = false,
+    });
+    exe.root_module.addCSourceFile(.{ .file = b.path(source), .flags = &.{"-fwasm-exceptions"} });
+    return exe;
+}
+
+fn addThreadedRun(
+    b: *std.Build,
+    run_step: *std.Build.Step,
+    exe: *std.Build.Step.Compile,
+    cpu_arch: std.Target.Cpu.Arch,
+    expected_stdout: ?[]const u8,
+) void {
+    const features = if (cpu_arch == .wasm64)
+        "component-model-memory64=y,component-model-async=y,component-model-more-async-builtins=y,component-model-threading=y"
+    else
+        "component-model-async=y,component-model-more-async-builtins=y,component-model-threading=y";
+    const run = b.addSystemCommand(&.{ "wasmtime", "run", "-W", features, "-S", "p3=y" });
+    run.addArtifactArg(exe);
+    if (expected_stdout) |stdout| run.expectStdOutEqual(stdout);
+    run_step.dependOn(&run.step);
+}
+
 fn addRun(
     b: *std.Build,
     run_step: *std.Build.Step,
     exe: *std.Build.Step.Compile,
     os_tag: std.Target.Os.Tag,
+    expected_stdout: []const u8,
 ) void {
     const run = if (os_tag == .wasip3) b.addSystemCommand(&.{
         "wasmtime",
         "run",
         "-W",
-        "component-model-async=y,component-model-async-stackful=y,component-model-more-async-builtins=y",
+        "component-model-async=y,component-model-more-async-builtins=y",
         "-S",
         "p3=y,inherit-network=y,allow-ip-name-lookup=y",
     }) else b.addRunArtifact(exe);
     if (os_tag == .wasip3) run.addArtifactArg(exe);
-    run.expectStdOutEqual("caught: boom\nrethrown: 42\n");
+    run.expectStdOutEqual(expected_stdout);
     run_step.dependOn(&run.step);
 }

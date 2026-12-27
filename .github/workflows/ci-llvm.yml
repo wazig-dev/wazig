@@ -19,6 +19,7 @@ on:
       - test/behavior/**
       - test/standalone/wasi_libc/**
       - test/standalone/wasm_cxx_exceptions/**
+      - test/standalone/wasm_cxx_thread_local/**
       - test/standalone/wasm_cxx_weak/**
       - test/standalone/wasm_linker_tags/**
       - test/standalone/wasm_memory_limits/**
@@ -78,7 +79,11 @@ jobs:
       - name: Run the standalone WASI tests
         run: |
           zig="$RUNNER_TEMP/stage3/bin/zig"
-          for test_dir in test/standalone/wasi_libc test/standalone/wasm_cxx_exceptions test/standalone/wasm_cxx_weak test/standalone/wasm_linker_tags test/standalone/wasm_memory_limits test/standalone/wasm_object_got test/standalone/wasm_optimizer_large_locals test/standalone/wasm_table_base; do
+          for name in \
+            wasi_libc wasm_cxx_exceptions wasm_cxx_thread_local wasm_cxx_weak wasm_linker_tags \
+            wasm_memory_limits wasm_object_got wasm_optimizer_large_locals wasm_table_base
+          do
+            test_dir="test/standalone/$name"
             for mode in Debug ReleaseFast; do
               echo "$test_dir $mode"
               (
@@ -113,7 +118,7 @@ jobs:
           for target in wasm32-wasi wasm64-wasip3; do
             runner=(--test-cmd wasmtime)
             if [ "$target" = wasm64-wasip3 ]; then
-              runner+=(--test-cmd=-W --test-cmd=component-model-memory64=y,component-model-async=y,component-model-async-stackful=y,component-model-more-async-builtins=y --test-cmd=-S --test-cmd=p3=y)
+              runner+=(--test-cmd=-W --test-cmd=component-model-memory64=y,component-model-async=y,component-model-more-async-builtins=y --test-cmd=-S --test-cmd=p3=y)
             fi
             for mode in Debug ReleaseFast; do
               flags=(--zig-lib-dir lib -fno-llvm -target "$target" "-O$mode")

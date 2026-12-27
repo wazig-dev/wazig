@@ -48,6 +48,9 @@
         .wasm_table_base = .{
             .path = "wasm_table_base",
         },
+        .wasm_cxx_thread_local = .{
+            .path = "wasm_cxx_thread_local",
+        },
         .global_linkage = .{
             .path = "global_linkage",
         },

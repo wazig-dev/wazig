@@ -1662,6 +1662,111 @@ fn getLDMOption(target: *const std.Target) ?[]const u8 {
         else => null,
     };
 }
+
+fn inputUsesOrdinaryCxxBitcode(comp: *Compilation, path: Cache.Path) Allocator.Error!bool {
+    const bytes = path.root_dir.handle.readFileAlloc(
+        comp.io,
+        path.sub_path,
+        comp.gpa,
+        .unlimited,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    defer comp.gpa.free(bytes);
+
+    const raw_bitcode_magic = "\x42\x43\xc0\xde";
+    const wrapper_bitcode_magic = "\xde\xc0\x17\x0b";
+    const ordinary_personality = "__gxx_personality_v0";
+
+    if (mem.startsWith(u8, bytes, raw_bitcode_magic) or
+        mem.startsWith(u8, bytes, wrapper_bitcode_magic))
+    {
+        return mem.indexOf(u8, bytes, ordinary_personality) != null;
+    }
+
+    if (!mem.startsWith(u8, bytes, std.elf.ARMAG)) return false;
+
+    var offset: usize = std.elf.ARMAG.len;
+    while (offset + @sizeOf(std.elf.ar_hdr) <= bytes.len) {
+        const header: *align(1) const std.elf.ar_hdr = @ptrCast(
+            bytes[offset..][0..@sizeOf(std.elf.ar_hdr)],
+        );
+        if (!mem.eql(u8, &header.ar_fmag, std.elf.ARFMAG)) return false;
+
+        const member_start = offset + @sizeOf(std.elf.ar_hdr);
+        const member_size = header.size() catch return false;
+        const member_end = std.math.add(usize, member_start, member_size) catch return false;
+        if (member_end > bytes.len) return false;
+        var member = bytes[member_start..member_end];
+
+        const name = mem.trimEnd(u8, &header.ar_name, " ");
+        if (mem.cutPrefix(u8, name, "#1/")) |name_len_str| {
+            const name_len = std.fmt.parseInt(usize, name_len_str, 10) catch return false;
+            if (name_len > member.len) return false;
+            member = member[name_len..];
+        }
+
+        if (!header.isSymtab() and
+            !header.isSymtab64() and
+            !header.isStrtab() and
+            !header.isSymdef() and
+            !header.isSymdefSorted() and
+            (mem.startsWith(u8, member, raw_bitcode_magic) or
+                mem.startsWith(u8, member, wrapper_bitcode_magic)) and
+            mem.indexOf(u8, member, ordinary_personality) != null)
+        {
+            return true;
+        }
+
+        offset = mem.alignForward(usize, member_end, 2);
+    }
+    return false;
+}
+
+fn findOrdinaryCxxBitcodeInput(comp: *Compilation, arena: Allocator) !?[]const u8 {
+    for (comp.link_inputs) |link_input| switch (link_input) {
+        .object, .archive => |obj| if (try inputUsesOrdinaryCxxBitcode(comp, obj.path))
+            return try obj.path.toString(arena),
+        else => {},
+    };
+    for (comp.c_objects.items) |c_object| {
+        if (try inputUsesOrdinaryCxxBitcode(comp, c_object.status.success.object_path))
+            return c_object.src.src_path;
+    }
+    return null;
+}
+
+/// A possible reason for a crash of `wasm-ld`, which gives none itself.
+fn ordinaryCxxBitcodeNote(comp: *Compilation, arena: Allocator) !?[]const u8 {
+    const input = try findOrdinaryCxxBitcodeInput(comp, arena) orelse return null;
+    return try arena.print(
+        "\nnote: this can happen because LLVM bitcode in '{s}' uses ordinary C++ exceptions; compile it with -fwasm-exceptions or -fno-exceptions when targeting WebAssembly exception handling",
+        .{input},
+    );
+}
+
+fn wasmUseLegacyEh(comp: *const Compilation) bool {
+    var use_legacy: ?bool = null;
+    updateWasmUseLegacyEh(&use_legacy, comp.global_cc_argv);
+    updateWasmUseLegacyEh(&use_legacy, comp.root_mod.cc_argv);
+    for (comp.c_source_files) |src| updateWasmUseLegacyEh(&use_legacy, src.extra_flags);
+    return use_legacy orelse false;
+}
+
+fn updateWasmUseLegacyEh(use_legacy: *?bool, argv: []const []const u8) void {
+    for (argv) |arg| {
+        // The option is an argument of `-mllvm`, also when `-Xclang` passes both on.
+        const option = mem.cutPrefix(u8, arg, "-mllvm=") orelse arg;
+        const suffix = mem.cutPrefix(u8, option, "-wasm-use-legacy-eh") orelse continue;
+        if (suffix.len == 0 or std.ascii.eqlIgnoreCase(suffix, "=true") or mem.eql(u8, suffix, "=1")) {
+            use_legacy.* = true;
+        } else if (std.ascii.eqlIgnoreCase(suffix, "=false") or mem.eql(u8, suffix, "=0")) {
+            use_legacy.* = false;
+        }
+    }
+}
+
 fn wasmLink(lld: *Lld, arena: Allocator) !void {
     const comp = lld.base.comp;
     const diags = &comp.link_diags;
@@ -1688,6 +1793,8 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
     const zcu_obj_path: ?Cache.Path = if (comp.zcu) |zcu| p: {
         break :p try comp.resolveEmitPathFlush(arena, .temp, zcu.llvm_object.?.out_bin_basename);
     } else null;
+
+    const wasm_exception_handling = target.cpu.has(.wasm, .exception_handling);
 
     const is_obj = comp.config.output_mode == .Obj;
     const compiler_rt_path: ?Cache.Path = blk: {
@@ -1759,6 +1866,21 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
         try addCommonArgs(&argv, false);
 
         try argv.append("--error-limit=0");
+
+        if (wasm_exception_handling) {
+            // LTO codegen does not inherit Clang's exception settings from bitcode.
+            // Enable SjLj too because the linker cannot tell which inputs use setjmp.
+            try argv.appendSlice(&.{
+                "-mllvm",
+                "-exception-model=wasm",
+                "-mllvm",
+                "-wasm-enable-eh",
+                "-mllvm",
+                "-wasm-enable-sjlj",
+                "-mllvm",
+                try arena.print("-wasm-use-legacy-eh={}", .{wasmUseLegacyEh(comp)}),
+            });
+        }
 
         if (comp.config.lto != .none) {
             if (wasi_setjmp_lib != null) {
@@ -1985,7 +2107,9 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
             try argv.append(try p.toStringZ(arena));
         }
 
-        try spawnLld(comp, arena, argv.items);
+        try spawnLldExtra(comp, arena, argv.items, .{
+            .diagnose_wasm_cxx_bitcode = wasm_exception_handling,
+        });
 
         if (target.os.tag == .wasip2 or target.os.tag == .wasip3) {
             const core_wasm_bytes = Io.Dir.cwd().readFileAlloc(io, full_out_path, gpa, .unlimited) catch |err|
@@ -2000,13 +2124,19 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
             defer if (custom_adapter_bytes) |b| gpa.free(b);
 
             var missing_export: []const u8 = undefined;
+            var component_error: []const u8 = undefined;
             component_options.custom_adapter_bytes = custom_adapter_bytes;
             component_options.missing_export = &missing_export;
+            component_options.component_error = &component_error;
             const component_bytes = wasm_component.linkComponent(gpa, core_wasm_bytes, component_options) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.MissingWorldExport => {
                     defer gpa.free(missing_export);
                     return diags.fail("the WIT world exports '{s}', but the program does not", .{missing_export});
+                },
+                error.InvalidWorldExport => {
+                    defer gpa.free(component_error);
+                    return diags.fail("{s}", .{component_error});
                 },
                 else => return diags.fail("failed to build WASI component: {s}", .{@errorName(err)}),
             };
@@ -2035,6 +2165,19 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
 }
 
 fn spawnLld(comp: *Compilation, arena: Allocator, argv: []const []const u8) !void {
+    return spawnLldExtra(comp, arena, argv, .{});
+}
+
+const SpawnLldOptions = struct {
+    diagnose_wasm_cxx_bitcode: bool = false,
+};
+
+fn spawnLldExtra(
+    comp: *Compilation,
+    arena: Allocator,
+    argv: []const []const u8,
+    options: SpawnLldOptions,
+) !void {
     const io = comp.io;
 
     if (comp.verbose_link) {
@@ -2063,13 +2206,36 @@ fn spawnLld(comp: *Compilation, arena: Allocator, argv: []const []const u8) !voi
 
     switch (result.term) {
         .exited => |code| if (code != 0) {
-            if (comp.clang_passthrough_mode) std.process.exit(code);
+            // LLD exits with 1 after an error. Another code is a crash on Windows, which has no signals.
+            const cause: ?[]const u8 = if (options.diagnose_wasm_cxx_bitcode and code != 1)
+                try ordinaryCxxBitcodeNote(comp, arena)
+            else
+                null;
+            if (comp.clang_passthrough_mode) {
+                if (cause) |note| log.err("wasm-ld failed with code {d}{s}", .{ code, note });
+                std.process.exit(code);
+            }
+            if (cause) |note| {
+                return comp.link_diags.fail("wasm-ld failed with code {d} and stderr:\n{s}{s}", .{ code, result.stderr, note });
+            }
             comp.link_diags.lockAndParseLldStderr(argv[1], result.stderr);
             return error.AlreadyReported;
         },
         .signal => |sig| {
-            if (comp.clang_passthrough_mode) std.process.abort();
-            return comp.link_diags.fail("{s} terminated with signal {t} and stderr:\n{s}", .{ argv[0], sig, result.stderr });
+            const cause: ?[]const u8 = if (options.diagnose_wasm_cxx_bitcode)
+                try ordinaryCxxBitcodeNote(comp, arena)
+            else
+                null;
+            if (comp.clang_passthrough_mode) {
+                if (cause) |note| {
+                    log.err("wasm-ld terminated with signal {t}{s}", .{ sig, note });
+                    std.process.exit(1);
+                }
+                std.process.abort();
+            }
+            return comp.link_diags.fail("{s} terminated with signal {t} and stderr:\n{s}{s}", .{
+                argv[0], sig, result.stderr, cause orelse "",
+            });
         },
         .stopped => |sig| {
             if (comp.clang_passthrough_mode) std.process.abort();

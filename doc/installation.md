@@ -94,7 +94,6 @@ zstd -dc wazigi.tar.zst | tar -C wazigi -xf -
 wasmtime run \
   -W component-model-memory64=y \
   -W component-model-async=y \
-  -W component-model-async-stackful=y \
   -W component-model-more-async-builtins=y \
   -W component-model-error-context=y \
   -W max-wasm-stack=67108864 \
@@ -115,7 +114,7 @@ Releases are tested with Wasmtime 52.0.0. These flags turn on Wasmtime features 
 | --- | --- | --- |
 | `wasm32-wasi` (Preview 1) | Tested | None |
 | `wasm32-wasip2` | Tested | None |
-| `wasm32-wasip3` | Experimental | `-S p3=y -W component-model-async=y,component-model-async-stackful=y,component-model-more-async-builtins=y` |
+| `wasm32-wasip3` | Experimental | `-S p3=y -W component-model-async=y,component-model-more-async-builtins=y` |
 | `wasm64-wasip3` | Experimental | The same, plus `-W component-model-memory64=y` |
 
 Threads on Preview 3 also need `-fno-single-threaded` when compiling and `-W component-model-threading=y` when running. With `wazig`, add `-fno-llvm` too: LLVM does not support thread-local variables there, so C and C++ code compiled by `wazig` shares its `_Thread_local` variables between threads. Sockets also need `-S inherit-network=y`, and DNS lookups need `-S allow-ip-name-lookup=y`.
@@ -126,8 +125,13 @@ To build a component from your own WIT, pass `-mexec-model=reactor`, `-fwit-path
 | --- | --- |
 | `export add: func(...)` | `add` |
 | `export ops`, where the interface `ops` of `example:math@0.1.0` has `mul` | `example:math/ops@0.1.0#mul` |
+| A synchronous lift of `async func` | The same plain name |
+| An asynchronous lift with a callback | `[async-lift]` before the plain name, plus `[callback][async-lift]` before the callback's plain name |
+| A stackful asynchronous lift | `[async-lift-stackful]` before the plain name |
 
 Functions that the world exports directly can only use numbers, `bool`, and `char`. Put functions with other types, such as `string`, in an interface.
+
+An `[async-lift]` function returns `i32`, and its callback has the core signature `(i32, i32, i32) -> i32`. An `[async-lift-stackful]` function returns nothing. An async WIT function that uses the plain core name is synchronous and must return its result normally; if it imports `task.return`, the build fails and tells you to use `[async-lift-stackful]`.
 
 Experimental targets ship so that you can try them. Their interfaces and flags can change in any release.
 

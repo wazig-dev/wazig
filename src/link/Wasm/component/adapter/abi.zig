@@ -732,6 +732,71 @@ pub const LoweredCoreSig = struct {
     results: []const wtypes.ValType,
 };
 
+pub const GuestExportKind = enum {
+    sync,
+    async_callback,
+    async_stackful,
+};
+
+/// Compute the core signature consumed by `canon lift`.
+///
+/// Unlike `lowerCoreSigForArch`, this is the guest-export ABI: all export
+/// forms use the synchronous 16-flat-parameter limit, an indirect synchronous
+/// result is returned as a pointer, callback exports return a status `i32`,
+/// and stackful exports return nothing.
+pub fn exportCoreSigForArch(
+    arena: Allocator,
+    ftr: FuncTypeRef,
+    is_memory64: bool,
+    kind: GuestExportKind,
+) Error!LoweredCoreSig {
+    const ptr_ty: wtypes.ValType = if (is_memory64) .i64 else .i32;
+
+    var params = std.ArrayList(wtypes.ValType).empty;
+    for (ftr.func.params) |p| try flattenSlots(arena, p.type, ftr.resolver, ptr_ty, 0, &params);
+    if (params.items.len > MAX_FLAT_PARAMS) {
+        params.clearRetainingCapacity();
+        try params.append(arena, ptr_ty);
+    }
+
+    var results = std.ArrayList(wtypes.ValType).empty;
+    switch (kind) {
+        .sync => {
+            switch (ftr.func.results) {
+                .none => {},
+                .unnamed => |vt| try flattenSlots(arena, vt, ftr.resolver, ptr_ty, 0, &results),
+                .named => |list| for (list) |nv|
+                    try flattenSlots(arena, nv.type, ftr.resolver, ptr_ty, 0, &results),
+            }
+            if (results.items.len > MAX_FLAT_RESULTS) {
+                results.clearRetainingCapacity();
+                try results.append(arena, ptr_ty);
+            }
+        },
+        .async_callback => try results.append(arena, .i32),
+        .async_stackful => {},
+    }
+
+    return .{
+        .params = try params.toOwnedSlice(arena),
+        .results = try results.toOwnedSlice(arena),
+    };
+}
+
+/// The post-return function takes the synchronous guest export's core results
+/// as parameters and returns nothing.
+pub fn postReturnCoreSigForArch(
+    arena: Allocator,
+    ftr: FuncTypeRef,
+    is_memory64: bool,
+) Error!LoweredCoreSig {
+    const export_sig = try exportCoreSigForArch(arena, ftr, is_memory64, .sync);
+    return .{
+        .params = export_sig.results,
+        .results = &.{},
+    };
+}
+
 /// Caveat: when results-flat > MAX_FLAT_RESULTS, the canon ABI
 /// passes results through a returned pointer, which means the core
 /// sig actually has 0 results and one extra `i32` param (the output
@@ -1403,4 +1468,3 @@ test "lowerCoreSigForArch: cm64 flattens string, list, indirect results, and asy
     try testing.expectEqualSlices(wtypes.ValType, &.{ .i64, .i64, .i64 }, sig_af.params);
     try testing.expectEqualSlices(wtypes.ValType, &.{.i32}, sig_af.results);
 }
-

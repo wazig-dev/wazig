@@ -25,6 +25,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const reader = @import("../binary/reader.zig");
+const instr = @import("../binary/instr.zig");
+const leb128 = @import("../leb128.zig");
 const Module = @import("../Module.zig").Module;
 const wtypes = @import("../core_types.zig");
 
@@ -44,6 +46,9 @@ pub const ImportEntry = struct {
     kind: wtypes.ExternalKind,
     /// Function signature when `kind == .func`, else null.
     sig: ?FuncSig,
+    /// Whether a defined function or element segment references this
+    /// imported function. Non-function imports are always false.
+    referenced: bool = true,
 };
 
 pub const ExportEntry = struct {
@@ -120,7 +125,12 @@ pub fn extract(gpa: Allocator, core_bytes: []const u8) Error!Owned {
     const a = arena.allocator();
 
     const imports = try a.alloc(ImportEntry, module.imports.items.len);
+    var func_import_idx: u32 = 0;
     for (module.imports.items, 0..) |im, i| {
+        const this_func_idx = if (im.kind == .func) blk: {
+            defer func_import_idx += 1;
+            break :blk func_import_idx;
+        } else null;
         imports[i] = .{
             .module_name = im.module_name,
             .field_name = im.field_name,
@@ -129,6 +139,7 @@ pub fn extract(gpa: Allocator, core_bytes: []const u8) Error!Owned {
                 lookupFuncSig(&module, im.func.?.type_var.index)
             else
                 null,
+            .referenced = if (this_func_idx) |idx| functionIsReferenced(&module, idx) else false,
         };
     }
 
@@ -158,6 +169,36 @@ pub fn extract(gpa: Allocator, core_bytes: []const u8) Error!Owned {
             .exports = try exports_list.toOwnedSlice(a),
         },
     };
+}
+
+fn functionIsReferenced(module: *const Module, target: u32) bool {
+    for (module.funcs.items) |func| {
+        if (codeReferencesFunc(func.code_bytes, target)) return true;
+    }
+    for (module.elem_segments.items) |segment| {
+        for (segment.elem_var_indices.items) |var_| {
+            if (var_.index == target) return true;
+        }
+        if (codeReferencesFunc(segment.elem_expr_bytes, target)) return true;
+    }
+    return false;
+}
+
+fn codeReferencesFunc(bytes: []const u8, target: u32) bool {
+    var pos: usize = 0;
+    while (pos < bytes.len) {
+        const opcode = instr.decodeOpcode(bytes, &pos) catch return true;
+        const shape = instr.immediateShape(opcode.prefix, opcode.code) orelse return true;
+        const immediate_pos = pos;
+        instr.skipImmediates(shape, bytes, &pos) catch return true;
+        if (opcode.prefix == 0 and
+            (opcode.code == 0x10 or opcode.code == 0x12 or opcode.code == 0xd2))
+        {
+            const idx = leb128.readU32Leb128(bytes[immediate_pos..]) catch return true;
+            if (idx.value == target) return true;
+        }
+    }
+    return false;
 }
 
 /// Resolve a func type index to its signature via the module's type

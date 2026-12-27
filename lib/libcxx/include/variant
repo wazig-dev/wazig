@@ -291,6 +291,18 @@ public:
   [[__nodiscard__]] const char* what() const _NOEXCEPT override;
 };
 
+#  if defined(__wasi__)
+// zig patch: match WASI SDK 34's LLVM 23 bad_variant_access class hierarchy.
+class _LIBCPP_EXPORTED_FROM_ABI __bad_variant_access_with_msg : public bad_variant_access {
+public:
+  _LIBCPP_HIDE_FROM_ABI explicit __bad_variant_access_with_msg(const char* __msg) _NOEXCEPT : __msg_(__msg) {}
+  [[__nodiscard__]] const char* what() const _NOEXCEPT override;
+
+private:
+  const char* __msg_;
+};
+#  endif
+
 _LIBCPP_END_UNVERSIONED_NAMESPACE_STD
 
 _LIBCPP_BEGIN_NAMESPACE_STD
@@ -307,11 +319,24 @@ struct __farray {
   _LIBCPP_HIDE_FROM_ABI constexpr const _Tp& operator[](size_t __n) const noexcept { return __buf_[__n]; }
 };
 
-[[noreturn]] inline _LIBCPP_HIDE_FROM_ABI void __throw_bad_variant_access() {
+[[noreturn]] inline _LIBCPP_HIDE_FROM_ABI void
+#  if defined(__wasi__)
+__throw_bad_variant_access(const char* __msg) {
+#  else
+__throw_bad_variant_access() {
+#  endif
 #    if _LIBCPP_HAS_EXCEPTIONS
+#      if defined(__wasi__)
+  throw __bad_variant_access_with_msg(__msg);
+#      else
   throw bad_variant_access();
+#      endif
 #    else
+#      if defined(__wasi__)
+  _LIBCPP_VERBOSE_ABORT("bad_variant_access was thrown in -fno-exceptions mode: %s", __msg);
+#      else
   _LIBCPP_VERBOSE_ABORT("bad_variant_access was thrown in -fno-exceptions mode");
+#      endif
 #    endif
 }
 
@@ -1329,7 +1354,13 @@ template <size_t _Ip, class _Vp>
 _LIBCPP_HIDE_FROM_ABI constexpr auto&& __generic_get(_Vp&& __v) {
   using __variant_detail::__access::__variant;
   if (!std::__holds_alternative<_Ip>(__v)) {
+#  if defined(__wasi__)
+    if (__v.valueless_by_exception())
+      std::__throw_bad_variant_access("std::get: variant is valueless");
+    std::__throw_bad_variant_access("std::get: wrong alternative for variant");
+#  else
     std::__throw_bad_variant_access();
+#  endif
   }
   return __variant::__get_alt<_Ip>(std::forward<_Vp>(__v)).__value;
 }
@@ -1566,7 +1597,11 @@ template <class... _Vs>
 _LIBCPP_HIDE_FROM_ABI constexpr void __throw_if_valueless(_Vs&&... __vs) {
   const bool __valueless = (... || std::__as_variant(__vs).valueless_by_exception());
   if (__valueless) {
+#  if defined(__wasi__)
+    std::__throw_bad_variant_access("std::visit: variant is valueless");
+#  else
     std::__throw_bad_variant_access();
+#  endif
   }
 }
 

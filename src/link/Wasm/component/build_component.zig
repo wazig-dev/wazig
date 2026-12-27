@@ -50,6 +50,8 @@ pub const builtin_adapter = struct {
 
 const metadata_decode = wit_mod.metadata_decode;
 const core_imports = adapter_mod.core_imports;
+const component_abi = adapter_mod.abi;
+const core_wtypes = core_types;
 const ResourceIdentity = metadata_decode.ResourceIdentity;
 const ResourceRegistry = metadata_decode.ResourceRegistry;
 
@@ -525,6 +527,320 @@ const ExportedResource = struct {
     /// resource declares no destructor.
     dtor_export: ?[]const u8,
 };
+
+pub const BuildComponentOptions = struct {
+    /// Allocated with the allocator passed to `buildComponentWithOptions`.
+    diagnostic: ?*[]const u8 = null,
+};
+
+const ExportLiftKind = enum {
+    sync,
+    async_callback,
+    async_stackful,
+};
+
+const SelectedExportLift = struct {
+    kind: ExportLiftKind,
+    core_name: []const u8,
+    core_sig: core_imports.FuncSig,
+    callback_name: ?[]const u8 = null,
+    callback_sig: ?core_imports.FuncSig = null,
+    post_return_name: ?[]const u8 = null,
+};
+
+fn failExport(
+    alloc: std.mem.Allocator,
+    opts: BuildComponentOptions,
+    comptime fmt: []const u8,
+    args: anytype,
+) error{ OutOfMemory, InvalidWorldExport } {
+    if (opts.diagnostic) |out| out.* = try std.fmt.allocPrint(alloc, fmt, args);
+    return error.InvalidWorldExport;
+}
+
+fn coreFuncExport(
+    core_iface: core_imports.CoreInterface,
+    name: []const u8,
+) ?core_imports.ExportEntry {
+    const found = core_iface.findExport(name) orelse return null;
+    if (found.kind != .func or found.sig == null) return null;
+    return found;
+}
+
+fn taskReturnMatches(im: core_imports.ImportEntry, core_name: []const u8) bool {
+    if (im.kind != .func or !im.referenced) return false;
+    if (std.mem.startsWith(u8, im.module_name, "[task-return]")) {
+        return std.mem.eql(u8, im.module_name["[task-return]".len..], core_name);
+    }
+    if (!std.mem.startsWith(u8, im.module_name, "[export]") or
+        !std.mem.startsWith(u8, im.field_name, "[task-return]"))
+        return false;
+    if (std.mem.eql(u8, im.module_name, "[export]$root")) {
+        return std.mem.eql(u8, im.field_name["[task-return]".len..], core_name);
+    }
+    const hash = std.mem.lastIndexOfScalar(u8, core_name, '#') orelse return false;
+    return std.mem.eql(u8, im.module_name["[export]".len..], core_name[0..hash]) and
+        std.mem.eql(u8, im.field_name["[task-return]".len..], core_name[hash + 1 ..]);
+}
+
+fn taskReturnResults(
+    arena: std.mem.Allocator,
+    world_types: *interface_types.World,
+    decoded: metadata_decode.DecodedWorld,
+    export_ref: []const u8,
+) !?ctypes.FuncType.ResultList {
+    if (std.mem.lastIndexOfScalar(u8, export_ref, '#')) |hash| {
+        const iface_name = export_ref[0..hash];
+        const fn_name = export_ref[hash + 1 ..];
+        for (decoded.externs, 0..) |ext, ext_idx| {
+            if (!ext.is_export or !std.mem.eql(u8, ext.qualified_name, iface_name)) continue;
+            for (ext.funcs) |fn_ref| {
+                if (!std.mem.eql(u8, fn_ref.name, fn_name)) continue;
+                return switch (fn_ref.sig.results) {
+                    .none => .none,
+                    .unnamed => |v| .{ .unnamed = try world_types.valType(ext_idx, v) },
+                    .named => |named| n: {
+                        const dst = try arena.alloc(ctypes.NamedValType, named.len);
+                        for (named, 0..) |nv, i| dst[i] = .{
+                            .name = nv.name,
+                            .type = try world_types.valType(ext_idx, nv.type),
+                        };
+                        break :n .{ .named = dst };
+                    },
+                };
+            }
+        }
+        return null;
+    }
+    for (decoded.func_externs) |fext| {
+        if (fext.is_export and std.mem.eql(u8, fext.name, export_ref)) return fext.sig.results;
+    }
+    return null;
+}
+
+fn sigEqualsCore(a: core_imports.FuncSig, b: component_abi.LoweredCoreSig) bool {
+    return std.mem.eql(core_wtypes.ValType, a.params, b.params) and
+        std.mem.eql(core_wtypes.ValType, a.results, b.results);
+}
+
+fn selectExportLift(
+    arena: std.mem.Allocator,
+    diagnostic_alloc: std.mem.Allocator,
+    opts: BuildComponentOptions,
+    core_iface: core_imports.CoreInterface,
+    core_name: []const u8,
+    ftr: component_abi.FuncTypeRef,
+    is_memory64: bool,
+) !SelectedExportLift {
+    const async_name = try std.fmt.allocPrint(arena, "[async-lift]{s}", .{core_name});
+    const stackful_name = try std.fmt.allocPrint(arena, "[async-lift-stackful]{s}", .{core_name});
+    const callback_name = try std.fmt.allocPrint(arena, "[callback][async-lift]{s}", .{core_name});
+    const post_return_name = try std.fmt.allocPrint(arena, "cabi_post_{s}", .{core_name});
+    const async_post_return_name = try std.fmt.allocPrint(arena, "[async-lift]cabi_post_{s}", .{core_name});
+    const stackful_post_return_name = try std.fmt.allocPrint(arena, "[async-lift-stackful]cabi_post_{s}", .{core_name});
+
+    const plain = coreFuncExport(core_iface, core_name);
+    const async_export = coreFuncExport(core_iface, async_name);
+    const stackful = coreFuncExport(core_iface, stackful_name);
+    const count: u2 = @as(u2, @intFromBool(plain != null)) +
+        @as(u2, @intFromBool(async_export != null)) +
+        @as(u2, @intFromBool(stackful != null));
+    if (count == 0) {
+        return failExport(
+            diagnostic_alloc,
+            opts,
+            "the WIT world exports '{s}', but the core module exports none of '{s}', '{s}', or '{s}'",
+            .{ core_name, core_name, async_name, stackful_name },
+        );
+    }
+    if (count != 1) {
+        return failExport(
+            diagnostic_alloc,
+            opts,
+            "the WIT function '{s}' has more than one core export form; export exactly one of '{s}', '{s}', or '{s}'",
+            .{ core_name, core_name, async_name, stackful_name },
+        );
+    }
+
+    const kind: ExportLiftKind = if (plain != null)
+        .sync
+    else if (async_export != null)
+        .async_callback
+    else
+        .async_stackful;
+    const selected_name = switch (kind) {
+        .sync => core_name,
+        .async_callback => async_name,
+        .async_stackful => stackful_name,
+    };
+    const selected = switch (kind) {
+        .sync => plain.?,
+        .async_callback => async_export.?,
+        .async_stackful => stackful.?,
+    };
+
+    if (kind != .sync and !ftr.func.is_async) {
+        return failExport(
+            diagnostic_alloc,
+            opts,
+            "core export '{s}' uses an async lift name, but WIT function '{s}' is not async",
+            .{ selected_name, core_name },
+        );
+    }
+
+    if (kind == .sync and ftr.func.is_async) {
+        for (core_iface.imports) |im| {
+            if (!taskReturnMatches(im, core_name)) continue;
+            return failExport(
+                diagnostic_alloc,
+                opts,
+                "the async WIT function '{s}' is exported under its synchronous core name but calls task.return; export it as '{s}'",
+                .{ core_name, stackful_name },
+            );
+        }
+    }
+
+    const expected = try component_abi.exportCoreSigForArch(
+        arena,
+        ftr,
+        is_memory64,
+        switch (kind) {
+            .sync => .sync,
+            .async_callback => .async_callback,
+            .async_stackful => .async_stackful,
+        },
+    );
+    if (!sigEqualsCore(selected.sig.?, expected)) {
+        return failExport(
+            diagnostic_alloc,
+            opts,
+            "core export '{s}' has the wrong signature: expected {any} -> {any}, found {any} -> {any}",
+            .{
+                selected_name,
+                expected.params,
+                expected.results,
+                selected.sig.?.params,
+                selected.sig.?.results,
+            },
+        );
+    }
+
+    const plain_post_return = coreFuncExport(core_iface, post_return_name);
+    const async_post_return = coreFuncExport(core_iface, async_post_return_name);
+    const stackful_post_return = coreFuncExport(core_iface, stackful_post_return_name);
+    const post_return_count: u2 = @as(u2, @intFromBool(plain_post_return != null)) +
+        @as(u2, @intFromBool(async_post_return != null)) +
+        @as(u2, @intFromBool(stackful_post_return != null));
+    if (post_return_count > 1) {
+        return failExport(
+            diagnostic_alloc,
+            opts,
+            "the WIT function '{s}' has more than one post-return core export",
+            .{core_name},
+        );
+    }
+    const selected_post_return_name: ?[]const u8 = if (plain_post_return != null)
+        post_return_name
+    else if (async_post_return != null)
+        async_post_return_name
+    else if (stackful_post_return != null)
+        stackful_post_return_name
+    else
+        null;
+    const selected_post_return = plain_post_return orelse async_post_return orelse stackful_post_return;
+    if (selected_post_return) |post_return| {
+        if (kind != .sync) {
+            return failExport(
+                diagnostic_alloc,
+                opts,
+                "post-return core export '{s}' cannot be used with async core export '{s}'",
+                .{ selected_post_return_name.?, selected_name },
+            );
+        }
+        const expected_post_return = try component_abi.postReturnCoreSigForArch(arena, ftr, is_memory64);
+        if (!sigEqualsCore(post_return.sig.?, expected_post_return)) {
+            return failExport(
+                diagnostic_alloc,
+                opts,
+                "post-return core export '{s}' has the wrong signature: expected {any} -> {any}, found {any} -> {any}",
+                .{
+                    selected_post_return_name.?,
+                    expected_post_return.params,
+                    expected_post_return.results,
+                    post_return.sig.?.params,
+                    post_return.sig.?.results,
+                },
+            );
+        }
+    }
+
+    if (kind == .async_callback) {
+        const callback = coreFuncExport(core_iface, callback_name) orelse
+            return failExport(
+                diagnostic_alloc,
+                opts,
+                "async core export '{s}' requires callback export '{s}'",
+                .{ async_name, callback_name },
+            );
+        const callback_params = [_]core_wtypes.ValType{ .i32, .i32, .i32 };
+        const callback_results = [_]core_wtypes.ValType{.i32};
+        if (!std.mem.eql(core_wtypes.ValType, callback.sig.?.params, &callback_params) or
+            !std.mem.eql(core_wtypes.ValType, callback.sig.?.results, &callback_results))
+        {
+            return failExport(
+                diagnostic_alloc,
+                opts,
+                "callback export '{s}' has the wrong signature: expected {any} -> {any}, found {any} -> {any}",
+                .{
+                    callback_name,
+                    callback_params,
+                    callback_results,
+                    callback.sig.?.params,
+                    callback.sig.?.results,
+                },
+            );
+        }
+        return .{
+            .kind = kind,
+            .core_name = selected_name,
+            .core_sig = selected.sig.?,
+            .callback_name = callback_name,
+            .callback_sig = callback.sig.?,
+            .post_return_name = selected_post_return_name,
+        };
+    }
+
+    return .{
+        .kind = kind,
+        .core_name = selected_name,
+        .core_sig = selected.sig.?,
+        .post_return_name = selected_post_return_name,
+    };
+}
+
+fn buildFastLiftOpts(
+    arena: std.mem.Allocator,
+    kind: ExportLiftKind,
+    callback_core_idx: ?u32,
+    post_return_core_idx: ?u32,
+) ![]const ctypes.CanonOpt {
+    const count: usize = switch (kind) {
+        .sync => @intFromBool(post_return_core_idx != null),
+        .async_callback => 2,
+        .async_stackful => 1,
+    };
+    if (count == 0) return &.{};
+    const opts = try arena.alloc(ctypes.CanonOpt, count);
+    switch (kind) {
+        .sync => opts[0] = .{ .post_return = post_return_core_idx.? },
+        .async_callback => {
+            opts[0] = .async_;
+            opts[1] = .{ .callback = callback_core_idx.? };
+        },
+        .async_stackful => opts[0] = .async_,
+    }
+    return opts;
+}
 
 /// True iff the core module exports a *func* named `name`. Scans the
 /// export section only; a parse failure is reported (callers gate on
@@ -1207,13 +1523,30 @@ fn resolveAsyncRef(
     externs: []const metadata_decode.WorldExtern,
     spec: []const u8,
 ) error{OutOfMemory}!?AsyncElemRef {
-    const h1 = std.mem.indexOfScalar(u8, spec, '#') orelse return null;
-    const tail = spec[h1 + 1 ..];
+    const explicit_export = std.mem.startsWith(u8, spec, "[export]");
+    const qualified = if (explicit_export) spec["[export]".len..] else spec;
+    const h1 = std.mem.indexOfScalar(u8, qualified, '#') orelse return null;
+    const tail = qualified[h1 + 1 ..];
     const h2 = std.mem.lastIndexOfScalar(u8, tail, '#') orelse return null;
-    const iface = spec[0..h1];
+    const iface = qualified[0..h1];
     const fn_name = tail[0..h2];
     const idx = std.fmt.parseInt(u32, tail[h2 + 1 ..], 10) catch return null;
+    if (!explicit_export) {
+        if (try resolveAsyncRefSide(ar, externs, iface, fn_name, idx, false)) |resolved| return resolved;
+    }
+    return resolveAsyncRefSide(ar, externs, iface, fn_name, idx, true);
+}
+
+fn resolveAsyncRefSide(
+    ar: std.mem.Allocator,
+    externs: []const metadata_decode.WorldExtern,
+    iface: []const u8,
+    fn_name: []const u8,
+    idx: u32,
+    is_export: bool,
+) error{OutOfMemory}!?AsyncElemRef {
     for (externs) |ext| {
+        if (ext.is_export != is_export) continue;
         if (!std.mem.eql(u8, ext.qualified_name, iface)) continue;
         for (ext.funcs) |fn_ref| {
             if (!std.mem.eql(u8, fn_ref.name, fn_name)) continue;
@@ -1329,6 +1662,14 @@ fn coreNeedsAsyncMemOpShim(ar: std.mem.Allocator, core_bytes: []const u8) bool {
 /// Construct the wrapping component bytes from a core module that
 /// has an embedded `component-type:<world>` custom section.
 pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
+    return buildComponentWithOptions(alloc, core_bytes, .{});
+}
+
+pub fn buildComponentWithOptions(
+    alloc: std.mem.Allocator,
+    core_bytes: []const u8,
+    build_opts: BuildComponentOptions,
+) ![]u8 {
     const found = (try metadata_decode.extractFromCoreWasm(core_bytes)) orelse
         return error.MissingComponentTypeSection;
 
@@ -1350,6 +1691,10 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
     // module — they're metadata for `component new`, not part of the
     // module that goes inside the wrapping component.
     const stripped_core = try stripComponentTypeSections(ar, core_bytes);
+    var core_owned = try core_imports.extract(alloc, stripped_core);
+    defer core_owned.deinit();
+    const core_iface = core_owned.interface;
+    const export_core_info = try probeCoreExports(stripped_core);
 
     // ── Phase 1: collect resource-providing and func-bearing imports.
     //
@@ -1481,7 +1826,15 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
     }
 
     if (any_func_needs_opts or any_exported_dtor or coreNeedsAsyncMemOpShim(ar, stripped_core)) {
-        return try buildComponentShimFixup(alloc, ar, decoded, stripped_core);
+        return try buildComponentShimFixup(
+            alloc,
+            ar,
+            decoded,
+            stripped_core,
+            build_opts,
+            core_iface,
+            export_core_info,
+        );
     }
 
     // ── Build component AST.
@@ -1841,7 +2194,8 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
                 if (im.kind != .func) continue;
                 if (!isAsyncIntrinsicModule(im.module_name) and
                     !(std.mem.startsWith(u8, im.module_name, "[export]") and
-                        std.mem.startsWith(u8, im.field_name, "[task-return]"))) continue;
+                        std.mem.startsWith(u8, im.field_name, "[task-return]")) and
+                    !std.mem.eql(u8, im.module_name, "[export]$root")) continue;
                 var gi: ?usize = null;
                 for (groups.items, 0..) |grp, k| {
                     if (std.mem.eql(u8, grp.module, im.module_name)) {
@@ -1878,46 +2232,38 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
         for (groups.items) |grp| {
             var bundle_exports = std.ArrayList(ctypes.CoreInlineExport).empty;
 
-            if (std.mem.startsWith(u8, grp.module, "[task-return]") or
+            if (std.mem.eql(u8, grp.module, "[export]$root")) {
+                for (grp.fields.items) |fe| {
+                    const field = fe.name;
+                    const canon: ctypes.Canon = if (std.mem.startsWith(u8, field, "[task-return]")) blk: {
+                        const export_ref = field["[task-return]".len..];
+                        const results = try taskReturnResults(ar, &world_types, decoded, export_ref) orelse
+                            return error.UnsupportedAsyncIntrinsic;
+                        break :blk .{ .task_return = .{ .results = results, .opts = &.{} } };
+                    } else parseRootNoMemCanon(field, fe.sig) orelse return error.UnsupportedAsyncIntrinsic;
+                    try canons.append(ar, canon);
+                    try order.append(ar, .{ .kind = .canon, .start = @intCast(canons.items.len - 1), .count = 1 });
+                    try bundle_exports.append(ar, .{ .name = field, .sort_idx = .{ .sort = .func, .idx = core_func_idx } });
+                    core_func_idx += 1;
+                }
+            } else if (std.mem.startsWith(u8, grp.module, "[task-return]") or
                 std.mem.startsWith(u8, grp.module, "[export]"))
             {
                 const is_export_mod = std.mem.startsWith(u8, grp.module, "[export]");
                 for (grp.fields.items) |fe| {
                     const field = fe.name;
-                    const iface_name: []const u8, const fn_name: []const u8 = if (is_export_mod) blk: {
+                    const export_ref = if (is_export_mod) blk: {
                         if (!std.mem.startsWith(u8, field, "[task-return]"))
                             return error.UnsupportedAsyncIntrinsic;
-                        break :blk .{ grp.module["[export]".len..], field["[task-return]".len..] };
-                    } else blk: {
-                        const export_ref = grp.module["[task-return]".len..];
-                        const hash = std.mem.lastIndexOfScalar(u8, export_ref, '#') orelse
-                            return error.UnsupportedAsyncIntrinsic;
-                        break :blk .{ export_ref[0..hash], export_ref[hash + 1 ..] };
-                    };
-                    var results: ctypes.FuncType.ResultList = .none;
-                    var found_export = false;
-                    find: for (decoded.externs, 0..) |ext, ext_idx| {
-                        if (!ext.is_export) continue;
-                        if (!std.mem.eql(u8, ext.qualified_name, iface_name)) continue;
-                        for (ext.funcs) |fn_ref| {
-                            if (!std.mem.eql(u8, fn_ref.name, fn_name)) continue;
-                            results = switch (fn_ref.sig.results) {
-                                .none => .none,
-                                .unnamed => |v| .{ .unnamed = try world_types.valType(ext_idx, v) },
-                                .named => |named| n: {
-                                    const dst = try ar.alloc(ctypes.NamedValType, named.len);
-                                    for (named, 0..) |nv, k| dst[k] = .{
-                                        .name = nv.name,
-                                        .type = try world_types.valType(ext_idx, nv.type),
-                                    };
-                                    break :n .{ .named = dst };
-                                },
-                            };
-                            found_export = true;
-                            break :find;
-                        }
-                    }
-                    if (!found_export) return error.UnsupportedAsyncIntrinsic;
+                        const namespace = grp.module["[export]".len..];
+                        const fn_name = field["[task-return]".len..];
+                        break :blk if (std.mem.eql(u8, namespace, "$root"))
+                            fn_name
+                        else
+                            try std.fmt.allocPrint(ar, "{s}#{s}", .{ namespace, fn_name });
+                    } else grp.module["[task-return]".len..];
+                    const results = try taskReturnResults(ar, &world_types, decoded, export_ref) orelse
+                        return error.UnsupportedAsyncIntrinsic;
                     try canons.append(ar, .{ .task_return = .{ .results = results, .opts = &.{} } });
                     try order.append(ar, .{ .kind = .canon, .start = @intCast(canons.items.len - 1), .count = 1 });
                     try bundle_exports.append(ar, .{ .name = field, .sort_idx = .{ .sort = .func, .idx = core_func_idx } });
@@ -2171,7 +2517,9 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
     const CapturedFunc = struct {
         func_type_idx: u32,
         core_func_alias_idx: u32,
-        is_async: bool,
+        lift_kind: ExportLiftKind,
+        callback_core_idx: ?u32,
+        post_return_core_idx: ?u32,
     };
     var captured_funcs = std.ArrayList(CapturedFunc).empty;
     // Core-func index counter is shared with Phase 2.5: `canon.lower`
@@ -2185,22 +2533,59 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
 
     for (decoded.externs, 0..) |ext, ext_idx| {
         if (!ext.is_export) continue;
+        const lift_resolver = component_abi.TypeResolver{
+            .inst_decls = ext.inst_decls,
+            .world_decls = decoded.world_decls,
+        };
         for (ext.funcs, 0..) |fn_ref, fn_idx| {
             const func_type_idx = try world_types.funcType(ext_idx, fn_idx);
             const core_func_export_name = try std.fmt.allocPrint(ar, "{s}#{s}", .{ ext.qualified_name, fn_ref.name });
+            const selected = try selectExportLift(
+                ar,
+                alloc,
+                build_opts,
+                core_iface,
+                core_func_export_name,
+                .{ .func = fn_ref.sig, .resolver = lift_resolver },
+                export_core_info.is_memory64,
+            );
             try aliases.append(ar, .{ .instance_export = .{
                 .sort = .{ .core = .func },
                 .instance_idx = main_core_inst_idx,
-                .name = core_func_export_name,
+                .name = selected.core_name,
             } });
             try Section.appendAlias(&order, ar, aliases.items.len);
             const cf_idx = core_func_idx;
             core_func_idx += 1;
+            const callback_core_idx: ?u32 = if (selected.callback_name) |name| blk: {
+                try aliases.append(ar, .{ .instance_export = .{
+                    .sort = .{ .core = .func },
+                    .instance_idx = main_core_inst_idx,
+                    .name = name,
+                } });
+                try Section.appendAlias(&order, ar, aliases.items.len);
+                const idx = core_func_idx;
+                core_func_idx += 1;
+                break :blk idx;
+            } else null;
+            const post_return_core_idx: ?u32 = if (selected.post_return_name) |name| blk: {
+                try aliases.append(ar, .{ .instance_export = .{
+                    .sort = .{ .core = .func },
+                    .instance_idx = main_core_inst_idx,
+                    .name = name,
+                } });
+                try Section.appendAlias(&order, ar, aliases.items.len);
+                const idx = core_func_idx;
+                core_func_idx += 1;
+                break :blk idx;
+            } else null;
 
             try captured_funcs.append(ar, .{
                 .func_type_idx = func_type_idx,
                 .core_func_alias_idx = cf_idx,
-                .is_async = fn_ref.sig.is_async,
+                .lift_kind = selected.kind,
+                .callback_core_idx = callback_core_idx,
+                .post_return_core_idx = post_return_core_idx,
             });
         }
     }
@@ -2214,7 +2599,9 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
         name: []const u8,
         func_type_idx: u32,
         core_func_alias_idx: u32,
-        is_async: bool,
+        lift_kind: ExportLiftKind,
+        callback_core_idx: ?u32,
+        post_return_core_idx: ?u32,
     };
     var captured_top_funcs = std.ArrayList(CapturedTopFunc).empty;
     for (decoded.func_externs) |fext| {
@@ -2237,20 +2624,56 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
         const func_type_idx = comp_type_idx;
         comp_type_idx += 1;
 
+        const selected = try selectExportLift(
+            ar,
+            alloc,
+            build_opts,
+            core_iface,
+            fext.name,
+            .{ .func = fext.sig, .resolver = .{
+                .inst_decls = &.{},
+                .world_decls = decoded.world_decls,
+            } },
+            export_core_info.is_memory64,
+        );
         try aliases.append(ar, .{ .instance_export = .{
             .sort = .{ .core = .func },
             .instance_idx = main_core_inst_idx,
-            .name = fext.name,
+            .name = selected.core_name,
         } });
         try Section.appendAlias(&order, ar, aliases.items.len);
         const cf_idx = core_func_idx;
         core_func_idx += 1;
+        const callback_core_idx: ?u32 = if (selected.callback_name) |name| blk: {
+            try aliases.append(ar, .{ .instance_export = .{
+                .sort = .{ .core = .func },
+                .instance_idx = main_core_inst_idx,
+                .name = name,
+            } });
+            try Section.appendAlias(&order, ar, aliases.items.len);
+            const idx = core_func_idx;
+            core_func_idx += 1;
+            break :blk idx;
+        } else null;
+        const post_return_core_idx: ?u32 = if (selected.post_return_name) |name| blk: {
+            try aliases.append(ar, .{ .instance_export = .{
+                .sort = .{ .core = .func },
+                .instance_idx = main_core_inst_idx,
+                .name = name,
+            } });
+            try Section.appendAlias(&order, ar, aliases.items.len);
+            const idx = core_func_idx;
+            core_func_idx += 1;
+            break :blk idx;
+        } else null;
 
         try captured_top_funcs.append(ar, .{
             .name = fext.name,
             .func_type_idx = func_type_idx,
             .core_func_alias_idx = cf_idx,
-            .is_async = fext.sig.is_async,
+            .lift_kind = selected.kind,
+            .callback_core_idx = callback_core_idx,
+            .post_return_core_idx = post_return_core_idx,
         });
     }
 
@@ -2258,13 +2681,12 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
     //    section_order entries appended after.
     const lifts_start: u32 = @intCast(canons.items.len);
     for (captured_funcs.items) |cf| {
-        // An `async func` export lifts with the `async` canon option;
-        // its async-ness reached us via the `[async]` declarator name
-        // (see metadata_decode), surfaced as `fn_ref.sig.is_async`.
-        const opts: []const ctypes.CanonOpt = if (cf.is_async)
-            try ar.dupe(ctypes.CanonOpt, &.{.async_})
-        else
-            &.{};
+        const opts = try buildFastLiftOpts(
+            ar,
+            cf.lift_kind,
+            cf.callback_core_idx,
+            cf.post_return_core_idx,
+        );
         try canons.append(ar, .{ .lift = .{
             .core_func_idx = cf.core_func_alias_idx,
             .type_idx = cf.func_type_idx,
@@ -2275,10 +2697,12 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
     // batch (after the interface export lifts, so their component func
     // indices follow contiguously — see the export emit loop below).
     for (captured_top_funcs.items) |cf| {
-        const opts: []const ctypes.CanonOpt = if (cf.is_async)
-            try ar.dupe(ctypes.CanonOpt, &.{.async_})
-        else
-            &.{};
+        const opts = try buildFastLiftOpts(
+            ar,
+            cf.lift_kind,
+            cf.callback_core_idx,
+            cf.post_return_core_idx,
+        );
         try canons.append(ar, .{ .lift = .{
             .core_func_idx = cf.core_func_alias_idx,
             .type_idx = cf.func_type_idx,
@@ -2438,6 +2862,9 @@ fn buildComponentShimFixup(
     ar: std.mem.Allocator,
     decoded: metadata_decode.DecodedWorld,
     stripped_core: []const u8,
+    build_opts: BuildComponentOptions,
+    core_iface: core_imports.CoreInterface,
+    export_core_info: CoreExports,
 ) ![]u8 {
     const abi = wabt.component.adapter.abi;
     const shim_mod = wabt.component.adapter.shim;
@@ -2576,6 +3003,7 @@ fn buildComponentShimFixup(
         satisfy_core_idx: u32 = 0,
         export_ref: []const u8 = "",
         results: ctypes.FuncType.ResultList = .none,
+        is_task_return: bool = false,
         /// For `thread.new-indirect`, the core valtype of the start function's
         /// closure parameter (i32 by default, or i64 under memory64).
         thread_closure_ty: ctypes.CoreValType = .i32,
@@ -2623,7 +3051,8 @@ fn buildComponentShimFixup(
             if (im.kind != .func) continue;
             if (!isAsyncIntrinsicModule(im.module_name) and
                 !(std.mem.startsWith(u8, im.module_name, "[export]") and
-                    std.mem.startsWith(u8, im.field_name, "[task-return]"))) continue;
+                    std.mem.startsWith(u8, im.field_name, "[task-return]")) and
+                !std.mem.eql(u8, im.module_name, "[export]$root")) continue;
             var gi: ?usize = null;
             for (modnames.items, 0..) |m, k| if (std.mem.eql(u8, m, im.module_name)) {
                 gi = k;
@@ -2639,7 +3068,56 @@ fn buildComponentShimFixup(
         for (modnames.items, 0..) |module, mi| {
             const fsrc = modfields.items[mi].items;
             const fields = try ar.alloc(AsyncField, fsrc.len);
-            if (std.mem.startsWith(u8, module, "[task-return]") or
+            if (std.mem.eql(u8, module, "[export]$root")) {
+                for (fsrc, 0..) |f, k| {
+                    if (std.mem.startsWith(u8, f, "[task-return]")) {
+                        const export_ref = f["[task-return]".len..];
+                        const needs_mem = taskReturnNeedsMemory(decoded.externs, decoded.world_decls, export_ref);
+                        fields[k] = .{
+                            .name = f,
+                            .is_mem_op = needs_mem,
+                            .export_ref = export_ref,
+                            .is_task_return = true,
+                        };
+                        if (needs_mem) {
+                            fields[k].mem_op_slot = @intCast(async_memop_slots.items.len);
+                            var params: []const wtypes.ValType = &.{};
+                            var results: []const wtypes.ValType = &.{};
+                            for (oi.interface.imports) |im2| {
+                                if (im2.kind != .func) continue;
+                                if (!std.mem.eql(u8, im2.module_name, module)) continue;
+                                if (!std.mem.eql(u8, im2.field_name, f)) continue;
+                                if (im2.sig) |s| {
+                                    params = s.params;
+                                    results = s.results;
+                                }
+                                break;
+                            }
+                            try async_memop_slots.append(ar, .{ .params = params, .results = results });
+                        }
+                    } else {
+                        const sig = for (oi.interface.imports) |im2| {
+                            if (im2.kind == .func and
+                                std.mem.eql(u8, im2.module_name, module) and
+                                std.mem.eql(u8, im2.field_name, f))
+                                break im2.sig;
+                        } else null;
+                        fields[k] = .{
+                            .name = f,
+                            .is_mem_op = false,
+                            .direct_canon = parseRootNoMemCanon(f, sig) orelse
+                                return error.UnsupportedAsyncIntrinsic,
+                        };
+                    }
+                }
+                try async_group_list.append(ar, .{
+                    .module = module,
+                    .family = .root,
+                    .elem = .u8,
+                    .export_ref = "",
+                    .fields = fields,
+                });
+            } else if (std.mem.startsWith(u8, module, "[task-return]") or
                 std.mem.startsWith(u8, module, "[export]"))
             {
                 // #280: a result whose lowering touches memory (string/list,
@@ -2650,10 +3128,12 @@ fn buildComponentShimFixup(
                     const export_ref = if (std.mem.startsWith(u8, module, "[export]")) blk: {
                         if (!std.mem.startsWith(u8, f, "[task-return]"))
                             return error.UnsupportedAsyncIntrinsic;
-                        break :blk try std.fmt.allocPrint(ar, "{s}#{s}", .{
-                            module["[export]".len..],
-                            f["[task-return]".len..],
-                        });
+                        const namespace = module["[export]".len..];
+                        const fn_name = f["[task-return]".len..];
+                        break :blk if (std.mem.eql(u8, namespace, "$root"))
+                            fn_name
+                        else
+                            try std.fmt.allocPrint(ar, "{s}#{s}", .{ namespace, fn_name });
                     } else module["[task-return]".len..];
                     const needs_mem = taskReturnNeedsMemory(decoded.externs, decoded.world_decls, export_ref);
                     fields[k] = .{ .name = f, .is_mem_op = needs_mem, .export_ref = export_ref };
@@ -3529,43 +4009,15 @@ fn buildComponentShimFixup(
             },
             .task_return => {
                 for (grp.fields) |*field| {
-                    const export_ref = field.export_ref;
-                    const hash = std.mem.lastIndexOfScalar(u8, export_ref, '#') orelse
+                    field.results = try taskReturnResults(ar, &world_types, decoded, field.export_ref) orelse
                         return error.UnsupportedAsyncIntrinsic;
-                    const iface_name = export_ref[0..hash];
-                    const fn_name = export_ref[hash + 1 ..];
-                    var results: ctypes.FuncType.ResultList = .none;
-                    var found_export = false;
-                    find2: for (decoded.externs, 0..) |ext, ext_idx| {
-                        if (!ext.is_export) continue;
-                        if (!std.mem.eql(u8, ext.qualified_name, iface_name)) continue;
-                        for (ext.funcs) |fn_ref| {
-                            if (!std.mem.eql(u8, fn_ref.name, fn_name)) continue;
-                            results = switch (fn_ref.sig.results) {
-                                .none => .none,
-                                .unnamed => |v| .{ .unnamed = try world_types.valType(ext_idx, v) },
-                                .named => |named| nb: {
-                                    const dst = try ar.alloc(ctypes.NamedValType, named.len);
-                                    for (named, 0..) |nv, kk| dst[kk] = .{
-                                        .name = nv.name,
-                                        .type = try world_types.valType(ext_idx, nv.type),
-                                    };
-                                    break :nb .{ .named = dst };
-                                },
-                            };
-                            found_export = true;
-                            break :find2;
-                        }
-                    }
-                    if (!found_export) return error.UnsupportedAsyncIntrinsic;
-                    field.results = results;
                     if (field.is_mem_op) {
                         // #280: memory-needing task.return → real `(memory)`
                         // canon emitted in the fixup (Phase 4f.2).
                         field.satisfy_core_idx = async_memop_stub_core_base + field.mem_op_slot;
                         continue;
                     }
-                    try canons.append(ar, .{ .task_return = .{ .results = results, .opts = &.{} } });
+                    try canons.append(ar, .{ .task_return = .{ .results = field.results, .opts = &.{} } });
                     try order.append(ar, .{ .kind = .canon, .start = @intCast(canons.items.len - 1), .count = 1 });
                     field.satisfy_core_idx = core_func_idx;
                     core_func_idx += 1;
@@ -3630,6 +4082,10 @@ fn buildComponentShimFixup(
             },
             .thread, .root => {
                 for (grp.fields) |*field| {
+                    if (field.is_task_return) {
+                        field.results = try taskReturnResults(ar, &world_types, decoded, field.export_ref) orelse
+                            return error.UnsupportedAsyncIntrinsic;
+                    }
                     if (field.root_unit_future_nomem != null or
                         field.root_mem_op == .future_read_unit or
                         field.root_mem_op == .future_write_unit)
@@ -3645,7 +4101,9 @@ fn buildComponentShimFixup(
                         field.satisfy_core_idx = async_memop_stub_core_base + field.mem_op_slot;
                         continue;
                     }
-                    const canon: ctypes.Canon = if (field.root_unit_future_nomem) |uf|
+                    const canon: ctypes.Canon = if (field.is_task_return)
+                        .{ .task_return = .{ .results = field.results, .opts = &.{} } }
+                    else if (field.root_unit_future_nomem) |uf|
                         uf.toCanon(unit_future_ty_idx.?)
                     else if (field.direct_canon) |dc|
                         dc
@@ -3911,7 +4369,13 @@ fn buildComponentShimFixup(
                     .subtask => unreachable, // subtask.drop/cancel are never mem-op
                     .context => unreachable, // context.get/set are never mem-op
                     .yield => unreachable, // thread.yield is never mem-op
-                    .thread, .root => switch (field.root_mem_op) {
+                    .thread, .root => if (field.is_task_return) blk: {
+                        const opts = try ar.dupe(ctypes.CanonOpt, &.{
+                            .{ .memory = memory_core_idx },
+                            .{ .string_encoding = .utf8 },
+                        });
+                        break :blk .{ .task_return = .{ .results = field.results, .opts = opts } };
+                    } else switch (field.root_mem_op) {
                         .thread_new_indirect => .{ .thread_new_indirect = .{
                             .func_ty_idx = field.thread_start_type_idx,
                             .table_idx = indirect_table_core_idx.?,
@@ -4016,7 +4480,8 @@ fn buildComponentShimFixup(
         core_func_alias_idx: u32,
         lift_opts: abi.LiftOpts,
         post_return_core_idx: ?u32,
-        is_async: bool,
+        lift_kind: ExportLiftKind,
+        callback_core_idx: ?u32,
     };
     var captured_funcs = std.ArrayList(CapturedFunc).empty;
 
@@ -4029,41 +4494,57 @@ fn buildComponentShimFixup(
         for (ext.funcs, 0..) |fn_ref, fn_idx| {
             const func_type_idx = try world_types.funcType(ext_idx, fn_idx);
             const core_func_export_name = try std.fmt.allocPrint(ar, "{s}#{s}", .{ ext.qualified_name, fn_ref.name });
+            const selected = try selectExportLift(
+                ar,
+                alloc,
+                build_opts,
+                core_iface,
+                core_func_export_name,
+                .{ .func = fn_ref.sig, .resolver = lift_resolver },
+                export_core_info.is_memory64,
+            );
             try aliases.append(ar, .{ .instance_export = .{
                 .sort = .{ .core = .func },
                 .instance_idx = main_core_inst_idx,
-                .name = core_func_export_name,
+                .name = selected.core_name,
             } });
             try Section.appendAlias(&order, ar, aliases.items.len);
             const cf_idx = core_func_idx;
             core_func_idx += 1;
+            const callback_core_idx: ?u32 = if (selected.callback_name) |name| blk: {
+                try aliases.append(ar, .{ .instance_export = .{
+                    .sort = .{ .core = .func },
+                    .instance_idx = main_core_inst_idx,
+                    .name = name,
+                } });
+                try Section.appendAlias(&order, ar, aliases.items.len);
+                const idx = core_func_idx;
+                core_func_idx += 1;
+                break :blk idx;
+            } else null;
 
-            // #253: lift options for this exported func, plus an
-            // optional `(post-return cabi_post_<name>)` when its result
-            // needs cleanup and the guest exports the matching
-            // `cabi_post_*` core func.
-            const lift_opts = abi.classifyFuncLift(.{ .func = fn_ref.sig, .resolver = lift_resolver });
-            var post_idx: ?u32 = null;
-            if (lift_opts.needs_post_return) {
-                const cabi_post_name = try std.fmt.allocPrint(ar, "cabi_post_{s}", .{core_func_export_name});
-                if (coreExportsFunc(stripped_core, cabi_post_name) catch false) {
-                    try aliases.append(ar, .{ .instance_export = .{
-                        .sort = .{ .core = .func },
-                        .instance_idx = main_core_inst_idx,
-                        .name = cabi_post_name,
-                    } });
-                    try Section.appendAlias(&order, ar, aliases.items.len);
-                    post_idx = core_func_idx;
-                    core_func_idx += 1;
-                }
-            }
+            var lift_sig = fn_ref.sig;
+            lift_sig.is_async = selected.kind != .sync;
+            const lift_opts = abi.classifyFuncLift(.{ .func = lift_sig, .resolver = lift_resolver });
+            const post_idx: ?u32 = if (selected.post_return_name) |name| blk: {
+                try aliases.append(ar, .{ .instance_export = .{
+                    .sort = .{ .core = .func },
+                    .instance_idx = main_core_inst_idx,
+                    .name = name,
+                } });
+                try Section.appendAlias(&order, ar, aliases.items.len);
+                const idx = core_func_idx;
+                core_func_idx += 1;
+                break :blk idx;
+            } else null;
 
             try captured_funcs.append(ar, .{
                 .func_type_idx = func_type_idx,
                 .core_func_alias_idx = cf_idx,
                 .lift_opts = lift_opts,
                 .post_return_core_idx = post_idx,
-                .is_async = fn_ref.sig.is_async,
+                .lift_kind = selected.kind,
+                .callback_core_idx = callback_core_idx,
             });
         }
     }
@@ -4072,7 +4553,9 @@ fn buildComponentShimFixup(
         name: []const u8,
         func_type_idx: u32,
         core_func_alias_idx: u32,
-        is_async: bool,
+        lift_kind: ExportLiftKind,
+        callback_core_idx: ?u32,
+        post_return_core_idx: ?u32,
     };
     var captured_top_funcs = std.ArrayList(CapturedTopFunc).empty;
     for (decoded.func_externs) |fext| {
@@ -4084,20 +4567,56 @@ fn buildComponentShimFixup(
         const func_type_idx = comp_type_idx;
         comp_type_idx += 1;
 
+        const selected = try selectExportLift(
+            ar,
+            alloc,
+            build_opts,
+            core_iface,
+            fext.name,
+            .{ .func = fext.sig, .resolver = .{
+                .inst_decls = &.{},
+                .world_decls = decoded.world_decls,
+            } },
+            export_core_info.is_memory64,
+        );
         try aliases.append(ar, .{ .instance_export = .{
             .sort = .{ .core = .func },
             .instance_idx = main_core_inst_idx,
-            .name = fext.name,
+            .name = selected.core_name,
         } });
         try Section.appendAlias(&order, ar, aliases.items.len);
         const cf_idx = core_func_idx;
         core_func_idx += 1;
+        const callback_core_idx: ?u32 = if (selected.callback_name) |name| blk: {
+            try aliases.append(ar, .{ .instance_export = .{
+                .sort = .{ .core = .func },
+                .instance_idx = main_core_inst_idx,
+                .name = name,
+            } });
+            try Section.appendAlias(&order, ar, aliases.items.len);
+            const idx = core_func_idx;
+            core_func_idx += 1;
+            break :blk idx;
+        } else null;
+        const post_return_core_idx: ?u32 = if (selected.post_return_name) |name| blk: {
+            try aliases.append(ar, .{ .instance_export = .{
+                .sort = .{ .core = .func },
+                .instance_idx = main_core_inst_idx,
+                .name = name,
+            } });
+            try Section.appendAlias(&order, ar, aliases.items.len);
+            const idx = core_func_idx;
+            core_func_idx += 1;
+            break :blk idx;
+        } else null;
 
         try captured_top_funcs.append(ar, .{
             .name = fext.name,
             .func_type_idx = func_type_idx,
             .core_func_alias_idx = cf_idx,
-            .is_async = fext.sig.is_async,
+            .lift_kind = selected.kind,
+            .callback_core_idx = callback_core_idx,
+            .post_return_core_idx = post_return_core_idx,
         });
     }
 
@@ -4110,11 +4629,18 @@ fn buildComponentShimFixup(
             realloc_core_idx,
             cf.post_return_core_idx,
         );
-        // #263: async exports lift with the `async` canon option.
-        if (cf.is_async) {
-            const ext_opts = try ar.alloc(ctypes.CanonOpt, opts.len + 1);
+        const extra_opts: usize = switch (cf.lift_kind) {
+            .sync => 0,
+            .async_stackful => 1,
+            .async_callback => 2,
+        };
+        if (extra_opts != 0) {
+            const ext_opts = try ar.alloc(ctypes.CanonOpt, opts.len + extra_opts);
             @memcpy(ext_opts[0..opts.len], opts);
             ext_opts[opts.len] = .async_;
+            if (cf.lift_kind == .async_callback) {
+                ext_opts[opts.len + 1] = .{ .callback = cf.callback_core_idx.? };
+            }
             opts = ext_opts;
         }
         try canons.append(ar, .{ .lift = .{
@@ -4124,10 +4650,12 @@ fn buildComponentShimFixup(
         } });
     }
     for (captured_top_funcs.items) |cf| {
-        const opts: []const ctypes.CanonOpt = if (cf.is_async)
-            try ar.dupe(ctypes.CanonOpt, &.{.async_})
-        else
-            &.{};
+        const opts = try buildFastLiftOpts(
+            ar,
+            cf.lift_kind,
+            cf.callback_core_idx,
+            cf.post_return_core_idx,
+        );
         try canons.append(ar, .{ .lift = .{
             .core_func_idx = cf.core_func_alias_idx,
             .type_idx = cf.func_type_idx,
@@ -4283,7 +4811,20 @@ pub fn normalizeAsyncImportNames(arena: std.mem.Allocator, core_bytes: []const u
             const desc_start = p;
             p = try skipImportDesc(body, p, &is_memory64);
 
-            if (std.mem.indexOfScalar(u8, names[0], '/') != null and names[0][0] != '[') {
+            if (std.mem.startsWith(u8, names[0], "[export]")) {
+                if (parseAsyncFuncIntrinsic(names[1])) |intrinsic| {
+                    renamed = true;
+                    names = .{
+                        try std.fmt.allocPrint(arena, "[{s}][export]{s}#{s}#{s}", .{
+                            intrinsic.family,
+                            names[0]["[export]".len..],
+                            intrinsic.func,
+                            intrinsic.index,
+                        }),
+                        intrinsic.op,
+                    };
+                }
+            } else if (std.mem.indexOfScalar(u8, names[0], '/') != null and names[0][0] != '[') {
                 if (parseAsyncFuncIntrinsic(names[1])) |intrinsic| {
                     renamed = true;
                     names = .{
@@ -4520,12 +5061,954 @@ const testing = std.testing;
 const metadata_encode = wabt.component.wit.metadata_encode;
 const loader = wabt.component.loader;
 
+const ExportTestImport = struct {
+    module: []const u8,
+    field: []const u8,
+    params: []const core_wtypes.ValType,
+    results: []const core_wtypes.ValType,
+};
+
+const ExportTestFunc = struct {
+    name: []const u8,
+    params: []const core_wtypes.ValType,
+    results: []const core_wtypes.ValType,
+    /// Instructions after the local-declaration count, including the final `end`.
+    body: ?[]const u8 = null,
+};
+
+fn appendTestSection(
+    out: *std.ArrayList(u8),
+    alloc: std.mem.Allocator,
+    id: u8,
+    body: []const u8,
+) !void {
+    try out.append(alloc, id);
+    try writeU32Leb(alloc, out, @intCast(body.len));
+    try out.appendSlice(alloc, body);
+}
+
+fn appendTestName(
+    out: *std.ArrayList(u8),
+    alloc: std.mem.Allocator,
+    name: []const u8,
+) !void {
+    try writeU32Leb(alloc, out, @intCast(name.len));
+    try out.appendSlice(alloc, name);
+}
+
+fn appendTestFuncType(
+    out: *std.ArrayList(u8),
+    alloc: std.mem.Allocator,
+    params: []const core_wtypes.ValType,
+    results: []const core_wtypes.ValType,
+) !void {
+    try out.append(alloc, 0x60);
+    try writeU32Leb(alloc, out, @intCast(params.len));
+    for (params) |param| try out.append(alloc, @intCast(@backingInt(param)));
+    try writeU32Leb(alloc, out, @intCast(results.len));
+    for (results) |result| try out.append(alloc, @intCast(@backingInt(result)));
+}
+
+const ExportTestCoreOptions = struct {
+    export_memory: bool = false,
+    memory64: bool = false,
+};
+
+fn buildExportTestCoreWithOptions(
+    alloc: std.mem.Allocator,
+    wit_source: []const u8,
+    world_name: []const u8,
+    imports: []const ExportTestImport,
+    funcs: []const ExportTestFunc,
+    options: ExportTestCoreOptions,
+) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(alloc);
+    try out.appendSlice(alloc, "\x00asm\x01\x00\x00\x00");
+
+    {
+        var body = std.ArrayList(u8).empty;
+        defer body.deinit(alloc);
+        try writeU32Leb(alloc, &body, @intCast(imports.len + funcs.len));
+        for (imports) |im| try appendTestFuncType(&body, alloc, im.params, im.results);
+        for (funcs) |func| try appendTestFuncType(&body, alloc, func.params, func.results);
+        try appendTestSection(&out, alloc, 1, body.items);
+    }
+
+    if (imports.len != 0) {
+        var body = std.ArrayList(u8).empty;
+        defer body.deinit(alloc);
+        try writeU32Leb(alloc, &body, @intCast(imports.len));
+        for (imports, 0..) |im, i| {
+            try appendTestName(&body, alloc, im.module);
+            try appendTestName(&body, alloc, im.field);
+            try body.append(alloc, 0);
+            try writeU32Leb(alloc, &body, @intCast(i));
+        }
+        try appendTestSection(&out, alloc, 2, body.items);
+    }
+
+    if (funcs.len != 0) {
+        var body = std.ArrayList(u8).empty;
+        defer body.deinit(alloc);
+        try writeU32Leb(alloc, &body, @intCast(funcs.len));
+        for (funcs, 0..) |_, i| try writeU32Leb(alloc, &body, @intCast(imports.len + i));
+        try appendTestSection(&out, alloc, 3, body.items);
+    }
+
+    if (options.export_memory) {
+        try appendTestSection(&out, alloc, 5, if (options.memory64) &.{ 1, 0x04, 1 } else &.{ 1, 0, 1 });
+    }
+
+    {
+        var body = std.ArrayList(u8).empty;
+        defer body.deinit(alloc);
+        try writeU32Leb(alloc, &body, @intCast(funcs.len + @intFromBool(options.export_memory)));
+        if (options.export_memory) {
+            try appendTestName(&body, alloc, "memory");
+            try body.appendSlice(alloc, &.{ 2, 0 });
+        }
+        for (funcs, 0..) |func, i| {
+            try appendTestName(&body, alloc, func.name);
+            try body.append(alloc, 0);
+            try writeU32Leb(alloc, &body, @intCast(imports.len + i));
+        }
+        try appendTestSection(&out, alloc, 7, body.items);
+    }
+
+    if (funcs.len != 0) {
+        var body = std.ArrayList(u8).empty;
+        defer body.deinit(alloc);
+        try writeU32Leb(alloc, &body, @intCast(funcs.len));
+        for (funcs) |func| {
+            var code = std.ArrayList(u8).empty;
+            defer code.deinit(alloc);
+            try code.append(alloc, 0);
+            if (func.body) |instructions| {
+                try code.appendSlice(alloc, instructions);
+            } else {
+                for (func.results) |result| {
+                    switch (result) {
+                        .i32 => try code.appendSlice(alloc, &.{ 0x41, 0 }),
+                        .i64 => try code.appendSlice(alloc, &.{ 0x42, 0 }),
+                        else => return error.UnsupportedTestSignature,
+                    }
+                }
+                try code.append(alloc, 0x0b);
+            }
+            try writeU32Leb(alloc, &body, @intCast(code.items.len));
+            try body.appendSlice(alloc, code.items);
+        }
+        try appendTestSection(&out, alloc, 10, body.items);
+    }
+
+    const payload = try metadata_encode.encodeWorldFromSource(alloc, wit_source, world_name);
+    defer alloc.free(payload);
+    var custom = std.ArrayList(u8).empty;
+    defer custom.deinit(alloc);
+    const section_name = try std.fmt.allocPrint(alloc, "component-type:{s}", .{world_name});
+    defer alloc.free(section_name);
+    try appendTestName(&custom, alloc, section_name);
+    try custom.appendSlice(alloc, payload);
+    try appendTestSection(&out, alloc, 0, custom.items);
+    return out.toOwnedSlice(alloc);
+}
+
+fn buildExportTestCore(
+    alloc: std.mem.Allocator,
+    wit_source: []const u8,
+    world_name: []const u8,
+    imports: []const ExportTestImport,
+    funcs: []const ExportTestFunc,
+    export_memory: bool,
+) ![]u8 {
+    return buildExportTestCoreWithOptions(
+        alloc,
+        wit_source,
+        world_name,
+        imports,
+        funcs,
+        .{ .export_memory = export_memory },
+    );
+}
+
+fn expectLiftOptsDetailed(
+    component_bytes: []const u8,
+    expect_async: bool,
+    expect_callback: bool,
+    expect_post_return: bool,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const component = try loader.load(component_bytes, arena.allocator());
+    var lift_count: usize = 0;
+    for (component.canons) |canon| switch (canon) {
+        .lift => |lift| {
+            lift_count += 1;
+            var saw_async = false;
+            var saw_callback = false;
+            var saw_post_return = false;
+            for (lift.opts) |opt| switch (opt) {
+                .async_ => saw_async = true,
+                .callback => saw_callback = true,
+                .post_return => saw_post_return = true,
+                else => {},
+            };
+            try testing.expectEqual(expect_async, saw_async);
+            try testing.expectEqual(expect_callback, saw_callback);
+            try testing.expectEqual(expect_post_return, saw_post_return);
+        },
+        else => {},
+    };
+    try testing.expectEqual(@as(usize, 1), lift_count);
+}
+
+fn expectLiftOpts(
+    component_bytes: []const u8,
+    expect_async: bool,
+    expect_callback: bool,
+) !void {
+    return expectLiftOptsDetailed(component_bytes, expect_async, expect_callback, false);
+}
+
 test "packageOf: splits the package from a qualified interface name (#302)" {
     try testing.expectEqualStrings("wasi:cli", packageOf("wasi:cli/stdout@0.3.0"));
     try testing.expectEqualStrings("wasi:filesystem", packageOf("wasi:filesystem/types@0.3.0"));
     try testing.expectEqualStrings("wasi:cli", packageOf("wasi:cli/types@0.3.0"));
     // No `/` → whole string (defensive).
     try testing.expectEqualStrings("bare", packageOf("bare"));
+}
+
+test "buildComponent: export names select synchronous, callback, and stackful lifts on both paths" {
+    const forms = [_]struct {
+        prefix: []const u8,
+        expect_async: bool,
+        expect_callback: bool,
+    }{
+        .{ .prefix = "", .expect_async = false, .expect_callback = false },
+        .{ .prefix = "[async-lift]", .expect_async = true, .expect_callback = true },
+        .{ .prefix = "[async-lift-stackful]", .expect_async = true, .expect_callback = false },
+    };
+    for ([_]bool{ false, true }) |shim_path| {
+        const wit_source = if (shim_path)
+            \\package test:exports@0.1.0;
+            \\interface api { run: async func(value: string); }
+            \\world w { export api; }
+        else
+            \\package test:exports@0.1.0;
+            \\interface api { run: async func(); }
+            \\world w { export api; }
+        ;
+        const base_name = "test:exports/api@0.1.0#run";
+        for (forms) |form| {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const ar = arena.allocator();
+
+            var funcs = std.ArrayList(ExportTestFunc).empty;
+            const main_name = try std.fmt.allocPrint(ar, "{s}{s}", .{ form.prefix, base_name });
+            try funcs.append(ar, .{
+                .name = main_name,
+                .params = if (shim_path) &.{ .i32, .i32 } else &.{},
+                .results = if (form.expect_callback) &.{.i32} else &.{},
+            });
+            if (form.expect_callback) try funcs.append(ar, .{
+                .name = try std.fmt.allocPrint(ar, "[callback][async-lift]{s}", .{base_name}),
+                .params = &.{ .i32, .i32, .i32 },
+                .results = &.{.i32},
+            });
+            if (shim_path) try funcs.append(ar, .{
+                .name = "cabi_realloc",
+                .params = &.{ .i32, .i32, .i32, .i32 },
+                .results = &.{.i32},
+            });
+
+            const core = try buildExportTestCore(
+                testing.allocator,
+                wit_source,
+                "w",
+                &.{},
+                funcs.items,
+                shim_path,
+            );
+            defer testing.allocator.free(core);
+            const component = try buildComponent(testing.allocator, core);
+            defer testing.allocator.free(component);
+            try expectLiftOpts(component, form.expect_async, form.expect_callback);
+        }
+    }
+}
+
+test "buildComponent: guest export ABI handles compound and resource results on wasm32 and wasm64" {
+    const ResultCase = struct {
+        wit_source: []const u8,
+        indirect_result: bool,
+        string_param: bool = false,
+    };
+    const cases = [_]ResultCase{
+        .{
+            .wit_source =
+            \\package test:results@0.1.0;
+            \\interface api { record pair { x: s32, y: s32 } get: async func() -> pair; }
+            \\world w { export api; }
+            ,
+            .indirect_result = true,
+        },
+        .{
+            .wit_source =
+            \\package test:results@0.1.0;
+            \\interface api { get: async func() -> string; }
+            \\world w { export api; }
+            ,
+            .indirect_result = true,
+        },
+        .{
+            .wit_source =
+            \\package test:results@0.1.0;
+            \\interface api { get: async func() -> list<u8>; }
+            \\world w { export api; }
+            ,
+            .indirect_result = true,
+        },
+        .{
+            .wit_source =
+            \\package test:results@0.1.0;
+            \\interface api { get: async func() -> option<u32>; }
+            \\world w { export api; }
+            ,
+            .indirect_result = true,
+        },
+        .{
+            .wit_source =
+            \\package test:results@0.1.0;
+            \\interface api { get: async func() -> result<u32, string>; }
+            \\world w { export api; }
+            ,
+            .indirect_result = true,
+        },
+        .{
+            .wit_source =
+            \\package test:results@0.1.0;
+            \\interface api { resource item {} get: async func() -> own<item>; }
+            \\world w { export api; }
+            ,
+            .indirect_result = false,
+        },
+        .{
+            .wit_source =
+            \\package test:results@0.1.0;
+            \\interface api { resource item {} get: async func(label: string) -> own<item>; }
+            \\world w { export api; }
+            ,
+            .indirect_result = false,
+            .string_param = true,
+        },
+    };
+    const forms = [_]struct {
+        prefix: []const u8,
+        kind: ExportLiftKind,
+    }{
+        .{ .prefix = "", .kind = .sync },
+        .{ .prefix = "[async-lift]", .kind = .async_callback },
+        .{ .prefix = "[async-lift-stackful]", .kind = .async_stackful },
+    };
+    const base_name = "test:results/api@0.1.0#get";
+
+    for ([_]bool{ false, true }) |memory64| {
+        const ptr_ty: core_wtypes.ValType = if (memory64) .i64 else .i32;
+        for (cases) |case| {
+            for (forms) |form| {
+                var arena = std.heap.ArenaAllocator.init(testing.allocator);
+                defer arena.deinit();
+                const ar = arena.allocator();
+
+                var funcs = std.ArrayList(ExportTestFunc).empty;
+                try funcs.append(ar, .{
+                    .name = try std.fmt.allocPrint(ar, "{s}{s}", .{ form.prefix, base_name }),
+                    .params = if (case.string_param)
+                        try ar.dupe(core_wtypes.ValType, &.{ ptr_ty, ptr_ty })
+                    else
+                        &.{},
+                    .results = switch (form.kind) {
+                        .sync => if (case.indirect_result)
+                            try ar.dupe(core_wtypes.ValType, &.{ptr_ty})
+                        else
+                            &.{.i32},
+                        .async_callback => &.{.i32},
+                        .async_stackful => &.{},
+                    },
+                });
+                if (form.kind == .async_callback) try funcs.append(ar, .{
+                    .name = try std.fmt.allocPrint(ar, "[callback][async-lift]{s}", .{base_name}),
+                    .params = &.{ .i32, .i32, .i32 },
+                    .results = &.{.i32},
+                });
+                if (form.kind == .sync) try funcs.append(ar, .{
+                    .name = try std.fmt.allocPrint(ar, "cabi_post_{s}", .{base_name}),
+                    .params = if (case.indirect_result)
+                        try ar.dupe(core_wtypes.ValType, &.{ptr_ty})
+                    else
+                        &.{.i32},
+                    .results = &.{},
+                });
+
+                const needs_memory = case.indirect_result or case.string_param;
+                if (needs_memory) try funcs.append(ar, .{
+                    .name = "cabi_realloc",
+                    .params = try ar.dupe(core_wtypes.ValType, &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty }),
+                    .results = try ar.dupe(core_wtypes.ValType, &.{ptr_ty}),
+                });
+
+                const core = try buildExportTestCoreWithOptions(
+                    testing.allocator,
+                    case.wit_source,
+                    "w",
+                    &.{},
+                    funcs.items,
+                    .{ .export_memory = needs_memory, .memory64 = memory64 },
+                );
+                defer testing.allocator.free(core);
+                const component = try buildComponent(testing.allocator, core);
+                defer testing.allocator.free(component);
+                try expectLiftOptsDetailed(
+                    component,
+                    form.kind != .sync,
+                    form.kind == .async_callback,
+                    form.kind == .sync,
+                );
+            }
+        }
+    }
+}
+
+test "buildComponent: guest exports spill more than sixteen parameters for every lift kind" {
+    const wit_source =
+        \\package test:wide@0.1.0;
+        \\interface api {
+        \\  run: async func(
+        \\    p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32,
+        \\    p7: u32, p8: u32, p9: u32, p10: u32, p11: u32, p12: u32,
+        \\    p13: u32, p14: u32, p15: u32, p16: u32, p17: u32
+        \\  );
+        \\}
+        \\world w { export api; }
+    ;
+    const base_name = "test:wide/api@0.1.0#run";
+    const forms = [_]struct {
+        prefix: []const u8,
+        kind: ExportLiftKind,
+    }{
+        .{ .prefix = "", .kind = .sync },
+        .{ .prefix = "[async-lift]", .kind = .async_callback },
+        .{ .prefix = "[async-lift-stackful]", .kind = .async_stackful },
+    };
+
+    for ([_]bool{ false, true }) |memory64| {
+        const ptr_ty: core_wtypes.ValType = if (memory64) .i64 else .i32;
+        for (forms) |form| {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const ar = arena.allocator();
+            var funcs = std.ArrayList(ExportTestFunc).empty;
+            try funcs.append(ar, .{
+                .name = try std.fmt.allocPrint(ar, "{s}{s}", .{ form.prefix, base_name }),
+                .params = try ar.dupe(core_wtypes.ValType, &.{ptr_ty}),
+                .results = if (form.kind == .async_callback) &.{.i32} else &.{},
+            });
+            if (form.kind == .async_callback) try funcs.append(ar, .{
+                .name = try std.fmt.allocPrint(ar, "[callback][async-lift]{s}", .{base_name}),
+                .params = &.{ .i32, .i32, .i32 },
+                .results = &.{.i32},
+            });
+            try funcs.append(ar, .{
+                .name = "cabi_realloc",
+                .params = try ar.dupe(core_wtypes.ValType, &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty }),
+                .results = try ar.dupe(core_wtypes.ValType, &.{ptr_ty}),
+            });
+
+            const core = try buildExportTestCoreWithOptions(
+                testing.allocator,
+                wit_source,
+                "w",
+                &.{},
+                funcs.items,
+                .{ .export_memory = true, .memory64 = memory64 },
+            );
+            defer testing.allocator.free(core);
+            const component = try buildComponent(testing.allocator, core);
+            defer testing.allocator.free(component);
+            try expectLiftOpts(component, form.kind != .sync, form.kind == .async_callback);
+        }
+    }
+}
+
+test "buildComponent: async guest exports keep five flat parameters direct" {
+    const wit_source =
+        \\package test:five@0.1.0;
+        \\interface api { run: async func(a: u32, b: u32, c: u32, d: u32, e: u32); }
+        \\world w { export api; }
+    ;
+    const base_name = "test:five/api@0.1.0#run";
+    const five_i32 = [_]core_wtypes.ValType{ .i32, .i32, .i32, .i32, .i32 };
+    const forms = [_]struct {
+        prefix: []const u8,
+        kind: ExportLiftKind,
+    }{
+        .{ .prefix = "", .kind = .sync },
+        .{ .prefix = "[async-lift]", .kind = .async_callback },
+        .{ .prefix = "[async-lift-stackful]", .kind = .async_stackful },
+    };
+    for (forms) |form| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const ar = arena.allocator();
+        var funcs = std.ArrayList(ExportTestFunc).empty;
+        try funcs.append(ar, .{
+            .name = try std.fmt.allocPrint(ar, "{s}{s}", .{ form.prefix, base_name }),
+            .params = &five_i32,
+            .results = if (form.kind == .async_callback) &.{.i32} else &.{},
+        });
+        if (form.kind == .async_callback) try funcs.append(ar, .{
+            .name = try std.fmt.allocPrint(ar, "[callback][async-lift]{s}", .{base_name}),
+            .params = &.{ .i32, .i32, .i32 },
+            .results = &.{.i32},
+        });
+        const core = try buildExportTestCore(testing.allocator, wit_source, "w", &.{}, funcs.items, false);
+        defer testing.allocator.free(core);
+        const component = try buildComponent(testing.allocator, core);
+        defer testing.allocator.free(component);
+        try expectLiftOpts(component, form.kind != .sync, form.kind == .async_callback);
+    }
+}
+
+test "buildComponent: top-level functions use all three export lift names" {
+    const wit_source =
+        \\package test:top@0.1.0;
+        \\world w { export run: async func(value: u32) -> u32; }
+    ;
+    const forms = [_]struct {
+        prefix: []const u8,
+        expect_async: bool,
+        expect_callback: bool,
+    }{
+        .{ .prefix = "", .expect_async = false, .expect_callback = false },
+        .{ .prefix = "[async-lift]", .expect_async = true, .expect_callback = true },
+        .{ .prefix = "[async-lift-stackful]", .expect_async = true, .expect_callback = false },
+    };
+    for ([_]bool{ false, true }) |memory64| {
+        for (forms) |form| {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const ar = arena.allocator();
+            const main_name = try std.fmt.allocPrint(ar, "{s}run", .{form.prefix});
+            var funcs = std.ArrayList(ExportTestFunc).empty;
+            try funcs.append(ar, .{
+                .name = main_name,
+                .params = &.{.i32},
+                .results = if (form.expect_async and !form.expect_callback) &.{} else &.{.i32},
+            });
+            if (form.expect_callback) try funcs.append(ar, .{
+                .name = "[callback][async-lift]run",
+                .params = &.{ .i32, .i32, .i32 },
+                .results = &.{.i32},
+            });
+            const core = try buildExportTestCoreWithOptions(
+                testing.allocator,
+                wit_source,
+                "w",
+                &.{},
+                funcs.items,
+                .{ .export_memory = true, .memory64 = memory64 },
+            );
+            defer testing.allocator.free(core);
+            const component = try buildComponent(testing.allocator, core);
+            defer testing.allocator.free(component);
+            try expectLiftOpts(component, form.expect_async, form.expect_callback);
+        }
+    }
+}
+
+test "buildComponent: top-level async exports resolve task.return on both paths" {
+    const wit_source =
+        \\package test:top-task@0.1.0;
+        \\world w { export run: async func(value: u32) -> u32; }
+    ;
+    const forms = [_]ExportLiftKind{ .async_callback, .async_stackful };
+    for ([_]bool{ false, true }) |memory64| {
+        const ptr_ty: core_wtypes.ValType = if (memory64) .i64 else .i32;
+        for ([_]bool{ false, true }) |shim_path| {
+            for (forms) |kind| {
+                var arena = std.heap.ArenaAllocator.init(testing.allocator);
+                defer arena.deinit();
+                const ar = arena.allocator();
+                var imports = std.ArrayList(ExportTestImport).empty;
+                try imports.append(ar, .{
+                    .module = "[export]$root",
+                    .field = "[task-return]run",
+                    .params = &.{.i32},
+                    .results = &.{},
+                });
+                if (shim_path) try imports.append(ar, .{
+                    .module = "[waitable-set]",
+                    .field = "wait",
+                    .params = try ar.dupe(core_wtypes.ValType, &.{ .i32, ptr_ty }),
+                    .results = &.{.i32},
+                });
+
+                var funcs = std.ArrayList(ExportTestFunc).empty;
+                try funcs.append(ar, .{
+                    .name = if (kind == .async_callback) "[async-lift]run" else "[async-lift-stackful]run",
+                    .params = &.{.i32},
+                    .results = if (kind == .async_callback) &.{.i32} else &.{},
+                    .body = if (kind == .async_callback)
+                        &.{ 0x41, 0, 0x10, 0, 0x41, 2, 0x0b }
+                    else
+                        &.{ 0x41, 0, 0x10, 0, 0x0b },
+                });
+                if (kind == .async_callback) try funcs.append(ar, .{
+                    .name = "[callback][async-lift]run",
+                    .params = &.{ .i32, .i32, .i32 },
+                    .results = &.{.i32},
+                });
+
+                const core = try buildExportTestCoreWithOptions(
+                    testing.allocator,
+                    wit_source,
+                    "w",
+                    imports.items,
+                    funcs.items,
+                    .{ .export_memory = shim_path, .memory64 = memory64 },
+                );
+                defer testing.allocator.free(core);
+                const component = try buildComponent(testing.allocator, core);
+                defer testing.allocator.free(component);
+                try expectLiftOpts(component, true, kind == .async_callback);
+            }
+        }
+    }
+}
+
+test "buildComponent: top-level plain async export that calls task.return gets migration error" {
+    const wit_source =
+        \\package test:top-task@0.1.0;
+        \\world w { export run: async func(value: u32) -> u32; }
+    ;
+    const imports = [_]ExportTestImport{.{
+        .module = "[export]$root",
+        .field = "[task-return]run",
+        .params = &.{.i32},
+        .results = &.{},
+    }};
+    const funcs = [_]ExportTestFunc{.{
+        .name = "run",
+        .params = &.{.i32},
+        .results = &.{.i32},
+        .body = &.{ 0x41, 0, 0x10, 0, 0x41, 0, 0x0b },
+    }};
+    const core = try buildExportTestCore(testing.allocator, wit_source, "w", &imports, &funcs, false);
+    defer testing.allocator.free(core);
+    var diagnostic: []const u8 = undefined;
+    try testing.expectError(
+        error.InvalidWorldExport,
+        buildComponentWithOptions(testing.allocator, core, .{ .diagnostic = &diagnostic }),
+    );
+    defer testing.allocator.free(diagnostic);
+    try testing.expect(std.mem.indexOf(u8, diagnostic, "export it as '[async-lift-stackful]run'") != null);
+}
+
+test "buildComponent: invalid async export names and signatures have diagnostics" {
+    const wit_source =
+        \\package test:errors@0.1.0;
+        \\interface api { run: async func(); }
+        \\world w { export api; }
+    ;
+    const base_name = "test:errors/api@0.1.0#run";
+    const cases = [_]struct {
+        funcs: []const ExportTestFunc,
+        message: []const u8,
+    }{
+        .{
+            .funcs = &.{.{
+                .name = "[async-lift]test:errors/api@0.1.0#run",
+                .params = &.{},
+                .results = &.{.i32},
+            }},
+            .message = "requires callback export",
+        },
+        .{
+            .funcs = &.{
+                .{
+                    .name = "[async-lift]test:errors/api@0.1.0#run",
+                    .params = &.{},
+                    .results = &.{},
+                },
+                .{
+                    .name = "[callback][async-lift]test:errors/api@0.1.0#run",
+                    .params = &.{ .i32, .i32, .i32 },
+                    .results = &.{.i32},
+                },
+            },
+            .message = "wrong signature",
+        },
+        .{
+            .funcs = &.{
+                .{
+                    .name = "[async-lift]test:errors/api@0.1.0#run",
+                    .params = &.{},
+                    .results = &.{.i32},
+                },
+                .{
+                    .name = "[callback][async-lift]test:errors/api@0.1.0#run",
+                    .params = &.{ .i32, .i32 },
+                    .results = &.{.i32},
+                },
+            },
+            .message = "callback export",
+        },
+        .{
+            .funcs = &.{.{
+                .name = "[async-lift-stackful]test:errors/api@0.1.0#run",
+                .params = &.{},
+                .results = &.{.i32},
+            }},
+            .message = "wrong signature",
+        },
+        .{
+            .funcs = &.{
+                .{ .name = base_name, .params = &.{}, .results = &.{} },
+                .{
+                    .name = "[async-lift-stackful]test:errors/api@0.1.0#run",
+                    .params = &.{},
+                    .results = &.{},
+                },
+            },
+            .message = "more than one core export form",
+        },
+    };
+    for (cases) |case| {
+        const core = try buildExportTestCore(testing.allocator, wit_source, "w", &.{}, case.funcs, false);
+        defer testing.allocator.free(core);
+        var diagnostic: []const u8 = undefined;
+        try testing.expectError(
+            error.InvalidWorldExport,
+            buildComponentWithOptions(testing.allocator, core, .{ .diagnostic = &diagnostic }),
+        );
+        defer testing.allocator.free(diagnostic);
+        try testing.expect(std.mem.indexOf(u8, diagnostic, base_name) != null);
+        try testing.expect(std.mem.indexOf(u8, diagnostic, case.message) != null);
+    }
+}
+
+test "buildComponent: async lift names require an async WIT function" {
+    const wit_source =
+        \\package test:sync-only@0.1.0;
+        \\interface api { run: func() -> u32; }
+        \\world w { export api; }
+    ;
+    const cases = [_][]const ExportTestFunc{
+        &.{
+            .{
+                .name = "[async-lift]test:sync-only/api@0.1.0#run",
+                .params = &.{},
+                .results = &.{.i32},
+            },
+            .{
+                .name = "[callback][async-lift]test:sync-only/api@0.1.0#run",
+                .params = &.{ .i32, .i32, .i32 },
+                .results = &.{.i32},
+            },
+        },
+        &.{.{
+            .name = "[async-lift-stackful]test:sync-only/api@0.1.0#run",
+            .params = &.{},
+            .results = &.{},
+        }},
+    };
+    for (cases) |funcs| {
+        const core = try buildExportTestCore(testing.allocator, wit_source, "w", &.{}, funcs, false);
+        defer testing.allocator.free(core);
+        var diagnostic: []const u8 = undefined;
+        try testing.expectError(
+            error.InvalidWorldExport,
+            buildComponentWithOptions(testing.allocator, core, .{ .diagnostic = &diagnostic }),
+        );
+        defer testing.allocator.free(diagnostic);
+        try testing.expect(std.mem.indexOf(u8, diagnostic, "is not async") != null);
+    }
+}
+
+test "buildComponent: post-return signatures are validated and async lifts reject them" {
+    const wit_source =
+        \\package test:post-return@0.1.0;
+        \\interface api { get: async func() -> string; }
+        \\world w { export api; }
+    ;
+    const base_name = "test:post-return/api@0.1.0#get";
+
+    for ([_]bool{ false, true }) |memory64| {
+        const ptr_ty: core_wtypes.ValType = if (memory64) .i64 else .i32;
+        const realloc = ExportTestFunc{
+            .name = "cabi_realloc",
+            .params = if (memory64) &.{ .i64, .i64, .i64, .i64 } else &.{ .i32, .i32, .i32, .i32 },
+            .results = if (memory64) &.{.i64} else &.{.i32},
+        };
+
+        {
+            const funcs = [_]ExportTestFunc{
+                .{ .name = base_name, .params = &.{}, .results = if (memory64) &.{.i64} else &.{.i32} },
+                .{ .name = "cabi_post_test:post-return/api@0.1.0#get", .params = &.{}, .results = &.{} },
+                realloc,
+            };
+            const core = try buildExportTestCoreWithOptions(
+                testing.allocator,
+                wit_source,
+                "w",
+                &.{},
+                &funcs,
+                .{ .export_memory = true, .memory64 = memory64 },
+            );
+            defer testing.allocator.free(core);
+            var diagnostic: []const u8 = undefined;
+            try testing.expectError(
+                error.InvalidWorldExport,
+                buildComponentWithOptions(testing.allocator, core, .{ .diagnostic = &diagnostic }),
+            );
+            defer testing.allocator.free(diagnostic);
+            try testing.expect(std.mem.indexOf(u8, diagnostic, "post-return core export") != null);
+            try testing.expect(std.mem.indexOf(u8, diagnostic, "wrong signature") != null);
+        }
+
+        for ([_]ExportLiftKind{ .async_callback, .async_stackful }) |kind| {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const ar = arena.allocator();
+            var funcs = std.ArrayList(ExportTestFunc).empty;
+            try funcs.append(ar, .{
+                .name = try std.fmt.allocPrint(ar, "{s}{s}", .{
+                    if (kind == .async_callback) "[async-lift]" else "[async-lift-stackful]",
+                    base_name,
+                }),
+                .params = &.{},
+                .results = if (kind == .async_callback) &.{.i32} else &.{},
+            });
+            if (kind == .async_callback) try funcs.append(ar, .{
+                .name = "[callback][async-lift]test:post-return/api@0.1.0#get",
+                .params = &.{ .i32, .i32, .i32 },
+                .results = &.{.i32},
+            });
+            try funcs.append(ar, .{
+                .name = "cabi_post_test:post-return/api@0.1.0#get",
+                .params = try ar.dupe(core_wtypes.ValType, &.{ptr_ty}),
+                .results = &.{},
+            });
+            try funcs.append(ar, realloc);
+            const core = try buildExportTestCoreWithOptions(
+                testing.allocator,
+                wit_source,
+                "w",
+                &.{},
+                funcs.items,
+                .{ .export_memory = true, .memory64 = memory64 },
+            );
+            defer testing.allocator.free(core);
+            var diagnostic: []const u8 = undefined;
+            try testing.expectError(
+                error.InvalidWorldExport,
+                buildComponentWithOptions(testing.allocator, core, .{ .diagnostic = &diagnostic }),
+            );
+            defer testing.allocator.free(diagnostic);
+            try testing.expect(std.mem.indexOf(u8, diagnostic, "cannot be used with async core export") != null);
+        }
+    }
+}
+
+test "buildComponent: plain async export rejects used task.return but ignores unrelated or unused imports" {
+    const wit_source =
+        \\package test:task-return@0.1.0;
+        \\interface api { run: async func() -> u32; }
+        \\world w { export api; }
+    ;
+    const base_name = "test:task-return/api@0.1.0#run";
+    const task_return = ExportTestImport{
+        .module = "[task-return]test:task-return/api@0.1.0#run",
+        .field = "task-return",
+        .params = &.{.i32},
+        .results = &.{},
+    };
+
+    {
+        const funcs = [_]ExportTestFunc{.{
+            .name = base_name,
+            .params = &.{},
+            .results = &.{.i32},
+            .body = &.{ 0x41, 0, 0x10, 0, 0x41, 0, 0x0b },
+        }};
+        const core = try buildExportTestCore(testing.allocator, wit_source, "w", &.{task_return}, &funcs, false);
+        defer testing.allocator.free(core);
+        var diagnostic: []const u8 = undefined;
+        try testing.expectError(
+            error.InvalidWorldExport,
+            buildComponentWithOptions(testing.allocator, core, .{ .diagnostic = &diagnostic }),
+        );
+        defer testing.allocator.free(diagnostic);
+        try testing.expect(std.mem.indexOf(u8, diagnostic, "export it as '[async-lift-stackful]") != null);
+        try testing.expect(std.mem.indexOf(u8, diagnostic, base_name) != null);
+    }
+
+    {
+        const funcs = [_]ExportTestFunc{.{
+            .name = base_name,
+            .params = &.{},
+            .results = &.{.i32},
+            .body = &.{ 0x41, 0, 0x0b },
+        }};
+        const core = try buildExportTestCore(testing.allocator, wit_source, "w", &.{task_return}, &funcs, false);
+        defer testing.allocator.free(core);
+        const component = try buildComponent(testing.allocator, core);
+        defer testing.allocator.free(component);
+        try expectLiftOpts(component, false, false);
+    }
+
+    {
+        const two_func_wit =
+            \\package test:task-return@0.1.0;
+            \\interface api {
+            \\  run: async func() -> u32;
+            \\  other: async func() -> u32;
+            \\}
+            \\world w { export api; }
+        ;
+        const other_task_return = ExportTestImport{
+            .module = "[task-return]test:task-return/api@0.1.0#other",
+            .field = "task-return",
+            .params = &.{.i32},
+            .results = &.{},
+        };
+        const funcs = [_]ExportTestFunc{
+            .{
+                .name = base_name,
+                .params = &.{},
+                .results = &.{.i32},
+            },
+            .{
+                .name = "[async-lift-stackful]test:task-return/api@0.1.0#other",
+                .params = &.{},
+                .results = &.{},
+                .body = &.{ 0x41, 0, 0x10, 0, 0x0b },
+            },
+        };
+        const core = try buildExportTestCore(
+            testing.allocator,
+            two_func_wit,
+            "w",
+            &.{other_task_return},
+            &funcs,
+            false,
+        );
+        defer testing.allocator.free(core);
+        const component = try buildComponent(testing.allocator, core);
+        defer testing.allocator.free(component);
+    }
 }
 
 test "buildComponent: builds a wrapping component for the adder fixture" {
@@ -4543,9 +6026,9 @@ test "buildComponent: builds a wrapping component for the adder fixture" {
         // function section: 1 func of type 0
         0x03, 0x02, 0x01,
         0x00,
-        // export section: 1 export (1+22 name, 1 byte sort, 1 byte idx)
-        0x07, 25,   0x01,
-        23,   'd',  'o',  'c',
+        // export section: 1 export
+        0x07, 28,   0x01,
+        24,   'd',  'o',  'c',
         's',  ':',  'a',  'd',
         'd',  'e',  'r',  '/',
         'a',  'd',  'd',  '@',
@@ -5279,11 +6762,11 @@ test "buildComponent #206: cross-iface use in imported method body triggers oute
         0x01, 14,   2,    0x60, 0x02, 0x7f, 0x7f, 0x00,
         0x60, 0x04, 0x7f, 0x7f, 0x7f, 0x7f, 0x01, 0x7f,
         0x03, 3,    2,    0,    1,    0x05, 3,    1,
-        0x00, 0x01, 0x07, 67,   3,    39,   'w',  'a',
-        's',  'i',  ':',  'h',  't',  't',  'p',  '/',
+        0x00, 0x01, 0x07, 67,   3,    39,   'd',  'o',
+        'c',  's',  ':',  'd',  'e',  'm',  'o',  '/',
         'i',  'n',  'c',  'o',  'm',  'i',  'n',  'g',
         '-',  'h',  'a',  'n',  'd',  'l',  'e',  'r',
-        '@',  '0',  '.',  '2',  '.',  '6',  '#',  'h',
+        '@',  '0',  '.',  '1',  '.',  '0',  '#',  'h',
         'a',  'n',  'd',  'l',  'e',  0x00, 0,    6,
         'm',  'e',  'm',  'o',  'r',  'y',  0x02, 0,
         12,   'c',  'a',  'b',  'i',  '_',  'r',  'e',
@@ -5305,7 +6788,7 @@ test "buildComponent #206: cross-iface use in imported method body triggers oute
         \\}
         \\
         \\interface incoming-handler {
-        \\    handle: func();
+        \\    handle: func(a: u32, b: u32);
         \\}
         \\
         \\world demo {
@@ -5884,7 +7367,6 @@ test "buildComponent #222: resource methods survive in wrapping component's impo
         \\world demo {
         \\    import poll;
         \\    import streams;
-        \\    export poll;
         \\}
     , "demo");
     defer testing.allocator.free(ct_payload);
@@ -6015,6 +7497,26 @@ test "normalizeAsyncImportNames: stream and future intrinsics as named by wit-bi
         .{ .field = "[future-read-12][static]request.new", .expected = .{ "[future]" ++ renamed_module ++ "12", "read" } },
         .{ .field = "[future-drop-writable-1][static]request.new", .expected = .{ "[future]" ++ renamed_module ++ "1", "drop-writable" } },
         .{ .field = "[async-lower][future-cancel-read-1][static]request.new", .expected = .{ "[future]" ++ renamed_module ++ "1", "cancel-read-async" } },
+        .{
+            .module = "[export]test:api/exports@0.1.0",
+            .field = "[stream-drop-readable-0]st",
+            .expected = .{ "[stream][export]test:api/exports@0.1.0#st#0", "drop-readable" },
+        },
+        .{
+            .module = "[export]test:api/exports@0.1.0",
+            .field = "[async-lower][future-read-1]load",
+            .expected = .{ "[future][export]test:api/exports@0.1.0#load#1", "read-async" },
+        },
+        .{
+            .module = "[export]$root",
+            .field = "[task-cancel]",
+            .expected = .{ "[export]$root", "[task-cancel]" },
+        },
+        .{
+            .module = "[export]$root",
+            .field = "[task-return]run",
+            .expected = .{ "[export]$root", "[task-return]run" },
+        },
         // Not stream or future intrinsics.
         .{ .field = "[static]request.new", .expected = .{ iface, "[static]request.new" } },
         .{ .field = "[async-lower][future-new-1][static]request.new", .expected = .{ iface, "[async-lower][future-new-1][static]request.new" } },
@@ -6025,7 +7527,8 @@ test "normalizeAsyncImportNames: stream and future intrinsics as named by wit-bi
     for (cases) |case| {
         const core = try buildCoreWithFuncImport(arena, case.module, case.field, &.{.i32});
         const normalized = try normalizeAsyncImportNames(arena, core);
-        const is_renamed = !std.mem.eql(u8, case.field, case.expected[1]);
+        const is_renamed = !std.mem.eql(u8, case.module, case.expected[0]) or
+            !std.mem.eql(u8, case.field, case.expected[1]);
         try testing.expectEqual(is_renamed, normalized.ptr != core.ptr);
         var extracted = try core_imports.extract(testing.allocator, normalized);
         defer extracted.deinit();
@@ -6033,6 +7536,283 @@ test "normalizeAsyncImportNames: stream and future intrinsics as named by wit-bi
         try testing.expectEqualStrings(case.expected[0], import.module_name);
         try testing.expectEqualStrings(case.expected[1], import.field_name);
         try testing.expectEqualSlices(wabt.types.ValType, &.{.i32}, import.sig.?.params);
+    }
+}
+
+test "buildComponent: wit-bindgen export-side async intrinsics work on both paths" {
+    const wit_source =
+        \\package test:channels@0.1.0;
+        \\interface api { st: async func(input: stream<u8>) -> future<u32>; }
+        \\world w { export api; }
+    ;
+    for ([_]bool{ false, true }) |memory64| {
+        const ptr_ty: core_wtypes.ValType = if (memory64) .i64 else .i32;
+        for ([_]bool{ false, true }) |shim_path| {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const ar = arena.allocator();
+            var imports = std.ArrayList(ExportTestImport).empty;
+            try imports.appendSlice(ar, &.{
+                .{
+                    .module = "[export]test:channels/api@0.1.0",
+                    .field = "[task-return]st",
+                    .params = &.{.i32},
+                    .results = &.{},
+                },
+                .{
+                    .module = "[export]$root",
+                    .field = "[task-cancel]",
+                    .params = &.{},
+                    .results = &.{},
+                },
+                .{
+                    .module = "[export]test:channels/api@0.1.0",
+                    .field = "[stream-drop-readable-0]st",
+                    .params = &.{.i32},
+                    .results = &.{},
+                },
+                .{
+                    .module = "[export]test:channels/api@0.1.0",
+                    .field = "[future-drop-writable-1]st",
+                    .params = &.{.i32},
+                    .results = &.{},
+                },
+            });
+            if (shim_path) try imports.append(ar, .{
+                .module = "[export]test:channels/api@0.1.0",
+                .field = "[async-lower][stream-read-0]st",
+                .params = try ar.dupe(core_wtypes.ValType, &.{ .i32, ptr_ty, ptr_ty }),
+                .results = try ar.dupe(core_wtypes.ValType, &.{ptr_ty}),
+            });
+            const funcs = [_]ExportTestFunc{
+                .{
+                    .name = "[async-lift]test:channels/api@0.1.0#st",
+                    .params = &.{.i32},
+                    .results = &.{.i32},
+                },
+                .{
+                    .name = "[callback][async-lift]test:channels/api@0.1.0#st",
+                    .params = &.{ .i32, .i32, .i32 },
+                    .results = &.{.i32},
+                },
+                .{
+                    .name = "cabi_realloc",
+                    .params = if (memory64) &.{ .i64, .i64, .i64, .i64 } else &.{ .i32, .i32, .i32, .i32 },
+                    .results = if (memory64) &.{.i64} else &.{.i32},
+                },
+            };
+            const raw_core = try buildExportTestCoreWithOptions(
+                testing.allocator,
+                wit_source,
+                "w",
+                imports.items,
+                &funcs,
+                .{ .export_memory = shim_path, .memory64 = memory64 },
+            );
+            defer testing.allocator.free(raw_core);
+            const normalized = try normalizeAsyncImportNames(ar, raw_core);
+            const component = try buildComponent(testing.allocator, normalized);
+            defer testing.allocator.free(component);
+            try expectLiftOpts(component, true, true);
+        }
+    }
+}
+
+test "buildComponent: legacy unmarked channel name falls back to export-only interface" {
+    const wit_source =
+        \\package test:legacy-export@0.1.0;
+        \\interface api { st: async func(input: stream<u8>) -> future<u32>; }
+        \\world w { export api; }
+    ;
+    for ([_]bool{ false, true }) |shim_path| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const ar = arena.allocator();
+        var imports = std.ArrayList(ExportTestImport).empty;
+        try imports.appendSlice(ar, &.{
+            .{
+                .module = "[export]test:legacy-export/api@0.1.0",
+                .field = "[task-return]st",
+                .params = &.{.i32},
+                .results = &.{},
+            },
+            .{
+                .module = "[export]$root",
+                .field = "[task-cancel]",
+                .params = &.{},
+                .results = &.{},
+            },
+            .{
+                .module = "[stream]test:legacy-export/api@0.1.0#st#0",
+                .field = "drop-readable",
+                .params = &.{.i32},
+                .results = &.{},
+            },
+            .{
+                .module = "[future]test:legacy-export/api@0.1.0#st#1",
+                .field = "drop-writable",
+                .params = &.{.i32},
+                .results = &.{},
+            },
+        });
+        if (shim_path) try imports.append(ar, .{
+            .module = "[stream]test:legacy-export/api@0.1.0#st#0",
+            .field = "read-async",
+            .params = &.{ .i32, .i32, .i32 },
+            .results = &.{.i32},
+        });
+        const funcs = [_]ExportTestFunc{
+            .{
+                .name = "[async-lift]test:legacy-export/api@0.1.0#st",
+                .params = &.{.i32},
+                .results = &.{.i32},
+            },
+            .{
+                .name = "[callback][async-lift]test:legacy-export/api@0.1.0#st",
+                .params = &.{ .i32, .i32, .i32 },
+                .results = &.{.i32},
+            },
+            .{
+                .name = "cabi_realloc",
+                .params = &.{ .i32, .i32, .i32, .i32 },
+                .results = &.{.i32},
+            },
+        };
+        const core = try buildExportTestCoreWithOptions(
+            testing.allocator,
+            wit_source,
+            "w",
+            imports.items,
+            &funcs,
+            .{ .export_memory = shim_path },
+        );
+        defer testing.allocator.free(core);
+        const component = try buildComponent(testing.allocator, core);
+        defer testing.allocator.free(component);
+        try expectLiftOpts(component, true, true);
+    }
+}
+
+test "buildComponent: import and export channel intrinsics stay distinct with resource elements" {
+    const wit_source =
+        \\package test:both@0.1.0;
+        \\interface api {
+        \\  resource item {}
+        \\  st: async func(input: stream<own<item>>) -> future<own<item>>;
+        \\}
+        \\world w { import api; export api; }
+    ;
+    for ([_]bool{ false, true }) |memory64| {
+        const imports = [_]ExportTestImport{
+            .{
+                .module = "test:both/api@0.1.0",
+                .field = "[async-lower]st",
+                .params = if (memory64) &.{ .i32, .i64 } else &.{ .i32, .i32 },
+                .results = &.{.i32},
+            },
+            .{
+                .module = "test:both/api@0.1.0",
+                .field = "[stream-drop-readable-0]st",
+                .params = &.{.i32},
+                .results = &.{},
+            },
+            .{
+                .module = "[export]test:both/api@0.1.0",
+                .field = "[stream-drop-readable-0]st",
+                .params = &.{.i32},
+                .results = &.{},
+            },
+            .{
+                .module = "test:both/api@0.1.0",
+                .field = "[future-drop-readable-1]st",
+                .params = &.{.i32},
+                .results = &.{},
+            },
+            .{
+                .module = "[export]test:both/api@0.1.0",
+                .field = "[future-drop-readable-1]st",
+                .params = &.{.i32},
+                .results = &.{},
+            },
+            .{
+                .module = "$root",
+                .field = "[task-cancel]",
+                .params = &.{},
+                .results = &.{},
+            },
+            .{
+                .module = "[export]$root",
+                .field = "[task-cancel]",
+                .params = &.{},
+                .results = &.{},
+            },
+            .{
+                .module = "[export]test:both/api@0.1.0",
+                .field = "[task-return]st",
+                .params = &.{.i32},
+                .results = &.{},
+            },
+        };
+        const funcs = [_]ExportTestFunc{
+            .{
+                .name = "[async-lift]test:both/api@0.1.0#st",
+                .params = &.{.i32},
+                .results = &.{.i32},
+            },
+            .{
+                .name = "[callback][async-lift]test:both/api@0.1.0#st",
+                .params = &.{ .i32, .i32, .i32 },
+                .results = &.{.i32},
+            },
+            .{
+                .name = "cabi_realloc",
+                .params = if (memory64) &.{ .i64, .i64, .i64, .i64 } else &.{ .i32, .i32, .i32, .i32 },
+                .results = if (memory64) &.{.i64} else &.{.i32},
+            },
+        };
+        const raw_core = try buildExportTestCoreWithOptions(
+            testing.allocator,
+            wit_source,
+            "w",
+            &imports,
+            &funcs,
+            .{ .export_memory = true, .memory64 = memory64 },
+        );
+        defer testing.allocator.free(raw_core);
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const normalized = try normalizeAsyncImportNames(arena.allocator(), raw_core);
+        var owned = try core_imports.extract(testing.allocator, normalized);
+        defer owned.deinit();
+        var saw_import_stream = false;
+        var saw_export_stream = false;
+        var saw_import_root = false;
+        var saw_export_root = false;
+        for (owned.interface.imports) |im| {
+            if (std.mem.eql(u8, im.module_name, "[stream]test:both/api@0.1.0#st#0")) saw_import_stream = true;
+            if (std.mem.eql(u8, im.module_name, "[stream][export]test:both/api@0.1.0#st#0")) saw_export_stream = true;
+            if (std.mem.eql(u8, im.module_name, "$root")) saw_import_root = true;
+            if (std.mem.eql(u8, im.module_name, "[export]$root")) saw_export_root = true;
+        }
+        try testing.expect(saw_import_stream and saw_export_stream and saw_import_root and saw_export_root);
+
+        const metadata = (try metadata_decode.extractFromCoreWasm(normalized)).?;
+        const decoded = try metadata_decode.decode(arena.allocator(), metadata.payload);
+        const import_elem = (try resolveAsyncRef(
+            arena.allocator(),
+            decoded.externs,
+            "test:both/api@0.1.0#st#0",
+        )).?;
+        const export_elem = (try resolveAsyncRef(
+            arena.allocator(),
+            decoded.externs,
+            "[export]test:both/api@0.1.0#st#0",
+        )).?;
+        try testing.expect(import_elem.slots.ptr != export_elem.slots.ptr);
+
+        const component = try buildComponent(testing.allocator, normalized);
+        defer testing.allocator.free(component);
+        try expectLiftOpts(component, true, true);
     }
 }
 
@@ -6086,8 +7866,9 @@ test "probeCoreExports: detects 64-bit linear memory (memory64 / cm64)" {
         // memory section: 1 memory, flags=0x00, initial=1
         0x05, 0x03, 0x01, 0x00, 0x01,
         // export section: 1 export "memory" (kind=2, idx=0)
-        0x07, 0x0a, 0x01, 0x06, 'm',  'e',  'm',  'o',
-        'r',  'y',  0x02, 0x00,
+        0x07, 0x0a, 0x01,
+        0x06, 'm',  'e',  'm',  'o',  'r',  'y',  0x02,
+        0x00,
     };
     const exp32 = try probeCoreExports(&core32);
     try testing.expectEqualStrings("memory", exp32.memory_name.?);
@@ -6098,8 +7879,9 @@ test "probeCoreExports: detects 64-bit linear memory (memory64 / cm64)" {
         // memory section: 1 memory, flags=0x04 (is_64), initial=1
         0x05, 0x03, 0x01, 0x04, 0x01,
         // export section: 1 export "memory" (kind=2, idx=0)
-        0x07, 0x0a, 0x01, 0x06, 'm',  'e',  'm',  'o',
-        'r',  'y',  0x02, 0x00,
+        0x07, 0x0a, 0x01,
+        0x06, 'm',  'e',  'm',  'o',  'r',  'y',  0x02,
+        0x00,
     };
     const exp64 = try probeCoreExports(&core64);
     try testing.expectEqualStrings("memory", exp64.memory_name.?);
@@ -6152,10 +7934,22 @@ test "buildComponent: WASI 0.3.3 [thread] + [context] slot 1 + $root + table32/t
         // Types: 0: (i32)->(), 1: ()->(i32), 2: (i32)->(i32), 3: ()->()
         try Helpers.appendSection(&core, testing.allocator, 1, &.{
             4,
-            0x60, 1, 0x7f, 0,
-            0x60, 0, 1,    0x7f,
-            0x60, 1, 0x7f, 1,
-            0x7f, 0x60, 0, 0,
+            0x60,
+            1,
+            0x7f,
+            0,
+            0x60,
+            0,
+            1,
+            0x7f,
+            0x60,
+            1,
+            0x7f,
+            1,
+            0x7f,
+            0x60,
+            0,
+            0,
         });
         var imps = std.ArrayList(u8).empty;
         defer imps.deinit(testing.allocator);
@@ -6176,7 +7970,7 @@ test "buildComponent: WASI 0.3.3 [thread] + [context] slot 1 + $root + table32/t
         var exps = std.ArrayList(u8).empty;
         defer exps.deinit(testing.allocator);
         try writeU32Leb(testing.allocator, &exps, 1);
-        const run_name = "local:p/run@0.1.0#run";
+        const run_name = "[async-lift-stackful]local:p/run@0.1.0#run";
         try writeU32Leb(testing.allocator, &exps, @intCast(run_name.len));
         try exps.appendSlice(testing.allocator, run_name);
         try exps.appendSlice(testing.allocator, &.{ 0x00, 11 });
@@ -6223,10 +8017,25 @@ test "buildComponent: WASI 0.3.3 [thread] + [context] slot 1 + $root + table32/t
         // Types: 0: (i32)->(), 1: (i64, i64)->(i32), 2: (i32, i64)->(i32), 3: ()->()
         try Helpers.appendSection(&core, testing.allocator, 1, &.{
             4,
-            0x60, 1, 0x7f, 0,
-            0x60, 2, 0x7e, 0x7e, 1, 0x7f,
-            0x60, 2, 0x7f, 0x7e, 1, 0x7f,
-            0x60, 0, 0,
+            0x60,
+            1,
+            0x7f,
+            0,
+            0x60,
+            2,
+            0x7e,
+            0x7e,
+            1,
+            0x7f,
+            0x60,
+            2,
+            0x7f,
+            0x7e,
+            1,
+            0x7f,
+            0x60,
+            0,
+            0,
         });
         var imps = std.ArrayList(u8).empty;
         defer imps.deinit(testing.allocator);
@@ -6244,7 +8053,7 @@ test "buildComponent: WASI 0.3.3 [thread] + [context] slot 1 + $root + table32/t
         var exps = std.ArrayList(u8).empty;
         defer exps.deinit(testing.allocator);
         try writeU32Leb(testing.allocator, &exps, 3);
-        const run_name = "local:p/run@0.1.0#run";
+        const run_name = "[async-lift-stackful]local:p/run@0.1.0#run";
         try writeU32Leb(testing.allocator, &exps, @intCast(run_name.len));
         try exps.appendSlice(testing.allocator, run_name);
         try exps.appendSlice(testing.allocator, &.{ 0x00, 4 });
@@ -6299,9 +8108,19 @@ test "buildComponent: WASI 0.3.3 [thread] + [context] slot 1 + $root + table32/t
         try core.appendSlice(testing.allocator, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
         try Helpers.appendSection(&core, testing.allocator, 1, &.{
             3,
-            0x60, 1, 0x7f, 0,
-            0x60, 2, 0x7f, 0x7f, 1, 0x7f,
-            0x60, 0, 0,
+            0x60,
+            1,
+            0x7f,
+            0,
+            0x60,
+            2,
+            0x7f,
+            0x7f,
+            1,
+            0x7f,
+            0x60,
+            0,
+            0,
         });
         var imps = std.ArrayList(u8).empty;
         defer imps.deinit(testing.allocator);
@@ -6313,7 +8132,7 @@ test "buildComponent: WASI 0.3.3 [thread] + [context] slot 1 + $root + table32/t
         var exps = std.ArrayList(u8).empty;
         defer exps.deinit(testing.allocator);
         try writeU32Leb(testing.allocator, &exps, 1);
-        const run_name = "local:p/run@0.1.0#run";
+        const run_name = "[async-lift-stackful]local:p/run@0.1.0#run";
         try writeU32Leb(testing.allocator, &exps, @intCast(run_name.len));
         try exps.appendSlice(testing.allocator, run_name);
         try exps.appendSlice(testing.allocator, &.{ 0x00, 2 });
@@ -6332,11 +8151,30 @@ test "buildComponent: WASI 0.3.3 [thread] + [context] slot 1 + $root + table32/t
         // Types: 0: (i32)->(), 1: ()->(i64), 2: (i32, i32)->(i32), 3: (i32, i32, i32)->(i32), 4: ()->()
         try Helpers.appendSection(&core, testing.allocator, 1, &.{
             5,
-            0x60, 1, 0x7f, 0,
-            0x60, 0, 1, 0x7e,
-            0x60, 2, 0x7f, 0x7f, 1, 0x7f,
-            0x60, 3, 0x7f, 0x7f, 0x7f, 1, 0x7f,
-            0x60, 0, 0,
+            0x60,
+            1,
+            0x7f,
+            0,
+            0x60,
+            0,
+            1,
+            0x7e,
+            0x60,
+            2,
+            0x7f,
+            0x7f,
+            1,
+            0x7f,
+            0x60,
+            3,
+            0x7f,
+            0x7f,
+            0x7f,
+            1,
+            0x7f,
+            0x60,
+            0,
+            0,
         });
         var imps = std.ArrayList(u8).empty;
         defer imps.deinit(testing.allocator);
@@ -6357,7 +8195,7 @@ test "buildComponent: WASI 0.3.3 [thread] + [context] slot 1 + $root + table32/t
         try writeU32Leb(testing.allocator, &exps, 6);
         try exps.appendSlice(testing.allocator, "memory");
         try exps.appendSlice(testing.allocator, &.{ 0x02, 0 });
-        const run_name = "local:p/run@0.1.0#run";
+        const run_name = "[async-lift-stackful]local:p/run@0.1.0#run";
         try writeU32Leb(testing.allocator, &exps, @intCast(run_name.len));
         try exps.appendSlice(testing.allocator, run_name);
         try exps.appendSlice(testing.allocator, &.{ 0x00, 7 });
@@ -6399,10 +8237,21 @@ test "buildComponent: WASI 0.3.3 [thread] + [context] slot 1 + $root + table32/t
         try core.appendSlice(testing.allocator, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
         try Helpers.appendSection(&core, testing.allocator, 1, &.{
             4,
-            0x60, 1, 0x7f, 0,
-            0x60, 0, 1, 0x7f,
-            0x60, 0, 1, 0x7e,
-            0x60, 0, 0,
+            0x60,
+            1,
+            0x7f,
+            0,
+            0x60,
+            0,
+            1,
+            0x7f,
+            0x60,
+            0,
+            1,
+            0x7e,
+            0x60,
+            0,
+            0,
         });
         var imps = std.ArrayList(u8).empty;
         defer imps.deinit(testing.allocator);
@@ -6415,7 +8264,7 @@ test "buildComponent: WASI 0.3.3 [thread] + [context] slot 1 + $root + table32/t
         var exps = std.ArrayList(u8).empty;
         defer exps.deinit(testing.allocator);
         try writeU32Leb(testing.allocator, &exps, 1);
-        const run_name = "local:p/run@0.1.0#run";
+        const run_name = "[async-lift-stackful]local:p/run@0.1.0#run";
         try writeU32Leb(testing.allocator, &exps, @intCast(run_name.len));
         try exps.appendSlice(testing.allocator, run_name);
         try exps.appendSlice(testing.allocator, &.{ 0x00, 3 });

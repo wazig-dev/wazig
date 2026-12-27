@@ -381,7 +381,9 @@ pub fn buildLibCxxAbi(comp: *Compilation, prog_node: std.Progress.Node) BuildErr
     var c_source_files = try std.array_list.Managed(Compilation.CSourceFile).initCapacity(arena, libcxxabi_files.len);
 
     for (libcxxabi_files) |cxxabi_src| {
-        if (!comp.config.any_non_single_threaded and std.mem.eql(u8, cxxabi_src, "src/cxa_thread_atexit.cpp"))
+        if (!comp.config.any_non_single_threaded and
+            !target.isWasiLibC() and
+            std.mem.eql(u8, cxxabi_src, "src/cxa_thread_atexit.cpp"))
             continue;
         const no_exceptions = target.os.tag.isWasi() and !wasiHasExceptions(target);
         if (no_exceptions and
@@ -399,7 +401,12 @@ pub fn buildLibCxxAbi(comp: *Compilation, prog_node: std.Progress.Node) BuildErr
         try cflags.append("-D_LIBCPP_BUILDING_LIBRARY");
         try cflags.append("-D_LIBCXXABI_BUILDING_LIBRARY");
         if (!comp.config.any_non_single_threaded) {
-            try cflags.append("-D_LIBCXXABI_HAS_NO_THREADS");
+            // A single-threaded WASI program can still start threads, which then share all thread-local
+            // variables. Their destructors must not run before the program exits.
+            try cflags.append(if (target.isWasiLibC())
+                "-D_LIBCXXABI_WASI_SHARED_THREAD_LOCALS"
+            else
+                "-D_LIBCXXABI_HAS_NO_THREADS");
         }
         if (target.abi.isGnu()) {
             if (target.os.tag != .linux or !(target.os.versionRange().gnuLibCVersion().?.order(.{ .major = 2, .minor = 18, .patch = 0 }) == .lt))
@@ -499,13 +506,19 @@ pub fn addCxxArgs(
     const target = comp.getTarget();
     const optimize_mode = comp.compilerRtOptMode();
 
-    const abi_version: u2 = if (target.os.tag == .emscripten) 2 else 1;
+    const abi_version: u2 = if (target.os.tag == .emscripten or target.os.tag.isWasi()) 2 else 1;
     try cflags.append(try std.fmt.allocPrint(arena, "-D_LIBCPP_ABI_VERSION={d}", .{
         abi_version,
     }));
     try cflags.append(try std.fmt.allocPrint(arena, "-D_LIBCPP_ABI_NAMESPACE=__{d}", .{
         abi_version,
     }));
+    if (target.os.tag.isWasi()) {
+        // Match the unstable ABI used by WASI SDK 34's LLVM 23.1.0 libc++.
+        try cflags.append("-D_LIBCPP_ABI_VECTOR_LAYOUT_SIZE_BASED");
+        try cflags.append("-D_LIBCPP_ABI_USE_SMALL_DEQUE_BLOCK_SIZE");
+        try cflags.append("-D_LIBCPP_ABI_VECTORIZED_MERSENNE_TWISTER_ENGINE");
+    }
     try cflags.append(try std.fmt.allocPrint(arena, "-D_LIBCPP_HAS_THREADS={d}", .{
         @as(u1, if (comp.config.any_non_single_threaded or target.isWasiLibC()) 1 else 0),
     }));

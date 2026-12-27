@@ -28,5 +28,11 @@ pub fn build(b: *std.Build) void {
         const run = b.addRunArtifact(exe);
         run_step.dependOn(&run.step);
     }
-    b.default_step = run_step;
+
+    // Only link by default, because running needs Wasmtime.
+    const link_step = b.step("link", "Link the programs without running them");
+    for (run_step.dependencies.items) |run_program| {
+        for (run_program.dependencies.items) |link_program| link_step.dependOn(link_program);
+    }
+    b.default_step = link_step;
 }
