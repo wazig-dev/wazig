@@ -1282,7 +1282,7 @@ pub fn parse(
                     source_location.addNote(&err, "type {s} here", .{@tagName(ptr.valtype)});
                     continue;
                 }
-                if (ptr.mutable != existing_ty.mutable) {
+                if (ptr.mutable != existing_ty.mutable and !linkerDefinesGlobalMutability(wasm, name)) {
                     var err = try diags.addErrorWithNotes(2);
                     try err.addMsg("symbol '{s}' mismatching global mutability", .{name.slice(wasm)});
                     gop.value_ptr.source_location.addNote(&err, "{s} here", .{
@@ -1780,6 +1780,12 @@ fn parseFeatures(
 }
 
 const ReadError = error{MalformedObject};
+
+fn linkerDefinesGlobalMutability(wasm: *const Wasm, name: Wasm.String) bool {
+    return name == wasm.preloaded_strings.__memory_base or
+        name == wasm.preloaded_strings.__table_base or
+        name == wasm.preloaded_strings.__stack_pointer;
+}
 
 fn readByte(bytes: []const u8, pos: usize) ReadError!struct { u8, usize } {
     if (pos >= bytes.len) return error.MalformedObject;

@@ -523,6 +523,7 @@ pub fn exportSyntheticObjectGlobals(
         const maybe_global_res: ?GlobalImport.Resolution = switch (import.resolution.unpack(wasm)) {
             .__heap_base,
             .__heap_end,
+            .__memory_base,
             .__stack_pointer,
             .__table_base,
             .__tls_align,
@@ -533,6 +534,8 @@ pub fn exportSyntheticObjectGlobals(
                 .__heap_base
             else if (name == wasm.preloaded_strings.__heap_end)
                 .__heap_end
+            else if (name == wasm.preloaded_strings.__memory_base)
+                .__memory_base
             else if (name == wasm.preloaded_strings.__stack_pointer)
                 .__stack_pointer
             else if (name == wasm.preloaded_strings.__table_base)
@@ -556,7 +559,14 @@ pub fn exportSyntheticObjectGlobals(
             _ = missing_exports.swapRemove(name);
         }
     }
-    if (wasm.table_base != null and missing_exports.swapRemove(wasm.preloaded_strings.__table_base)) {
+    if (missing_exports.swapRemove(wasm.preloaded_strings.__memory_base)) {
+        try wasm.globals.put(gpa, .__memory_base, {});
+        try wasm.appendGlobalExportUnique(gpa, .{
+            .name = wasm.preloaded_strings.__memory_base,
+            .global_index = GlobalIndex.fromResolution(wasm, .__memory_base).?,
+        });
+    }
+    if (missing_exports.swapRemove(wasm.preloaded_strings.__table_base)) {
         try wasm.globals.put(gpa, .__table_base, {});
         try wasm.appendGlobalExportUnique(gpa, .{
             .name = wasm.preloaded_strings.__table_base,
@@ -739,6 +749,7 @@ pub const GlobalIndex = enum(u32) {
         if (wasm.flush_buffer.global_imports.getIndex(name)) |i| return @fromBackingInt(@intCast(i));
         if (name == wasm.preloaded_strings.__heap_base) return fromResolution(wasm, .__heap_base).?;
         if (name == wasm.preloaded_strings.__heap_end) return fromResolution(wasm, .__heap_end).?;
+        if (name == wasm.preloaded_strings.__memory_base) return fromResolution(wasm, .__memory_base).?;
         if (name == wasm.preloaded_strings.__stack_pointer) return fromResolution(wasm, .__stack_pointer).?;
         if (name == wasm.preloaded_strings.__table_base) return fromResolution(wasm, .__table_base).?;
         if (name == wasm.preloaded_strings.__tls_align) return fromResolution(wasm, .__tls_align).?;
@@ -1478,6 +1489,7 @@ pub const GlobalImport = extern struct {
         unresolved,
         __heap_base,
         __heap_end,
+        __memory_base,
         __stack_pointer,
         __table_base,
         __tls_align,
@@ -1495,6 +1507,7 @@ pub const GlobalImport = extern struct {
             unresolved,
             __heap_base,
             __heap_end,
+            __memory_base,
             __stack_pointer,
             __table_base,
             __tls_align,
@@ -1514,6 +1527,7 @@ pub const GlobalImport = extern struct {
                 .unresolved => .unresolved,
                 .__heap_base => .__heap_base,
                 .__heap_end => .__heap_end,
+                .__memory_base => .__memory_base,
                 .__stack_pointer => .__stack_pointer,
                 .__table_base => .__table_base,
                 .__tls_align => .__tls_align,
@@ -1566,6 +1580,7 @@ pub const GlobalImport = extern struct {
                 .unresolved => .unresolved,
                 .__heap_base => .__heap_base,
                 .__heap_end => .__heap_end,
+                .__memory_base => .__memory_base,
                 .__stack_pointer => .__stack_pointer,
                 .__table_base => .__table_base,
                 .__tls_align => .__tls_align,
@@ -1628,6 +1643,7 @@ pub const GlobalImport = extern struct {
                 .unresolved,
                 .__heap_base,
                 .__heap_end,
+                .__memory_base,
                 .__stack_pointer,
                 .__table_base,
                 .__tls_align,
@@ -1649,6 +1665,7 @@ pub const GlobalImport = extern struct {
                 .unresolved => unreachable,
                 .__heap_base => @tagName(Unpacked.__heap_base),
                 .__heap_end => @tagName(Unpacked.__heap_end),
+                .__memory_base => @tagName(Unpacked.__memory_base),
                 .__stack_pointer => @tagName(Unpacked.__stack_pointer),
                 .__table_base => @tagName(Unpacked.__table_base),
                 .__tls_align => @tagName(Unpacked.__tls_align),
@@ -2915,6 +2932,7 @@ const PreloadedStrings = struct {
     __heap_end: String,
     __indirect_function_table: String,
     __linear_memory: String,
+    __memory_base: String,
     __stack_pointer: String,
     __table_base: String,
     __tls_align: String,
@@ -4599,6 +4617,9 @@ pub fn markGlobalImport(
             } else if (name == wasm.preloaded_strings.__heap_end) {
                 import.resolution = .__heap_end;
                 wasm.globals.putAssumeCapacity(.__heap_end, {});
+            } else if (name == wasm.preloaded_strings.__memory_base) {
+                import.resolution = .__memory_base;
+                wasm.globals.putAssumeCapacity(.__memory_base, {});
             } else if (name == wasm.preloaded_strings.__stack_pointer) {
                 import.resolution = .__stack_pointer;
                 wasm.globals.putAssumeCapacity(.__stack_pointer, {});
@@ -4624,7 +4645,9 @@ pub fn markGlobalImport(
         .object_global => try markGlobal(wasm, import.resolution.unpack(wasm).object_global, import.flags.exported),
         .__heap_base,
         .__heap_end,
+        .__memory_base,
         .__stack_pointer,
+        .__table_base,
         .__tls_align,
         .__tls_base,
         .__tls_size,

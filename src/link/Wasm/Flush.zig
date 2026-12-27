@@ -1363,6 +1363,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 .unresolved => unreachable,
                 .__heap_base => try appendGlobal(gpa, binary_bytes, 0, virtual_addrs.heap_base, is64),
                 .__heap_end => try appendGlobal(gpa, binary_bytes, 0, virtual_addrs.heap_end, is64),
+                .__memory_base => try appendGlobal(gpa, binary_bytes, 0, 0, is64),
                 .__stack_pointer => try appendGlobal(gpa, binary_bytes, 1, virtual_addrs.stack_pointer, is64),
                 .__table_base => try appendGlobal(gpa, binary_bytes, 0, wasm.functionTableBase(), is64),
                 .__tls_align => try appendGlobal(gpa, binary_bytes, 0, @intCast(virtual_addrs.tls_align.toByteUnits() orelse 1), is64),
@@ -2880,8 +2881,12 @@ fn processRelocs(
                 .pointee = .{ .function = .fromObjectFunctionHandlingWeak(wasm, pointee.function) },
                 .addend = addend,
             }),
-            .table_index_rel_sleb => @panic("TODO what does this reloc tag mean?"),
-            .table_index_rel_sleb64 => @panic("TODO what does this reloc tag mean?"),
+            .table_index_rel_sleb, .table_index_rel_sleb64 => out.appendAssumeCapacity(.{
+                .tag = if (tag == .table_index_rel_sleb) .table_index_rel_sleb else .table_index_rel_sleb64,
+                .offset = rebased_offset,
+                .pointee = .{ .function = .fromObjectFunctionHandlingWeak(wasm, pointee.function) },
+                .addend = addend,
+            }),
             .table_index_sleb => out.appendAssumeCapacity(.{
                 .tag = .table_index_sleb,
                 .offset = rebased_offset,
@@ -2921,8 +2926,12 @@ fn processRelocs(
                 .pointee = .{ .function = .fromSymbolName(wasm, pointee.symbol_name) },
                 .addend = addend,
             }),
-            .table_import_index_rel_sleb => @panic("TODO what does this reloc tag mean?"),
-            .table_import_index_rel_sleb64 => @panic("TODO what does this reloc tag mean?"),
+            .table_import_index_rel_sleb, .table_import_index_rel_sleb64 => out.appendAssumeCapacity(.{
+                .tag = if (tag == .table_import_index_rel_sleb) .table_index_rel_sleb else .table_index_rel_sleb64,
+                .offset = rebased_offset,
+                .pointee = .{ .function = .fromSymbolName(wasm, pointee.symbol_name) },
+                .addend = addend,
+            }),
             .table_import_index_sleb => out.appendAssumeCapacity(.{
                 .tag = .table_index_sleb,
                 .offset = rebased_offset,
@@ -3040,6 +3049,8 @@ fn processRelocs(
             .memory_addr_i64,
             .memory_addr_leb,
             .memory_addr_leb64,
+            .memory_addr_rel_sleb,
+            .memory_addr_rel_sleb64,
             .memory_addr_sleb,
             .memory_addr_sleb64,
             .memory_addr_tls_sleb,
@@ -3051,13 +3062,13 @@ fn processRelocs(
                 .addend = addend,
             }),
             .memory_addr_locrel_i32 => @panic("TODO implement relocation memory_addr_locrel_i32"),
-            .memory_addr_rel_sleb => @panic("TODO implement relocation memory_addr_rel_sleb"),
-            .memory_addr_rel_sleb64 => @panic("TODO implement relocation memory_addr_rel_sleb64"),
 
             .memory_addr_import_i32,
             .memory_addr_import_i64,
             .memory_addr_import_leb,
             .memory_addr_import_leb64,
+            .memory_addr_import_rel_sleb,
+            .memory_addr_import_rel_sleb64,
             .memory_addr_import_sleb,
             .memory_addr_import_sleb64,
             .memory_addr_import_tls_sleb,
@@ -3069,8 +3080,6 @@ fn processRelocs(
                 .addend = addend,
             }),
             .memory_addr_import_locrel_i32 => @panic("TODO implement relocation memory_addr_import_locrel_i32"),
-            .memory_addr_import_rel_sleb => @panic("TODO implement relocation memory_addr_import_rel_sleb"),
-            .memory_addr_import_rel_sleb64 => @panic("TODO implement memory_addr_import_rel_sleb64"),
 
             .section_offset_i32 => @panic("TODO this value is not known yet"),
 
@@ -3130,8 +3139,8 @@ fn applyRelocs(code: []u8, code_offset: u32, relocs: Wasm.ObjectRelocation.Itera
             .function_offset_i64 => @panic("TODO this value is not known yet"),
             .table_index_i32 => reloc_u32_table_index(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function), wasm),
             .table_index_i64 => reloc_u64_table_index(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function), wasm),
-            .table_index_rel_sleb => @panic("TODO what does this reloc tag mean?"),
-            .table_index_rel_sleb64 => @panic("TODO what does this reloc tag mean?"),
+            .table_index_rel_sleb => reloc_sleb_table_index_rel(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function)),
+            .table_index_rel_sleb64 => reloc_sleb64_table_index_rel(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function)),
             .table_index_sleb => reloc_sleb_table_index(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function), wasm),
             .table_index_sleb64 => reloc_sleb64_table_index(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function), wasm),
 
@@ -3141,8 +3150,8 @@ fn applyRelocs(code: []u8, code_offset: u32, relocs: Wasm.ObjectRelocation.Itera
             .function_import_offset_i64 => @panic("TODO this value is not known yet"),
             .table_import_index_i32 => reloc_u32_table_index(sliced_code, .fromSymbolName(wasm, pointee.symbol_name), wasm),
             .table_import_index_i64 => reloc_u64_table_index(sliced_code, .fromSymbolName(wasm, pointee.symbol_name), wasm),
-            .table_import_index_rel_sleb => @panic("TODO what does this reloc tag mean?"),
-            .table_import_index_rel_sleb64 => @panic("TODO what does this reloc tag mean?"),
+            .table_import_index_rel_sleb => reloc_sleb_table_index_rel(sliced_code, .fromSymbolName(wasm, pointee.symbol_name)),
+            .table_import_index_rel_sleb64 => reloc_sleb64_table_index_rel(sliced_code, .fromSymbolName(wasm, pointee.symbol_name)),
             .table_import_index_sleb => reloc_sleb_table_index(sliced_code, .fromSymbolName(wasm, pointee.symbol_name), wasm),
             .table_import_index_sleb64 => reloc_sleb64_table_index(sliced_code, .fromSymbolName(wasm, pointee.symbol_name), wasm),
 
@@ -3167,8 +3176,8 @@ fn applyRelocs(code: []u8, code_offset: u32, relocs: Wasm.ObjectRelocation.Itera
             .memory_addr_leb => reloc_leb_addr(sliced_code, .fromObjectData(wasm, pointee.data, addend.*)),
             .memory_addr_leb64 => reloc_leb64_addr(sliced_code, .fromObjectData(wasm, pointee.data, addend.*)),
             .memory_addr_locrel_i32 => @panic("TODO implement relocation memory_addr_locrel_i32"),
-            .memory_addr_rel_sleb => @panic("TODO implement relocation memory_addr_rel_sleb"),
-            .memory_addr_rel_sleb64 => @panic("TODO implement relocation memory_addr_rel_sleb64"),
+            .memory_addr_rel_sleb => reloc_sleb_addr(sliced_code, .fromObjectData(wasm, pointee.data, addend.*)),
+            .memory_addr_rel_sleb64 => reloc_sleb64_addr(sliced_code, .fromObjectData(wasm, pointee.data, addend.*)),
             .memory_addr_sleb => reloc_sleb_addr(sliced_code, .fromObjectData(wasm, pointee.data, addend.*)),
             .memory_addr_sleb64 => reloc_sleb64_addr(sliced_code, .fromObjectData(wasm, pointee.data, addend.*)),
             .memory_addr_tls_sleb => reloc_sleb_addr(sliced_code, .fromObjectDataTls(wasm, pointee.data, addend.*)),
@@ -3179,8 +3188,8 @@ fn applyRelocs(code: []u8, code_offset: u32, relocs: Wasm.ObjectRelocation.Itera
             .memory_addr_import_leb => reloc_leb_addr(sliced_code, .fromSymbolName(wasm, pointee.symbol_name, addend.*)),
             .memory_addr_import_leb64 => reloc_leb64_addr(sliced_code, .fromSymbolName(wasm, pointee.symbol_name, addend.*)),
             .memory_addr_import_locrel_i32 => @panic("TODO implement relocation memory_addr_import_locrel_i32"),
-            .memory_addr_import_rel_sleb => @panic("TODO implement relocation memory_addr_import_rel_sleb"),
-            .memory_addr_import_rel_sleb64 => @panic("TODO implement memory_addr_import_rel_sleb64"),
+            .memory_addr_import_rel_sleb => reloc_sleb_addr(sliced_code, .fromSymbolName(wasm, pointee.symbol_name, addend.*)),
+            .memory_addr_import_rel_sleb64 => reloc_sleb64_addr(sliced_code, .fromSymbolName(wasm, pointee.symbol_name, addend.*)),
             .memory_addr_import_sleb => reloc_sleb_addr(sliced_code, .fromSymbolName(wasm, pointee.symbol_name, addend.*)),
             .memory_addr_import_sleb64 => reloc_sleb64_addr(sliced_code, .fromSymbolName(wasm, pointee.symbol_name, addend.*)),
             .memory_addr_import_tls_sleb => reloc_sleb_addr(sliced_code, .fromSymbolNameTls(wasm, pointee.symbol_name, addend.*)),
@@ -3216,6 +3225,14 @@ fn reloc_sleb_table_index(code: []u8, i: IndirectFunctionTableIndex, wasm: *cons
 
 fn reloc_sleb64_table_index(code: []u8, i: IndirectFunctionTableIndex, wasm: *const Wasm) void {
     leb.writeSignedFixed(10, code[0..10], i.toAbi(wasm));
+}
+
+fn reloc_sleb_table_index_rel(code: []u8, i: IndirectFunctionTableIndex) void {
+    leb.writeSignedFixed(5, code[0..5], @backingInt(i));
+}
+
+fn reloc_sleb64_table_index_rel(code: []u8, i: IndirectFunctionTableIndex) void {
+    leb.writeSignedFixed(10, code[0..10], @backingInt(i));
 }
 
 fn reloc_u32_function(code: []u8, function: Wasm.OutputFunctionIndex) void {

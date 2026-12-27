@@ -1,6 +1,7 @@
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
+    const optimize = b.standardOptimizeOption(.{});
     const wasm32_wasi = b.resolveTargetQuery(.{
         .cpu_arch = .wasm32,
         .os_tag = .wasi,
@@ -18,7 +19,7 @@ pub fn build(b: *std.Build) void {
         .name = "growable-heap",
         .root_module = b.createModule(.{
             .target = wasm32_wasi,
-            .optimize = .ReleaseFast,
+            .optimize = optimize,
             .link_libc = true,
         }),
         .use_lld = false,
@@ -32,6 +33,7 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("empty.zig"),
             .target = wasm32_freestanding,
+            .optimize = optimize,
         }),
         .use_lld = false,
     });
@@ -44,6 +46,7 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("empty.zig"),
             .target = wasm64_freestanding,
+            .optimize = optimize,
         }),
         .use_lld = false,
     });

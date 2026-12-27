@@ -1,19 +1,20 @@
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
-    const normal = compileTable(b, "normal", &.{
+    const optimize = b.standardOptimizeOption(.{});
+    const normal = compileTable(b, optimize, "normal", &.{
         "--export-table",
         "--export=__table_base",
     });
-    const growable = compileTable(b, "growable", &.{
+    const growable = compileTable(b, optimize, "growable", &.{
         "--growable-table",
         "--export-table",
     });
-    const imported = compileTable(b, "imported", &.{
+    const imported = compileTable(b, optimize, "imported", &.{
         "--import-table",
         "--export-table",
     });
-    const imported_growable = compileTable(b, "imported-growable", &.{
+    const imported_growable = compileTable(b, optimize, "imported-growable", &.{
         "--import-table",
         "--growable-table",
         "--export-table",
@@ -35,7 +36,7 @@ pub fn build(b: *std.Build) void {
         "-target",
         "wasm32-freestanding",
         "-O",
-        "ReleaseFast",
+        @tagName(optimize),
         "-fno-lld",
         "-fno-entry",
         "--export=check",
@@ -44,7 +45,7 @@ pub fn build(b: *std.Build) void {
     overflow.addFileArg(b.path("table.c"));
     _ = overflow.addPrefixedOutputFileArg("-femit-bin=", "overflow.wasm");
     overflow.expectExitCode(1);
-    overflow.expectStdErrMatch("table base value 4294967295 leaves insufficient room for 2 function(s)");
+    overflow.expectStdErrMatch("table base value 4294967295 leaves insufficient room for");
 
     const run_step = b.step("run", "Run table base tests");
     run_step.dependOn(&invoke.step);
@@ -55,14 +56,19 @@ pub fn build(b: *std.Build) void {
     b.default_step = run_step;
 }
 
-fn compileTable(b: *std.Build, name: []const u8, flags: []const []const u8) std.Build.LazyPath {
+fn compileTable(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    name: []const u8,
+    flags: []const []const u8,
+) std.Build.LazyPath {
     const compile = b.addSystemCommand(&.{
         b.graph.zig_exe,
         "build-exe",
         "-target",
         "wasm32-freestanding",
         "-O",
-        "ReleaseFast",
+        @tagName(optimize),
         "-fno-lld",
         "-fno-entry",
         "--export=check",
