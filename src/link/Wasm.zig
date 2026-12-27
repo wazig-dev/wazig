@@ -1973,7 +1973,7 @@ pub const ObjectGlobalIndex = enum(u32) {
         if (global.flags.binding != .weak) return i;
         const import_name = global.name.unwrap().?;
         const import = wasm.object_global_imports.getPtr(import_name).?;
-        assert(import.resolution != .unresolved); // otherwise it should resolve to this one.
+        if (import.resolution == .unresolved) return i;
         return import.resolution.unpack(wasm).object_global;
     }
 };
@@ -1991,7 +1991,7 @@ pub const ObjectTagIndex = enum(u32) {
         if (tag.flags.binding != .weak) return index;
         const import_name = tag.name.unwrap().?;
         const import = wasm.object_tag_imports.getPtr(import_name).?;
-        assert(import.resolution != .unresolved);
+        if (import.resolution == .unresolved) return index;
         return import.resolution.unpack().object_tag;
     }
 };
