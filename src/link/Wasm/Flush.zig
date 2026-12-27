@@ -2084,6 +2084,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             comp.config.wasi_exec_model;
 
         var missing_export: []const u8 = undefined;
+        var component_error: []const u8 = undefined;
         const component_bytes = Wasm.component.linkComponent(gpa, binary_bytes.items, .{
             .exec_model = exec_model,
             .wasi_version = if (target.os.tag == .wasip3) .p3 else .p2,
@@ -2092,11 +2093,16 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             .component_types = component_types,
             .custom_adapter_bytes = custom_adapter_bytes,
             .missing_export = &missing_export,
+            .component_error = &component_error,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.MissingWorldExport => {
                 defer gpa.free(missing_export);
                 return diags.fail("the WIT world exports '{s}', but the program does not", .{missing_export});
+            },
+            error.InvalidWorldExport => {
+                defer gpa.free(component_error);
+                return diags.fail("{s}", .{component_error});
             },
             else => return diags.fail("failed to build WASI component: {s}", .{@errorName(err)}),
         };

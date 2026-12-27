@@ -127,6 +127,9 @@ pub const LinkComponentOptions = struct {
     /// When `linkComponent` fails with `error.MissingWorldExport`, set to the name of the
     /// function that the world exports and the core module does not. Allocated with `gpa`.
     missing_export: ?*[]const u8 = null,
+    /// When `linkComponent` fails with `error.InvalidWorldExport`, set to an actionable
+    /// explanation. Allocated with `gpa`.
+    component_error: ?*[]const u8 = null,
 };
 
 /// Encode `world_name` from `wit_source` (resolving against bundled `wasi-canon/`
@@ -243,6 +246,9 @@ pub fn worldExportSymbols(arena: Allocator, opts: LinkComponentOptions) ![]const
         for (ext.funcs) |func| {
             const name = try std.fmt.allocPrint(arena, "{s}#{s}", .{ ext.qualified_name, func.name });
             try symbols.append(arena, name);
+            try symbols.append(arena, try std.fmt.allocPrint(arena, "[async-lift]{s}", .{name}));
+            try symbols.append(arena, try std.fmt.allocPrint(arena, "[callback][async-lift]{s}", .{name}));
+            try symbols.append(arena, try std.fmt.allocPrint(arena, "[async-lift-stackful]{s}", .{name}));
             try symbols.append(arena, try std.fmt.allocPrint(arena, "cabi_post_{s}", .{name}));
         }
         for (ext.type_slots) |slot| switch (slot) {
@@ -254,9 +260,27 @@ pub fn worldExportSymbols(arena: Allocator, opts: LinkComponentOptions) ![]const
         };
     }
     for (decoded.func_externs) |func| {
-        if (func.is_export) try symbols.append(arena, func.name);
+        if (func.is_export) {
+            try symbols.append(arena, func.name);
+            try symbols.append(arena, try std.fmt.allocPrint(arena, "[async-lift]{s}", .{func.name}));
+            try symbols.append(arena, try std.fmt.allocPrint(arena, "[callback][async-lift]{s}", .{func.name}));
+            try symbols.append(arena, try std.fmt.allocPrint(arena, "[async-lift-stackful]{s}", .{func.name}));
+        }
     }
     return symbols.items;
+}
+
+fn exportsLiftedFunc(
+    arena: Allocator,
+    core_iface: *const adapter.core_imports.CoreInterface,
+    name: []const u8,
+) !bool {
+    if (exportsFunc(core_iface, name)) return true;
+    for ([_][]const u8{ "[async-lift]", "[async-lift-stackful]" }) |prefix| {
+        const candidate = try std.fmt.allocPrint(arena, "{s}{s}", .{ prefix, name });
+        if (exportsFunc(core_iface, candidate)) return true;
+    }
+    return false;
 }
 
 /// Name of a function that the world embedded in `core_wasm` exports and the module does not.
@@ -271,11 +295,11 @@ fn findMissingExport(
         if (!ext.is_export) continue;
         for (ext.funcs) |func| {
             const name = try std.fmt.allocPrint(arena, "{s}#{s}", .{ ext.qualified_name, func.name });
-            if (!exportsFunc(core_iface, name)) return name;
+            if (!try exportsLiftedFunc(arena, core_iface, name)) return name;
         }
     }
     for (decoded.func_externs) |func| {
-        if (func.is_export and !exportsFunc(core_iface, func.name)) return func.name;
+        if (func.is_export and !try exportsLiftedFunc(arena, core_iface, func.name)) return func.name;
     }
     return null;
 }
@@ -646,7 +670,9 @@ pub fn linkComponent(
     }
 
     if (try findMissingExport(ar, working_core, core_iface)) |name| return missingExport(gpa, opts, name);
-    return buildComponent(gpa, working_core);
+    return build_component.buildComponentWithOptions(gpa, working_core, .{
+        .diagnostic = opts.component_error,
+    });
 }
 
 fn missingExport(gpa: Allocator, opts: LinkComponentOptions, name: []const u8) error{ OutOfMemory, MissingWorldExport } {
@@ -1000,10 +1026,16 @@ test "worldExportSymbols: functions, destructors, and post-return functions" {
     });
     const expected = [_][]const u8{
         "docs:shop/carts@0.1.0#[method]cart.add",
+        "[async-lift]docs:shop/carts@0.1.0#[method]cart.add",
+        "[callback][async-lift]docs:shop/carts@0.1.0#[method]cart.add",
+        "[async-lift-stackful]docs:shop/carts@0.1.0#[method]cart.add",
         "docs:shop/carts@0.1.0#describe",
         "cabi_post_docs:shop/carts@0.1.0#describe",
         "docs:shop/carts@0.1.0#[dtor]cart",
         "ping",
+        "[async-lift]ping",
+        "[callback][async-lift]ping",
+        "[async-lift-stackful]ping",
     };
     for (expected) |name| {
         for (symbols) |symbol| {
@@ -1175,8 +1207,8 @@ test "linkComponent: exports an interface with async functions and resources" {
         "\x01\x08\x02\x60\x01\x7f\x00\x60\x00\x00" ++
         "\x02\x41\x02\x0d[export]t:t/e\x0e[task-return]f\x00\x00\x0d[export]t:t/e\x10[resource-drop]r\x00\x00" ++
         "\x03\x02\x01\x01" ++
-        "\x07\x0b\x01\x07t:t/e#f\x00\x02" ++
-        "\x0a\x04\x01\x02\x00\x0b";
+        "\x07\x20\x01\x1c[async-lift-stackful]t:t/e#f\x00\x02" ++
+        "\x0a\x08\x01\x06\x00\x41\x00\x10\x00\x0b";
     const bytes = try linkComponent(testing.allocator, core, .{
         .exec_model = .reactor,
         .wasi_version = .p3,
@@ -1254,37 +1286,26 @@ test "WASI 0.3.0: encodeWorldFromSource and linkComponent P3 command" {
     defer testing.allocator.free(cli_p3_qual_payload);
     try testing.expectEqualSlices(u8, cli_p3_payload, cli_p3_qual_payload);
 
-    // 2. Minimal P3 command core module importing
-    // `"[export]wasi:cli/run@0.3.0" "[task-return]run"` ((i32) -> ()) and
-    // exporting `"memory"` (mem 0) + `"wasi:cli/run@0.3.0#run"` (() -> ()).
+    // 2. Minimal P3 command core module exporting `"memory"` (mem 0) +
+    // `"wasi:cli/run@0.3.0#run"` (() -> i32).
     const pure_p3_core = [_]u8{
         0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-        // type section: 2 types: 0 = (i32) -> (), 1 = () -> ()
-        0x01, 0x08, 0x02, 0x60, 0x01, 0x7f, 0x00, 0x60,
-        0x00, 0x00,
-        // import section: 1 import: "[export]wasi:cli/run@0.3.0" "[task-return]run" (func type 0)
-        0x02, 47,   0x01, 26,   '[',  'e',
-        'x',  'p',  'o',  'r',  't',  ']',  'w',  'a',
-        's',  'i',  ':',  'c',  'l',  'i',  '/',  'r',
-        'u',  'n',  '@',  '0',  '.',  '3',  '.',  '0',
-        16,   '[',  't',  'a',  's',  'k',  '-',  'r',
-        'e',  't',  'u',  'r',  'n',  ']',  'r',  'u',
-        'n',  0x00, 0x00,
-        // function section: 1 defined func (type 1)
-        0x03, 0x02, 0x01, 0x01,
+        // type section: () -> i32
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+        // function section: 1 defined func (type 0)
+        0x03,
+        0x02, 0x01, 0x00,
         // memory section: 1 memory (min 1 page)
-        0x05,
-        0x03, 0x01, 0x00, 0x01,
+        0x05, 0x03, 0x01, 0x00, 0x01,
         // export section: "memory" (mem 0) + "wasi:cli/run@0.3.0#run" (func 1)
-        0x07, 35,   0x02, 6,
-        'm',  'e',  'm',  'o',  'r',  'y',  0x02, 0x00,
-        22,   'w',  'a',  's',  'i',  ':',  'c',  'l',
-        'i',  '/',  'r',  'u',  'n',  '@',  '0',  '.',
-        '3',  '.',  '0',  '#',  'r',  'u',  'n',  0x00,
-        0x01,
-        // code section: i32.const 0; call 0; end
-        0x0a, 0x08, 0x01, 0x06, 0x00, 0x41, 0x00,
-        0x10, 0x00, 0x0b,
+        0x07, 35,   0x02, 6,    'm',  'e',  'm',  'o',
+        'r',  'y',  0x02, 0x00, 22,   'w',  'a',  's',
+        'i',  ':',  'c',  'l',  'i',  '/',  'r',  'u',
+        'n',  '@',  '0',  '.',  '3',  '.',  '0',  '#',
+        'r',  'u',  'n',  0x00, 0x00,
+        // code section: i32.const 0; end
+        0x0a, 0x06, 0x01,
+        0x04, 0x00, 0x41, 0x00, 0x0b,
     };
 
     const p3_comp = try linkComponent(testing.allocator, &pure_p3_core, .{
@@ -1381,17 +1402,19 @@ test "WASI 0.3.0: custom WIT async world with record/variant/result, multi-task-
     var core = std.ArrayList(u8).empty;
     try core.appendSlice(ar, "\x00asm\x01\x00\x00\x00");
 
-    // Section 1: Type section (6 func types)
+    // Section 1: Type section (8 func types)
     {
         var sec = std.ArrayList(u8).empty;
         try sec.appendSlice(ar, &.{
-            6,
+            8,
             0x60, 1, 0x7f, 1, 0x7f, // 0: (i32) -> i32
             0x60, 1, 0x7f, 0, // 1: (i32) -> ()
             0x60, 3, 0x7f, 0x7f, 0x7f, 0, // 2: (i32, i32, i32) -> ()
             0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, // 3: (i32x4) -> i32
             0x60, 2, 0x7f, 0x7f, 1, 0x7f, // 4: (i32, i32) -> i32
-            0x60, 5, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, // 5: (i32x5) -> i32
+            0x60, 2, 0x7f, 0x7f, 0, // 5: (i32, i32) -> ()
+            0x60, 1, 0x7f, 0, // 6: (i32) -> ()
+            0x60, 1, 0x7f, 0, // 7: (i32) -> ()
         });
         try H.appendSec(ar, &core, 1, sec.items);
     }
@@ -1415,7 +1438,7 @@ test "WASI 0.3.0: custom WIT async world with record/variant/result, multi-task-
     }
 
     // Section 3: Function section (5 defined funcs: indices 4..8)
-    try H.appendSec(ar, &core, 3, &.{ 5, 3, 4, 4, 5, 0 });
+    try H.appendSec(ar, &core, 3, &.{ 5, 3, 4, 5, 6, 7 });
 
     // Section 5: Memory section (1 memory, min 1 page)
     try H.appendSec(ar, &core, 5, &.{ 1, 0x00, 1 });
@@ -1429,9 +1452,9 @@ test "WASI 0.3.0: custom WIT async world with record/variant/result, multi-task-
         const exps = [_]struct { n: []const u8, idx: u8 }{
             .{ .n = "cabi_realloc", .idx = 4 },
             .{ .n = "example:custom-p3/calc@0.1.0#sync-add", .idx = 5 },
-            .{ .n = "example:custom-p3/calc@0.1.0#async-add", .idx = 6 },
-            .{ .n = "example:custom-p3/calc@0.1.0#async-eval", .idx = 7 },
-            .{ .n = "example:custom-p3/calc@0.1.0#async-sum17", .idx = 8 },
+            .{ .n = "[async-lift-stackful]example:custom-p3/calc@0.1.0#async-add", .idx = 6 },
+            .{ .n = "[async-lift-stackful]example:custom-p3/calc@0.1.0#async-eval", .idx = 7 },
+            .{ .n = "[async-lift-stackful]example:custom-p3/calc@0.1.0#async-sum17", .idx = 8 },
         };
         for (exps) |ex| {
             try H.appendStr(ar, &sec, ex.n);
@@ -1440,13 +1463,15 @@ test "WASI 0.3.0: custom WIT async world with record/variant/result, multi-task-
         try H.appendSec(ar, &core, 7, sec.items);
     }
 
-    // Section 10: Code section (5 bodies returning 0)
+    // Section 10: realloc + sync result, then three stackful bodies that call task.return.
     {
         var sec = std.ArrayList(u8).empty;
         try H.appendU32(ar, &sec, 5);
-        for (0..5) |_| {
-            try sec.appendSlice(ar, &.{ 4, 0, 0x41, 0x00, 0x0b });
-        }
+        try sec.appendSlice(ar, &.{ 4, 0, 0x41, 0x00, 0x0b });
+        try sec.appendSlice(ar, &.{ 4, 0, 0x41, 0x00, 0x0b });
+        try sec.appendSlice(ar, &.{ 6, 0, 0x41, 0x00, 0x10, 0x01, 0x0b });
+        try sec.appendSlice(ar, &.{ 10, 0, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0x10, 0x02, 0x0b });
+        try sec.appendSlice(ar, &.{ 6, 0, 0x41, 0x00, 0x10, 0x03, 0x0b });
         try H.appendSec(ar, &core, 10, sec.items);
     }
 

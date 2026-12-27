@@ -180,15 +180,10 @@ fn startWasip2Command() callconv(.c) i32 {
     return if (status == 0) 0 else 1;
 }
 
-extern "[task-return]wasi:cli/run@0.3.0#run" fn @"task-return"(result: i32) callconv(.c) void;
-
-fn startWasip3Command() callconv(.c) void {
+fn startWasip3Command() callconv(.c) i32 {
     const status = @call(.always_inline, callMain, .{ {}, std.process.Environ.Block.global });
-    if (status == 0) {
-        @"task-return"(0);
-    } else {
-        std.os.wasi.proc_exit(status);
-    }
+    if (status != 0) std.os.wasi.proc_exit(status);
+    return 0;
 }
 
 fn startWasip2Preview1() callconv(.c) void {
