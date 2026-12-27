@@ -63,6 +63,10 @@ pub fn build(b: *std.Build) void {
     waitables.root_module.addCSourceFile(.{ .file = b.path("poll_waitables.c") });
     link_step.dependOn(&waitables.step);
 
+    const run_waitables = addRunPreview3(b, waitables);
+    run_waitables.expectStdOutEqual("ok\n");
+    run_step.dependOn(&run_waitables.step);
+
     const getsockopt = b.addExecutable(.{
         .name = "getsockopt",
         .root_module = b.createModule(.{
@@ -74,7 +78,14 @@ pub fn build(b: *std.Build) void {
     getsockopt.root_module.addCSourceFile(.{ .file = b.path("getsockopt.c") });
     link_step.dependOn(&getsockopt.step);
 
-    const run_getsockopt = b.addSystemCommand(&.{
+    const run_getsockopt = addRunPreview3(b, getsockopt);
+    run_getsockopt.expectStdOutEqual("ok\n");
+    run_step.dependOn(&run_getsockopt.step);
+}
+
+/// `-fwasmtime` does not pass the flags that Preview 3 components need.
+fn addRunPreview3(b: *std.Build, exe: *std.Build.Step.Compile) *std.Build.Step.Run {
+    const run = b.addSystemCommand(&.{
         "wasmtime",
         "run",
         "-W",
@@ -82,7 +93,6 @@ pub fn build(b: *std.Build) void {
         "-S",
         "p3=y,inherit-network=y,allow-ip-name-lookup=y",
     });
-    run_getsockopt.addArtifactArg(getsockopt);
-    run_getsockopt.expectStdOutEqual("ok\n");
-    run_step.dependOn(&run_getsockopt.step);
+    run.addArtifactArg(exe);
+    return run;
 }

@@ -25,22 +25,22 @@ static int64_t now(void) {
     return ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-static struct __wazig_waitable start_wait(int milliseconds) {
+static struct __wasip3_waitable start_wait(int milliseconds) {
     uint32_t status = wait_for((uint64_t)milliseconds * 1000000);
     CHECK((status & 0xf) != SUBTASK_RETURNED);
-    return (struct __wazig_waitable){.waitable = (int32_t)(status >> 4)};
+    return (struct __wasip3_waitable){.waitable = (int32_t)(status >> 4)};
 }
 
 int main(void) {
-    struct __wazig_waitable items[2] = {start_wait(400), start_wait(100)};
+    struct __wasip3_waitable items[2] = {start_wait(400), start_wait(100)};
 
     int64_t start = now();
-    CHECK(__wazig_poll_waitables(NULL, 0, 0, items, 2) == 0);
-    CHECK(__wazig_poll_waitables(NULL, 0, 20, items, 2) == 0);
+    CHECK(__wasip3_poll_waitables(NULL, 0, 0, items, 2) == 0);
+    CHECK(__wasip3_poll_waitables(NULL, 0, 20, items, 2) == 0);
     CHECK(now() - start < 90);
 
     // Without a timeout, the first waitable to finish ends the wait.
-    CHECK(__wazig_poll_waitables(NULL, 0, -1, items, 2) == 1);
+    CHECK(__wasip3_poll_waitables(NULL, 0, -1, items, 2) == 1);
     CHECK(items[0].event == 0);
     CHECK(items[1].event == EVENT_SUBTASK && (items[1].payload & 0xf) == SUBTASK_RETURNED);
     CHECK(now() - start >= 60 && now() - start < 350);
@@ -48,27 +48,27 @@ int main(void) {
 
     // Descriptors that are negative are ignored, so only the waitable ends the wait.
     struct pollfd ignored = {.fd = -1, .events = POLLIN};
-    struct __wazig_waitable wait = start_wait(50);
-    CHECK(__wazig_poll_waitables(&ignored, 1, -1, &wait, 1) == 1 && wait.event == EVENT_SUBTASK);
+    struct __wasip3_waitable wait = start_wait(50);
+    CHECK(__wasip3_poll_waitables(&ignored, 1, -1, &wait, 1) == 1 && wait.event == EVENT_SUBTASK);
     subtask_drop(wait.waitable);
 
     // This returns for the descriptor before it waits. A later poll must not use the waitables.
     struct pollfd invalid = {.fd = 999, .events = 0};
     struct pollfd fd = {.fd = 1, .events = POLLOUT};
     wait = start_wait(50);
-    CHECK(__wazig_poll_waitables(&invalid, 1, -1, &wait, 1) == 1 && invalid.revents == POLLNVAL);
+    CHECK(__wasip3_poll_waitables(&invalid, 1, -1, &wait, 1) == 1 && invalid.revents == POLLNVAL);
     nanosleep(&(struct timespec){.tv_nsec = 100000000}, NULL);
     CHECK(poll(&fd, 1, 0) == 1 && wait.event == 0);
-    CHECK(__wazig_poll_waitables(NULL, 0, 0, &wait, 1) == 1 && wait.event == EVENT_SUBTASK);
+    CHECK(__wasip3_poll_waitables(NULL, 0, 0, &wait, 1) == 1 && wait.event == EVENT_SUBTASK);
     subtask_drop(wait.waitable);
 
     // An event that is already there is returned with a descriptor that is always ready.
     nanosleep(&(struct timespec){.tv_nsec = 450000000}, NULL);
-    CHECK(__wazig_poll_waitables(&fd, 1, -1, items, 1) == 2);
+    CHECK(__wasip3_poll_waitables(&fd, 1, -1, items, 1) == 2);
     CHECK(fd.revents == POLLOUT && items[0].event == EVENT_SUBTASK);
     subtask_drop(items[0].waitable);
 
-    CHECK(__wazig_poll_waitables(&fd, 1, 0, NULL, 0) == 1);
+    CHECK(__wasip3_poll_waitables(&fd, 1, 0, NULL, 0) == 1);
     puts("ok");
     return 0;
 }
