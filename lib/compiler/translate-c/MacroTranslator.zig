@@ -1197,6 +1197,16 @@ fn parseCAbstractDeclarator(mt: *MacroTranslator, node: ZigNode) ParseError!ZigN
     return node;
 }
 
+fn builtinMaxArgs(callee: ZigNode) ?usize {
+    const field_access = callee.castTag(.field_access) orelse return null;
+    const lhs = field_access.data.lhs.castTag(.identifier) orelse return null;
+    if (!std.mem.eql(u8, lhs.data, "__builtin")) return null;
+    for (builtins.map.values()) |builtin| {
+        if (std.mem.eql(u8, builtin.name, field_access.data.field_name)) return builtin.max_args;
+    }
+    return null;
+}
+
 fn parseCPostfixExpr(mt: *MacroTranslator, scope: *Scope, type_name: ?ZigNode) ParseError!ZigNode {
     var node = try mt.parseCPostfixExprInner(scope, type_name);
     // In C the preprocessor would handle concatting strings while expanding macros.
@@ -1322,6 +1332,7 @@ fn parseCPostfixExprInner(mt: *MacroTranslator, scope: *Scope, type_name: ?ZigNo
                             },
                         }
                     }
+                    if (builtinMaxArgs(node)) |max_args| args.shrinkRetainingCapacity(@min(args.items.len, max_args));
                     node = try ZigTag.call.create(arena, .{ .lhs = node, .args = try arena.dupe(ZigNode, args.items) });
                 }
             },

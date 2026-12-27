@@ -199,6 +199,11 @@ pub const QualType = packed struct(u32) {
         return .{ ._index = qt._index };
     }
 
+    /// Return the underlying value type of an atomic type, or the original type otherwise.
+    pub fn nonAtomic(qt: QualType, comp: *const Compilation) QualType {
+        return qt.get(comp, .atomic) orelse qt;
+    }
+
     pub fn withQualifiers(target: QualType, quals_from: QualType) QualType {
         return .{
             ._index = target._index,
@@ -624,7 +629,7 @@ pub const QualType = packed struct(u32) {
                 if (comp.langopts.emulate != .msvc) return size;
                 switch (qt.type(comp)) {
                     .typedef => |typedef| {
-                        if (comp.type_store.requested_aligns.get(qt) == null) {
+                        if (comp.type_store.requested_aligns.get(qt.unqualified()) == null) {
                             return typedef.base.sizeofOrNull(comp);
                         }
                     },
@@ -1123,10 +1128,27 @@ pub const QualType = packed struct(u32) {
         return qt.scalarKind(comp).isPointer();
     }
 
+    pub const Qualifiers = struct {
+        @"const": bool,
+        @"volatile": bool,
+        restrict: bool,
+    };
+
+    /// Qualifiers of an array and of its elements are the same thing, so this includes both.
+    pub fn qualifiers(qt: QualType, comp: *const Compilation) Qualifiers {
+        var res: Qualifiers = .{ .@"const" = qt.@"const", .@"volatile" = qt.@"volatile", .restrict = qt.restrict };
+        var cur = qt;
+        while (cur.get(comp, .array)) |array_ty| {
+            cur = array_ty.elem;
+            res.@"const" = res.@"const" or cur.@"const";
+            res.@"volatile" = res.@"volatile" or cur.@"volatile";
+            res.restrict = res.restrict or cur.restrict;
+        }
+        return res;
+    }
+
     pub fn eqlQualified(a_qt: QualType, b_qt: QualType, comp: *const Compilation) bool {
-        if (a_qt.@"const" != b_qt.@"const") return false;
-        if (a_qt.@"volatile" != b_qt.@"volatile") return false;
-        if (a_qt.restrict != b_qt.restrict) return false;
+        if (!std.meta.eql(a_qt.qualifiers(comp), b_qt.qualifiers(comp))) return false;
 
         return a_qt.eql(b_qt, comp);
     }
@@ -1284,7 +1306,7 @@ pub const QualType = packed struct(u32) {
 
     pub fn requestedAlignment(qt: QualType, comp: *const Compilation) ?u32 {
         if (qt.isInvalid()) return null;
-        const own_alignment = comp.type_store.requested_aligns.get(qt);
+        const own_alignment = comp.type_store.requested_aligns.get(qt.unqualified());
         const base_alignment = switch (qt.type(comp)) {
             .typeof => |typeof| typeof.base.requestedAlignment(comp),
             .typedef => |typedef| typedef.base.requestedAlignment(comp),
@@ -2073,6 +2095,7 @@ extra: std.ArrayList(u32) = .empty,
 anon_name_arena: std.heap.ArenaAllocator.State = .{},
 /// Alignment is a decl attribute in C but since it matters for sizeof calculations
 /// it is additionally stored here.
+/// The keys are unqualified.
 requested_aligns: std.AutoHashMapUnmanaged(QualType, u32) = .empty,
 
 wchar: QualType = .invalid,
@@ -2153,6 +2176,29 @@ pub fn putExtra(ts: *TypeStore, gpa: std.mem.Allocator, ty: Type) !Index {
     const index = try ts.types.addOne(gpa);
     try ts.set(gpa, ty, index);
     return @fromBackingInt(@intCast(index));
+}
+
+pub fn setFuncReturnType(ts: *TypeStore, func_qt: QualType, return_qt: QualType) void {
+    const index = @backingInt(func_qt._index);
+    var repr = ts.types.get(index);
+    std.debug.assert(switch (repr.tag) {
+        .func,
+        .func_variadic,
+        .func_old_style,
+        .func_attributed,
+        .func_zero,
+        .func_variadic_zero,
+        .func_old_style_zero,
+        .func_attributed_zero,
+        .func_one,
+        .func_variadic_one,
+        .func_old_style_one,
+        .func_attributed_one,
+        => true,
+        else => false,
+    });
+    repr.data[0] = @bitCast(return_qt);
+    ts.types.set(index, repr);
 }
 
 pub fn set(ts: *TypeStore, gpa: std.mem.Allocator, ty: Type, index: usize) !void {
@@ -2424,27 +2470,131 @@ pub fn initNamedTypes(ts: *TypeStore, comp: *Compilation) !void {
         },
     };
 
+    const darwin_macho_bsd = os.isDarwin() or comp.target.ofmt == .macho or os == .openbsd or os == .netbsd;
     const ptr_width = comp.target.ptrBitWidth();
-    ts.ptrdiff = if (arch == .wasm32)
+
+    ts.ptrdiff = if (os == .haiku)
         .long
-    else if (os == .windows and ptr_width == 64)
-        .long_long
-    else switch (ptr_width) {
-        16 => .int,
-        32 => .int,
-        64 => .long,
-        else => unreachable,
+    else switch (arch) {
+        .aarch64, .aarch64_be => if (os == .windows)
+            .long_long
+        else
+            .long,
+        .amdgcn => .long,
+        .arc => .int,
+        .arm, .armeb, .thumb, .thumbeb => if (darwin_macho_bsd) .long else .int,
+        .avr => .int,
+        .bpfeb,
+        .bpfel,
+        => .long,
+        .csky => .int,
+        .hexagon => .int,
+        .loongarch32 => .int,
+        .loongarch64 => .long,
+        .m68k => .int,
+        .mips, .mipsel, .mips64, .mips64el => switch (comp.target.mipsAbi()) {
+            .o32 => .int,
+            .n32 => .int,
+            .n64 => .long,
+        },
+        .msp430 => .int,
+        .nvptx => .int,
+        .nvptx64 => .long,
+        .powerpc, .powerpcle => .int,
+        .riscv32 => .int,
+        .sparc => if (os == .netbsd or os == .openbsd)
+            .long
+        else
+            .int,
+        .spirv32 => .int,
+        .spirv64 => .long,
+        .ve => .long,
+        .wasm32 => .long,
+        .wasm64 => .long,
+        .x86 => if (os == .openbsd)
+            .long
+        else if (os.isDarwin())
+            .long
+        else if (os == .rtems)
+            .long
+        else
+            .int,
+        .x86_64 => if (os == .uefi or os == .windows)
+            .long_long
+        else if (ptr_width == 32)
+            .int
+        else
+            .long,
+        .xcore => .int,
+        .xtensa, .xtensaeb => .int,
+        else => switch (ptr_width) {
+            16 => .int,
+            32 => .int,
+            64 => .long,
+            else => unreachable,
+        },
     };
 
-    ts.size = if (arch == .wasm32)
+    ts.size = if (os == .haiku)
         .ulong
-    else if (os == .windows and ptr_width == 64)
-        .ulong_long
-    else switch (ptr_width) {
-        16 => .uint,
-        32 => .uint,
-        64 => .ulong,
-        else => unreachable,
+    else switch (arch) {
+        .aarch64, .aarch64_be => if (os == .windows)
+            .ulong_long
+        else
+            .ulong,
+        .amdgcn => .ulong,
+        .arc => .uint,
+        .arm, .armeb, .thumb, .thumbeb => if (darwin_macho_bsd) .ulong else .uint,
+        .avr => .uint,
+        .bpfeb,
+        .bpfel,
+        => .ulong,
+        .csky => .uint,
+        .hexagon => .uint,
+        .loongarch32 => .uint,
+        .loongarch64 => .ulong,
+        .m68k => .uint,
+        .mips, .mipsel, .mips64, .mips64el => switch (comp.target.mipsAbi()) {
+            .o32 => .uint,
+            .n32 => .uint,
+            .n64 => .ulong,
+        },
+        .msp430 => .uint,
+        .nvptx => .uint,
+        .nvptx64 => .ulong,
+        .powerpc, .powerpcle => .uint,
+        .riscv32 => .uint,
+        .sparc => if (os == .netbsd or os == .openbsd)
+            .ulong
+        else
+            .uint,
+        .spirv32 => .uint,
+        .spirv64 => .ulong,
+        .ve => .ulong,
+        .wasm32 => .ulong,
+        .wasm64 => .ulong,
+        .x86 => if (os == .openbsd)
+            .ulong
+        else if (os.isDarwin())
+            .ulong
+        else if (os == .rtems)
+            .ulong
+        else
+            .uint,
+        .x86_64 => if (os == .uefi or os == .windows)
+            .ulong_long
+        else if (ptr_width == 32)
+            .uint
+        else
+            .ulong,
+        .xcore => .uint,
+        .xtensa, .xtensaeb => .uint,
+        else => switch (ptr_width) {
+            16 => .uint,
+            32 => .uint,
+            64 => .ulong,
+            else => unreachable,
+        },
     };
 
     ts.pid_t = switch (os) {

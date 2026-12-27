@@ -330,7 +330,10 @@ pub fn build(b: *std.Build) void {
         }),
     });
     ordinary_bitcode.lto = .full;
-    ordinary_bitcode.root_module.addCSourceFile(.{ .file = b.path("ordinary_exceptions.cpp") });
+    ordinary_bitcode.root_module.addCSourceFile(.{
+        .file = b.path("ordinary_exceptions.cpp"),
+        .flags = &.{"-fexceptions"},
+    });
 
     const ordinary_object = b.addObject(.{
         .name = "ordinary-exceptions-object",
@@ -339,7 +342,10 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
-    ordinary_object.root_module.addCSourceFile(.{ .file = b.path("ordinary_exceptions.cpp") });
+    ordinary_object.root_module.addCSourceFile(.{
+        .file = b.path("ordinary_exceptions.cpp"),
+        .flags = &.{"-fexceptions"},
+    });
     const compatible = b.addExecutable(.{
         .name = "ordinary-exceptions-with-wasm-eh-object",
         .root_module = b.createModule(.{
@@ -394,7 +400,10 @@ pub fn build(b: *std.Build) void {
         }),
     });
     ordinary_archive.lto = .full;
-    ordinary_archive.root_module.addCSourceFile(.{ .file = b.path("ordinary_archive.cpp") });
+    ordinary_archive.root_module.addCSourceFile(.{
+        .file = b.path("ordinary_archive.cpp"),
+        .flags = &.{"-fexceptions"},
+    });
 
     const unused_archive = addExecutable(b, target_with_exceptions, optimize, "unused-ordinary-exceptions-archive");
     unused_archive.root_module.linkLibrary(ordinary_archive);
@@ -507,9 +516,9 @@ fn addThreadedRun(
     expected_stdout: ?[]const u8,
 ) void {
     const features = if (cpu_arch == .wasm64)
-        "component-model-memory64=y,component-model-async=y,component-model-async-stackful=y,component-model-more-async-builtins=y,component-model-threading=y"
+        "component-model-memory64=y,component-model-async=y,component-model-more-async-builtins=y,component-model-threading=y"
     else
-        "component-model-async=y,component-model-async-stackful=y,component-model-more-async-builtins=y,component-model-threading=y";
+        "component-model-async=y,component-model-more-async-builtins=y,component-model-threading=y";
     const run = b.addSystemCommand(&.{ "wasmtime", "run", "-W", features, "-S", "p3=y" });
     run.addArtifactArg(exe);
     if (expected_stdout) |stdout| run.expectStdOutEqual(stdout);

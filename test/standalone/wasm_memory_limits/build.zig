@@ -1,0 +1,153 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const optimize = b.standardOptimizeOption(.{});
+    const wasm32_wasi = b.resolveTargetQuery(.{
+        .cpu_arch = .wasm32,
+        .os_tag = .wasi,
+    });
+    const wasm32_freestanding = b.resolveTargetQuery(.{
+        .cpu_arch = .wasm32,
+        .os_tag = .freestanding,
+    });
+    const wasm64_freestanding = b.resolveTargetQuery(.{
+        .cpu_arch = .wasm64,
+        .os_tag = .freestanding,
+    });
+
+    const grow = b.addExecutable(.{
+        .name = "growable-heap",
+        .root_module = b.createModule(.{
+            .target = wasm32_wasi,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+        .use_lld = false,
+    });
+    grow.initial_memory = 32 * 1024 * 1024;
+    grow.max_memory = 4 * 1024 * 1024 * 1024;
+    grow.root_module.addCSourceFile(.{ .file = b.path("grow.c") });
+
+    const memory4g = b.addExecutable(.{
+        .name = "memory-4g",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("empty.zig"),
+            .target = wasm32_freestanding,
+            .optimize = optimize,
+        }),
+        .use_lld = false,
+    });
+    memory4g.entry = .disabled;
+    memory4g.initial_memory = 4 * 1024 * 1024 * 1024;
+    memory4g.max_memory = 4 * 1024 * 1024 * 1024;
+
+    const memory64 = b.addExecutable(.{
+        .name = "memory-64",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("empty.zig"),
+            .target = wasm64_freestanding,
+            .optimize = optimize,
+        }),
+        .use_lld = false,
+    });
+    memory64.entry = .disabled;
+    memory64.global_base = 5 * 1024 * 1024 * 1024;
+    memory64.initial_memory = 6 * 1024 * 1024 * 1024;
+    memory64.max_memory = std.math.maxInt(u64) - (std.wasm.page_size - 1);
+
+    const too_large = invalidMemoryCommand(b, "--max-memory=4295032832");
+    too_large.expectExitCode(1);
+    too_large.expectStdErrMatch("maximum memory value 4295032832 exceeds maximum 4294967296");
+
+    const unaligned = invalidMemoryCommand(b, "--initial-memory=65537");
+    unaligned.expectExitCode(1);
+    unaligned.expectStdErrMatch("initial memory value 65537 is not 65536-byte aligned");
+
+    const stack_overflow = invalidMemoryCommandArgs(b, &.{ "--stack", "4294967296" });
+    stack_overflow.expectExitCode(1);
+    stack_overflow.expectStdErrMatch("stack end address 4294967296 exceeds the 32-bit address space");
+
+    const global_base_overflow = invalidMemoryCommand(b, "--global-base=4294900000");
+    global_base_overflow.expectExitCode(1);
+    global_base_overflow.expectStdErrMatch("stack end address");
+    global_base_overflow.expectStdErrMatch("exceeds the 32-bit address space");
+
+    const large_address = compileLargeAddress(b, optimize, false);
+    const large_address_self_hosted = compileLargeAddress(b, optimize, true);
+    const validate_large_address = validate(b, large_address, "large-address.cwasm");
+    const validate_large_address_self_hosted = validate(b, large_address_self_hosted, "large-address-self-hosted.cwasm");
+
+    const run = b.addRunArtifact(grow);
+    const run_step = b.step("run", "Run memory limit tests");
+    run_step.dependOn(&run.step);
+    run_step.dependOn(&memory4g.step);
+    run_step.dependOn(&memory64.step);
+    run_step.dependOn(&too_large.step);
+    run_step.dependOn(&unaligned.step);
+    run_step.dependOn(&stack_overflow.step);
+    run_step.dependOn(&global_base_overflow.step);
+    run_step.dependOn(&validate_large_address.step);
+    run_step.dependOn(&validate_large_address_self_hosted.step);
+
+    // Only link by default, because running needs Wasmtime.
+    const link_step = b.step("link", "Link the programs without running them");
+    for (run_step.dependencies.items) |run_program| {
+        for (run_program.dependencies.items) |link_program| link_step.dependOn(link_program);
+    }
+    b.default_step = link_step;
+}
+
+fn compileLargeAddress(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    self_hosted: bool,
+) std.Build.LazyPath {
+    const command = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build-exe",
+        "-target",
+        "wasm32-freestanding",
+        "-O",
+        @tagName(optimize),
+        "-fno-lld",
+        "-fno-entry",
+        "--export=check",
+        "--global-base=2147483648",
+    });
+    if (self_hosted) {
+        command.addArg("-fno-llvm");
+        command.addFileArg(b.path("large_address.zig"));
+    } else {
+        command.addFileArg(b.path("large_address.c"));
+    }
+    return command.addPrefixedOutputFileArg(
+        "-femit-bin=",
+        if (self_hosted) "large-address-self-hosted.wasm" else "large-address.wasm",
+    );
+}
+
+fn validate(b: *std.Build, input: std.Build.LazyPath, name: []const u8) *std.Build.Step.Run {
+    const command = b.addSystemCommand(&.{ "wasmtime", "compile", "-o" });
+    _ = command.addOutputFileArg(name);
+    command.addFileArg(input);
+    return command;
+}
+
+fn invalidMemoryCommand(b: *std.Build, option: []const u8) *std.Build.Step.Run {
+    return invalidMemoryCommandArgs(b, &.{option});
+}
+
+fn invalidMemoryCommandArgs(b: *std.Build, options: []const []const u8) *std.Build.Step.Run {
+    const command = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build-exe",
+        "-target",
+        "wasm32-freestanding",
+        "-fno-lld",
+        "-fno-entry",
+    });
+    command.addArgs(options);
+    command.addFileArg(b.path("empty.zig"));
+    _ = command.addPrefixedOutputFileArg("-femit-bin=", "invalid.wasm");
+    return command;
+}

@@ -1,6 +1,16 @@
 /* <stddef.h> for the Aro C compiler */
 
-#pragma once
+/* Some libcs define __need_wint_t and then include this header again to get wint_t. */
+#if defined __need_wint_t
+#  undef __need_wint_t
+#  ifndef _WINT_T
+#    define _WINT_T
+     typedef __WINT_TYPE__ wint_t;
+#  endif
+#endif
+
+#ifndef __ARO_STDDEF_H
+#define __ARO_STDDEF_H
 
 #define __STDC_VERSION_STDDEF_H__ 202311L
 
@@ -29,3 +39,5 @@ typedef struct {
 #    define unreachable() __builtin_unreachable()
 #  endif
 #endif
+
+#endif /* __ARO_STDDEF_H */

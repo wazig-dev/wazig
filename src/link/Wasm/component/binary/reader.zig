@@ -92,9 +92,9 @@ pub const ref_null_prefix: u8 = 0x63;
 /// exhaustive: a heaptype missing from this table is rejected, never silently
 /// widened to `funcref`.
 const abstract_heap_types = [_]types.AbstractHeapType{
-    .nocont, .noexn,  .nofunc,  .noextern,
-    .none,   .func,   .extern_, .any,
-    .eq,     .i31,    .struct_, .array,
+    .nocont, .noexn, .nofunc,  .noextern,
+    .none,   .func,  .extern_, .any,
+    .eq,     .i31,   .struct_, .array,
     .exn,    .cont,
 };
 
@@ -882,7 +882,7 @@ const Reader = struct {
             for (0..num_local_decls) |_| {
                 const local_count = try self.readU32();
                 total_locals += local_count;
-                if (total_locals > 50000) return error.TooManyLocals;
+                if (total_locals > std.math.maxInt(u32)) return error.TooManyLocals;
                 const indexed = try self.checkTypeIndex(try self.readValType());
                 for (0..local_count) |_| {
                     try self.module.funcs.items[func_idx].local_types.append(self.allocator, indexed.vt);
@@ -1193,9 +1193,9 @@ test "abstract heap types map to distinct value types" {
     // Every non-nullable internal marker in `ValType` is reachable from the
     // table, so none can be orphaned by a missing heap type entry.
     for ([_]types.ValType{
-        .ref_func,   .ref_extern,   .ref_any,  .ref_none,
-        .ref_nofunc, .ref_noextern, .ref_eq,   .ref_i31,
-        .ref_struct, .ref_array,    .ref_exn,  .ref_noexn,
+        .ref_func,   .ref_extern,   .ref_any, .ref_none,
+        .ref_nofunc, .ref_noextern, .ref_eq,  .ref_i31,
+        .ref_struct, .ref_array,    .ref_exn, .ref_noexn,
         .ref_cont,   .ref_nocont,
     }) |vt| {
         try std.testing.expect(seen.contains(vt));
@@ -1952,11 +1952,14 @@ test "WasmFX continuation types and instructions binary round-trip" {
         // Type section (ID 1): 2 types
         0x01, 0x0c, 0x02,
         // type 0: func (param 0x68 0x75) (result (ref 0x68) (ref 0x75))
-        0x60, 0x02, 0x68, 0x75, 0x02, 0x64, 0x68, 0x64, 0x75,
+        0x60, 0x02, 0x68,
+        0x75, 0x02, 0x64,
+        0x68, 0x64, 0x75,
         // type 1: cont 0 (0x5d 0x00)
         0x5d, 0x00,
         // Function section (ID 3): 1 func of type 0
-        0x03, 0x02, 0x01, 0x00,
+        0x03,
+        0x02, 0x01, 0x00,
         // Code section (ID 10): 1 body
         0x0a, 0x22, 0x01,
         0x20, // body size (32 bytes)
@@ -2059,5 +2062,3 @@ test "WasmFX cont_type s33 encoding for type index >= 64" {
     defer redecoded.deinit();
     try std.testing.expectEqual(@as(u32, 64), redecoded.module_types.items[65].cont_type.func_type_idx);
 }
-
-

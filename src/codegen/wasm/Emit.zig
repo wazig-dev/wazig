@@ -145,8 +145,13 @@ pub fn lower(emit: *Emit) Error!void {
                 appendSlebRelocPlaceholder(code, is_wasm32);
             } else {
                 const function_index = Wasm.OutputFunctionIndex.fromIpNav(wasm, datas[inst].nav_index);
-                const table_index = wasm.flush_buffer.indirect_function_table.getIndex(function_index).? + 1;
-                writeSleb128(code, table_index);
+                const table_index = wasm.functionTableBase() +
+                    @as(u32, @intCast(wasm.flush_buffer.indirect_function_table.getIndex(function_index).?));
+                if (is_wasm32) {
+                    writeSleb128(code, @as(i32, @bitCast(table_index)));
+                } else {
+                    writeSleb128(code, @as(i64, table_index));
+                }
             }
             inst += 1;
             continue :loop tags[inst];
@@ -182,7 +187,7 @@ pub fn lower(emit: *Emit) Error!void {
                 continue :loop tags[inst];
             } else {
                 const addr = wasm.errorNameTableAddr();
-                writeSleb128(code, addr);
+                writeAddrSleb128(code, addr, is_wasm32);
 
                 inst += 1;
                 continue :loop tags[inst];
@@ -345,7 +350,7 @@ pub fn lower(emit: *Emit) Error!void {
                 appendSlebRelocPlaceholder(code, is_wasm32);
             } else {
                 const addr = wasm.tagIndexTableAddr(datas[inst].ip_index);
-                writeSleb128(code, addr);
+                writeAddrSleb128(code, addr, is_wasm32);
             }
 
             inst += 1;
@@ -1103,7 +1108,7 @@ fn uavRefExe(wasm: *Wasm, code: *ArrayList(u8), value: InternPool.Index, offset:
     code.appendAssumeCapacity(@backingInt(opcode));
 
     const addr = wasm.uavAddr(value);
-    writeSleb128(code, @as(u64, @intCast(@as(i64, @intCast(addr)) + offset)));
+    writeAddrSleb128(code, addr +% @as(u64, @bitCast(@as(i64, offset))), is_wasm32);
 }
 
 fn navRefOff(wasm: *Wasm, code: *ArrayList(u8), data: Mir.NavRefOff, is_wasm32: bool) !void {
@@ -1129,7 +1134,7 @@ fn navRefOff(wasm: *Wasm, code: *ArrayList(u8), data: Mir.NavRefOff, is_wasm32: 
         appendSlebRelocPlaceholder(code, is_wasm32);
     } else {
         const addr = wasm.navAddr(data.nav_index);
-        writeSleb128(code, @as(u64, @intCast(@as(i64, @intCast(addr)) + data.offset)));
+        writeAddrSleb128(code, addr +% @as(u64, @bitCast(@as(i64, data.offset))), is_wasm32);
     }
 }
 
@@ -1156,7 +1161,7 @@ fn tlsNavRef(wasm: *Wasm, code: *ArrayList(u8), nav_index: InternPool.Nav.Index,
         appendSlebRelocPlaceholder(code, is_wasm32);
     } else {
         const offset = wasm.navTlsOffset(nav_index);
-        writeSleb128(code, offset);
+        writeAddrSleb128(code, offset, is_wasm32);
     }
 }
 
@@ -1208,4 +1213,12 @@ fn writeSleb128(code: *ArrayList(u8), arg: anytype) void {
     var w: std.Io.Writer = .fixed(code.unusedCapacitySlice());
     w.writeSleb128(arg) catch unreachable;
     code.items.len += w.end;
+}
+
+fn writeAddrSleb128(code: *ArrayList(u8), addr: u64, is_wasm32: bool) void {
+    if (is_wasm32) {
+        writeSleb128(code, @as(i32, @bitCast(@as(u32, @truncate(addr)))));
+    } else {
+        writeSleb128(code, @as(i64, @bitCast(addr)));
+    }
 }

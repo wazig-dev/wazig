@@ -42,6 +42,14 @@ pub inline fn clz(val: c_uint) c_int {
     return @as(c_int, @bitCast(@as(c_uint, @clz(val))));
 }
 
+pub inline fn clzl(val: c_ulong) c_int {
+    return @clz(val);
+}
+
+pub inline fn clzll(val: c_ulonglong) c_int {
+    return @clz(val);
+}
+
 pub inline fn constant_p(expr: anytype) c_int {
     _ = expr;
     return @intFromBool(false);
@@ -60,6 +68,14 @@ pub inline fn cos(val: f64) f64 {
 pub inline fn ctz(val: c_uint) c_int {
     @setRuntimeSafety(false);
     return @as(c_int, @bitCast(@as(c_uint, @ctz(val))));
+}
+
+pub inline fn ctzl(val: c_ulong) c_int {
+    return @ctz(val);
+}
+
+pub inline fn ctzll(val: c_ulonglong) c_int {
+    return @ctz(val);
 }
 
 pub inline fn exp2f(val: f32) f32 {
@@ -276,6 +292,17 @@ pub inline fn log(val: f64) f64 {
     return @log(val);
 }
 
+pub inline fn memcmp(lhs: ?*const anyopaque, rhs: ?*const anyopaque, len: usize) c_int {
+    if (len == 0) return 0;
+    const lhs_bytes = @as([*]const u8, @ptrCast(lhs.?))[0..len];
+    const rhs_bytes = @as([*]const u8, @ptrCast(rhs.?))[0..len];
+    return switch (std.mem.order(u8, lhs_bytes, rhs_bytes)) {
+        .lt => -1,
+        .eq => 0,
+        .gt => 1,
+    };
+}
+
 pub inline fn memcpy_chk(
     noalias dst: ?*anyopaque,
     noalias src: ?*const anyopaque,
@@ -296,6 +323,24 @@ pub inline fn memcpy(
     len: usize,
 ) ?*anyopaque {
     if (len > 0) @memcpy(
+        @as([*]u8, @ptrCast(dst.?))[0..len],
+        @as([*]const u8, @ptrCast(src.?)),
+    );
+    return dst;
+}
+
+pub inline fn memmove_chk(
+    dst: ?*anyopaque,
+    src: ?*const anyopaque,
+    len: usize,
+    remaining: usize,
+) ?*anyopaque {
+    if (len > remaining) @panic("__builtin___memmove_chk called with len > remaining");
+    return memmove(dst, src, len);
+}
+
+pub inline fn memmove(dst: ?*anyopaque, src: ?*const anyopaque, len: usize) ?*anyopaque {
+    if (len > 0) @memmove(
         @as([*]u8, @ptrCast(dst.?))[0..len],
         @as([*]const u8, @ptrCast(src.?)),
     );
@@ -362,6 +407,51 @@ pub inline fn object_size(ptr: ?*const anyopaque, ty: c_int) usize {
 pub inline fn popcount(val: c_uint) c_int {
     @setRuntimeSafety(false);
     return @as(c_int, @bitCast(@as(c_uint, @popCount(val))));
+}
+
+pub inline fn popcountl(val: c_ulong) c_int {
+    return @popCount(val);
+}
+
+pub inline fn popcountll(val: c_ulonglong) c_int {
+    return @popCount(val);
+}
+
+/// The optional arguments of `__builtin_prefetch` are not passed on.
+pub inline fn prefetch(addr: ?*const anyopaque) void {
+    @prefetch(@as([*c]const u8, @ptrCast(addr)), .{});
+}
+
+pub inline fn rotateleft8(val: u8, amt: u8) u8 {
+    return std.math.rotl(u8, val, amt);
+}
+
+pub inline fn rotateleft16(val: u16, amt: u16) u16 {
+    return std.math.rotl(u16, val, amt);
+}
+
+pub inline fn rotateleft32(val: u32, amt: u32) u32 {
+    return std.math.rotl(u32, val, amt);
+}
+
+pub inline fn rotateleft64(val: u64, amt: u64) u64 {
+    return std.math.rotl(u64, val, amt);
+}
+
+pub inline fn rotateright8(val: u8, amt: u8) u8 {
+    return std.math.rotr(u8, val, amt);
+}
+
+pub inline fn rotateright16(val: u16, amt: u16) u16 {
+    return std.math.rotr(u16, val, amt);
+}
+
+pub inline fn rotateright32(val: u32, amt: u32) u32 {
+    return std.math.rotr(u32, val, amt);
+}
+
+pub inline fn rotateright64(val: u64, amt: u64) u64 {
+    return std.math.rotr(u64, val, amt);
 }
 
 pub inline fn roundf(val: f32) f32 {

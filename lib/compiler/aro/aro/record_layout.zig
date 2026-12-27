@@ -630,6 +630,15 @@ fn computeLayout(qt: QualType, comp: *const Compilation) RecordLayout {
         qt.requestedAlignment(comp) orelse 0);
     switch (qt.base(comp).type) {
         .@"struct", .@"union" => |record| {
+            if (comp.langopts.emulate != .msvc and requested != 0) {
+                // A typedef can also lower the alignment of a record.
+                return .{
+                    .size_bits = record.layout.?.size_bits,
+                    .pointer_alignment_bits = requested,
+                    .field_alignment_bits = requested,
+                    .required_alignment_bits = @max(requested, record.layout.?.required_alignment_bits),
+                };
+            }
             return .{
                 .size_bits = record.layout.?.size_bits,
                 .pointer_alignment_bits = @max(requested, record.layout.?.pointer_alignment_bits),

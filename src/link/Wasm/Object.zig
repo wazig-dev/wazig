@@ -434,6 +434,7 @@ pub fn parse(
                                     func.* = .{
                                         .priority = priority,
                                         .function_index = sym.pointee.function,
+                                        .symbol_name = sym.name,
                                     };
                                 }
                             },
@@ -616,7 +617,6 @@ pub fn parse(
                         const tag, pos = try readEnum(RelocationType, bytes, pos);
                         const offset, pos = try readLeb(u32, bytes, pos);
                         const index, pos = try readLeb(u32, bytes, pos);
-
                         if (offset < prev_offset)
                             return diags.failParse(path, "relocation entries not sorted by offset", .{});
                         prev_offset = offset;
@@ -652,10 +652,15 @@ pub fn parse(
                             => {
                                 const addend: i32, pos = try readLeb(i32, bytes, pos);
                                 wasm.object_relocations.appendAssumeCapacity(switch (sym.pointee) {
-                                    .data => |data| .{
+                                    .data => |data| if (sym.flags.binding == .local) .{
                                         .tag = .fromType(tag),
                                         .offset = offset,
                                         .pointee = .{ .data = data },
+                                        .addend = addend,
+                                    } else .{
+                                        .tag = .fromTypeImport(tag),
+                                        .offset = offset,
+                                        .pointee = .{ .symbol_name = sym.name.unwrap().? },
                                         .addend = addend,
                                     },
                                     .data_import => .{
@@ -670,10 +675,15 @@ pub fn parse(
                             .function_offset_i32, .function_offset_i64 => {
                                 const addend: i32, pos = try readLeb(i32, bytes, pos);
                                 wasm.object_relocations.appendAssumeCapacity(switch (sym.pointee) {
-                                    .function => .{
+                                    .function => if (sym.flags.binding == .local) .{
                                         .tag = .fromType(tag),
                                         .offset = offset,
                                         .pointee = .{ .function = sym.pointee.function },
+                                        .addend = addend,
+                                    } else .{
+                                        .tag = .fromTypeImport(tag),
+                                        .offset = offset,
+                                        .pointee = .{ .symbol_name = sym.name.unwrap().? },
                                         .addend = addend,
                                     },
                                     .function_import => .{
@@ -706,10 +716,15 @@ pub fn parse(
                             .table_index_rel_sleb64,
                             => {
                                 wasm.object_relocations.appendAssumeCapacity(switch (sym.pointee) {
-                                    .function => .{
+                                    .function => if (sym.flags.binding == .local) .{
                                         .tag = .fromType(tag),
                                         .offset = offset,
                                         .pointee = .{ .function = sym.pointee.function },
+                                        .addend = undefined,
+                                    } else .{
+                                        .tag = .fromTypeImport(tag),
+                                        .offset = offset,
+                                        .pointee = .{ .symbol_name = sym.name.unwrap().? },
                                         .addend = undefined,
                                     },
                                     .function_import => .{
@@ -731,6 +746,58 @@ pub fn parse(
                                     },
                                     .global_import => .{
                                         .tag = .fromTypeImport(tag),
+                                        .offset = offset,
+                                        .pointee = .{ .symbol_name = sym.name.unwrap().? },
+                                        .addend = undefined,
+                                    },
+                                    .data => |data| if (sym.flags.binding == .local) .{
+                                        .tag = if (tag == .global_index_leb)
+                                            .global_data_index_leb
+                                        else
+                                            .global_data_index_i32,
+                                        .offset = offset,
+                                        .pointee = .{ .data = data },
+                                        .addend = undefined,
+                                    } else .{
+                                        .tag = if (tag == .global_index_leb)
+                                            .global_data_import_index_leb
+                                        else
+                                            .global_data_import_index_i32,
+                                        .offset = offset,
+                                        .pointee = .{ .symbol_name = sym.name.unwrap().? },
+                                        .addend = undefined,
+                                    },
+                                    .data_import => .{
+                                        .tag = if (tag == .global_index_leb)
+                                            .global_data_import_index_leb
+                                        else
+                                            .global_data_import_index_i32,
+                                        .offset = offset,
+                                        .pointee = .{ .symbol_name = sym.name.unwrap().? },
+                                        .addend = undefined,
+                                    },
+                                    .function => |function| if (sym.flags.binding == .local) .{
+                                        .tag = if (tag == .global_index_leb)
+                                            .global_function_index_leb
+                                        else
+                                            .global_function_index_i32,
+                                        .offset = offset,
+                                        .pointee = .{ .function = function },
+                                        .addend = undefined,
+                                    } else .{
+                                        .tag = if (tag == .global_index_leb)
+                                            .global_function_import_index_leb
+                                        else
+                                            .global_function_import_index_i32,
+                                        .offset = offset,
+                                        .pointee = .{ .symbol_name = sym.name.unwrap().? },
+                                        .addend = undefined,
+                                    },
+                                    .function_import => .{
+                                        .tag = if (tag == .global_index_leb)
+                                            .global_function_import_index_leb
+                                        else
+                                            .global_function_import_index_i32,
                                         .offset = offset,
                                         .pointee = .{ .symbol_name = sym.name.unwrap().? },
                                         .addend = undefined,
@@ -1218,6 +1285,7 @@ pub fn parse(
                         source_location.addNote(&err, "imported as '{s}' here", .{ptr.name.slice(wasm)});
                         continue;
                     }
+                    mergeUndefinedSymbolFlags(&gop.value_ptr.flags, symbol.flags, source_location, &gop.value_ptr.source_location);
                 }
             } else {
                 gop.value_ptr.* = .{
@@ -1247,7 +1315,7 @@ pub fn parse(
                     source_location.addNote(&err, "type {s} here", .{@tagName(ptr.valtype)});
                     continue;
                 }
-                if (ptr.mutable != existing_ty.mutable) {
+                if (ptr.mutable != existing_ty.mutable and !linkerDefinesGlobalMutability(wasm, name)) {
                     var err = try diags.addErrorWithNotes(2);
                     try err.addMsg("symbol '{s}' mismatching global mutability", .{name.slice(wasm)});
                     gop.value_ptr.source_location.addNote(&err, "{s} here", .{
@@ -1400,17 +1468,27 @@ pub fn parse(
                 continue;
             }
             const gop = try wasm.object_data_imports.getOrPut(gpa, name);
-            if (!gop.found_existing) gop.value_ptr.* = .{
-                .flags = symbol.flags,
-                .source_location = source_location,
-                .resolution = .unresolved,
-            };
+            if (gop.found_existing) {
+                if (gop.value_ptr.resolution == .unresolved) {
+                    mergeUndefinedSymbolFlags(&gop.value_ptr.flags, symbol.flags, source_location, &gop.value_ptr.source_location);
+                }
+            } else {
+                gop.value_ptr.* = .{
+                    .flags = symbol.flags,
+                    .source_location = source_location,
+                    .resolution = .unresolved,
+                };
+            }
         },
         .function => |index| {
             assert(!symbol.flags.undefined);
             const ptr = index.ptr(wasm);
-            ptr.name = symbol.name;
-            ptr.flags = symbol.flags;
+            if (ptr.name == .none or
+                (ptr.flags.binding == .weak and symbol.flags.binding != .weak))
+            {
+                ptr.name = symbol.name;
+                ptr.flags = symbol.flags;
+            }
             if (symbol.flags.binding == .local) continue; // No participation in symbol resolution.
             const name = symbol.name.unwrap().?;
             const gop = try wasm.object_function_imports.getOrPut(gpa, name);
@@ -1430,15 +1508,24 @@ pub fn parse(
                         continue;
                     }
                 }
-                if (gop.value_ptr.resolution == .unresolved or gop.value_ptr.flags.binding == .weak) {
-                    // Intentional: if they're both weak, take the last one.
+                const new_resolution: Wasm.FunctionImport.Resolution = .fromObjectFunction(wasm, index);
+                if (gop.value_ptr.resolution == new_resolution) {
+                    if (symbol.flags.binding == .strong) gop.value_ptr.flags.binding = .strong;
+                    if (!symbol.flags.visibility_hidden) gop.value_ptr.flags.visibility_hidden = false;
+                    if (symbol.flags.exported) gop.value_ptr.flags.exported = true;
+                    if (symbol.flags.no_strip) gop.value_ptr.flags.no_strip = true;
+                    continue;
+                }
+                if (gop.value_ptr.resolution == .unresolved or
+                    (gop.value_ptr.flags.binding == .weak and symbol.flags.binding != .weak))
+                {
                     gop.value_ptr.source_location = source_location;
                     gop.value_ptr.module_name = host_name;
                     gop.value_ptr.resolution = .fromObjectFunction(wasm, index);
                     gop.value_ptr.flags = symbol.flags;
                     continue;
                 }
-                if (ptr.flags.binding == .weak) {
+                if (symbol.flags.binding == .weak) {
                     // Keep the existing one.
                     continue;
                 }
@@ -1577,8 +1664,9 @@ pub fn parse(
             if (symbol.flags.binding == .local) continue; // No participation in symbol resolution.
             const gop = try wasm.object_data_imports.getOrPut(gpa, name);
             if (gop.found_existing) {
-                if (gop.value_ptr.resolution == .unresolved or gop.value_ptr.flags.binding == .weak) {
-                    // Intentional: if they're both weak, take the last one.
+                if (gop.value_ptr.resolution == .unresolved or
+                    (gop.value_ptr.flags.binding == .weak and ptr.flags.binding != .weak))
+                {
                     gop.value_ptr.source_location = source_location;
                     gop.value_ptr.resolution = .fromObjectDataIndex(wasm, index);
                     gop.value_ptr.flags = symbol.flags;
@@ -1613,11 +1701,43 @@ pub fn parse(
         },
     };
 
-    // Apply export section info. This is done after the symbol table above so
-    // that the symbol table can take precedence, overriding the export name.
+    // Export names are separate from linker symbol names. This maps exported functions to
+    // the global symbol that marks them, if there is one.
+    var exported_functions: std.AutoHashMapUnmanaged(Wasm.ObjectFunctionIndex, Wasm.OptionalString) = .empty;
+    defer exported_functions.deinit(gpa);
+    for (ss.exports.items) |exp| switch (exp.pointee) {
+        .function => |index| try exported_functions.put(gpa, index, .none),
+        else => {},
+    };
+    if (exported_functions.count() != 0) {
+        for (ss.symbol_table.items) |symbol| switch (symbol.pointee) {
+            .function => |index| if (symbol.flags.exported and symbol.flags.binding != .local) {
+                if (exported_functions.getPtr(index)) |name| name.* = symbol.name;
+            },
+            else => {},
+        };
+        for (wasm.object_function_imports.values()) |*import| {
+            if (import.resolution == .unresolved) continue;
+            switch (import.resolution.unpack(wasm)) {
+                .object_function => |index| if (exported_functions.contains(index)) {
+                    import.flags.exported = false;
+                },
+                else => {},
+            }
+        }
+    }
     for (ss.exports.items) |*exp| {
         switch (exp.pointee) {
-            inline .function, .table, .memory, .global, .tag => |index| {
+            .function => |index| {
+                const ptr = index.ptr(wasm);
+                ptr.flags.exported = false;
+                try wasm.object_function_exports.append(gpa, .{
+                    .name = exp.name,
+                    .function_index = index,
+                    .symbol_name = exported_functions.get(index).?,
+                });
+            },
+            inline .table, .memory, .global, .tag => |index| {
                 const ptr = index.ptr(wasm);
                 ptr.name = exp.name.toOptional();
                 ptr.flags.exported = true;
@@ -1745,6 +1865,27 @@ fn parseFeatures(
 }
 
 const ReadError = error{MalformedObject};
+
+fn linkerDefinesGlobalMutability(wasm: *const Wasm, name: Wasm.String) bool {
+    return name == wasm.preloaded_strings.__memory_base or
+        name == wasm.preloaded_strings.__table_base or
+        name == wasm.preloaded_strings.__stack_pointer;
+}
+
+fn mergeUndefinedSymbolFlags(
+    existing: *Wasm.SymbolFlags,
+    new: Wasm.SymbolFlags,
+    new_source: Wasm.SourceLocation,
+    existing_source: *Wasm.SourceLocation,
+) void {
+    if (new.binding == .strong) {
+        existing.binding = .strong;
+        existing_source.* = new_source;
+    }
+    if (!new.visibility_hidden) existing.visibility_hidden = false;
+    if (new.no_strip) existing.no_strip = true;
+    if (new.explicit_name) existing.explicit_name = true;
+}
 
 fn readByte(bytes: []const u8, pos: usize) ReadError!struct { u8, usize } {
     if (pos >= bytes.len) return error.MalformedObject;

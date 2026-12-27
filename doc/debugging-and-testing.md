@@ -296,9 +296,42 @@ source code. It powers the `zig translate-c` command, allowing Zig code to not
 only take advantage of function prototypes defined in C header files, but also
 `static inline` functions written in C, and even some macros.
 
-It is based on [arocc](https://github.com/Vexu/arocc/), a third-party C
-compiler written in Zig. Test coverage, bug reports, and official implementation
-live in: [ziglang/translate-c](https://codeberg.org/ziglang/translate-c/).
+It uses [Aro](https://github.com/Vexu/arocc/), a third-party C compiler written in Zig, to parse C.
+
+wazig includes copies of its own versions of both. Report problems and make changes there, not here:
+
+| Repository | Directory in it | Copy in wazig |
+| --- | --- | --- |
+| [wazig-dev/translate-c](https://github.com/wazig-dev/translate-c) | `src` | `lib/compiler/translate-c` |
+| | `lib/c_builtins.zig` | `lib/std/zig/c_translation/builtins.zig` |
+| | `lib/helpers.zig` | `lib/std/zig/c_translation/helpers.zig` |
+| [wazig-dev/arocc](https://github.com/wazig-dev/arocc) | `src` | `lib/compiler/aro` |
+| | `include` | `lib/compiler/aro/include` |
+
+The copies are from the tags in the table below. They have a few changes of their own: `lib/compiler/translate-c/main.zig` can run inside the compiler and report errors to it, `lib/compiler/aro` knows the WASI Preview 2 and 3 targets, and the tables in `lib/compiler/aro/aro/Builtins` are generated from the `.def` files.
+
+| Repository | Tag |
+| --- | --- |
+| wazig-dev/translate-c | `2.0.2-wazig.1` |
+| wazig-dev/arocc | `1.0.0-zsf-wazig.1` |
+
+To update them, apply the difference between the current tag and the new one, so that these changes are kept. With both repositories next to this one, run this from the root of this one:
+
+```sh
+# Set these to the old and new tags.
+tc_old=2.0.2-wazig.1 tc_new=...
+aro_old=1.0.0-zsf-wazig.1 aro_new=...
+
+git -C ../translate-c diff --relative=src $tc_old $tc_new -- src | git apply --reject --directory=lib/compiler/translate-c
+git -C ../translate-c diff --relative=lib $tc_old $tc_new -- lib/c_builtins.zig | sed 's/c_builtins\.zig/builtins.zig/' | git apply --reject --directory=lib/std/zig/c_translation
+git -C ../translate-c diff --relative=lib $tc_old $tc_new -- lib/helpers.zig | git apply --reject --directory=lib/std/zig/c_translation
+git -C ../arocc diff --relative=src $aro_old $aro_new -- src | git apply --reject --directory=lib/compiler/aro
+git -C ../arocc diff --relative=include $aro_old $aro_new -- include | git apply --reject --directory=lib/compiler/aro/include
+```
+
+`git apply` reports an empty patch when a part did not change. It writes changes that do not apply to `.rej` files. Apply those by hand, then delete the files. If a `.def` file changed, build Aro and copy the generated table over the one in `lib/compiler/aro/aro/Builtins`. Skip changes to files that are not included here, such as `src/aro/toolchains`. Then change the tags in the table.
+
+Set `ZIG_LIB_DIR=lib` to try the result with an installed `wazig translate-c`, without building the compiler.
 
 ## Upstream Contributing Guidelines
 

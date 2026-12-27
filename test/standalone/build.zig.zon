@@ -27,11 +27,29 @@
         .wasi_libc = .{
             .path = "wasi_libc",
         },
+        .wasi_cxx_no_exceptions = .{
+            .path = "wasi_cxx_no_exceptions",
+        },
         .wasm_cxx_exceptions = .{
             .path = "wasm_cxx_exceptions",
         },
+        .wasm_cxx_weak = .{
+            .path = "wasm_cxx_weak",
+        },
         .wasm_linker_tags = .{
             .path = "wasm_linker_tags",
+        },
+        .wasm_memory_limits = .{
+            .path = "wasm_memory_limits",
+        },
+        .wasm_object_got = .{
+            .path = "wasm_object_got",
+        },
+        .wasm_optimizer_large_locals = .{
+            .path = "wasm_optimizer_large_locals",
+        },
+        .wasm_table_base = .{
+            .path = "wasm_table_base",
         },
         .wasm_cxx_thread_local = .{
             .path = "wasm_cxx_thread_local",

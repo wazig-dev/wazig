@@ -605,7 +605,12 @@ fn transRecordDecl(t: *Translator, scope: *Scope, record_qt: QualType) Error!voi
         var functions: std.ArrayList(ZigNode) = .empty;
         defer functions.deinit(t.gpa);
 
-        const head_field_alignment = t.headFieldAlignment(record_ty);
+        const field_alignments = try t.fieldAlignments(record_ty, container_kind) orelse {
+            try t.opaque_demotes.put(t.gpa, base.qt, {});
+            const decl_tok = if (record_ty.decl_node.unpack()) |decl_node| decl_node.tok(t.tree) else 0;
+            try t.warn(scope, decl_tok, "{s} demoted to opaque type - unable to represent its layout", .{container_kind_name});
+            break :init ZigTag.opaque_literal.init();
+        };
         var unnamed_field_count: u32 = 0;
         for (record_ty.fields, 0..) |field, field_index| {
             const field_loc = field.name_tok;
@@ -684,7 +689,7 @@ fn transRecordDecl(t: *Translator, scope: *Scope, record_qt: QualType) Error!voi
             fields.appendAssumeCapacity(.{
                 .name = field_name,
                 .type = field_type,
-                .alignment = t.alignmentForField(record_ty, head_field_alignment, field_index),
+                .alignment = field_alignments[field_index],
                 .default_value = default_value,
             });
         }
@@ -892,7 +897,7 @@ fn transVarDecl(t: *Translator, scope: *Scope, variable: Node.Variable, decl_nod
     };
 
     const array_ty = variable.qt.get(t.comp, .array);
-    var is_const = variable.qt.@"const" or (array_ty != null and array_ty.?.elem.@"const");
+    var is_const = variable.qt.qualifiers(t.comp).@"const";
     var is_extern = variable.storage_class == .@"extern";
 
     var self_referential = false;
@@ -952,6 +957,13 @@ fn transVarDecl(t: *Translator, scope: *Scope, variable: Node.Variable, decl_nod
         try t.warn(scope, variable.name_tok, "TODO {s} linkage ignored", .{@tagName(linkage)});
     }
 
+    // Alignment requested by the typedef is not part of the Zig type.
+    const type_alignment: ?u32 = if (!t.typeIsOpaque(variable.qt) and variable.qt.alignof(t.comp) > t.zigAlignof(variable.qt))
+        variable.qt.alignof(t.comp)
+    else
+        null;
+    const decl_alignment = t.tree.attr_map.requestedAlignment(decl_node, t.comp);
+
     var node = try ZigTag.var_decl.create(t.arena, .{
         .is_pub = toplevel,
         .is_const = is_const and !self_referential,
@@ -959,7 +971,10 @@ fn transVarDecl(t: *Translator, scope: *Scope, variable: Node.Variable, decl_nod
         .is_export = toplevel and variable.storage_class == .auto and linkage == .strong,
         .is_threadlocal = variable.thread_local,
         .linksection_string = linksection_string,
-        .alignment = t.tree.attr_map.requestedAlignment(decl_node, t.comp) orelse null,
+        .alignment = if (decl_alignment != null and type_alignment != null)
+            @max(decl_alignment.?, type_alignment.?)
+        else
+            decl_alignment orelse type_alignment,
         .name = if (use_base_name) base_name else name,
         .type = type_node,
         .init = init_node,
@@ -1196,8 +1211,9 @@ fn transType(t: *Translator, scope: *Scope, qt: QualType, source_loc: TokenIndex
             const child_qt = pointer_ty.child;
 
             const is_fn_proto = child_qt.is(t.comp, .func);
-            const is_const = is_fn_proto or child_qt.@"const";
-            const is_volatile = child_qt.@"volatile";
+            const child_quals = child_qt.qualifiers(t.comp);
+            const is_const = is_fn_proto or child_quals.@"const";
+            const is_volatile = child_quals.@"volatile";
             const elem_type = try t.transType(scope, child_qt, source_loc);
             const ptr_info: @FieldType(ast.Payload.Pointer, "data") = .{
                 .is_const = is_const,
@@ -1220,9 +1236,10 @@ fn transType(t: *Translator, scope: *Scope, qt: QualType, source_loc: TokenIndex
             switch (array_ty.len) {
                 .incomplete, .unspecified_variable => {
                     const elem_type = try t.transType(scope, elem_qt, source_loc);
+                    const elem_quals = elem_qt.qualifiers(t.comp);
                     return ZigTag.c_pointer.create(t.arena, .{
-                        .is_const = elem_qt.@"const",
-                        .is_volatile = elem_qt.@"volatile",
+                        .is_const = elem_quals.@"const",
+                        .is_volatile = elem_quals.@"volatile",
                         .is_allowzero = false,
                         .elem_type = elem_type,
                     });
@@ -1290,110 +1307,214 @@ fn transType(t: *Translator, scope: *Scope, qt: QualType, source_loc: TokenIndex
     }
 }
 
-/// Look ahead through the fields of the record to determine what the alignment of the record
-/// would be without any align/packed/etc. attributes. This helps us determine whether or not
-/// the fields with 0 offset need an `align` qualifier. Strictly speaking, we could just
-/// pedantically assign those fields the same alignment as the parent's pointer alignment,
-/// but this helps the generated code to be a little less verbose.
-fn headFieldAlignment(t: *Translator, record_decl: aro.Type.Record) ?u32 {
-    const bits_per_byte = 8;
-    const parent_ptr_alignment_bits = record_decl.layout.?.pointer_alignment_bits;
-    const parent_ptr_alignment = parent_ptr_alignment_bits / bits_per_byte;
-    var max_field_alignment_bits: u64 = 0;
-    for (record_decl.fields) |field|
-        max_field_alignment_bits = @max(max_field_alignment_bits, bits_per_byte * field.qt.alignof(t.comp));
-    if (max_field_alignment_bits != parent_ptr_alignment_bits) {
-        return parent_ptr_alignment;
-    } else {
-        return null;
-    }
+/// Alignment in bytes of the Zig type that `qt` is translated to. Zig type aliases cannot have
+/// their own alignment, so alignment requested by a typedef is not included.
+fn zigAlignof(t: *Translator, qt: QualType) u32 {
+    const base = qt.base(t.comp);
+    return switch (base.type) {
+        .array => |array_ty| t.zigAlignof(array_ty.elem),
+        .atomic => |child_qt| t.zigAlignof(child_qt),
+        .@"struct", .@"union" => |record_ty| {
+            const layout = record_ty.layout orelse return 1;
+            // An `extern struct` without fields always has an alignment of 1.
+            if (layout.size_bits == 0 and record_ty.fields.len == 0) return 1;
+            return @divExact(layout.pointer_alignment_bits, 8);
+        },
+        else => base.qt.alignof(t.comp),
+    };
 }
 
-/// This function inspects the generated layout of a record to determine the alignment for a
-/// particular field. This approach is necessary because unlike Zig, a C compiler is not
-/// required to fulfill the requested alignment, which means we'd risk generating different code
-/// if we only look at the user-requested alignment.
+/// Size in bytes of the Zig type that `qt` is translated to, see `zigAlignof`.
+fn zigSizeof(t: *Translator, qt: QualType) ?u64 {
+    const base = qt.base(t.comp);
+    return switch (base.type) {
+        .array => |array_ty| switch (array_ty.len) {
+            .fixed, .static => |len| len * (t.zigSizeof(array_ty.elem) orelse return null),
+            else => 0,
+        },
+        .@"struct", .@"union" => |record_ty| (record_ty.layout orelse return null).size_bits / 8,
+        else => base.qt.sizeofOrNull(t.comp),
+    };
+}
+
+/// Returns the alignment that a typedef requested for `qt`, if it is lower than that of the Zig type.
+fn loweredAlignment(t: *Translator, qt: QualType) ?u32 {
+    const requested = qt.requestedAlignment(t.comp) orelse return null;
+    if (t.typeIsOpaque(qt) or t.typeWasDemotedToOpaque(qt)) return null;
+    if (requested == 0 or qt.alignof(t.comp) != requested) return null;
+    return if (requested < t.zigAlignof(qt)) requested else null;
+}
+
+/// Translates a pointer which is only used to access what it points to.
 ///
+/// In `*(const unaligned_int *)ptr`, the typedef says that `ptr` may be unaligned. The declared
+/// types of pointers do not include this, since C lets them convert to other pointers implicitly.
+fn transAccessedPointer(t: *Translator, scope: *Scope, pointer: Node.Index) TransError!ZigNode {
+    const node = try t.transUncastAddress(scope, pointer) orelse try t.transExpr(scope, pointer, .used);
+    const alignment = t.castPointeeAlignment(pointer) orelse return node;
+    const as = node.castTag(.as) orelse return node;
+    const pointer_type = as.data.lhs.castTag(.c_pointer) orelse return node;
+    var aligned = pointer_type.data;
+    aligned.alignment = alignment;
+    return ZigTag.as.create(t.arena, .{
+        .lhs = try ZigTag.c_pointer.create(t.arena, aligned),
+        .rhs = as.data.rhs,
+    });
+}
+
+const UnderAligned = struct {
+    lvalue: Node.Index,
+    alignment: u32,
+};
+
+/// If `expr` is the address of something that is less aligned than its Zig type,
+/// either from `&` or because an array becomes a pointer, returns what it points to.
+fn underAlignedAddress(t: *Translator, expr: Node.Index) ?UnderAligned {
+    const lvalue = loop: switch (expr.get(t.tree)) {
+        .paren_expr => |paren_expr| continue :loop paren_expr.operand.get(t.tree),
+        .addr_of_expr => |addr_of| addr_of.operand,
+        .cast => |cast| {
+            if (cast.kind != .array_to_pointer) return null;
+            // Flexible array members are translated as functions.
+            const array_ty = cast.operand.qt(t.tree).get(t.comp, .array) orelse return null;
+            if (array_ty.len != .fixed or t.isFlexibleArrayLen(array_ty.len)) return null;
+            break :loop cast.operand;
+        },
+        else => return null,
+    };
+    const qt = lvalue.qt(t.tree);
+    if (qt.is(t.comp, .func) or t.typeIsOpaque(qt) or t.typeWasDemotedToOpaque(qt)) return null;
+    const alignment = t.lvalueAlignment(lvalue);
+    return if (alignment < t.zigAlignof(qt)) .{ .lvalue = lvalue, .alignment = alignment } else null;
+}
+
+/// Translates the address of something under-aligned without the `@alignCast` to the type that
+/// it has in C, which fails if the address is not aligned. Returns null for other expressions.
+fn transUncastAddress(t: *Translator, scope: *Scope, expr: Node.Index) TransError!?ZigNode {
+    const under_aligned = t.underAlignedAddress(expr) orelse return null;
+    const child_qt = expr.qt(t.tree).childType(t.comp);
+    return try ZigTag.as.create(t.arena, .{
+        .lhs = try ZigTag.c_pointer.create(t.arena, .{
+            .elem_type = try t.transType(scope, child_qt, expr.tok(t.tree)),
+            .is_const = child_qt.@"const",
+            .is_volatile = child_qt.@"volatile",
+            .is_allowzero = false,
+            .alignment = under_aligned.alignment,
+        }),
+        .rhs = try ZigTag.address_of.create(t.arena, try t.transExpr(scope, under_aligned.lvalue, .used)),
+    });
+}
+
+/// If `pointer` is a cast to a pointer with a lowered alignment, returns that alignment.
+fn castPointeeAlignment(t: *Translator, pointer: Node.Index) ?u32 {
+    return loop: switch (pointer.get(t.tree)) {
+        .paren_expr => |paren_expr| continue :loop paren_expr.operand.get(t.tree),
+        .cast => |cast| switch (cast.kind) {
+            .bitcast, .int_to_pointer => t.loweredAlignment(cast.qt.childType(t.comp)),
+            else => null,
+        },
+        else => null,
+    };
+}
+
+/// Alignment of the pointer that Zig's `&` returns for the translation of `lvalue`.
+fn lvalueAlignment(t: *Translator, lvalue: Node.Index) u32 {
+    return loop: switch (lvalue.get(t.tree)) {
+        .paren_expr => |paren_expr| continue :loop paren_expr.operand.get(t.tree),
+        .member_access_expr => |access| t.memberAlignment(
+            access.base.qt(t.tree),
+            access.member_index,
+            t.lvalueAlignment(access.base),
+        ),
+        .member_access_ptr_expr => |access| {
+            const record_qt = access.base.qt(t.tree).childType(t.comp);
+            return t.memberAlignment(
+                record_qt,
+                access.member_index,
+                t.castPointeeAlignment(access.base) orelse t.zigAlignof(record_qt),
+            );
+        },
+        .array_access_expr => |access| {
+            const natural = t.zigAlignof(access.qt);
+            const base = access.base.get(t.tree);
+            const base_alignment = if (base == .cast and base.cast.kind == .array_to_pointer)
+                t.lvalueAlignment(base.cast.operand)
+            else
+                t.castPointeeAlignment(access.base) orelse natural;
+            return @min(natural, base_alignment);
+        },
+        .deref_expr => |deref| t.castPointeeAlignment(deref.operand) orelse
+            if (t.underAlignedAddress(deref.operand)) |address| address.alignment else t.zigAlignof(deref.qt),
+        else => t.zigAlignof(lvalue.qt(t.tree)),
+    };
+}
+
+fn memberAlignment(t: *Translator, record_qt: QualType, member_index: u32, record_alignment: u32) u32 {
+    const field = record_qt.getRecord(t.comp).?.fields[member_index];
+    const offset = field.layout.offset_bits / 8;
+    if (offset == 0) return record_alignment;
+    return @intCast(@min(record_alignment, @as(u64, 1) << @intCast(@ctz(offset))));
+}
+
+/// Determines which `align` each field needs so that Zig gives the record the same layout as C.
 /// A null value indicates that a field is 'naturally aligned'.
-fn alignmentForField(t: *Translator, record_decl: aro.Type.Record, head_field_alignment: ?u32, field_index: usize) ?u32 {
-    const fields = record_decl.fields;
-    assert(fields.len != 0);
-    const field = fields[field_index];
-    const bits_per_byte = 8;
-    const parent_ptr_alignment_bits = record_decl.layout.?.pointer_alignment_bits;
-    const parent_ptr_alignment = parent_ptr_alignment_bits / bits_per_byte;
+///
+/// This uses the layout calculated by Aro instead of the requested alignments, because unlike Zig,
+/// a C compiler is not required to fulfill them.
+///
+/// Returns null if no combination of alignments results in the same layout.
+fn fieldAlignments(t: *Translator, record_ty: Type.Record, container_kind: ZigTag) Error!?[]const ?u32 {
+    const fields = record_ty.fields;
+    const alignments = try t.arena.alloc(?u32, fields.len);
+    @memset(alignments, null);
+    // Records with bitfields are always demoted to opaque.
+    for (fields) |field| if (field.bit_width != .null) return alignments;
+    if (fields.len == 0) return alignments;
 
-    // bitfields aren't supported yet. Until support is added, records with bitfields
-    // should be demoted to opaque, and this function shouldn't be called for them.
-    if (field.bit_width != .null) {
-        @panic("TODO: add bitfield support for records");
+    const layout = record_ty.layout.?;
+    const record_alignment: u32 = @divExact(layout.pointer_alignment_bits, 8);
+
+    var max_natural: u32 = 1;
+    var max_actual: u32 = 1;
+    var end: u64 = 0;
+    for (fields, alignments) |field, *alignment| {
+        const offset = field.layout.offset_bits / 8;
+        const prev_end = if (container_kind == .@"union") 0 else end;
+        const natural = t.zigAlignof(field.qt);
+        max_natural = @max(max_natural, natural);
+
+        if (field.layout.size_bits == 0 and field.qt.getRecord(t.comp) != null and prev_end == offset) {
+            alignment.* = 1;
+        } else if (natural > record_alignment or std.mem.alignForward(u64, prev_end, natural) != offset) {
+            // The largest alignment that is valid for this offset can skip the most padding.
+            const actual: u32 = if (offset == 0)
+                record_alignment
+            else
+                @intCast(@min(record_alignment, @as(u64, 1) << @intCast(@ctz(offset))));
+            if (std.mem.alignForward(u64, prev_end, actual) != offset) return null;
+            alignment.* = actual;
+        }
+
+        max_actual = @max(max_actual, alignment.* orelse natural);
+        const size = t.zigSizeof(field.qt) orelse field.layout.size_bits / 8;
+        end = @max(end, offset + size);
     }
 
-    const field_offset_bits: u64 = field.layout.offset_bits;
-
-    // Union and struct fields with zero width always have an alignment of 1
-    if (field.layout.size_bits == 0 and field.qt.getRecord(t.comp) != null) {
-        return 1;
-    }
-
-    // Fields with 0 offset inherit the parent's pointer alignment.
-    if (field_offset_bits == 0) {
-        return head_field_alignment;
-    }
-
-    // Records have a natural alignment when used as a field, and their size is
-    // a multiple of this alignment value. For all other types, the natural alignment
-    // is their size.
-    const field_natural_alignment_bits: u64 = bits_per_byte * field.qt.alignof(t.comp);
-    const rem_bits = field_offset_bits % field_natural_alignment_bits;
-
-    // If there's a remainder, then the alignment is smaller than the field's
-    // natural alignment
-    if (rem_bits > 0) {
-        const rem_alignment = rem_bits / bits_per_byte;
-        if (rem_alignment > 0 and std.math.isPowerOfTwo(rem_alignment)) {
-            const actual_alignment = @min(rem_alignment, parent_ptr_alignment);
-            return @truncate(actual_alignment);
-        } else {
-            return 1;
+    // The fields at the start of the record determine its alignment if it is not that of its fields.
+    if (max_natural != record_alignment or max_actual != record_alignment) {
+        for (fields, alignments) |field, *alignment| {
+            if (field.layout.offset_bits != 0) break;
+            if (alignment.* == 1 and field.layout.size_bits == 0) continue;
+            alignment.* = record_alignment;
+            max_actual = @max(max_actual, record_alignment);
         }
     }
 
-    // A field may have an offset which positions it to be naturally aligned, but the
-    // parent's pointer alignment determines if this is actually true, so we take the minimum
-    // value.
-    // For example, a float field (4 bytes wide) with a 4 byte offset is positioned to have natural
-    // alignment, but if the parent pointer alignment is 2, then the actual alignment of the
-    // float is 2.
-    const field_natural_alignment: u64 = field_natural_alignment_bits / bits_per_byte;
-    const offset_alignment = field_offset_bits / bits_per_byte;
-    const possible_alignment = @min(parent_ptr_alignment, offset_alignment);
-    if (possible_alignment == field_natural_alignment) {
-        return null;
-    } else if (possible_alignment < field_natural_alignment) {
-        if (std.math.isPowerOfTwo(possible_alignment)) {
-            return possible_alignment;
-        } else {
-            return 1;
-        }
-    } else { // possible_alignment > field_natural_alignment
-        // Here, the field is positioned be at a higher alignment than it's natural alignment. This means we
-        // need to determine whether it's a specified alignment. We can determine that from the padding preceding
-        // the field.
-        const padding_from_prev_field: u64 = blk: {
-            if (field_offset_bits != 0) {
-                const previous_field = fields[field_index - 1];
-                break :blk (field_offset_bits - previous_field.layout.offset_bits) - previous_field.layout.size_bits;
-            } else {
-                break :blk 0;
-            }
-        };
-        if (padding_from_prev_field < field_natural_alignment_bits) {
-            return null;
-        } else {
-            return possible_alignment;
-        }
-    }
+    // Records without any storage are handled separately.
+    if (end == 0) return alignments;
+    if (max_actual != record_alignment) return null;
+    if (std.mem.alignForward(u64, end, record_alignment) != layout.size_bits / 8) return null;
+    return alignments;
 }
 
 fn transCallingConvention(t: *Translator, cc: aro.Type.Func.CallingConvention) !ast.Payload.Func.CallingConvention {
@@ -2161,7 +2282,15 @@ fn transExpr(t: *Translator, scope: *Scope, expr: Node.Index, used: ResultUsed) 
         .cast => |cast| return t.maybeTransCastExpr(scope, cast, cast.qt, used, .with_as),
         .decl_ref_expr => |decl_ref| try t.transDeclRefExpr(scope, decl_ref),
         .enumeration_ref => |enum_ref| try t.transDeclRefExpr(scope, enum_ref),
-        .addr_of_expr => |addr_of_expr| try ZigTag.address_of.create(t.arena, try t.transExpr(scope, addr_of_expr.operand, .used)),
+        .addr_of_expr => |addr_of_expr| res: {
+            const operand = try t.transExpr(scope, addr_of_expr.operand, .used);
+            const address_of = try ZigTag.address_of.create(t.arena, operand);
+            if (t.underAlignedAddress(expr) == null) break :res address_of;
+            break :res try ZigTag.as.create(t.arena, .{
+                .lhs = try t.transType(scope, qt, addr_of_expr.op_tok),
+                .rhs = try ZigTag.align_cast.create(t.arena, address_of),
+            });
+        },
         .deref_expr => |deref_expr| res: {
             if (t.typeWasDemotedToOpaque(qt))
                 return t.fail(error.UnsupportedTranslation, deref_expr.op_tok, "cannot dereference opaque type", .{});
@@ -2169,7 +2298,7 @@ fn transExpr(t: *Translator, scope: *Scope, expr: Node.Index, used: ResultUsed) 
             // Dereferencing a function pointer is a no-op.
             if (qt.is(t.comp, .func)) return t.transExpr(scope, deref_expr.operand, used);
 
-            break :res try ZigTag.deref.create(t.arena, try t.transExpr(scope, deref_expr.operand, .used));
+            break :res try ZigTag.deref.create(t.arena, try t.transAccessedPointer(scope, deref_expr.operand));
         },
         .bool_not_expr => |bool_not_expr| try ZigTag.not.create(t.arena, try t.transBoolExpr(scope, bool_not_expr.operand)),
         .bit_not_expr => |bit_not_expr| try ZigTag.bit_not.create(t.arena, op: {
@@ -2457,7 +2586,7 @@ fn transBoolExpr(t: *Translator, scope: *Scope, expr: Node.Index) TransError!Zig
         else => {},
     }
 
-    const maybe_bool_res = try t.transExpr(scope, expr, .used);
+    const maybe_bool_res = try t.transUncastAddress(scope, expr) orelse try t.transExpr(scope, expr, .used);
     if (maybe_bool_res.isBoolRes()) {
         return maybe_bool_res;
     }
@@ -2685,10 +2814,12 @@ fn transCastExpr(
 
                 const src_elem = operand_qt.childType(t.comp);
                 const dest_elem = dest_qt.childType(t.comp);
-                if ((src_elem.@"const" or src_elem.is(t.comp, .func)) and !dest_elem.@"const") {
+                const src_quals = src_elem.qualifiers(t.comp);
+                const dest_quals = dest_elem.qualifiers(t.comp);
+                if ((src_quals.@"const" or src_elem.is(t.comp, .func)) and !dest_quals.@"const") {
                     casted = try ZigTag.const_cast.create(t.arena, casted);
                 }
-                if (src_elem.@"volatile" and !dest_elem.@"volatile") {
+                if (src_quals.@"volatile" and !dest_quals.@"volatile") {
                     casted = try ZigTag.volatile_cast.create(t.arena, casted);
                 }
                 break :bitcast casted;
@@ -2756,6 +2887,7 @@ fn transIntCast(t: *Translator, operand: ZigNode, src_qt: QualType, dest_qt: Qua
 
 /// Same as `transExpr` but adds a `&` if the expression is an identifier referencing a function type.
 fn transPointerCastExpr(t: *Translator, scope: *Scope, expr: Node.Index) TransError!ZigNode {
+    if (try t.transUncastAddress(scope, expr)) |address| return address;
     const sub_expr_node = try t.transExpr(scope, expr, .used);
     switch (expr.get(t.tree)) {
         .cast => |cast| if (cast.kind == .function_to_pointer and sub_expr_node.tag() == .identifier) {
@@ -2809,8 +2941,8 @@ fn transDeclRefExpr(t: *Translator, scope: *Scope, decl_ref: Node.DeclRef) Trans
 }
 
 fn transBinExpr(t: *Translator, scope: *Scope, bin: Node.Binary, op_id: ZigTag) TransError!ZigNode {
-    const lhs_uncasted = try t.transExpr(scope, bin.lhs, .used);
-    const rhs_uncasted = try t.transExpr(scope, bin.rhs, .used);
+    const lhs_uncasted = try t.transUncastAddress(scope, bin.lhs) orelse try t.transExpr(scope, bin.lhs, .used);
+    const rhs_uncasted = try t.transUncastAddress(scope, bin.rhs) orelse try t.transExpr(scope, bin.rhs, .used);
 
     const lhs = if (lhs_uncasted.isBoolRes())
         try ZigTag.int_from_bool.create(t.arena, lhs_uncasted)
@@ -3266,7 +3398,10 @@ fn transMemberAccess(
         .parent = base_info.base(t.comp).qt,
         .field = field.qt,
     }).? else field.name.lookup(t.comp);
-    const base_node = opt_base orelse try t.transExpr(scope, member_access.base, .used);
+    const base_node = opt_base orelse switch (kind) {
+        .normal => try t.transExpr(scope, member_access.base, .used),
+        .ptr => try t.transAccessedPointer(scope, member_access.base),
+    };
     const lhs = switch (kind) {
         .normal => base_node,
         .ptr => try ZigTag.deref.create(t.arena, base_node),
@@ -3304,7 +3439,7 @@ fn transArrayAccess(t: *Translator, scope: *Scope, array_access: Node.ArrayAcces
         break :base base.cast.operand;
     };
 
-    const base_node = opt_base orelse try t.transExpr(scope, base, .used);
+    const base_node = opt_base orelse try t.transAccessedPointer(scope, base);
     const index = index: {
         const index = try t.transExpr(scope, array_access.index, .used);
         const index_qt = array_access.index.qt(t.tree);
@@ -3428,8 +3563,9 @@ fn transBuiltinCall(
         else => unreachable,
     };
 
-    const arg_nodes = try t.arena.alloc(ZigNode, call.args.len);
-    for (call.args, arg_nodes) |c_arg, *zig_arg| {
+    const args = call.args[0..@min(call.args.len, builtin.max_args orelse call.args.len)];
+    const arg_nodes = try t.arena.alloc(ZigNode, args.len);
+    for (args, arg_nodes) |c_arg, *zig_arg| {
         zig_arg.* = try t.transExpr(scope, c_arg, .used);
     }
 

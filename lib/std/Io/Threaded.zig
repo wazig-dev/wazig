@@ -53,7 +53,6 @@ old_sig_pipe: if (have_sig_pipe) posix.Sigaction else void,
 
 use_sendfile: UseSendfile = .default,
 use_copy_file_range: UseCopyFileRange = .default,
-use_fcopyfile: UseFcopyfile = .default,
 use_fchmodat2: UseFchmodat2 = .default,
 disable_memory_mapping: bool,
 
@@ -423,15 +422,6 @@ pub const UseCopyFileRange = if (have_copy_file_range) enum {
 } else enum {
     disabled,
     pub const default: UseCopyFileRange = .disabled;
-};
-
-pub const UseFcopyfile = if (have_fcopyfile) enum {
-    enabled,
-    disabled,
-    pub const default: UseFcopyfile = .enabled;
-} else enum {
-    disabled,
-    pub const default: UseFcopyfile = .disabled;
 };
 
 pub const UseFchmodat2 = if (have_fchmodat2 and !have_fchmodat_flags) enum {
@@ -2091,7 +2081,6 @@ const have_fcntl = switch (native_os) {
     .linux, .dragonfly, .freebsd, .netbsd, .openbsd, .illumos, .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => true,
     else => false,
 };
-const have_fcopyfile = is_darwin;
 const have_fchmodat2 = native_os == .linux and
     (builtin.os.isAtLeast(.linux, .{ .major = 6, .minor = 6, .patch = 0 }) orelse true) and
     (builtin.abi.isAndroid() or !std.c.versionCheck(.{ .major = 2, .minor = 32, .patch = 0 }));
@@ -11352,7 +11341,8 @@ fn fileWriteFileStreaming(
     const in_fd = file_reader.file.handle;
 
     if (file_reader.size) |size| {
-        if (size - file_reader.pos == 0) {
+        // The file may have grown since its size was read.
+        if (file_reader.pos >= size) {
             if (reader_buffered.len != 0) {
                 const n = try fileWriteStreaming(t, file, header, &.{limit.slice(reader_buffered)}, 1);
                 file_reader.interface.toss(n -| header.len);
@@ -11452,6 +11442,9 @@ fn fileWriteFileStreaming(
     if (is_darwin) sf: {
         // Try using sendfile on macOS.
         if (@atomicLoad(UseSendfile, &t.use_sendfile, .monotonic) == .disabled) break :sf;
+        // sendfile reads at the given offset and does not change the seek
+        // position.
+        if (file_reader.mode != .positional) break :sf;
         const offset = std.math.cast(std.c.off_t, file_reader.pos) orelse break :sf;
         var hdtr_data: std.c.sf_hdtr = undefined;
         var headers: [2]posix.iovec_const = undefined;
@@ -11493,6 +11486,8 @@ fn fileWriteFileStreaming(
                 .INTR => {
                     if (len == 0) {
                         try syscall.checkCancel();
+                        // The call set this to 0, which would mean no limit.
+                        len = @min(file_limit, max_count);
                         continue;
                     } else {
                         // Even if we are being canceled, there have been side
@@ -11530,7 +11525,10 @@ fn fileWriteFileStreaming(
             return error.EndOfStream;
         }
         const u_len: usize = @bitCast(len);
-        file_reader.interface.toss(u_len -| header.len);
+        const data_len = u_len -| header.len;
+        const buffered_len = @min(data_len, reader_buffered.len);
+        file_reader.interface.toss(buffered_len);
+        file_reader.pos += data_len - buffered_len;
         return u_len;
     }
 
@@ -11767,7 +11765,8 @@ fn fileWriteFilePositional(
     const in_fd = file_reader.file.handle;
 
     if (file_reader.size) |size| {
-        if (size - file_reader.pos == 0) {
+        // The file may have grown since its size was read.
+        if (file_reader.pos >= size) {
             if (reader_buffered.len != 0) {
                 const n = try fileWritePositional(t, file, header, &.{limit.slice(reader_buffered)}, 1, offset);
                 file_reader.interface.toss(n -| header.len);
@@ -11894,55 +11893,71 @@ fn fileWriteFilePositional(
         return n;
     }
 
-    if (is_darwin) fcf: {
-        if (@atomicLoad(UseFcopyfile, &t.use_fcopyfile, .monotonic) == .disabled) break :fcf;
-        if (file_reader.pos != 0) break :fcf;
-        if (offset != 0) break :fcf;
-        if (limit != .unlimited) break :fcf;
-        const size = file_reader.getSize() catch |err| switch (err) {
-            error.Canceled => |e| return e,
-            else => break :fcf,
-        };
-        if (header.len != 0 or reader_buffered.len != 0) {
-            const n = try fileWritePositional(t, file, header, &.{limit.slice(reader_buffered)}, 1, offset);
-            file_reader.interface.toss(n -| header.len);
-            return n;
-        }
-        const syscall: Syscall = try .start();
-        while (true) {
-            const rc = std.c.fcopyfile(in_fd, out_fd, null, .{ .DATA = true });
-            switch (posix.errno(rc)) {
-                .SUCCESS => {
-                    syscall.finish();
-                    break;
-                },
-                .INTR => {
-                    try syscall.checkCancel();
-                    continue;
-                },
-                .OPNOTSUPP => {
-                    // Give calling code chance to observe before trying
-                    // something else.
-                    syscall.finish();
-                    @atomicStore(UseFcopyfile, &t.use_fcopyfile, .disabled, .monotonic);
-                    return 0;
-                },
-                else => |e| {
-                    syscall.finish();
-                    assert(error.Unexpected == switch (e) {
-                        .NOMEM => return error.SystemResources,
-                        .INVAL => |err| errnoBug(err),
-                        else => |err| posix.unexpectedErrno(err),
-                    });
-                    return 0;
-                },
-            }
-        }
-        file_reader.pos = size;
-        return size;
-    }
+    if (is_darwin) return copyFilePositionalDarwin(t.io(), file, header, file_reader, limit, offset);
 
     return error.Unimplemented;
+}
+
+/// macOS has no system call that copies at given offsets. `fcopyfile` uses and
+/// changes the seek positions of both files instead, which other code may rely
+/// on.
+///
+/// Returns `error.Unimplemented` after a failure, so that ordinary reads and
+/// writes report the error to the caller, or switch to streaming.
+pub fn copyFilePositionalDarwin(
+    io_: Io,
+    file: File,
+    header: []const u8,
+    file_reader: *File.Reader,
+    limit: Io.Limit,
+    offset: u64,
+) File.WriteFilePositionalError!usize {
+    if (file_reader.mode != .positional) return error.Unimplemented;
+
+    const reader_buffered = file_reader.interface.buffered();
+    if (header.len != 0 or reader_buffered.len != 0) {
+        const data = limit.slice(reader_buffered);
+        const n = io_.vtable.fileWritePositional(io_.userdata, file, header, &.{data}, 1, offset) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => return error.Unimplemented,
+        };
+        file_reader.interface.toss(n -| header.len);
+        return n;
+    }
+
+    const size_limit: Io.Limit = if (file_reader.size) |size| .limited64(size - file_reader.pos) else .unlimited;
+    const max_copy = @backingInt(limit.min(size_limit));
+
+    // A large buffer is faster, but might not fit on the stack.
+    var stack_buffer: [16 * 1024]u8 = undefined;
+    const allocator = std.heap.page_allocator;
+    const heap_buffer: []u8 = if (max_copy > stack_buffer.len)
+        allocator.alloc(u8, @min(max_copy, 256 * 1024)) catch &.{}
+    else
+        &.{};
+    defer allocator.free(heap_buffer);
+    const buffer = if (heap_buffer.len != 0) heap_buffer else &stack_buffer;
+
+    var copied: usize = 0;
+    while (copied < max_copy) {
+        const dest = buffer[0..@min(buffer.len, max_copy - copied)];
+        const n = io_.vtable.fileReadPositional(io_.userdata, file_reader.file, &.{dest}, file_reader.pos + copied) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => break,
+        };
+        if (n == 0) {
+            if (copied != 0) break;
+            file_reader.size = file_reader.pos;
+            return error.EndOfStream;
+        }
+        copied += io_.vtable.fileWritePositional(io_.userdata, file, &.{}, &.{dest[0..n]}, 1, offset + copied) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => break,
+        };
+    }
+    if (copied == 0) return error.Unimplemented;
+    file_reader.pos += copied;
+    return copied;
 }
 
 fn nowPosix(clock: Io.Clock) Io.Timestamp {
