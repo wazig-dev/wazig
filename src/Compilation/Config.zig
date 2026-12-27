@@ -155,6 +155,9 @@ pub const ResolveError = error{
     DllExportFnsRequiresWindows,
     NewLinkerIncompatibleWithLld,
     NewLinkerIncompatibleObjectFormat,
+    NewLinkerIncompatibleWithSelfHostedBackend,
+    IncrementalMachOWithLlvm,
+    IncrementalAarch64MachODynamicLibrary,
 };
 
 pub fn resolve(options: Options) ResolveError!Config {
@@ -350,12 +353,32 @@ pub fn resolve(options: Options) ResolveError!Config {
             break :b true;
         }
 
-        if (options.use_llvm) |x| break :b x;
+        if (options.emit_bin and
+            options.incremental and
+            options.have_zcu and
+            target.cpu.arch.isAarch64() and
+            target.ofmt == .macho and
+            is_dyn_lib and
+            options.use_llvm != true)
+        {
+            return error.IncrementalAarch64MachODynamicLibrary;
+        }
+
+        if (options.use_llvm) |x| {
+            if (x and options.emit_bin and options.incremental and options.have_zcu and target.ofmt == .macho)
+                return error.IncrementalMachOWithLlvm;
+            break :b x;
+        }
 
         // If we cannot use LLVM libraries, then our own backends will be a
         // better default since the LLVM backend can only produce bitcode
         // and not an object file or executable.
         if (!use_lib_llvm and options.emit_bin) break :b false;
+
+        // Updates of a Mach-O file need our own backend: the linker for it cannot take a new object
+        // file from LLVM on every update, and LLD does not support Mach-O.
+        if (options.emit_bin and options.incremental and options.have_zcu and target.ofmt == .macho)
+            break :b false;
 
         // Prefer LLVM for release builds.
         if (root_optimize_mode != .debug) break :b true;
@@ -458,11 +481,16 @@ pub fn resolve(options: Options) ResolveError!Config {
             break :b false;
         }
 
-        if (options.use_new_linker) |x| break :b x;
+        if (options.use_new_linker) |x| {
+            // MachO2 does not accept Zig code yet.
+            if (x and options.have_zcu and !use_llvm and target.ofmt == .macho)
+                return error.NewLinkerIncompatibleWithSelfHostedBackend;
+            break :b x;
+        }
 
         if (target_util.preferNewLinkerOverLld(target)) break :b true;
 
-        break :b options.incremental;
+        break :b options.incremental and target.ofmt != .macho;
     };
 
     const pie = b: {

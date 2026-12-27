@@ -1,13 +1,10 @@
-#include <stdexcept>
+extern void might_throw();
 
-void thrower(int x) {
-    if (x) throw std::runtime_error("boom");
-}
-
-int rethrower() {
+int catches_exception() {
     try {
-        throw 42;
+        might_throw();
+        return 0;
     } catch (...) {
-        throw;
+        return 1;
     }
 }

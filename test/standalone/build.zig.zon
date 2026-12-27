@@ -30,6 +30,18 @@
         .wasm_cxx_exceptions = .{
             .path = "wasm_cxx_exceptions",
         },
+        .wasm_linker_tags = .{
+            .path = "wasm_linker_tags",
+        },
+        .wasm_memory_limits = .{
+            .path = "wasm_memory_limits",
+        },
+        .wasm_object_got = .{
+            .path = "wasm_object_got",
+        },
+        .wasm_table_base = .{
+            .path = "wasm_table_base",
+        },
         .global_linkage = .{
             .path = "global_linkage",
         },

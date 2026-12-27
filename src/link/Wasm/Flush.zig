@@ -263,6 +263,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         const ip: *const InternPool = &zcu.intern_pool; // No mutations allowed!
         const function_imports_start = wasm.function_imports.entries.len;
         const global_imports_start = wasm.global_imports.entries.len;
+        const tag_imports_start = wasm.tag_imports.entries.len;
         const data_imports_start = wasm.data_imports.entries.len;
         const zcu_funcs_end: usize = wasm.zcu_funcs.entries.len;
 
@@ -611,6 +612,14 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             wasm.global_imports.values()[global_imports_start..],
         ) |name, id| {
             if (!f.global_imports.contains(name)) f.global_imports.putAssumeCapacity(name, id);
+        }
+
+        try f.tag_imports.ensureUnusedCapacity(gpa, wasm.tag_imports.entries.len - tag_imports_start);
+        for (
+            wasm.tag_imports.keys()[tag_imports_start..],
+            wasm.tag_imports.values()[tag_imports_start..],
+        ) |name, id| {
+            if (!f.tag_imports.contains(name)) f.tag_imports.putAssumeCapacity(name, id);
         }
 
         try f.data_imports.ensureUnusedCapacity(gpa, wasm.data_imports.entries.len - data_imports_start);

@@ -17,6 +17,12 @@ on:
       - src/**
       - test/behavior.zig
       - test/behavior/**
+      - test/standalone/wasi_libc/**
+      - test/standalone/wasm_cxx_exceptions/**
+      - test/standalone/wasm_linker_tags/**
+      - test/standalone/wasm_memory_limits/**
+      - test/standalone/wasm_object_got/**
+      - test/standalone/wasm_table_base/**
   pull_request:
     paths: *paths
 
@@ -66,6 +72,19 @@ jobs:
 
       - name: Test it
         run: python3 scripts/smoke_release.py "$RUNNER_TEMP/stage3" --flavor wazig --version "$VERSION"
+
+      - name: Run the standalone WASI tests
+        run: |
+          zig="$RUNNER_TEMP/stage3/bin/zig"
+          for test_dir in test/standalone/wasi_libc test/standalone/wasm_cxx_exceptions test/standalone/wasm_linker_tags test/standalone/wasm_memory_limits test/standalone/wasm_object_got test/standalone/wasm_table_base; do
+            for mode in Debug ReleaseFast; do
+              echo "$test_dir $mode"
+              (
+                cd "$test_dir"
+                ZIG_LIB_DIR="$GITHUB_WORKSPACE/lib" "$zig" build run -fwasmtime "-Doptimize=$mode"
+              )
+            done
+          done
 
       # The two CPUs use different instructions, so each can fail tests that pass on the other.
       # Debug info changes how code is generated, so run the tests without it too.

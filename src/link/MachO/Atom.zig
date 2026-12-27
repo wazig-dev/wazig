@@ -228,7 +228,8 @@ pub fn capacity(self: Atom, macho_file: *MachO) u64 {
     const next_addr = if (zo.getAtom(self.next_index)) |next|
         next.getAddress(macho_file)
     else
-        std.math.maxInt(u32);
+        // Above any address: on macOS every one is above the 4 GiB __PAGEZERO.
+        std.math.maxInt(u64);
     return next_addr - self.getAddress(macho_file);
 }
 
@@ -243,12 +244,31 @@ pub fn freeListEligible(self: Atom, macho_file: *MachO) bool {
     return surplus >= MachO.min_text_capacity;
 }
 
+/// Takes the atom out of the lists of its output section, and leaves the rest of it (its
+/// relocations above all) alone. An atom which gets another output section must do this
+/// before `out_n_sect` changes.
+pub fn unlink(self: *Atom, macho_file: *MachO) void {
+    const zo = macho_file.getZigObject().?;
+    const free_list = &macho_file.sections.items(.free_list)[self.out_n_sect];
+    const last_atom_index = &macho_file.sections.items(.last_atom_index)[self.out_n_sect];
+    if (mem.findScalar(Index, free_list.items, self.atom_index)) |i| _ = free_list.swapRemove(i);
+    if (zo.getAtom(self.prev_index)) |prev| prev.next_index = self.next_index;
+    if (zo.getAtom(self.next_index)) |next| next.prev_index = self.prev_index;
+    if (last_atom_index.* == self.atom_index) last_atom_index.* = self.prev_index;
+    self.prev_index = 0;
+    self.next_index = 0;
+}
+
 pub fn allocate(self: *Atom, macho_file: *MachO) !void {
     const zo = macho_file.getZigObject().?;
     const sect = &macho_file.sections.items(.header)[self.out_n_sect];
     const free_list = &macho_file.sections.items(.free_list)[self.out_n_sect];
     const last_atom_index = &macho_file.sections.items(.last_atom_index)[self.out_n_sect];
     const new_atom_ideal_capacity = MachO.padToIdeal(self.size);
+
+    // An atom allocated again (it grew, or a lazy symbol was made again) first leaves its
+    // place: the last atom would otherwise be placed after, and linked to, itself.
+    self.unlink(macho_file);
 
     // We use these to indicate our intention to update metadata, placing the new atom,
     // and possibly removing a free list node.
@@ -338,20 +358,11 @@ pub fn allocate(self: *Atom, macho_file: *MachO) !void {
     }
     sect.@"align" = @max(sect.@"align", self.alignment.toLog2Units());
 
-    // This function can also reallocate an atom.
-    // In this case we need to "unplug" it from its previous location before
-    // plugging it in to its new location.
-    if (zo.getAtom(self.prev_index)) |prev| {
-        prev.next_index = self.next_index;
-    }
-    if (zo.getAtom(self.next_index)) |next| {
-        next.prev_index = self.prev_index;
-    }
-
     if (atom_placement) |big_atom_index| {
         const big_atom = zo.getAtom(big_atom_index).?;
         self.prev_index = big_atom_index;
         self.next_index = big_atom.next_index;
+        if (zo.getAtom(self.next_index)) |next| next.prev_index = self.atom_index;
         big_atom.next_index = self.atom_index;
     } else {
         self.prev_index = 0;
@@ -589,9 +600,7 @@ pub fn resolveRelocs(self: Atom, macho_file: *MachO, buffer: []u8) !void {
         const rel_offset: usize = @intCast(rel.offset - self.off);
         const subtractor = if (rel.meta.has_subtractor) relocs[i - 1] else null;
 
-        if (rel.tag == .@"extern") {
-            if (rel.getTargetSymbol(self, macho_file).getFile(macho_file) == null) continue;
-        }
+        if (rel.isTargetUndef(self, macho_file)) continue;
 
         stream.end = rel_offset;
         self.resolveRelocInner(rel, subtractor, buffer, macho_file, &stream) catch |err| {
@@ -734,6 +743,7 @@ fn resolveRelocInner(
             assert(rel.meta.length == 2);
             assert(rel.meta.pcrel);
             if (rel.getTargetSymbol(self, macho_file).getSectionFlags().has_got) {
+                x86_64.unrelax(code[rel_offset - 2 ..]);
                 try writer.writeInt(i32, @intCast(G + A - P), .little);
             } else {
                 try x86_64.relaxGotLoad(self, code[rel_offset - 3 ..], rel, macho_file);
@@ -748,6 +758,7 @@ fn resolveRelocInner(
             const sym = rel.getTargetSymbol(self, macho_file);
             if (sym.getSectionFlags().tlv_ptr) {
                 const S_: i64 = @intCast(sym.getTlvPtrAddress(macho_file));
+                x86_64.unrelax(code[rel_offset - 2 ..]);
                 try writer.writeInt(i32, @intCast(S_ + A - P), .little);
             } else {
                 try x86_64.relaxTlv(code[rel_offset - 3 ..], t);
@@ -863,6 +874,7 @@ const x86_64 = struct {
                 relocs_log.debug("    relaxing {f} => {f}", .{ old_inst.encoding, inst.encoding });
                 encode(&.{inst}, code) catch return error.RelaxFail;
             },
+            .lea => {}, // relaxed by an earlier `flush`
             else => |x| {
                 var err = try diags.addErrorWithNotes(2);
                 try err.addMsg("{s}: 0x{x}: 0x{x}: failed to relax relocation of type {f}", .{
@@ -887,8 +899,16 @@ const x86_64 = struct {
                 relocs_log.debug("    relaxing {f} => {f}", .{ old_inst.encoding, inst.encoding });
                 encode(&.{inst}, code) catch return error.RelaxFail;
             },
+            .lea => {}, // relaxed by an earlier `flush`
             else => return error.RelaxFail,
         }
+    }
+
+    /// The code of the Zig object is read back from the output file, where an earlier `flush` may have
+    /// relaxed a load through the GOT or a TLV pointer which is needed now.
+    fn unrelax(code: []u8) void {
+        const mov: u8, const lea: u8 = .{ 0x8b, 0x8d };
+        if (code[0] == lea) code[0] = mov;
     }
 
     fn disassemble(code: []const u8) ?Instruction {
