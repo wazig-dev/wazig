@@ -800,6 +800,29 @@ fn getsockoptWasi(socket: c_int, level: c_int, option_name: c_int, option_value:
     const SOL_SOCKET = 0x7fffffff;
     const SO_TYPE = 3;
 
+    var fsb: wasi.fdstat_t = undefined;
+    if (wasi.fd_fdstat_get(@intCast(socket), &fsb) != .SUCCESS) {
+        setErrno(.BADF);
+        return -1;
+    }
+    if (fsb.fs_filetype != .SOCKET_DGRAM and fsb.fs_filetype != .SOCKET_STREAM) {
+        setErrno(.NOTSOCK);
+        return -1;
+    }
+
+    const ov = option_value orelse {
+        setErrno(.INVAL);
+        return -1;
+    };
+    const ol = option_len orelse {
+        setErrno(.INVAL);
+        return -1;
+    };
+    if (ol.* < @sizeOf(c_int)) {
+        setErrno(.INVAL);
+        return -1;
+    }
+
     if (level != SOL_SOCKET) {
         setErrno(.NOPROTOOPT);
         return -1;
@@ -808,15 +831,6 @@ fn getsockoptWasi(socket: c_int, level: c_int, option_name: c_int, option_value:
     var value: c_int = 0;
     switch (option_name) {
         SO_TYPE => {
-            var fsb: wasi.fdstat_t = undefined;
-            if (wasi.fd_fdstat_get(@intCast(socket), &fsb) != .SUCCESS) {
-                setErrno(.BADF);
-                return -1;
-            }
-            if (fsb.fs_filetype != .SOCKET_DGRAM and fsb.fs_filetype != .SOCKET_STREAM) {
-                setErrno(.NOTSOCK);
-                return -1;
-            }
             value = @backingInt(fsb.fs_filetype);
         },
         else => {
@@ -825,14 +839,9 @@ fn getsockoptWasi(socket: c_int, level: c_int, option_name: c_int, option_value:
         },
     }
 
-    if (option_value) |ov| {
-        if (option_len) |ol| {
-            const copy_len = if (ol.* < @sizeOf(c_int)) ol.* else @sizeOf(c_int);
-            const src: [*]const u8 = @ptrCast(&value);
-            @memcpy(ov[0..copy_len], src[0..copy_len]);
-            ol.* = @sizeOf(c_int);
-        }
-    }
+    const src: [*]const u8 = @ptrCast(&value);
+    @memcpy(ov[0..@sizeOf(c_int)], src[0..@sizeOf(c_int)]);
+    ol.* = @sizeOf(c_int);
     return 0;
 }
 

@@ -62,4 +62,27 @@ pub fn build(b: *std.Build) void {
     });
     waitables.root_module.addCSourceFile(.{ .file = b.path("poll_waitables.c") });
     link_step.dependOn(&waitables.step);
+
+    const getsockopt = b.addExecutable(.{
+        .name = "getsockopt",
+        .root_module = b.createModule(.{
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasip3 }),
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    getsockopt.root_module.addCSourceFile(.{ .file = b.path("getsockopt.c") });
+    link_step.dependOn(&getsockopt.step);
+
+    const run_getsockopt = b.addSystemCommand(&.{
+        "wasmtime",
+        "run",
+        "-W",
+        "component-model-async=y,component-model-async-stackful=y,component-model-more-async-builtins=y",
+        "-S",
+        "p3=y,inherit-network=y,allow-ip-name-lookup=y",
+    });
+    run_getsockopt.addArtifactArg(getsockopt);
+    run_getsockopt.expectStdOutEqual("ok\n");
+    run_step.dependOn(&run_getsockopt.step);
 }
