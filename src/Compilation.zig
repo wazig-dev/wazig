@@ -836,6 +836,61 @@ pub const CSourceFile = struct {
     ext: ?FileExt = null,
 };
 
+const WasmExceptionFlags = struct {
+    wasm_exceptions: bool = false,
+    enable_eh: bool = false,
+    enable_sjlj: bool = false,
+
+    fn enabled(flags: WasmExceptionFlags) bool {
+        return flags.wasm_exceptions or flags.enable_eh or flags.enable_sjlj;
+    }
+};
+
+fn updateWasmExceptionFlags(flags: *WasmExceptionFlags, argv: []const []const u8) void {
+    var i: usize = 0;
+    while (i < argv.len) : (i += 1) {
+        const arg = argv[i];
+        if (mem.eql(u8, arg, "-fwasm-exceptions")) {
+            flags.wasm_exceptions = true;
+        } else if (mem.eql(u8, arg, "-fno-wasm-exceptions")) {
+            flags.wasm_exceptions = false;
+        } else if (mem.eql(u8, arg, "-mllvm")) {
+            if (i + 1 == argv.len) continue;
+            i += 1;
+            updateWasmMllvmFlag(flags, argv[i]);
+        } else if (mem.cutPrefix(u8, arg, "-mllvm=")) |mllvm_arg| {
+            updateWasmMllvmFlag(flags, mllvm_arg);
+        }
+    }
+}
+
+fn updateWasmMllvmFlag(flags: *WasmExceptionFlags, arg: []const u8) void {
+    if (mllvmBoolValue(arg, "-wasm-enable-eh")) |enabled| {
+        flags.enable_eh = enabled;
+    } else if (mllvmBoolValue(arg, "-wasm-enable-sjlj")) |enabled| {
+        flags.enable_sjlj = enabled;
+    }
+}
+
+fn mllvmBoolValue(arg: []const u8, name: []const u8) ?bool {
+    const suffix = mem.cutPrefix(u8, arg, name) orelse return null;
+    if (suffix.len == 0) return true;
+    if (suffix[0] != '=') return null;
+    const value = suffix[1..];
+    if (mem.eql(u8, value, "true") or mem.eql(u8, value, "1")) return true;
+    if (mem.eql(u8, value, "false") or mem.eql(u8, value, "0")) return false;
+    return null;
+}
+
+fn cSourceWasmExceptionFlags(comp: *const Compilation, src: CSourceFile) WasmExceptionFlags {
+    var flags: WasmExceptionFlags = .{};
+    updateWasmExceptionFlags(&flags, comp.global_cc_argv);
+    updateWasmExceptionFlags(&flags, src.owner.cc_argv);
+    updateWasmExceptionFlags(&flags, src.extra_flags);
+    updateWasmExceptionFlags(&flags, src.cache_exempt_flags);
+    return flags;
+}
+
 /// For passing to resinator.
 pub const RcSourceFile = struct {
     owner: *Module,
@@ -2544,7 +2599,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                     if (!std.zig.target.canBuildLibC(target)) return diag.fail(.cross_libc_unavailable);
 
                     comp.queued_jobs.wasi_libc_crt_file[@backingInt(wasi_libc.execModelCrtFile(comp.config.wasi_exec_model))] = true;
-                    if (target.cpu.has(.wasm, .exception_handling)) {
+                    if (build_options.have_llvm and target.cpu.has(.wasm, .exception_handling)) {
                         comp.queued_jobs.wasi_libc_crt_file[@backingInt(wasi_libc.CrtFile.libc_a)] = true;
                     }
                 } else if (target.isMinGW()) {
@@ -5686,6 +5741,18 @@ fn updateCObject(
     const target = comp.getTarget();
     assert(target.ofmt != .c);
     const o_ext = target.ofmt.fileExt(target.cpu.arch);
+    const ext = c_object.src.ext orelse classifyFileExt(c_object.src.src_path);
+    const wasm_exception_flags = cSourceWasmExceptionFlags(comp, c_object.src);
+    if (target.cpu.arch.isWasm() and
+        wasm_exception_flags.enabled() and
+        !target.cpu.has(.wasm, .exception_handling))
+    {
+        return comp.failCObj(
+            c_object,
+            "WebAssembly exception handling flags require the exception_handling CPU feature; enable it on the module target",
+            .{},
+        );
+    }
     const digest = d: {
         if (!comp.disable_c_depfile) {
             var diagnostic: Cache.Manifest.CheckDiagnostic = undefined;
@@ -5715,8 +5782,6 @@ fn updateCObject(
             break :e o_ext;
         };
         const o_basename = try std.fmt.allocPrint(arena, "{s}{s}", .{ o_basename_noext, out_ext });
-        const ext = c_object.src.ext orelse classifyFileExt(c_object.src.src_path);
-
         try argv.appendSlice(&[_][]const u8{ self_exe_path, "clang" });
         // if "ext" is explicit, add "-x <lang>". Otherwise let clang do its thing.
         if (c_object.src.ext != null or ext.clangNeedsLanguageOverride()) {
@@ -5744,7 +5809,14 @@ fn updateCObject(
         if (std.process.can_replace and direct_o and
             comp.disable_c_depfile and comp.clang_passthrough_mode)
         {
-            try comp.addCCArgs(arena, &argv, ext, null, c_object.src.owner);
+            try comp.addCCArgs(
+                arena,
+                &argv,
+                ext,
+                null,
+                c_object.src.owner,
+                wasm_exception_flags.enabled(),
+            );
             try argv.appendSlice(c_object.src.extra_flags);
             try argv.appendSlice(c_object.src.cache_exempt_flags);
 
@@ -5800,7 +5872,14 @@ fn updateCObject(
         else
             try std.fmt.allocPrint(arena, "{s}.d", .{out_obj_path});
 
-        try comp.addCCArgs(arena, &argv, ext, out_dep_path, c_object.src.owner);
+        try comp.addCCArgs(
+            arena,
+            &argv,
+            ext,
+            out_dep_path,
+            c_object.src.owner,
+            wasm_exception_flags.enabled(),
+        );
         try argv.appendSlice(c_object.src.extra_flags);
         try argv.appendSlice(c_object.src.cache_exempt_flags);
 
@@ -6818,6 +6897,7 @@ pub fn addCCArgs(
     ext: FileExt,
     out_dep_path: ?[]const u8,
     mod: *Module,
+    wasm_exception_handling: bool,
 ) !void {
     const target = &mod.resolved_target.result;
 
@@ -6854,7 +6934,8 @@ pub fn addCCArgs(
         });
     }
 
-    if (target.cpu.arch.isWasm() and target.cpu.has(.wasm, .exception_handling)) {
+    if (target.cpu.arch.isWasm() and wasm_exception_handling) {
+        assert(target.cpu.has(.wasm, .exception_handling));
         // Use the standardized exnref encoding (try_table/throw_ref) instead of the legacy
         // try/catch encoding, so that C/C++ code and the bundled libunwind/libc++abi agree, and
         // match current runtimes. A later user-supplied `-mllvm -wasm-use-legacy-eh=true` wins.

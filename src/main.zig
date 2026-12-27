@@ -1086,6 +1086,7 @@ fn buildOutputType(
     // These are before resolving sysroot.
     var extra_cflags: std.ArrayList([]const u8) = .empty;
     var extra_rcflags: std.ArrayList([]const u8) = .empty;
+    var cli_wasm_exceptions = false;
     var symbol_wrap_set: std.array_hash_map.String(void) = .empty;
     var rc_includes: std.zig.RcIncludes = .any;
     var manifest_file: ?[]const u8 = null;
@@ -1153,6 +1154,7 @@ fn buildOutputType(
         .rc_source_files = .empty,
 
         .llvm_m_args = .empty,
+        .cli_wasm_exceptions = false,
         .sysroot = null,
         .lib_dir_args = .empty, // populated from CLI arg parsing
         .lib_directories = .empty, // populated by createModule()
@@ -2117,6 +2119,13 @@ fn buildOutputType(
                         }
                     },
                     .other => {
+                        for (it.other_args) |cc_arg| {
+                            if (mem.eql(u8, cc_arg, "-fwasm-exceptions")) {
+                                cli_wasm_exceptions = true;
+                            } else if (mem.eql(u8, cc_arg, "-fno-wasm-exceptions")) {
+                                cli_wasm_exceptions = false;
+                            }
+                        }
                         try cc_argv.appendSlice(arena, it.other_args);
                     },
                     .positional => switch (file_ext orelse Compilation.classifyFileExt(mem.sliceTo(it.only_arg, 0))) {
@@ -3291,6 +3300,7 @@ fn buildOutputType(
                     }
                 },
             }
+            create_module.cli_wasm_exceptions = cli_wasm_exceptions;
             if (create_module.c_source_files.items.len == 0 and
                 !anyObjectLinkInputs(create_module.cli_link_inputs.items) and
                 root_src_file == null)
@@ -4148,6 +4158,7 @@ const CreateModule = struct {
     /// This array is populated by zig cc frontend and then has to be converted to zig-style
     /// CPU features.
     llvm_m_args: std.ArrayList([]const u8),
+    cli_wasm_exceptions: bool,
     sysroot: ?[]const u8,
     lib_dir_args: std.ArrayList([]const u8),
     lib_directories: std.ArrayList(Directory),
@@ -4259,6 +4270,9 @@ fn createModule(
         var target_query = std.zig.parseTargetQueryOrReportFatalError(arena, target_parse_options);
         if (has_c_source_files and explicitly_multithreaded and target_query.os_tag == .wasip3) {
             addWasip3MultithreadedCFeatures(&target_query);
+        }
+        if (create_module.cli_wasm_exceptions) {
+            addWasmExceptionHandlingFeature(&target_query);
         }
         const target = std.zig.resolveTargetQueryOrFatal(io, target_query);
         break :t .{
@@ -5039,6 +5053,17 @@ fn addWasip3MultithreadedCFeatures(target_query: *std.Target.Query) void {
         );
     }
     target_query.cpu_features_add.addFeatureSet(std.Target.wasm.featureSet(&.{ .atomics, .bulk_memory }));
+}
+
+fn addWasmExceptionHandlingFeature(target_query: *std.Target.Query) void {
+    if (!(target_query.cpu_arch orelse builtin.cpu.arch).isWasm()) return;
+    if (std.Target.wasm.featureSetHasAny(target_query.cpu_features_sub, &.{.exception_handling})) {
+        fatal(
+            "-fwasm-exceptions requires the exception_handling CPU feature; remove the explicit feature disable",
+            .{},
+        );
+    }
+    target_query.cpu_features_add.addFeatureSet(std.Target.wasm.featureSet(&.{.exception_handling}));
 }
 
 fn updateModule(comp: *Compilation, color: Color, prog_node: std.Progress.Node) UpdateModuleError!void {
