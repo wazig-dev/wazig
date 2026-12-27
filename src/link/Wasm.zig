@@ -1496,6 +1496,7 @@ pub const GlobalImport = extern struct {
         __tls_base,
         __tls_size,
         // Next, index into `object_globals`.
+        // Next, index into `got_globals`.
         // Next, index into `uavs_obj` or `uavs_exe` depending on whether emitting an object.
         // Next, index into `navs_obj` or `navs_exe` depending on whether emitting an object.
         // Next, index into `asm_globals`.
@@ -1539,7 +1540,11 @@ pub const GlobalImport = extern struct {
                     if (object_global_index < wasm.object_globals.items.len)
                         return .{ .object_global = @fromBackingInt(@intCast(object_global_index)) };
                     const is_obj = wasm.base.isRelocatable();
-                    const uav_index = object_global_index - wasm.object_globals.items.len;
+                    const got_global_index = object_global_index - wasm.object_globals.items.len;
+                    if (got_global_index < wasm.got_globals.entries.len) {
+                        return .{ .got_global = @fromBackingInt(@intCast(got_global_index)) };
+                    }
+                    const uav_index = got_global_index - wasm.got_globals.entries.len;
                     if (is_obj) {
                         if (uav_index < wasm.uavs_obj.entries.len) {
                             return .{ .uav_obj = @fromBackingInt(@intCast(uav_index)) };
@@ -1552,9 +1557,7 @@ pub const GlobalImport = extern struct {
                         if (asm_global_index < wasm.asm_globals.entries.len) {
                             return .{ .asm_global = @fromBackingInt(@intCast(asm_global_index)) };
                         }
-                        return .{ .got_global = @fromBackingInt(
-                            @intCast(asm_global_index - wasm.asm_globals.entries.len),
-                        ) };
+                        unreachable;
                     } else {
                         if (uav_index < wasm.uavs_exe.entries.len) {
                             return .{ .uav_exe = @fromBackingInt(@intCast(uav_index)) };
@@ -1567,9 +1570,7 @@ pub const GlobalImport = extern struct {
                         if (asm_global_index < wasm.asm_globals.entries.len) {
                             return .{ .asm_global = @fromBackingInt(@intCast(asm_global_index)) };
                         }
-                        return .{ .got_global = @fromBackingInt(
-                            @intCast(asm_global_index - wasm.asm_globals.entries.len),
-                        ) };
+                        unreachable;
                     }
                 },
             };
@@ -1587,31 +1588,28 @@ pub const GlobalImport = extern struct {
                 .__tls_base => .__tls_base,
                 .__tls_size => .__tls_size,
                 .object_global => |i| @fromBackingInt(@intCast(first_object_global + @backingInt(i))),
-                inline .uav_obj, .uav_exe => |i| @fromBackingInt(@intCast(
+                .got_global => |i| @fromBackingInt(@intCast(
                     first_object_global + wasm.object_globals.items.len + @backingInt(i),
+                )),
+                inline .uav_obj, .uav_exe => |i| @fromBackingInt(@intCast(
+                    first_object_global + wasm.object_globals.items.len +
+                        wasm.got_globals.entries.len + @backingInt(i),
                 )),
                 .nav_obj => |i| @fromBackingInt(@intCast(
                     first_object_global + wasm.object_globals.items.len +
-                        wasm.uavs_obj.entries.len + @backingInt(i),
+                        wasm.got_globals.entries.len + wasm.uavs_obj.entries.len + @backingInt(i),
                 )),
                 .nav_exe => |i| @fromBackingInt(@intCast(
                     first_object_global + wasm.object_globals.items.len +
-                        wasm.uavs_exe.entries.len + @backingInt(i),
+                        wasm.got_globals.entries.len + wasm.uavs_exe.entries.len + @backingInt(i),
                 )),
                 .asm_global => |i| @fromBackingInt(@intCast(
                     first_object_global + wasm.object_globals.items.len +
+                        wasm.got_globals.entries.len +
                         (if (wasm.base.isRelocatable())
                             wasm.uavs_obj.entries.len + wasm.navs_obj.entries.len
                         else
                             wasm.uavs_exe.entries.len + wasm.navs_exe.entries.len) + @backingInt(i),
-                )),
-                .got_global => |i| @fromBackingInt(@intCast(
-                    first_object_global + wasm.object_globals.items.len +
-                        (if (wasm.base.isRelocatable())
-                            wasm.uavs_obj.entries.len + wasm.navs_obj.entries.len
-                        else
-                            wasm.uavs_exe.entries.len + wasm.navs_exe.entries.len) +
-                        wasm.asm_globals.entries.len + @backingInt(i),
                 )),
             };
         }
