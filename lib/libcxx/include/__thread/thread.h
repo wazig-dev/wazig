@@ -156,11 +156,19 @@ operator<<(basic_ostream<_CharT, _Traits>& __os, __thread_id __id) {
 
 // wazig: an exception that leaves a thread has to call std::terminate. Elsewhere the unwinder finds no
 // handler and does that at the throw, which keeps the stack for debuggers. In WebAssembly nothing looks
-// for a handler first, and the exception would leave the thread's function.
-#  ifdef __wasm__
+// for a handler first, and the exception would leave the thread's function. Catch it, so that the
+// terminate handler can see it. `noexcept` is for exceptions that C++ does not know.
+#  if defined(__wasm__) && _LIBCPP_HAS_EXCEPTIONS
 #    define _LIBCPP_THREAD_PROXY_NOEXCEPT _NOEXCEPT
+#    define _LIBCPP_THREAD_PROXY_CALL(...)                                                                             \
+      try {                                                                                                            \
+        __VA_ARGS__;                                                                                                   \
+      } catch (...) {                                                                                                  \
+        std::terminate();                                                                                              \
+      }
 #  else
 #    define _LIBCPP_THREAD_PROXY_NOEXCEPT
+#    define _LIBCPP_THREAD_PROXY_CALL(...) __VA_ARGS__
 #  endif
 
 #  ifndef _LIBCPP_CXX03_LANG
@@ -175,7 +183,7 @@ _LIBCPP_HIDE_FROM_ABI void* __thread_proxy(void* __vp) _LIBCPP_THREAD_PROXY_NOEX
   // _Fp = tuple< unique_ptr<__thread_struct>, Functor, Args...>
   unique_ptr<_Fp> __p(static_cast<_Fp*>(__vp));
   __thread_local_data().set_pointer(std::get<0>(*__p.get()).release());
-  std::__thread_execute(*__p.get(), __make_index_sequence<tuple_size<_Fp>::value - 1>());
+  _LIBCPP_THREAD_PROXY_CALL(std::__thread_execute(*__p.get(), __make_index_sequence<tuple_size<_Fp>::value - 1>()));
   return nullptr;
 }
 
@@ -195,7 +203,7 @@ template <class _Fp>
 _LIBCPP_HIDE_FROM_ABI void* __thread_proxy_cxx03(void* __vp) _LIBCPP_THREAD_PROXY_NOEXCEPT {
   unique_ptr<_Fp> __p(static_cast<_Fp*>(__vp));
   __thread_local_data().set_pointer(__p->__tsp_.release());
-  (__p->__fn_)();
+  _LIBCPP_THREAD_PROXY_CALL((__p->__fn_)());
   return nullptr;
 }
 

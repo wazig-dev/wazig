@@ -120,7 +120,7 @@ pub fn build(b: *std.Build) void {
 
         const terminate = addThreadedExecutable(b, target, optimize, b.fmt("eh-thread-terminate-{t}", .{cpu_arch}), "thread_terminate.cpp");
         link_step.dependOn(&terminate.step);
-        addThreadedRun(b, run_step, terminate, cpu_arch, "terminated\n");
+        addThreadedRun(b, run_step, terminate, cpu_arch, "terminated: boom\n");
 
         const setjmp_threads = b.addExecutable(.{
             .name = b.fmt("setjmp-threads-{t}", .{cpu_arch}),
