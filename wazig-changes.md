@@ -10,6 +10,9 @@ This document catalogs the compiler, linker, standard library, and C library (`l
 - **WebAssembly table base with `-fno-lld`:** `--table-base` sets function pointer indexes, the element offset, `__table_base`, and the table size, including imported, exported, and growable tables.
 - **C++ weak symbols with `-fno-lld`:** inline variables, vtables, type information, and other COMDAT definitions have one selected address across object files. Strong data overrides weak data, and the first weak definition wins when there is no strong one.
 - **Undefined weak WebAssembly symbols:** data and function pointers resolve to zero, while a direct call to an undefined weak function traps, matching `wasm-ld`.
+- **Mixed weak and strong WebAssembly references:** a strong undefined reference is no longer hidden by an earlier weak reference, and weak C references use later Zig definitions instead of a null stub.
+- **WebAssembly function aliases:** multiple weak aliases of one function keep independent symbol names, bindings, exports, function pointers, constructors, and relocations, including through `build-obj`.
+- **Zig data exports and weak C data:** relocations and GOT entries in the defining C object and other objects all use the strong Zig export.
 - **Large unoptimized WebAssembly functions:** the post-link optimizer accepts the specification's full local-count range, so large `-O0` objects such as the SQLite amalgamation can be optimized and linked.
 - **WebAssembly exception flags:** C files compile normally when their module enables `exception_handling` but the file does not use exceptions. In `zig cc` and `zig c++`, `-fwasm-exceptions`, `-mllvm -wasm-enable-eh`, and `-mllvm -wasm-enable-sjlj` enable that target feature automatically.
 - **Waiting for descriptors and waitables together on Preview 3:** `__wasip3_poll_waitables` from `<wasi/poll-waitables.h>` is like `poll`, but also waits for component model waitables, such as an async call in progress.
