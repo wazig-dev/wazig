@@ -3685,18 +3685,8 @@ const RelocAddr = struct {
 
     fn fromSymbolNameTls(wasm: *const Wasm, name: String, addend: i64) RelocAddr {
         const flush = &wasm.flush_buffer;
-        if (wasm.object_data_imports.getPtr(name)) |import| {
-            if (import.flags.binding != .weak and import.resolution != .unresolved) {
-                return fromDataLocTls(flush, import.resolution.dataLoc(wasm), addend);
-            }
-        }
-        if (flush.data_exports.get(name)) |symbol| {
-            return fromDataLocTls(flush, symbol.resolution.dataLoc(wasm), addend);
-        }
-        if (wasm.object_data_imports.getPtr(name)) |import| {
-            if (import.flags.binding == .weak and import.resolution != .unresolved) {
-                return fromDataLocTls(flush, import.resolution.dataLoc(wasm), addend);
-            }
+        if (wasm.dataResolutionByName(name)) |resolution| {
+            return fromDataLocTls(flush, resolution.dataLoc(wasm), addend);
         }
         if (wasm.data_imports.get(name)) |id| {
             return fromDataLocTls(flush, .fromDataImportId(wasm, id), addend);
