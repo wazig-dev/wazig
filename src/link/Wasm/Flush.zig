@@ -833,7 +833,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         if (wasm.entry_resolution == .unresolved) {
             const is_optional = (target.os.tag == .wasip2 or target.os.tag == .wasip3) and
                 comp.config.wasi_exec_model == .reactor and name == wasm.preloaded_strings._initialize;
-            if (!is_optional) {
+            if (!is_optional and !wasm.hasOtherComponentEntry(name)) {
                 var err = try diags.addErrorWithNotes(1);
                 try err.addMsg("entry symbol '{s}' missing", .{name.slice(wasm)});
                 err.addNote("'-fno-entry' suppresses this error", .{});

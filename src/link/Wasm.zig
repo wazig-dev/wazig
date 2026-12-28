@@ -4872,6 +4872,17 @@ fn isComponentEntry(wasm: *const Wasm, name: String) bool {
         name == wasm.preloaded_strings.@"wasi:cli/run@0.3.0#run";
 }
 
+/// The startup code of WASI SDK exports the entry of its own version of WASI.
+pub fn hasOtherComponentEntry(wasm: *const Wasm, name: String) bool {
+    if (!wasm.isComponentEntry(name)) return false;
+    const minor_version = name.slice(wasm)[0.."wasi:cli/run@0.2.".len];
+    for (wasm.object_function_exports.items) |exp| {
+        const patch_version = mem.cutPrefix(u8, exp.name.slice(wasm), minor_version) orelse continue;
+        if (mem.endsWith(u8, patch_version, "#run") and exp.isSelected(wasm)) return true;
+    }
+    return false;
+}
+
 /// Adds the symbols of the objects that LLVM compiled from the bitcode.
 pub fn replaceBitcode(wasm: *Wasm, lto_objects: []const ObjectIndex, position: usize) link.Error!void {
     assert(wasm.lto.stage == .replacing);

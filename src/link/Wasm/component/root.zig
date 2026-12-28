@@ -598,6 +598,81 @@ fn pruneEncodedWorldForCore(
     return gc_res.payload_bytes;
 }
 
+/// Objects can have metadata for their own world. That of wit-bindgen has the name of the world, but
+/// that of WASI SDK does not, and linkers join sections of the same name. Returns the module with one
+/// section for all worlds, without imports that the module does not use. This includes the world that
+/// the options ask for, unless an object has a world with a name.
+fn joinComponentTypes(
+    arena: Allocator,
+    core_wasm: []const u8,
+    core_iface: *const adapter.core_imports.CoreInterface,
+    opts: LinkComponentOptions,
+    is_p3: bool,
+) ![]const u8 {
+    const prefix = "component-type:";
+    const header_len = 8;
+    var world_name: ?[]const u8 = null;
+    var payloads: std.ArrayList([]const u8) = .empty;
+    var other_sections: std.ArrayList(u8) = .empty;
+    try other_sections.appendSlice(arena, core_wasm[0..header_len]);
+    var r: std.Io.Reader = .fixed(core_wasm);
+    r.toss(header_len);
+    while (r.seek < r.end) {
+        const start = r.seek;
+        const id = try r.takeByte();
+        const body = try r.take(try r.takeLeb128(u32));
+        if (id == 0) {
+            var body_r: std.Io.Reader = .fixed(body);
+            const name = try body_r.take(try body_r.takeLeb128(u32));
+            if (std.mem.eql(u8, name, prefix[0 .. prefix.len - 1]) or std.mem.startsWith(u8, name, prefix)) {
+                if (world_name == null) world_name = std.mem.cutPrefix(u8, name, prefix);
+                try splitComponents(arena, &payloads, body_r.buffered());
+                continue;
+            }
+        }
+        try other_sections.appendSlice(arena, core_wasm[start..r.seek]);
+    }
+    if (payloads.items.len == 0 or (payloads.items.len == 1 and world_name != null)) return core_wasm;
+    if (world_name == null and (opts.wit_source != null or opts.wit_world != null or opts.component_types.len != 0)) {
+        var world_opts = opts;
+        // The world of the startup code already exports `wasi:cli/run`.
+        if (opts.wit_source == null) world_opts.exec_model = .reactor;
+        const world = try selectWorld(arena, world_opts, is_p3);
+        world_name = shortWorldName(world.name);
+        try payloads.insert(arena, 0, try encodeSelectedWorld(arena, world, &.{}));
+    }
+
+    var joined = payloads.items[0];
+    for (payloads.items[1..]) |payload| {
+        joined = try adapter.world_gc.mergeWorlds(
+            arena,
+            try adapter.decode.parse(arena, joined),
+            try adapter.decode.parse(arena, payload),
+        );
+    }
+    const section_name = try std.fmt.allocPrint(arena, prefix ++ "{s}", .{world_name orelse "root"});
+    return embedCustomSection(arena, other_sections.items, section_name, pruneEncodedWorldForCore(arena, joined, core_iface));
+}
+
+const component_magic = "\x00asm\x0d\x00\x01\x00";
+
+fn splitComponents(arena: Allocator, components: *std.ArrayList([]const u8), bytes: []const u8) !void {
+    var start: usize = 0;
+    var r: std.Io.Reader = .fixed(bytes);
+    while (r.seek < r.end) {
+        // This can't be the start of a section, because its name would be longer than the section.
+        if (std.mem.startsWith(u8, r.buffered(), component_magic)) {
+            if (r.seek != start) try components.append(arena, bytes[start..r.seek]);
+            start = r.seek;
+            r.toss(component_magic.len);
+            continue;
+        }
+        _ = try r.takeByte();
+        try r.discardAll(try r.takeLeb128(u32));
+    }
+    try components.append(arena, bytes[start..]);
+}
+
 /// Objects can have metadata for their own world, for example from wit-bindgen. Adds what libc and the
 /// standard library need to this world: interfaces of WASI that the module imports, and `wasi:cli/run`.
 fn addMissingWasi(
@@ -668,8 +743,8 @@ pub fn linkComponent(
     defer arena.deinit();
     const ar = arena.allocator();
 
-    const core_wasm = try build_component.normalizeAsyncImportNames(ar, linked_core);
-    var core_owned = try adapter.core_imports.extract(gpa, core_wasm);
+    const normalized_core = try build_component.normalizeAsyncImportNames(ar, linked_core);
+    var core_owned = try adapter.core_imports.extract(gpa, normalized_core);
     defer core_owned.deinit();
     const core_iface = &core_owned.interface;
 
@@ -707,6 +782,7 @@ pub fn linkComponent(
 
     const is_p3 = (opts.wasi_version == .p3) or exports_wasi_run_p3 or imports_p3;
 
+    const core_wasm = try joinComponentTypes(ar, normalized_core, core_iface, opts, is_p3);
     const existing_meta = try wit.metadata_decode.extractFromCoreWasm(core_wasm);
     const has_embedded_world = (existing_meta != null);
 
@@ -857,6 +933,61 @@ test "encodeWorldFromSource: bundled wasi:cli/command and wasi:http/proxy worlds
     );
     defer testing.allocator.free(client_payload);
     try testing.expectEqualSlices(u8, "\x00asm\x0d\x00\x01\x00", client_payload[0..8]);
+}
+
+test "linkComponent: component types without a name are joined" {
+    const gpa = std.testing.allocator;
+    var arena_allocator: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_allocator.deinit();
+    const arena = arena_allocator.allocator();
+
+    // Exports these functions as (i32, i32) -> i32.
+    const exports = [_][]const u8{ "docs:math/add@0.1.0#add", "docs:math/sub@0.1.0#sub", "both" };
+    var export_section: std.Io.Writer.Allocating = .init(arena);
+    try export_section.writer.writeByte(exports.len);
+    for (exports) |name| try export_section.writer.print("{c}{s}\x00\x00", .{ @as(u8, @intCast(name.len)), name });
+    const core = try std.fmt.allocPrint(arena, "{s}\x07{c}{s}{s}", .{
+        "\x00asm\x01\x00\x00\x00\x01\x07\x01\x60\x02\x7f\x7f\x01\x7f\x03\x02\x01\x00",
+        @as(u8, @intCast(export_section.written().len)),
+        export_section.written(),
+        "\x0a\x09\x01\x07\x00\x20\x00\x20\x01\x6a\x0b",
+    });
+    const wit_source =
+        \\package docs:math@0.1.0;
+        \\interface add { add: func(x: u32, y: u32) -> u32; }
+        \\interface sub { sub: func(x: u32, y: u32) -> u32; }
+        \\interface unused { print: func(x: u32); }
+        \\world first { import unused; export add; export both: func(x: u32, y: u32) -> u32; }
+        \\world second { export sub; export both: func(x: u32, y: u32) -> u32; }
+    ;
+    const first = try encodeWorldFromSource(arena, wit_source, "first");
+    const second = try encodeWorldFromSource(arena, wit_source, "second");
+
+    const joined = try embedCustomSection(arena, core, "component-type", try std.mem.concat(arena, u8, &.{ first, second }));
+    const named = try embedCustomSection(
+        arena,
+        try embedCustomSection(arena, core, "component-type:first", first),
+        "component-type:second",
+        second,
+    );
+    const only_second = try embedCustomSection(arena, core, "component-type", second);
+    for ([_]struct { []const u8, LinkComponentOptions }{
+        .{ joined, .{ .exec_model = .reactor } },
+        .{ named, .{ .exec_model = .reactor } },
+        .{ only_second, .{ .exec_model = .reactor, .wit_source = wit_source, .wit_world = "first" } },
+    }) |case| {
+        const linked, const opts = case;
+        const bytes = try linkComponent(gpa, linked, opts);
+        defer gpa.free(bytes);
+        const component = try loader.load(bytes, arena);
+        try std.testing.expectEqual(0, component.imports.len);
+        for ([_][]const u8{ "docs:math/add@0.1.0", "docs:math/sub@0.1.0", "both" }) |name| {
+            for (component.exports) |exp| {
+                if (std.mem.eql(u8, exp.name, name)) break;
+            } else return error.MissingExport;
+        }
+        try std.testing.expectEqual(3, component.exports.len);
+    }
 }
 
 test "buildComponent: round-trip core wasm with embedded WIT metadata into component binary" {

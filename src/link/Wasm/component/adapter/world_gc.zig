@@ -249,8 +249,8 @@ pub fn gcWorld(
     return .{ .world = new_world, .payload_bytes = payload_bytes };
 }
 
-/// Adds the instances that `extra` imports or exports, and `base` does not, to `base`. Returns the
-/// payload of the result. If both import an instance of the same name, that of `base` is used for both.
+/// Adds the instances and functions that `extra` imports or exports, and `base` does not, to `base`.
+/// Returns the payload of the result. If both have one of the same name, that of `base` is used for both.
 pub fn mergeWorlds(
     arena: Allocator,
     base: decode.AdapterWorld,
@@ -259,16 +259,7 @@ pub fn mergeWorlds(
     var merged: MergedWorld = .{ .arena = arena };
     var base_slots: MergedWorld.Slots = .{};
     var extra_slots: MergedWorld.Slots = .{};
-    for (extra.imports) |im| {
-        for (base.imports) |known| {
-            if (std.mem.eql(u8, known.name, im.name)) try extra_slots.unused_types.put(arena, im.body_type_idx, {});
-        }
-    }
-    for (extra.exports) |ex| {
-        for (base.exports) |known| {
-            if (std.mem.eql(u8, known.name, ex.name)) try extra_slots.unused_types.put(arena, ex.body_type_idx, {});
-        }
-    }
+    try findUnusedTypes(arena, base, extra, &extra_slots.unused_types);
 
     // All imports have to be before the exports.
     const base_imports_end = importsEnd(base);
@@ -278,6 +269,40 @@ pub fn mergeWorlds(
     for (base.body_decls[base_imports_end..]) |d| try merged.append(d, &base_slots, false);
     for (extra.body_decls[extra_imports_end..]) |d| try merged.append(d, &extra_slots, true);
     return buildAndEncodePayload(arena, base, merged.decls.items);
+}
+
+/// Finds the types of the instances and functions in `extra` that `base` has too.
+fn findUnusedTypes(
+    arena: Allocator,
+    base: decode.AdapterWorld,
+    extra: decode.AdapterWorld,
+    unused_types: *std.AutoHashMapUnmanaged(u32, void),
+) Error!void {
+    var type_count: u32 = 0;
+    // The types of a function are directly before it.
+    var function_types_start: u32 = 0;
+    for (extra.body_decls) |d| {
+        const desc, const is_known = switch (d) {
+            .import => |im| .{ im.desc, for (base.imports) |known| {
+                if (std.mem.eql(u8, known.name, im.name)) break true;
+            } else false },
+            .@"export" => |ex| .{ ex.desc, for (base.exports) |known| {
+                if (std.mem.eql(u8, known.name, ex.name)) break true;
+            } else false },
+            else => {
+                if (allocatesTypeSlot(d)) type_count += 1;
+                if (d != .type) function_types_start = type_count;
+                continue;
+            },
+        };
+        if (is_known) switch (desc) {
+            .instance => |type_index| try unused_types.put(arena, type_index, {}),
+            .func => for (function_types_start..type_count) |i| try unused_types.put(arena, @intCast(i), {}),
+            else => {},
+        };
+        if (allocatesTypeSlot(d)) type_count += 1;
+        function_types_start = type_count;
+    }
 }
 
 fn importsEnd(world: decode.AdapterWorld) usize {
@@ -292,6 +317,9 @@ const MergedWorld = struct {
     /// Instances that were appended from the base.
     imports: std.StringHashMapUnmanaged(u32) = .empty,
     exports: std.StringHashMapUnmanaged(u32) = .empty,
+    /// The same for functions, which have no slots.
+    function_imports: std.StringHashMapUnmanaged(void) = .empty,
+    function_exports: std.StringHashMapUnmanaged(void) = .empty,
 
     /// Where the types and instances of a source world are in the merged one.
     const Slots = struct {
@@ -303,6 +331,17 @@ const MergedWorld = struct {
 
     fn append(merged: *MergedWorld, d: ctypes.Decl, slots: *Slots, is_extra: bool) Error!void {
         const arena = merged.arena;
+        switch (d) {
+            .import => |im| if (im.desc == .func) {
+                const gop = try merged.function_imports.getOrPut(arena, im.name);
+                if (gop.found_existing) return;
+            },
+            .@"export" => |ex| if (ex.desc == .func) {
+                const gop = try merged.function_exports.getOrPut(arena, ex.name);
+                if (gop.found_existing) return;
+            },
+            else => {},
+        }
         if (is_extra) switch (d) {
             .import => |im| if (merged.imports.get(im.name)) |inst| return slots.insts.append(arena, inst),
             .@"export" => |ex| if (merged.exports.get(ex.name)) |inst| return slots.insts.append(arena, inst),
