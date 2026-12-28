@@ -57,6 +57,7 @@ pub fn build(b: *std.Build) void {
     addArgumentsTests(b, optimize, link_step, run_step);
     addSetjmpTests(b, optimize, link_step, run_step);
     addErrnoTests(b, optimize, link_step, run_step);
+    addMetadataTests(b, optimize, link_step, run_step);
 
     @import("headers.zig").addTests(b, link_step);
     run_step.dependOn(link_step);
@@ -166,6 +167,36 @@ fn addErrnoTests(
             run.expectStdOutEqual("ok\n");
             run_step.dependOn(&run.step);
         }
+    }
+}
+
+/// Objects from wit-bindgen have metadata for their own world, which can lack interfaces that libc or
+/// the standard library use.
+fn addMetadataTests(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    link_step: *std.Build.Step,
+    run_step: *std.Build.Step,
+) void {
+    for ([_]struct { os_tag: std.Target.Os.Tag, link_libc: bool }{
+        .{ .os_tag = .wasip2, .link_libc = false },
+        .{ .os_tag = .wasip3, .link_libc = true },
+    }) |case| {
+        const exe = b.addExecutable(.{
+            .name = b.fmt("metadata-{t}", .{case.os_tag}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("metadata.zig"),
+                .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = case.os_tag }),
+                .optimize = optimize,
+                .link_libc = case.link_libc,
+            }),
+        });
+        exe.root_module.addAssemblyFile(b.path("metadata.s"));
+        link_step.dependOn(&exe.step);
+
+        const run = if (case.os_tag == .wasip3) addRunPreview3(b, exe, null) else b.addRunArtifact(exe);
+        run.expectStdOutEqual("ok\n");
+        run_step.dependOn(&run.step);
     }
 }
 

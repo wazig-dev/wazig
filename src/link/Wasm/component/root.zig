@@ -598,6 +598,48 @@ fn pruneEncodedWorldForCore(
     return gc_res.payload_bytes;
 }
 
+/// Objects can have metadata for their own world, for example from wit-bindgen. Adds what libc and the
+/// standard library need to this world: interfaces of WASI that the module imports, and `wasi:cli/run`.
+fn addMissingWasi(
+    arena: Allocator,
+    core_wasm: []const u8,
+    core_iface: *const adapter.core_imports.CoreInterface,
+    world_name: []const u8,
+    payload: []const u8,
+    is_p3: bool,
+) ![]const u8 {
+    const world = adapter.decode.parse(arena, payload) catch return core_wasm;
+    var missing: std.ArrayList(adapter.core_imports.ImportEntry) = .empty;
+    for (core_iface.imports) |imp| {
+        const name = if (parseAsyncChannelFuncRef(imp.module_name)) |ref|
+            if (ref.is_export) continue else ref.iface
+        else
+            imp.module_name;
+        if (!std.mem.startsWith(u8, name, "wasi:")) continue;
+        for (world.imports) |known| {
+            if (std.mem.eql(u8, known.name, name)) break;
+        } else try missing.append(arena, imp);
+    }
+    const run = if (is_p3) "wasi:cli/run@0.3.0" else "wasi:cli/run@0.2.6";
+    const needs_run = for (world.exports) |known| {
+        if (std.mem.eql(u8, known.name, run)) break false;
+    } else coreExportsInterface(core_iface, run);
+    if (missing.items.len == 0 and !needs_run) return core_wasm;
+
+    const missing_iface: adapter.core_imports.CoreInterface = .{ .imports = missing.items, .exports = &.{} };
+    const exec_model: std.builtin.WasiExecModel = if (needs_run) .command else .reactor;
+    const wasi_world = try selectBaseWorld(arena, .{ .exec_model = exec_model }, is_p3);
+    const wasi_payload = try encodeWorldForCore(arena, wasi_world, &missing_iface);
+    const extra = try adapter.decode.parse(arena, pruneEncodedWorldForCore(arena, wasi_payload, &missing_iface));
+    const section_name = try std.fmt.allocPrint(arena, "component-type:{s}", .{world_name});
+    return embedCustomSection(
+        arena,
+        try adapter.adapter.stripComponentTypeSections(arena, core_wasm),
+        section_name,
+        try adapter.world_gc.mergeWorlds(arena, world, extra),
+    );
+}
+
 /// High-level post-link entry point for Zig's Wasm linker (`wasm32-wasip2`).
 /// Takes a linked core WebAssembly module (`\x00asm\x01\x00\x00\x00`) and wraps
 /// it into a WebAssembly Component (`\x00asm\x0d\x00\x01\x00`) using either:
@@ -678,6 +720,8 @@ pub fn linkComponent(
         const final_payload = pruneEncodedWorldForCore(ar, raw_payload, core_iface);
         const section_name = try std.fmt.allocPrint(ar, "component-type:{s}", .{shortWorldName(world.name)});
         working_core = try embedCustomSection(ar, core_wasm, section_name, final_payload);
+    } else if (existing_meta) |meta| {
+        working_core = try addMissingWasi(ar, core_wasm, core_iface, meta.world_name, meta.payload, is_p3);
     }
 
     if (use_adapter_splice) {

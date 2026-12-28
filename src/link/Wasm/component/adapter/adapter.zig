@@ -3080,7 +3080,7 @@ fn writeSection(arena: Allocator, out: *std.ArrayList(u8), id: u8, body: []const
 // ── Custom-section stripping ──────────────────────────────────────────────
 
 /// Strip `component-type:*` custom sections from a core wasm binary.
-fn stripComponentTypeSections(arena: Allocator, core_bytes: []const u8) SpliceError![]u8 {
+pub fn stripComponentTypeSections(arena: Allocator, core_bytes: []const u8) SpliceError![]u8 {
     if (core_bytes.len < 8) return error.InvalidAdapterCore;
     if (!std.mem.eql(u8, core_bytes[0..4], "\x00asm")) return error.InvalidAdapterCore;
 

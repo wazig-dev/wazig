@@ -249,6 +249,91 @@ pub fn gcWorld(
     return .{ .world = new_world, .payload_bytes = payload_bytes };
 }
 
+/// Adds the instances that `extra` imports or exports, and `base` does not, to `base`. Returns the
+/// payload of the result. If both import an instance of the same name, that of `base` is used for both.
+pub fn mergeWorlds(
+    arena: Allocator,
+    base: decode.AdapterWorld,
+    extra: decode.AdapterWorld,
+) Error![]const u8 {
+    var merged: MergedWorld = .{ .arena = arena };
+    var base_slots: MergedWorld.Slots = .{};
+    var extra_slots: MergedWorld.Slots = .{};
+    for (extra.imports) |im| {
+        for (base.imports) |known| {
+            if (std.mem.eql(u8, known.name, im.name)) try extra_slots.unused_types.put(arena, im.body_type_idx, {});
+        }
+    }
+    for (extra.exports) |ex| {
+        for (base.exports) |known| {
+            if (std.mem.eql(u8, known.name, ex.name)) try extra_slots.unused_types.put(arena, ex.body_type_idx, {});
+        }
+    }
+
+    // All imports have to be before the exports.
+    const base_imports_end = importsEnd(base);
+    const extra_imports_end = importsEnd(extra);
+    for (base.body_decls[0..base_imports_end]) |d| try merged.append(d, &base_slots, false);
+    for (extra.body_decls[0..extra_imports_end]) |d| try merged.append(d, &extra_slots, true);
+    for (base.body_decls[base_imports_end..]) |d| try merged.append(d, &base_slots, false);
+    for (extra.body_decls[extra_imports_end..]) |d| try merged.append(d, &extra_slots, true);
+    return buildAndEncodePayload(arena, base, merged.decls.items);
+}
+
+fn importsEnd(world: decode.AdapterWorld) usize {
+    return if (world.imports.len == 0) 0 else world.imports[world.imports.len - 1].body_decl_idx + 1;
+}
+
+const MergedWorld = struct {
+    arena: Allocator,
+    decls: std.ArrayList(ctypes.Decl) = .empty,
+    type_count: u32 = 0,
+    inst_count: u32 = 0,
+    /// Instances that were appended from the base.
+    imports: std.StringHashMapUnmanaged(u32) = .empty,
+    exports: std.StringHashMapUnmanaged(u32) = .empty,
+
+    /// Where the types and instances of a source world are in the merged one.
+    const Slots = struct {
+        types: std.ArrayList(u32) = .empty,
+        insts: std.ArrayList(u32) = .empty,
+        /// Types of instances that are not appended.
+        unused_types: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    };
+
+    fn append(merged: *MergedWorld, d: ctypes.Decl, slots: *Slots, is_extra: bool) Error!void {
+        const arena = merged.arena;
+        if (is_extra) switch (d) {
+            .import => |im| if (merged.imports.get(im.name)) |inst| return slots.insts.append(arena, inst),
+            .@"export" => |ex| if (merged.exports.get(ex.name)) |inst| return slots.insts.append(arena, inst),
+            else => {},
+        } else if (allocatesWorldBodyInstanceSlot(d)) switch (d) {
+            .import => |im| try merged.imports.put(arena, im.name, merged.inst_count),
+            .@"export" => |ex| try merged.exports.put(arena, ex.name, merged.inst_count),
+            else => {},
+        };
+        if (allocatesTypeSlot(d)) {
+            if (slots.unused_types.contains(@intCast(slots.types.items.len)))
+                return slots.types.append(arena, SENTINEL);
+            try slots.types.append(arena, merged.type_count);
+            merged.type_count += 1;
+        }
+        if (allocatesWorldBodyInstanceSlot(d)) {
+            try slots.insts.append(arena, merged.inst_count);
+            merged.inst_count += 1;
+        }
+        try merged.decls.append(arena, try type_walk.cloneDecl(arena, d, slots.types.items, slots.insts.items));
+    }
+};
+
+fn allocatesTypeSlot(d: ctypes.Decl) bool {
+    return switch (d) {
+        .import => |im| im.desc == .type,
+        .@"export" => |ex| ex.desc == .type,
+        else => allocatesWorldBodyTypeSlot(d),
+    };
+}
+
 // ── Per-decl metadata pre-pass ─────────────────────────────────────────────
 
 const DeclMeta = struct {
@@ -1022,6 +1107,48 @@ test "gcWorld: renumbers instance and type idx in surviving imports" {
     // Export's body_type_idx should be the next slot after in2's type
     // (idx=1 if export instance type comes after import instance type).
     try testing.expectEqual(@as(usize, 1), result.world.exports.len);
+}
+
+test "mergeWorlds: uses instances that both worlds have for both" {
+    const source =
+        \\package mock:app@0.1.0;
+        \\interface other { ping: func() -> u32; }
+        \\interface poll { resource pollable; }
+        \\interface clock { use poll.{pollable}; after: func() -> pollable; }
+        \\interface out { use poll.{pollable}; run: func(p: pollable) -> u32; }
+        \\interface out2 { use poll.{pollable}; stop: func(p: pollable) -> u32; }
+        \\world base { import other; import poll; export out; }
+        \\world extra { import clock; export out; export out2; }
+    ;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try decode.parse(arena, try buildMockEncodedWorld(arena, source, "base"));
+    const extra = try decode.parse(arena, try buildMockEncodedWorld(arena, source, "extra"));
+    try testing.expectEqual(2, extra.imports.len);
+
+    const merged = try decode.parse(arena, try mergeWorlds(arena, base, extra));
+    try testing.expectEqual(3, merged.imports.len);
+    for (merged.imports, [_][]const u8{ "other", "poll", "clock" }) |import, name| {
+        const qualified = try std.fmt.allocPrint(arena, "mock:app/{s}@0.1.0", .{name});
+        try testing.expectEqualStrings(qualified, import.name);
+    }
+    try testing.expectEqual(2, merged.exports.len);
+    for (merged.exports, [_][]const u8{ "out", "out2" }) |@"export", name| {
+        const qualified = try std.fmt.allocPrint(arena, "mock:app/{s}@0.1.0", .{name});
+        try testing.expectEqualStrings(qualified, @"export".name);
+    }
+    // Everything uses the resource of the imported `poll`.
+    for (merged.body_decls) |decl| {
+        if (decl == .alias) try testing.expectEqual(1, decl.alias.instance_export.instance_idx);
+    }
+    // The type of each instance is the last one before it.
+    var types: u32 = 0;
+    for (merged.body_decls) |decl| switch (decl) {
+        .import => |import| try testing.expectEqual(types - 1, import.desc.instance),
+        .@"export" => |@"export"| try testing.expectEqual(types - 1, @"export".desc.instance),
+        else => types += 1,
+    };
 }
 
 test "gcWorld: payload bytes round-trip through replaceEncodedWorldSection" {
