@@ -729,6 +729,81 @@ test "tail call function pointer" {
     S.foo(100);
 }
 
+test "tail call with a result in memory" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_wasm and comptime !builtin.cpu.has(.wasm, .tail_call)) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_x86_64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+
+    if (builtin.zig_backend == .stage2_llvm or builtin.zig_backend == .stage2_c) {
+        if (builtin.cpu.arch.isMIPS() or builtin.cpu.arch.isPowerPC()) return error.SkipZigTest;
+        if (comptime builtin.cpu.arch.isWasm() and !builtin.cpu.has(.wasm, .tail_call)) return error.SkipZigTest;
+        if (builtin.zig_backend == .stage2_llvm and (builtin.cpu.arch.isRISCV() or builtin.cpu.arch.isLoongArch())) return error.SkipZigTest; // LLVM does not support it
+    }
+
+    if (builtin.zig_backend == .stage2_c and builtin.os.tag == .windows) return error.SkipZigTest; // MSVC doesn't support always tail calls
+
+    const S = struct {
+        fn Test(comptime len: usize, comptime cc: std.lang.CallingConvention) type {
+            return struct {
+                const Result = extern struct { values: [len]u64 };
+                noinline fn callee(x: u64, start: *const Result) callconv(cc) Result {
+                    var result = start.*;
+                    result.values[0] += x;
+                    return result;
+                }
+                noinline fn caller(x: u64, start: *const Result) callconv(cc) Result {
+                    return @call(.always_tail, callee, .{ x + 1, start });
+                }
+                fn check() !void {
+                    var start: Result = undefined;
+                    for (&start.values, 0..) |*value, i| value.* = i;
+                    const result = caller(10, &start);
+                    for (result.values, 0..) |value, i| try expect(value == if (i == 0) 11 else i);
+                }
+            };
+        }
+    };
+    inline for (.{ 1, 2, 3, 8, 100 }) |len| {
+        try S.Test(len, .auto).check();
+        try S.Test(len, .c).check();
+    }
+}
+
+test "tail call that passes on a parameter in memory" {
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_wasm and comptime !builtin.cpu.has(.wasm, .tail_call)) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_x86_64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+
+    if (builtin.zig_backend == .stage2_llvm or builtin.zig_backend == .stage2_c) {
+        if (builtin.cpu.arch.isMIPS() or builtin.cpu.arch.isPowerPC()) return error.SkipZigTest;
+        if (comptime builtin.cpu.arch.isWasm() and !builtin.cpu.has(.wasm, .tail_call)) return error.SkipZigTest;
+    }
+
+    if (builtin.zig_backend == .stage2_c and builtin.os.tag == .windows) return error.SkipZigTest; // MSVC doesn't support always tail calls
+
+    const S = struct {
+        const Big = struct { values: [8]u64 };
+
+        noinline fn sum(big: Big, other: Big, small: ?u32, left: usize, total: u64) u64 {
+            var frame: [16]u64 = @splat(total);
+            std.mem.doNotOptimizeAway(&frame);
+            if (left == 0) return frame[7];
+            const added = big.values[left - 1] + other.values[0] + small.?;
+            return @call(.always_tail, sum, .{ big, other, small, left - 1, frame[left] + added });
+        }
+    };
+    var big: S.Big = .{ .values = .{ 1, 2, 3, 4, 5, 6, 7, 8 } };
+    var small: ?u32 = 1000;
+    _ = .{ &big, &small };
+    try expect(S.sum(big, .{ .values = @splat(100) }, small, 8, 0) == 36 + 8 * 1100);
+}
 test "tail call with potentially extended types" {
     if (builtin.zig_backend == .stage2_wasm and comptime !builtin.cpu.has(.wasm, .tail_call)) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_x86_64) return error.SkipZigTest; // TODO

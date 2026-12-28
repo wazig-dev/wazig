@@ -659,6 +659,7 @@ fn genBody(self: *FuncGen, body: []const Air.Inst.Index, coverage_point: Air.Cov
                 break :res res;
             },
             .call, .call_always_tail, .call_never_tail, .call_never_inline => |tag| res: {
+                if (tag == .call_always_tail) try self.checkTailCall(inst);
                 const res = try self.airCall(inst, switch (tag) {
                     .call              => .auto,
                     .call_always_tail  => .always_tail,
@@ -755,6 +756,56 @@ fn genBodyDebugScope(
     try self.genBody(body, coverage_point);
 }
 
+/// Reports an error for tail calls that LLVM crashes for, or that would give wrong results.
+fn checkTailCall(fg: *FuncGen, inst: Air.Inst.Index) TodoError!void {
+    const o = fg.object;
+    const zcu = o.zcu;
+    const ip = &zcu.intern_pool;
+    // The type of the callee is the same.
+    const fn_info: Object.FuncInfo = .fromIntern(zcu.typeToFunc(.fromInterned(ip.getNav(fg.nav_index).resolved.?.type)).?, ip);
+    const ret_strat = try fnReturnStrat(o, fn_info.cc, .fromInterned(fn_info.return_type));
+
+    if (ret_strat == .sret) switch (zcu.getTarget().cpu.arch) {
+        .riscv32, .riscv32be, .riscv64, .riscv64be, .loongarch32, .loongarch64 => return fg.todo("tail call with a result in memory", .{}),
+        else => {},
+    };
+
+    // The memory of this function does not exist any more when the callee reads its parameters. But this
+    // function can pass on its own parameters, and constants.
+    var it = iterateParamTypes(o, fn_info.cc, fn_info.param_types, ret_strat);
+    const args = fg.air.unwrapCall(inst).args;
+    while (try it.next()) |lowering| {
+        switch (lowering) {
+            .byref => if (it.byval_attr != null) continue, // LLVM copies it.
+            .byref_mut => {},
+            else => continue,
+        }
+        const arg = fg.tupleElement(args[it.zig_index - 1]);
+        const can_pass_on = isByRef(fg.typeOf(arg), zcu) and if (arg.toIndex()) |arg_inst|
+            fg.air.instructions.items(.tag)[@backingInt(arg_inst)] == .arg
+        else
+            lowering == .byref;
+        // The callee can change a `byref_mut` parameter, so it needs memory of its own.
+        const is_shared = lowering == .byref_mut and for (args, 1..) |other, i| {
+            if (i != it.zig_index and fg.tupleElement(other) == arg) break true;
+        } else false;
+        if (can_pass_on and !is_shared) continue;
+        return fg.todo("tail call with a new value of type '{f}', which is passed in memory", .{fg.typeOf(arg).fmt(zcu)});
+    }
+}
+
+/// `Sema` takes the arguments of `@call` from a tuple. If it is built right there, this returns the value
+/// that was put into it, instead of a copy.
+fn tupleElement(fg: *FuncGen, arg: Air.Inst.Ref) Air.Inst.Ref {
+    const tags = fg.air.instructions.items(.tag);
+    const data = fg.air.instructions.items(.data);
+    const inst = arg.toIndex() orelse return arg;
+    if (tags[@backingInt(inst)] != .agg_field_val) return arg;
+    const field = fg.air.extraData(Air.StructField, data[@backingInt(inst)].ty_pl.payload).data;
+    const tuple = field.struct_operand.toIndex() orelse return arg;
+    if (tags[@backingInt(tuple)] != .aggregate_init) return arg;
+    return @fromBackingInt(fg.air.extra.items[data[@backingInt(tuple)].ty_pl.payload + field.field_index]);
+}
 fn airCall(fg: *FuncGen, inst: Air.Inst.Index, modifier: std.lang.CallModifier) Allocator.Error!Builder.Value {
     const o = fg.object;
     const zcu = o.zcu;
@@ -783,7 +834,8 @@ fn airCall(fg: *FuncGen, inst: Air.Inst.Index, modifier: std.lang.CallModifier) 
     defer fg.gpa.free(arg_types);
     const arg_values = try fg.gpa.alloc(Builder.Value, args.len);
     defer fg.gpa.free(arg_values);
-    for (arg_types, arg_values, args) |*arg_type, *arg_value, arg| {
+    for (arg_types, arg_values, args) |*arg_type, *arg_value, original_arg| {
+        const arg = if (modifier == .always_tail) fg.tupleElement(original_arg) else original_arg;
         const arg_ty = fg.typeOf(arg);
         arg_type.* = arg_ty.toIntern();
         arg_value.* = if (arg_ty.hasRuntimeBits(zcu)) try fg.resolveInst(arg) else .none;
@@ -884,7 +936,10 @@ fn buildCall(
                     try o.addByRefParamAttrs(&attributes, @intCast(llvm_args.items.len - 1), it.byval_attr, arg_ty);
                 }
             },
-            .byref_mut => {
+            .byref_mut => if (opts.modifier == .always_tail) {
+                // This is our own parameter, see `checkTailCall`.
+                try llvm_args.append(fg.gpa, arg_val);
+            } else {
                 const arg_ptr = try fg.buildZigAlloca(arg_ty, .none);
                 try fg.store(arg_ptr, .none, arg_val, arg_ty, .normal);
                 try llvm_args.append(fg.gpa, arg_ptr);

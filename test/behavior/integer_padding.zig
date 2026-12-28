@@ -149,7 +149,6 @@ test "conversions between floats and vectors of integers with more than 128 bits
         const min = std.math.minInt(T);
         const max = std.math.maxInt(T);
         inline for (.{ f16, f32, f64, f80, f128 }) |F| {
-            if (F == f128 and builtin.cpu.arch == .aarch64_be) continue; // TODO: https://github.com/wazig-dev/wazig/issues/215
             const S = struct {
                 noinline fn toFloats(ints: @Vector(4, T)) @Vector(4, F) {
                     return @floatFromInt(ints);

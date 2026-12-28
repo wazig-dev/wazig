@@ -327,6 +327,24 @@ static void simplifyNamesInAssembly(Module &llvm_module) {
     }
 }
 
+// LLVM never finishes compiling a comparison of vectors of f16 for WebAssembly, if the CPU has `simd128`
+// but not `fp16`. So compare them as f32, which gives the same result. This has to run right before the
+// code generation, because LLVM's optimizer makes such comparisons, also from f32.
+static void widenComparisonsOfHalfVectors(Module &llvm_module) {
+    for (Function &function : llvm_module) {
+        if (function.getFnAttribute("target-features").getValueAsString().contains("+fp16")) continue;
+        for (Instruction &instruction : instructions(function)) {
+            auto *compare = dyn_cast<FCmpInst>(&instruction);
+            if (!compare) continue;
+            auto *type = dyn_cast<VectorType>(compare->getOperand(0)->getType());
+            if (!type || !type->getElementType()->isHalfTy()) continue;
+            IRBuilder<> builder(compare);
+            auto *wide_type = VectorType::get(builder.getFloatTy(), type->getElementCount());
+            for (Use &operand : compare->operands()) operand.set(builder.CreateFPExt(operand, wide_type));
+        }
+    }
+}
+
 ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitToFile(LLVMTargetMachineRef targ_machine_ref, LLVMModuleRef module_ref,
     char **error_message, const ZigLLVMEmitOptions *options)
 {
@@ -401,7 +419,8 @@ ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitToFile(LLVMTargetMachineRef targ_machi
     // Pipeline configurations
     PipelineTuningOptions pipeline_opts;
     pipeline_opts.LoopUnrolling = !options->is_debug;
-    pipeline_opts.SLPVectorization = !options->is_debug;
+    // For aarch64_be, this makes vectors of i128, which LLVM then compiles wrongly.
+    pipeline_opts.SLPVectorization = !options->is_debug && llvm_module.getTargetTriple().getArch() != Triple::aarch64_be;
     pipeline_opts.LoopVectorization = false; // https://github.com/llvm/llvm-project/issues/186922
     pipeline_opts.LoopInterleaving = !options->is_debug;
     pipeline_opts.MergeFunctions = !options->is_debug;
@@ -530,6 +549,7 @@ ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitToFile(LLVMTargetMachineRef targ_machi
     if (target_triple.isWasm()) {
         if (pipeline_opts.MergeFunctions) fixCallsOfMergedFunctions(llvm_module);
         simplifyNamesInAssembly(llvm_module);
+        widenComparisonsOfHalfVectors(llvm_module);
     }
 
     // Code generation phase
@@ -697,6 +717,10 @@ bool ZigLLVMRunLto(const ZigLLVMLtoInput *inputs_ptr, size_t inputs_len, const c
     }
     config.OptLevel = opt_level;
     config.CGOptLevel = *CodeGenOpt::getLevel(opt_level);
+    config.PreCodeGenModuleHook = [](unsigned, const Module &llvm_module) {
+        if (llvm_module.getTargetTriple().isWasm()) widenComparisonsOfHalfVectors(const_cast<Module &>(llvm_module));
+        return true;
+    };
     config.DiagHandler = [&](const DiagnosticInfo &info) {
         std::string text;
         raw_string_ostream stream(text);
