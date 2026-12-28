@@ -611,24 +611,34 @@ fn addMissingWasi(
     const world = adapter.decode.parse(arena, payload) catch return core_wasm;
     var missing: std.ArrayList(adapter.core_imports.ImportEntry) = .empty;
     for (core_iface.imports) |imp| {
-        const name = if (parseAsyncChannelFuncRef(imp.module_name)) |ref|
-            if (ref.is_export) continue else ref.iface
-        else
-            imp.module_name;
+        const name = if (parseAsyncChannelFuncRef(imp.module_name)) |ref| name: {
+            if (ref.is_export or coreExportsInterface(core_iface, ref.iface)) continue;
+            break :name ref.iface;
+        } else imp.module_name;
         if (!std.mem.startsWith(u8, name, "wasi:")) continue;
         for (world.imports) |known| {
             if (std.mem.eql(u8, known.name, name)) break;
         } else try missing.append(arena, imp);
     }
-    const run = if (is_p3) "wasi:cli/run@0.3.0" else "wasi:cli/run@0.2.6";
-    const needs_run = for (world.exports) |known| {
-        if (std.mem.eql(u8, known.name, run)) break false;
-    } else coreExportsInterface(core_iface, run);
-    if (missing.items.len == 0 and !needs_run) return core_wasm;
+    // The version of WASI whose `wasi:cli/run` the module exports and the world does not.
+    const run_version: ?WasiVersion = for ([_]WasiVersion{ .p2, .p3 }) |version| {
+        const run = switch (version) {
+            .p2 => "wasi:cli/run@0.2.6",
+            .p3 => "wasi:cli/run@0.3.0",
+        };
+        if (!coreExportsInterface(core_iface, run)) continue;
+        for (world.exports) |known| {
+            if (std.mem.eql(u8, known.name, run)) break;
+        } else break version;
+    } else null;
+    if (missing.items.len == 0 and run_version == null) return core_wasm;
 
     const missing_iface: adapter.core_imports.CoreInterface = .{ .imports = missing.items, .exports = &.{} };
-    const exec_model: std.builtin.WasiExecModel = if (needs_run) .command else .reactor;
-    const wasi_world = try selectBaseWorld(arena, .{ .exec_model = exec_model }, is_p3);
+    const wasi_world = try selectBaseWorld(
+        arena,
+        .{ .exec_model = if (run_version == null) .reactor else .command },
+        if (run_version) |version| version == .p3 else is_p3,
+    );
     const wasi_payload = try encodeWorldForCore(arena, wasi_world, &missing_iface);
     const extra = try adapter.decode.parse(arena, pruneEncodedWorldForCore(arena, wasi_payload, &missing_iface));
     const section_name = try std.fmt.allocPrint(arena, "component-type:{s}", .{world_name});
