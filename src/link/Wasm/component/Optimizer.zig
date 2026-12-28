@@ -91,12 +91,13 @@ pub fn compactLargeFunctions(allocator: std.mem.Allocator, wasm_bytes: []const u
     };
     defer module.deinit();
 
-    try preflightModule(null, &module);
+    try preflightDeclarations(&module);
 
     const is_64 = moduleIsMemory64(&module);
     for (module.funcs.items[module.num_func_imports..]) |*func| {
         const params_len = if (getFuncSignature(&module, func)) |sig| sig.params.len else 0;
         if (params_len + func.local_types.items.len <= max_function_locals) continue;
+        try preflightInstrBytes(&module, func.code_bytes);
 
         var arena_state: std.heap.ArenaAllocator = .init(allocator);
         defer arena_state.deinit();
@@ -886,60 +887,74 @@ fn parseInstrBlock(
     allow_else: bool,
     out_list: *InstrList,
 ) Error!EndKind {
-    while (pos.* < bytes.len) {
+    var stack: InstrList = .empty;
+    return parseInstrs(arena, bytes, pos, allow_else, &stack, out_list);
+}
+
+/// `stack` has the instructions of all blocks that have not ended yet, so that only it has to grow.
+fn parseInstrs(
+    arena: std.mem.Allocator,
+    bytes: []const u8,
+    pos: *usize,
+    allow_else: bool,
+    stack: *InstrList,
+    out_list: *InstrList,
+) Error!EndKind {
+    const stack_start = stack.items.len;
+    const end: EndKind = while (pos.* < bytes.len) {
         const instr_start = pos.*;
         const b = bytes[pos.*];
         pos.* += 1;
 
         switch (b) {
-            0x0b => return .end,
+            0x0b => break .end,
             0x05 => {
                 if (!allow_else) return error.InvalidInput;
-                return .else_;
+                break .else_;
             },
-            0x00 => out_list.append(arena, .unreachable_) catch return error.OutOfMemory,
-            0x01 => out_list.append(arena, .nop) catch return error.OutOfMemory,
+            0x00 => try pushInstr(arena, stack, .unreachable_),
+            0x01 => try pushInstr(arena, stack, .nop),
             0x02 => {
                 const bt = try readBlockTypeBytes(bytes, pos);
                 var body: InstrList = .empty;
-                const end_kind = try parseInstrBlock(arena, bytes, pos, false, &body);
+                const end_kind = try parseInstrs(arena, bytes, pos, false, stack, &body);
                 if (end_kind != .end) return error.InvalidInput;
-                out_list.append(arena, .{ .block = .{ .block_type = bt, .body = body } }) catch return error.OutOfMemory;
+                try pushInstr(arena, stack, .{ .block = .{ .block_type = bt, .body = body } });
             },
             0x03 => {
                 const bt = try readBlockTypeBytes(bytes, pos);
                 var body: InstrList = .empty;
-                const end_kind = try parseInstrBlock(arena, bytes, pos, false, &body);
+                const end_kind = try parseInstrs(arena, bytes, pos, false, stack, &body);
                 if (end_kind != .end) return error.InvalidInput;
-                out_list.append(arena, .{ .loop = .{ .block_type = bt, .body = body } }) catch return error.OutOfMemory;
+                try pushInstr(arena, stack, .{ .loop = .{ .block_type = bt, .body = body } });
             },
             0x04 => {
                 const bt = try readBlockTypeBytes(bytes, pos);
                 var then_body: InstrList = .empty;
                 var else_body: InstrList = .empty;
-                const end_kind = try parseInstrBlock(arena, bytes, pos, true, &then_body);
+                const end_kind = try parseInstrs(arena, bytes, pos, true, stack, &then_body);
                 var has_else = false;
                 if (end_kind == .else_) {
                     has_else = true;
-                    const else_end = try parseInstrBlock(arena, bytes, pos, false, &else_body);
+                    const else_end = try parseInstrs(arena, bytes, pos, false, stack, &else_body);
                     if (else_end != .end) return error.InvalidInput;
                 }
-                out_list.append(arena, .{
+                try pushInstr(arena, stack, .{
                     .if_ = .{
                         .block_type = bt,
                         .then_body = then_body,
                         .has_else = has_else,
                         .else_body = else_body,
                     },
-                }) catch return error.OutOfMemory;
+                });
             },
             0x0c => {
                 const label = readU32(bytes, pos) catch return error.InvalidInput;
-                out_list.append(arena, .{ .br = label }) catch return error.OutOfMemory;
+                try pushInstr(arena, stack, .{ .br = label });
             },
             0x0d => {
                 const label = readU32(bytes, pos) catch return error.InvalidInput;
-                out_list.append(arena, .{ .br_if = label }) catch return error.OutOfMemory;
+                try pushInstr(arena, stack, .{ .br_if = label });
             },
             0x0e => {
                 const count = readU32(bytes, pos) catch return error.InvalidInput;
@@ -948,59 +963,72 @@ fn parseInstrBlock(
                 for (0..total) |i| {
                     targets[i] = readU32(bytes, pos) catch return error.InvalidInput;
                 }
-                out_list.append(arena, .{ .br_table = targets }) catch return error.OutOfMemory;
+                try pushInstr(arena, stack, .{ .br_table = targets });
             },
-            0x0f => out_list.append(arena, .return_) catch return error.OutOfMemory,
+            0x0f => try pushInstr(arena, stack, .return_),
             0x10 => {
                 const idx = readU32(bytes, pos) catch return error.InvalidInput;
-                out_list.append(arena, .{ .call = idx }) catch return error.OutOfMemory;
+                try pushInstr(arena, stack, .{ .call = idx });
             },
             0x12 => {
                 const idx = readU32(bytes, pos) catch return error.InvalidInput;
-                out_list.append(arena, .{ .return_call = idx }) catch return error.OutOfMemory;
+                try pushInstr(arena, stack, .{ .return_call = idx });
             },
             0x13 => {
                 _ = readU32(bytes, pos) catch return error.InvalidInput;
                 _ = readU32(bytes, pos) catch return error.InvalidInput;
-                out_list.append(arena, .{ .return_call_indirect = bytes[instr_start..pos.*] }) catch return error.OutOfMemory;
+                try pushInstr(arena, stack, .{ .return_call_indirect = bytes[instr_start..pos.*] });
             },
             0x20 => {
                 const idx = readU32(bytes, pos) catch return error.InvalidInput;
-                out_list.append(arena, .{ .local_get = idx }) catch return error.OutOfMemory;
+                try pushInstr(arena, stack, .{ .local_get = idx });
             },
             0x21 => {
                 const idx = readU32(bytes, pos) catch return error.InvalidInput;
-                out_list.append(arena, .{ .local_set = idx }) catch return error.OutOfMemory;
+                try pushInstr(arena, stack, .{ .local_set = idx });
             },
             0x22 => {
                 const idx = readU32(bytes, pos) catch return error.InvalidInput;
-                out_list.append(arena, .{ .local_tee = idx }) catch return error.OutOfMemory;
+                try pushInstr(arena, stack, .{ .local_tee = idx });
             },
             0x41 => {
                 const val = readS32(bytes, pos) catch return error.InvalidInput;
-                out_list.append(arena, .{ .i32_const = val }) catch return error.OutOfMemory;
+                try pushInstr(arena, stack, .{ .i32_const = val });
             },
             0x42 => {
                 const val = readS64(bytes, pos) catch return error.InvalidInput;
-                out_list.append(arena, .{ .i64_const = val }) catch return error.OutOfMemory;
+                try pushInstr(arena, stack, .{ .i64_const = val });
             },
             0x45...0xc4 => {
-                out_list.append(arena, .{ .numeric_op = b }) catch return error.OutOfMemory;
+                try pushInstr(arena, stack, .{ .numeric_op = b });
             },
             0xd2 => {
                 const idx = readU32(bytes, pos) catch return error.InvalidInput;
-                out_list.append(arena, .{ .ref_func = idx }) catch return error.OutOfMemory;
+                try pushInstr(arena, stack, .{ .ref_func = idx });
             },
             else => {
                 var probe = instr_start;
                 const decoded = instr.decode(bytes, &probe) catch return error.InvalidInput;
                 instr.skipImmediates(decoded.shape, bytes, &probe) catch return error.InvalidInput;
                 pos.* = probe;
-                out_list.append(arena, .{ .raw = bytes[instr_start..pos.*] }) catch return error.OutOfMemory;
+                try pushInstr(arena, stack, .{ .raw = bytes[instr_start..pos.*] });
             },
         }
+    } else return error.InvalidInput;
+
+    out_list.* = try newInstrList(arena, stack.items.len - stack_start);
+    out_list.appendSliceAssumeCapacity(stack.items[stack_start..]);
+    stack.items.len = stack_start; // `shrinkRetainingCapacity` fills the rest with 0xaa in safe builds.
+    return end;
+}
+
+fn pushInstr(arena: std.mem.Allocator, list: *InstrList, inst: Instr) Error!void {
+    if (list.items.len == list.capacity) {
+        var larger = try newInstrList(arena, @max(64, list.capacity * 2));
+        larger.appendSliceAssumeCapacity(list.items);
+        list.* = larger;
     }
-    return error.InvalidInput;
+    list.appendAssumeCapacity(inst);
 }
 
 fn encodeInstrList(allocator: std.mem.Allocator, list: []const Instr, buf: *std.ArrayListUnmanaged(u8)) Error!void {
