@@ -19,7 +19,7 @@ const Timespec = extern struct {
     tv_nsec: c_long,
 };
 
-/// Matches `struct stat` in `lib/libc/include/wasm-wasi-musl/__struct_stat.h`.
+/// Matches `struct stat` in `lib/libc/include/generic-wasi/__struct_stat.h`.
 const Stat = extern struct {
     st_dev: u64,
     st_ino: u64,
@@ -38,7 +38,7 @@ const Stat = extern struct {
     __reserved: [3]c_longlong,
 };
 
-/// Matches `struct dirent` in `lib/libc/include/wasm-wasi-musl/__struct_dirent.h`.
+/// Matches `struct dirent` in `lib/libc/include/generic-wasi/__struct_dirent.h`.
 const Dirent = extern struct {
     d_ino: u64,
     d_type: u8,
@@ -54,7 +54,7 @@ const DIR = opaque {};
 const ComparFn = *const fn (*const *const FTSENT, *const *const FTSENT) callconv(.c) c_int;
 const QsortComparFn = *const fn (*const anyopaque, *const anyopaque) callconv(.c) c_int;
 
-/// Matches `FTS` in `lib/libc/include/wasm-wasi-musl/fts.h`.
+/// Matches `FTS` in `lib/libc/include/generic-wasi/fts.h`.
 const FTS = extern struct {
     fts_cur: ?*FTSENT,
     fts_child: ?*FTSENT,
@@ -68,7 +68,7 @@ const FTS = extern struct {
     fts_options: c_int,
 };
 
-/// Matches `FTSENT` in `lib/libc/include/wasm-wasi-musl/fts.h`.
+/// Matches `FTSENT` in `lib/libc/include/generic-wasi/fts.h`.
 const FTSENT = extern struct {
     fts_cycle: ?*FTSENT,
     fts_parent: ?*FTSENT,

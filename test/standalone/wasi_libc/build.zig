@@ -57,6 +57,26 @@ pub fn build(b: *std.Build) void {
     addArgumentsTests(b, optimize, link_step, run_step);
     addSetjmpTests(b, optimize, link_step, run_step);
 
+    @import("headers.zig").addTests(b, link_step);
+    run_step.dependOn(link_step);
+
+    for ([_]std.Target.Os.Tag{ .wasi, .wasip2 }) |os_tag| {
+        const exe = b.addExecutable(.{
+            .name = b.fmt("recv-flags-{t}", .{os_tag}),
+            .root_module = b.createModule(.{
+                .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = os_tag }),
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        });
+        exe.root_module.addCSourceFile(.{ .file = b.path("recv_flags.c") });
+        link_step.dependOn(&exe.step);
+
+        const run = b.addRunArtifact(exe);
+        run.expectStdOutEqual("ok\n");
+        run_step.dependOn(&run.step);
+    }
+
     const waitables = b.addExecutable(.{
         .name = "poll-waitables",
         .root_module = b.createModule(.{

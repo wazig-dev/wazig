@@ -92,7 +92,9 @@ REQUIRED_COMMON_REL_MEMBERS = (
     "lib/zig.h",
     "lib/init/build.zig",
     "lib/libc/include/generic-musl/stdio.h",
-    "lib/libc/include/wasm-wasi-musl/stdlib.h",
+    "lib/libc/include/generic-wasi/stdio.h",
+    "lib/libc/include/generic-wasip2/netdb.h",
+    "lib/libc/include/wazig-wasi/pthread.h",
     "lib/include/stddef.h",
     "lib/include/stdint.h",
 )

@@ -77,9 +77,13 @@ The layout supports C and C++ compilation, static archives, CMake, response file
 
 Its compiler launchers keep the WASI SDK default of compiling C++ with `-fexceptions`; explicit options such as `-fno-exceptions` and `-fwasm-exceptions` still win.
 
+Programs find the same headers as with WASI SDK 34, except for `wasi/wasip3.h` and the generated bindings of the WASI interfaces. wazig does not define all of the functions that the headers declare: for example, sockets do not link for Preview 2 yet.
+
 It includes target-prefixed compiler names such as `wasm32-wasip2-clang` and `wasm32-wasip2-clang++`, which tools including Rust's `cc` crate look for.
 
-The Preview 2 libc provides TCP, UDP, DNS, socket options, non-blocking I/O, and polling through `wasi:sockets@0.2.6`. Runtimes must enable the corresponding network capabilities. This is enough for ordinary POSIX socket programs. With the .NET 10.0.14 WASI runtime pack, a console application publishes and runs. A non-single-file application is run as `wasmtime run --dir . dotnet.wasm <assembly-name>`. An `HttpClient` application publishes but throws `PlatformNotSupportedException` from `Task.InternalWaitCore`, and a `System.Net.Sockets` application fails to link because the pack's networking object needs the private wasi-libc function `descriptor_table_get_ref`, which wazig does not provide.
+Programs for Preview 2 and 3 can use sockets and DNS, if the runtime allows it. For Wasmtime, pass `-S inherit-network=y,allow-ip-name-lookup=y`.
+
+.NET console apps for WASI 0.2 work with this layout. Apps that use `System.Net.Sockets` do not link yet: they need `descriptor_table_get_ref`, an internal function of wasi-libc that wazig does not have.
 
 ## `wazigb`
 

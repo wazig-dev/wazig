@@ -196,8 +196,11 @@ fn pollMixed(
         if (wait_err != .SUCCESS) return fail(wait_err);
         if (timeout > 0) {
             const elapsed_ms = (p2.monotonic_clock.now() -| started) / 1_000_000;
-            if (elapsed_ms >= @as(u64, @intCast(timeout))) return 0;
-            remaining = timeout - @as(c_int, @intCast(elapsed_ms));
+            if (elapsed_ms >= @as(u64, @intCast(timeout))) {
+                wake |= 4; // Look at the descriptors once more, then return.
+            } else {
+                remaining = timeout - @as(c_int, @intCast(elapsed_ms));
+            }
         }
     }
 }

@@ -120,7 +120,7 @@ pub const UTIME = switch (native_os) {
 pub const timespec = switch (native_os) {
     .linux => linux.timespec,
     .emscripten => emscripten.timespec,
-    // lib/libc/include/wasm-wasi-musl/__struct_timespec.h
+    // lib/libc/include/generic-wasi/__struct_timespec.h
     .wasi, .wasip2, .wasip3 => extern struct {
         sec: time_t,
         nsec: c_long,
@@ -853,7 +853,7 @@ pub const F = switch (native_os) {
     .linux => linux.F,
     .emscripten => emscripten.F,
     .wasi, .wasip2, .wasip3 => struct {
-        // Match `F_*` constants from lib/libc/include/wasm-wasi-musl/__header_fcntl.h
+        // Match `F_*` constants from lib/libc/include/generic-wasi/__header_fcntl.h
         pub const GETFD = 1;
         pub const SETFD = 2;
         pub const GETFL = 3;
@@ -2050,7 +2050,7 @@ pub const S = switch (native_os) {
     .linux => linux.S,
     .emscripten => emscripten.S,
     .wasi, .wasip2, .wasip3 => struct {
-        // Match `S_*` constants from lib/libc/include/wasm-wasi-musl/__mode_t.h
+        // Match `S_*` constants from lib/libc/include/generic-wasi/__mode_t.h
         pub const IFBLK = 0x6000;
         pub const IFCHR = 0x2000;
         pub const IFDIR = 0x4000;
@@ -6220,7 +6220,14 @@ pub const MSG = switch (native_os) {
         pub const WAITALL = 0x0100;
         pub const NOSIGNAL = 0x4000;
     },
-    .wasi, .wasip2 => struct {
+    .wasip2 => struct {
+        pub const PEEK = 0x0002;
+        pub const TRUNC = 0x0020;
+        pub const DONTWAIT = 0x0040;
+        pub const WAITALL = 0x0100;
+        pub const NOSIGNAL = 0x4000;
+    },
+    .wasi => struct {
         pub const PEEK = 0x1;
         pub const WAITALL = 0x2;
         pub const TRUNC = 0x1;
@@ -7394,7 +7401,7 @@ pub const time_t = switch (native_os) {
     .emscripten => emscripten.time_t,
     .freebsd, .haiku => if (native_arch == .x86) c_int else c_longlong,
     // https://github.com/SerenityOS/serenity/blob/b98f537f117b341788023ab82e0c11ca9ae29a57/Kernel/API/POSIX/sys/types.h#L47
-    // lib/libc/include/wasm-wasi-musl/__typedef_time_t.h
+    // lib/libc/include/generic-wasi/__typedef_time_t.h
     .netbsd, .openbsd, .serenity, .wasi, .wasip2, .wasip3 => c_longlong,
     .windows => c_longlong,
     else => void,
@@ -8006,7 +8013,7 @@ pub const dl_iterate_phdr_callback = *const fn (info: *dl_phdr_info, size: usize
 pub const Stat = switch (native_os) {
     .emscripten => emscripten.Stat,
     .wasi, .wasip2, .wasip3 => extern struct {
-        // Match wasi-libc's `struct stat` in lib/libc/include/wasm-wasi-musl/__struct_stat.h
+        // Match wasi-libc's `struct stat` in lib/libc/include/generic-wasi/__struct_stat.h
         dev: dev_t,
         ino: ino_t,
         nlink: nlink_t,
@@ -8784,7 +8791,7 @@ pub const AT = switch (native_os) {
         pub const RECURSIVE = 0x8000;
     },
     .wasi, .wasip2, .wasip3 => struct {
-        // Match `AT_*` constants in lib/libc/include/wasm-wasi-musl/__header_fcntl.h
+        // Match `AT_*` constants in lib/libc/include/generic-wasi/__header_fcntl.h
         pub const EACCESS = 0x0;
         pub const SYMLINK_NOFOLLOW = 0x1;
         pub const SYMLINK_FOLLOW = 0x2;
@@ -8832,7 +8839,7 @@ pub const O = switch (native_os) {
         _: u9 = 0,
     },
     .wasi, .wasip2, .wasip3 => packed struct(u32) {
-        // Match `O_*` bits from lib/libc/include/wasm-wasi-musl/__header_fcntl.h
+        // Match `O_*` bits from lib/libc/include/generic-wasi/__header_fcntl.h
         APPEND: bool = false,
         DSYNC: bool = false,
         NONBLOCK: bool = false,

@@ -32,10 +32,10 @@ class PackageWazigiBundleTests(unittest.TestCase):
         (lib_zig / "compiler" / "aro" / "aro.zig").write_text("// aro\n", encoding="utf-8")
         (lib_zig / "init").mkdir(parents=True)
         (lib_zig / "init" / "build.zig").write_text("// init\n", encoding="utf-8")
-        (lib_zig / "libc" / "include" / "wasm-wasi-musl").mkdir(parents=True)
-        (lib_zig / "libc" / "include" / "wasm-wasi-musl" / "stdlib.h").write_text("/* wasi */\n", encoding="utf-8")
-        (lib_zig / "libc" / "include" / "generic-musl").mkdir(parents=True)
-        (lib_zig / "libc" / "include" / "generic-musl" / "stdio.h").write_text("/* musl */\n", encoding="utf-8")
+        for header in ("wazig-wasi/pthread.h", "generic-wasi/stdio.h", "generic-wasip2/netdb.h"):
+            path = lib_zig / "libc" / "include" / header
+            path.parent.mkdir(parents=True)
+            path.write_text("/* wasi */\n", encoding="utf-8")
 
         # Native libc / C++ headers that should NOT be packaged into the Wasm subset:
         (lib_zig / "libc" / "glibc").mkdir(parents=True)

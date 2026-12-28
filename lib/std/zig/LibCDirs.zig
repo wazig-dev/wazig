@@ -163,9 +163,30 @@ pub fn detectFromBuilding(arena: Allocator, zig_lib_dir: Path, target: *const st
         };
     }
 
+    if (target.isWasiLibC()) {
+        const names: []const []const u8 = &.{
+            // wazig's own headers. Some replace a header of wasi-libc or extend it with `#include_next`.
+            "wazig-wasi",
+            // The headers of wasi-libc, unmodified.
+            "generic-wasi",
+            // Those that wasi-libc does not have for Preview 1.
+            "generic-wasip2",
+        };
+        const list = try arena.alloc([]const u8, if (target.os.tag == .wasi) names.len - 1 else names.len);
+        for (list, names[0..list.len]) |*dir, name| {
+            dir.* = try arena.print("{f}" ++ s ++ "libc" ++ s ++ "include" ++ s ++ "{s}", .{ zig_lib_dir, name });
+        }
+        return .{
+            .libc_include_dir_list = list,
+            .libc_installation = null,
+            .libc_framework_dir_list = &.{},
+            .sysroot = null,
+        };
+    }
+
     const generic_name = libCGenericName(target);
     // Some architecture families are handled by the same set of headers.
-    const arch_name = if (target.isMuslLibC() or target.isWasiLibC())
+    const arch_name = if (target.isMuslLibC())
         std.zig.target.muslArchNameHeaders(target.cpu.arch)
     else if (target.isGnuLibC())
         std.zig.target.glibcArchNameHeaders(target.cpu.arch)
@@ -177,10 +198,8 @@ pub fn detectFromBuilding(arena: Allocator, zig_lib_dir: Path, target: *const st
         std.zig.target.openbsdArchNameHeaders(target.cpu.arch)
     else
         @tagName(target.cpu.arch);
-    const os_name = if (target.isWasiLibC()) "wasi" else @tagName(target.os.tag);
-    const abi_name = if (target.isWasiLibC())
-        "musl"
-    else if (target.isMuslLibC())
+    const os_name = @tagName(target.os.tag);
+    const abi_name = if (target.isMuslLibC())
         std.zig.target.muslAbiNameHeaders(target.abi)
     else if (target.isGnuLibC())
         std.zig.target.glibcAbiNameHeaders(target.abi)

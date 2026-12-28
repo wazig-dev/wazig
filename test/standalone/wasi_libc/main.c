@@ -1,6 +1,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -61,6 +62,10 @@ static void testFile(void) {
     CHECK(lseek(fd, -2, SEEK_END) == 3);
     CHECK(read(fd, buffer, sizeof(buffer)) == 2 && memcmp(buffer, "lo", 2) == 0);
     CHECK(fstat(fd, &st) == 0);
+    struct pollfd priority = {.fd = fd, .events = POLLPRI};
+    CHECK(poll(&priority, 1, 0) == -1 && errno == ENOSYS);
+    struct flock lock = {.l_type = F_RDLCK};
+    CHECK(fcntl(fd, F_SETLK, &lock) == -1 && errno == ENOTSUP);
     CHECK(close(fd) == 0);
 }
 

@@ -76,6 +76,7 @@ const Timeval = extern struct {
 // Poll event flags (from __header_poll.h)
 const POLLRDNORM: c_short = 0x1;
 const POLLWRNORM: c_short = 0x2;
+const POLLPRI: c_short = 0x200;
 const POLLERR: c_short = 0x1000;
 const POLLHUP: c_short = 0x2000;
 const POLLNVAL: c_short = 0x4000;
@@ -500,6 +501,9 @@ fn fcntlWasi(fd: c_int, cmd: c_int, ...) callconv(.c) c_int {
     const F_SETFD = 2;
     const F_GETFL = 3;
     const F_SETFL = 4;
+    const F_GETLK = 7;
+    const F_SETLK = 8;
+    const F_SETLKW = 9;
     const FD_CLOEXEC = 1;
     const O_WRONLY = 0x10000000;
     const O_RDWR = 0x14000000;
@@ -543,6 +547,11 @@ fn fcntlWasi(fd: c_int, cmd: c_int, ...) callconv(.c) c_int {
                     return -1;
                 },
             }
+        },
+        // WASI has no file locks.
+        F_GETLK, F_SETLK, F_SETLKW => {
+            setErrno(.OPNOTSUPP);
+            return -1;
         },
         else => {
             setErrno(.INVAL);
@@ -825,17 +834,20 @@ fn utimensatWasi(fd: c_int, path: [*]const u8, times: ?[*]const std.c.timespec, 
 }
 
 fn recvWasi(socket: c_int, buffer: [*]u8, length: usize, flags_arg: c_int) callconv(.c) isize {
-    const MSG_PEEK = 0x1;
-    const MSG_WAITALL = 0x2;
-    if ((flags_arg & ~@as(c_int, MSG_PEEK | MSG_WAITALL)) != 0) {
+    const MSG = std.c.MSG;
+    if ((flags_arg & ~@as(c_int, MSG.PEEK | MSG.WAITALL)) != 0) {
         setErrno(.OPNOTSUPP);
         return -1;
     }
+    // On Preview 2, the C constants differ from the flags of WASI.
+    var ri_flags: wasi.riflags_t = 0;
+    if ((flags_arg & MSG.PEEK) != 0) ri_flags |= wasi.SOCK.RECV_PEEK;
+    if ((flags_arg & MSG.WAITALL) != 0) ri_flags |= wasi.SOCK.RECV_WAITALL;
 
     var iov = wasi.iovec_t{ .base = buffer, .len = length };
     var ro_datalen: usize = 0;
     var ro_flags: wasi.roflags_t = 0;
-    switch (wasi.sock_recv(@intCast(socket), @ptrCast(&iov), 1, @intCast(flags_arg), &ro_datalen, &ro_flags)) {
+    switch (wasi.sock_recv(@intCast(socket), @ptrCast(&iov), 1, ri_flags, &ro_datalen, &ro_flags)) {
         .SUCCESS => return @intCast(ro_datalen),
         else => |e| {
             setErrno(e);
@@ -1518,7 +1530,8 @@ fn pollWasiP1(fds: ?[*]PollFd, nfds: usize, timeout: c_int) c_int {
                 created = true;
             }
             if (!created) {
-                if (builtin.os.tag == .wasip3) {
+                // WASI has no out-of-band data. Together with other events, this one is ignored.
+                if (builtin.os.tag == .wasip3 and pollfd.events & POLLPRI == 0) {
                     // POSIX poll with events == 0 reports POLLNVAL, POLLERR, and POLLHUP.
                     const st = wasi.p3.fdPollErrorStatus(pollfd.fd);
                     if (!st.valid) {
