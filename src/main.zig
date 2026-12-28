@@ -1231,6 +1231,9 @@ fn buildOutputType(
         .cli_wasm_exception_handling = false,
         .cli_nostdlib = false,
         .cli_nostdlib_cpp = false,
+        .cli_nostdlibinc = false,
+        .cli_has_libc_headers = false,
+        .cli_has_libcpp_headers = false,
         .cli_linker = null,
         .sysroot = null,
         .lib_dir_args = .empty, // populated from CLI arg parsing
@@ -2771,7 +2774,10 @@ fn buildOutputType(
                         .needed = false,
                         .weak = false,
                     } }),
-                    .nostdlibinc => create_module.want_native_include_dirs = false,
+                    .nostdlibinc => {
+                        create_module.cli_nostdlibinc = true;
+                        create_module.want_native_include_dirs = false;
+                    },
                     .strip => mod_opts.strip = true,
                     .exec_model => {
                         create_module.opts.wasi_exec_model = parseWasiExecModel(it.only_arg);
@@ -3459,6 +3465,13 @@ fn buildOutputType(
             }
             create_module.cli_wasm_exception_handling =
                 wasmExceptionHandlingEnabled(cli_cc_argv.items);
+            if (create_module.cli_nostdlib or create_module.cli_nostdlib_cpp) {
+                const names: []const []const u8 = &.{
+                    "stdio.h", "stdlib.h", "string.h", "features.h", "sys/cdefs.h", "sys/types.h",
+                };
+                create_module.cli_has_libc_headers = try hasHeader(arena, io, cli_cc_argv.items, names);
+                create_module.cli_has_libcpp_headers = try hasHeader(arena, io, cli_cc_argv.items, &.{"cstddef"});
+            }
             if (create_module.c_source_files.items.len == 0 and
                 !anyObjectLinkInputs(create_module.cli_link_inputs.items) and
                 root_src_file == null)
@@ -4366,6 +4379,13 @@ const CreateModule = struct {
     cli_nostdlib: bool,
     /// Likewise for -nostdlib++.
     cli_nostdlib_cpp: bool,
+    /// Likewise for -nostdinc or -nostdlibinc.
+    cli_nostdlibinc: bool,
+    /// Whether the options of zig cc have a folder with headers of another libc.
+    /// Only set with -nostdlib or -nostdlib++.
+    cli_has_libc_headers: bool,
+    /// Likewise for another C++ standard library.
+    cli_has_libcpp_headers: bool,
     /// What zig cc got with `-fuse-ld=` or `--ld-path=`, if this links anything.
     cli_linker: ?CcLinker,
     sysroot: ?[]const u8,
@@ -4504,23 +4524,35 @@ fn createModule(
         const target = &resolved_target.result;
 
         if (create_module.cli_nostdlib or create_module.cli_nostdlib_cpp) {
-            // Clang uses -nostdlib and -nostdlib++ only for linking. So if nothing is linked, C and C++
-            // files for WASI still find the headers of libc and libc++, unless -nostdinc was used too.
-            // Zig code does not get them, because it can see whether they are linked and would then
-            // depend on them.
-            if (target.os.tag.isWasi() and
-                create_module.opts.output_mode == .Obj and
-                create_module.want_native_include_dirs and
-                !create_module.opts.have_zcu)
-            {
-                // libc turns on the stack protector by default, but its functions are in compiler_rt,
-                // which -nostdlib leaves out.
-                if (create_module.cli_nostdlib and cli_mod.inherited.stack_protector == null)
-                    cli_mod.inherited.stack_protector = 0;
-            } else {
-                if (create_module.cli_nostdlib) create_module.opts.ensure_libc_on_non_freestanding = false;
-                create_module.opts.ensure_libcpp_on_non_freestanding = false;
+            // Clang uses -nostdlib and -nostdlib++ only for linking, so C and C++ files still find the
+            // headers of libc and libc++. But if a program brings its own library, a mix of the
+            // headers of both often does not compile. Clang needs -nostdinc or -nostdinc++ then. Here,
+            // it works without them. For WASI, -nostdlib is different, because projects for the WASI SDK
+            // have folders with headers that extend those of libc.
+            const libc_headers = target.os.tag != .freestanding and
+                (!create_module.cli_nostdlib or target.os.tag.isWasi() or !create_module.cli_has_libc_headers);
+            if (libc_headers) {
+                create_module.opts.libc_headers = true;
+                if (create_module.opts.ensure_libcpp_on_non_freestanding and !create_module.cli_has_libcpp_headers)
+                    create_module.opts.libcpp_headers = true;
             }
+            create_module.opts.ensure_libcpp_on_non_freestanding = false;
+            if (create_module.cli_nostdlib) {
+                create_module.opts.ensure_libc_on_non_freestanding = false;
+                // On WASI, the functions of the stack protector are in compiler_rt, which -nostdlib
+                // leaves out. Without this, -lc and -lc++ turn it on, also with -c.
+                if (target.os.tag.isWasi() and create_module.opts.output_mode == .Obj and
+                    cli_mod.inherited.stack_protector == null)
+                {
+                    cli_mod.inherited.stack_protector = 0;
+                }
+            }
+        }
+        if (create_module.cli_nostdlibinc) {
+            // With -nostdinc, Clang hides its own headers too, such as <stddef.h>. Here, they stay visible:
+            // programs with their own libc still need them, and -print-file-name does not find them.
+            create_module.opts.libc_headers = false;
+            create_module.opts.libcpp_headers = false;
         }
 
         // First, remove libc, libc++, and compiler_rt libraries from the system libraries list.
@@ -4636,7 +4668,9 @@ fn createModule(
                 warn("{s}", .{warning});
             }
 
-            create_module.native_system_include_paths = try paths.include_dirs.toOwnedSlice(arena);
+            // A library on the command line also leads here, in spite of -nostdinc.
+            if (!create_module.cli_nostdlibinc)
+                create_module.native_system_include_paths = try paths.include_dirs.toOwnedSlice(arena);
 
             try create_module.rpath_list.appendSlice(arena, paths.rpaths.items);
 
@@ -5369,6 +5403,25 @@ fn wasmExceptionHandlingEnabled(argv: []const []const u8) bool {
     }
 
     return wasm_exceptions or enable_eh or enable_sjlj;
+}
+
+/// Whether an option for Clang adds a folder with one of these headers.
+fn hasHeader(arena: Allocator, io: Io, argv: []const []const u8, names: []const []const u8) !bool {
+    var i: usize = 0;
+    while (i < argv.len) : (i += 1) {
+        const dir = for ([_][]const u8{ "-I", "-isystem", "-cxx-isystem", "-idirafter" }) |option| {
+            const joined = mem.cutPrefix(u8, argv[i], option) orelse continue;
+            if (joined.len != 0) break joined;
+            i += 1;
+            if (i == argv.len) return false;
+            break argv[i];
+        } else continue;
+        for (names) |name| {
+            Io.Dir.cwd().access(io, try fs.path.join(arena, &.{ dir, name }), .{}) catch continue;
+            return true;
+        }
+    }
+    return false;
 }
 
 fn wasmMllvmBoolValue(arg: []const u8, name: []const u8) ?bool {

@@ -1787,20 +1787,28 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
 
         const link_libc = options.config.link_libc;
 
-        const libc_dirs = std.zig.LibCDirs.detect(
-            arena,
-            io,
-            .{ .root_dir = options.dirs.zig_lib },
-            target,
-            options.root_mod.resolved_target.is_native_abi,
-            link_libc,
-            options.libc_installation,
-            options.environ_map,
-        ) catch |err| switch (err) {
-            error.OutOfMemory => |e| return e,
-            // Every other error is specifically related to finding the native installation
-            else => |e| return diag.fail(.{ .find_native_libc = e }),
-        };
+        const is_native_abi = options.root_mod.resolved_target.is_native_abi;
+
+        // If only the headers of libc are needed, use wazig's own. Don't search for an installation,
+        // because the program may not need them. `native_system_include_paths` has those of the system.
+        const libc_dirs = if (!link_libc and options.config.libc_headers and
+            (!is_native_abi or target.isMinGW()) and std.zig.target.canBuildLibC(target))
+            try std.zig.LibCDirs.detectFromBuilding(arena, .{ .root_dir = options.dirs.zig_lib }, target)
+        else
+            std.zig.LibCDirs.detect(
+                arena,
+                io,
+                .{ .root_dir = options.dirs.zig_lib },
+                target,
+                is_native_abi,
+                link_libc,
+                options.libc_installation,
+                options.environ_map,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => |e| return e,
+                // Every other error is specifically related to finding the native installation
+                else => |e| return diag.fail(.{ .find_native_libc = e }),
+            };
 
         const sysroot = options.sysroot orelse libc_dirs.sysroot;
 
@@ -2032,6 +2040,9 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
         cache.hash.add(link_libc);
         cache.hash.add(options.config.link_libcpp);
         cache.hash.add(options.config.link_libunwind);
+        cache.hash.add(options.config.libc_headers);
+        cache.hash.add(options.config.libcpp_headers);
+        cache.hash.addListOfBytes(options.native_system_include_paths);
         cache.hash.add(output_mode);
         cache_helpers.addDebugFormat(&cache.hash, options.config.debug_format);
         cache.hash.addBytes(options.root_name);
@@ -6568,14 +6579,14 @@ fn addCommonCCArgs(
                 .vita => try argv.append("-D__vita__"),
                 .wasip3 => {
                     try argv.append("-D__wasip3__");
-                    if (comp.config.link_libc) {
+                    if (comp.config.link_libc or comp.config.libc_headers) {
                         try argv.append("-D__wasi_cooperative_threads__");
                     }
                 },
                 else => {},
             }
 
-            if (comp.config.link_libc) {
+            if (comp.config.link_libc or comp.config.libc_headers) {
                 if (target.isGnuLibC()) {
                     const target_version = target.os.versionRange().gnuLibCVersion().?;
                     const glibc_minor_define = try std.fmt.allocPrint(arena, "-D__GLIBC_MINOR__={d}", .{
@@ -6585,10 +6596,13 @@ fn addCommonCCArgs(
                 } else if (target.isMinGW()) {
                     try argv.append("-D__MSVCRT_VERSION__=0xE00"); // use ucrt
 
-                    const minver: u16 = @truncate(@backingInt(target.os.versionRange().windows.min) >> 16);
-                    try argv.append(
-                        try std.fmt.allocPrint(arena, "-D_WIN32_WINNT=0x{x:0>4}", .{minver}),
-                    );
+                    // Without libc, this could be a second definition of what the program defines.
+                    if (comp.config.link_libc) {
+                        const minver: u16 = @truncate(@backingInt(target.os.versionRange().windows.min) >> 16);
+                        try argv.append(
+                            try std.fmt.allocPrint(arena, "-D_WIN32_WINNT=0x{x:0>4}", .{minver}),
+                        );
+                    }
 
                     // MinGW-w64's inline functions in headers (e.g. `fabs`), which are emitted with `linkonce_odr`
                     // linkage, sometimes cause duplicate symbol errors due to us providing the same symbols with
@@ -6631,7 +6645,11 @@ fn addCommonCCArgs(
                 }
             }
 
-            if (comp.config.link_libcpp) {
+            // The headers of libc++ need those of libc, which wazig does not have for every target.
+            const libcpp_headers = comp.config.libcpp_headers and (comp.config.link_libcpp or
+                comp.libc_include_dir_list.len != 0 or comp.native_system_include_paths.len != 0);
+
+            if (libcpp_headers) {
                 try argv.append("-isystem");
                 try argv.append(try fs.path.join(arena, &[_][]const u8{
                     comp.dirs.zig_lib.path.?, "libcxx", "include",
@@ -6651,10 +6669,12 @@ fn addCommonCCArgs(
             try argv.append("-isystem");
             try argv.append(try fs.path.join(arena, &.{ comp.dirs.zig_lib.path.?, "include" }));
 
-            try argv.ensureUnusedCapacity(comp.libc_include_dir_list.len * 2);
-            for (comp.libc_include_dir_list) |include_dir| {
-                try argv.append("-isystem");
-                try argv.append(include_dir);
+            if (comp.config.libc_headers) {
+                try argv.ensureUnusedCapacity(comp.libc_include_dir_list.len * 2);
+                for (comp.libc_include_dir_list) |include_dir| {
+                    try argv.append("-isystem");
+                    try argv.append(include_dir);
+                }
             }
 
             if (mod.resolved_target.is_native_os and mod.resolved_target.is_native_abi) {
@@ -6665,7 +6685,9 @@ fn addCommonCCArgs(
                 }
             }
 
-            if (comp.config.link_libunwind) {
+            if (comp.config.libc_headers and (comp.config.link_libunwind or
+                (libcpp_headers and target_util.libCxxNeedsLibUnwind(target))))
+            {
                 try argv.append("-isystem");
                 try argv.append(try fs.path.join(arena, &[_][]const u8{
                     comp.dirs.zig_lib.path.?, "libunwind", "include",
