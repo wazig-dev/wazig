@@ -3175,7 +3175,7 @@
 .{ .name = "noseglinkedit" },
 .{ .name = "nostartfiles" },
 .{ .name = "nostdinc", .ze = .nostdlibinc },
-.{ .name = "nostdinc++", .ze = .nostdlib_cpp },
+.{ .name = "nostdinc++", .ze = .nostdinc_cpp },
 .{ .name = "nostdlib", .ze = .nostdlib },
 .{ .name = "nostdlibinc", .ze = .nostdlibinc },
 .{ .name = "nostdlib++", .ze = .nostdlib_cpp },

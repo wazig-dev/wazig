@@ -1230,6 +1230,7 @@ fn buildOutputType(
         .llvm_m_args = .empty,
         .cli_wasm_exception_handling = false,
         .cli_nostdlib = false,
+        .cli_nostdlib_cpp = false,
         .sysroot = null,
         .lib_dir_args = .empty, // populated from CLI arg parsing
         .lib_directories = .empty, // populated by createModule()
@@ -2350,7 +2351,8 @@ fn buildOutputType(
                         want_compiler_rt = false;
                         want_ubsan_rt = false;
                     },
-                    .nostdlib_cpp => create_module.opts.ensure_libcpp_on_non_freestanding = false,
+                    .nostdlib_cpp => create_module.cli_nostdlib_cpp = true,
+                    .nostdinc_cpp => create_module.opts.ensure_libcpp_on_non_freestanding = false,
                     .shared => {
                         create_module.opts.link_mode = .dynamic;
                         is_shared_lib = true;
@@ -4302,6 +4304,8 @@ const CreateModule = struct {
     cli_wasm_exception_handling: bool,
     /// Whether zig cc got -nostdlib. What it does depends on the target.
     cli_nostdlib: bool,
+    /// Likewise for -nostdlib++.
+    cli_nostdlib_cpp: bool,
     sysroot: ?[]const u8,
     lib_dir_args: std.ArrayList([]const u8),
     lib_directories: std.ArrayList(Directory),
@@ -4437,10 +4441,11 @@ fn createModule(
         create_module.opts.root_error_tracing = cli_mod.inherited.error_tracing;
         const target = &resolved_target.result;
 
-        if (create_module.cli_nostdlib) {
-            // Clang uses -nostdlib only for linking. So if nothing is linked, C and C++ files for WASI
-            // still find the headers of libc and libc++, unless -nostdinc was used too. Zig code does
-            // not get libc, because it can see whether libc is linked and would then depend on it.
+        if (create_module.cli_nostdlib or create_module.cli_nostdlib_cpp) {
+            // Clang uses -nostdlib and -nostdlib++ only for linking. So if nothing is linked, C and C++
+            // files for WASI still find the headers of libc and libc++, unless -nostdinc was used too.
+            // Zig code does not get them, because it can see whether they are linked and would then
+            // depend on them.
             if (target.os.tag.isWasi() and
                 create_module.opts.output_mode == .Obj and
                 create_module.want_native_include_dirs and
@@ -4448,9 +4453,10 @@ fn createModule(
             {
                 // libc turns on the stack protector by default, but its functions are in compiler_rt,
                 // which -nostdlib leaves out.
-                if (cli_mod.inherited.stack_protector == null) cli_mod.inherited.stack_protector = 0;
+                if (create_module.cli_nostdlib and cli_mod.inherited.stack_protector == null)
+                    cli_mod.inherited.stack_protector = 0;
             } else {
-                create_module.opts.ensure_libc_on_non_freestanding = false;
+                if (create_module.cli_nostdlib) create_module.opts.ensure_libc_on_non_freestanding = false;
                 create_module.opts.ensure_libcpp_on_non_freestanding = false;
             }
         }

@@ -1260,6 +1260,7 @@ pub const ClangCliParam = struct {
         no_asynchronous_unwind_tables,
         nostdlib,
         nostdlib_cpp,
+        nostdinc_cpp,
         shared,
         rdynamic,
         wl,

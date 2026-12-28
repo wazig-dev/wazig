@@ -538,7 +538,7 @@ class Smoke:
                 raise RuntimeError(f"libvalue.dylib does not contain {value!r}")
 
     def cc_wasi_nostdlib(self, wasmtime: str | None) -> None:
-        """-nostdlib only matters for linking: -S, -E and -c still find the headers of libc and libc++."""
+        """-nostdlib and -nostdlib++ only matter for linking: -S, -E and -c still find the headers."""
         (self.work / "nostdlib.c").write_text(
             "#include <stdlib.h>\n#include <string.h>\n"
             "int parse(const char *text) { char copy[16]; strcpy(copy, text); return atoi(copy); }\n",
@@ -555,24 +555,33 @@ class Smoke:
         )
         for target in ("wasm32-wasip1", "wasm32-wasip2", "wasm32-wasip3"):
             objects = []
-            for source, compiler in (("nostdlib.c", ["cc"]), ("nostdlib.cpp", ["c++", "-fno-exceptions"])):
-                command = [*self.compiler, *compiler, f"--target={target}", "-nostdlib", source]
+            for source, compiler, option, hide_headers in (
+                ("nostdlib.c", ["cc"], "-nostdlib", "-nostdinc"),
+                ("nostdlib.cpp", ["c++", "-fno-exceptions"], "-nostdlib", "-nostdinc"),
+                ("nostdlib.cpp", ["c++", "-fno-exceptions"], "-nostdlib++", "-nostdinc++"),
+            ):
+                command = [*self.compiler, *compiler, f"--target={target}", option, source]
                 for mode in ("-S", "-E", "-c"):
-                    output = f"{source}{mode}.o"
+                    output = f"{source}{option}{mode}.o"
                     self.run([*command, mode, "-o", output])
                 objects.append(output)
-                self.expect(self.run_failing([*command, "-c", "-nostdinc"]), "file not found")
-            # Its functions are in compiler_rt, which -nostdlib leaves out of a program.
-            if b"__stack_chk" in (self.work / objects[0]).read_bytes():
-                raise RuntimeError(f"-c -nostdlib turned on the stack protector for {target}")
+                self.expect(self.run_failing([*command, "-c", hide_headers]), "file not found")
+            # The functions of the stack protector are in compiler_rt, which -nostdlib leaves out of a program.
+            for option, expected in (("-nostdlib", False), ("-nostdlib++", True)):
+                command = [*self.compiler, "cc", f"--target={target}", option, "-c", "nostdlib.c", "-o", "protector.o"]
+                self.run(command)
+                if (b"__stack_chk" in (self.work / "protector.o").read_bytes()) != expected:
+                    raise RuntimeError(f"Stack protector with {option} for {target}: expected {expected}")
             self.run([*self.compiler, "cc", f"--target={target}", "-c", "-nostdlib", "nostdlib.zig", "-o", "zig.o"])
 
-            link = [*self.compiler, "c++", f"--target={target}", *objects, "-o", "nostdlib.wasm"]
-            self.run(link)
-            self.run_wasm(wasmtime, target, "nostdlib.wasm", "nostdlib=42")
+            for cxx_object in objects[1:]:
+                link = [*self.compiler, "c++", f"--target={target}", objects[0], cxx_object, "-o", "nostdlib.wasm"]
+                self.run(link)
+                self.run_wasm(wasmtime, target, "nostdlib.wasm", "nostdlib=42")
             self.expect(
                 self.run_failing([*link, "-nostdlib", "-Wl,--no-entry,--export=parse"]), "undefined symbol: atoi"
             )
+            self.expect(self.run_failing([*link, "-nostdlib++"]), "undefined symbol: operator new")
 
     def wasi_sdk_cmake(self, layout: Path) -> None:
         """CMake stops at a check that has to run a program, unless the toolchain file has its exit code."""
