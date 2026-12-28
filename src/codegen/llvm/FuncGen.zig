@@ -5889,10 +5889,9 @@ fn airCmpxchg(
     const llvm_abi_ty = try self.getAtomicAbiType(operand_ty, false);
     if (llvm_abi_ty != .none) {
         // operand needs widening and truncating
-        const signedness: Builder.Function.Instruction.Cast.Signedness =
-            if (operand_ty.isSignedInt(zcu)) .signed else .unsigned;
-        expected_value = try self.wip.conv(signedness, expected_value, signedness, llvm_abi_ty, "");
-        new_value = try self.wip.conv(signedness, new_value, signedness, llvm_abi_ty, "");
+        const tag = paddedIntCast(operand_ty, zcu);
+        expected_value = try self.wip.cast(tag, expected_value, llvm_abi_ty, "");
+        new_value = try self.wip.cast(tag, new_value, llvm_abi_ty, "");
     }
 
     self.maybeMarkAllowZeroAccess(ptr_ty.ptrInfo(zcu));
@@ -5996,7 +5995,7 @@ fn airAtomicRmw(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Va
             op,
             ptr,
             try self.wip.cast(
-                if (is_float) .bitcast else if (is_signed_int) .sext else .zext,
+                if (is_float) .bitcast else paddedIntCast(operand_ty, zcu),
                 operand,
                 llvm_abi_ty,
                 "",
@@ -6093,15 +6092,7 @@ fn airAtomicStore(
 
     if (llvm_abi_ty != .none) {
         // operand needs widening
-        const signedness: Builder.Function.Instruction.Cast.Signedness =
-            if (operand_ty.isSignedInt(zcu)) .signed else .unsigned;
-        element = try self.wip.conv(
-            signedness,
-            element,
-            signedness,
-            llvm_abi_ty,
-            "",
-        );
+        element = try self.wip.cast(paddedIntCast(operand_ty, zcu), element, llvm_abi_ty, "");
     }
 
     self.maybeMarkAllowZeroAccess(ptr_ty.ptrInfo(zcu));
@@ -7371,6 +7362,14 @@ fn paddedIntSignedness(vector_or_scalar_ty: Type, zcu: *const Zcu) std.lang.Sign
         // These are only by-val as an error. An error has padding bits with some values of `--error-limit`.
         .error_set, .error_union, .optional => .unsigned,
         else => ty.intInfo(zcu).signedness,
+    };
+}
+
+/// The cast that adds the padding bits of such a type.
+fn paddedIntCast(ty: Type, zcu: *const Zcu) Builder.Function.Instruction.Tag {
+    return switch (paddedIntSignedness(ty, zcu)) {
+        .unsigned => .zext,
+        .signed => .sext,
     };
 }
 

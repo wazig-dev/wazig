@@ -96,6 +96,7 @@ fn legalizeFeaturesBase() *const Air.Legalize.Features {
         .expand_packed_store,
         .expand_packed_agg_field_val,
         .expand_packed_aggregate_init,
+        .expand_packed_atomic_min_max,
         .expand_array_splat,
         .expand_array_to_vector,
         .array_vector_to_bit_cast,

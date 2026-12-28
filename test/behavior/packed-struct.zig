@@ -1551,7 +1551,6 @@ test "compare and exchange after storing each field" {
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_wasm and builtin.cpu.has(.wasm, .atomics)) return error.SkipZigTest; // https://github.com/wazig-dev/wazig/issues/191
 
     const S = struct {
         /// The bits above the fields keep what was in memory before.
@@ -1600,4 +1599,31 @@ test "compare and exchange after storing each field" {
     if (builtin.zig_backend == .stage2_c) return; // The C compiler may need libatomic.
     try S.doTheTest(packed struct(u70) { a: u35, b: u35 });
     try S.doTheTest(packed struct(i127) { a: u64, b: i63 });
+}
+
+test "atomic min and max with undefined bits above the fields" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn rmw(comptime T: type, comptime op: std.lang.AtomicRmwOp, ptr: *T, operand: T) T {
+            return @atomicRmw(T, ptr, op, operand, .acq_rel);
+        }
+        fn doTheTest(comptime Int: type) !void {
+            const T = packed struct(Int) { n: Int };
+            const values = [_]Int{ 0, 1, 2, std.math.maxInt(Int), std.math.minInt(Int) };
+            for (values) |a| for (values) |b| inline for (.{ .Max, .Min }) |op| {
+                var x: T = undefined;
+                for (std.mem.asBytes(&x)) |*byte| @as(*volatile u8, byte).* = 0xff;
+                x.n = a;
+                const old = rmw(T, op, &x, .{ .n = b });
+                try expect(old.n == a);
+                try expect(x.n == if (op == .Max) @max(a, b) else @min(a, b));
+            };
+        }
+    };
+    inline for (.{ u5, i5, i8, u12, i12, u20, i32 }) |Int| try S.doTheTest(Int);
+    if (@bitSizeOf(usize) == 64) inline for (.{ u40, i40 }) |Int| try S.doTheTest(Int);
 }

@@ -219,6 +219,13 @@ pub const Feature = enum {
     expand_ptr_elem_val,
     /// Replace `array_to_slice` with a `ptr_cast` followed by a `slice`.
     expand_array_to_slice,
+    /// Replace `atomic_rmw` with `.Add`, `.Sub` and `.Nand` of types with padding bits with a loop of
+    /// `cmpxchg_weak`. For backends whose operation on all bits in memory can change the padding.
+    expand_padded_atomic_rmw,
+    /// Replace `atomic_rmw` with `.Max` and `.Min` of packed structs with a loop of `cmpxchg_weak`.
+    /// For backends that would compare the bits above the fields, which can be undefined, or ignore
+    /// that the backing integer can be signed.
+    expand_packed_atomic_min_max,
 
     /// Replace all arithmetic operations on 16-bit floating-point types with calls to soft-float
     /// routines in compiler_rt, including `fptrunc`/`fpext`/`float_from_int`/`int_from_float`
@@ -1050,6 +1057,17 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
             } else if (l.features.has(.expand_array_to_vector)) {
                 continue :inst l.replaceInst(inst, .block, try l.arrayToVectorBlockPayload(inst));
             },
+            .atomic_rmw => {
+                const pl_op = l.air_instructions.items(.data)[@backingInt(inst)].pl_op;
+                const ty = l.typeOfIndex(inst);
+                const expand = switch (l.extraData(Air.AtomicRmw, pl_op.payload).data.op()) {
+                    .Add, .Sub, .Nand => l.features.has(.expand_padded_atomic_rmw) and
+                        ty.isAbiInt(zcu) and ty.bitSize(zcu) != 8 * ty.abiSize(zcu),
+                    .Max, .Min => l.features.has(.expand_packed_atomic_min_max) and ty.zigTypeTag(zcu) == .@"struct",
+                    .Xchg, .And, .Or, .Xor => false,
+                };
+                if (expand) continue :inst l.replaceInst(inst, .block, try l.atomicRmwBlockPayload(inst));
+            },
             .array_to_slice => if (l.features.has(.expand_array_to_slice)) {
                 continue :inst l.replaceInst(inst, .block, try l.arrayToSliceBlockPayload(inst));
             },
@@ -1135,7 +1153,6 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
             .atomic_store_monotonic,
             .atomic_store_release,
             .atomic_store_seq_cst,
-            .atomic_rmw,
             .is_named_enum_value,
             .tag_name,
             .error_name,
@@ -3276,6 +3293,107 @@ fn ptrElemValBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index) Error!Air.Ins
             .payload = try l.addBlockBody(main_block.body()),
         },
     };
+}
+
+fn atomicRmwBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index) Error!Air.Inst.Data {
+    const pt = l.pt;
+    const zcu = pt.zcu;
+
+    const orig = l.air_instructions.items(.data)[@backingInt(orig_inst)].pl_op;
+    const extra = l.extraData(Air.AtomicRmw, orig.payload).data;
+    const ptr = orig.operand;
+    const ty = l.typeOfIndex(orig_inst);
+    const int_ty = if (ty.zigTypeTag(zcu) == .@"struct") ty.backingIntType(zcu) else ty;
+    const success_order = extra.ordering();
+    const failure_order: std.lang.AtomicOrder = switch (success_order) {
+        .release => .monotonic,
+        .acq_rel => .acquire,
+        else => |order| order,
+    };
+
+    // %1 = block(T, {
+    //   %2 = alloc(*T)
+    //   %3 = atomic_load(ptr, monotonic)
+    //   %4 = store(%2, %3)
+    //   %5 = bit_cast(Int, operand)
+    //   %6 = loop({
+    //     %7 = load(%2)
+    //     %8 = bit_cast(Int, %7)
+    //     %9 = <operation>(%8, %5)
+    //     %10 = not(%9) // only for .Nand
+    //     %11 = bit_cast(T, %10)
+    //     %12 = cmpxchg_weak(ptr, %7, %11)
+    //     %13 = is_null(%12)
+    //     %14 = cond_br(%13, {
+    //       %15 = br(%1, %7)
+    //     }, {
+    //       %16 = optional_payload(%12)
+    //       %17 = store(%2, %16)
+    //       %18 = repeat(%6)
+    //     })
+    //   })
+    // })
+    var inst_buf: [17]Air.Inst.Index = undefined;
+    try l.air_instructions.ensureUnusedCapacity(zcu.gpa, inst_buf.len);
+    var main_block: Block = .init(&inst_buf);
+
+    const old_ptr = main_block.addTy(l, .alloc, try pt.singleMutPtrType(ty)).toRef();
+    const first_val = main_block.add(l, .{
+        .tag = .atomic_load,
+        .data = .{ .atomic_load = .{ .ptr = ptr, .order = .monotonic } },
+    }).toRef();
+    _ = main_block.addBinOp(l, .store, old_ptr, first_val);
+    const operand_int = main_block.addBitCast(l, int_ty, extra.operand);
+
+    var loop: Loop = .init(l, &main_block);
+    loop.block = .init(main_block.stealRemainingCapacity());
+
+    const old_val = loop.block.addTyOp(l, .load, ty, old_ptr).toRef();
+    const old_int = loop.block.addBitCast(l, int_ty, old_val);
+    const result_int = loop.block.addBinOp(l, switch (extra.op()) {
+        .Add => .add_wrap,
+        .Sub => .sub_wrap,
+        .Nand => .bit_and,
+        .Max => .max,
+        .Min => .min,
+        .Xchg, .And, .Or, .Xor => unreachable,
+    }, old_int, operand_int).toRef();
+    const new_int = if (extra.op() == .Nand) loop.block.addTyOp(l, .not, int_ty, result_int).toRef() else new_int: {
+        _ = loop.block.stealCapacity(1);
+        break :new_int result_int;
+    };
+    const new_val = loop.block.addBitCast(l, ty, new_int);
+    const result = loop.block.add(l, .{
+        .tag = .cmpxchg_weak,
+        .data = .{ .ty_pl = .{
+            .ty = try pt.optionalType(ty.toIntern()),
+            .payload = try l.addExtra(Air.Cmpxchg, .{
+                .ptr = ptr,
+                .expected_value = old_val,
+                .new_value = new_val,
+                .flags = @as(u32, @backingInt(success_order)) | @as(u32, @backingInt(failure_order)) << 3,
+            }),
+        } },
+    }).toRef();
+    const is_done = loop.block.addUnOp(l, .is_null, result).toRef();
+
+    var cond_br: CondBr = .init(l, is_done, &loop.block, .{});
+    cond_br.then_block = .init(loop.block.stealRemainingCapacity());
+    cond_br.then_block.addBr(l, orig_inst, old_val);
+    cond_br.else_block = .init(cond_br.then_block.stealRemainingCapacity());
+    const actual_val = cond_br.else_block.addTyOp(l, .optional_payload, ty, result).toRef();
+    _ = cond_br.else_block.addBinOp(l, .store, old_ptr, actual_val);
+    _ = cond_br.else_block.add(l, .{
+        .tag = .repeat,
+        .data = .{ .repeat = .{ .loop_inst = loop.inst } },
+    });
+
+    try cond_br.finish(l);
+    try loop.finish(l);
+    return .{ .ty_pl = .{
+        .ty = ty,
+        .payload = try l.addBlockBody(main_block.body()),
+    } };
 }
 
 /// Whether arrays and vectors of `elem_ty` have the same bits. A vector can still have padding at its end.

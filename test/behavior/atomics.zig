@@ -281,7 +281,6 @@ test "atomicrmw with 128-bit ints" {
     // TODO: this must appear first
     if (!supports_128_bit_atomics) return error.SkipZigTest;
 
-
     try testAtomicRmwInt128(.signed);
     try testAtomicRmwInt128(.unsigned);
     try comptime testAtomicRmwInt128(.signed);
@@ -578,4 +577,83 @@ fn testAtomicLoadStoreFloat(comptime T: type) !void {
     @atomicStore(T, &x, 0.125, .seq_cst);
     try expect(@atomicLoad(T, &x, .seq_cst) == 0.125);
     try expect(x == 0.125);
+}
+
+test "atomic operations keep the padding bits of integers" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn rmw(comptime T: type, comptime op: std.lang.AtomicRmwOp, ptr: *T, operand: T) void {
+            _ = @atomicRmw(T, ptr, op, operand, .seq_cst);
+        }
+        /// A backend can use the padding bits here.
+        noinline fn load(comptime T: type, ptr: *const T) i64 {
+            return ptr.*;
+        }
+        fn check(comptime T: type) !void {
+            const values = [_]T{ 0, 1, 2, std.math.maxInt(T), std.math.minInt(T) };
+            for (values) |a| for (values) |b| {
+                var x: T = a;
+                rmw(T, .Add, &x, b);
+                try expect(load(T, &x) == a +% b);
+                x = a;
+                rmw(T, .Sub, &x, b);
+                try expect(load(T, &x) == a -% b);
+                x = a;
+                rmw(T, .Nand, &x, b);
+                try expect(load(T, &x) == ~(a & b));
+            };
+        }
+    };
+    inline for (.{ u5, i5, u12, i12, u24, i24 }) |T| try S.check(T);
+    if (@bitSizeOf(usize) == 64) inline for (.{ u40, i40 }) |T| try S.check(T);
+}
+
+test "atomic stores of enums and packed structs with a signed integer" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn store(comptime T: type, ptr: *T, value: T) void {
+            @atomicStore(T, ptr, value, .seq_cst);
+        }
+        noinline fn exchange(comptime T: type, ptr: *T, value: T) T {
+            return @atomicRmw(T, ptr, .Xchg, value, .seq_cst);
+        }
+        noinline fn compareAndSet(comptime T: type, ptr: *T, expected: T, value: T) bool {
+            return @cmpxchgStrong(T, ptr, expected, value, .seq_cst, .seq_cst) == null;
+        }
+        noinline fn load(comptime T: type, ptr: *const T) T {
+            return ptr.*;
+        }
+        noinline fn field(comptime T: type, ptr: *const T) i64 {
+            return ptr.n;
+        }
+        fn check(comptime Int: type) !void {
+            const E = enum(Int) { negative = -2, one = 1, _ };
+            var e: E = .one;
+            store(E, &e, .negative);
+            try expect(load(E, &e) == .negative);
+            try expect(compareAndSet(E, &e, .negative, .one));
+            try expect(load(E, &e) == .one);
+            try expect(exchange(E, &e, .negative) == .one);
+            try expect(load(E, &e) == .negative);
+
+            const P = packed struct(Int) { n: Int };
+            var p: P = .{ .n = 1 };
+            store(P, &p, .{ .n = -2 });
+            try expect(field(P, &p) == -2);
+            try expect(compareAndSet(P, &p, .{ .n = -2 }, .{ .n = -3 }));
+            try expect(field(P, &p) == -3);
+            try expect(exchange(P, &p, .{ .n = -4 }).n == -3);
+            try expect(field(P, &p) == -4);
+        }
+    };
+    inline for (.{ i5, i8, i12, i24 }) |Int| try S.check(Int);
+    if (@bitSizeOf(usize) == 64) try S.check(i40);
 }
