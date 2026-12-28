@@ -1526,6 +1526,38 @@ pub fn fd_pwrite(
     return writeOutputStreamIovs(stream, iovs, iovs_len, nwritten);
 }
 
+/// Reads from standard input.
+pub fn readStdin(iovs: [*]const wasi.iovec_t, iovs_len: usize, nread: *usize) wasi.errno_t {
+    nread.* = 0;
+    const stream = getStdinHandle();
+    for (0..iovs_len) |i| {
+        const iov = iovs[i];
+        if (iov.len == 0) continue;
+
+        var read_ret: [12]u8 align(4) = @splat(0);
+        @"[method]input-stream.blocking-read"(stream, iov.len, &read_ret);
+        if (read_ret[0] != 0) {
+            if (read_ret[4] == 1) return .SUCCESS; // stream-error::closed (EOF)
+            @"[resource-drop]error"(std.mem.readInt(i32, read_ret[8..12], .little));
+            return .IO;
+        }
+
+        const ptr_addr = std.mem.readInt(usize, read_ret[4..8], .little);
+        const len = std.mem.readInt(usize, read_ret[8..12], .little);
+        const copy_len = @min(len, iov.len);
+        if (copy_len > 0) {
+            const ptr: [*]u8 = @ptrFromInt(ptr_addr);
+            @memcpy(iov.base[0..copy_len], ptr[0..copy_len]);
+        }
+        if (len > 0) {
+            freeGuestSlice(@ptrFromInt(ptr_addr), len);
+        }
+        nread.* = copy_len;
+        return .SUCCESS;
+    }
+    return .SUCCESS;
+}
+
 pub fn fd_read(
     fd: wasi.fd_t,
     iovs: [*]const wasi.iovec_t,
@@ -1533,36 +1565,7 @@ pub fn fd_read(
     nread: *usize,
 ) callconv(.c) wasi.errno_t {
     nread.* = 0;
-    if (fd == 0) {
-        const stream = getStdinHandle();
-        for (0..iovs_len) |i| {
-            const iov = iovs[i];
-            if (iov.len == 0) continue;
-
-            var read_ret: [12]u8 align(4) = @splat(0);
-            @"[method]input-stream.blocking-read"(stream, iov.len, &read_ret);
-            if (read_ret[0] != 0) {
-                if (read_ret[4] == 1) return .SUCCESS; // stream-error::closed (EOF)
-                @"[resource-drop]error"(std.mem.readInt(i32, read_ret[8..12], .little));
-                return .IO;
-            }
-
-            const ptr_addr = std.mem.readInt(usize, read_ret[4..8], .little);
-            const len = std.mem.readInt(usize, read_ret[8..12], .little);
-            const copy_len = @min(len, iov.len);
-            if (copy_len > 0) {
-                const ptr: [*]u8 = @ptrFromInt(ptr_addr);
-                @memcpy(iov.base[0..copy_len], ptr[0..copy_len]);
-            }
-            if (len > 0) {
-                freeGuestSlice(@ptrFromInt(ptr_addr), len);
-            }
-            nread.* = copy_len;
-            return .SUCCESS;
-        }
-        return .SUCCESS;
-    }
-
+    if (fd == 0) return readStdin(iovs, iovs_len, nread);
     if (fd == 1 or fd == 2) return .BADF;
 
     if (getSocket(fd)) |sock| {

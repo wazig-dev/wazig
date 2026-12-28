@@ -97,13 +97,25 @@ pub const clock_time_get = if (use_p3) p3.clock_time_get else if (use_p2) p2.clo
 pub const environ_get = if (use_p3) p3.environ_get else if (use_p2) p2.environ_get else preview1.environ_get;
 pub const environ_sizes_get = if (use_p3) p3.environ_sizes_get else if (use_p2) p2.environ_sizes_get else preview1.environ_sizes_get;
 
+/// wazig's own adapter does not support reading from standard input, so this reads without it.
+fn fdReadPreview2Libc(
+    fd: fd_t,
+    iovs: [*]const iovec_t,
+    iovs_len: usize,
+    nread: *usize,
+) callconv(.c) errno_t {
+    const result = preview1.fd_read(fd, iovs, iovs_len, nread);
+    if (fd != 0 or result != .BADF) return result;
+    return p2.readStdin(iovs, iovs_len, nread);
+}
+
 pub const fd_advise = if (use_p3) p3.fd_advise else if (use_p2) p2.fd_advise else preview1.fd_advise;
 pub const fd_allocate = if (use_p3) p3.fd_allocate else if (use_p2) p2.fd_allocate else preview1.fd_allocate;
 pub const fd_close = if (use_p3) p3.fd_close else if (use_p2) p2.fd_close else preview1.fd_close;
 pub const fd_datasync = if (use_p3) p3.fd_datasync else if (use_p2) p2.fd_datasync else preview1.fd_datasync;
 pub const fd_pread = if (use_p3) p3.fd_pread else if (use_p2) p2.fd_pread else preview1.fd_pread;
 pub const fd_pwrite = if (use_p3) p3.fd_pwrite else if (use_p2) p2.fd_pwrite else preview1.fd_pwrite;
-pub const fd_read = if (use_p3) p3.fd_read else if (use_p2) p2.fd_read else preview1.fd_read;
+pub const fd_read = if (use_p3) p3.fd_read else if (use_p2) p2.fd_read else if (builtin.os.tag == .wasip2) fdReadPreview2Libc else preview1.fd_read;
 pub const fd_readdir = if (use_p3) p3.fd_readdir else if (use_p2) p2.fd_readdir else preview1.fd_readdir;
 pub const fd_renumber = if (use_p3) p3.fd_renumber else if (use_p2) p2.fd_renumber else preview1.fd_renumber;
 pub const fd_seek = if (use_p3) p3.fd_seek else if (use_p2) p2.fd_seek else preview1.fd_seek;

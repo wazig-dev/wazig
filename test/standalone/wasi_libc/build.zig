@@ -61,6 +61,8 @@ pub fn build(b: *std.Build) void {
     addPollReadTests(b, optimize, .wasip3, link_step, run_step);
     addErrnoTests(b, optimize, link_step, run_step);
     addMetadataTests(b, optimize, link_step, run_step);
+    addPollReadTests(b, optimize, .wasip2, link_step, run_step);
+    addStdinTests(b, optimize, link_step, run_step);
 
     @import("headers.zig").addTests(b, link_step);
     run_step.dependOn(link_step);
@@ -394,6 +396,32 @@ fn addArgumentsTests(
     const run = b.addRunArtifact(zig_exe);
     run.addArgs(&.{ "one", "two words" });
     run_step.dependOn(&run.step);
+}
+
+fn addStdinTests(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    link_step: *std.Build.Step,
+    run_step: *std.Build.Step,
+) void {
+    for ([_]std.Target.Os.Tag{ .wasi, .wasip2, .wasip3 }) |os_tag| {
+        const exe = b.addExecutable(.{
+            .name = b.fmt("stdin-{t}", .{os_tag}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("stdin.zig"),
+                .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = os_tag }),
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        });
+        exe.root_module.addCSourceFile(.{ .file = b.path("stdin.c") });
+        link_step.dependOn(&exe.step);
+
+        const run = if (os_tag == .wasip3) addRunPreview3(b, exe, null) else b.addRunArtifact(exe);
+        run.setStdIn(.{ .bytes = "zig 1c 2word 3\n" ++ @as([10000]u8, @splat('.')) });
+        run.expectStdOutEqual("ok\n");
+        run_step.dependOn(&run.step);
+    }
 }
 
 fn addSetjmpTests(
