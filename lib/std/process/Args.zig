@@ -794,7 +794,8 @@ pub fn IteratorGeneral(comptime options: IteratorGeneralOptions) type {
                     '#' => {
                         if (options.comments) {
                             while (true) : (self.index += 1) {
-                                switch (self.cmd_line[self.index]) {
+                                const comment_character = if (self.index != self.cmd_line.len) self.cmd_line[self.index] else 0;
+                                switch (comment_character) {
                                     '\n' => break,
                                     0 => return false,
                                     else => continue,
@@ -962,6 +963,8 @@ test "response file arg parsing" {
     try testResponseFileCmdLine(
         \\ 'foo' "bar"
     , &.{ "foo", "bar" });
+
+    try testResponseFileCmdLine("a # no newline", &.{"a"});
 }
 
 fn testResponseFileCmdLine(input_cmd_line: []const u8, expected_args: []const []const u8) !void {

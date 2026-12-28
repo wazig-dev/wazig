@@ -1136,6 +1136,9 @@ fn buildOutputType(
     var override_global_cache_dir: ?[]const u8 = EnvVar.ZIG_GLOBAL_CACHE_DIR.get(environ_map);
     var override_lib_dir: ?[]const u8 = EnvVar.ZIG_LIB_DIR.get(environ_map);
     var clang_preprocessor_mode: Compilation.ClangPreprocessorMode = .no;
+    var clang_outputs: Compilation.ClangOutputs = .cached;
+    // Whether `zig cc` has to combine the objects of several C files, such as for `-c a.c b.c -o c.o`.
+    var cc_combines_objects = false;
     var subsystem: ?std.zig.Subsystem = null;
     var major_subsystem_version: ?u16 = null;
     var minor_subsystem_version: ?u16 = null;
@@ -2183,11 +2186,7 @@ fn buildOutputType(
                         // We handle -o /dev/null equivalent to -fno-emit-bin because
                         // otherwise our atomic rename into place will fail. This also
                         // makes Zig do less work, avoiding pointless file system operations.
-                        if (mem.eql(u8, it.only_arg, "/dev/null")) {
-                            emit_bin = .no;
-                        } else {
-                            out_path = it.only_arg;
-                        }
+                        out_path = if (mem.eql(u8, it.only_arg, "/dev/null")) null else it.only_arg;
                     },
                     .c => { // -c
                         c_out_mode = .object;
@@ -3372,6 +3371,18 @@ fn buildOutputType(
                 }
             }
 
+            // Clang writes and links nothing with this option, except for `-E`.
+            const syntax_only = switch (c_out_mode orelse .link) {
+                .link, .object, .assembly => for (cli_cc_argv.items) |arg| {
+                    if (mem.eql(u8, arg, "-fsyntax-only")) break true;
+                } else false,
+                .preprocessor, .version => false,
+            };
+            if (syntax_only) {
+                c_out_mode = .object;
+                compile_only = true;
+            }
+
             // precompiled header syntax: "zig cc -x c-header test.h -o test.pch"
             const emit_pch = if (file_ext) |fe| switch (fe) {
                 .h, .hpp, .hm, .hmm => c_out_mode == null,
@@ -3393,49 +3404,59 @@ fn buildOutputType(
                 zig_cc_explicitly_link_compiler_rt = false;
             }
 
+            const only_c_sources = root_src_file == null and create_module.rc_source_files.items.len == 0 and
+                manifest_file == null and linker_module_definition_file == null;
+            const compiles_several = !links and create_module.c_source_files.items.len > 1 and only_c_sources;
+            // Without a path, `-o` got /dev/null.
+            const discards_output = has_out_path and out_path == null;
+            const direct_outputs: Compilation.ClangOutputs = if (!only_c_sources or
+                create_module.c_source_files.items.len == 0)
+                .cached
+            else if (syntax_only)
+                .{ .none = out_path }
+            else if (discards_output)
+                .{ .path = if (native_os == .windows) "NUL" else "/dev/null" }
+            else if (out_path) |p|
+                .{ .path = p }
+            else
+                .separate;
+            // Clang names the files from options such as `-MD` after its output, so that cannot be in the cache.
+            const has_dependency_file = !links and disable_c_depfile and
+                create_module.c_source_files.items.len == 1 and
+                !anyObjectLinkInputs(create_module.cli_link_inputs.items);
+
             switch (c_out_mode orelse .link) {
                 .link => {
                     create_module.opts.output_mode = if (is_shared_lib) .Lib else .Exe;
-                    if (emit_bin != .no) {
-                        emit_bin = if (out_path) |p| .{ .yes = p } else .yes_a_out;
-                    }
+                    emit_bin = if (out_path) |p| .{ .yes = p } else if (discards_output) .no else .yes_a_out;
                     if (emit_llvm) {
                         fatal("-emit-llvm cannot be used when linking", .{});
                     }
                 },
                 .object => {
                     create_module.opts.output_mode = .Obj;
+                    if (emit_llvm or syntax_only or has_dependency_file or (compiles_several and !has_out_path))
+                        clang_outputs = direct_outputs;
                     if (emit_llvm) {
+                        if (compiles_several and out_path != null and !syntax_only)
+                            fatal("cannot specify -o when generating multiple output files", .{});
                         emit_bin = .no;
-                        if (out_path) |p| {
-                            emit_llvm_bc = .{ .yes = p };
-                        } else {
-                            emit_llvm_bc = .yes_default_path;
-                        }
+                        emit_llvm_bc = if (out_path) |p| .{ .yes = p } else .yes_default_path;
+                    } else if (discards_output or clang_outputs != .cached) {
+                        emit_bin = .no;
                     } else {
-                        if (out_path) |p| {
-                            emit_bin = .{ .yes = p };
-                        } else {
-                            emit_bin = .yes_default_path;
-                        }
+                        emit_bin = if (out_path) |p| .{ .yes = p } else .yes_default_path;
+                        cc_combines_objects = compiles_several;
                     }
                 },
                 .assembly => {
                     create_module.opts.output_mode = .Obj;
+                    clang_outputs = direct_outputs;
+                    if (compiles_several and out_path != null)
+                        fatal("cannot specify -o when generating multiple output files", .{});
                     emit_bin = .no;
-                    if (emit_llvm) {
-                        if (out_path) |p| {
-                            emit_llvm_ir = .{ .yes = p };
-                        } else {
-                            emit_llvm_ir = .yes_default_path;
-                        }
-                    } else {
-                        if (out_path) |p| {
-                            emit_asm = .{ .yes = p };
-                        } else {
-                            emit_asm = .yes_default_path;
-                        }
-                    }
+                    const emit: Emit = if (out_path) |p| .{ .yes = p } else .yes_default_path;
+                    if (emit_llvm) emit_llvm_ir = emit else emit_asm = emit;
                 },
                 .preprocessor => {
                     create_module.opts.output_mode = .Obj;
@@ -3443,27 +3464,25 @@ fn buildOutputType(
                     // output file, and also handles other inputs, such as stdin and objects.
                     const file_count = create_module.c_source_files.items.len;
                     create_module.skip_link_inputs = file_count > 1;
-                    const only_c_files = root_src_file == null and create_module.rc_source_files.items.len == 0 and
+                    const only_c_files = only_c_sources and
                         for (create_module.cli_link_inputs.items) |input| {
                             if (input == .path_query) break false;
                         } else for (create_module.c_source_files.items) |file| {
                             if (mem.eql(u8, file.src_path, "-")) break false;
                         } else true;
-                    for (cli_cc_argv.items) |arg| {
-                        if (mem.startsWith(u8, arg, "--output")) has_out_path = true;
-                    }
                     if (file_count == 0 or (file_count > 1 and (emit_pch or has_out_path or !only_c_files))) {
                         // For example `zig cc` and no args should print the "no input files" message.
                         return process.exit(try clangMain(arena, all_args));
                     }
+                    if (discards_output or (has_dependency_file and out_path != null)) clang_outputs = direct_outputs;
                     if (emit_pch) {
-                        emit_bin = if (out_path) |p| .{ .yes = p } else .yes_default_path;
+                        emit_bin = if (clang_outputs != .cached) .no else if (out_path) |p| .{ .yes = p } else .yes_default_path;
                         clang_preprocessor_mode = .pch;
                     } else {
                         // If the output path is "-" (stdout), then we need to emit the preprocessed output to stdout
                         // like "clang -E main.c -o -" does.
-                        if (out_path != null and !mem.eql(u8, out_path.?, "-")) {
-                            emit_bin = .{ .yes = out_path.? };
+                        if (discards_output or (out_path != null and !mem.eql(u8, out_path.?, "-"))) {
+                            emit_bin = if (discards_output or clang_outputs != .cached) .no else .{ .yes = out_path.? };
                             clang_preprocessor_mode = .yes;
                         } else {
                             emit_bin = .no;
@@ -3478,6 +3497,9 @@ fn buildOutputType(
                     // below because the -target argument has to be lowered to
                     // clang syntax in Compilation.
                     create_module.opts.output_mode = .Obj;
+                    create_module.skip_link_inputs = true;
+                    // The linker for Mach-O would create `a.o`.
+                    emit_bin = .no;
                     clang_preprocessor_mode = .version;
                     if (create_module.c_source_files.items.len == 0) {
                         try create_module.c_source_files.append(arena, .{
@@ -3487,6 +3509,11 @@ fn buildOutputType(
                         });
                     }
                 },
+            }
+            if (clang_outputs != .cached) {
+                // Clang writes the files, and those that belong to them, such as `a.d` for `-MD`.
+                disable_c_depfile = true;
+                create_module.skip_link_inputs = true;
             }
             create_module.cli_wasm_exception_handling =
                 wasmExceptionHandlingEnabled(cli_cc_argv.items);
@@ -3763,8 +3790,12 @@ fn buildOutputType(
         }
     }
 
+    if (cc_combines_objects and target.ofmt == .wasm and create_module.resolved_options.use_lld)
+        fatal("cannot specify -o when generating multiple output files", .{});
+
+    const writes_file = emit_bin != .no or emit_asm != .no or emit_llvm_ir != .no or emit_llvm_bc != .no;
     if (create_module.resolved_options.output_mode == .Obj and target.ofmt == .coff and
-        clang_preprocessor_mode != .stdout and clang_preprocessor_mode != .version)
+        writes_file and clang_outputs == .cached)
     {
         const total_obj_count = create_module.c_source_files.items.len +
             @intFromBool(root_src_file != null) +
@@ -3942,6 +3973,7 @@ fn buildOutputType(
 
         // Convert `sub_path` to be relative to current working directory.
         src.src_path = try dirs.local_cache.join(arena, &.{sub_path});
+        src.is_stdin = true;
     }
 
     if (build_options.have_llvm and emit_asm_resolved != .no) {
@@ -4074,6 +4106,7 @@ fn buildOutputType(
         .data_sections = data_sections,
         .clang_passthrough_mode = clang_passthrough_mode,
         .clang_preprocessor_mode = clang_preprocessor_mode,
+        .clang_outputs = clang_outputs,
         .version = optional_version,
         .compatibility_version = compatibility_version,
         .libc_installation = if (create_module.libc_installation) |*lci| lci else null,
@@ -4415,7 +4448,7 @@ const CreateModule = struct {
     cli_has_libcpp_headers: bool,
     /// What zig cc got with `-fuse-ld=` or `--ld-path=`, if this links anything.
     cli_linker: ?CcLinker,
-    /// Set if several C files are only preprocessed, so that libraries do not have to exist.
+    /// Set if several C files are not linked, so that libraries do not have to exist.
     skip_link_inputs: bool,
     sysroot: ?[]const u8,
     lib_dir_args: std.ArrayList([]const u8),

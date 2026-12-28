@@ -33,6 +33,14 @@ const known_options = [_]KnownOpt{
         .ident = "o",
     },
     .{
+        .name = "output",
+        .ident = "o",
+    },
+    .{
+        .name = "output=",
+        .ident = "o",
+    },
+    .{
         .name = "c",
         .ident = "c",
     },

@@ -503,6 +503,7 @@
 .{
     .name = "output",
     .syntax = .separate,
+    .ze = .o,
     .pd1 = false,
     .pd2 = true,
 },
@@ -4628,6 +4629,7 @@
 .{
     .name = "output=",
     .syntax = .joined,
+    .ze = .o,
     .pd1 = false,
     .pd2 = true,
 },

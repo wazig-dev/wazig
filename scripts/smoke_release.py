@@ -422,6 +422,49 @@ class Smoke:
             )
             self.run_wasm(wasmtime, target, "translate.wasm", "size=8 align=16 value=34567812")
 
+    def cc_cache(self) -> None:
+        """The cache must not reuse an object if the language, or a file with options, changed."""
+        folder = self.work / "cache"
+        folder.mkdir()
+        (folder / "language.c").write_text(
+            '#ifdef __cplusplus\nextern "C" int is_cxx;\nint is_cxx;\n#else\nint is_c;\n#endif\n', encoding="utf-8"
+        )
+        for language, symbol in (("c", b"is_c\0"), ("c++", b"is_cxx\0"), ("c", b"is_c\0")):
+            self.run([*self.compiler, "cc", "-x", language, "-c", "language.c", "-o", "language.o"], cwd=folder)
+            if symbol not in (folder / "language.o").read_bytes():
+                raise RuntimeError(f"-x {language} reused the object of another language")
+
+        (folder / "name.c").write_text("int NAME;\n#ifdef OTHER\nint OTHER;\n#endif\n", encoding="utf-8")
+        (folder / "outer.rsp").write_text("@inner.rsp\n", encoding="utf-8")
+        # Names in a configuration file are relative to its folder. The comment has no newline.
+        (folder / "config").mkdir()
+        (folder / "outer.cfg").write_text("@config/middle.cfg\n# end", encoding="utf-8")
+        (folder / "config" / "middle.cfg").write_text("@inner.cfg @<CFGDIR>other.cfg\n", encoding="utf-8")
+        target = ["-target", "x86_64-linux-musl"]
+        with_response = ["build-obj", *target, "-cflags", "@outer.rsp", "--", "name.c", "-femit-bin=name.o"]
+        with_config = ["cc", *target, "--config=./outer.cfg", "-c", "name.c", "-o", "name.o"]
+        options = (
+            ("inner.rsp", "NAME", with_response),
+            ("config/inner.cfg", "NAME", with_config),
+            ("config/other.cfg", "OTHER", with_config),
+        )
+        for path, macro, _ in options:
+            (folder / path).write_text(f"-D{macro}=before\n", encoding="utf-8")
+        for path, macro, command in options:
+            self.run([*self.compiler, *command], cwd=folder)
+            (folder / path).write_text(f"-D{macro}=after_{macro}\n", encoding="utf-8")
+            self.run([*self.compiler, *command], cwd=folder)
+            if f"after_{macro}".encode() not in (folder / "name.o").read_bytes():
+                raise RuntimeError(f"{command} reused the object from before {path} changed")
+
+        # `run` also reuses the program.
+        (folder / "main.c").write_text(
+            '#include <stdio.h>\nint main(void) { printf("value=%s\\n", VALUE); }\n', encoding="utf-8"
+        )
+        for value in ("first", "second"):
+            (folder / "inner.rsp").write_text(f"'-DVALUE=\"{value}\"'\n", encoding="utf-8")
+            command = [*self.compiler, "run", "-lc", "-cflags", "@outer.rsp", "--", "main.c"]
+            self.expect(self.run(command, cwd=folder), f"value={value}")
     def cc_wasi_target_names(self) -> None:
         (self.work / "target.c").write_text("int value;\n", encoding="utf-8")
         (self.work / "target.cpp").write_text("int value;\n", encoding="utf-8")
@@ -652,6 +695,133 @@ class Smoke:
                     self.run_failing([*command, "-E", "first.cpp", "second.cpp", "-o", path]),
                     "cannot specify -o when generating multiple output files",
                 )
+
+    def cc_compile_several_files(self) -> None:
+        """-c and -S write one output file for each input file."""
+        folder = self.work / "several"
+        folder.mkdir()
+        (folder / "one.c").write_text("#include <stdlib.h>\nint symbol_one(void) { return 1; }\n", encoding="utf-8")
+        (folder / "two.cpp").write_text('extern "C" int symbol_two() { return 2; }\n', encoding="utf-8")
+        (folder / "broken.c").write_text("#error broken\n", encoding="utf-8")
+        (folder / "asm.S").write_text("symbol_asm = 1\n", encoding="utf-8")
+
+        (folder / "one.h").write_text("int symbol_header(void);\n", encoding="utf-8")
+        sources = {path.name for path in folder.iterdir()}
+
+        def outputs(options: list[str], status: str = "") -> dict[str, bytes]:
+            for path in folder.iterdir():
+                if path.name not in sources:
+                    path.unlink()
+            command = [*self.compiler, "cc", *options]
+            if status:
+                result = subprocess.run(command, cwd=folder, env=self.env, capture_output=True, text=True)
+                if result.returncode == 0:
+                    raise RuntimeError(f"Expected {command} to fail")
+                self.expect(result.stderr, status)
+            else:
+                self.run(command, cwd=folder)
+            names = {path.name for path in folder.iterdir()} - sources
+            return {name: (folder / name).read_bytes() for name in sorted(names)}
+
+        for target, ext in (
+            ("wasm32-wasip2", "o"),
+            ("x86_64-linux-musl", "o"),
+            ("aarch64-macos", "o"),
+            ("x86_64-windows-gnu", "obj"),
+        ):
+            command = [f"--target={target}", "one.c", "two.cpp"]
+            for options, extensions in (
+                (["-c"], [ext]),
+                (["-c", "-MD", "-lmissing"], ["d", ext]),
+                (["-S"], ["s"]),
+                (["-S", "-emit-llvm"], ["ll"]),
+                (["-c", "-emit-llvm"], ["bc"]),
+            ):
+                files = outputs([*command, *options])
+                if list(files) != [f"{name}.{extension}" for name in ("one", "two") for extension in extensions]:
+                    raise RuntimeError(f"Unexpected outputs of {options} for {target}: {list(files)}")
+                for name in ("one", "two"):
+                    symbols = files[f"{name}.{extensions[-1]}"]
+                    other = "two" if name == "one" else "one"
+                    if f"symbol_{name}".encode() not in symbols or f"symbol_{other}".encode() in symbols:
+                        raise RuntimeError(f"Wrong content of {name}.{extensions[-1]} with {options} for {target}")
+            files = outputs([f"--target={target}", "-c", "one.c", "broken.c", "two.cpp"], "error: broken")
+            if list(files) != [f"one.{ext}", f"two.{ext}"]:
+                raise RuntimeError(f"A broken file must not stop the others for {target}")
+            outputs([*command, "-S", "-o", "both.s"], "cannot specify -o when generating multiple output files")
+            for options in (["-c", "two.cpp"], ["-S", "two.cpp"], ["-S"], ["-E"]):
+                if outputs([f"--target={target}", "one.c", *options, "-o", "/dev/null"]):
+                    raise RuntimeError(f"{options} with /dev/null must not write a file")
+            if self.run([*self.compiler, "cc", f"--target={target}", "-E", "one.c", "-o", "/dev/null"], cwd=folder):
+                raise RuntimeError("-E with /dev/null must not print anything")
+        # wasm-ld cannot combine objects. The linkers for ELF and Mach-O can.
+        outputs(["--target=wasm32-wasip2", "one.c", "two.cpp", "-c", "-o", "both.o"], "cannot specify -o")
+        both = outputs(["--target=x86_64-linux-musl", "one.c", "two.cpp", "-c", "-o", "both.o"])["both.o"]
+        if b"symbol_one" not in both or b"symbol_two" not in both:
+            raise RuntimeError("both.o does not contain both objects")
+        # `asm.s` can be the same file as `asm.S`.
+        for files in (["asm.S"], ["one.c", "asm.S"]):
+            self.expect(self.run([*self.compiler, "cc", "-S", *files], cwd=folder), "symbol_asm")
+            if (folder / "asm.S").read_text(encoding="utf-8") != "symbol_asm = 1\n":
+                raise RuntimeError("asm.S was overwritten")
+        # Clang only preprocesses assembly for -S, and -emit-llvm has no effect on it.
+        (folder / "asm.S").write_text('.error "symbol_asm"\n', encoding="utf-8")
+        outputs(["-S", "asm.S", "-o", "/dev/null"])
+        (folder / "asm.S").write_text("symbol_asm = 1\n", encoding="utf-8")
+        files = outputs(["--target=x86_64-linux-musl", "-c", "-emit-llvm", "one.c", "asm.S"])
+        if list(files) != ["asm.o", "one.bc"]:
+            raise RuntimeError(f"Unexpected outputs for assembly: {list(files)}")
+        if outputs(["-S", "one.c", "--output=named.s", "-o", "/dev/null"]):
+            raise RuntimeError("The last -o must win")
+        link = ["--target=x86_64-linux-musl", "-nostdlib", "-shared", "one.c"]
+        if list(outputs([*link, "--output=/dev/null", "-o", "named.so"])) != ["named.so"]:
+            raise RuntimeError("The last -o must win when linking")
+        self.expect(self.run([*self.compiler, "cc", "-S", "one.c", "-o", "-"], cwd=folder), "symbol_one")
+        if (folder / "-").exists():
+            raise RuntimeError("`-o -` must not write a file")
+        subprocess.run(
+            [*self.compiler, "cc", "--target=x86_64-linux-musl", "-c", "one.c", "-xc", "-"],
+            cwd=folder,
+            env=self.env,
+            input=b"int symbol_stdin;\n",
+            check=True,
+        )
+        if b"symbol_stdin" not in (folder / "-.o").read_bytes():
+            raise RuntimeError("-.o does not have the symbol from stdin")
+        # The precompiled header must not replace the object.
+        files = outputs(["--target=wasm32-wasip2", "-c", "one.c", "one.h"])
+        if b"symbol_one" not in files["one.o"] or len(files) != 2:
+            raise RuntimeError(f"Unexpected outputs for a header: {list(files)}")
+        (folder / "a.o").write_text("keep", encoding="utf-8")
+        self.run([*self.compiler, "cc", "--target=aarch64-macos", "--version"], cwd=folder)
+        if (folder / "a.o").read_text(encoding="utf-8") != "keep":
+            raise RuntimeError("--version overwrote a.o")
+        # On Linux and macOS, -S wrote nothing. On Windows, the dependency files were in the cache.
+        for options, expected in (
+            (["-c", "-o", "named.o"], ["named.d", "named.o"]),
+            (["-S", "--output=named.s"], ["named.d", "named.s"]),
+            (["-c", "-MF", "other.d", "-o", "named.o"], ["named.o", "other.d"]),
+            (["-E", "-o", "named.i"], ["named.d", "named.i"]),
+        ):
+            files = outputs(["-MD", "one.c", *options])
+            if list(files) != expected or b"one.c" not in next(files[name] for name in expected if ".d" in name):
+                raise RuntimeError(f"Unexpected outputs of -MD with {options}: {list(files)}")
+        for options in ([], ["-c"], ["-S"], ["-o", "named.o"]):
+            if outputs(["-fsyntax-only", "one.c", "two.cpp", *options]):
+                raise RuntimeError(f"-fsyntax-only wrote a file with {options}")
+        outputs(["-fsyntax-only", "one.c", "broken.c"], "error: broken")
+        if list(outputs(["-fsyntax-only", "-MD", "one.c", "-o", "named.o"])) != ["named.d"]:
+            raise RuntimeError("-fsyntax-only with -MD must write only the dependency file")
+        cache = self.work / "several cache"
+        for files in (["one.c"], ["one.c", "two.cpp"]):
+            subprocess.run(
+                [*self.compiler, "cc", "-c", "-MD", *files],
+                cwd=folder,
+                env={**self.env, "ZIG_LOCAL_CACHE_DIR": str(cache)},
+                check=True,
+            )
+        if left := list((cache / "tmp").iterdir()):
+            raise RuntimeError(f"Temporary folders are left: {left}")
 
     def wasi_sdk_cmake(self, layout: Path) -> None:
         """CMake stops at a check that has to run a program, unless the toolchain file has its exit code."""
@@ -1197,9 +1367,11 @@ def main(argv: list[str] | None = None) -> None:
             smoke.linux_executable()
         if args.flavor == "wazig":
             smoke.mixed_languages(wasmtime)
+            smoke.cc_cache()
             smoke.cc_wasi_target_names()
             smoke.cc_headers(wasmtime)
             smoke.cc_preprocess_several_files()
+            smoke.cc_compile_several_files()
             smoke.linker_library_state(wasmtime)
             smoke.wasi_sdk_layout(wasmtime)
             smoke.wasip3_tls(wasmtime)

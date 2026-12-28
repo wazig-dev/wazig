@@ -162,7 +162,8 @@ misc_failures: std.array_hash_map.Auto(MiscTask, MiscError) = .empty,
 /// This is `true` for `zig cc`, `zig c++`, and `zig translate-c`.
 clang_passthrough_mode: bool,
 clang_preprocessor_mode: ClangPreprocessorMode,
-/// The first failure of Clang in the preprocessor mode `stdout`, or 0.
+clang_outputs: ClangOutputs,
+/// The first failure of Clang for one of several files, or 0.
 clang_exit_code: u8 = 0,
 /// Whether to print clang argvs to stdout.
 verbose_cc: bool,
@@ -837,6 +838,8 @@ pub const CSourceFile = struct {
     /// This field is non-null if and only if the language was explicitly set
     /// with "-x lang".
     ext: ?FileExt = null,
+    /// Whether `src_path` is a copy of stdin.
+    is_stdin: bool = false,
 };
 
 /// For passing to resinator.
@@ -1332,8 +1335,50 @@ pub const cache_helpers = struct {
         }
     }
 
+    /// Adds the response files and configuration files in options for Clang, and the files that they
+    /// include. Clang does not add them to its list of dependencies.
+    pub fn addClangOptionFiles(man: *Cache.Manifest, arena: Allocator, argv: []const []const u8) Allocator.Error!void {
+        return addClangOptionFilesInner(man, arena, argv, null);
+    }
+
+    fn addClangOptionFilesInner(
+        man: *Cache.Manifest,
+        arena: Allocator,
+        argv: []const []const u8,
+        /// The folder of the configuration file that contains `argv`. Names in it are relative to it.
+        config_dir: ?[]const u8,
+    ) Allocator.Error!void {
+        const io = man.cache.io;
+        for (argv, 0..) |raw_arg, i| {
+            // This is the folder that names are relative to anyway. Clang adds a missing slash.
+            const arg = if (config_dir != null) try mem.replaceOwned(u8, arena, raw_arg, "<CFGDIR>", "./") else raw_arg;
+            const response_name = mem.cutPrefix(u8, arg, "@");
+            const name = response_name orelse mem.cutPrefix(u8, arg, "--config=") orelse
+                if (mem.eql(u8, arg, "--config") and i + 1 < argv.len) argv[i + 1] else continue;
+            const path = try fs.path.resolve(arena, &.{ config_dir orelse man.cache.cwd, name });
+            // Without such a file, `@name` is a normal argument, and `--config` is an error in Clang.
+            // Clang has to be the only one that reads a pipe, such as from `@<(command)`.
+            const stat = Io.Dir.cwd().statFile(io, path, .{}) catch continue;
+            if (stat.kind != .file) continue;
+            const input_count = man.input_paths.items.len;
+            _ = try man.addInputPath(.initCwd(path), .{});
+            // Files can include each other, which Clang reports.
+            if (man.input_paths.items.len == input_count) continue;
+
+            const contents = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(16 * 1024 * 1024)) catch |err| switch (err) {
+                error.OutOfMemory => |e| return e,
+                else => continue,
+            };
+            var file_args_it: CxxResponseFile = try .initTakeOwnership(arena, contents);
+            var file_args: std.ArrayList([]const u8) = .empty;
+            while (file_args_it.next()) |file_arg| try file_args.append(arena, file_arg);
+            const in_config = config_dir != null or response_name == null;
+            try addClangOptionFilesInner(man, arena, file_args.items, if (in_config) fs.path.dirname(path) else null);
+        }
+    }
     pub fn hashCSource(man: *Cache.Manifest, c_source: CSourceFile) Allocator.Error!void {
         _ = try man.addInputPath(.initCwd(c_source.src_path), .{});
+        man.hash.addOptional(c_source.ext);
         // Hash the extra flags, with special care to call addFile for file parameters.
         // TODO this logic can likely be improved by utilizing clang_options_data.zig.
         const file_args = [_][]const u8{"-include"};
@@ -1361,6 +1406,19 @@ pub const ClangPreprocessorMode = enum {
     pch,
     /// `--version`
     version,
+};
+
+/// Where Clang writes its output for `zig cc` commands that don't link.
+pub const ClangOutputs = union(enum) {
+    /// To the cache, or to the only output file.
+    cached,
+    /// To one file for each C file, such as for `zig cc -c a.c b.c`.
+    separate,
+    /// To this path, such as `-` for stdout.
+    path: []const u8,
+    /// There is no output, because of `-fsyntax-only`. This is only for the name of other files, such
+    /// as those from `-MD`.
+    none: ?[]const u8,
 };
 
 pub const SystemLib = link.SystemLib;
@@ -1601,6 +1659,7 @@ pub const CreateOptions = struct {
     libc_installation: ?*const LibCInstallation = null,
     native_system_include_paths: []const []const u8 = &.{},
     clang_preprocessor_mode: ClangPreprocessorMode = .no,
+    clang_outputs: ClangOutputs = .cached,
     reference_trace: ?u32 = null,
     test_filters: []const []const u8 = &.{},
     test_runner_path: ?[]const u8 = null,
@@ -2159,6 +2218,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .mingw_unicode_entry_point = options.mingw_unicode_entry_point,
             .clang_passthrough_mode = options.clang_passthrough_mode,
             .clang_preprocessor_mode = options.clang_preprocessor_mode,
+            .clang_outputs = options.clang_outputs,
             .verbose_cc = options.verbose_cc,
             .verbose_air = options.verbose_air,
             .verbose_intern_pool = options.verbose_intern_pool,
@@ -2753,6 +2813,18 @@ pub fn hotCodeSwap(
     try lf.makeWritable();
     try comp.update(prog_node);
     try lf.makeExecutable();
+}
+
+/// For the end of a process that skips `cleanupAfterUpdate`, because only Clang writes files.
+fn deleteUnusedTmpDirectory(comp: *Compilation) void {
+    const none = switch (comp.cache_use) {
+        .none => |none| none,
+        .incremental, .whole => return,
+    };
+    const tmp_dir = none.tmp_artifact_directory orelse return;
+    none.tmp_artifact_directory = null;
+    tmp_dir.handle.close(comp.io);
+    Io.Dir.cwd().deleteDir(comp.io, tmp_dir.path.?) catch {};
 }
 
 fn cleanupAfterUpdate(comp: *Compilation, tmp_dir_rand_int: u64, tmp_dir_needs_delete: bool) void {
@@ -3508,10 +3580,10 @@ fn replaceExistingCacheDirFiles(
 /// to remind the programmer to update multiple related pieces of code that
 /// are in different locations. Bump this number when adding or deleting
 /// anything from the link cache manifest.
-pub const link_hash_implementation_version = 14;
+pub const link_hash_implementation_version = 15;
 
 fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifest) !void {
-    comptime assert(link_hash_implementation_version == 14);
+    comptime assert(link_hash_implementation_version == 15);
 
     if (comp.zcu) |zcu| {
         // No need to hash the actual file contents here because it is
@@ -3533,10 +3605,18 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
 
     try link.hashInputs(man, comp.link_inputs);
 
+    var arena_allocator: std.heap.ArenaAllocator = .init(comp.gpa);
+    defer arena_allocator.deinit();
+    const arena = arena_allocator.allocator();
+    try cache_helpers.addClangOptionFiles(man, arena, comp.global_cc_argv);
+
     for (comp.c_objects.items) |c_object| {
         _ = try man.addInputPath(.initCwd(c_object.src.src_path), .{});
         man.hash.addOptional(c_object.src.ext);
         man.hash.addListOfBytes(c_object.src.extra_flags);
+        _ = arena_allocator.reset(.retain_capacity);
+        try cache_helpers.addClangOptionFiles(man, arena, c_object.src.owner.cc_argv);
+        try cache_helpers.addClangOptionFiles(man, arena, c_object.src.extra_flags);
     }
 
     for (comp.win32_resources.items) |win32_resource| {
@@ -4793,7 +4873,9 @@ fn dispatchPrelinkWork(comp: *Compilation, main_progress_node: std.Progress.Node
     }
 
     while (comp.c_object_work_queue.popFront()) |c_object| {
-        if (comp.clang_preprocessor_mode == .stdout or comp.clang_preprocessor_mode == .version) {
+        if (comp.clang_outputs != .cached or
+            comp.clang_preprocessor_mode == .stdout or comp.clang_preprocessor_mode == .version)
+        {
             // The output has to be in the order of the files. The last one ends the process, or the
             // first one for `--version`.
             workerUpdateCObject(comp, c_object, main_progress_node) catch |err| switch (err) {
@@ -5693,6 +5775,10 @@ fn updateCObject(
     defer arena_allocator.deinit();
     const arena = arena_allocator.allocator();
 
+    for ([_][]const []const u8{
+        comp.global_cc_argv, c_object.src.owner.cc_argv, c_object.src.extra_flags,
+    }) |argv| try cache_helpers.addClangOptionFiles(&man, arena, argv);
+
     const c_source_basename = fs.path.basename(c_object.src.src_path);
 
     const child_progress_node = c_obj_prog_node.start(c_source_basename, 0);
@@ -5705,6 +5791,8 @@ fn updateCObject(
         comp.config.output_mode == .Obj and !link.anyObjectInputs(comp.link_inputs);
     const o_basename_noext = if (direct_o)
         comp.root_name
+    else if (c_object.src.is_stdin)
+        "-"
     else
         c_source_basename[0 .. c_source_basename.len - fs.path.extension(c_source_basename).len];
 
@@ -5761,36 +5849,52 @@ fn updateCObject(
         try argv.append(c_object.src.src_path);
 
         // When all these flags are true, it means that the entire purpose of
-        // this compilation is to perform a single zig cc operation. This means
-        // that we could "tail call" clang by doing an execve, and any use of
+        // this compilation is to perform zig cc operations that are not linking.
+        // This means that Clang can write the output, and any use of
         // the caching system would actually be problematic since the user is
         // presumably doing their own caching by using dep file flags.
-        if (std.process.can_replace and direct_o and
-            comp.disable_c_depfile and comp.clang_passthrough_mode)
+        if (std.process.can_spawn and comp.disable_c_depfile and comp.clang_passthrough_mode and
+            (comp.clang_outputs != .cached or comp.clang_preprocessor_mode == .stdout or
+                (std.process.can_replace and direct_o)))
         {
             try comp.addCCArgs(arena, &argv, ext, null, c_object.src.owner, c_object.src.extra_flags);
             try argv.appendSlice(c_object.src.extra_flags);
             try argv.appendSlice(c_object.src.cache_exempt_flags);
 
-            const out_obj_path = if (comp.bin_file) |lf|
-                try lf.emit.root_dir.join(arena, &.{lf.emit.sub_path})
-            else
-                "/dev/null";
+            const asm_output = comp.emit_asm != null or comp.emit_llvm_ir != null;
+            const out_path: ?[]const u8 = switch (comp.clang_outputs) {
+                .cached => if (comp.bin_file) |lf|
+                    try lf.emit.root_dir.join(arena, &.{lf.emit.sub_path})
+                else
+                    "/dev/null",
+                .path => |path| path,
+                .separate => switch (ext) {
+                    // Clang writes a precompiled header, such as `a.h.gch`. It must not replace `a.o`.
+                    .h, .hpp, .hm, .hmm => null,
+                    // For `-S`, Clang ignores `a.s`, and writes the result of `a.S` to stdout. The output
+                    // must not be `a.s`, which can be the same file as `a.S`. Otherwise, it is always an
+                    // object, also with `-emit-llvm`.
+                    .assembly, .assembly_with_cpp => if (asm_output)
+                        null
+                    else
+                        try std.fmt.allocPrint(arena, "{s}{s}", .{ o_basename_noext, o_ext }),
+                    else => o_basename,
+                },
+                .none => |path| path,
+            };
 
             try argv.ensureUnusedCapacity(6);
             switch (comp.clang_preprocessor_mode) {
-                .no => argv.appendSliceAssumeCapacity(&.{ "-c", "-o", out_obj_path }),
-                .yes => argv.appendSliceAssumeCapacity(&.{ "-E", "-o", out_obj_path }),
-                .pch => argv.appendSliceAssumeCapacity(&.{ "-Xclang", "-emit-pch", "-o", out_obj_path }),
-                .stdout => argv.appendAssumeCapacity("-E"),
+                .no => if (comp.clang_outputs != .none) argv.appendAssumeCapacity(if (asm_output) "-S" else "-c"),
+                .yes, .stdout => argv.appendAssumeCapacity("-E"),
+                .pch => argv.appendSliceAssumeCapacity(&.{ "-Xclang", "-emit-pch" }),
                 .version => argv.appendAssumeCapacity("--version"),
             }
-
-            if (comp.emit_asm != null) {
-                argv.appendAssumeCapacity("-S");
-            } else if (comp.emit_llvm_ir != null) {
-                argv.appendSliceAssumeCapacity(&[_][]const u8{ "-emit-llvm", "-S" });
-            } else if (comp.emit_llvm_bc != null) {
+            switch (comp.clang_preprocessor_mode) {
+                .no, .yes, .pch => if (out_path) |path| argv.appendSliceAssumeCapacity(&.{ "-o", path }),
+                .stdout, .version => {},
+            }
+            if (comp.emit_asm == null and (comp.emit_llvm_ir != null or comp.emit_llvm_bc != null)) {
                 argv.appendAssumeCapacity("-emit-llvm");
             }
 
@@ -5798,8 +5902,33 @@ fn updateCObject(
                 try dumpArgv(io, argv.items);
             }
 
-            const err = std.process.replace(io, .{ .argv = argv.items });
-            fatal("unable to replace process with clang: {t}", .{err});
+            if (std.process.can_replace and comp.c_source_files.len == 1) {
+                comp.deleteUnusedTmpDirectory();
+                const err = std.process.replace(io, .{ .argv = argv.items });
+                fatal("unable to replace process with clang: {t}", .{err});
+            }
+
+            var diags: EvalZigLlvmProcessDiagnostics = undefined;
+            const result = comp.evalZigLlvmProcess(arena, &diags, argv.items) catch |err| switch (err) {
+                else => |e| return e,
+                error.EvalZigLlvmFail => return comp.failCObj(
+                    c_object,
+                    "failed to evaluate zig clang '{s}': {f}",
+                    .{ argv.items[0], diags },
+                ),
+            };
+            switch (result.term) {
+                // Like Clang, go on with the other files after a failure.
+                .exited => |code| if (comp.clang_exit_code == 0) {
+                    comp.clang_exit_code = code;
+                },
+                else => std.process.abort(),
+            }
+            if (comp.c_object_work_queue.len == 0 and comp.failed_c_objects.count() == 0) {
+                comp.deleteUnusedTmpDirectory();
+                std.process.exit(comp.clang_exit_code);
+            }
+            return;
         }
 
         // We can't know the digest until we do the C compiler invocation,
@@ -5875,12 +6004,6 @@ fn updateCObject(
             if (comp.clang_passthrough_mode) {
                 switch (result.term) {
                     .exited => |code| {
-                        if (comp.clang_preprocessor_mode == .stdout) {
-                            // Like Clang, go on with the other files after a failure.
-                            if (comp.clang_exit_code == 0) comp.clang_exit_code = code;
-                            if (comp.c_object_work_queue.len != 0) return;
-                            std.process.exit(comp.clang_exit_code);
-                        }
                         if (code != 0 or comp.clang_preprocessor_mode == .version) {
                             std.process.exit(code);
                         }
