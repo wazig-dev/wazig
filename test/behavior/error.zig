@@ -1338,3 +1338,24 @@ test "error union and optional with zero-sized struct result location" {
     try expect(S.initOpt(false) != null);
     try expect(S.initOpt(true) == null);
 }
+
+test "assign to a global error union whose payload needs less alignment than the error" {
+    const S = struct {
+        const Payload = struct { a: u8, b: u8 };
+        var global_struct: error{Unexpected}!Payload = error.Unexpected;
+        var global_array: error{Unexpected}![3]u8 = error.Unexpected;
+        var global_aligned: error{Unexpected}!extern struct { bytes: [32]u8 } align(32) = error.Unexpected;
+        noinline fn set(bytes: *const [32]u8) void {
+            global_struct = .{ .a = 1, .b = 2 };
+            global_array = .{ 3, 4, 5 };
+            global_aligned = .{ .bytes = bytes.* };
+        }
+    };
+    var bytes: [32]u8 = undefined;
+    for (&bytes, 0..) |*byte, i| byte.* = @intCast(i);
+    S.set(&bytes);
+    const payload = try S.global_struct;
+    try expect(payload.a == 1 and payload.b == 2);
+    try expect(std.mem.eql(u8, &try S.global_array, &.{ 3, 4, 5 }));
+    try expect(std.mem.eql(u8, &(try S.global_aligned).bytes, &bytes));
+}

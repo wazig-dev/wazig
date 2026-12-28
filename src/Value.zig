@@ -14,6 +14,7 @@ const Zcu = @import("Zcu.zig");
 const Sema = @import("Sema.zig");
 const InternPool = @import("InternPool.zig");
 const print_value = @import("print_value.zig");
+const codegen = @import("codegen.zig");
 const Value = @This();
 
 ip_index: InternPool.Index,
@@ -1728,7 +1729,12 @@ pub fn ptrEuPayload(parent_ptr: Value, pt: Zcu.PerThread) !Value {
         var new = parent_ptr_ty.ptrInfo(zcu);
         // We can correctly preserve alignment `.none`, since an error union has a
         // natural alignment greater than or equal to that of its payload type.
-        new.child = eu_ty.errorUnionPayload(zcu).toIntern();
+        const payload_ty = eu_ty.errorUnionPayload(zcu);
+        new.child = payload_ty.toIntern();
+        if (new.flags.alignment != .none) {
+            const payload_offset = codegen.errUnionPayloadOffset(payload_ty, zcu);
+            new.flags.alignment = new.flags.alignment.offset(payload_offset);
+        }
         break :info new;
     });
 
