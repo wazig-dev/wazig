@@ -125,13 +125,9 @@ jobs:
             -Dversion-string="$VERSION" \
             -Dtest-target-filter=wasm32-wasi-none-incremental-selfhosted \
             -fwasmtime
-          # Some of the others fail: https://github.com/wazig-dev/wazig/issues/167
           ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/stage3/bin/zig" build test-incremental \
             -Dversion-string="$VERSION" \
             -Dtest-target-filter=wasm32-wasi-none-incremental-llvm \
-            -Dtest-filter=wasm_ \
-            -Dtest-filter=inline_fn \
-            -Dtest-filter=change_exports \
             -fwasmtime
 
       - name: Run the behavior tests with the LLVM backend

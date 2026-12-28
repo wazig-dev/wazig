@@ -3,6 +3,7 @@
 #skip x86_64-linux-none-incremental-selfhosted-new-nopic
 #skip x86_64-windows-none-incremental-selfhosted-old-pic
 #skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+#skip wasm32-wasi-none-incremental-llvm-old-nopic
 
 #exe {
 --gc-sections
