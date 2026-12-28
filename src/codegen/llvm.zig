@@ -126,10 +126,7 @@ pub const Object = struct {
     /// Maps a `Nav` to the corresponding LLVM global.
     nav_map: std.AutoHashMapUnmanaged(InternPool.Nav.Index, Builder.Global.Index),
     /// Same as `nav_map` but for UAVs (which are always global constants).
-    uav_map: std.AutoHashMapUnmanaged(struct {
-        val: InternPool.Index,
-        @"addrspace": std.lang.AddressSpace,
-    }, struct {
+    uav_map: std.AutoHashMapUnmanaged(UavKey, struct {
         variable: Builder.Variable.Index,
         /// The last `Zcu.generation` which used this UAV.
         generation: u32,
@@ -158,6 +155,48 @@ pub const Object = struct {
 
     /// Values for `@llvm.used`.
     used: std.ArrayList(Builder.Constant),
+
+    /// What `updateExports` and `emit` changed in `builder`, in order. This is only for the output of
+    /// the last update, so `undoTemporaryChanges` undoes it before anything else is changed.
+    export_changes: std.ArrayList(TemporaryChange),
+    emit_changes: std.ArrayList(TemporaryChange),
+
+    /// The strong extern `Nav`s and libc functions which something used when it was lowered. This
+    /// includes the ones that are used through a UAV. Only for incremental builds.
+    strong_uses: std.AutoHashMapUnmanaged(User, std.ArrayList(Builder.Global.Index)),
+    /// What is being lowered.
+    user: User,
+    /// Every weak extern `Nav`. Only for incremental builds.
+    weak_externs: std.ArrayList(Builder.Global.Index),
+
+    const User = union(enum) {
+        none,
+        /// The exports of the last update.
+        exports,
+        unit: InternPool.AnalUnit,
+        uav: UavKey,
+    };
+
+    const UavKey = struct {
+        val: InternPool.Index,
+        @"addrspace": std.lang.AddressSpace,
+    };
+
+    const TemporaryChange = union(enum) {
+        /// This alias was added.
+        alias: Builder.Alias.Index,
+        /// This global was changed. If it is a declaration, it can be an alias now.
+        global: struct {
+            index: Builder.Global.Index,
+            old: Builder.Global,
+            old_name: Builder.StrtabString,
+        },
+        /// The section of this variable or function was changed.
+        section: struct {
+            global: Builder.Global.Index,
+            old: Builder.String,
+        },
+    };
 
     pub const Ptr = if (@import("../dev.zig").env.supports(.llvm_backend)) *Object else noreturn;
 
@@ -258,6 +297,11 @@ pub const Object = struct {
             .error_name_table = .none,
             .errors_len_variable = .none,
             .used = .empty,
+            .export_changes = .empty,
+            .emit_changes = .empty,
+            .strong_uses = .empty,
+            .user = .none,
+            .weak_externs = .empty,
         };
         return obj;
     }
@@ -276,6 +320,14 @@ pub const Object = struct {
         o.enum_tag_name_map.deinit(gpa);
         o.named_enum_map.deinit(gpa);
         o.type_map.deinit(gpa);
+        o.export_changes.deinit(gpa);
+        o.emit_changes.deinit(gpa);
+        {
+            var it = o.strong_uses.valueIterator();
+            while (it.next()) |uses| uses.deinit(gpa);
+            o.strong_uses.deinit(gpa);
+        }
+        o.weak_externs.deinit(gpa);
         o.builder.deinit();
         o.* = undefined;
     }
@@ -357,6 +409,11 @@ pub const Object = struct {
         const io = comp.io;
         const diags = &comp.link_diags;
 
+        if (comp.config.incremental) {
+            try o.undoChanges(&o.emit_changes);
+            try o.updateUnused();
+            try o.updateWeakExterns();
+        }
         {
             if (o.errors_len_variable != .none) {
                 const errors_len = zcu.intern_pool.global_error_set.getNamesFromMainThread().len;
@@ -654,6 +711,10 @@ pub const Object = struct {
             // LLVM's RISC-V backend for some reason enables the machine outliner by default even
             // though it's clearly not ready and produces multiple miscompilations in our std tests.
             .allow_machine_outliner = !comp.root_mod.resolved_target.result.cpu.arch.isRISCV(),
+            // What an earlier update used is still in the module, because it can be used again without
+            // being lowered again. It can need symbols which do not exist any more. If LLVM optimizes,
+            // it removes that anyway.
+            .remove_unused = comp.config.incremental and options.is_debug,
             .asm_filename = null,
             .bin_filename = if (options.bin_path) |x| x.ptr else null,
             .llvm_ir_filename = if (options.post_ir_path) |x| x.ptr else null,
@@ -719,6 +780,106 @@ pub const Object = struct {
         }
     }
 
+    /// What earlier updates used is still in the module, because it can be used again without being
+    /// lowered again. Some of that needs a change before LLVM can remove it from the output.
+    fn updateUnused(o: *Object) Allocator.Error!void {
+        const ip = &o.zcu.intern_pool;
+        var it = o.nav_map.iterator();
+        while (it.next()) |entry| {
+            const llvm_global = entry.value_ptr.*;
+            try o.emit_changes.ensureUnusedCapacity(o.gpa, 1);
+            switch (llvm_global.ptrConst(&o.builder).kind) {
+                .alias => |alias| if (alias == .none) {
+                    // An earlier update failed after it lowered a reference to this `Nav`, but before it
+                    // lowered the `Nav` itself, and nothing lowered it since then. The placeholder is not
+                    // valid in the output, and what has the reference is still there.
+                    const change: TemporaryChange = .{ .global = .{
+                        .index = llvm_global,
+                        .old = llvm_global.ptrConst(&o.builder).*,
+                        .old_name = llvm_global.name(&o.builder),
+                    } };
+                    _ = try llvm_global.toNewVariable(&o.builder);
+                    o.emit_changes.appendAssumeCapacity(change);
+                    llvm_global.ptr(&o.builder).type = .i8;
+                },
+                .variable, .function => {
+                    // LLVM keeps everything that has a section.
+                    const section_ptr = o.sectionPtr(llvm_global);
+                    if (section_ptr.* == .none) continue;
+                    const nav_id = entry.key_ptr.*;
+                    const value = ip.getNav(nav_id).resolved.?.value;
+                    const is_used = value != .none and switch (ip.indexToKey(value)) {
+                        // If this is only another name of a function, the function that is still in the
+                        // module is an old one.
+                        .func => |func| func.owner_nav == nav_id and
+                            try o.zcu.isReachable(.wrap(.{ .func = value })),
+                        .@"extern" => true,
+                        else => try o.zcu.isReachable(.wrap(.{ .nav_val = nav_id })),
+                    };
+                    if (is_used) continue;
+                    o.emit_changes.appendAssumeCapacity(.{ .section = .{
+                        .global = llvm_global,
+                        .old = section_ptr.*,
+                    } });
+                    section_ptr.* = .none;
+                },
+                .replaced => unreachable,
+            }
+        }
+    }
+    /// A strong and a weak extern with the same name share one global, which must be strong as long as
+    /// something uses the strong one. In a full build, `updateNav` takes care of that. But here, the
+    /// last use can go away without a change to an extern.
+    fn updateWeakExterns(o: *Object) Allocator.Error!void {
+        for (o.weak_externs.items) |weak_extern| {
+            const llvm_global = weak_extern.unwrap(&o.builder);
+            switch (llvm_global.ptrConst(&o.builder).kind) {
+                .alias => continue, // something exports it
+                .variable, .function => {},
+                .replaced => unreachable,
+            }
+            llvm_global.ptr(&o.builder).linkage = if (try o.hasStrongUse(llvm_global)) .external else .extern_weak;
+        }
+    }
+
+    fn hasStrongUse(o: *Object, llvm_global: Builder.Global.Index) Allocator.Error!bool {
+        var it = o.strong_uses.iterator();
+        while (it.next()) |entry| {
+            const user = entry.key_ptr.*;
+            if (user == .uav) continue; // everything that uses the UAV has the same entries
+            for (entry.value_ptr.items) |used| {
+                if (!used.eql(llvm_global, &o.builder)) continue;
+                switch (user) {
+                    .none, .uav => unreachable,
+                    .exports => return true,
+                    .unit => |unit| if (try o.zcu.isReachable(unit)) return true,
+                }
+                break;
+            }
+        }
+        return false;
+    }
+
+    /// Call `endUser` with the result when `user` is lowered.
+    fn startUser(o: *Object, user: User) User {
+        if (o.strong_uses.getPtr(user)) |uses| uses.clearRetainingCapacity();
+        const old_user = o.user;
+        o.user = user;
+        return old_user;
+    }
+
+    fn endUser(o: *Object, old_user: User) void {
+        o.user = old_user;
+    }
+
+    fn addStrongUse(o: *Object, llvm_global: Builder.Global.Index) Allocator.Error!void {
+        if (o.user == .none or !o.zcu.comp.config.incremental) return;
+        const gop = try o.strong_uses.getOrPut(o.gpa, o.user);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        if (std.mem.findScalar(Builder.Global.Index, gop.value_ptr.items, llvm_global) != null) return;
+        try gop.value_ptr.append(o.gpa, llvm_global);
+    }
+
     pub fn updateFunc(
         o: *Object,
         pt: Zcu.PerThread,
@@ -737,6 +898,11 @@ pub const Object = struct {
         const fn_ty = Type.fromInterned(func.ty);
         const fn_info = zcu.typeToFunc(fn_ty).?;
         const target = &owner_mod.resolved_target.result;
+
+        try o.undoTemporaryChanges();
+
+        const old_user = o.startUser(.{ .unit = .wrap(.{ .func = func_index }) });
+        defer o.endUser(old_user);
 
         const gop = try o.nav_map.getOrPut(gpa, func.owner_nav);
         if (!gop.found_existing) {
@@ -1014,6 +1180,10 @@ pub const Object = struct {
             else => null,
         };
         const nav_ty: Type = .fromInterned(resolved.type);
+
+        const old_user = o.startUser(.{ .unit = .wrap(.{ .nav_val = nav_id }) });
+        defer o.endUser(old_user);
+
         const llvm_ty: Builder.Type = if (opt_extern != null) ty: {
             // We *must* lower this declaration no matter what. If it has a type we can't actually
             // represent (because it doesn't have runtime bits), we instead lower as the zero-size
@@ -1031,6 +1201,8 @@ pub const Object = struct {
             return;
         };
 
+        try o.undoTemporaryChanges();
+
         const gop = try o.nav_map.getOrPut(gpa, nav_id);
         if (!gop.found_existing) {
             errdefer assert(o.nav_map.remove(nav_id));
@@ -1047,6 +1219,9 @@ pub const Object = struct {
         llvm_global.ptr(&o.builder).addr_space = toLlvmAddressSpace(resolved.@"addrspace", zcu.getTarget());
 
         if (opt_extern) |@"extern"| {
+            if (@"extern".linkage == .weak and comp.config.incremental) {
+                try o.weak_externs.append(gpa, llvm_global);
+            }
             const name = name: {
                 const name_slice = nav.name.toSlice(ip);
                 if (zcu.getTarget().cpu.arch.isWasm() and nav_ty.zigTypeTag(zcu) == .@"fn") {
@@ -1058,9 +1233,9 @@ pub const Object = struct {
                 }
                 break :name try o.builder.strtabString(name_slice);
             };
-            if (o.builder.getGlobal(name)) |other_global| {
-                if (other_global != llvm_global) {
-                    // Another global already has this name; just use it in place of this global.
+            if (o.builder.getGlobal(name) != llvm_global) {
+                if (try o.getDeclaration(name)) |other_global| {
+                    // Another extern already has this name; just use it in place of this global.
                     try llvm_global.replace(other_global, &o.builder);
                     if (@"extern".linkage == .strong and other_global.ptrConst(&o.builder).linkage == .extern_weak) {
                         // One strong reference is enough.
@@ -1068,8 +1243,8 @@ pub const Object = struct {
                     }
                     return;
                 }
+                try llvm_global.rename(name, &o.builder);
             }
-            try llvm_global.rename(name, &o.builder);
             llvm_global.ptr(&o.builder).unnamed_addr = .default;
             llvm_global.ptr(&o.builder).dll_storage_class = switch (@"extern".is_dll_import) {
                 true => .dllimport,
@@ -1160,28 +1335,121 @@ pub const Object = struct {
     ) link.Error!void {
         const zcu = o.zcu;
         const ip = &zcu.intern_pool;
-        for (export_indices) |export_index| {
-            const ty: Type, const llvm_ptr: Builder.Constant = switch (export_index.ptr(zcu).exported) {
-                .nav => |nav| exp: {
-                    const nav_ty: Type = .fromInterned(ip.getNav(nav).resolved.?.type);
-                    const nav_ref = try o.lowerNavRef(nav);
-                    break :exp .{ nav_ty, nav_ref };
-                },
-                .uav => |uav| exp: {
-                    const uav_ty = Value.fromInterned(uav).typeOf(zcu);
-                    const uav_ref = try o.lowerUavRef(
-                        uav,
-                        uav_ty.abiAlignment(zcu).toLlvm(),
-                        target_util.defaultAddressSpace(zcu.getTarget(), .global_constant),
-                    );
-                    break :exp .{ uav_ty, uav_ref };
-                },
-            };
-            switch (llvm_ptr.unwrap()) {
-                .global => |global| try o.addGlobalExport(global, ty, export_index),
-                .constant => @panic("LLVM TODO: export zero-bit value"),
+
+        try o.undoTemporaryChanges();
+
+        if (zcu.comp.bin_file) |lf| if (lf.cast(.lld)) |lld| switch (lld.ofmt) {
+            .elf, .wasm => {},
+            .coff => |*coff| coff.lld_export_flags = .none,
+        };
+
+        const old_user = o.startUser(.exports);
+        defer o.endUser(old_user);
+
+        // Weak exports come last, because they are ignored if there is a strong one with the same name.
+        for ([_]std.lang.GlobalLinkage{ .strong, .weak }) |linkage| {
+            for (export_indices) |export_index| {
+                const exp = export_index.ptr(zcu);
+                if (exp.opts.linkage != linkage) continue;
+
+                // The name can be taken by an extern which this export resolves, or by another export of
+                // this update. In the latter case, this one is weak, so ignore it.
+                const exp_name = try o.builder.strtabString(exp.opts.name.toSlice(ip));
+                const existing_extern = try o.getDeclaration(exp_name);
+                if (existing_extern) |existing_global| switch (existing_global.ptrConst(&o.builder).kind) {
+                    .alias => continue,
+                    .variable => |variable| if (variable.ptrConst(&o.builder).init != .no_init) continue,
+                    .function => |function| if (function.ptrConst(&o.builder).instructions.len != 0) continue,
+                    .replaced => unreachable, // see `getDeclaration`
+                };
+
+                const ty: Type, const llvm_ptr: Builder.Constant = switch (exp.exported) {
+                    .nav => |nav| exp: {
+                        const nav_ty: Type = .fromInterned(ip.getNav(nav).resolved.?.type);
+                        const nav_ref = try o.lowerNavRef(nav);
+                        break :exp .{ nav_ty, nav_ref };
+                    },
+                    .uav => |uav| exp: {
+                        const uav_ty = Value.fromInterned(uav).typeOf(zcu);
+                        const uav_ref = try o.lowerUavRef(
+                            uav,
+                            uav_ty.abiAlignment(zcu).toLlvm(),
+                            target_util.defaultAddressSpace(zcu.getTarget(), .global_constant),
+                        );
+                        break :exp .{ uav_ty, uav_ref };
+                    },
+                };
+                switch (llvm_ptr.unwrap()) {
+                    .global => |global| try o.addGlobalExport(global, ty, export_index, exp_name, existing_extern),
+                    .constant => @panic("LLVM TODO: export zero-bit value"),
+                }
             }
         }
+    }
+
+    /// An export can appear, change or go away without a change to any `Nav` which has to do with it.
+    /// If its name is also used by an extern `Nav`, both of them share one global, whose content
+    /// depends on whether there is an export. Therefore, all exports are removed before anything else
+    /// is changed, and `updateExports` adds the current ones when everything else is done.
+    fn undoTemporaryChanges(o: *Object) Allocator.Error!void {
+        try o.undoChanges(&o.emit_changes);
+        try o.undoChanges(&o.export_changes);
+    }
+
+    fn undoChanges(o: *Object, changes: *std.ArrayList(TemporaryChange)) Allocator.Error!void {
+        while (changes.last()) |change| {
+            switch (change) {
+                .alias => |alias| {
+                    // Everything refers to the original global instead of the alias, so this just
+                    // makes the name available again.
+                    const alias_global = alias.ptrConst(&o.builder).global;
+                    try alias_global.replace(alias.getAliasee(&o.builder), &o.builder);
+                },
+                .global => |global| {
+                    if (global.index.name(&o.builder) != global.old_name) {
+                        // If this is taken now, then by a local global.
+                        _ = try o.getDeclaration(global.old_name);
+                        try global.index.rename(global.old_name, &o.builder);
+                    }
+                    global.index.ptr(&o.builder).* = global.old;
+                },
+                .section => |section| o.sectionPtr(section.global).* = section.old,
+            }
+            _ = changes.pop();
+        }
+    }
+
+    fn sectionPtr(o: *Object, global: Builder.Global.Index) *Builder.String {
+        return switch (global.ptrConst(&o.builder).kind) {
+            .variable => |variable| &variable.ptr(&o.builder).section,
+            .function => |function| &function.ptr(&o.builder).section,
+            .alias, .replaced => unreachable,
+        };
+    }
+
+    /// Returns the global called `name` if it is an extern or an export.
+    ///
+    /// All other globals are local, so their names do not matter. If one of them is in the way, it
+    /// gets another name.
+    fn getDeclaration(o: *Object, name: Builder.StrtabString) Allocator.Error!?Builder.Global.Index {
+        const global = o.builder.getGlobal(name) orelse return null;
+        const is_local = switch (global.ptrConst(&o.builder).kind) {
+            .alias => |alias| alias == .none, // placeholder; not populated yet
+            .variable, .function => switch (global.ptrConst(&o.builder).linkage) {
+                .private, .internal => true,
+                else => false,
+            },
+            .replaced => unreachable, // a replaced global would have lost the name
+        };
+        if (!is_local) return global;
+
+        var n: u32 = 2;
+        const new_name = while (true) : (n += 1) {
+            const new_name = try o.builder.strtabStringFmt("{f}.{d}", .{ name.fmt(&o.builder, null), n });
+            if (o.builder.getGlobal(new_name) == null) break new_name;
+        };
+        try global.rename(new_name, &o.builder);
+        return null;
     }
 
     fn addGlobalExport(
@@ -1189,12 +1457,27 @@ pub const Object = struct {
         llvm_global: Builder.Global.Index,
         ty: Type,
         export_index: Zcu.Export.Index,
+        exp_name: Builder.StrtabString,
+        /// Has the same name.
+        existing_extern: ?Builder.Global.Index,
     ) link.Error!void {
         const zcu = o.zcu;
         const comp = zcu.comp;
         const ip = &zcu.intern_pool;
 
         const exp = export_index.ptr(zcu);
+
+        const arch = comp.root_mod.resolved_target.result.cpu.arch;
+        const workaround_alias_bugs = arch == .amdgcn or arch == .nvptx or arch == .nvptx64;
+        if (workaround_alias_bugs and exp.opts.linkage == .weak and
+            llvm_global.ptrConst(&o.builder).linkage == .external)
+        {
+            // There is only one name for each global, and it already has a strong one.
+            return;
+        }
+
+        // At most one for the section and one for the alias.
+        try o.export_changes.ensureUnusedCapacity(o.gpa, 2);
 
         // If we're on COFF and linking with LLD, the linker cares about our exports to determine the subsystem in use.
         coff_export_flags: {
@@ -1220,25 +1503,15 @@ pub const Object = struct {
         // much sense: the linksection should be associated with the declaration itself rather than
         // some particular symbol it is exported as!
         if (exp.opts.section.toSlice(ip)) |section_slice| {
-            const variable = &llvm_global.ptrConst(&o.builder).kind.variable;
-            variable.setSection(try o.builder.string(section_slice), &o.builder);
+            const section = try o.builder.string(section_slice);
+            const section_ptr = o.sectionPtr(llvm_global);
+            o.export_changes.appendAssumeCapacity(.{ .section = .{ .global = llvm_global, .old = section_ptr.* } });
+            section_ptr.* = section;
         }
-
-        const arch = comp.root_mod.resolved_target.result.cpu.arch;
-        const workaround_alias_bugs = arch == .amdgcn or arch == .nvptx or arch == .nvptx64;
 
         const llvm_global_ty = llvm_global.typeOf(&o.builder);
 
         // All exports are represented as aliases to the original global.
-
-        // TODO: we currently do not delete old exports. To do that we'll need to track which
-        // globals actually *are* exports.
-
-        const exp_name = try o.builder.strtabString(exp.opts.name.toSlice(ip));
-
-        // Our goal is to make an alias with the name `exp_name`, but if that name is already
-        // taken by some existing global, we need to figure out what to do with that existing
-        // global.
         //
         // The name, aliasee, and type will be set within this block. Other properties of the
         // alias will be set below.
@@ -1248,11 +1521,17 @@ pub const Object = struct {
             // On AMDGCN, LLVM does not generate an alias for the kernel descriptor symbol on associated functions
             // To solve these, we rename the global
             if (workaround_alias_bugs) {
+                const change: TemporaryChange = .{ .global = .{
+                    .index = llvm_global,
+                    .old = llvm_global.ptrConst(&o.builder).*,
+                    .old_name = llvm_global.name(&o.builder),
+                } };
                 try llvm_global.rename(exp_name, &o.builder);
+                o.export_changes.appendAssumeCapacity(change);
                 break :global llvm_global;
             }
 
-            const existing_global = o.builder.getGlobal(exp_name) orelse {
+            const existing_global = existing_extern orelse {
                 // There is no existing global with this name, so make a new alias.
                 const alias = try o.builder.addAlias(
                     exp_name,
@@ -1260,27 +1539,21 @@ pub const Object = struct {
                     llvm_global.ptrConst(&o.builder).addr_space,
                     llvm_global.toConst(),
                 );
+                o.export_changes.appendAssumeCapacity(.{ .alias = alias });
                 break :global alias.ptrConst(&o.builder).global;
             };
-            // There is an existing global with this name, so we can't just create an alias. We
-            // need to figure out what to do with the existing global instead.
-            const alias: Builder.Alias.Index = switch (existing_global.ptrConst(&o.builder).kind) {
-                .alias => |alias| alias: {
-                    // The existing alias is from an earlier export, so if `exp` is weak, ignore it.
-                    if (exp.opts.linkage == .weak) return;
-                    // But otherwise, we can just repurpose the existing alias.
-                    break :alias alias;
-                },
-                .variable, .function => alias: {
-                    // This is an extern which our export resolves, so we can simply convert this
-                    // global into the alias we want.
-                    break :alias try existing_global.toNewAlias(&o.builder);
-                },
-                .replaced => unreachable, // a replaced global would have lost the name `exp_name`
-            };
+            // There is an extern with this name, so we can't just create an alias. But we can simply
+            // convert that global into the alias we want.
+            const change: TemporaryChange = .{ .global = .{
+                .index = existing_global,
+                .old = existing_global.ptrConst(&o.builder).*,
+                .old_name = exp_name,
+            } };
+            const alias = try existing_global.toNewAlias(&o.builder);
+            o.export_changes.appendAssumeCapacity(change);
             alias.setAliasee(llvm_global.toConst(), &o.builder);
-            alias.ptrConst(&o.builder).global.ptr(&o.builder).type = llvm_global_ty;
-            alias.ptrConst(&o.builder).global.ptr(&o.builder).addr_space = llvm_global.ptrConst(&o.builder).addr_space;
+            existing_global.ptr(&o.builder).type = llvm_global_ty;
+            existing_global.ptr(&o.builder).addr_space = llvm_global.ptrConst(&o.builder).addr_space;
             break :global existing_global;
         };
 
@@ -1288,8 +1561,10 @@ pub const Object = struct {
         // the address of the original global.
         alias_global.setUnnamedAddr(.default, &o.builder);
 
-        if (comp.config.dll_export_fns and exp.opts.visibility != .hidden)
-            alias_global.setDllStorageClass(.dllexport, &o.builder);
+        alias_global.setDllStorageClass(
+            if (comp.config.dll_export_fns and exp.opts.visibility != .hidden) .dllexport else .default,
+            &o.builder,
+        );
         alias_global.setLinkage(switch (exp.opts.linkage) {
             .strong => .external,
             .weak => .weak_odr,
@@ -3914,7 +4189,8 @@ pub const Object = struct {
 
         const llvm_addrspace = toLlvmAddressSpace(@"addrspace", zcu.getTarget());
 
-        const gop = try o.uav_map.getOrPut(gpa, .{ .val = uav_val, .@"addrspace" = @"addrspace" });
+        const uav_key: UavKey = .{ .val = uav_val, .@"addrspace" = @"addrspace" };
+        const gop = try o.uav_map.getOrPut(gpa, uav_key);
         if (gop.found_existing) {
             // Keep the greater of the two alignments.
             const llvm_variable = gop.value_ptr.variable;
@@ -3928,24 +4204,37 @@ pub const Object = struct {
             if (generation != zcu.generation and
                 zcu.layout_changes.affect(zcu.comp.io, ip, uav_val, generation))
             {
-                errdefer o.uav_map.getPtr(.{ .val = uav_val, .@"addrspace" = @"addrspace" }).?.generation = generation;
-                try llvm_variable.setInitializer(try o.lowerValue(uav_val, .in_memory), &o.builder);
+                errdefer o.uav_map.getPtr(uav_key).?.generation = generation;
+                try llvm_variable.setInitializer(try o.lowerUavValue(uav_key), &o.builder);
             }
+            try o.addStrongUsesOfUav(uav_key);
             return llvm_variable.ptrConst(&o.builder).global.toConst();
         }
-        errdefer assert(o.uav_map.remove(.{ .val = uav_val, .@"addrspace" = @"addrspace" }));
+        errdefer assert(o.uav_map.remove(uav_key));
 
         // Not the index of the value, because that depends on the thread that runs the analysis.
         const llvm_name = try o.builder.strtabStringFmt("__anon_{d}", .{o.uav_map.count() - 1});
         const llvm_variable = try o.builder.addVariable(llvm_name, .void, llvm_addrspace);
         gop.value_ptr.* = .{ .variable = llvm_variable, .generation = zcu.generation };
-        try llvm_variable.setInitializer(try o.lowerValue(uav_val, .in_memory), &o.builder);
+        try llvm_variable.setInitializer(try o.lowerUavValue(uav_key), &o.builder);
+        try o.addStrongUsesOfUav(uav_key);
         llvm_variable.setMutability(.constant, &o.builder);
         llvm_variable.setAlignment(@"align", &o.builder);
         const llvm_global = llvm_variable.ptrConst(&o.builder).global;
         llvm_global.setLinkage(if (o.builder.strip) .private else .internal, &o.builder);
         llvm_global.setUnnamedAddr(.unnamed_addr, &o.builder);
         return llvm_global.toConst();
+    }
+
+    fn lowerUavValue(o: *Object, uav_key: UavKey) Allocator.Error!Builder.Constant {
+        const old_user = o.startUser(.{ .uav = uav_key });
+        defer o.endUser(old_user);
+        return o.lowerValue(uav_key.val, .in_memory);
+    }
+
+    fn addStrongUsesOfUav(o: *Object, uav_key: UavKey) Allocator.Error!void {
+        const uses = o.strong_uses.get(.{ .uav = uav_key }) orelse return;
+        for (uses.items) |llvm_global| try o.addStrongUse(llvm_global);
     }
 
     pub fn lowerNavRef(o: *Object, nav_id: InternPool.Nav.Index) Allocator.Error!Builder.Constant {
@@ -3980,6 +4269,11 @@ pub const Object = struct {
         // type of a pointer to this global. But everything else about the global will be populated
         // by `updateNav` or `updateFunc`.
         llvm_global.ptr(&o.builder).addr_space = toLlvmAddressSpace(nav.resolved.?.@"addrspace", zcu.getTarget());
+
+        if (nav.getExtern(ip)) |@"extern"| switch (@"extern".linkage) {
+            .strong => try o.addStrongUse(llvm_global),
+            .weak => {},
+        };
         return llvm_global.toConst();
     }
 
@@ -4263,11 +4557,18 @@ pub const Object = struct {
         fn_name: Builder.StrtabString,
         fn_info: FuncInfo,
     ) Allocator.Error!Builder.Function.Index {
-        if (o.builder.getGlobal(fn_name)) |global| return switch (global.ptrConst(&o.builder).kind) {
-            .alias => |alias| alias.getAliasee(&o.builder).ptrConst(&o.builder).kind.function,
-            .function => |function| function,
-            .variable, .replaced => unreachable,
-        };
+        if (o.builder.getGlobal(fn_name)) |global| {
+            try o.addStrongUse(global);
+            if (global.ptrConst(&o.builder).linkage == .extern_weak) {
+                // One strong reference is enough.
+                global.ptr(&o.builder).linkage = .external;
+            }
+            return switch (global.ptrConst(&o.builder).kind) {
+                .alias => |alias| alias.getAliasee(&o.builder).ptrConst(&o.builder).kind.function,
+                .function => |function| function,
+                .variable, .replaced => unreachable,
+            };
+        }
         const llvm_function = try o.builder.addFunction(
             try o.lowerFnType(fn_info),
             fn_name,
@@ -4279,6 +4580,7 @@ pub const Object = struct {
             .name = fn_name.slice(&o.builder).?,
         }, fn_info);
         llvm_function.setAttributes(try attributes.finish(&o.builder), &o.builder);
+        try o.addStrongUse(llvm_function.ptrConst(&o.builder).global);
         return llvm_function;
     }
 };

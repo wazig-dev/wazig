@@ -1,0 +1,159 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip aarch64-macos-incremental-selfhosted-old-pie
+#exe {
+-Mroot=main.zig
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const one: u32 = 1;
+const two: u32 = 2;
+
+pub fn main() !void {
+    const ptr: *const volatile ?*const u32 = &foo;
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d}\n", .{if (ptr.*) |value| value.* else 0});
+}
+var foo: ?*const u32 = null;
+comptime {
+    @export(&one, .{ .name = "foo" });
+}
+#}
+#update
+#check stdout {
+0
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const one: u32 = 1;
+const two: u32 = 2;
+
+pub fn main() !void {
+    const ptr: *const volatile ?*const u32 = &foo;
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d}\n", .{if (ptr.*) |value| value.* else 0});
+}
+var foo: ?*const u32 = @extern(?*const u32, .{ .name = "foo", .linkage = .weak });
+comptime {
+    @export(&one, .{ .name = "foo" });
+}
+#}
+#update {
+use the export#}
+#check stdout {
+1
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const one: u32 = 1;
+const two: u32 = 2;
+
+pub fn main() !void {
+    const ptr: *const volatile ?*const u32 = &foo;
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d}\n", .{if (ptr.*) |value| value.* else 0});
+}
+var foo: ?*const u32 = @extern(?*const u32, .{ .name = "foo", .linkage = .weak });
+#}
+#update {
+remove the export#}
+#check stdout {
+0
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const one: u32 = 1;
+const two: u32 = 2;
+
+pub fn main() !void {
+    const ptr: *const volatile ?*const u32 = &foo;
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d}\n", .{if (ptr.*) |value| value.* else 0});
+}
+var foo: ?*const u32 = @extern(?*const u32, .{ .name = "foo", .linkage = .weak });
+comptime {
+    @export(&two, .{ .name = "foo" });
+}
+#}
+#update {
+export something else#}
+#check stdout {
+2
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const one: u32 = 1;
+const two: u32 = 2;
+
+pub fn main() !void {
+    const ptr: *const volatile ?*const u32 = &foo;
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d}\n", .{if (ptr.*) |value| value.* else 0});
+}
+var foo: ?*const u32 = @extern(?*const u32, .{ .name = "foo", .linkage = .weak });
+comptime {
+    @export(&two, .{ .name = "foo", .linkage = .weak });
+}
+#}
+#update {
+the export becomes weak#}
+#check stdout {
+2
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const one: u32 = 1;
+const two: u32 = 2;
+
+pub fn main() !void {
+    const ptr: *const volatile ?*const u32 = &foo;
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d}\n", .{if (ptr.*) |value| value.* else 0});
+}
+var foo: ?*const u32 = @extern(?*const u32, .{ .name = "foo", .linkage = .weak });
+comptime {
+    @export(&one, .{ .name = "foo", .linkage = .weak });
+}
+#}
+#update {
+nothing changes but the target of the weak export#}
+#check stdout {
+1
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const one: u32 = 1;
+const two: u32 = 2;
+
+pub fn main() !void {
+    const ptr: *const volatile ?*const u32 = &foo;
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d}\n", .{if (ptr.*) |value| value.* else 0});
+}
+var foo: ?*const u32 = @extern(?*const u32, .{ .name = "foo", .linkage = .weak });
+#}
+#update {
+remove the weak export#}
+#check stdout {
+0
+#}

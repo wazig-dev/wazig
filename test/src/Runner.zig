@@ -749,6 +749,22 @@ fn testOne(runner: *Runner, test_index: u32) (error{ServerWriteFailed} || TestEr
         try comp.exit();
     }
 }
+/// The digests in paths of the cache are different for each compiler, so expected errors have a
+/// placeholder instead.
+fn hideCacheDigests(actual: *std.ArrayList(u8)) void {
+    const before = ".zig-cache/o/";
+    const placeholder = "[digest]";
+    const digest_len = std.Build.Cache.hex_digest_len;
+    var pos: usize = 0;
+    while (std.mem.findPos(u8, actual.items, pos, before)) |start| {
+        pos = start + before.len;
+        const rest = actual.items[pos..];
+        if (rest.len <= digest_len or rest[digest_len] != '/') continue;
+        if (std.mem.findNone(u8, rest[0..digest_len], "0123456789abcdef") != null) continue;
+        actual.replaceRangeAssumeCapacity(pos, digest_len, placeholder);
+        pos += placeholder.len;
+    }
+}
 const Command = enum { todo, skip, exe, lib, obj, write, delete, update, check };
 fn handleCommand(
     runner: *Runner,
@@ -964,9 +980,11 @@ fn handleCommand(
                             }, &error_aw.writer) catch |err| switch (err) {
                                 error.WriteFailed => return error.OutOfMemory,
                             };
-                            const actual = error_aw.written();
-                            std.mem.replaceScalar(u8, actual, '\\', '/');
-                            std.testing.expectEqualStrings(expected, actual) catch |err| switch (err) {
+                            var actual = error_aw.toArrayList();
+                            defer actual.deinit(runner.gpa);
+                            std.mem.replaceScalar(u8, actual.items, '\\', '/');
+                            hideCacheDigests(&actual);
+                            std.testing.expectEqualStrings(expected, actual.items) catch |err| switch (err) {
                                 error.TestExpectedEqual => return runner.fail(
                                     "errors did not match expected",
                                     .{},

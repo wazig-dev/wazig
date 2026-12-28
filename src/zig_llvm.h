@@ -75,6 +75,8 @@ struct ZigLLVMEmitOptions {
     ZigLLVMThinOrFullLTOPhase lto;
     bool allow_fast_isel;
     bool allow_machine_outliner;
+    // Whether to start with the removal of what nothing uses, except if it has its own section.
+    bool remove_unused;
     const char *asm_filename;
     const char *bin_filename;
     const char *llvm_ir_filename;

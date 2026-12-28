@@ -282,6 +282,9 @@ pub const Diags = struct {
             }
         }
         diags.msgs.shrinkRetainingCapacity(len);
+
+        for (diags.lld.items) |*item| item.deinit(diags.gpa);
+        diags.lld.clearRetainingCapacity();
     }
 
     pub fn addErrorSourceLocation(diags: *Diags, sl: SourceLocation, comptime format: []const u8, args: anytype) void {

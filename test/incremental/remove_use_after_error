@@ -1,0 +1,65 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{d}\n", .{user()});
+}
+fn user() u32 {
+    return withError() + 1;
+}
+fn withError() u32 {
+    @compileError("not implemented");
+}
+#}
+#update
+#check errors {
+main.zig:12:5: error: not implemented
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{d}\n", .{2});
+}
+fn user() u32 {
+    return withError() + 1;
+}
+fn withError() u32 {
+    @compileError("not implemented");
+}
+#}
+#update {
+remove the only use of the function that needs the one with the error#}
+#check stdout {
+2
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{d}\n", .{user()});
+}
+fn user() u32 {
+    return withError() + 1;
+}
+fn withError() u32 {
+    return 3;
+}
+#}
+#update {
+use it again without the error#}
+#check stdout {
+4
+#}

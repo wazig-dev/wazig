@@ -1,0 +1,79 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip aarch64-macos-incremental-selfhosted-old-pie
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const c = struct {
+    extern const foo: u32;
+};
+var section_data: u32 linksection("special_data") = 5;
+noinline fn sectionFn() linksection("special_code") u32 {
+    const ptr: *volatile u32 = &section_data;
+    return c.foo + ptr.*;
+}
+
+pub fn main() !void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d}\n", .{sectionFn()});
+}
+export const foo: u32 = 1;
+#}
+#update
+#check stdout {
+6
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const c = struct {
+    extern const foo: u32;
+};
+var section_data: u32 linksection("special_data") = 5;
+noinline fn sectionFn() linksection("special_code") u32 {
+    const ptr: *volatile u32 = &section_data;
+    return c.foo + ptr.*;
+}
+
+pub fn main() !void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d}\n", .{9});
+}
+#}
+#update {
+remove the function and what it needs#}
+#check stdout {
+9
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const c = struct {
+    extern const foo: u32;
+};
+var section_data: u32 linksection("special_data") = 5;
+noinline fn sectionFn() linksection("special_code") u32 {
+    const ptr: *volatile u32 = &section_data;
+    return c.foo + ptr.*;
+}
+
+pub fn main() !void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d}\n", .{sectionFn()});
+}
+export const foo: u32 = 2;
+#}
+#update {
+add both again#}
+#check stdout {
+7
+#}

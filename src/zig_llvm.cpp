@@ -55,12 +55,14 @@
 #include <llvm/Target/CodeGenCWrappers.h>
 #include <llvm/Transforms/IPO.h>
 #include <llvm/Transforms/IPO/AlwaysInliner.h>
+#include <llvm/Transforms/IPO/GlobalDCE.h>
 #include <llvm/Transforms/Instrumentation/ThreadSanitizer.h>
 #include <llvm/Transforms/Instrumentation/SanitizerCoverage.h>
 #include <llvm/Transforms/Scalar.h>
 #include <llvm/Transforms/Utils.h>
 #include <llvm/Transforms/Utils/AddDiscriminators.h>
 #include <llvm/Transforms/Utils/CanonicalizeAliases.h>
+#include <llvm/Transforms/Utils/ModuleUtils.h>
 #include <llvm/Transforms/Utils/NameAnonGlobals.h>
 
 #include <lld/Common/Driver.h>
@@ -285,6 +287,18 @@ ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitToFile(LLVMTargetMachineRef targ_machi
 
     Module &llvm_module = *unwrap(module_ref);
 
+    if (options->remove_unused) {
+        // Something with its own section can be used without a reference, for example through the
+        // bounds of the section.
+        SmallVector<GlobalValue *> with_section;
+        for (GlobalObject &object : llvm_module.global_objects()) {
+            if (object.hasSection() && !object.isDeclaration() && !object.getName().starts_with("llvm.")) {
+                with_section.push_back(&object);
+            }
+        }
+        appendToCompilerUsed(llvm_module, with_section);
+    }
+
     // Pipeline configurations
     PipelineTuningOptions pipeline_opts;
     pipeline_opts.LoopUnrolling = !options->is_debug;
@@ -327,6 +341,10 @@ ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitToFile(LLVMTargetMachineRef targ_machi
         // Verify the input
         if (assertions_on) {
             module_pm.addPass(VerifierPass());
+        }
+
+        if (options->remove_unused) {
+            module_pm.addPass(GlobalDCEPass());
         }
 
         if (!options->is_debug) {

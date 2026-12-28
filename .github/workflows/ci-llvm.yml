@@ -115,19 +115,22 @@ jobs:
             )
           done
 
-      # LLVM compiles everything again in each update, so run only the tests that change types and variables.
       - name: Run programs with musl
         run: |
           cd test/standalone/musl_start
           ZIG_LIB_DIR="$GITHUB_WORKSPACE/lib" "$RUNNER_TEMP/stage3/bin/zig" build test
 
+      # LLVM compiles everything again in each update, so run only the tests of what is different for it.
       - name: Run incremental tests with the LLVM backend
         run: |
           ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/stage3/bin/zig" build test-incremental \
             -Dversion-string="$VERSION" \
             -Dtest-target-filter=x86_64-linux-none-incremental-llvm \
             -Dtest-filter=change_layout \
-            -Dtest-filter=change_inferred
+            -Dtest-filter=change_inferred \
+            -Dtest-filter=export \
+            -Dtest-filter=remove_strong_use \
+            -Dtest-filter=remove_use
 
       - name: Run the incremental tests for WebAssembly
         run: |

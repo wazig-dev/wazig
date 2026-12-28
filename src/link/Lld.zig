@@ -21,14 +21,26 @@ const Coff = struct {
     module_definition_file: ?[]const u8,
     subsystem: ?std.zig.Subsystem,
     /// These flags are populated by `codegen.llvm.updateExports` to allow us to guess the subsystem.
-    lld_export_flags: struct {
+    lld_export_flags: ExportFlags,
+
+    pub const ExportFlags = struct {
         c_main: bool,
         winmain: bool,
         wwinmain: bool,
         winmain_crt_startup: bool,
         wwinmain_crt_startup: bool,
         dllmain_crt_startup: bool,
-    },
+
+        pub const none: ExportFlags = .{
+            .c_main = false,
+            .winmain = false,
+            .wwinmain = false,
+            .winmain_crt_startup = false,
+            .wwinmain_crt_startup = false,
+            .dllmain_crt_startup = false,
+        };
+    };
+
     fn init(comp: *Compilation, options: link.File.OpenOptions) !Coff {
         const target = &comp.root_mod.resolved_target.result;
         const output_mode = comp.config.output_mode;
@@ -60,14 +72,7 @@ const Coff = struct {
             // See LinkerDriver::inferSubsystem from the LLD project for the flow chart.
             .subsystem = options.subsystem,
             // These flags are initially all `false`; the LLVM backend populates them when it learns about exports.
-            .lld_export_flags = .{
-                .c_main = false,
-                .winmain = false,
-                .wwinmain = false,
-                .winmain_crt_startup = false,
-                .wwinmain_crt_startup = false,
-                .dllmain_crt_startup = false,
-            },
+            .lld_export_flags = .none,
         };
     }
 };
@@ -294,6 +299,13 @@ pub fn flush(
     defer sub_prog_node.end();
 
     const comp = lld.base.comp;
+
+    // The next update finds these errors again if they still exist.
+    const first_msg = comp.link_diags.msgs.items.len;
+    defer for (comp.link_diags.msgs.items[first_msg..]) |*msg| {
+        msg.until_next_update = true;
+    };
+
     const result = if (comp.config.output_mode == .Lib and comp.config.link_mode == .static) r: {
         if (!@import("build_options").have_llvm or !comp.config.use_lib_llvm) {
             return lld.base.comp.link_diags.fail("using lld without libllvm not implemented", .{});

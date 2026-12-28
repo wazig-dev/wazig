@@ -1027,9 +1027,24 @@ pub const SourceLocation = enum(u32) {
         return pack(.{ .object_index = object_index }, wasm);
     }
 
+    /// For messages. The object that LLVM makes of the Zcu is a temporary file, so its path says
+    /// nothing to users.
+    fn unpackForMessage(sl: SourceLocation, wasm: *const Wasm) Unpacked {
+        const unpacked = sl.unpack(wasm);
+        const llvm_input = wasm.llvm_input orelse return unpacked;
+        switch (wasm.inputs.items[llvm_input]) {
+            .object => |llvm_object| switch (unpacked) {
+                .object_index => |i| if (i == llvm_object) return .zig_object_nofile,
+                else => {},
+            },
+            else => {},
+        }
+        return unpacked;
+    }
+
     pub fn addError(sl: SourceLocation, wasm: *Wasm, comptime f: []const u8, args: anytype) void {
         const diags = &wasm.base.comp.link_diags;
-        switch (sl.unpack(wasm)) {
+        switch (sl.unpackForMessage(wasm)) {
             .none => unreachable,
             .zig_object_nofile => diags.addError("zig compilation unit: " ++ f, args),
             .object_index => |i| diags.addError("{f}: " ++ f, .{i.ptr(wasm).path} ++ args),
@@ -1072,7 +1087,7 @@ pub const SourceLocation = enum(u32) {
         wasm: *const Wasm,
 
         pub fn format(self: Formatter, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-            switch (self.sl.unpack(self.wasm)) {
+            switch (self.sl.unpackForMessage(self.wasm)) {
                 .none => try writer.writeAll("the linker"),
                 .zig_object_nofile => try writer.writeAll("zig compilation unit"),
                 .object_index => |i| {
@@ -1093,7 +1108,7 @@ pub const SourceLocation = enum(u32) {
         bundle: *std.zig.ErrorBundle.Wip,
         wasm: *const Wasm,
     ) Allocator.Error!std.zig.ErrorBundle.String {
-        return switch (sl.unpack(wasm)) {
+        return switch (sl.unpackForMessage(wasm)) {
             .none => try bundle.addString(msg),
             .zig_object_nofile => try bundle.printString("zig compilation unit: {s}", .{msg}),
             .object_index => |i| {
