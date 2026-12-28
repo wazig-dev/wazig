@@ -99,6 +99,7 @@ pub fn build(b: *std.Build) void {
                     .{ .server = "reset", .client = "send-flush-error" },
                     .{ .server = "reset", .client = "reset-connection" },
                     .{ .server = "send-reset", .client = "data-before-reset" },
+                    .{ .server = "send-reset", .client = "reset-during-upload" },
                     .{ .server = "noaccept", .client = "connect-timeout" },
                 };
                 for (external_cases) |case| {

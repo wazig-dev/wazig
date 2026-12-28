@@ -727,6 +727,59 @@ static void test_reply_after_shutdown(void) {
     close(peer);
 }
 
+static void test_peek(void) {
+    int client, peer;
+    connect_pair(&client, &peer);
+    check(send(client, "abcdef", 6, 0) == 6, "send for peek");
+    check(poll_one(peer, POLLIN, 5000) == POLLIN, "poll for peek");
+#ifdef __wasip2__
+    char first[2], second[9];
+    struct iovec buffers[] = {{first, sizeof(first)}, {second, sizeof(second)}};
+    struct msghdr message = {.msg_iov = buffers, .msg_iovlen = 2};
+    check(recvmsg(peer, &message, MSG_PEEK) == 6 && memcmp(first, "ab", 2) == 0 && memcmp(second, "cdef", 4) == 0,
+          "peek into two buffers");
+    struct timeval timeout = {.tv_usec = 200000};
+    check(setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0, "peek timeout");
+    struct timespec start, end;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    check(recv(peer, second, sizeof(second), MSG_PEEK | MSG_WAITALL) == 6, "peek for more than there is");
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    check((end.tv_sec - start.tv_sec) * 1000 + (end.tv_nsec - start.tv_nsec) / 1000000 >= 150, "peek waits");
+#endif
+    close(client);
+    close(peer);
+}
+
+// The first call after a connection that was started without waiting may be `send` or `connect`.
+static void test_finish_connect(void) {
+#ifdef __wasip2__
+    struct sockaddr_in address;
+    int listener = make_listener(&address);
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    int connected = connect(fd, (struct sockaddr *)&address, sizeof(address)) == 0;
+    check(connected || errno == EINPROGRESS, "start connect");
+    ssize_t sent = -1;
+    for (int attempt = 0; attempt < 500 && sent < 0; ++attempt) {
+        sent = send(fd, "x", 1, 0);
+        if (sent < 0) check(errno == EAGAIN, "send while connecting");
+        if (sent < 0) wait_ms(10);
+    }
+    check(sent == 1, "send finishes connect");
+    close(fd);
+    close(listener);
+
+    fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    errno = 0;
+    if (connect(fd, (struct sockaddr *)&address, sizeof(address)) == -1 && errno == EINPROGRESS) {
+        check(poll_one(fd, POLLOUT, 5000) & POLLERR, "poll refused connection");
+        errno = 0;
+        check(connect(fd, (struct sockaddr *)&address, sizeof(address)) == -1 && errno == ECONNREFUSED,
+              "connect reports the refused connection");
+    }
+    close(fd);
+#endif
+}
+
 static void test_select_closed_socket(void) {
     int open_fd = socket(AF_INET, SOCK_DGRAM, 0);
     int closed_fd = socket(AF_INET, SOCK_DGRAM, 0);
@@ -911,6 +964,20 @@ static void test_data_before_reset(int port) {
     check_reset(fd);
 }
 
+// The reply is not complete if the connection breaks during a large upload.
+static void test_reset_during_upload(int port) {
+    int fd = connect_test_server(port);
+    char *data = make_stream();
+    for (int i = 0; i < 4; ++i)
+        if (send(fd, data, stream_size, 0) != stream_size) break;
+    char reply[8];
+    size_t received = 0;
+    ssize_t n;
+    errno = 0;
+    while ((n = recv(fd, reply + received, sizeof(reply) - received, 0)) > 0) received += (size_t)n;
+    check(n == -1 && errno == ECONNRESET, "recv after a broken upload");
+}
+
 static void test_connect_timeout(int port) {
     int clients[32];
     int count = 0;
@@ -976,6 +1043,7 @@ int main(int argc, char **argv) {
             {"send-flush-error", test_send_flush_error},
             {"reset-connection", test_reset_connection},
             {"data-before-reset", test_data_before_reset},
+            {"reset-during-upload", test_reset_during_upload},
             {"connect-timeout", test_connect_timeout},
         };
         for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
@@ -997,6 +1065,8 @@ int main(int argc, char **argv) {
     test_file_socket_descriptor_ranges();
     test_socket_errors();
     test_reply_after_shutdown();
+    test_peek();
+    test_finish_connect();
     test_select_closed_socket();
     test_udp_errors();
     test_descriptor_reuse();

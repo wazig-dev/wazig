@@ -590,6 +590,8 @@ const SocketState = struct {
     recv_error: wasi.errno_t = .SUCCESS,
     /// An error after `send` had already accepted the data, reported by the next `send`.
     send_error: wasi.errno_t = .SUCCESS,
+    /// The connection broke while sending. The end of the input is not the end of the data then.
+    broken: bool = false,
     rcvtimeo_ns: u64 = 0,
     sndtimeo_ns: u64 = 0,
     reuseaddr: bool = false,
@@ -2169,8 +2171,9 @@ fn tcpRead(
     out_read: *usize,
 ) wasi.errno_t {
     out_read.* = 0;
-    if (sock.state != .connected) return .NOTCONN;
-    if (flags.peek) prefetchTcp(sock) catch return .NOMEM;
+    const connect_err = requireConnected(sock);
+    if (connect_err != .SUCCESS) return connect_err;
+    if (flags.peek) return tcpPeek(sock, iovs[0..iovs_len], flags, out_read);
     const should_block = !sock.nonblocking and !flags.dontwait;
     const want_all = flags.waitall;
 
@@ -2190,15 +2193,13 @@ fn tcpRead(
             @memcpy(iov.base[iov_offset..][0..take], data[sock.peek_offset..][0..take]);
             out_read.* += take;
             iov_offset += take;
-            if (!flags.peek) {
-                sock.peek_offset += take;
-                if (sock.peek_offset == data.len) {
-                    std.heap.wasm_allocator.free(data);
-                    sock.peek_data = null;
-                    sock.peek_offset = 0;
-                }
+            sock.peek_offset += take;
+            if (sock.peek_offset == data.len) {
+                std.heap.wasm_allocator.free(data);
+                sock.peek_data = null;
+                sock.peek_offset = 0;
             }
-            if (!want_all or flags.peek) return .SUCCESS;
+            if (!want_all) return .SUCCESS;
             continue;
         }
         if (sock.recv_error != .SUCCESS) {
@@ -2225,12 +2226,6 @@ fn tcpRead(
         }
 
         const src: [*]const u8 = @ptrFromInt(ptr_addr);
-        if (flags.peek) {
-            const copy = std.heap.wasm_allocator.dupe(u8, src[0..len]) catch return .NOMEM;
-            sock.peek_data = copy;
-            sock.peek_offset = 0;
-            continue;
-        }
         const take = @min(len, iov.len - iov_offset);
         @memcpy(iov.base[iov_offset..][0..take], src[0..take]);
         out_read.* += take;
@@ -2240,12 +2235,70 @@ fn tcpRead(
     return .SUCCESS;
 }
 
+fn tcpPeek(sock: *SocketState, iovs: []const wasi.iovec_t, flags: SockMsgFlags, out_read: *usize) wasi.errno_t {
+    var wanted: usize = 0;
+    for (iovs) |iov| wanted +|= iov.len;
+    if (wanted == 0) return .SUCCESS;
+    const enough = if (flags.waitall) @min(wanted, max_peek) else 1;
+    var data: []const u8 = "";
+    while (true) {
+        prefetchTcp(sock) catch return .NOMEM;
+        if (sock.peek_data) |cached| data = cached[sock.peek_offset..];
+        if (data.len >= enough or sock.rd_eof or sock.nonblocking or flags.dontwait) break;
+        if (!waitOwnedPollable(@"[method]input-stream.subscribe"(sock.input), sock.rcvtimeo_ns)) break;
+    }
+    if (data.len == 0) {
+        if (sock.recv_error != .SUCCESS) return takeError(&sock.recv_error);
+        return if (sock.rd_eof) .SUCCESS else .AGAIN;
+    }
+    for (iovs) |iov| {
+        const take = @min(iov.len, data.len - out_read.*);
+        @memcpy(iov.base[0..take], data[out_read.*..][0..take]);
+        out_read.* += take;
+    }
+    return .SUCCESS;
+}
+
+/// Finishes a connection that was started without waiting, if it is ready.
+fn requireConnected(sock: *SocketState) wasi.errno_t {
+    if (sock.state == .connecting and finishTcpConnect(sock, false) == .INPROGRESS) return .AGAIN;
+    if (sock.state == .connected) return .SUCCESS;
+    if (sock.pending_error != .SUCCESS) return takeError(&sock.pending_error);
+    return .NOTCONN;
+}
+
 /// Notes why a read from the host failed. There is nothing more to read after that.
 fn endTcpInput(sock: *SocketState, ret: *const [12]u8) void {
     sock.rd_eof = true;
-    if (ret[4] == 1) return;
-    sock.recv_error = streamErrorToErrno(std.mem.readInt(i32, ret[8..12], .little), .CONNRESET);
+    if (ret[4] == 0) {
+        sock.recv_error = streamErrorToErrno(std.mem.readInt(i32, ret[8..12], .little), .CONNRESET);
+        return;
+    }
+    // The host reports a reset only once, so the output stream may have got the error.
+    if (!sock.wr_closed and !sock.broken) _ = checkTcpWrite(sock);
+    if (sock.broken) sock.recv_error = .CONNRESET;
 }
+
+/// The number of bytes that the host accepts now, or null if it accepts no more data at all.
+fn checkTcpWrite(sock: *SocketState) ?u64 {
+    var ret: [16]u8 align(8) = @splat(0);
+    @"[method]output-stream.check-write"(sock.output, &ret);
+    if (ret[0] == 0) return std.mem.readInt(u64, ret[8..16], .little);
+    if (ret[8] == 0) {
+        @"[resource-drop]error"(std.mem.readInt(i32, ret[12..16], .little));
+        sock.broken = true;
+    }
+    return null;
+}
+
+/// Handles the result of `write` and `flush`.
+fn tcpWriteResult(sock: *SocketState, ret: *const [12]u8) wasi.errno_t {
+    if (ret[0] != 0 and ret[4] == 0) sock.broken = true;
+    return streamResultToErrno(ret);
+}
+
+/// How much data `MSG_PEEK`, `FIONREAD` and `poll` take from the host before the program reads it.
+const max_peek = 64 * 1024;
 
 fn takeError(err: *wasi.errno_t) wasi.errno_t {
     defer err.* = .SUCCESS;
@@ -2255,11 +2308,10 @@ fn takeError(err: *wasi.errno_t) wasi.errno_t {
 /// Moves data that has already arrived into `peek_data`, up to a limit, without waiting. The
 /// limit keeps the host from taking more data than the program wants to read.
 fn prefetchTcp(sock: *SocketState) error{OutOfMemory}!void {
-    const limit = 64 * 1024;
     const cached: []const u8 = if (sock.peek_data) |data| data[sock.peek_offset..] else "";
-    if (sock.rd_eof or cached.len >= limit) return;
+    if (sock.rd_eof or cached.len >= max_peek) return;
     var ret: [12]u8 align(4) = @splat(0);
-    @"[method]input-stream.read"(sock.input, limit - cached.len, &ret);
+    @"[method]input-stream.read"(sock.input, max_peek - cached.len, &ret);
     if (ret[0] != 0) return endTcpInput(sock, &ret);
     const ptr_addr = std.mem.readInt(usize, ret[4..8], .little);
     const len = std.mem.readInt(usize, ret[8..12], .little);
@@ -2280,7 +2332,8 @@ fn tcpWrite(
     out_written: *usize,
 ) wasi.errno_t {
     out_written.* = 0;
-    if (sock.state != .connected) return .NOTCONN;
+    const connect_err = requireConnected(sock);
+    if (connect_err != .SUCCESS) return connect_err;
     if (sock.wr_closed) return .PIPE;
     if (sock.send_error != .SUCCESS) return takeError(&sock.send_error);
     const should_block = !sock.nonblocking and !flags.dontwait;
@@ -2288,13 +2341,7 @@ fn tcpWrite(
         const iov = iovs[i];
         var off: usize = 0;
         while (off < iov.len) {
-            var check: [16]u8 align(8) = @splat(0);
-            @"[method]output-stream.check-write"(sock.output, &check);
-            if (check[0] != 0) {
-                if (check[8] == 0) @"[resource-drop]error"(std.mem.readInt(i32, check[12..16], .little));
-                return if (out_written.* > 0) .SUCCESS else .PIPE;
-            }
-            const permit = std.mem.readInt(u64, check[8..16], .little);
+            const permit = checkTcpWrite(sock) orelse return if (out_written.* > 0) .SUCCESS else .PIPE;
             if (permit == 0) {
                 if (!should_block) return if (out_written.* > 0) .SUCCESS else .AGAIN;
                 const pollable = @"[method]output-stream.subscribe"(sock.output);
@@ -2305,10 +2352,8 @@ fn tcpWrite(
             const chunk: usize = @intCast(@min(permit, iov.len - off));
             var ret: [12]u8 align(4) = @splat(0);
             @"[method]output-stream.write"(sock.output, iov.base + off, chunk, &ret);
-            if (ret[0] != 0) {
-                if (ret[4] == 0) @"[resource-drop]error"(std.mem.readInt(i32, ret[8..12], .little));
-                return if (out_written.* > 0) .SUCCESS else .PIPE;
-            }
+            const write_err = tcpWriteResult(sock, &ret);
+            if (write_err != .SUCCESS) return if (out_written.* > 0) .SUCCESS else write_err;
             off += chunk;
             out_written.* += chunk;
         }
@@ -2320,11 +2365,11 @@ fn tcpWrite(
     var ret: [12]u8 align(4) = @splat(0);
     if (sock.sndtimeo_ns == 0) {
         @"[method]output-stream.blocking-flush"(sock.output, &ret);
-        sock.send_error = streamResultToErrno(&ret);
+        sock.send_error = tcpWriteResult(sock, &ret);
         return .SUCCESS;
     }
     @"[method]output-stream.flush"(sock.output, &ret);
-    sock.send_error = streamResultToErrno(&ret);
+    sock.send_error = tcpWriteResult(sock, &ret);
     if (sock.send_error == .SUCCESS)
         _ = waitOwnedPollable(@"[method]output-stream.subscribe"(sock.output), sock.sndtimeo_ns);
     return .SUCCESS;
@@ -2606,6 +2651,7 @@ pub fn sockConnect(fd: wasi.fd_t, addr: IpSocketAddress) wasi.errno_t {
         return if (err == .SUCCESS) .ISCONN else if (err == .INPROGRESS) .ALREADY else err;
     }
     if (sock.state == .connected) return .ISCONN;
+    if (sock.state == .closed and sock.pending_error != .SUCCESS) return takeError(&sock.pending_error);
     if (sock.state != .unbound and sock.state != .bound) return .OPNOTSUPP;
     const flat = flatAddress(addr);
     var ret: [2]u8 = @splat(0);
@@ -2748,6 +2794,7 @@ pub fn sockRecvFrom(
 pub fn sockShutdown(fd: wasi.fd_t, how: wasi.sdflags_t) wasi.errno_t {
     const sock = getSocket(fd) orelse return .BADF;
     if (sock.kind == .udp_socket) return .OPNOTSUPP;
+    if (sock.state == .connecting) _ = finishTcpConnect(sock, false);
     if (sock.state != .connected) return .NOTCONN;
     const shutdown_type: i32 = if (how.RD and how.WR) 2 else if (how.RD) 0 else if (how.WR) 1 else return .INVAL;
     var ret: [2]u8 = @splat(0);
@@ -3074,19 +3121,14 @@ pub fn socketPollNow(fd: wasi.fd_t, events: i16) i16 {
     if (events & POLLOUT != 0) {
         if (sock.wr_closed) {
             revents |= POLLOUT;
+        } else if (checkTcpWrite(sock)) |permit| {
+            if (permit != 0) revents |= POLLOUT;
         } else {
-            var check: [16]u8 align(8) = @splat(0);
-            @"[method]output-stream.check-write"(sock.output, &check);
-            if (check[0] != 0) {
-                if (check[8] == 0) @"[resource-drop]error"(std.mem.readInt(i32, check[12..16], .little));
-                revents |= POLLOUT | POLLERR | POLLHUP;
-            } else if (std.mem.readInt(u64, check[8..16], .little) != 0) {
-                revents |= POLLOUT;
-            }
+            revents |= POLLOUT | POLLERR | POLLHUP;
         }
     }
     if (sock.recv_error != .SUCCESS or sock.send_error != .SUCCESS) revents |= POLLERR;
-    if (sock.rd_eof and sock.wr_closed) revents |= POLLHUP;
+    if (sock.rd_eof and (sock.wr_closed or sock.recv_error != .SUCCESS)) revents |= POLLHUP;
     return revents;
 }
 
