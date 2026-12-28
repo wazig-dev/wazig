@@ -80,6 +80,10 @@ pub const Message = struct {
         discovered_inputs,
         /// Body is a Config.
         config,
+        /// Does not have a body.
+        /// The compiler cannot do this update, because it cannot replace an input of the linker that
+        /// changed. It exits. A new process can do the update.
+        restart_required,
 
         /// The first message sent by the server over the build system protocol.
         /// Body is a `Handshake`.

@@ -440,6 +440,8 @@ pub fn addError(step: *Step, maker: *const Maker, comptime fmt: []const u8, args
 }
 
 pub const ZigProcess = struct {
+    /// Owned by gpa. Only if the process stays alive for more updates.
+    argv: []const []const u8,
     child: std.process.Child,
     multi_reader_buffer: Io.File.MultiReader.Buffer(2),
     multi_reader: Io.File.MultiReader,
@@ -451,6 +453,12 @@ pub const ZigProcess = struct {
         zp.progress_ipc_index = if (std.Progress.have_ipc) prog_node.takeIpcIndex() else null;
     }
 
+    /// For a process that does not get another update.
+    fn releaseIpc(zp: *ZigProcess) void {
+        if (zp.progress_ipc_index) |ipc_index| ipc_index.release();
+        zp.progress_ipc_index = null;
+    }
+
     pub fn deinit(zp: *ZigProcess, io: Io) void {
         zp.child.kill(io);
         zp.multi_reader.deinit();
@@ -458,8 +466,18 @@ pub const ZigProcess = struct {
     }
 
     pub fn destroy(zp: *ZigProcess, gpa: Allocator, io: Io) void {
+        for (zp.argv) |arg| gpa.free(arg);
+        gpa.free(zp.argv);
         zp.deinit(io);
         gpa.destroy(zp);
+    }
+
+    fn hasArgv(zp: *const ZigProcess, argv: []const []const u8) bool {
+        if (zp.argv.len != argv.len) return false;
+        for (zp.argv, argv) |a, b| {
+            if (!std.mem.eql(u8, a, b)) return false;
+        }
+        return true;
     }
 };
 
@@ -491,6 +509,13 @@ pub fn evalZigProcess(
     // If an error occurs, it's happened in this command:
     errdefer s.setFailedCommand(gpa, argv, .{});
 
+    if (s.getZigProcess()) |zp| if (!zp.hasArgv(argv)) {
+        // For example, a generated file with new contents has another path.
+        s.clearZigProcess();
+        zp.releaseIpc();
+        zp.destroy(gpa, io);
+    };
+
     if (s.getZigProcess()) |zp| update: {
         assert(watch);
         if (zp.progress_ipc_index) |ipc_index| prog_node.setIpcIndex(ipc_index);
@@ -498,12 +523,15 @@ pub fn evalZigProcess(
         var exited = false;
         defer if (exited) {
             s.clearZigProcess();
+            zp.saveState(prog_node);
+            zp.releaseIpc();
             zp.destroy(gpa, io);
         } else zp.saveState(prog_node);
         const result = zigProcessUpdate(step_index, maker, zp, watch) catch |err| switch (err) {
-            error.BrokenPipe, error.EndOfStream => |reason| {
+            error.BrokenPipe, error.EndOfStream, error.RestartRequired => |reason| {
                 // Process restart required.
-                std.log.info("{s} restart required: {t}", .{ argv[0], reason });
+                if (reason != error.RestartRequired)
+                    std.log.info("{s} restart required: {t}", .{ argv[0], reason });
                 _ = zp.child.wait(io) catch |e| return s.fail(maker, "unable to wait for {s}: {t}", .{ argv[0], e });
                 exited = true;
                 break :update;
@@ -536,6 +564,7 @@ pub fn evalZigProcess(
     const zp = try gpa.create(ZigProcess);
     defer if (!watch) gpa.destroy(zp);
 
+    zp.argv = if (watch) try dupeArgv(gpa, argv) else &.{};
     zp.child = std.process.spawn(io, .{
         .argv = argv,
         .environ_map = &graph.environ_map,
@@ -588,6 +617,16 @@ pub fn evalZigProcess(
     }
 
     return result;
+}
+
+fn dupeArgv(gpa: Allocator, argv: []const []const u8) Allocator.Error![]const []const u8 {
+    const copy = try gpa.alloc([]const u8, argv.len);
+    errdefer gpa.free(copy);
+    for (argv, copy, 0..) |arg, *dest, i| {
+        errdefer for (copy[0..i]) |prev| gpa.free(prev);
+        dest.* = try gpa.dupe(u8, arg);
+    }
+    return copy;
 }
 
 fn zigProcessUpdate(step_index: Configuration.Step.Index, maker: *Maker, zp: *ZigProcess, watch: bool) !OptCacheDigest {
@@ -647,6 +686,7 @@ fn zigProcessUpdate(step_index: Configuration.Step.Index, maker: *Maker, zp: *Zi
                 // This message indicates the end of the update.
                 if (watch) break;
             },
+            .restart_required => return error.RestartRequired,
             .emit_digest => {
                 const emit_digest = body_r.takeStruct(std.zig.Server.Message.EmitDigest, .little) catch unreachable;
                 const digest = body_r.takeArray(Cache.bin_digest_len) catch unreachable;

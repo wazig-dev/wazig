@@ -1144,7 +1144,7 @@ pub fn parse(
                     const code_len, pos = try readLeb(u32, bytes, pos);
                     const offset: u32 = @intCast(pos - start);
                     if (code_len > section_end -| pos) return error.MalformedObject;
-                    const payload = try wasm.addRelocatableDataPayload(bytes[pos..][0..code_len]);
+                    const payload = try wasm.addObjectPayload(bytes[pos..][0..code_len]);
                     pos += code_len;
                     elem.* = .{
                         .flags = .{}, // populated from symbol table
@@ -1174,7 +1174,7 @@ pub fn parse(
                     const data_len, pos = try readLeb(u32, bytes, pos);
                     const segment_start = pos;
                     if (data_len > section_end -| pos) return error.MalformedObject;
-                    const payload = try wasm.addRelocatableDataPayload(bytes[pos..][0..data_len]);
+                    const payload = try wasm.addObjectPayload(bytes[pos..][0..data_len]);
                     pos += data_len;
                     elem.* = .{
                         .payload = payload,

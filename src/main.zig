@@ -5027,6 +5027,7 @@ fn serve(
 
                 try comp.makeBinFileWritable();
                 try comp.update(main_progress_node);
+                if (comp.restart_required) return serveRestartRequired(&server, io);
                 try comp.makeBinFileExecutable();
                 try serveUpdateResults(&server, comp);
             },
@@ -5053,10 +5054,12 @@ fn serve(
                 file_system_inputs.clearRetainingCapacity();
                 if (child_pid) |pid| {
                     try comp.hotCodeSwap(main_progress_node, pid);
+                    if (comp.restart_required) return serveRestartRequired(&server, io);
                     try serveUpdateResults(&server, comp);
                 } else {
                     try comp.makeBinFileWritable();
                     try comp.update(main_progress_node);
+                    if (comp.restart_required) return serveRestartRequired(&server, io);
                     try comp.makeBinFileExecutable();
                     try serveUpdateResults(&server, comp);
 
@@ -5078,6 +5081,11 @@ fn serve(
     }
 }
 
+fn serveRestartRequired(s: *Server, io: Io) !void {
+    try s.serveBodylessMessage(.restart_required);
+    return cleanExit(io);
+}
+
 fn serveUpdateResults(s: *Server, comp: *Compilation) !void {
     const gpa = comp.gpa;
 
@@ -5088,7 +5096,18 @@ fn serveUpdateResults(s: *Server, comp: *Compilation) !void {
         if (file_system_inputs.items.len == 0) {
             assert(error_bundle.errorMessageCount() > 0);
         } else {
-            try s.serveStringMessage(.file_system_inputs, file_system_inputs.items);
+            // C files usually have headers in common.
+            var unique: std.ArrayList(u8) = try .initCapacity(gpa, file_system_inputs.items.len);
+            defer unique.deinit(gpa);
+            var seen: std.StringHashMapUnmanaged(void) = .empty;
+            defer seen.deinit(gpa);
+            var it = std.mem.splitScalar(u8, file_system_inputs.items, 0);
+            while (it.next()) |path| {
+                if ((try seen.getOrPut(gpa, path)).found_existing) continue;
+                if (unique.items.len > 0) unique.appendAssumeCapacity(0);
+                unique.appendSliceAssumeCapacity(path);
+            }
+            try s.serveStringMessage(.file_system_inputs, unique.items);
         }
     }
 
