@@ -252,3 +252,32 @@ test "equality with wide backing integer" {
     try U.doTheTest(.{ .x = (1 << 200) - 1 }, -1);
     try comptime U.doTheTest(.{ .x = (1 << 200) - 1 }, -1);
 }
+
+test "undefined bits above the fields are ignored" {
+    if (builtin.zig_backend == .stage2_c) return error.SkipZigTest; // https://github.com/wazig-dev/wazig/issues/169
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        fn doTheTest(comptime U: type, comptime Int: type, comptime int: Int) !void {
+            // Only the low bits belong to the value.
+            var bytes: [2]u8 = .{ @as(u8, @as(@Int(.unsigned, @bitSizeOf(Int)), @bitCast(int))) | 0xf8, 0 };
+            _ = &bytes;
+            const items: [2]U = @as(*const [2]U, @ptrCast(&bytes)).*;
+            try expect(toInt(U, Int, items, 0) == int);
+            try expect(eql(U, items, 0, .{ .int = int }));
+            try expect(!eql(U, items, 1, .{ .int = int }));
+        }
+        noinline fn toInt(comptime U: type, comptime Int: type, items: [2]U, index: usize) i32 {
+            return @as(Int, @bitCast(items[index]));
+        }
+        noinline fn eql(comptime U: type, items: [2]U, index: usize, other: U) bool {
+            return items[index] == other;
+        }
+    };
+    try S.doTheTest(packed union(u3) { int: u3 }, u3, 5);
+    try S.doTheTest(packed union(i3) { int: i3 }, i3, -3);
+    try S.doTheTest(packed union(i3) { int: i3 }, i3, 3);
+}

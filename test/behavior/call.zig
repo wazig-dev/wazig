@@ -1107,3 +1107,52 @@ test "stack arguments staged while the argument registers hold arguments and eve
     expected += 300 + values[24] + 2;
     try expect(S.caller(&values, &pair) == expected);
 }
+
+test "undefined bits above small C parameters and results are ignored" {
+    if (builtin.zig_backend == .stage2_c) return error.SkipZigTest;
+    // It calls functions with wider types than they have, which only works if AAPCS64 allows it.
+    if (builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    if (builtin.target.os.tag.isDarwin()) return error.SkipZigTest;
+
+    const S = struct {
+        const E = enum(u8) { a, b, c };
+        fn sum(a: u8, b: i8, c: u16, d: i16) callconv(.c) i64 {
+            return @as(i64, a) + b + c + d;
+        }
+        fn eql(a: u8, b: u8, c: bool, d: bool) callconv(.c) i64 {
+            return @intFromBool(a == b and c == d);
+        }
+        fn tag(e: E) callconv(.c) i64 {
+            return switch (e) {
+                .a => 10,
+                .b => 11,
+                .c => 12,
+            };
+        }
+        /// Its caller gets all bits of a register.
+        fn identity(x: u64) callconv(.c) u64 {
+            return x;
+        }
+        noinline fn result(comptime T: type, f: *const fn (u64) callconv(.c) T, x: u64) i64 {
+            const small = f(x);
+            return switch (@typeInfo(T)) {
+                .bool => @intFromBool(small == true),
+                else => small,
+            };
+        }
+    };
+    var sum: *const fn (u64, u64, u64, u64) callconv(.c) i64 = @ptrCast(&S.sum);
+    var eql: *const fn (u64, u64, u64, u64) callconv(.c) i64 = @ptrCast(&S.eql);
+    var tag: *const fn (u64) callconv(.c) i64 = @ptrCast(&S.tag);
+    _ = .{ &sum, &eql, &tag };
+    try expect(sum(0xff01, 0xffff02, 0xffff0003, 0xffff0004) == 10);
+    try expect(sum(0xff01, 0x00ff, 0xffff0003, 0xffff) == 2);
+    try expect(eql(0xff05, 5, 0xff01, 1) == 1);
+    try expect(eql(0xff05, 6, 0xff01, 1) == 0);
+    try expect(tag(0xff02) == 12);
+    try expect(S.result(u8, @ptrCast(&S.identity), 0xff05) == 5);
+    try expect(S.result(i8, @ptrCast(&S.identity), 0x00fb) == -5);
+    try expect(S.result(u16, @ptrCast(&S.identity), 0xf0005) == 5);
+    try expect(S.result(i16, @ptrCast(&S.identity), 0x0fffb) == -5);
+    try expect(S.result(bool, @ptrCast(&S.identity), 0xff01) == 1);
+}
