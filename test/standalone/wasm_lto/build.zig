@@ -78,6 +78,14 @@ pub fn build(b: *std.Build) void {
             t.compile("constructor.c", kind, &.{"-DVALUE=2"}),
         };
         t.expect("constructors", &.{ main, strong, constructors[0], constructors[1] }, "early 1 early 2 1 2 4 4 0\n");
+        // A native member of a library comes before the bitcode that needs it.
+        t.expect("constructor of a library", &.{
+            main,
+            strong,
+            t.archive(t.compile("constructor.c", .native, &.{ "-DVALUE=3", "-DDEFINES=needed" })),
+            constructors[0],
+            t.compile("constructor.c", kind, &.{ "-DVALUE=2", "-DNEEDS=needed" }),
+        }, "early 3 early 1 early 2 3 1 2 4 4 0\n");
         // LLD runs the constructors of bitcode last.
         const native_constructor = t.compile("constructor.c", .native, &.{"-DVALUE=3"});
         t.expectFrom(&.{.wazig}, "mixed constructors", &.{}, &.{

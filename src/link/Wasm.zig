@@ -97,6 +97,8 @@ name: []const u8,
 objects: std.ArrayList(Object) = .empty,
 /// Index into `inputs` of the object that LLVM wrote for the Zcu.
 llvm_input: ?u32 = null,
+/// What was parsed before the first object that replaced another one.
+checkpoint: ?Checkpoint = null,
 /// Inputs that `prelink` has not parsed yet, in the order in which they arrived.
 pending_inputs: std.ArrayList(PendingInput) = .empty,
 /// Everything that can be linked, in link order.
@@ -5279,6 +5281,87 @@ pub fn loadInput(wasm: *Wasm, input: link.Input) !void {
     }
 }
 
+/// The lengths of the lists that grow when an object is parsed.
+const Checkpoint = struct {
+    lengths: [list_names.len]usize,
+    object_total_sections: u32,
+    lto_files: usize,
+    lto_results: usize,
+
+    const list_names = [_][]const u8{
+        "string_bytes",
+        "func_types",
+        "objects",
+        "object_functions",
+        "object_globals",
+        "object_tags",
+        "object_tables",
+        "object_memories",
+        "object_relocations",
+        "object_relocations_table",
+        "object_init_funcs",
+        "object_data_segments",
+        "object_datas",
+        "object_custom_segments",
+        "object_comdats",
+        "object_comdat_symbols",
+        "lazy_member_contents",
+    };
+
+    fn init(wasm: *const Wasm) Checkpoint {
+        var lengths: [list_names.len]usize = undefined;
+        inline for (list_names, &lengths) |name, *len| {
+            const list = &@field(wasm, name);
+            len.* = if (@hasField(@TypeOf(list.*), "items"))
+                list.items.len
+            else if (@hasField(@TypeOf(list.*), "len"))
+                list.len
+            else
+                list.count();
+        }
+        return .{
+            .lengths = lengths,
+            .object_total_sections = wasm.object_total_sections,
+            .lto_files = wasm.lto.files.items.len,
+            .lto_results = wasm.lto.results.items.len,
+        };
+    }
+
+    fn length(checkpoint: *const Checkpoint, comptime name: []const u8) usize {
+        return inline for (list_names, checkpoint.lengths) |list_name, len| {
+            if (comptime mem.eql(u8, list_name, name)) break len;
+        } else comptime unreachable;
+    }
+
+    /// Forgets what was parsed since then.
+    fn restore(checkpoint: *const Checkpoint, wasm: *Wasm) Allocator.Error!void {
+        const gpa = wasm.base.comp.gpa;
+
+        // Names are found by their bytes, so do this while the bytes still exist.
+        var names: std.ArrayList(String) = try .initCapacity(gpa, wasm.string_table.count());
+        defer names.deinit(gpa);
+        var it = wasm.string_table.keyIterator();
+        while (it.next()) |name| {
+            if (@backingInt(name.*) < checkpoint.length("string_bytes")) names.appendAssumeCapacity(name.*);
+        }
+        wasm.string_table.clearRetainingCapacity();
+        const context: String.TableContext = .{ .bytes = wasm.string_bytes.items };
+        for (names.items) |name| wasm.string_table.putAssumeCapacityNoClobberContext(name, {}, context);
+
+        const objects_len = checkpoint.length("objects");
+        for (wasm.objects.items[objects_len..]) |*object| object.linking.deinit(gpa);
+        for (wasm.lazy_member_contents.items[checkpoint.length("lazy_member_contents")..]) |contents| gpa.free(contents);
+        for (wasm.lazy_members.items) |*member| {
+            if (member.object) |object| if (@backingInt(object) >= objects_len) {
+                member.object = null;
+            };
+        }
+        wasm.lto.restore(gpa, checkpoint.lto_files, checkpoint.lto_results);
+        inline for (list_names, checkpoint.lengths) |name, len| @field(wasm, name).shrinkRetainingCapacity(len);
+        wasm.object_total_sections = checkpoint.object_total_sections;
+    }
+};
+
 /// Takes the object that LLVM wrote in this update instead of that of the previous update.
 pub fn replaceLlvmObject(wasm: *Wasm, path: Path) link.Error!void {
     const comp = wasm.base.comp;
@@ -5293,6 +5376,7 @@ pub fn replaceLlvmObject(wasm: *Wasm, path: Path) link.Error!void {
         error.OutOfMemory, error.Canceled => |e| return e,
         else => |e| return comp.link_diags.failParse(path, "failed to read object: {t}", .{e}),
     };
+    if (wasm.checkpoint) |*checkpoint| try checkpoint.restore(wasm) else wasm.checkpoint = .init(wasm);
     try wasm.prelink(comp.link_prog_node);
 }
 

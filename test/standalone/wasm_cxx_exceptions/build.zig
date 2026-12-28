@@ -456,21 +456,24 @@ pub fn build(b: *std.Build) void {
     compatible.getEmittedBin().addStepDependencies(link_step);
     compatible.getEmittedBin().addStepDependencies(run_step);
 
-    const incompatible = b.addExecutable(.{
-        .name = "ordinary-exceptions-with-wasm-eh",
-        .root_module = b.createModule(.{
-            .target = target_with_exceptions,
-            .optimize = optimize,
-            .link_libc = true,
-            .link_libcpp = true,
-        }),
-    });
-    incompatible.root_module.addObject(ordinary_bitcode);
-    incompatible.expect_errors = .{
-        .contains = "uses ordinary C++ exceptions; compile it with -fwasm-exceptions or -fno-exceptions when targeting WebAssembly exception handling",
-    };
-    incompatible.getEmittedBin().addStepDependencies(link_step);
-    incompatible.getEmittedBin().addStepDependencies(run_step);
+    for ([_]bool{ true, false }) |use_lld| {
+        const incompatible = b.addExecutable(.{
+            .name = b.fmt("ordinary-exceptions-with-wasm-eh{s}", .{if (use_lld) "" else "-no-lld"}),
+            .root_module = b.createModule(.{
+                .target = target_with_exceptions,
+                .optimize = optimize,
+                .link_libc = true,
+                .link_libcpp = true,
+            }),
+        });
+        incompatible.use_lld = use_lld;
+        incompatible.root_module.addObject(ordinary_bitcode);
+        incompatible.expect_errors = .{
+            .contains = "uses ordinary C++ exceptions; compile it with -fwasm-exceptions or -fno-exceptions when targeting WebAssembly exception handling",
+        };
+        incompatible.getEmittedBin().addStepDependencies(link_step);
+        incompatible.getEmittedBin().addStepDependencies(run_step);
+    }
 
     const incompatible_cxx = b.addSystemCommand(&.{
         b.graph.zig_exe,

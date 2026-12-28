@@ -39,9 +39,10 @@ comdats: std.array_hash_map.Auto(String, File.Index) = .empty,
 roots: std.array_hash_map.Auto(String, void) = .empty,
 /// The bitcode files that are linked, in link order.
 linked: std.ArrayList(File.Index) = .empty,
-/// Where in `linked_objects` the objects belong. This decides when their constructors run.
+/// Where in `linked_objects` the objects belong: at the place of the last bitcode file, so that they
+/// come after everything that bitcode needs. This decides when their constructors run.
 position: usize = 0,
-/// Whether the first file is linked before the code of the Zcu.
+/// Whether the last file is linked before the code of the Zcu.
 precedes_zcu: bool = false,
 /// What LLVM wrote for `linked`.
 objects: []const Wasm.ObjectIndex = &.{},
@@ -147,6 +148,18 @@ pub fn deinit(lto: *Lto, gpa: Allocator) void {
     lto.needed_later.deinit(gpa);
     lto.results.deinit(gpa);
     lto.* = undefined;
+}
+
+/// Forgets the files and results that came later.
+pub fn restore(lto: *Lto, gpa: Allocator, files_len: usize, results_len: usize) void {
+    lto.startResolve();
+    for (lto.files.items[files_len..]) |file| gpa.free(file.symbols);
+    for (lto.results.items[results_len..]) |result| {
+        gpa.free(result.request);
+        gpa.free(result.objects);
+    }
+    lto.files.shrinkRetainingCapacity(files_len);
+    lto.results.shrinkRetainingCapacity(results_len);
 }
 
 pub fn failWithoutLlvm(wasm: *Wasm, path: Path, member_name: ?[]const u8) error{AlreadyReported} {
@@ -313,7 +326,6 @@ pub fn linkFile(lto: *Lto, wasm: *Wasm, index: File.Index) link.Error!void {
     const file = index.ptr(lto);
     if (file.is_linked) return;
     file.is_linked = true;
-    const is_first = lto.linked.items.len == 0;
     try lto.linked.append(gpa, index);
     log.debug("link bitcode {f} {s}", .{ file.path, file.member_name orelse "" });
 
@@ -355,10 +367,8 @@ pub fn linkFile(lto: *Lto, wasm: *Wasm, index: File.Index) link.Error!void {
     }
 
     // Members that the file needs come before it.
-    if (is_first) {
-        lto.position = wasm.linked_objects.items.len;
-        lto.precedes_zcu = !wasm.is_zcu_linked;
-    }
+    lto.position = wasm.linked_objects.items.len;
+    lto.precedes_zcu = !wasm.is_zcu_linked;
 }
 
 /// If something needs the symbol after LLVM compiled the bitcode, and only bitcode can provide it,
@@ -514,9 +524,13 @@ fn runChild(lto: *const Lto, wasm: *Wasm, arena: Allocator, request: []const u8)
         .exited => |code| if (code != 0) {
             if (comp.clang_passthrough_mode) std.process.exit(code);
             if (code == 1 and reportErrors(diags, result.stderr)) return error.AlreadyReported;
-            return diags.fail("LTO failed with code {d} and stderr:\n{s}", .{ code, result.stderr });
+            return diags.fail("LTO failed with code {d} and stderr:\n{s}{s}", .{
+                code, result.stderr, try lto.crashNote(wasm, arena),
+            });
         },
-        else => return diags.fail("LTO crashed ({any}) with stderr:\n{s}", .{ result.term, result.stderr }),
+        else => return diags.fail("LTO crashed ({any}) with stderr:\n{s}{s}", .{
+            result.term, result.stderr, try lto.crashNote(wasm, arena),
+        }),
     }
     if (result.stderr.len > 0) log.warn("LTO:\n{s}", .{result.stderr});
 
@@ -543,6 +557,20 @@ fn runChild(lto: *const Lto, wasm: *Wasm, arena: Allocator, request: []const u8)
         try objects.append(gpa, object);
     }
     return objects.toOwnedSlice(gpa);
+}
+
+/// LLVM gives no reason for this crash.
+fn crashNote(lto: *const Lto, wasm: *Wasm, arena: Allocator) Allocator.Error![]const u8 {
+    const personality = wasm.getExistingString("__gxx_personality_v0") orelse return "";
+    for (lto.linked.items) |index| {
+        const file = index.ptr(lto);
+        for (file.symbols) |symbol| {
+            if (symbol.name != personality or !symbol.flags.undefined) continue;
+            return arena.print("\nnote: this can happen because LLVM bitcode in '{f}' uses ordinary C++ exceptions; " ++
+                "compile it with -fwasm-exceptions or -fno-exceptions when targeting WebAssembly exception handling", .{file.path});
+        }
+    }
+    return "";
 }
 
 const error_prefix = "wasm-lto: error: ";

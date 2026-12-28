@@ -205,7 +205,7 @@ pub fn add(b: *std.Build, optimize: std.builtin.OptimizeMode, run_step: *std.Bui
         const undefined_extern = context.link("undefined weak extern", backend, linker, weak_extern, &.{});
         const call = b.addSystemCommand(&.{ "wasmtime", "run", "--invoke", "call" });
         call.addFileArg(undefined_extern.addPrefixedOutputFileArg("-femit-bin=", "program.wasm"));
-        call.expectExitCode(134);
+        call.expectExitCode(if (b.graph.host.result.os.tag == .windows) 3 else 134);
         call.expectStdErrMatch("wasm `unreachable` instruction executed");
         run_step.dependOn(&call.step);
 
