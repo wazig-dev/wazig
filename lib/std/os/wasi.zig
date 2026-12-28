@@ -88,6 +88,26 @@ const preview1 = struct {
     pub extern "wasi_snapshot_preview1" fn sock_shutdown(sock: fd_t, how: sdflags_t) errno_t;
 };
 
+/// wazig's own adapter only knows the file type of the descriptors 0 to 2.
+fn fdFilestatGetPreview2Libc(fd: fd_t, buf: *filestat_t) callconv(.c) errno_t {
+    const result = preview1.fd_filestat_get(fd, buf);
+    if (result != .BADF or fd < 0 or fd > 2) return result;
+    var fdstat: fdstat_t = undefined;
+    const fdstat_result = preview1.fd_fdstat_get(fd, &fdstat);
+    if (fdstat_result != .SUCCESS) return fdstat_result;
+    buf.* = .{
+        .dev = 0,
+        .ino = 0,
+        .filetype = fdstat.fs_filetype,
+        .nlink = 1,
+        .size = 0,
+        .atim = 0,
+        .mtim = 0,
+        .ctim = 0,
+    };
+    return .SUCCESS;
+}
+
 pub const args_get = if (use_p3) p3.args_get else if (use_p2) p2.args_get else preview1.args_get;
 pub const args_sizes_get = if (use_p3) p3.args_sizes_get else if (use_p2) p2.args_sizes_get else preview1.args_sizes_get;
 
@@ -115,7 +135,7 @@ pub const fd_fdstat_get = if (use_p3) p3.fd_fdstat_get else if (use_p2) p2.fd_fd
 pub const fd_fdstat_set_flags = if (use_p3) p3.fd_fdstat_set_flags else if (use_p2) p2.fd_fdstat_set_flags else preview1.fd_fdstat_set_flags;
 pub const fd_fdstat_set_rights = if (use_p3) p3.fd_fdstat_set_rights else if (use_p2) p2.fd_fdstat_set_rights else preview1.fd_fdstat_set_rights;
 
-pub const fd_filestat_get = if (use_p3) p3.fd_filestat_get else if (use_p2) p2.fd_filestat_get else preview1.fd_filestat_get;
+pub const fd_filestat_get = if (use_p3) p3.fd_filestat_get else if (use_p2) p2.fd_filestat_get else if (builtin.os.tag == .wasip2) fdFilestatGetPreview2Libc else preview1.fd_filestat_get;
 pub const fd_filestat_set_size = if (use_p3) p3.fd_filestat_set_size else if (use_p2) p2.fd_filestat_set_size else preview1.fd_filestat_set_size;
 pub const fd_filestat_set_times = if (use_p3) p3.fd_filestat_set_times else if (use_p2) p2.fd_filestat_set_times else preview1.fd_filestat_set_times;
 

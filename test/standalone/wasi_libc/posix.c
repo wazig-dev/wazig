@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/utsname.h>
 #include <unistd.h>
 
@@ -45,6 +46,13 @@ static void test_descriptors(void) {
     CHECK(posix_close(fd, 0) == 0);
     CHECK_FAILS(posix_close(fd, 0), EBADF);
     CHECK_FAILS(read(fd, buffer, sizeof(buffer)), EBADF);
+}
+
+static void test_standard_streams(void) {
+    for (int fd = 0; fd <= 2; fd++) {
+        struct stat info;
+        CHECK(fstat(fd, &info) == 0 && !S_ISREG(info.st_mode) && !S_ISDIR(info.st_mode) && info.st_size == 0);
+    }
 }
 
 static void test_hostname(void) {
@@ -109,6 +117,7 @@ static void test_file_lock(void) {
 
 int main(void) {
     test_descriptors();
+    test_standard_streams();
     test_hostname();
     test_inet();
     test_file_lock();
