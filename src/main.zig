@@ -1235,6 +1235,7 @@ fn buildOutputType(
         .cli_has_libc_headers = false,
         .cli_has_libcpp_headers = false,
         .cli_linker = null,
+        .skip_link_inputs = false,
         .sysroot = null,
         .lib_dir_args = .empty, // populated from CLI arg parsing
         .lib_directories = .empty, // populated by createModule()
@@ -2158,6 +2159,7 @@ fn buildOutputType(
             };
             var c_out_mode: ?COutMode = null;
             var out_path: ?[]const u8 = null;
+            var has_out_path = false;
             var is_shared_lib = false;
             var preprocessor_args = std.array_list.Managed([]const u8).init(arena);
             var linker_args = std.array_list.Managed([]const u8).init(arena);
@@ -2177,6 +2179,7 @@ fn buildOutputType(
                 switch (it.zig_equivalent) {
                     .target => target_arch_os_abi = it.only_arg, // example: -target riscv64-linux-unknown
                     .o => {
+                        has_out_path = true;
                         // We handle -o /dev/null equivalent to -fno-emit-bin because
                         // otherwise our atomic rename into place will fail. This also
                         // makes Zig do less work, avoiding pointless file system operations.
@@ -2195,7 +2198,9 @@ fn buildOutputType(
                         relocatable = true;
                     },
                     .asm_only => c_out_mode = .assembly, // -S
-                    .preprocess_only => c_out_mode = .preprocessor, // -E
+                    .preprocess_only => if (c_out_mode != .version) { // -E
+                        c_out_mode = .preprocessor;
+                    },
                     .version => {
                         c_out_mode = .version; // --version
                         disable_c_depfile = true;
@@ -2764,7 +2769,7 @@ fn buildOutputType(
                     .dep_file_to_stdout => { // -M, -MM
                         // "Like -MD, but also implies -E and writes to stdout by default"
                         // "Like -MMD, but also implies -E and writes to stdout by default"
-                        c_out_mode = .preprocessor;
+                        if (c_out_mode != .version) c_out_mode = .preprocessor;
                         disable_c_depfile = true;
                         try cc_argv.appendSlice(arena, it.other_args);
                     },
@@ -3428,8 +3433,20 @@ fn buildOutputType(
                 },
                 .preprocessor => {
                     create_module.opts.output_mode = .Obj;
-                    // An error message is generated when there is more than 1 C source file.
-                    if (create_module.c_source_files.items.len != 1) {
+                    // Several files can only be preprocessed to stdout. Clang reports an error for an
+                    // output file, and also handles other inputs, such as stdin and objects.
+                    const file_count = create_module.c_source_files.items.len;
+                    create_module.skip_link_inputs = file_count > 1;
+                    const only_c_files = root_src_file == null and create_module.rc_source_files.items.len == 0 and
+                        for (create_module.cli_link_inputs.items) |input| {
+                            if (input == .path_query) break false;
+                        } else for (create_module.c_source_files.items) |file| {
+                            if (mem.eql(u8, file.src_path, "-")) break false;
+                        } else true;
+                    for (cli_cc_argv.items) |arg| {
+                        if (mem.startsWith(u8, arg, "--output")) has_out_path = true;
+                    }
+                    if (file_count == 0 or (file_count > 1 and (emit_pch or has_out_path or !only_c_files))) {
                         // For example `zig cc` and no args should print the "no input files" message.
                         return process.exit(try clangMain(arena, all_args));
                     }
@@ -3445,6 +3462,8 @@ fn buildOutputType(
                         } else {
                             emit_bin = .no;
                             clang_preprocessor_mode = .stdout;
+                            // There is no output to cache. Clang reports files that do not exist.
+                            disable_c_depfile = true;
                         }
                     }
                 },
@@ -3738,7 +3757,9 @@ fn buildOutputType(
         }
     }
 
-    if (create_module.resolved_options.output_mode == .Obj and target.ofmt == .coff) {
+    if (create_module.resolved_options.output_mode == .Obj and target.ofmt == .coff and
+        clang_preprocessor_mode != .stdout and clang_preprocessor_mode != .version)
+    {
         const total_obj_count = create_module.c_source_files.items.len +
             @intFromBool(root_src_file != null) +
             create_module.rc_source_files.items.len +
@@ -4388,6 +4409,8 @@ const CreateModule = struct {
     cli_has_libcpp_headers: bool,
     /// What zig cc got with `-fuse-ld=` or `--ld-path=`, if this links anything.
     cli_linker: ?CcLinker,
+    /// Set if several C files are only preprocessed, so that libraries do not have to exist.
+    skip_link_inputs: bool,
     sysroot: ?[]const u8,
     lib_dir_args: std.ArrayList([]const u8),
     lib_directories: std.ArrayList(Directory),
@@ -4584,6 +4607,7 @@ fn createModule(
                     },
                     .only_compiler_rt => continue,
                 }
+                if (create_module.skip_link_inputs) continue;
 
                 if (target.isMinGW()) {
                     const exists = mingw.libExists(arena, io, target, create_module.dirs.zig_lib, lib_name) catch |err|
@@ -4606,6 +4630,7 @@ fn createModule(
                 any_named_library_queries = true;
             },
             .framework_query => {
+                if (create_module.skip_link_inputs) continue;
                 unresolved_link_inputs.appendAssumeCapacity(cli_link_input);
                 any_named_library_queries = true;
             },

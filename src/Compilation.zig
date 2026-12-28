@@ -162,6 +162,8 @@ misc_failures: std.array_hash_map.Auto(MiscTask, MiscError) = .empty,
 /// This is `true` for `zig cc`, `zig c++`, and `zig translate-c`.
 clang_passthrough_mode: bool,
 clang_preprocessor_mode: ClangPreprocessorMode,
+/// The first failure of Clang in the preprocessor mode `stdout`, or 0.
+clang_exit_code: u8 = 0,
 /// Whether to print clang argvs to stdout.
 verbose_cc: bool,
 verbose_air: bool,
@@ -4793,6 +4795,14 @@ fn dispatchPrelinkWork(comp: *Compilation, main_progress_node: std.Progress.Node
     }
 
     while (comp.c_object_work_queue.popFront()) |c_object| {
+        if (comp.clang_preprocessor_mode == .stdout or comp.clang_preprocessor_mode == .version) {
+            // The output has to be in the order of the files. The last one ends the process, or the
+            // first one for `--version`.
+            workerUpdateCObject(comp, c_object, main_progress_node) catch |err| switch (err) {
+                error.Canceled => unreachable, // see swapCancelProtection above
+            };
+            continue;
+        }
         prelink_group.async(io, workerUpdateCObject, .{
             comp, c_object, main_progress_node,
         });
@@ -5867,12 +5877,14 @@ fn updateCObject(
             if (comp.clang_passthrough_mode) {
                 switch (result.term) {
                     .exited => |code| {
-                        if (code != 0) {
-                            std.process.exit(code);
+                        if (comp.clang_preprocessor_mode == .stdout) {
+                            // Like Clang, go on with the other files after a failure.
+                            if (comp.clang_exit_code == 0) comp.clang_exit_code = code;
+                            if (comp.c_object_work_queue.len != 0) return;
+                            std.process.exit(comp.clang_exit_code);
                         }
-                        switch (comp.clang_preprocessor_mode) {
-                            .stdout, .version => std.process.exit(0),
-                            else => {},
+                        if (code != 0 or comp.clang_preprocessor_mode == .version) {
+                            std.process.exit(code);
                         }
                     },
                     else => std.process.abort(),
@@ -7031,7 +7043,11 @@ pub fn addCCArgs(
         => {
             const xclang_flags: []const []const u8 = switch (ext) {
                 .assembly => &.{"-Xclangas"},
-                .assembly_with_cpp => &.{ "-Xclang", "-Xclangas" }, // preprocessor needs the features too
+                // The preprocessor needs the features too.
+                .assembly_with_cpp => if (comp.clang_preprocessor_mode == .no)
+                    &.{ "-Xclang", "-Xclangas" }
+                else
+                    &.{"-Xclang"},
                 else => &.{"-Xclang"},
             };
 

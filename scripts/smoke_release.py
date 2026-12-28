@@ -630,6 +630,29 @@ class Smoke:
                 self.expect(self.run_failing([*link, *inputs, "-nostdlib", keep_parse]), "undefined symbol: atoi")
                 self.expect(self.run_failing([*link, *inputs, "-nostdlib++"]), "undefined symbol: operator new")
 
+    def cc_preprocess_several_files(self) -> None:
+        """-E and -M write the results of several files to stdout, in the order of the files."""
+        for name, header in (("first.cpp", "vector"), ("second.cpp", "stdlib.h"), ("broken.cpp", "missing.h")):
+            (self.work / name).write_text(
+                f"#include <{header}>\nint in_{name.removesuffix('.cpp')};\n", encoding="utf-8"
+            )
+        for target in ("wasm32-wasip2", "x86_64-linux-musl", "x86_64-windows-gnu"):
+            command = [*self.compiler, "c++", f"--target={target}", "-fno-exceptions"]
+            for mode, first, second in (("-E", "int in_first;", "int in_second;"), ("-M", "first.o:", "second.o:")):
+                output = self.run([*command, mode, "first.cpp", "second.cpp", "-lmissing"])
+                if not -1 < output.find(first) < output.find(second):
+                    raise RuntimeError(f"Expected {first!r} before {second!r} in output:\n{output}")
+            # Like Clang, go on after a failure.
+            for broken, error in (("broken.cpp", "'missing.h' file not found"), ("missing.cpp", "no such file")):
+                output = self.run_failing([*command, "-E", broken, "second.cpp"])
+                self.expect(output, error)
+                self.expect(output, "int in_second;")
+            for path in ("several.i", "/dev/null"):
+                self.expect(
+                    self.run_failing([*command, "-E", "first.cpp", "second.cpp", "-o", path]),
+                    "cannot specify -o when generating multiple output files",
+                )
+
     def wasi_sdk_cmake(self, layout: Path) -> None:
         """CMake stops at a check that has to run a program, unless the toolchain file has its exit code."""
         cmake = shutil.which("cmake")
@@ -1176,6 +1199,7 @@ def main(argv: list[str] | None = None) -> None:
             smoke.mixed_languages(wasmtime)
             smoke.cc_wasi_target_names()
             smoke.cc_headers(wasmtime)
+            smoke.cc_preprocess_several_files()
             smoke.linker_library_state(wasmtime)
             smoke.wasi_sdk_layout(wasmtime)
             smoke.wasip3_tls(wasmtime)
