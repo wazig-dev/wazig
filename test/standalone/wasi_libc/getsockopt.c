@@ -85,7 +85,8 @@ static void test_so_error(void) {
     CHECK(fd >= 0);
     CHECK(fcntl(fd, F_SETFL, O_NONBLOCK) == 0);
     CHECK(connect(fd, (const struct sockaddr *)&address, sizeof(address)) == -1);
-    if (errno == EINPROGRESS || errno == EAGAIN) {
+    int connect_error = errno;
+    if (connect_error == EINPROGRESS || connect_error == EAGAIN) {
         struct pollfd pollfd = {.fd = fd, .events = POLLOUT};
         CHECK(poll(&pollfd, 1, 5000) == 1);
         CHECK(pollfd.revents & (POLLOUT | POLLERR | POLLHUP));
@@ -96,7 +97,9 @@ static void test_so_error(void) {
     int socket_error = 0;
     socklen_t optlen = sizeof(socket_error);
     CHECK(getsockopt(fd, SOL_SOCKET, SO_ERROR, &socket_error, &optlen) == 0);
-    CHECK(optlen == sizeof(socket_error) && socket_error != 0);
+    CHECK(optlen == sizeof(socket_error));
+    // An error that `connect` has already returned is no longer pending.
+    CHECK(socket_error != 0 || connect_error == ECONNREFUSED);
     CHECK(close(fd) == 0);
     CHECK(close(bound) == 0);
 }
