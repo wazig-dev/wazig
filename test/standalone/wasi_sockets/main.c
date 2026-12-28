@@ -766,6 +766,12 @@ static void test_finish_connect(void) {
     }
     check(sent == 1, "send finishes connect");
     close(fd);
+
+    fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    connect(fd, (struct sockaddr *)&address, sizeof(address));
+    int nonblocking = 0;
+    check(ioctl(fd, FIONBIO, &nonblocking) == 0 && send(fd, "x", 1, 0) == 1, "blocking send waits for connect");
+    close(fd);
     close(listener);
 
     fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
@@ -978,6 +984,17 @@ static void test_reset_during_upload(int port) {
     check(n == -1 && errno == ECONNRESET, "recv after a broken upload");
 }
 
+// Here `send` reports the broken connection, so that the reply ends normally.
+static void test_rejected_upload(int port) {
+    int fd = connect_test_server(port);
+    char *data = make_stream();
+    while (send(fd, data, stream_size, 0) >= 0) {
+    }
+    char reply[8];
+    check(recv(fd, reply, sizeof(reply), MSG_WAITALL) == 4, "reply to a rejected upload");
+    check(recv(fd, reply, sizeof(reply), 0) == 0, "end of the reply to a rejected upload");
+}
+
 static void test_connect_timeout(int port) {
     int clients[32];
     int count = 0;
@@ -1044,6 +1061,7 @@ int main(int argc, char **argv) {
             {"reset-connection", test_reset_connection},
             {"data-before-reset", test_data_before_reset},
             {"reset-during-upload", test_reset_during_upload},
+            {"rejected-upload", test_rejected_upload},
             {"connect-timeout", test_connect_timeout},
         };
         for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {

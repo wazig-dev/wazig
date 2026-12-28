@@ -590,8 +590,9 @@ const SocketState = struct {
     recv_error: wasi.errno_t = .SUCCESS,
     /// An error after `send` had already accepted the data, reported by the next `send`.
     send_error: wasi.errno_t = .SUCCESS,
-    /// The connection broke while sending. The end of the input is not the end of the data then.
-    broken: bool = false,
+    /// Whether the connection broke while sending. The end of the input is not the end of the data
+    /// then, and `recv` says so, unless `send` has already reported it.
+    broken: enum { no, yes, reported } = .no,
     rcvtimeo_ns: u64 = 0,
     sndtimeo_ns: u64 = 0,
     reuseaddr: bool = false,
@@ -2171,7 +2172,7 @@ fn tcpRead(
     out_read: *usize,
 ) wasi.errno_t {
     out_read.* = 0;
-    const connect_err = requireConnected(sock);
+    const connect_err = requireConnected(sock, !sock.nonblocking and !flags.dontwait);
     if (connect_err != .SUCCESS) return connect_err;
     if (flags.peek) return tcpPeek(sock, iovs[0..iovs_len], flags, out_read);
     const should_block = !sock.nonblocking and !flags.dontwait;
@@ -2259,9 +2260,16 @@ fn tcpPeek(sock: *SocketState, iovs: []const wasi.iovec_t, flags: SockMsgFlags, 
     return .SUCCESS;
 }
 
-/// Finishes a connection that was started without waiting, if it is ready.
-fn requireConnected(sock: *SocketState) wasi.errno_t {
-    if (sock.state == .connecting and finishTcpConnect(sock, false) == .INPROGRESS) return .AGAIN;
+/// Finishes a connection that was started without waiting.
+fn requireConnected(sock: *SocketState, block: bool) wasi.errno_t {
+    if (sock.state == .connecting) switch (finishTcpConnect(sock, block)) {
+        .SUCCESS => {},
+        .INPROGRESS => return .AGAIN,
+        else => |err| {
+            sock.pending_error = .SUCCESS;
+            return err;
+        },
+    };
     if (sock.state == .connected) return .SUCCESS;
     if (sock.pending_error != .SUCCESS) return takeError(&sock.pending_error);
     return .NOTCONN;
@@ -2271,12 +2279,12 @@ fn requireConnected(sock: *SocketState) wasi.errno_t {
 fn endTcpInput(sock: *SocketState, ret: *const [12]u8) void {
     sock.rd_eof = true;
     if (ret[4] == 0) {
-        sock.recv_error = streamErrorToErrno(std.mem.readInt(i32, ret[8..12], .little), .CONNRESET);
-        return;
+        @"[resource-drop]error"(std.mem.readInt(i32, ret[8..12], .little));
+        if (sock.broken == .no) sock.broken = .yes;
     }
-    // The host reports a reset only once, so the output stream may have got the error.
-    if (!sock.wr_closed and !sock.broken) _ = checkTcpWrite(sock);
-    if (sock.broken) sock.recv_error = .CONNRESET;
+    // The host may have given the error to the output stream instead.
+    if (!sock.wr_closed and sock.broken == .no) _ = checkTcpWrite(sock);
+    if (sock.broken == .yes) sock.recv_error = .CONNRESET;
 }
 
 /// The number of bytes that the host accepts now, or null if it accepts no more data at all.
@@ -2286,14 +2294,14 @@ fn checkTcpWrite(sock: *SocketState) ?u64 {
     if (ret[0] == 0) return std.mem.readInt(u64, ret[8..16], .little);
     if (ret[8] == 0) {
         @"[resource-drop]error"(std.mem.readInt(i32, ret[12..16], .little));
-        sock.broken = true;
+        if (sock.broken == .no) sock.broken = .yes;
     }
     return null;
 }
 
 /// Handles the result of `write` and `flush`.
 fn tcpWriteResult(sock: *SocketState, ret: *const [12]u8) wasi.errno_t {
-    if (ret[0] != 0 and ret[4] == 0) sock.broken = true;
+    if (ret[0] != 0 and ret[4] == 0 and sock.broken == .no) sock.broken = .yes;
     return streamResultToErrno(ret);
 }
 
@@ -2324,6 +2332,11 @@ fn prefetchTcp(sock: *SocketState) error{OutOfMemory}!void {
     sock.peek_offset = 0;
 }
 
+fn reportBroken(sock: *SocketState, err: wasi.errno_t) wasi.errno_t {
+    sock.broken = .reported;
+    return err;
+}
+
 fn tcpWrite(
     sock: *SocketState,
     iovs: [*]const wasi.ciovec_t,
@@ -2332,16 +2345,16 @@ fn tcpWrite(
     out_written: *usize,
 ) wasi.errno_t {
     out_written.* = 0;
-    const connect_err = requireConnected(sock);
+    const connect_err = requireConnected(sock, !sock.nonblocking and !flags.dontwait);
     if (connect_err != .SUCCESS) return connect_err;
     if (sock.wr_closed) return .PIPE;
-    if (sock.send_error != .SUCCESS) return takeError(&sock.send_error);
+    if (sock.send_error != .SUCCESS) return reportBroken(sock, takeError(&sock.send_error));
     const should_block = !sock.nonblocking and !flags.dontwait;
     for (0..iovs_len) |i| {
         const iov = iovs[i];
         var off: usize = 0;
         while (off < iov.len) {
-            const permit = checkTcpWrite(sock) orelse return if (out_written.* > 0) .SUCCESS else .PIPE;
+            const permit = checkTcpWrite(sock) orelse return if (out_written.* > 0) .SUCCESS else reportBroken(sock, .PIPE);
             if (permit == 0) {
                 if (!should_block) return if (out_written.* > 0) .SUCCESS else .AGAIN;
                 const pollable = @"[method]output-stream.subscribe"(sock.output);
@@ -2353,7 +2366,7 @@ fn tcpWrite(
             var ret: [12]u8 align(4) = @splat(0);
             @"[method]output-stream.write"(sock.output, iov.base + off, chunk, &ret);
             const write_err = tcpWriteResult(sock, &ret);
-            if (write_err != .SUCCESS) return if (out_written.* > 0) .SUCCESS else write_err;
+            if (write_err != .SUCCESS) return if (out_written.* > 0) .SUCCESS else reportBroken(sock, write_err);
             off += chunk;
             out_written.* += chunk;
         }
