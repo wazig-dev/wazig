@@ -6,9 +6,19 @@ const builtin = @import("builtin");
 const std = @import("std");
 const symbol = @import("../c.zig").symbol;
 const wasi = std.os.wasi;
+const p2 = wasi.p2;
+const p2_sockets = if (builtin.os.tag == .wasip2) @import("wasi_p2_sockets.zig") else struct {
+    const installed: ?*const p2.SocketOps = null;
+};
 
 comptime {
     if (!builtin.target.isWasiLibC()) @compileError("wasi_sources.zig is only for WASI");
+}
+
+inline fn socketOps(fd: wasi.fd_t) ?*const p2.SocketOps {
+    if (comptime builtin.os.tag != .wasip2) return null;
+    const ops = p2_sockets.installed orelse return null;
+    return if (ops.is_socket(fd)) ops else null;
 }
 
 // C library extern declarations (provided by musl/cloudlibc, linked separately)
@@ -238,6 +248,10 @@ fn getentropyImpl(buffer: [*]u8, len: usize) callconv(.c) c_int {
 // isatty.c
 // =========================================================================
 fn isattyImpl(fd: c_int) callconv(.c) c_int {
+    if (socketOps(fd) != null) {
+        std.c._errno().* = @backingInt(wasi.errno_t.NOTTY);
+        return 0;
+    }
     var statbuf: wasi.fdstat_t = undefined;
     const rc = wasi.fd_fdstat_get(fd, &statbuf);
     if (rc != .SUCCESS) {
@@ -257,6 +271,10 @@ fn isattyImpl(fd: c_int) callconv(.c) c_int {
 // __wasilibc_tell.c
 // =========================================================================
 fn wasilibcTellImpl(fildes: c_int) callconv(.c) i64 {
+    if (socketOps(fildes) != null) {
+        std.c._errno().* = ESPIPE;
+        return -1;
+    }
     var offset: wasi.filesize_t = undefined;
     const rc = wasi.fd_tell(fildes, &offset);
     if (rc != .SUCCESS) {
@@ -468,33 +486,42 @@ fn wasiFdAdvise(fd: wasi.fd_t, offset: wasi.filesize_t, len: wasi.filesize_t, ad
     return @backingInt(wasi.fd_advise(fd, offset, len, advice));
 }
 fn wasiFdAllocate(fd: wasi.fd_t, offset: wasi.filesize_t, len: wasi.filesize_t) callconv(.c) u16 {
+    if (socketOps(fd) != null) return @backingInt(wasi.errno_t.SPIPE);
     return @backingInt(wasi.fd_allocate(fd, offset, len));
 }
 fn wasiFdCloseWrap(fd: wasi.fd_t) callconv(.c) u16 {
+    if (socketOps(fd)) |ops| return @backingInt(ops.close(fd));
     return @backingInt(wasi.fd_close(fd));
 }
 fn wasiFdDatasync(fd: wasi.fd_t) callconv(.c) u16 {
+    if (socketOps(fd) != null) return @backingInt(wasi.errno_t.INVAL);
     return @backingInt(wasi.fd_datasync(fd));
 }
 fn wasiFdFdstatGet(fd: wasi.fd_t, buf: *wasi.fdstat_t) callconv(.c) u16 {
+    if (socketOps(fd)) |ops| return @backingInt(ops.fdstat_get(fd, buf));
     return @backingInt(wasi.fd_fdstat_get(fd, buf));
 }
 fn wasiFdFdstatSetFlags(fd: wasi.fd_t, flags: wasi.fdflags_t) callconv(.c) u16 {
+    if (socketOps(fd)) |ops| return @backingInt(ops.fdstat_set_flags(fd, flags));
     return @backingInt(wasi.fd_fdstat_set_flags(fd, flags));
 }
 fn wasiFdFdstatSetRights(fd: wasi.fd_t, base: wasi.rights_t, inheriting: wasi.rights_t) callconv(.c) u16 {
     return @backingInt(wasi.fd_fdstat_set_rights(fd, base, inheriting));
 }
 fn wasiFdFilestatGet(fd: wasi.fd_t, buf: *wasi.filestat_t) callconv(.c) u16 {
+    if (socketOps(fd)) |ops| return @backingInt(ops.filestat_get(fd, buf));
     return @backingInt(wasi.fd_filestat_get(fd, buf));
 }
 fn wasiFdFilestatSetSize(fd: wasi.fd_t, size: wasi.filesize_t) callconv(.c) u16 {
+    if (socketOps(fd) != null) return @backingInt(wasi.errno_t.INVAL);
     return @backingInt(wasi.fd_filestat_set_size(fd, size));
 }
 fn wasiFdFilestatSetTimes(fd: wasi.fd_t, atim: wasi.timestamp_t, mtim: wasi.timestamp_t, fst_flags: wasi.fstflags_t) callconv(.c) u16 {
+    if (socketOps(fd) != null) return @backingInt(wasi.errno_t.INVAL);
     return @backingInt(wasi.fd_filestat_set_times(fd, atim, mtim, fst_flags));
 }
 fn wasiFdPread(fd: wasi.fd_t, iovs: [*]const wasi.iovec_t, iovs_len: usize, offset: wasi.filesize_t, nread: *usize) callconv(.c) u16 {
+    if (socketOps(fd) != null) return @backingInt(wasi.errno_t.SPIPE);
     return @backingInt(wasi.fd_pread(fd, iovs, iovs_len, offset, nread));
 }
 fn wasiFdPrestatGet(fd: wasi.fd_t, buf: *wasi.prestat_t) callconv(.c) u16 {
@@ -504,9 +531,11 @@ fn wasiFdPrestatDirName(fd: wasi.fd_t, path: [*]u8, path_len: usize) callconv(.c
     return @backingInt(wasi.fd_prestat_dir_name(fd, path, path_len));
 }
 fn wasiFdPwrite(fd: wasi.fd_t, iovs: [*]const wasi.ciovec_t, iovs_len: usize, offset: wasi.filesize_t, nwritten: *usize) callconv(.c) u16 {
+    if (socketOps(fd) != null) return @backingInt(wasi.errno_t.SPIPE);
     return @backingInt(wasi.fd_pwrite(fd, iovs, iovs_len, offset, nwritten));
 }
 fn wasiFdRead(fd: wasi.fd_t, iovs: [*]const wasi.iovec_t, iovs_len: usize, nread: *usize) callconv(.c) u16 {
+    if (socketOps(fd)) |ops| return @backingInt(ops.read(fd, iovs, iovs_len, nread));
     return @backingInt(wasi.fd_read(fd, iovs, iovs_len, nread));
 }
 fn wasiFdReaddir(fd: wasi.fd_t, buf: [*]u8, buf_len: usize, cookie: wasi.dircookie_t, bufused: *usize) callconv(.c) u16 {
@@ -516,15 +545,19 @@ fn wasiFdRenumber(fd: wasi.fd_t, to: wasi.fd_t) callconv(.c) u16 {
     return @backingInt(wasi.fd_renumber(fd, to));
 }
 fn wasiFdSeek(fd: wasi.fd_t, offset: wasi.filedelta_t, whence: wasi.whence_t, newoffset: *wasi.filesize_t) callconv(.c) u16 {
+    if (socketOps(fd) != null) return @backingInt(wasi.errno_t.SPIPE);
     return @backingInt(wasi.fd_seek(fd, offset, whence, newoffset));
 }
 fn wasiFdSync(fd: wasi.fd_t) callconv(.c) u16 {
+    if (socketOps(fd) != null) return @backingInt(wasi.errno_t.INVAL);
     return @backingInt(wasi.fd_sync(fd));
 }
 fn wasiFdTell(fd: wasi.fd_t, newoffset: *wasi.filesize_t) callconv(.c) u16 {
+    if (socketOps(fd) != null) return @backingInt(wasi.errno_t.SPIPE);
     return @backingInt(wasi.fd_tell(fd, newoffset));
 }
 fn wasiFdWrite(fd: wasi.fd_t, iovs: [*]const wasi.ciovec_t, iovs_len: usize, nwritten: *usize) callconv(.c) u16 {
+    if (socketOps(fd)) |ops| return @backingInt(ops.write(fd, iovs, iovs_len, nwritten));
     return @backingInt(wasi.fd_write(fd, iovs, iovs_len, nwritten));
 }
 fn wasiPollOneoff(in: *const wasi.subscription_t, out: *wasi.event_t, nsubs: usize, nevents: *usize) callconv(.c) u16 {
@@ -2014,7 +2047,7 @@ comptime {
         symbol(&wasilibcDttoifImpl, "__wasilibc_dttoif");
 
         // accept-wasip1.c
-        if (builtin.os.tag != .wasip3) {
+        if (builtin.os.tag != .wasip2 and builtin.os.tag != .wasip3) {
             symbol(&acceptImpl, "accept");
             symbol(&accept4Impl, "accept4");
         }

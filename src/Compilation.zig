@@ -6565,6 +6565,7 @@ fn addCommonCCArgs(
                 .psx => try argv.append("-D__psx__"),
                 .psp => try argv.append("-D__PSP__"),
                 .vita => try argv.append("-D__vita__"),
+                .wasip2 => try argv.append("-D__wasilibc_use_wasip2"),
                 .wasip3 => {
                     try argv.append("-D__wasip3__");
                     if (comp.config.link_libc) {

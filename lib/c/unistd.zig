@@ -2,10 +2,20 @@ const builtin = @import("builtin");
 
 const std = @import("std");
 const linux = if (builtin.os.tag == .linux) std.os.linux else struct {};
+const p2 = std.os.wasi.p2;
+const p2_sockets = if (builtin.os.tag == .wasip2) @import("wasi_p2_sockets.zig") else struct {
+    const installed: ?*const p2.SocketOps = null;
+};
 
 const symbol = @import("../c.zig").symbol;
 const errno = @import("../c.zig").errno;
 const errnoSize = @import("../c.zig").errnoSize;
+
+inline fn socketOps(fd: c_int) ?*const p2.SocketOps {
+    if (comptime builtin.os.tag != .wasip2) return null;
+    const ops = p2_sockets.installed orelse return null;
+    return if (ops.is_socket(fd)) ops else null;
+}
 
 comptime {
     if (builtin.target.isMuslLibC()) {
@@ -690,6 +700,12 @@ fn posix_close(fd: std.c.fd_t, _: c_int) callconv(.c) c_int {
 }
 
 fn closeWasi(fd: std.c.fd_t) callconv(.c) c_int {
+    if (socketOps(fd)) |ops| {
+        const result = ops.close(fd);
+        if (result == .SUCCESS) return 0;
+        std.c._errno().* = @backingInt(result);
+        return -1;
+    }
     switch (std.os.wasi.fd_close(fd)) {
         .SUCCESS => return 0,
         else => |e| {

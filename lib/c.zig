@@ -180,6 +180,9 @@ comptime {
             _ = @import("c/wasi_sockets.zig");
         } else {
             _ = @import("c/wasi_thread_stub.zig");
+            if (builtin.os.tag == .wasip2) {
+                _ = @import("c/wasi_sockets.zig");
+            }
         }
         _ = @import("c/sys/utsname.zig");
     }
