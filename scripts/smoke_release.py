@@ -684,8 +684,8 @@ class Smoke:
             # Compiling and linking with one command gives the same errors.
             keep_parse = "-Wl,--no-entry,--export=parse" if target in wasi_targets else "-Wl,-e,parse"
             for inputs in (objects[:2], ["nostdlib.c", "nostdlib.cpp"]):
-                self.expect(self.run_failing([*link, *inputs, "-nostdlib", keep_parse]), "undefined symbol: atoi")
-                self.expect(self.run_failing([*link, *inputs, "-nostdlib++"]), "undefined symbol: operator new")
+                self.expect(self.run_failing([*link, *inputs, "-nostdlib", keep_parse]), ": atoi")
+                self.expect(self.run_failing([*link, *inputs, "-nostdlib++"]), ": operator new")
 
     def cc_preprocess_several_files(self) -> None:
         """-E and -M write the results of several files to stdout, in the order of the files."""

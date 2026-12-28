@@ -2689,6 +2689,14 @@ fn emitNameSection(
     try appendLeb128(gpa, binary_bytes, @as(u32, name_name.len));
     try binary_bytes.appendSlice(gpa, name_name);
 
+    if (!wasm.base.isRelocatable()) {
+        const sub_offset = try reserveCustomSectionHeader(gpa, binary_bytes);
+        defer replaceHeader(binary_bytes, sub_offset, @backingInt(std.wasm.NameSubsection.module));
+        const name = std.fs.path.basename(wasm.base.emit.sub_path);
+        try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(name.len)));
+        try binary_bytes.appendSlice(gpa, name);
+    }
+
     {
         const sub_offset = try reserveCustomSectionHeader(gpa, binary_bytes);
         defer replaceHeader(binary_bytes, sub_offset, @backingInt(std.wasm.NameSubsection.function));
@@ -2699,17 +2707,11 @@ fn emitNameSection(
         );
         try appendLeb128(gpa, binary_bytes, total_functions);
 
-        for (f.function_imports.keys(), 0..) |name_index, function_index| {
-            const name = name_index.slice(wasm);
-            try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(function_index)));
-            try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(name.len)));
-            try binary_bytes.appendSlice(gpa, name);
+        for (f.function_imports.keys(), 0..) |name, function_index| {
+            try appendFunctionName(gpa, binary_bytes, function_index, name.slice(wasm), "");
         }
-        for (f.intrinsic_function_imports.keys(), f.function_imports.entries.len..) |name_index, function_index| {
-            const name = name_index.slice(wasm);
-            try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(function_index)));
-            try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(name.len)));
-            try binary_bytes.appendSlice(gpa, name);
+        for (f.intrinsic_function_imports.keys(), f.function_imports.entries.len..) |name, function_index| {
+            try appendFunctionName(gpa, binary_bytes, function_index, name.slice(wasm), "");
         }
         for (
             wasm.functions.keys(),
@@ -2718,17 +2720,11 @@ fn emitNameSection(
         ) |resolution, def_index, function_index| {
             const func_idx: Wasm.FunctionIndex = @fromBackingInt(@intCast(def_index));
             const name = exportedFunctionName(wasm, func_idx) orelse resolution.name(wasm).?;
-            try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(function_index)));
-            try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(name.len)));
-            try binary_bytes.appendSlice(gpa, name);
+            try appendFunctionName(gpa, binary_bytes, function_index, name, "");
         }
         for (f.command_exports.keys(), total_functions - f.command_exports.entries.len..) |func_idx, function_index| {
             const name = exportedFunctionName(wasm, func_idx) orelse func_idx.ptr(wasm).name(wasm).?;
-            const suffix = ".command_export";
-            try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(function_index)));
-            try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(name.len + suffix.len)));
-            try binary_bytes.appendSlice(gpa, name);
-            try binary_bytes.appendSlice(gpa, suffix);
+            try appendFunctionName(gpa, binary_bytes, function_index, name, ".command_export");
         }
     }
 
@@ -2791,6 +2787,21 @@ fn emitNameSection(
     }
 }
 
+fn appendFunctionName(
+    gpa: Allocator,
+    binary_bytes: *ArrayList(u8),
+    function_index: usize,
+    name: []const u8,
+    suffix: []const u8,
+) !void {
+    const demangled: Wasm.DemangledName = .init(name);
+    defer demangled.deinit();
+    try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(function_index)));
+    try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(demangled.name.len + suffix.len)));
+    try binary_bytes.appendSlice(gpa, demangled.name);
+    try binary_bytes.appendSlice(gpa, suffix);
+}
+
 fn exportedFunctionName(wasm: *const Wasm, func_idx: Wasm.FunctionIndex) ?[]const u8 {
     for (wasm.function_exports.keys(), wasm.function_exports.values()) |exp_name, exp_func_idx| {
         if (exp_func_idx == func_idx) return exp_name.slice(wasm);
@@ -2824,7 +2835,7 @@ fn checkTlsAccess(
         Wasm.ObjectDataImport.Resolution.fromSyntheticName(wasm, name) orelse {
         // Without `allow_undefined`, a strong one is reported with other undefined data.
         if (allow_undefined or !f.data_imports.contains(name)) {
-            access.addError(wasm, "undefined thread-local data: {s}", .{name.slice(wasm)});
+            access.addError(wasm, "undefined thread-local data: {f}", .{name.fmtSymbol(wasm)});
         }
         return;
     };
@@ -2837,7 +2848,7 @@ fn checkTlsAccess(
         else => if (resolution.isSynthetic()) .none else .zig_object_nofile,
     };
     var err = try wasm.base.comp.link_diags.addErrorWithNotes(2);
-    try err.addMsg("symbol '{s}' is accessed as thread-local, but it is not", .{name.slice(wasm)});
+    try err.addMsg("symbol '{f}' is accessed as thread-local, but it is not", .{name.fmtSymbol(wasm)});
     access.addNote(&err, "accessed here", .{});
     definition.addNote(&err, "defined here", .{});
 }
@@ -3523,8 +3534,8 @@ fn chooseImportTypes(f: *Flush, wasm: *Wasm) !void {
             const import_type = id.functionType(wasm);
             if (import_type != call.type) call.location.addError(
                 wasm,
-                "function signature mismatch: {s} is declared as {f}, but called as {f}",
-                .{ name.slice(wasm), import_type.fmt(wasm), call.type.fmt(wasm) },
+                "function signature mismatch: {f} is declared as {f}, but called as {f}",
+                .{ name.fmtSymbol(wasm), import_type.fmt(wasm), call.type.fmt(wasm) },
             );
         }
     }
@@ -3591,7 +3602,7 @@ fn addImportCall(
     } else if (gop.value_ptr.type != call.type) {
         // Nobody knows which type is right.
         var err = try wasm.base.comp.link_diags.addErrorWithNotes(2);
-        try err.addMsg("function signature mismatch: {s}", .{name.slice(wasm)});
+        try err.addMsg("function signature mismatch: {f}", .{name.fmtSymbol(wasm)});
         gop.value_ptr.location.addNote(&err, "called as {f} here", .{gop.value_ptr.type.fmt(wasm)});
         call.location.addNote(&err, "called as {f} here", .{call.type.fmt(wasm)});
     }
@@ -3658,15 +3669,15 @@ fn trapForCall(
     const definition_location = definition.sourceLocation(wasm);
     if (wasm.fatal_warnings) {
         var err = try wasm.base.comp.link_diags.addErrorWithNotes(2);
-        try err.addMsg("function signature mismatch: {s}", .{name.slice(wasm)});
+        try err.addMsg("function signature mismatch: {f}", .{name.fmtSymbol(wasm)});
         definition_location.addNote(&err, "defined as {f} here", .{definition_type.fmt(wasm)});
         call_location.addNote(&err, "called as {f} here", .{call_type.fmt(wasm)});
     } else std.log.warn(
-        \\function signature mismatch: {s}
+        \\function signature mismatch: {f}
         \\    defined as {f} in {f}
         \\    called as {f} in {f}, which traps
     , .{
-        name.slice(wasm),
+        name.fmtSymbol(wasm),
         definition_type.fmt(wasm),
         definition_location.fmt(wasm),
         call_type.fmt(wasm),

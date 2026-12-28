@@ -37,6 +37,7 @@ const mem = std.mem;
 
 const Mir = @import("../codegen/wasm/Mir.zig");
 const CodeGen = @import("../codegen/wasm/CodeGen.zig");
+const llvm = @import("../codegen/llvm/bindings.zig");
 const abi = @import("../codegen/wasm/abi.zig");
 const Compilation = @import("../Compilation.zig");
 const Dwarf = @import("Dwarf.zig");
@@ -996,11 +997,11 @@ pub const SourceLocation = enum(u32) {
         switch (sl.unpack(wasm)) {
             .object_index => |i| if (wasm.lto.fileThatNeeds(i, name)) |file| {
                 const diags = &wasm.base.comp.link_diags;
-                return diags.addError("{f}: undefined " ++ kind ++ ": {s}", .{ file.path, name.slice(wasm) });
+                return diags.addError("{f}: undefined " ++ kind ++ ": {f}", .{ file.path, name.fmtSymbol(wasm) });
             },
             else => {},
         }
-        sl.addError(wasm, "undefined " ++ kind ++ ": {s}", .{name.slice(wasm)});
+        sl.addError(wasm, "undefined " ++ kind ++ ": {f}", .{name.fmtSymbol(wasm)});
     }
 
     pub fn addNote(
@@ -3434,10 +3435,46 @@ pub const String = enum(u32) {
         return start_slice[0..mem.findScalar(u8, start_slice, 0).? :0];
     }
 
+    /// For the name of a symbol in a message.
+    pub fn fmtSymbol(index: String, wasm: *const Wasm) SymbolFormatter {
+        return .{ .name = index.slice(wasm) };
+    }
+
+    pub const SymbolFormatter = struct {
+        name: []const u8,
+
+        pub fn format(formatter: SymbolFormatter, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            const demangled: DemangledName = .init(formatter.name);
+            defer demangled.deinit();
+            try writer.writeAll(demangled.name);
+        }
+    };
+
     pub fn toOptional(i: String) OptionalString {
         const result: OptionalString = @fromBackingInt(@intCast(@backingInt(i)));
         assert(result != .none);
         return result;
+    }
+};
+
+/// The name of a symbol as in the source code, also for C++ and Rust.
+pub const DemangledName = struct {
+    name: []const u8,
+    allocation: ?[*:0]u8 = null,
+
+    pub fn init(name: []const u8) DemangledName {
+        // Clang calls `main` differently if it has parameters.
+        if (mem.eql(u8, name, "__main_argc_argv")) return .{ .name = "main" };
+        if (build_options.have_llvm and (mem.startsWith(u8, name, "_Z") or mem.startsWith(u8, name, "_R"))) {
+            if (llvm.Demangle(name.ptr, name.len)) |demangled| {
+                return .{ .name = mem.span(demangled), .allocation = demangled };
+            }
+        }
+        return .{ .name = name };
+    }
+
+    pub fn deinit(demangled: DemangledName) void {
+        if (build_options.have_llvm) std.c.free(demangled.allocation);
     }
 };
 
@@ -4772,7 +4809,7 @@ fn checkSymbolKind(
         const imports = &@field(wasm, "object_" ++ @tagName(object_kind) ++ "_imports");
         if (imports.getPtr(name)) |import| {
             var err = try wasm.base.comp.link_diags.addErrorWithNotes(2);
-            try err.addMsg("symbol type mismatch: {s}", .{name.slice(wasm)});
+            try err.addMsg("symbol type mismatch: {f}", .{name.fmtSymbol(wasm)});
             location.addNote(&err, "{s} as {s} here", .{
                 if (is_defined) "defined" else "used", kind.description(),
             });
@@ -4814,7 +4851,7 @@ fn resolveZcuCollision(
     if (import.resolution == .unresolved) return;
     if (linkage == .strong and import.flags.binding == .strong) {
         var err = try wasm.base.comp.link_diags.addErrorWithNotes(1);
-        try err.addMsg("symbol collision: {s}", .{name.slice(wasm)});
+        try err.addMsg("symbol collision: {f}", .{name.fmtSymbol(wasm)});
         import.source_location.addNote(&err, "defined here and in the Zig code", .{});
         return;
     }

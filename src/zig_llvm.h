@@ -147,6 +147,9 @@ struct ZigLLVMBitcodeSymbol {
 // Fails if the bitcode is for another architecture than `arch`.
 //
 // On error, populates `*error_message`, which the caller frees using `free`, and returns `true`.
+/// Returns null if the name is not mangled. The caller has to free the result.
+ZIG_EXTERN_C char *ZigLLVMDemangle(const char *name_ptr, size_t name_len);
+
 ZIG_EXTERN_C bool ZigLLVMReadBitcodeSymbols(const char *bytes_ptr, size_t bytes_len, const char *arch, void *context,
     void (*on_symbol)(void *context, const ZigLLVMBitcodeSymbol *symbol), char **error_message);
 

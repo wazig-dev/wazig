@@ -109,6 +109,38 @@ pub fn build(b: *std.Build) void {
         for (run_program.dependencies.items) |link_program| link_step.dependOn(link_program);
     }
 
+    // C++ names are readable in errors and in the output.
+    for (std.enums.values(Linker)) |linker| {
+        const missing = b.addSystemCommand(&.{
+            b.graph.zig_exe, "build-exe", "-target", "wasm32-wasi", "-fno-entry", linker.flag(),
+        });
+        missing.setName(b.fmt("an undefined C++ function with {t}", .{linker}));
+        missing.addFileArg(b.path("missing.cpp"));
+        missing.expectExitCode(1);
+        missing.expectStdErrMatch(": app::missing(char const*, unsigned long)");
+        link_step.dependOn(&missing.step);
+
+        const names = b.addSystemCommand(&.{
+            b.graph.zig_exe, "build-exe", "-target", "wasm32-wasi", "-fno-entry", "--export=run", linker.flag(),
+        });
+        names.setName(b.fmt("C++ names with {t}", .{linker}));
+        names.addFileArg(b.path("names.cpp"));
+        const check = b.addSystemCommand(&.{ b.graph.zig_exe, "run" });
+        check.addFileArg(b.path("check_strings.zig"));
+        check.addArg("--");
+        const program = names.addPrefixedOutputFileArg("-femit-bin=", "names.wasm");
+        check.addFileArg(program);
+        check.addArg("app::length(app::Point const&, unsigned int)");
+        link_step.dependOn(&check.step);
+
+        // Wasmtime shows the name of the module.
+        const run = b.addSystemCommand(&.{ "wasmtime", "run", "--invoke", "run" });
+        run.addFileArg(program);
+        run.expectExitCode(134);
+        run.expectStdErrMatch("names.wasm!app::length(app::Point const&, unsigned int)");
+        run_step.dependOn(&run.step);
+    }
+
     // The linkers sort data by name, so the names in runtime libraries must be the same in each build. If
     // they depend on the thread that compiles the library, the number of threads makes a difference.
     const compare = b.addSystemCommand(&.{ b.graph.zig_exe, "run" });

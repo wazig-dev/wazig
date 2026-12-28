@@ -24,6 +24,7 @@
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Analysis/TargetTransformInfo.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
+#include <llvm/Demangle/Demangle.h>
 #include <llvm/IR/DiagnosticInfo.h>
 #include <llvm/IR/DiagnosticPrinter.h>
 #include <llvm/IR/InlineAsm.h>
@@ -505,6 +506,12 @@ bool ZigLLVMWriteArchive(const char *archive_name, const char **file_names, size
     }
 
     return false;
+}
+
+char *ZigLLVMDemangle(const char *name_ptr, size_t name_len) {
+    std::string result;
+    if (!nonMicrosoftDemangle(std::string_view(name_ptr, name_len), result)) return nullptr;
+    return strdup(result.c_str());
 }
 
 bool ZigLLVMReadBitcodeSymbols(const char *bytes_ptr, size_t bytes_len, const char *arch, void *context,

@@ -1472,7 +1472,7 @@ fn resolveSymbol(
                 if (gop.value_ptr.resolution == .unresolved) {
                     if (gop.value_ptr.module_name != ptr.module_name.toOptional()) {
                         var err = try diags.addErrorWithNotes(2);
-                        try err.addMsg("symbol '{s}' mismatching module names", .{name.slice(wasm)});
+                        try err.addMsg("symbol '{f}' mismatching module names", .{name.fmtSymbol(wasm)});
                         if (gop.value_ptr.module_name.slice(wasm)) |module_name| {
                             gop.value_ptr.source_location.addNote(&err, "module '{s}' here", .{module_name});
                         } else {
@@ -1483,7 +1483,7 @@ fn resolveSymbol(
                     }
                     if (gop.value_ptr.name != ptr.name) {
                         var err = try diags.addErrorWithNotes(2);
-                        try err.addMsg("symbol '{s}' mismatching import names", .{name.slice(wasm)});
+                        try err.addMsg("symbol '{f}' mismatching import names", .{name.fmtSymbol(wasm)});
                         gop.value_ptr.source_location.addNote(&err, "imported as '{s}' here", .{gop.value_ptr.name.slice(wasm)});
                         source_location.addNote(&err, "imported as '{s}' here", .{ptr.name.slice(wasm)});
                         return;
@@ -1515,14 +1515,14 @@ fn resolveSymbol(
                 const existing_ty = gop.value_ptr.type();
                 if (ptr.valtype != existing_ty.valtype) {
                     var err = try diags.addErrorWithNotes(2);
-                    try err.addMsg("symbol '{s}' mismatching global types", .{name.slice(wasm)});
+                    try err.addMsg("symbol '{f}' mismatching global types", .{name.fmtSymbol(wasm)});
                     gop.value_ptr.source_location.addNote(&err, "type {s} here", .{@tagName(existing_ty.valtype)});
                     source_location.addNote(&err, "type {s} here", .{@tagName(ptr.valtype)});
                     return;
                 }
                 if (ptr.mutable != existing_ty.mutable and !linkerDefinesGlobalMutability(wasm, name)) {
                     var err = try diags.addErrorWithNotes(2);
-                    try err.addMsg("symbol '{s}' mismatching global mutability", .{name.slice(wasm)});
+                    try err.addMsg("symbol '{f}' mismatching global mutability", .{name.fmtSymbol(wasm)});
                     gop.value_ptr.source_location.addNote(&err, "{s} here", .{
                         if (existing_ty.mutable) "mutable" else "not mutable",
                     });
@@ -1534,7 +1534,7 @@ fn resolveSymbol(
                 if (gop.value_ptr.resolution == .unresolved) {
                     if (gop.value_ptr.module_name != ptr.module_name.toOptional()) {
                         var err = try diags.addErrorWithNotes(2);
-                        try err.addMsg("symbol '{s}' mismatching module names", .{name.slice(wasm)});
+                        try err.addMsg("symbol '{f}' mismatching module names", .{name.fmtSymbol(wasm)});
                         if (gop.value_ptr.module_name.slice(wasm)) |module_name| {
                             gop.value_ptr.source_location.addNote(&err, "module '{s}' here", .{module_name});
                         } else {
@@ -1545,7 +1545,7 @@ fn resolveSymbol(
                     }
                     if (gop.value_ptr.name != ptr.name) {
                         var err = try diags.addErrorWithNotes(2);
-                        try err.addMsg("symbol '{s}' mismatching import names", .{name.slice(wasm)});
+                        try err.addMsg("symbol '{f}' mismatching import names", .{name.fmtSymbol(wasm)});
                         gop.value_ptr.source_location.addNote(&err, "imported as '{s}' here", .{gop.value_ptr.name.slice(wasm)});
                         source_location.addNote(&err, "imported as '{s}' here", .{ptr.name.slice(wasm)});
                         return;
@@ -1577,7 +1577,7 @@ fn resolveSymbol(
             if (gop.found_existing) {
                 if (gop.value_ptr.type != type_index) {
                     var err = try diags.addErrorWithNotes(2);
-                    try err.addMsg("symbol '{s}' mismatching tag signatures", .{name.slice(wasm)});
+                    try err.addMsg("symbol '{f}' mismatching tag signatures", .{name.fmtSymbol(wasm)});
                     gop.value_ptr.source_location.addNote(&err, "tag has type {f} here", .{
                         gop.value_ptr.type.fmt(wasm),
                     });
@@ -1587,7 +1587,7 @@ fn resolveSymbol(
                 if (gop.value_ptr.resolution == .unresolved) {
                     if (gop.value_ptr.module_name != ptr.module_name.toOptional()) {
                         var err = try diags.addErrorWithNotes(2);
-                        try err.addMsg("symbol '{s}' mismatching module names", .{name.slice(wasm)});
+                        try err.addMsg("symbol '{f}' mismatching module names", .{name.fmtSymbol(wasm)});
                         if (gop.value_ptr.module_name.slice(wasm)) |module_name| {
                             gop.value_ptr.source_location.addNote(&err, "module '{s}' here", .{module_name});
                         } else {
@@ -1598,7 +1598,7 @@ fn resolveSymbol(
                     }
                     if (gop.value_ptr.name != ptr.name) {
                         var err = try diags.addErrorWithNotes(2);
-                        try err.addMsg("symbol '{s}' mismatching import names", .{name.slice(wasm)});
+                        try err.addMsg("symbol '{f}' mismatching import names", .{name.fmtSymbol(wasm)});
                         gop.value_ptr.source_location.addNote(&err, "imported as '{s}' here", .{gop.value_ptr.name.slice(wasm)});
                         source_location.addNote(&err, "imported as '{s}' here", .{ptr.name.slice(wasm)});
                         return;
@@ -1627,14 +1627,14 @@ fn resolveSymbol(
                 const existing_reftype = gop.value_ptr.flags.ref_type.to();
                 if (ptr.ref_type != existing_reftype) {
                     var err = try diags.addErrorWithNotes(2);
-                    try err.addMsg("symbol '{s}' mismatching table reftypes", .{name.slice(wasm)});
+                    try err.addMsg("symbol '{f}' mismatching table reftypes", .{name.fmtSymbol(wasm)});
                     gop.value_ptr.source_location.addNote(&err, "{s} here", .{@tagName(existing_reftype)});
                     source_location.addNote(&err, "{s} here", .{@tagName(ptr.ref_type)});
                     return;
                 }
                 if (gop.value_ptr.module_name != ptr.module_name) {
                     var err = try diags.addErrorWithNotes(2);
-                    try err.addMsg("symbol '{s}' mismatching module names", .{name.slice(wasm)});
+                    try err.addMsg("symbol '{f}' mismatching module names", .{name.fmtSymbol(wasm)});
                     gop.value_ptr.source_location.addNote(&err, "module '{s}' here", .{
                         gop.value_ptr.module_name.slice(wasm),
                     });
@@ -1643,7 +1643,7 @@ fn resolveSymbol(
                 }
                 if (gop.value_ptr.name != ptr.name) {
                     var err = try diags.addErrorWithNotes(2);
-                    try err.addMsg("symbol '{s}' mismatching import names", .{name.slice(wasm)});
+                    try err.addMsg("symbol '{f}' mismatching import names", .{name.fmtSymbol(wasm)});
                     gop.value_ptr.source_location.addNote(&err, "imported as '{s}' here", .{gop.value_ptr.name.slice(wasm)});
                     source_location.addNote(&err, "imported as '{s}' here", .{ptr.name.slice(wasm)});
                     return;
@@ -1722,7 +1722,7 @@ fn resolveSymbol(
                     return;
                 }
                 var err = try diags.addErrorWithNotes(2);
-                try err.addMsg("symbol collision: {s}", .{name.slice(wasm)});
+                try err.addMsg("symbol collision: {f}", .{name.fmtSymbol(wasm)});
                 gop.value_ptr.source_location.addNote(&err, "exported as {f} here", .{gop.value_ptr.type.fmt(wasm)});
                 source_location.addNote(&err, "exported as {f} here", .{ptr.type_index.fmt(wasm)});
                 return;
@@ -1750,14 +1750,14 @@ fn resolveSymbol(
                 const existing_ty = gop.value_ptr.type();
                 if (new_ty.valtype != existing_ty.valtype) {
                     var err = try diags.addErrorWithNotes(2);
-                    try err.addMsg("symbol '{s}' mismatching global types", .{name.slice(wasm)});
+                    try err.addMsg("symbol '{f}' mismatching global types", .{name.fmtSymbol(wasm)});
                     gop.value_ptr.source_location.addNote(&err, "type {s} here", .{@tagName(existing_ty.valtype)});
                     source_location.addNote(&err, "type {s} here", .{@tagName(new_ty.valtype)});
                     return;
                 }
                 if (new_ty.mutable != existing_ty.mutable) {
                     var err = try diags.addErrorWithNotes(2);
-                    try err.addMsg("symbol '{s}' mismatching global mutability", .{name.slice(wasm)});
+                    try err.addMsg("symbol '{f}' mismatching global mutability", .{name.fmtSymbol(wasm)});
                     gop.value_ptr.source_location.addNote(&err, "{s} here", .{
                         if (existing_ty.mutable) "mutable" else "not mutable",
                     });
@@ -1780,7 +1780,7 @@ fn resolveSymbol(
                     return;
                 }
                 var err = try diags.addErrorWithNotes(2);
-                try err.addMsg("symbol collision: {s}", .{name.slice(wasm)});
+                try err.addMsg("symbol collision: {f}", .{name.fmtSymbol(wasm)});
                 gop.value_ptr.source_location.addNote(&err, "exported as {s} here", .{@tagName(existing_ty.valtype)});
                 source_location.addNote(&err, "exported as {s} here", .{@tagName(new_ty.valtype)});
                 return;
@@ -1805,7 +1805,7 @@ fn resolveSymbol(
             if (gop.found_existing) {
                 if (gop.value_ptr.type != ptr.type_index) {
                     var err = try diags.addErrorWithNotes(2);
-                    try err.addMsg("symbol '{s}' mismatching tag signatures", .{name.slice(wasm)});
+                    try err.addMsg("symbol '{f}' mismatching tag signatures", .{name.fmtSymbol(wasm)});
                     gop.value_ptr.source_location.addNote(&err, "tag has type {f} here", .{
                         gop.value_ptr.type.fmt(wasm),
                     });
@@ -1823,7 +1823,7 @@ fn resolveSymbol(
                 }
                 if (ptr.flags.binding == .weak) return;
                 var err = try diags.addErrorWithNotes(2);
-                try err.addMsg("symbol collision: {s}", .{name.slice(wasm)});
+                try err.addMsg("symbol collision: {f}", .{name.fmtSymbol(wasm)});
                 gop.value_ptr.source_location.addNote(&err, "tag has type {f} here", .{
                     gop.value_ptr.type.fmt(wasm),
                 });
@@ -1868,7 +1868,7 @@ fn resolveSymbol(
                     return;
                 }
                 var err = try diags.addErrorWithNotes(2);
-                try err.addMsg("symbol collision: {s}", .{name.slice(wasm)});
+                try err.addMsg("symbol collision: {f}", .{name.fmtSymbol(wasm)});
                 gop.value_ptr.source_location.addNote(&err, "exported here", .{});
                 source_location.addNote(&err, "exported here", .{});
                 return;

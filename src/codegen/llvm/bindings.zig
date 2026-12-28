@@ -335,6 +335,10 @@ extern fn ZigLLVMWriteArchive(
     err_msg_out: *[*:0]u8,
 ) bool;
 
+/// Returns null if the name is not mangled. The caller has to free the result.
+pub const Demangle = ZigLLVMDemangle;
+extern fn ZigLLVMDemangle(name_ptr: [*]const u8, name_len: usize) ?[*:0]u8;
+
 pub const BitcodeSymbol = extern struct {
     name_ptr: [*]const u8,
     name_len: usize,
