@@ -129,7 +129,7 @@ const FunctionSymbolIndex = enum(u32) {
 };
 
 /// Index into SYMTAB_DATA.
-const DataSymbolIndex = enum(u32) {
+pub const DataSymbolIndex = enum(u32) {
     _,
 
     fn fromOutputDataIndex(i: Wasm.OutputDataIndex) DataSymbolIndex {
@@ -153,12 +153,17 @@ const DataSymbolIndex = enum(u32) {
     }
 
     fn fromSymbolName(wasm: *const Wasm, name: String) DataSymbolIndex {
+        return fromSymbolNameOptional(wasm, name).?;
+    }
+
+    pub fn fromSymbolNameOptional(wasm: *const Wasm, name: String) ?DataSymbolIndex {
         const f = &wasm.flush_buffer;
         if (f.data_imports.getIndex(name)) |i| return @fromBackingInt(@intCast(i));
         if (f.data_exports.getIndex(name)) |i| return @fromBackingInt(@intCast(
             f.data_imports.entries.len + wasm.datas.entries.len + i,
         ));
-        return fromOutputDataIndex(.fromSymbolName(wasm, name));
+        const resolution = wasm.dataResolutionByName(name) orelse return null;
+        return fromOutputDataIndex(Wasm.OutputDataIndex.fromResolution(wasm, resolution) orelse return null);
     }
 };
 
@@ -191,12 +196,23 @@ const IndirectFunctionTableIndex = enum(u32) {
     }
 };
 
-const SymbolTableOffsets = struct {
+/// The index of the first symbol of each kind.
+pub const SymbolTableOffsets = struct {
     function: u32,
     data: u32,
     global: u32,
     tag: u32,
+    section: u32,
     table: u32,
+
+    pub const zero: SymbolTableOffsets = .{
+        .function = 0,
+        .data = 0,
+        .global = 0,
+        .tag = 0,
+        .section = 0,
+        .table = 0,
+    };
 };
 
 const FunctionExportSymbol = struct {
@@ -888,6 +904,8 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         var primary_names: std.StringHashMapUnmanaged(void) = .empty;
         defer primary_names.deinit(gpa);
         for (wasm.functions.keys()) |resolution| {
+            // A local function can have the same name as a global one.
+            if (resolution.flags(wasm).binding == .local) continue;
             if (resolution.name(wasm)) |name| try primary_names.put(gpa, name, {});
         }
         for (wasm.object_function_imports.keys(), wasm.object_function_imports.values()) |name, import| {
@@ -2153,7 +2171,13 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         section_index += 1;
     }
 
+    f.custom_sections.clear(gpa);
+    if (!wasm.base.isStaticLib()) try f.custom_sections.collect(wasm);
+
     if (is_obj) {
+        const first_custom_section = section_index;
+        try f.custom_sections.write(wasm, binary_bytes, &.{});
+
         var symbol_table_offsets: SymbolTableOffsets = undefined;
         {
             const header_offset = try reserveCustomSectionHeader(gpa, binary_bytes);
@@ -2204,6 +2228,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                         f.data_imports.entries.len + wasm.datas.entries.len + f.data_exports.entries.len +
                         f.global_imports.entries.len + wasm.globals.entries.len +
                         f.tag_imports.entries.len + wasm.tags.entries.len +
+                        f.custom_sections.sections.entries.len +
                         wasm.table_imports.entries.len + wasm.tables.entries.len,
                 );
                 try appendLeb128(gpa, binary_bytes, total_symbols);
@@ -2326,15 +2351,13 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 // SYMTAB_GLOBAL
                 {
                     symbol_table_offsets.global = symbol_count;
-                    for (f.global_imports.values(), 0..) |i, global_index| {
+                    for (f.global_imports.keys(), f.global_imports.values(), 0..) |name, i, global_index| {
                         try binary_bytes.append(gpa, @backingInt(Object.Symbol.Tag.global));
                         const flags = i.flags(wasm);
                         assert(flags.undefined);
                         try appendLeb128(gpa, binary_bytes, flags.toAbiInteger());
                         try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(global_index)));
-                        if (flags.explicit_name) {
-                            unreachable; // never set
-                        }
+                        if (flags.explicit_name) try appendName(gpa, binary_bytes, name.slice(wasm));
                         symbol_count += 1;
                     }
                     for (wasm.globals.keys(), f.global_imports.entries.len..) |resolution, global_index| {
@@ -2382,21 +2405,26 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
 
                 // SYMTAB_SECTION
                 {
-                    // TODO not parsed correctly yet
+                    symbol_table_offsets.section = symbol_count;
+                    const flags: Wasm.SymbolFlags = .{ .binding = .local };
+                    for (first_custom_section..first_custom_section + f.custom_sections.sections.count()) |section| {
+                        try binary_bytes.append(gpa, @backingInt(Object.Symbol.Tag.section));
+                        try appendLeb128(gpa, binary_bytes, flags.toAbiInteger());
+                        try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(section)));
+                        symbol_count += 1;
+                    }
                 }
 
                 // SYMTAB_TABLE
                 {
                     symbol_table_offsets.table = symbol_count;
-                    for (wasm.table_imports.values(), 0..) |i, table_index| {
+                    for (wasm.table_imports.keys(), wasm.table_imports.values(), 0..) |name, i, table_index| {
                         try binary_bytes.append(gpa, @backingInt(Object.Symbol.Tag.table));
                         const flags = i.value(wasm).flags;
                         assert(flags.undefined);
                         try appendLeb128(gpa, binary_bytes, flags.toAbiInteger());
                         try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(table_index)));
-                        if (flags.explicit_name) {
-                            unreachable; // never set
-                        }
+                        if (flags.explicit_name) try appendName(gpa, binary_bytes, name.slice(wasm));
                         symbol_count += 1;
                     }
                     for (wasm.tables.keys(), wasm.table_imports.entries.len..) |resolution, table_index| {
@@ -2451,13 +2479,10 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             f.data_relocs.items,
             symbol_table_offsets,
         );
+        try f.custom_sections.writeRelocations(wasm, binary_bytes, first_custom_section, symbol_table_offsets);
     } else if (comp.config.debug_format != .strip) {
         try emitNameSection(wasm, f.data_segment_groups.items, binary_bytes);
     }
-
-    f.custom_sections.clear(gpa);
-    // An object does not get them yet, because it needs their relocations too (#94).
-    if (!is_obj and !wasm.base.isStaticLib()) try f.custom_sections.collect(wasm);
 
     // The optimizer moves code, and removes functions.
     const optimize = wasm.hasOptimizer() and
@@ -2492,7 +2517,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         binary_bytes.shrinkRetainingCapacity(len);
     }
 
-    try f.custom_sections.write(wasm, binary_bytes, f.large_functions.items);
+    if (!is_obj) try f.custom_sections.write(wasm, binary_bytes, f.large_functions.items);
 
     if (comp.config.debug_format != .strip) try emitProducersSection(wasm, binary_bytes);
     if (comp.config.debug_format != .strip or is_obj) try emitFeaturesSection(wasm, binary_bytes);
@@ -3319,7 +3344,7 @@ fn emitRelocSection(
             => {
                 const symbol_index: u32 = switch (r.pointee) {
                     .function => |function| symbol_table_offsets.function + @backingInt(function),
-                    .function_symbol => |name| functionSymbolTableIndex(wasm, symbol_table_offsets, name),
+                    .function_symbol => |name| functionSymbolTableIndex(wasm, symbol_table_offsets, name).?,
                     else => unreachable,
                 };
                 try appendLeb128(gpa, binary_bytes, symbol_index);
@@ -3365,11 +3390,12 @@ fn emitRelocSection(
     }
 }
 
-fn functionSymbolTableIndex(
+/// Returns null if the output has no such symbol.
+pub fn functionSymbolTableIndex(
     wasm: *const Wasm,
     offsets: SymbolTableOffsets,
     name: String,
-) u32 {
+) ?u32 {
     const f = &wasm.flush_buffer;
     if (f.function_imports.getIndex(name)) |i| return offsets.function + @as(u32, @intCast(i));
     if (f.function_export_symbols.getIndex(name)) |i| {
@@ -3379,7 +3405,7 @@ fn functionSymbolTableIndex(
                 wasm.functions.entries.len + i,
         ));
     }
-    return offsets.function + @backingInt(Wasm.OutputFunctionIndex.fromSymbolName(wasm, name));
+    return offsets.function + @backingInt(Wasm.OutputFunctionIndex.fromSymbolNameOptional(wasm, name) orelse return null);
 }
 
 const FunctionCall = struct {

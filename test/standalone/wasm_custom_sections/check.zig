@@ -4,6 +4,7 @@
 //! - `producer=<field>:<name>`, `no-producer=<field>:<name>`
 //! - `feature=<name>`, `no-feature=<name>`
 //! - `build-id=<length>:<first digit of byte 6>`, which is the version if it is a UUID
+//! - `export=<function>`
 //! - `references`: the values in the section of references.c are right
 //! - `debug-references=<count>`: the same for trap.c. The first ones are functions that the module
 //!   does not have. It must not look like real code is there.
@@ -89,6 +90,8 @@ const Module = struct {
             }
         } else if (mem.eql(u8, kind, "no-section")) {
             if (m.custom.contains(name)) return error.UnexpectedSection;
+        } else if (mem.eql(u8, kind, "export")) {
+            if (!m.exports.contains(name)) return error.MissingExport;
         } else if (mem.eql(u8, kind, "producer")) {
             if (!try m.hasProducer(name, rest)) return error.MissingProducer;
         } else if (mem.eql(u8, kind, "no-producer")) {

@@ -55,15 +55,50 @@ pub fn build(b: *std.Build) void {
         expectProgramOutput(b, run_step, whole_archive, program, "constructors 4\n");
     }
 
-    // LLD does not merge objects.
-    const merge = zig(b, "build-obj", optimize, .own);
-    merge.addFileArg(compile(b, optimize, "main.c"));
-    merge.addFileArg(compile(b, optimize, "constructor.c"));
-    const merged = merge.addPrefixedOutputFileArg("-femit-bin=", "merged.o");
+    for (std.enums.values(Linker)) |merge_linker| {
+        const merge = zig(b, "build-obj", optimize, merge_linker);
+        merge.addFileArg(compile(b, optimize, "main.c"));
+        merge.addFileArg(compile(b, optimize, "constructor.c"));
+        const merged = merge.addPrefixedOutputFileArg("-femit-bin=", "merged.o");
+        for (std.enums.values(Linker)) |linker| {
+            const command = link(b, optimize, linker, b.fmt("merged by {t}", .{merge_linker}));
+            command.addFileArg(merged);
+            expectOutput(b, run_step, command, "constructors 4\n");
+        }
+
+        const second = join(b, merge_linker);
+        second.addFileArg(compile(b, optimize, "join_empty.c"));
+        second.addFileArg(compile(b, optimize, "join_second.c"));
+        const both = join(b, merge_linker);
+        both.addFileArg(second.addPrefixedOutputFileArg("-o", "second.o"));
+        const first = compile(b, optimize, "join_first.c");
+        switch (merge_linker) {
+            .own => {
+                // Nothing but `-u` needs the member of the library.
+                const archive = b.addSystemCommand(&.{ b.graph.zig_exe, "ar", "rcs" });
+                both.addFileArg(archive.addOutputFileArg("libfirst.a"));
+                archive.addFileArg(first);
+                both.addArg("-Wl,-u,original");
+            },
+            .lld => both.addFileArg(first), // It does not support `-u` with `-r`.
+        }
+        const both_object = both.addPrefixedOutputFileArg("-o", "both.o");
+        for (std.enums.values(Linker)) |linker| {
+            const command = link(b, optimize, linker, b.fmt("joined by {t}", .{merge_linker}));
+            command.addFileArg(both_object);
+            command.addFileArg(compile(b, optimize, "join_main.c"));
+            expectOutput(b, run_step, command, "2 10 5\n");
+        }
+    }
+
     for (std.enums.values(Linker)) |linker| {
-        const command = link(b, optimize, linker, "merged");
-        command.addFileArg(merged);
-        expectOutput(b, run_step, command, "constructors 4\n");
+        const shared_library = join(b, linker);
+        shared_library.addFileArg(compile(b, optimize, "join_first.c"));
+        shared_library.addFileArg(b.addWriteFiles().add("library.so", ""));
+        _ = shared_library.addPrefixedOutputFileArg("-o", "output.o");
+        shared_library.expectStdErrMatch("shared librar");
+        shared_library.expectExitCode(1);
+        run_step.dependOn(&shared_library.step);
     }
 
     // Only link by default, because running needs Wasmtime.
@@ -119,6 +154,17 @@ fn link(
     const command = zig(b, "build-exe", optimize, linker);
     command.setName(b.fmt("link {s} with {t}", .{ name, linker }));
     return command;
+}
+
+/// Joins objects to one.
+fn join(b: *std.Build, linker: Linker) *std.Build.Step.Run {
+    return b.addSystemCommand(&.{
+        b.graph.zig_exe, "cc", "-target", "wasm32-wasi", "-r",
+        switch (linker) {
+            .own => "-fuse-ld=wazig",
+            .lld => "-fuse-ld=lld",
+        },
+    });
 }
 
 fn compile(b: *std.Build, optimize: std.builtin.OptimizeMode, source: []const u8) std.Build.LazyPath {

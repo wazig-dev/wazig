@@ -160,7 +160,7 @@ pub const RelocationType = enum(u8) {
     memory_addr_tls_sleb64 = 25,
     function_index_i32 = 26,
 
-    fn hasAddend(t: RelocationType) bool {
+    pub fn hasAddend(t: RelocationType) bool {
         return switch (t) {
             .memory_addr_leb,
             .memory_addr_sleb,

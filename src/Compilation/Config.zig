@@ -97,6 +97,8 @@ pub const Options = struct {
     any_unwind_tables: bool = false,
     any_dyn_libs: bool = false,
     any_c_source_files: bool = false,
+    /// Whether an object file is made of more than one input.
+    joins_inputs: bool = false,
     any_non_stripped: bool = false,
     any_error_tracing: bool = false,
     emit_llvm_ir: bool = false,
@@ -460,6 +462,10 @@ pub fn resolve(options: Options) ResolveError!Config {
             if (x and options.lld_optional and target_util.preferNewLinkerOverLld(target)) break :b false;
             break :b x;
         }
+
+        // `Lld` copies a single input. To join several, both linkers have to write a new object, so
+        // use ours, which is faster.
+        if (options.joins_inputs and target.ofmt == .wasm) break :b false;
 
         // If the user didn't specify whether to use LLD but did specify to use the new linker,
         // assume no LLD.

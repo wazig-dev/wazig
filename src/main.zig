@@ -1142,8 +1142,6 @@ fn buildOutputType(
     var override_lib_dir: ?[]const u8 = EnvVar.ZIG_LIB_DIR.get(environ_map);
     var clang_preprocessor_mode: Compilation.ClangPreprocessorMode = .no;
     var clang_outputs: Compilation.ClangOutputs = .cached;
-    // Whether `zig cc` has to combine the objects of several C files, such as for `-c a.c b.c -o c.o`.
-    var cc_combines_objects = false;
     var subsystem: ?std.zig.Subsystem = null;
     var major_subsystem_version: ?u16 = null;
     var minor_subsystem_version: ?u16 = null;
@@ -3451,7 +3449,6 @@ fn buildOutputType(
                         emit_bin = .no;
                     } else {
                         emit_bin = if (out_path) |p| .{ .yes = p } else .yes_default_path;
-                        cc_combines_objects = compiles_several;
                     }
                 },
                 .assembly => {
@@ -3794,9 +3791,6 @@ fn buildOutputType(
             fatal("res files are not allowed unless the target object format is coff (Windows/UEFI)", .{});
         }
     }
-
-    if (cc_combines_objects and target.ofmt == .wasm and create_module.resolved_options.use_lld)
-        fatal("cannot specify -o when generating multiple output files", .{});
 
     const writes_file = emit_bin != .no or emit_asm != .no or emit_llvm_ir != .no or emit_llvm_bc != .no;
     if (create_module.resolved_options.output_mode == .Obj and target.ofmt == .coff and
@@ -4823,6 +4817,13 @@ fn createModule(
                 warn("'{s}' has no effect: only 'lld' and 'wazig' are available", .{linker.arg});
             },
         };
+
+        if (create_module.opts.output_mode == .Obj) {
+            create_module.opts.joins_inputs = link.mustJoinInputs(
+                create_module.link_inputs.items,
+                create_module.c_source_files.items.len + @intFromBool(create_module.opts.have_zcu),
+            );
+        }
 
         create_module.resolved_options = Compilation.Config.resolve(create_module.opts) catch |err| switch (err) {
             error.WasiExecModelRequiresWasi => fatal("only WASI OS targets support execution model", .{}),

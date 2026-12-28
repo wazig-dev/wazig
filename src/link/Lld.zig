@@ -871,12 +871,9 @@ fn elfLink(lld: *Lld, arena: Allocator) !void {
         target.cpu.arch == .ve or
         target.cpu.arch == .xcore or
         target.cpu.arch == .xtensa);
-    const inputs_len = link.countObjectInputs(comp.link_inputs) + comp.c_objects.items.len +
+    const must_merge = link.mustJoinInputs(comp.link_inputs, comp.c_objects.items.len +
         @intFromBool(zcu_obj_path != null) + @intFromBool(compiler_rt_path != null) +
-        @intFromBool(ubsan_rt_path != null);
-    const must_merge = inputs_len > 1 or for (comp.link_inputs) |input| {
-        if (input == .archive) break true;
-    } else false;
+        @intFromBool(ubsan_rt_path != null));
     if (is_obj and !lld_can_merge and must_merge)
         return diags.fail("LLD cannot merge object files for {t}", .{target.cpu.arch});
 
@@ -1805,6 +1802,67 @@ fn updateWasmUseLegacyEh(use_legacy: *?bool, argv: []const []const u8) void {
     }
 }
 
+fn appendWasmLtoArgs(comp: *Compilation, arena: Allocator, argv: *std.array_list.Managed([]const u8)) !void {
+    if (comp.root_mod.resolved_target.result.cpu.has(.wasm, .exception_handling)) {
+        // LTO codegen does not inherit Clang's exception settings from bitcode.
+        // Enable SjLj too because the linker cannot tell which inputs use setjmp.
+        try argv.appendSlice(&.{
+            "-mllvm",
+            "-exception-model=wasm",
+            "-mllvm",
+            "-wasm-enable-eh",
+            "-mllvm",
+            "-wasm-enable-sjlj",
+            "-mllvm",
+            try arena.print("-wasm-use-legacy-eh={}", .{wasmUseLegacyEh(comp)}),
+        });
+    }
+    if (comp.config.lto != .none) switch (comp.root_mod.optimize_mode) {
+        .debug => {},
+        .small => try argv.append("-O2"),
+        .fast, .safe => try argv.append("-O3"),
+    };
+}
+
+/// Appends the object files and libraries.
+fn appendWasmInputs(
+    comp: *Compilation,
+    arena: Allocator,
+    argv: *std.array_list.Managed([]const u8),
+    zcu_obj_path: ?Cache.Path,
+) !void {
+    var whole_archive = false;
+    for (comp.link_inputs) |link_input| switch (link_input) {
+        .object, .archive => |obj| {
+            if (obj.must_link and !whole_archive) {
+                try argv.append("--whole-archive");
+                whole_archive = true;
+            } else if (!obj.must_link and whole_archive) {
+                try argv.append("--no-whole-archive");
+                whole_archive = false;
+            }
+            try argv.append(try obj.path.toString(arena));
+        },
+        .dso => |dso| {
+            try argv.append(try dso.path.toString(arena));
+        },
+        .tbd => unreachable,
+        .res => unreachable,
+    };
+    if (whole_archive) try argv.append("--no-whole-archive");
+
+    for (comp.c_objects.items) |c_object| {
+        try argv.append(try c_object.status.success.object_path.toString(arena));
+    }
+    if (zcu_obj_path) |p| {
+        try argv.append(try p.toString(arena));
+    }
+
+    for (link.File.Wasm.runtimeLibraries(comp)) |library| {
+        if (library) |path| try argv.append(try path.toString(arena));
+    }
+}
+
 fn wasmLink(lld: *Lld, arena: Allocator) !void {
     const comp = lld.base.comp;
     const diags = &comp.link_diags;
@@ -1836,10 +1894,32 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
 
     const is_obj = comp.config.output_mode == .Obj;
 
-    if (is_obj) {
-        // LLD's WASM driver does not support the equivalent of `-r` so we do a simple file copy
-        // here. TODO: think carefully about how we can avoid this redundant operation when doing
-        // build-obj. See also the corresponding TODO in linkAsArchive.
+    const other_inputs = comp.c_objects.items.len + @intFromBool(zcu_obj_path != null) +
+        @intFromBool(comp.compiler_rt_obj != null) + @intFromBool(comp.ubsan_rt_obj != null);
+    if (is_obj) for (comp.link_inputs) |input| switch (input) {
+        .dso => |dso| return diags.failParse(dso.path, "an object file cannot contain a shared library", .{}),
+        else => {},
+    };
+    if (is_obj and link.mustJoinInputs(comp.link_inputs, other_inputs)) {
+        // By default, our own linker does this.
+        var argv = std.array_list.Managed([]const u8).init(gpa);
+        defer argv.deinit();
+        try argv.appendSlice(&.{ comp.self_exe_path orelse "zig", "wasm-ld" });
+        try addCommonArgs(&argv, false);
+        try argv.appendSlice(&.{ "--error-limit=0", "--relocatable" });
+        if (wasm.fatal_warnings) try argv.append("--fatal-warnings");
+        try appendWasmLtoArgs(comp, arena, &argv);
+        if (comp.config.debug_format == .strip) try argv.append("--strip-debug");
+        if (target.cpu.arch == .wasm64) try argv.append("-mwasm64");
+        for (comp.force_undefined_symbols.keys()) |symbol_name| {
+            try argv.append(try arena.print("--undefined={s}", .{symbol_name}));
+        }
+        try argv.appendSlice(&.{ "-o", full_out_path });
+        try appendWasmInputs(comp, arena, &argv, zcu_obj_path);
+        try spawnLldExtra(comp, arena, argv.items, .{ .diagnose_wasm_cxx_bitcode = wasm_exception_handling });
+    } else if (is_obj) {
+        // This is a simple file copy. TODO: think carefully about how we can avoid this redundant
+        // operation when doing build-obj. See also the corresponding TODO in linkAsArchive.
         const the_object_path = blk: {
             if (link.firstObjectInput(comp.link_inputs)) |obj| break :blk obj.path;
 
@@ -1899,36 +1979,15 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
             try argv.append("--fatal-warnings");
         }
 
-        if (wasm_exception_handling) {
-            // LTO codegen does not inherit Clang's exception settings from bitcode.
-            // Enable SjLj too because the linker cannot tell which inputs use setjmp.
+        if (comp.config.lto != .none and wasi_setjmp_lib != null) {
             try argv.appendSlice(&.{
-                "-mllvm",
-                "-exception-model=wasm",
-                "-mllvm",
-                "-wasm-enable-eh",
-                "-mllvm",
-                "-wasm-enable-sjlj",
-                "-mllvm",
-                try arena.print("-wasm-use-legacy-eh={}", .{wasmUseLegacyEh(comp)}),
+                "--undefined=__wasm_setjmp",
+                "--undefined=__wasm_setjmp_test",
+                "--undefined=__wasm_longjmp",
+                "--undefined=__c_longjmp",
             });
         }
-
-        if (comp.config.lto != .none) {
-            if (wasi_setjmp_lib != null) {
-                try argv.appendSlice(&.{
-                    "--undefined=__wasm_setjmp",
-                    "--undefined=__wasm_setjmp_test",
-                    "--undefined=__wasm_longjmp",
-                    "--undefined=__c_longjmp",
-                });
-            }
-            switch (comp.root_mod.optimize_mode) {
-                .debug => {},
-                .small => try argv.append("-O2"),
-                .fast, .safe => try argv.append("-O3"),
-            }
-        }
+        try appendWasmLtoArgs(comp, arena, &argv);
 
         if (import_memory) {
             try argv.append("--import-memory");
@@ -2094,40 +2153,7 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
             }
         }
 
-        // Positional arguments to the linker such as object files.
-        var whole_archive = false;
-        for (comp.link_inputs) |link_input| switch (link_input) {
-            .object, .archive => |obj| {
-                if (obj.must_link and !whole_archive) {
-                    try argv.append("--whole-archive");
-                    whole_archive = true;
-                } else if (!obj.must_link and whole_archive) {
-                    try argv.append("--no-whole-archive");
-                    whole_archive = false;
-                }
-                try argv.append(try obj.path.toString(arena));
-            },
-            .dso => |dso| {
-                try argv.append(try dso.path.toString(arena));
-            },
-            .tbd => unreachable,
-            .res => unreachable,
-        };
-        if (whole_archive) {
-            try argv.append("--no-whole-archive");
-            whole_archive = false;
-        }
-
-        for (comp.c_objects.items) |c_object| {
-            try argv.append(try c_object.status.success.object_path.toString(arena));
-        }
-        if (zcu_obj_path) |p| {
-            try argv.append(try p.toString(arena));
-        }
-
-        for (link.File.Wasm.runtimeLibraries(comp)) |library| {
-            if (library) |path| try argv.append(try path.toString(arena));
-        }
+        try appendWasmInputs(comp, arena, &argv, zcu_obj_path);
 
         try spawnLldExtra(comp, arena, argv.items, .{
             .diagnose_wasm_cxx_bitcode = wasm_exception_handling,

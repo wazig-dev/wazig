@@ -4,6 +4,7 @@
 const CustomSections = @This();
 const Wasm = @import("../Wasm.zig");
 const Object = @import("Object.zig");
+const Flush = @import("Flush.zig");
 const String = Wasm.String;
 const leb128 = @import("component/leb128.zig");
 const shorten = @import("component/binary/shorten.zig");
@@ -183,7 +184,8 @@ fn segmentOfSection(
 }
 
 /// Appends the sections to the output, which must have its final code already. Debug information does
-/// not match the code of `changed_functions`.
+/// not match the code of `changed_functions`. The values of an object only count for tools that ignore
+/// its relocations.
 pub fn write(
     cs: *const CustomSections,
     wasm: *const Wasm,
@@ -235,6 +237,119 @@ pub fn write(
         }
     }
     try copier.run(size);
+}
+
+/// Appends the relocations of the sections, for an object. `first_section` is the index of the first one
+/// that `write` added.
+pub fn writeRelocations(
+    cs: *const CustomSections,
+    wasm: *const Wasm,
+    bytes: *std.ArrayList(u8),
+    first_section: u32,
+    symbol_table: Flush.SymbolTableOffsets,
+) !void {
+    const gpa = wasm.base.comp.gpa;
+    var entries: std.ArrayList(u8) = .empty;
+    defer entries.deinit(gpa);
+    for (cs.sections.keys(), cs.sections.values(), first_section..) |name, *section, section_index| {
+        if (section.kind == .debug_strings) continue;
+        entries.clearRetainingCapacity();
+        var count: u32 = 0;
+        for (section.segments.items) |i| {
+            const segment = &wasm.object_custom_segments.values()[i];
+            const object = segment.object_index.ptr(wasm);
+            const is_debug_info = section.kind == .debug_info;
+            var relocs = segment.relocations();
+            while (relocs.next() catch return failMalformed(wasm, object, segment)) |reloc| {
+                if (reloc.index >= object.linking.symbol_table.items.len) return failMalformed(wasm, object, segment);
+                const symbol = &object.linking.symbol_table.items[reloc.index];
+                // `write` has put a value for a missing target there.
+                const symbol_index = cs.outputSymbol(wasm, symbol_table, symbol, is_debug_info) orelse continue;
+                count += 1;
+                const max_len = 1 + 2 * leb128.max_u32_bytes + leb128.max_s64_bytes;
+                const entry = try entries.addManyAsArray(gpa, max_len);
+                entry[0] = @backingInt(reloc.type);
+                var len: usize = 1;
+                len += leb128.writeU32Leb128(entry[len..], segment.output_offset.? + reloc.offset);
+                len += leb128.writeU32Leb128(entry[len..], symbol_index);
+                if (reloc.type.hasAddend()) {
+                    const addend = if (reloc.type == .section_offset_i32)
+                        cs.sectionOffset(wasm, symbol, reloc.addend) catch return failMalformed(wasm, object, segment)
+                    else
+                        reloc.addend;
+                    len += leb128.writeS64Leb128(entry[len..], addend.?);
+                }
+                entries.items.len -= max_len - len;
+            }
+        }
+        if (count == 0) continue;
+
+        const reloc_name = try std.fmt.allocPrint(gpa, "reloc.{s}", .{name.slice(wasm)});
+        defer gpa.free(reloc_name);
+        var prefix: [2 * leb128.max_u32_bytes]u8 = undefined;
+        var prefix_len = leb128.writeU32Leb128(&prefix, @intCast(section_index));
+        prefix_len += leb128.writeU32Leb128(prefix[prefix_len..], count);
+        const size = prefix_len + entries.items.len;
+        try bytes.ensureUnusedCapacity(gpa, 1 + 2 * leb128.max_u32_bytes + reloc_name.len + size);
+        const contents = try addCustomSection(bytes, reloc_name, std.math.cast(u32, size) orelse return error.SectionTooLarge);
+        @memcpy(contents[0..prefix_len], prefix[0..prefix_len]);
+        @memcpy(contents[prefix_len..], entries.items);
+    }
+}
+
+/// Returns the index of the symbol in the symbol table of the output, or null if it does not have it.
+fn outputSymbol(
+    cs: *const CustomSections,
+    wasm: *const Wasm,
+    symbol_table: Flush.SymbolTableOffsets,
+    symbol: *const Object.Symbol,
+    is_debug_info: bool,
+) ?u32 {
+    switch (symbol.pointee) {
+        .function => |i| if (is_debug_info or symbol.flags.binding == .local) {
+            const index = Wasm.OutputFunctionIndex.fromResolution(wasm, .fromObjectFunction(wasm, i)) orelse return null;
+            return symbol_table.function + @backingInt(index);
+        },
+        .data => |i| if (symbol.flags.binding == .local) {
+            const index = Wasm.OutputDataIndex.fromResolution(wasm, .fromObjectDataIndex(wasm, i)) orelse return null;
+            return symbol_table.data + @backingInt(index);
+        },
+        .global => |i| if (symbol.flags.binding == .local) {
+            const index = Wasm.GlobalIndex.fromResolution(wasm, .fromObjectGlobal(wasm, i)) orelse return null;
+            return symbol_table.global + @backingInt(index);
+        },
+        .section => |section| {
+            const segment = cs.segmentOfSection(wasm, section) orelse return null;
+            if (segment.output_offset == null) return null;
+            return symbol_table.section + @as(u32, @intCast(cs.sections.getIndex(segment.name).?));
+        },
+        else => {},
+    }
+    const name = symbol.name.unwrap().?;
+    return switch (symbol.pointee) {
+        .function, .function_import => Flush.functionSymbolTableIndex(wasm, symbol_table, name),
+        .data, .data_import => symbol_table.data +
+            @backingInt(Flush.DataSymbolIndex.fromSymbolNameOptional(wasm, name) orelse return null),
+        .global, .global_import => symbol_table.global +
+            @backingInt(Wasm.GlobalIndex.fromSymbolNameOptional(wasm, name) orelse return null),
+        else => null,
+    };
+}
+
+/// Returns where a place in a section of an object is in the output, or null if it does not have it.
+fn sectionOffset(
+    cs: *const CustomSections,
+    wasm: *const Wasm,
+    symbol: *const Object.Symbol,
+    addend: i64,
+) error{MalformedObject}!?i64 {
+    if (symbol.pointee != .section) return error.MalformedObject;
+    const segment = cs.segmentOfSection(wasm, symbol.pointee.section) orelse return null;
+    const offset = segment.output_offset orelse return null;
+    const strings = cs.moved_strings.items[segment.moved_strings_start..][0..segment.moved_strings_len];
+    if (strings.len == 0) return @as(i64, offset) +% addend;
+    if (addend < 0 or addend > segment.payload.len) return error.MalformedObject;
+    return MovedString.outputOffset(strings, @intCast(addend));
 }
 
 /// Copies and relocates segments, several at once.
@@ -414,6 +529,9 @@ const Relocator = struct {
         }
         if (reloc.index >= symbols.len) return error.MalformedObject;
         const symbol = &symbols[reloc.index];
+        // An object only has the target if its symbol table has it.
+        if (wasm.base.isRelocatable() and
+            r.custom_sections.outputSymbol(wasm, .zero, symbol, is_debug_info) == null) return null;
         switch (reloc.type) {
             .function_offset_i32, .function_offset_i64 => {
                 return @as(i64, try r.functionOffset(symbol, is_debug_info) orelse return null) +% reloc.addend;
@@ -433,16 +551,7 @@ const Relocator = struct {
                 .global_import => Wasm.GlobalIndex.fromSymbolNameOptional(wasm, symbol.name.unwrap().?),
                 else => return error.Unsupported,
             } orelse return null),
-            .section_offset_i32 => {
-                if (symbol.pointee != .section) return error.MalformedObject;
-                const segment = r.custom_sections.segmentOfSection(wasm, symbol.pointee.section) orelse return null;
-                const offset = segment.output_offset orelse return null;
-                const strings = r.custom_sections.moved_strings
-                    .items[segment.moved_strings_start..][0..segment.moved_strings_len];
-                if (strings.len == 0) return @as(i64, offset) +% reloc.addend;
-                if (reloc.addend < 0 or reloc.addend > segment.payload.len) return error.MalformedObject;
-                return MovedString.outputOffset(strings, @intCast(reloc.addend));
-            },
+            .section_offset_i32 => return r.custom_sections.sectionOffset(wasm, symbol, reloc.addend),
             else => unreachable, // checked above
         }
     }

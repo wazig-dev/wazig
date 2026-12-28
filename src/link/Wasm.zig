@@ -5333,7 +5333,11 @@ pub fn updateExports(
 pub fn loadInput(wasm: *Wasm, input: link.Input) !void {
     switch (input) {
         .res => unreachable,
-        .dso => unreachable,
+        .dso => |dso| return wasm.base.comp.link_diags.failParse(
+            dso.path,
+            "wazig's own WebAssembly linker cannot link shared libraries",
+            .{},
+        ),
         .tbd => unreachable,
         .object => |obj| try wasm.addPendingInput(.object, obj),
         .archive => |obj| if (wasm.base.isStaticLib()) {
@@ -5702,7 +5706,17 @@ fn markInputs(wasm: *Wasm) link.Error!void {
     for (wasm.linked_objects.items) |index| {
         const object = index.ptr(wasm);
         if (object.is_root) try markObject(wasm, index);
-        if (gc_sections or is_obj) continue;
+        if (gc_sections) continue;
+        if (is_obj) {
+            // The loops above did this for all other symbols.
+            for (object.linking.symbol_table.items) |symbol| if (symbol.flags.binding == .local) switch (symbol.pointee) {
+                .function => |i| try markFunction(wasm, i, false),
+                .data => |i| try markData(wasm, i),
+                .global => |i| try markGlobal(wasm, i, false),
+                else => {},
+            };
+            continue;
+        }
         for (object.functions.off..object.functions.off + object.functions.len) |i| {
             try markFunction(wasm, @fromBackingInt(@intCast(i)), false);
         }

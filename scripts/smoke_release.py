@@ -754,11 +754,10 @@ class Smoke:
                     raise RuntimeError(f"{options} with /dev/null must not write a file")
             if self.run([*self.compiler, "cc", f"--target={target}", "-E", "one.c", "-o", "/dev/null"], cwd=folder):
                 raise RuntimeError("-E with /dev/null must not print anything")
-        # wasm-ld cannot combine objects. The linkers for ELF and Mach-O can.
-        outputs(["--target=wasm32-wasip2", "one.c", "two.cpp", "-c", "-o", "both.o"], "cannot specify -o")
-        both = outputs(["--target=x86_64-linux-musl", "one.c", "two.cpp", "-c", "-o", "both.o"])["both.o"]
-        if b"symbol_one" not in both or b"symbol_two" not in both:
-            raise RuntimeError("both.o does not contain both objects")
+        for target in ("wasm32-wasip2", "x86_64-linux-musl"):
+            both = outputs([f"--target={target}", "one.c", "two.cpp", "-c", "-o", "both.o"])["both.o"]
+            if b"symbol_one" not in both or b"symbol_two" not in both:
+                raise RuntimeError(f"both.o does not contain both objects for {target}")
         # `asm.s` can be the same file as `asm.S`.
         for files in (["asm.S"], ["one.c", "asm.S"]):
             self.expect(self.run([*self.compiler, "cc", "-S", *files], cwd=folder), "symbol_asm")

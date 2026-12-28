@@ -46,6 +46,19 @@ const Context = struct {
         return command.addPrefixedOutputFileArg("-femit-bin=", c.b.fmt("{s}.o", .{source}));
     }
 
+    /// Joins objects to one.
+    fn join(c: Context, options: []const []const u8) *std.Build.Step.Run {
+        const command = c.b.addSystemCommand(&.{ c.b.graph.zig_exe, "cc", "-target", "wasm32-freestanding", "-r" });
+        command.addArg(switch (c.optimize) {
+            .debug => "-O0",
+            .safe, .fast => "-O2",
+            .small => "-Os",
+        });
+        command.addArg("-g"); // With -Os, `zig cc` removes debug information otherwise.
+        command.addArgs(options);
+        return command;
+    }
+
     /// Adds the output file to the command, which must be complete apart from that. See `check.zig`
     /// for the arguments.
     fn check(c: Context, command: *std.Build.Step.Run, args: []const []const u8) void {
@@ -170,6 +183,7 @@ pub fn build(b: *std.Build) void {
     c.check(mixed, &.{ "references", "producer=language:Zig" });
 
     addDebugInfoTests(c);
+    addRelocatableTests(c, archive);
 }
 
 fn addDebugInfoTests(c: Context) void {
@@ -211,4 +225,97 @@ fn addDebugInfoTests(c: Context) void {
     mixed.addFileArg(b.path("mixed.zig"));
     mixed.addFileArg(c.compile("trap.c"));
     c.check(mixed, &.{ "no-section=.debug_info", "no-section=.debug_line" });
+}
+
+/// `zig cc -r` joins objects to one, which either linker can link later.
+fn addRelocatableTests(c: Context, archive: std.Build.LazyPath) void {
+    const b = c.b;
+    for ([_]struct { Linker, []const []const u8 }{
+        .{ .own, &.{} },
+        .{ .own, &.{"-fuse-ld=wazig"} },
+        .{ .lld, &.{"-fuse-ld=lld"} },
+    }) |how| {
+        const joined_by, const options = how;
+        const sections = c.join(options);
+        sections.addFileArg(c.compile("main.c"));
+        sections.addFileArg(c.compile("same_group.c"));
+        sections.addFileArg(archive);
+        const references = c.join(options);
+        references.addFileArg(c.compile("before_references.c"));
+        references.addFileArg(c.compile("references.c"));
+        const both = c.join(options);
+        both.addFileArg(sections.addPrefixedOutputFileArg("-o", "sections.o"));
+        both.addFileArg(references.addPrefixedOutputFileArg("-o", "references.o"));
+        const both_object = both.addPrefixedOutputFileArg("-o", "both.o");
+
+        const trap = c.join(options);
+        // See `addDebugInfoTests`.
+        trap.addFileArg(c.compile(if (joined_by == .own) "weak_pick.c" else "needed.c"));
+        trap.addFileArg(c.compile("trap.c"));
+        const trap_object = trap.addPrefixedOutputFileArg("-o", "trap.o");
+
+        for (std.enums.values(Linker)) |linker| {
+            const link_both = c.link(linker);
+            link_both.addArg("-fno-strip");
+            link_both.addFileArg(both_object);
+            c.check(link_both, &.{
+                "section=joined:main;same_group;needed;only_metadata;",
+                "section=group:main;",
+                "section=__llvm_covfun:main;...same_group;",
+                "no-section=group_of_data",
+                "no-section=unneeded",
+                "references",
+            });
+
+            const link_trap = c.link(linker);
+            link_trap.addArg("-fno-strip");
+            link_trap.addFileArg(trap_object);
+            const module = outputFile(link_trap);
+            c.checkFile(module, &.{if (joined_by == .own) "debug-references=3" else "debug-references=1"});
+            c.checkTrace(module);
+        }
+    }
+
+    // LLVM compiles bitcode to one object, and removes what is not needed later.
+    for ([_][]const []const u8{ &.{"-flto"}, &.{ "-flto", "-fuse-ld=lld" } }) |options| {
+        const bitcode = c.join(options);
+        for ([_][]const u8{ "needed.c", "trap.c" }) |source| {
+            const compile = c.zig("build-obj", "wasm32-freestanding");
+            compile.addArgs(&.{ "-fno-strip", "-flto" });
+            compile.addFileArg(b.path(source));
+            bitcode.addFileArg(compile.addPrefixedOutputFileArg("-femit-bin=", b.fmt("{s}.bc", .{source})));
+        }
+        const object = bitcode.addPrefixedOutputFileArg("-o", "bitcode.o");
+        for (std.enums.values(Linker)) |linker| {
+            const link = c.link(linker);
+            link.addArg("-fno-strip");
+            link.addFileArg(object);
+            const module = outputFile(link);
+            c.checkFile(module, &.{ "debug-references=1", "section=joined:needed;" });
+            c.checkTrace(module);
+        }
+    }
+
+    // `-c` with several files and one output joins them too.
+    const compile_several = b.addSystemCommand(&.{ b.graph.zig_exe, "cc", "-target", "wasm32-freestanding", "-O2", "-c" });
+    compile_several.addFileArg(b.path("before_references.c"));
+    compile_several.addFileArg(b.path("references.c"));
+    const link_several = c.link(.lld);
+    link_several.addArg("-fno-strip");
+    link_several.addFileArg(compile_several.addPrefixedOutputFileArg("-o", "several.o"));
+    c.check(link_several, &.{"references"});
+
+    // Zig and C code in one object.
+    const mixed = c.zig("build-obj", "wasm32-freestanding");
+    mixed.addArgs(&.{ "-fno-strip", "-fllvm" });
+    mixed.addFileArg(b.path("mixed.zig"));
+    mixed.addFileArg(b.path("before_references.c"));
+    mixed.addFileArg(b.path("references.c"));
+    const mixed_object = mixed.addPrefixedOutputFileArg("-femit-bin=", "mixed.o");
+    for (std.enums.values(Linker)) |linker| {
+        const link = c.link(linker);
+        link.addArgs(&.{ "-fno-strip", "--export=go" });
+        link.addFileArg(mixed_object);
+        c.check(link, &.{ "references", "export=go", "producer=language:Zig" });
+    }
 }

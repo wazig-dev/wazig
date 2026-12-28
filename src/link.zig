@@ -3103,6 +3103,13 @@ pub fn countObjectInputs(inputs: []const Input) usize {
     return count;
 }
 
+/// Whether an object file cannot be a copy of its only input. `other_inputs` is the number of
+/// compilation units, which are not in `inputs`.
+pub fn mustJoinInputs(inputs: []const Input, other_inputs: usize) bool {
+    for (inputs) |input| if (input == .archive) return true;
+    return countObjectInputs(inputs) + other_inputs > 1;
+}
+
 /// Whether a file is LLVM bitcode, which compilers write with LTO. Darwin has a wrapper around it.
 pub fn isLlvmBitcode(bytes: []const u8) bool {
     return mem.startsWith(u8, bytes, "BC\xc0\xde") or mem.startsWith(u8, bytes, "\xde\xc0\x17\x0b");
