@@ -28,6 +28,26 @@ pub const p3 = @import("wasi/p3.zig");
 const use_p2 = builtin.os.tag == .wasip2 and !builtin.link_libc;
 const use_p3 = builtin.os.tag == .wasip3;
 
+/// With libc, the descriptors on Preview 2 belong to the adapter for Preview 1. wazig's own adapter does
+/// not support timers, so this waits for a single timer without it.
+fn pollOneoffPreview2Libc(
+    in: *const subscription_t,
+    out: *event_t,
+    nsubscriptions: usize,
+    nevents: *usize,
+) callconv(.c) errno_t {
+    const result = preview1.poll_oneoff(in, out, nsubscriptions, nevents);
+    if (result != .NOSYS or nsubscriptions != 1 or in.u.tag != .CLOCK) return result;
+    out.* = .{
+        .userdata = in.userdata,
+        .@"error" = p2.waitClock(in.u.u.clock),
+        .type = .CLOCK,
+        .fd_readwrite = .{ .nbytes = 0, .flags = 0 },
+    };
+    nevents.* = 1;
+    return .SUCCESS;
+}
+
 const preview1 = struct {
     pub extern "wasi_snapshot_preview1" fn args_get(argv: [*][*:0]u8, argv_buf: [*]u8) errno_t;
     pub extern "wasi_snapshot_preview1" fn args_sizes_get(argc: *usize, argv_buf_size: *usize) errno_t;
@@ -133,7 +153,7 @@ pub const path_rename = if (use_p3) p3.path_rename else if (use_p2) p2.path_rena
 pub const path_symlink = if (use_p3) p3.path_symlink else if (use_p2) p2.path_symlink else preview1.path_symlink;
 pub const path_unlink_file = if (use_p3) p3.path_unlink_file else if (use_p2) p2.path_unlink_file else preview1.path_unlink_file;
 
-pub const poll_oneoff = if (use_p3) p3.poll_oneoff else if (use_p2) p2.poll_oneoff else preview1.poll_oneoff;
+pub const poll_oneoff = if (use_p3) p3.poll_oneoff else if (use_p2) p2.poll_oneoff else if (builtin.os.tag == .wasip2) pollOneoffPreview2Libc else preview1.poll_oneoff;
 
 pub const proc_exit = if (use_p3) p3.proc_exit else if (use_p2) p2.proc_exit else preview1.proc_exit;
 

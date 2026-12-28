@@ -180,10 +180,11 @@ fn addMetadataTests(
 ) void {
     for ([_]struct { os_tag: std.Target.Os.Tag, link_libc: bool }{
         .{ .os_tag = .wasip2, .link_libc = false },
+        .{ .os_tag = .wasip2, .link_libc = true },
         .{ .os_tag = .wasip3, .link_libc = true },
     }) |case| {
         const exe = b.addExecutable(.{
-            .name = b.fmt("metadata-{t}", .{case.os_tag}),
+            .name = b.fmt("metadata-{t}{s}", .{ case.os_tag, if (case.link_libc) "-libc" else "" }),
             .root_module = b.createModule(.{
                 .root_source_file = b.path("metadata.zig"),
                 .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = case.os_tag }),

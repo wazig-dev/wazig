@@ -684,6 +684,30 @@ pub fn clock_time_get(clock_id: wasi.clockid_t, precision: wasi.timestamp_t, tim
     }
 }
 
+/// Waits until the time of `clock` has come.
+pub fn waitClock(clock: wasi.subscription_clock_t) wasi.errno_t {
+    const is_absolute = (clock.flags & wasi.SUBSCRIPTION_CLOCK_ABSTIME) != 0;
+    const pollable = switch (clock.id) {
+        .MONOTONIC => if (is_absolute)
+            @"subscribe-instant"(clock.timeout)
+        else
+            @"subscribe-duration"(clock.timeout),
+        .REALTIME => pollable: {
+            var duration = clock.timeout;
+            if (is_absolute) {
+                var now: wasi.timestamp_t = undefined;
+                _ = clock_time_get(.REALTIME, 1, &now);
+                duration -|= now;
+            }
+            break :pollable @"subscribe-duration"(duration);
+        },
+        else => return .INVAL,
+    };
+    @"[method]pollable.block"(pollable);
+    @"[resource-drop]pollable"(pollable);
+    return .SUCCESS;
+}
+
 pub fn fd_advise(fd: wasi.fd_t, offset: wasi.filesize_t, len: wasi.filesize_t, advice: wasi.advice_t) callconv(.c) wasi.errno_t {
     const entry = getFdEntry(fd) orelse return .BADF;
     var ret: [8]u8 align(4) = @splat(0);

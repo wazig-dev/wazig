@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/utsname.h>
+#include <time.h>
 #include <unistd.h>
 
 #define CHECK(ok) \
@@ -107,10 +108,42 @@ static void test_file_lock(void) {
     putchar('\n');
 }
 
+static long long now(clockid_t clock) {
+    struct timespec time;
+    CHECK(clock_gettime(clock, &time) == 0);
+    return time.tv_sec * 1000000000LL + time.tv_nsec;
+}
+
+#define CHECK_SLEEPS(call) \
+    do { \
+        long long start = now(CLOCK_MONOTONIC); \
+        CHECK((call) == 0); \
+        long long duration = now(CLOCK_MONOTONIC) - start; \
+        CHECK(duration >= 19 * 1000000LL && duration < 10 * 1000000000LL); \
+    } while (0)
+
+static void test_sleep(void) {
+    const clockid_t clocks[] = {CLOCK_MONOTONIC, CLOCK_REALTIME};
+    const struct timespec duration = {.tv_nsec = 20 * 1000000};
+    CHECK_SLEEPS(usleep(20 * 1000));
+    CHECK_SLEEPS(nanosleep(&duration, NULL));
+    for (int i = 0; i < 2; i++) {
+        CHECK_SLEEPS(clock_nanosleep(clocks[i], 0, &duration, NULL));
+        long long end = now(clocks[i]) + duration.tv_nsec;
+        struct timespec time = {.tv_sec = end / 1000000000, .tv_nsec = end % 1000000000};
+        CHECK(clock_nanosleep(clocks[i], TIMER_ABSTIME, &time, NULL) == 0);
+        CHECK(now(clocks[i]) >= end - 1000000);
+        // This time is over.
+        CHECK(clock_nanosleep(clocks[i], TIMER_ABSTIME, &time, NULL) == 0);
+    }
+    CHECK_SLEEPS(sleep(1));
+}
+
 int main(void) {
     test_descriptors();
     test_hostname();
     test_inet();
     test_file_lock();
+    test_sleep();
     return 0;
 }
