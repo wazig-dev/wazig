@@ -94,15 +94,11 @@ const ExpectedImportSig = struct {
 /// guest that flattens an `error-code`-bearing import without the
 /// canonical `i64` widening trips exactly this check.
 fn validateGuestImportSigs(
-    gpa: std.mem.Allocator,
-    core_bytes: []const u8,
+    core_iface: core_imports.CoreInterface,
     expected: []const ExpectedImportSig,
 ) !void {
-    if (expected.len == 0) return;
-    var owned = core_imports.extract(gpa, core_bytes) catch return;
-    defer owned.deinit();
     for (expected) |e| {
-        const declared = findDeclaredImportSig(owned.interface, e.module, e.field) orelse continue;
+        const declared = findDeclaredImportSig(core_iface, e.module, e.field) orelse continue;
         if (valTypesEql(declared.params, e.params) and valTypesEql(declared.results, e.results)) continue;
         printImportSigMismatch(e, declared);
         return error.CoreImportSignatureMismatch;
@@ -374,16 +370,13 @@ const ResourceIntrinsic = struct {
 };
 
 /// Scan the guest core module's imports for resource built-in
-/// intrinsics. Returns `ar`-owned copies. A core that fails to parse
-/// yields an empty list (the downstream loader surfaces the real
-/// error).
+/// intrinsics. Returns `ar`-owned copies.
 fn collectResourceIntrinsics(
     ar: std.mem.Allocator,
-    core_bytes: []const u8,
+    core_iface: core_imports.CoreInterface,
 ) ![]const ResourceIntrinsic {
-    const owned = core_imports.extract(ar, core_bytes) catch return &.{};
     var list = std.ArrayList(ResourceIntrinsic).empty;
-    for (owned.interface.imports) |im| {
+    for (core_iface.imports) |im| {
         if (im.kind != .func) continue;
         const c = resource_intrinsics.classify(im.field_name) orelse continue;
         try list.append(ar, .{
@@ -414,15 +407,14 @@ fn intrinsicExpectedSig(it: ResourceIntrinsic) ExpectedImportSig {
 /// A mismatch (e.g. `[resource-drop]<R>` declared with a result) means
 /// the produced component can't link on a spec host, so fail early.
 fn validateResourceIntrinsicSigs(
-    alloc: std.mem.Allocator,
     ar: std.mem.Allocator,
-    core_bytes: []const u8,
+    core_iface: core_imports.CoreInterface,
     intrinsics: []const ResourceIntrinsic,
 ) !void {
     if (intrinsics.len == 0) return;
     var expected = std.ArrayList(ExpectedImportSig).empty;
     for (intrinsics) |it| try expected.append(ar, intrinsicExpectedSig(it));
-    try validateGuestImportSigs(alloc, core_bytes, expected.items);
+    try validateGuestImportSigs(core_iface, expected.items);
 }
 
 /// A resource intrinsic resolved against the world's imports: which
@@ -568,7 +560,7 @@ fn coreFuncExport(
 }
 
 fn taskReturnMatches(im: core_imports.ImportEntry, core_name: []const u8) bool {
-    if (im.kind != .func or !im.referenced) return false;
+    if (im.kind != .func) return false;
     if (std.mem.startsWith(u8, im.module_name, "[task-return]")) {
         return std.mem.eql(u8, im.module_name["[task-return]".len..], core_name);
     }
@@ -627,11 +619,12 @@ fn selectExportLift(
     arena: std.mem.Allocator,
     diagnostic_alloc: std.mem.Allocator,
     opts: BuildComponentOptions,
-    core_iface: core_imports.CoreInterface,
+    core: *core_imports.Owned,
     core_name: []const u8,
     ftr: component_abi.FuncTypeRef,
     is_memory64: bool,
 ) !SelectedExportLift {
+    const core_iface = core.interface;
     const async_name = try std.fmt.allocPrint(arena, "[async-lift]{s}", .{core_name});
     const stackful_name = try std.fmt.allocPrint(arena, "[async-lift-stackful]{s}", .{core_name});
     const callback_name = try std.fmt.allocPrint(arena, "[callback][async-lift]{s}", .{core_name});
@@ -689,8 +682,8 @@ fn selectExportLift(
     }
 
     if (kind == .sync and ftr.func.is_async) {
-        for (core_iface.imports) |im| {
-            if (!taskReturnMatches(im, core_name)) continue;
+        for (core_iface.imports, 0..) |im, i| {
+            if (!taskReturnMatches(im, core_name) or !try core.usesImport(i)) continue;
             return failExport(
                 diagnostic_alloc,
                 opts,
@@ -1623,39 +1616,37 @@ fn taskReturnNeedsMemory(
 /// (`stream.read`/`.write`, `future.read`/`.write`) — these need
 /// `(memory)`/`(realloc)` canon opts pointing at the main instance,
 /// forcing the shim/fixup path.
-fn coreNeedsAsyncMemOpShim(ar: std.mem.Allocator, core_bytes: []const u8) bool {
-    if (core_imports.extract(ar, core_bytes)) |oi| {
-        for (oi.interface.imports) |im| {
-            if (im.kind != .func) continue;
-            if (std.mem.startsWith(u8, im.module_name, "[stream]") and
-                (std.mem.eql(u8, im.field_name, "read") or
-                    std.mem.eql(u8, im.field_name, "write") or
-                    std.mem.eql(u8, im.field_name, "read-async") or
-                    std.mem.eql(u8, im.field_name, "write-async") or
-                    std.mem.indexOfScalar(u8, im.module_name, '#') != null))
-                return true;
-            if (std.mem.startsWith(u8, im.module_name, "[future]") and
-                (std.mem.eql(u8, im.field_name, "read") or
-                    std.mem.eql(u8, im.field_name, "write") or
-                    std.mem.eql(u8, im.field_name, "read-async") or
-                    std.mem.eql(u8, im.field_name, "write-async") or
-                    std.mem.indexOfScalar(u8, im.module_name, '#') != null))
-                return true;
-            if (std.mem.startsWith(u8, im.module_name, "[waitable-set]") and
-                (std.mem.eql(u8, im.field_name, "wait") or std.mem.eql(u8, im.field_name, "poll")))
-                return true;
-            if (std.mem.eql(u8, im.module_name, "[error-context]") and
-                (std.mem.eql(u8, im.field_name, "new") or std.mem.eql(u8, im.field_name, "debug-message")))
-                return true;
-            if (std.mem.startsWith(u8, im.module_name, "[thread]") and
-                parseThreadField(im.field_name, false) == .new_indirect)
-                return true;
-            if (std.mem.eql(u8, im.module_name, "$root") and
-                (parseThreadField(im.field_name, true) == .new_indirect or
-                    parseRootMemOp(im.field_name) != null))
-                return true;
-        }
-    } else |_| {}
+fn coreNeedsAsyncMemOpShim(core_iface: core_imports.CoreInterface) bool {
+    for (core_iface.imports) |im| {
+        if (im.kind != .func) continue;
+        if (std.mem.startsWith(u8, im.module_name, "[stream]") and
+            (std.mem.eql(u8, im.field_name, "read") or
+                std.mem.eql(u8, im.field_name, "write") or
+                std.mem.eql(u8, im.field_name, "read-async") or
+                std.mem.eql(u8, im.field_name, "write-async") or
+                std.mem.indexOfScalar(u8, im.module_name, '#') != null))
+            return true;
+        if (std.mem.startsWith(u8, im.module_name, "[future]") and
+            (std.mem.eql(u8, im.field_name, "read") or
+                std.mem.eql(u8, im.field_name, "write") or
+                std.mem.eql(u8, im.field_name, "read-async") or
+                std.mem.eql(u8, im.field_name, "write-async") or
+                std.mem.indexOfScalar(u8, im.module_name, '#') != null))
+            return true;
+        if (std.mem.startsWith(u8, im.module_name, "[waitable-set]") and
+            (std.mem.eql(u8, im.field_name, "wait") or std.mem.eql(u8, im.field_name, "poll")))
+            return true;
+        if (std.mem.eql(u8, im.module_name, "[error-context]") and
+            (std.mem.eql(u8, im.field_name, "new") or std.mem.eql(u8, im.field_name, "debug-message")))
+            return true;
+        if (std.mem.startsWith(u8, im.module_name, "[thread]") and
+            parseThreadField(im.field_name, false) == .new_indirect)
+            return true;
+        if (std.mem.eql(u8, im.module_name, "$root") and
+            (parseThreadField(im.field_name, true) == .new_indirect or
+                parseRootMemOp(im.field_name) != null))
+            return true;
+    }
     return false;
 }
 
@@ -1691,9 +1682,9 @@ pub fn buildComponentWithOptions(
     // module — they're metadata for `component new`, not part of the
     // module that goes inside the wrapping component.
     const stripped_core = try stripComponentTypeSections(ar, core_bytes);
-    var core_owned = try core_imports.extract(alloc, stripped_core);
-    defer core_owned.deinit();
-    const core_iface = core_owned.interface;
+    var core = try core_imports.extract(alloc, stripped_core);
+    defer core.deinit();
+    const core_iface = core.interface;
     const export_core_info = try probeCoreExports(stripped_core);
 
     // ── Phase 1: collect resource-providing and func-bearing imports.
@@ -1825,14 +1816,14 @@ pub fn buildComponentWithOptions(
         }
     }
 
-    if (any_func_needs_opts or any_exported_dtor or coreNeedsAsyncMemOpShim(ar, stripped_core)) {
+    if (any_func_needs_opts or any_exported_dtor or coreNeedsAsyncMemOpShim(core_iface)) {
         return try buildComponentShimFixup(
             alloc,
             ar,
             decoded,
             stripped_core,
             build_opts,
-            core_iface,
+            &core,
             export_core_info,
         );
     }
@@ -1973,7 +1964,7 @@ pub fn buildComponentWithOptions(
                 });
             }
         }
-        try validateGuestImportSigs(alloc, stripped_core, expected.items);
+        try validateGuestImportSigs(core_iface, expected.items);
     }
     const import_inst_count: u32 = @intCast(imports.items.len);
 
@@ -2002,10 +1993,10 @@ pub fn buildComponentWithOptions(
     //    export-side intrinsics (`[export]<iface>` module) operate on
     //    a guest-defined resource and resolve to the exported resource
     //    type declared above.
-    const intrinsics = try collectResourceIntrinsics(ar, stripped_core);
+    const intrinsics = try collectResourceIntrinsics(ar, core_iface);
     // #251: validate the intrinsics' declared core import sigs against
     // their fixed canonical-ABI shapes before wiring them.
-    try validateResourceIntrinsicSigs(alloc, ar, stripped_core, intrinsics);
+    try validateResourceIntrinsicSigs(ar, core_iface, intrinsics);
     const parts = try partitionResourceIntrinsics(ar, intrinsics, exported_resources);
     const shape_qnames = try ar.alloc([]const u8, import_shapes.items.len);
     for (import_shapes.items, 0..) |s, i| shape_qnames[i] = s.qualified_name;
@@ -2189,37 +2180,35 @@ pub fn buildComponentWithOptions(
             fields: std.ArrayList(FastAsyncField),
         };
         var groups = std.ArrayList(ModuleGroup).empty;
-        if (core_imports.extract(ar, stripped_core)) |oi| {
-            for (oi.interface.imports) |im| {
-                if (im.kind != .func) continue;
-                if (!isAsyncIntrinsicModule(im.module_name) and
-                    !(std.mem.startsWith(u8, im.module_name, "[export]") and
-                        std.mem.startsWith(u8, im.field_name, "[task-return]")) and
-                    !std.mem.eql(u8, im.module_name, "[export]$root")) continue;
-                var gi: ?usize = null;
-                for (groups.items, 0..) |grp, k| {
-                    if (std.mem.eql(u8, grp.module, im.module_name)) {
-                        gi = k;
-                        break;
-                    }
+        for (core_iface.imports) |im| {
+            if (im.kind != .func) continue;
+            if (!isAsyncIntrinsicModule(im.module_name) and
+                !(std.mem.startsWith(u8, im.module_name, "[export]") and
+                    std.mem.startsWith(u8, im.field_name, "[task-return]")) and
+                !std.mem.eql(u8, im.module_name, "[export]$root")) continue;
+            var gi: ?usize = null;
+            for (groups.items, 0..) |grp, k| {
+                if (std.mem.eql(u8, grp.module, im.module_name)) {
+                    gi = k;
+                    break;
                 }
-                if (gi == null) {
-                    try groups.append(ar, .{ .module = try ar.dupe(u8, im.module_name), .fields = .empty });
-                    gi = groups.items.len - 1;
-                }
-                var dup_sig: ?core_imports.FuncSig = null;
-                if (im.sig) |s| {
-                    dup_sig = .{
-                        .params = try ar.dupe(wabt.types.ValType, s.params),
-                        .results = try ar.dupe(wabt.types.ValType, s.results),
-                    };
-                }
-                try groups.items[gi.?].fields.append(ar, .{
-                    .name = try ar.dupe(u8, im.field_name),
-                    .sig = dup_sig,
-                });
             }
-        } else |_| {}
+            if (gi == null) {
+                try groups.append(ar, .{ .module = try ar.dupe(u8, im.module_name), .fields = .empty });
+                gi = groups.items.len - 1;
+            }
+            var dup_sig: ?core_imports.FuncSig = null;
+            if (im.sig) |s| {
+                dup_sig = .{
+                    .params = try ar.dupe(wabt.types.ValType, s.params),
+                    .results = try ar.dupe(wabt.types.ValType, s.results),
+                };
+            }
+            try groups.items[gi.?].fields.append(ar, .{
+                .name = try ar.dupe(u8, im.field_name),
+                .sig = dup_sig,
+            });
+        }
 
         // `stream<T>` spec → component `(stream T)` type idx (shared by all
         // canons over the same element type).
@@ -2544,7 +2533,7 @@ pub fn buildComponentWithOptions(
                 ar,
                 alloc,
                 build_opts,
-                core_iface,
+                &core,
                 core_func_export_name,
                 .{ .func = fn_ref.sig, .resolver = lift_resolver },
                 export_core_info.is_memory64,
@@ -2628,7 +2617,7 @@ pub fn buildComponentWithOptions(
             ar,
             alloc,
             build_opts,
-            core_iface,
+            &core,
             fext.name,
             .{ .func = fext.sig, .resolver = .{
                 .inst_decls = &.{},
@@ -2863,9 +2852,10 @@ fn buildComponentShimFixup(
     decoded: metadata_decode.DecodedWorld,
     stripped_core: []const u8,
     build_opts: BuildComponentOptions,
-    core_iface: core_imports.CoreInterface,
+    core: *core_imports.Owned,
     export_core_info: CoreExports,
 ) ![]u8 {
+    const core_iface = core.interface;
     const abi = wabt.component.adapter.abi;
     const shim_mod = wabt.component.adapter.shim;
     const fixup_mod = wabt.component.adapter.fixup;
@@ -2974,7 +2964,7 @@ fn buildComponentShimFixup(
                 }
             }
         }
-        try validateGuestImportSigs(alloc, stripped_core, expected.items);
+        try validateGuestImportSigs(core_iface, expected.items);
     }
 
     // ── #250: guest-defined (exported) resources. Each one with a
@@ -3044,10 +3034,10 @@ fn buildComponentShimFixup(
     const i32_results = [_]wtypes.ValType{.i32};
     var async_group_list = std.ArrayList(AsyncGroup).empty;
     var async_memop_slots = std.ArrayList(shim_mod.Slot).empty;
-    if (core_imports.extract(ar, stripped_core)) |oi| {
+    {
         var modnames = std.ArrayList([]const u8).empty;
         var modfields = std.ArrayList(std.ArrayList([]const u8)).empty;
-        for (oi.interface.imports) |im| {
+        for (core_iface.imports) |im| {
             if (im.kind != .func) continue;
             if (!isAsyncIntrinsicModule(im.module_name) and
                 !(std.mem.startsWith(u8, im.module_name, "[export]") and
@@ -3083,7 +3073,7 @@ fn buildComponentShimFixup(
                             fields[k].mem_op_slot = @intCast(async_memop_slots.items.len);
                             var params: []const wtypes.ValType = &.{};
                             var results: []const wtypes.ValType = &.{};
-                            for (oi.interface.imports) |im2| {
+                            for (core_iface.imports) |im2| {
                                 if (im2.kind != .func) continue;
                                 if (!std.mem.eql(u8, im2.module_name, module)) continue;
                                 if (!std.mem.eql(u8, im2.field_name, f)) continue;
@@ -3096,7 +3086,7 @@ fn buildComponentShimFixup(
                             try async_memop_slots.append(ar, .{ .params = params, .results = results });
                         }
                     } else {
-                        const sig = for (oi.interface.imports) |im2| {
+                        const sig = for (core_iface.imports) |im2| {
                             if (im2.kind == .func and
                                 std.mem.eql(u8, im2.module_name, module) and
                                 std.mem.eql(u8, im2.field_name, f))
@@ -3143,7 +3133,7 @@ fn buildComponentShimFixup(
                         // declared sig (flattened result params; no results).
                         var params: []const wtypes.ValType = &.{};
                         var results: []const wtypes.ValType = &.{};
-                        for (oi.interface.imports) |im2| {
+                        for (core_iface.imports) |im2| {
                             if (im2.kind != .func) continue;
                             if (!std.mem.eql(u8, im2.module_name, module)) continue;
                             if (!std.mem.eql(u8, im2.field_name, f)) continue;
@@ -3317,7 +3307,7 @@ fn buildComponentShimFixup(
             } else if (std.mem.startsWith(u8, module, "[context]")) {
                 for (fsrc, 0..) |f, k| {
                     var imp_sig: ?core_imports.FuncSig = null;
-                    for (oi.interface.imports) |im2| {
+                    for (core_iface.imports) |im2| {
                         if (im2.kind != .func) continue;
                         if (!std.mem.eql(u8, im2.module_name, module)) continue;
                         if (!std.mem.eql(u8, im2.field_name, f)) continue;
@@ -3352,7 +3342,7 @@ fn buildComponentShimFixup(
                 const is_root = std.mem.eql(u8, module, "$root");
                 for (fsrc, 0..) |f, k| {
                     var imp_sig: ?core_imports.FuncSig = null;
-                    for (oi.interface.imports) |im2| {
+                    for (core_iface.imports) |im2| {
                         if (im2.kind != .func) continue;
                         if (!std.mem.eql(u8, im2.module_name, module)) continue;
                         if (!std.mem.eql(u8, im2.field_name, f)) continue;
@@ -3361,7 +3351,7 @@ fn buildComponentShimFixup(
                     }
                     if (parseThreadField(f, is_root)) |ti| {
                         if (ti == .new_indirect) {
-                            const tbl = findIndirectFunctionTable(&oi.module) orelse return error.MissingIndirectFunctionTable;
+                            const tbl = findIndirectFunctionTable(&core.module) orelse return error.MissingIndirectFunctionTable;
                             if (tbl.type.elem_type != .funcref) return error.UnsupportedAsyncIntrinsic;
                             const table_addr_ty: wtypes.ValType = if (tbl.is_table64) .i64 else .i32;
                             const s = imp_sig orelse return error.UnsupportedAsyncIntrinsic;
@@ -3418,7 +3408,7 @@ fn buildComponentShimFixup(
                 return error.UnsupportedAsyncIntrinsic;
             }
         }
-    } else |_| {}
+    }
     const async_groups = try async_group_list.toOwnedSlice(ar);
     const async_memop_count: u32 = @intCast(async_memop_slots.items.len);
 
@@ -3718,10 +3708,10 @@ fn buildComponentShimFixup(
     // ── #248/#250: resolve resource built-in intrinsic imports.
     //    Import-side group by import shape; export-side (`[export]…`)
     //    operate on a guest-defined resource.
-    const intrinsics = try collectResourceIntrinsics(ar, stripped_core);
+    const intrinsics = try collectResourceIntrinsics(ar, core_iface);
     // #251: validate the intrinsics' declared core import sigs against
     // their fixed canonical-ABI shapes before wiring them.
-    try validateResourceIntrinsicSigs(alloc, ar, stripped_core, intrinsics);
+    try validateResourceIntrinsicSigs(ar, core_iface, intrinsics);
     const parts = try partitionResourceIntrinsics(ar, intrinsics, exported_resources);
     const shape_qnames = try ar.alloc([]const u8, import_shapes.items.len);
     for (import_shapes.items, 0..) |s, i| shape_qnames[i] = s.qualified_name;
@@ -4498,7 +4488,7 @@ fn buildComponentShimFixup(
                 ar,
                 alloc,
                 build_opts,
-                core_iface,
+                core,
                 core_func_export_name,
                 .{ .func = fn_ref.sig, .resolver = lift_resolver },
                 export_core_info.is_memory64,
@@ -4571,7 +4561,7 @@ fn buildComponentShimFixup(
             ar,
             alloc,
             build_opts,
-            core_iface,
+            core,
             fext.name,
             .{ .func = fext.sig, .resolver = .{
                 .inst_decls = &.{},
@@ -7840,23 +7830,29 @@ test "validateGuestImportSigs: all-i32 error-code import is rejected (#244)" {
         const wrong = [_]wabt.types.ValType{ I, I, I, I, I, I, I, I, I };
         const core = try buildCoreWithFuncImport(testing.allocator, module, field, &wrong);
         defer testing.allocator.free(core);
+        var owned = try core_imports.extract(testing.allocator, core);
+        defer owned.deinit();
         try testing.expectError(
             error.CoreImportSignatureMismatch,
-            validateGuestImportSigs(testing.allocator, core, &expected),
+            validateGuestImportSigs(owned.interface, &expected),
         );
     }
     // Guest declares the canonical sig: accepted.
     {
         const core = try buildCoreWithFuncImport(testing.allocator, module, field, &canonical);
         defer testing.allocator.free(core);
-        try validateGuestImportSigs(testing.allocator, core, &expected);
+        var owned = try core_imports.extract(testing.allocator, core);
+        defer owned.deinit();
+        try validateGuestImportSigs(owned.interface, &expected);
     }
     // Import wabt doesn't wire (absent from `expected`) is ignored.
     {
         const wrong = [_]wabt.types.ValType{ I, I, I, I, I, I, I, I, I };
         const core = try buildCoreWithFuncImport(testing.allocator, module, field, &wrong);
         defer testing.allocator.free(core);
-        try validateGuestImportSigs(testing.allocator, core, &.{});
+        var owned = try core_imports.extract(testing.allocator, core);
+        defer owned.deinit();
+        try validateGuestImportSigs(owned.interface, &.{});
     }
 }
 

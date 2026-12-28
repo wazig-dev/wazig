@@ -46,9 +46,6 @@ pub const ImportEntry = struct {
     kind: wtypes.ExternalKind,
     /// Function signature when `kind == .func`, else null.
     sig: ?FuncSig,
-    /// Whether a defined function or element segment references this
-    /// imported function. Non-function imports are always false.
-    referenced: bool = true,
 };
 
 pub const ExportEntry = struct {
@@ -100,10 +97,23 @@ pub const Owned = struct {
     module: Module,
     interface: CoreInterface,
     arena: std.heap.ArenaAllocator,
+    /// For each imported function. Null: `usesImport` was not called.
+    referenced: ?[]const bool = null,
 
     pub fn deinit(self: *Owned) void {
         self.module.deinit();
         self.arena.deinit();
+    }
+
+    /// Whether code or an element segment refers to the function `interface.imports[import_idx]`.
+    /// The first call looks through all code, which takes a while.
+    pub fn usesImport(self: *Owned, import_idx: usize) Allocator.Error!bool {
+        const imports = self.interface.imports;
+        if (imports[import_idx].kind != .func) return false;
+        if (self.referenced == null) self.referenced = try referencedImports(self.arena.allocator(), &self.module);
+        var func_idx: usize = 0;
+        for (imports[0..import_idx]) |import| func_idx += @intFromBool(import.kind == .func);
+        return self.referenced.?[func_idx];
     }
 };
 
@@ -125,13 +135,7 @@ pub fn extract(gpa: Allocator, core_bytes: []const u8) Error!Owned {
     const a = arena.allocator();
 
     const imports = try a.alloc(ImportEntry, module.imports.items.len);
-    const referenced = try referencedImports(a, &module);
-    var func_import_idx: u32 = 0;
     for (module.imports.items, 0..) |im, i| {
-        const this_func_idx = if (im.kind == .func) blk: {
-            defer func_import_idx += 1;
-            break :blk func_import_idx;
-        } else null;
         imports[i] = .{
             .module_name = im.module_name,
             .field_name = im.field_name,
@@ -140,7 +144,6 @@ pub fn extract(gpa: Allocator, core_bytes: []const u8) Error!Owned {
                 lookupFuncSig(&module, im.func.?.type_var.index)
             else
                 null,
-            .referenced = if (this_func_idx) |idx| referenced[idx] else false,
         };
     }
 
@@ -373,7 +376,7 @@ test "extract: findExport works" {
     try testing.expect(owned.interface.findExport("missing") == null);
 }
 
-test "extract: marks the imported functions that code and elements refer to" {
+test "usesImport: functions that code and elements refer to" {
     const prefix = "\x00asm\x01\x00\x00\x00" ++
         "\x01\x04\x01\x60\x00\x00" ++ // type 0: () -> ()
         "\x02\x1f\x05" ++ // import section: functions a, b, c, d, e
@@ -388,8 +391,8 @@ test "extract: marks the imported functions that code and elements refer to" {
         var owned = try extract(testing.allocator, prefix ++
             "\x0a\x0e\x02" ++ "\x04\x00\x10\x00\x0b" ++ "\x07\x00\xd2\x03\x1a\x12\x04\x0b");
         defer owned.deinit();
-        for ([_]bool{ true, false, true, true, true }, owned.interface.imports) |expected, import| {
-            try testing.expectEqual(expected, import.referenced);
+        for ([_]bool{ true, false, true, true, true }, 0..) |expected, i| {
+            try testing.expectEqual(expected, try owned.usesImport(i));
         }
     }
     {
@@ -397,7 +400,7 @@ test "extract: marks the imported functions that code and elements refer to" {
         var owned = try extract(testing.allocator, prefix ++
             "\x0a\x08\x02" ++ "\x03\x00\xff\x0b" ++ "\x02\x00\x0b");
         defer owned.deinit();
-        for (owned.interface.imports) |import| try testing.expect(import.referenced);
+        for (0..owned.interface.imports.len) |i| try testing.expect(try owned.usesImport(i));
     }
 }
 
