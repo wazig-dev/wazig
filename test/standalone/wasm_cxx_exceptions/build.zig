@@ -296,6 +296,36 @@ pub fn build(b: *std.Build) void {
     no_exceptions.addArgs(&.{ "-o", "/dev/null" });
     run_step.dependOn(&no_exceptions.step);
 
+    // Only LLVM sees this option, but Clang has to use the same model.
+    const llvm_option_asm = compileToAssembly(b, "c++", &.{
+        "-target",
+        "wasm32-wasip2",
+        "-mcpu=generic+exception_handling",
+        "-Xclang",
+        "-mllvm",
+        "-Xclang",
+        "--wasm-enable-eh",
+        "-O2",
+    }, "exceptions.cpp", "llvm-option.s");
+    expectAssemblyMatch(b, run_step, llvm_option_asm, "try_table", true);
+
+    // LLVM reports an error if the exception model does not match these options.
+    for ([_][]const u8{ "--wasm-enable-eh=false", "-enable-emscripten-sjlj" }) |option| {
+        const other_model = b.addSystemCommand(&.{
+            b.graph.zig_exe,
+            "c++",
+            "-target",
+            "wasm32-wasip2",
+            "-mcpu=generic+exception_handling",
+            "-mllvm",
+            option,
+            "-c",
+        });
+        other_model.addFileArg(b.path("ordinary_exceptions.cpp"));
+        other_model.addArgs(&.{ "-o", "/dev/null" });
+        run_step.dependOn(&other_model.step);
+    }
+
     // There is no library that catches exceptions here, so the program must not need one.
     const freestanding_asm = compileToAssembly(b, "c++", &.{
         "-target",

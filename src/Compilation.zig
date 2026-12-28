@@ -6883,14 +6883,24 @@ pub fn addCCArgs(
         try parseCxxExceptionOptions(arena, comp.io, extra_flags, 0, &options);
 
         if (!libcxx.hasExceptions(comp.getTarget())) {
-            if (options.enabled != true and !options.model_chosen) try argv.append("-fno-exceptions");
-        } else if (target.cpu.has(.wasm, .exception_handling)) {
+            if (options.enabled != true and !options.has_config) switch (options.model) {
+                .default, .not_wasm => try argv.append("-fno-exceptions"),
+                .wasm, .other => {},
+            };
+        } else if (target.cpu.has(.wasm, .exception_handling) and options.enabled != false) {
             // With this feature but without an exception model, LLVM drops every `catch`, or
             // crashes if it optimizes the code. On WASI, libc++abi and libunwind can catch, so make
             // it work. For other targets there are no such libraries, so keep dropping it, but do
             // it in Clang, before LLVM can crash.
-            if (options.enabled != false and !options.model_chosen) {
-                try argv.append(if (target.os.tag.isWasi()) "-fwasm-exceptions" else "-fignore-exceptions");
+            switch (options.model) {
+                .default => if (target.os.tag.isWasi()) {
+                    try argv.append("-fwasm-exceptions");
+                } else if (!options.has_config) {
+                    try argv.append("-fignore-exceptions");
+                },
+                // The option can be one that only LLVM sees. Clang has to know it too.
+                .wasm => try argv.append("-fwasm-exceptions"),
+                .not_wasm, .other => {},
             }
         }
     }
@@ -7050,9 +7060,10 @@ pub fn addCCArgs(
 const CxxExceptionOptions = struct {
     /// The last option that turned exceptions on or off.
     enabled: ?bool = null,
-    /// Whether an option says how exceptions work, or that they are ignored. True if there is a
-    /// configuration file, which can contain such an option.
-    model_chosen: bool = false,
+    /// How exceptions work. `other` is also used if they are ignored.
+    model: enum { default, wasm, not_wasm, other } = .default,
+    /// A configuration file can contain any of these options. They come before the others.
+    has_config: bool = false,
 };
 
 fn parseCxxExceptionOptions(
@@ -7065,16 +7076,21 @@ fn parseCxxExceptionOptions(
     var i: usize = 0;
     while (i < argv.len) : (i += 1) {
         const arg = mem.cutPrefix(u8, argv[i], "-Xclang=") orelse argv[i];
-        if (mem.eql(u8, arg, "--config") or
-            mem.startsWith(u8, arg, "--config=") or
-            mem.startsWith(u8, arg, "-exception-model=") or
+        if (mem.eql(u8, arg, "--config") or mem.startsWith(u8, arg, "--config=")) {
+            options.has_config = true;
+            continue;
+        }
+        if (mem.eql(u8, arg, "-fwasm-exceptions")) {
+            options.model = .wasm;
+            continue;
+        }
+        if (mem.startsWith(u8, arg, "-exception-model") or
             mem.eql(u8, arg, "-fignore-exceptions") or
-            mem.eql(u8, arg, "-fwasm-exceptions") or
             mem.eql(u8, arg, "-fdwarf-exceptions") or
             mem.eql(u8, arg, "-fseh-exceptions") or
             mem.eql(u8, arg, "-fsjlj-exceptions"))
         {
-            options.model_chosen = true;
+            options.model = .other;
             continue;
         }
         if (depth < 8) {
@@ -7118,21 +7134,17 @@ fn parseCxxExceptionOptions(
             break :mllvm_arg mem.cutPrefix(u8, argv[i], "-Xclang=") orelse argv[i];
         };
 
-        if (mem.startsWith(u8, mllvm_arg, "-enable-emscripten-cxx-exceptions")) {
-            options.model_chosen = true;
-            continue;
-        }
-        const option = mem.cutPrefix(u8, mllvm_arg, "-wasm-enable-eh") orelse continue;
-        if (option.len == 0) {
-            options.model_chosen = true;
-            continue;
-        }
-        if (option[0] != '=') continue;
-        const value = option[1..];
-        if (std.ascii.eqlIgnoreCase(value, "true") or mem.eql(u8, value, "1")) {
-            options.model_chosen = true;
-        } else {
-            options.enabled = false;
+        // LLVM accepts one or two dashes.
+        const option = mem.trimStart(u8, mllvm_arg, "-");
+        const name = mem.sliceTo(option, '=');
+        const value = if (name.len == option.len) "true" else option[name.len + 1 ..];
+        const enabled = std.ascii.eqlIgnoreCase(value, "true") or mem.eql(u8, value, "1");
+        if (mem.eql(u8, name, "wasm-enable-eh")) {
+            options.model = if (enabled) .wasm else .not_wasm;
+        } else if (enabled and (mem.eql(u8, name, "enable-emscripten-cxx-exceptions") or
+            mem.eql(u8, name, "enable-emscripten-sjlj")))
+        {
+            options.model = .other;
         }
     }
 }

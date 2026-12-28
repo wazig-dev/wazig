@@ -54,7 +54,7 @@ wazig env
 
 On macOS, do not pass `-fno-llvm` for native programs: macOS refuses to load the result.
 
-C++ exceptions work on WASI when the target enables the `exception_handling` CPU feature. Pass `-mcpu=generic+exception_handling` to any command, or `-fwasm-exceptions` to `wazig cc` or `wazig c++`; each of them turns on the other for C++ files, unless `-fno-exceptions` is used. libc++, libc++abi, and libunwind are then built with exceptions, using the standard (exnref) encoding that Wasmtime runs.
+C++ exceptions work on WASI when the target enables the `exception_handling` CPU feature. Pass `-mcpu=generic+exception_handling` to any command, or `-fwasm-exceptions` to `wazig cc` or `wazig c++`; each of them turns on the other for C++ files, unless `-fno-exceptions` or `-fignore-exceptions` is used. libc++, libc++abi, and libunwind are then built with exceptions, using the standard (exnref) encoding that Wasmtime runs. Pass the same option when linking objects, and link libc++: code with a `catch` needs these libraries.
 
 Without that feature, direct wazig commands compile C++ files for WASI with `-fno-exceptions`, matching libc++. Standard library operations that would throw abort, and any `throw` or `try`, even in unused code, is a compile error. Pass `-fexceptions` for the earlier behavior, which links while no throwing code is reachable, or `-fwasm-exceptions` for working exceptions. RTTI and the C++ ABI are unchanged.
 
