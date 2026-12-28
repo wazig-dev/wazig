@@ -144,9 +144,11 @@ pub fn lower(emit: *Emit) Error!void {
                 });
                 appendSlebRelocPlaceholder(code, is_wasm32);
             } else {
-                const function_index = Wasm.OutputFunctionIndex.fromIpNav(wasm, datas[inst].nav_index);
-                const table_index = wasm.functionTableBase() +
-                    @as(u32, @intCast(wasm.flush_buffer.indirect_function_table.getIndex(function_index).?));
+                const table_index = if (wasm.isNullFunctionNav(datas[inst].nav_index)) 0 else table_index: {
+                    const function_index = Wasm.OutputFunctionIndex.fromIpNav(wasm, datas[inst].nav_index);
+                    break :table_index wasm.functionTableBase() +
+                        @as(u32, @intCast(wasm.flush_buffer.indirect_function_table.getIndex(function_index).?));
+                };
                 if (is_wasm32) {
                     writeSleb128(code, @as(i32, @bitCast(table_index)));
                 } else {
@@ -295,6 +297,19 @@ pub fn lower(emit: *Emit) Error!void {
                     .addend = 0,
                 });
                 appendUlebRelocPlaceholder(code);
+                // The relocation tells the linker that the code needs the table. Like in LLVM, older
+                // CPUs only accept a zero byte.
+                if (target.cpu.has(.wasm, .call_indirect_overlong)) {
+                    try wasm.zcu_relocations.append(gpa, .{
+                        .offset = @intCast(code.items.len),
+                        .pointee = .indirect_function_table,
+                        .tag = .table_number_leb,
+                        .addend = 0,
+                    });
+                    appendUlebRelocPlaceholder(code);
+                    inst += 1;
+                    continue :loop tags[inst];
+                }
             } else {
                 const index: Wasm.Flush.FuncTypeIndex = @fromBackingInt(@intCast(wasm.flush_buffer.func_types.getIndex(func_ty_index) orelse {
                     // In this case we tried to call a function pointer for

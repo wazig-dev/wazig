@@ -277,6 +277,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     }
 
     const entry_name = if (wasm.entry_resolution == .unresolved) wasm.entry_name else .none;
+    var has_indirect_call = false;
 
     if (comp.zcu) |zcu| {
         const ip: *const InternPool = &zcu.intern_pool; // No mutations allowed!
@@ -331,6 +332,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         }
 
         for (wasm.nav_exports.keys(), wasm.nav_exports.values()) |*nav_export, export_index| {
+            if (wasm.zcu_overridden.contains(nav_export.name)) continue;
             if (ip.isFunctionType(ip.getNav(nav_export.nav_index).resolved.?.type)) {
                 log.debug("flush export '{s}' nav={d}", .{ nav_export.name.slice(wasm), nav_export.nav_index });
                 const function_index = Wasm.FunctionIndex.fromIpNav(wasm, nav_export.nav_index).?;
@@ -351,16 +353,10 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                         .exported = !is_hidden,
                     },
                 });
-                const already_defined = !is_obj and opts.linkage == .weak and
-                    (wasm.hidden_function_exports.contains(nav_export.name) or
-                        wasm.function_exports.contains(nav_export.name) or
-                        if (wasm.object_function_imports.get(nav_export.name)) |imp| imp.resolution != .unresolved else false);
-                if (!already_defined) {
-                    if (is_hidden) {
-                        try wasm.hidden_function_exports.put(gpa, nav_export.name, function_index);
-                    } else {
-                        try wasm.function_exports.put(gpa, nav_export.name, function_index);
-                    }
+                if (is_hidden) {
+                    try wasm.hidden_function_exports.put(gpa, nav_export.name, function_index);
+                } else {
+                    try wasm.function_exports.put(gpa, nav_export.name, function_index);
                 }
                 _ = f.function_imports.swapRemove(nav_export.name);
 
@@ -376,7 +372,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 const explicit = f.missing_exports.swapRemove(nav_export.name);
                 const opts = export_index.ptr(zcu).opts;
                 const resolution: Wasm.ObjectDataImport.Resolution = .fromIpNav(wasm, nav_export.nav_index);
-                const selected = try registerZigDataExport(f, wasm, nav_export.name, .{
+                try f.data_exports.put(gpa, nav_export.name, .{
                     .resolution = resolution,
                     .flags = .{
                         .binding = switch (opts.linkage) {
@@ -395,29 +391,26 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 });
                 _ = f.data_imports.swapRemove(nav_export.name);
                 if (explicit and !is_obj) {
-                    if (selected) {
-                        const global_resolution: Wasm.GlobalImport.Resolution = .fromIpNav(
-                            wasm,
-                            nav_export.nav_index,
-                        );
-                        try wasm.globals.put(gpa, global_resolution, {});
-                        try wasm.appendGlobalExportUnique(gpa, .{
-                            .name = nav_export.name,
-                            .resolution = global_resolution,
-                        });
-                    } else {
-                        try exportObjectDataAddress(wasm, nav_export.name);
-                    }
+                    const global_resolution: Wasm.GlobalImport.Resolution = .fromIpNav(
+                        wasm,
+                        nav_export.nav_index,
+                    );
+                    try wasm.globals.put(gpa, global_resolution, {});
+                    try wasm.appendGlobalExportUnique(gpa, .{
+                        .name = nav_export.name,
+                        .resolution = global_resolution,
+                    });
                 }
             }
         }
         // handle exported values without navs
         for (wasm.uav_exports.keys(), wasm.uav_exports.values()) |uav_export, export_index| {
             assert(!ip.isFunctionType(ip.typeOf(uav_export.uav_index)));
+            if (wasm.zcu_overridden.contains(uav_export.name)) continue;
             const explicit = f.missing_exports.swapRemove(uav_export.name);
             const opts = export_index.ptr(zcu).opts;
             const resolution: Wasm.ObjectDataImport.Resolution = .fromIpIndex(wasm, uav_export.uav_index);
-            const selected = try registerZigDataExport(f, wasm, uav_export.name, .{
+            try f.data_exports.put(gpa, uav_export.name, .{
                 .resolution = resolution,
                 .flags = .{
                     .binding = switch (opts.linkage) {
@@ -434,19 +427,15 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             });
             _ = f.data_imports.swapRemove(uav_export.name);
             if (explicit and !is_obj) {
-                if (selected) {
-                    const global_resolution: Wasm.GlobalImport.Resolution = .fromIpIndex(
-                        wasm,
-                        uav_export.uav_index,
-                    );
-                    try wasm.globals.put(gpa, global_resolution, {});
-                    try wasm.appendGlobalExportUnique(gpa, .{
-                        .name = uav_export.name,
-                        .resolution = global_resolution,
-                    });
-                } else {
-                    try exportObjectDataAddress(wasm, uav_export.name);
-                }
+                const global_resolution: Wasm.GlobalImport.Resolution = .fromIpIndex(
+                    wasm,
+                    uav_export.uav_index,
+                );
+                try wasm.globals.put(gpa, global_resolution, {});
+                try wasm.appendGlobalExportUnique(gpa, .{
+                    .name = uav_export.name,
+                    .resolution = global_resolution,
+                });
             }
         }
 
@@ -568,6 +557,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                         target,
                     ).?;
                     try f.func_types.put(gpa, type_index, {});
+                    has_indirect_call = true;
                 },
                 .call_tag_index => {
                     assert(ip.indexToKey(data.ip_index) == .enum_type);
@@ -848,6 +838,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         wasm.object_indirect_function_import_set.entries.len + wasm.object_indirect_function_set.entries.len);
     // This one goes first so the indexes can be stable for MIR lowering.
     for (wasm.zcu_indirect_function_set.keys()) |nav_index| {
+        if (wasm.isNullFunctionNav(nav_index)) continue;
         const out_index = Wasm.OutputFunctionIndex.fromIpNavOptional(wasm, nav_index) orelse continue;
         f.indirect_function_table.putAssumeCapacity(out_index, {});
     }
@@ -930,7 +921,10 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
 
     try wasm.tables.ensureUnusedCapacity(gpa, 1);
 
-    if (f.indirect_function_table.entries.len > 0 or (!is_obj and wasm.import_table)) {
+    // An indirect call and the options need the table even if it has no function.
+    if (f.indirect_function_table.entries.len > 0 or has_indirect_call or
+        (!is_obj and (wasm.import_table or wasm.export_table)))
+    {
         const table_size = std.math.add(
             u32,
             wasm.functionTableBase(),
@@ -1623,7 +1617,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             exports_len += 1;
         }
 
-        if (f.exportsTable(wasm)) {
+        if (exportsTable(wasm)) {
             const name = "__indirect_function_table";
             const index: u32 = @intCast(
                 wasm.table_imports.getIndex(wasm.preloaded_strings.__indirect_function_table) orelse
@@ -1856,7 +1850,10 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             }
         }
         for (wasm.func_table_fixups.items) |fixup| {
-            const out_index = Wasm.OutputFunctionIndex.fromIpNavOptional(wasm, fixup.nav_index);
+            const out_index = if (wasm.isNullFunctionNav(fixup.nav_index))
+                null
+            else
+                Wasm.OutputFunctionIndex.fromIpNavOptional(wasm, fixup.nav_index);
             const table_index: u32 = if (out_index) |index|
                 IndirectFunctionTableIndex.fromOutputFunctionIndex(&wasm.flush_buffer, index).toAbi(wasm)
             else
@@ -2714,8 +2711,10 @@ fn mergeFunctionExports(
     return exports;
 }
 
-fn exportsTable(f: *const Flush, wasm: *const Wasm) bool {
-    return (wasm.export_table or wasm.shouldExportTable()) and f.indirect_function_table.entries.len > 0;
+fn exportsTable(wasm: *const Wasm) bool {
+    const has_table = wasm.tables.contains(.__indirect_function_table) or
+        wasm.table_imports.contains(wasm.preloaded_strings.__indirect_function_table);
+    return has_table and (wasm.export_table or wasm.shouldExportTable());
 }
 
 /// A module is invalid if two of its exports have the same name.
@@ -2729,7 +2728,7 @@ fn checkExportNames(
     defer users.deinit(gpa);
 
     if (comp.config.export_memory) try users.put(gpa, wasm.preloaded_strings.memory, "the memory");
-    if (wasm.flush_buffer.exportsTable(wasm))
+    if (exportsTable(wasm))
         try users.put(gpa, wasm.preloaded_strings.__indirect_function_table, "the function table");
     for (function_exports.keys()) |name| try addExportName(wasm, &users, name, "a function");
     for (wasm.global_exports.items) |exp| try addExportName(wasm, &users, exp.name, "a global");
@@ -2931,21 +2930,6 @@ fn replaceSize(bytes: *ArrayList(u8), offset: u32) void {
     var w: std.Io.Writer = .fixed(&buf);
     w.writeUleb128(size) catch unreachable;
     bytes.replaceRangeAssumeCapacity(offset, max_size_encoding, w.buffered());
-}
-
-fn registerZigDataExport(
-    f: *Flush,
-    wasm: *Wasm,
-    name: String,
-    symbol: DataExportSymbol,
-) Allocator.Error!bool {
-    if (wasm.object_data_imports.getPtr(name)) |import| {
-        if (import.resolution != .unresolved and !import.resolution.isSynthetic()) {
-            if (import.flags.binding != .weak or symbol.flags.binding == .weak) return false;
-        }
-    }
-    try f.data_exports.put(wasm.base.comp.gpa, name, symbol);
-    return true;
 }
 
 fn exportObjectDataAddress(wasm: *Wasm, name: String) !void {
@@ -3237,6 +3221,7 @@ fn processZcuRelocs(
             .data_resolution => |resolution| .{ .data = .fromResolution(wasm, resolution) },
             .global_name => |name| .{ .global = .fromSymbolName(wasm, name) },
             .stack_pointer => .{ .global = .fromSymbolName(wasm, wasm.preloaded_strings.__stack_pointer) },
+            .indirect_function_table => .{ .table = .fromSymbolName(wasm, wasm.preloaded_strings.__indirect_function_table) },
             .type_index => |type_index| .{ .type_index = .fromTypeIndex(type_index, &wasm.flush_buffer) },
         };
         try out.append(gpa, .{

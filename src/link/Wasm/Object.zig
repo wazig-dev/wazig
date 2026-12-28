@@ -50,6 +50,8 @@ is_included: bool,
 is_root: bool,
 /// Whether the object takes part in the current update.
 is_linked: bool = false,
+/// Whether the object comes before the Zcu in link order.
+precedes_zcu: bool = false,
 /// The symbol table, which `resolve` reads in every update.
 linking: ScratchSpace,
 

@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const archives = @import("archives.zig");
+const zig_symbols = @import("zig_symbols.zig");
 
 pub const Linker = enum {
     own,
@@ -68,6 +69,7 @@ pub fn build(b: *std.Build) void {
     // Only link by default, because running needs Wasmtime.
     const link_step = b.step("link", "Link the programs without running them");
     archives.add(b, optimize, run_step, link_step);
+    zig_symbols.add(b, optimize, run_step, link_step);
     for (run_step.dependencies.items) |run_program| {
         for (run_program.dependencies.items) |link_program| link_step.dependOn(link_program);
     }

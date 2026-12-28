@@ -111,8 +111,10 @@ lazy_symbols: std.StringHashMapUnmanaged(u32) = .empty,
 is_zcu_linked: bool = false,
 /// Symbols that the Zcu exports.
 zcu_defined: std.array_hash_map.Auto(String, void) = .empty,
-/// Symbols that the code of the Zcu needs.
+/// Symbols that the code of the Zcu needs, except for weak externs.
 zcu_undefined: std.array_hash_map.Auto(String, void) = .empty,
+/// Symbols that the Zcu exports, but that an object defines instead.
+zcu_overridden: std.array_hash_map.Auto(String, void) = .empty,
 /// Functions that a component exports if something defines them.
 optional_exports: std.ArrayList(String) = .empty,
 
@@ -550,6 +552,15 @@ pub fn isUndefinedWeakFunction(wasm: *const Wasm, name: String) bool {
     };
 }
 
+/// Whether the function is a weak extern of the Zcu that nothing defines, so that its address is null.
+pub fn isNullFunctionNav(wasm: *const Wasm, nav_index: InternPool.Nav.Index) bool {
+    if (wasm.base.isRelocatable()) return false;
+    const ip = &wasm.base.comp.zcu.?.intern_pool;
+    const ext = ip.getNav(nav_index).getExtern(ip) orelse return false;
+    if (ext.linkage != .weak) return false;
+    return wasm.isUndefinedWeakFunction(wasm.imports.get(ext.owner_nav) orelse return false);
+}
+
 /// Returns true when `wasip3` cooperative threads require non-shared-memory
 /// TLS (`__tls_base`/`__wasm_init_tls` with a passive TLS data segment).
 pub fn hasCooperativeTls(wasm: *const Wasm) bool {
@@ -753,22 +764,12 @@ pub const OutputDataIndex = enum(u32) {
     }
 };
 
+/// `resolveZcuCollisions` already chose between Zig code and objects. Only a symbol that the linker
+/// defines can be in both tables, because that happens before the exports of Zig code are known.
 pub fn dataResolutionByName(wasm: *const Wasm, name: String) ?ObjectDataImport.Resolution {
-    if (wasm.object_data_imports.getPtr(name)) |import| {
-        // Exports of Zig code are not known yet when the linker defines a symbol.
-        if (import.resolution.isSynthetic()) {
-            return if (wasm.flush_buffer.data_exports.get(name)) |symbol| symbol.resolution else import.resolution;
-        }
-        if (import.flags.binding != .weak and import.resolution != .unresolved) return import.resolution;
-    }
-    if (wasm.flush_buffer.data_exports.get(name)) |symbol| {
-        if (symbol.flags.binding != .weak) return symbol.resolution;
-    }
-    if (wasm.object_data_imports.getPtr(name)) |import| {
-        if (import.flags.binding == .weak and import.resolution != .unresolved) return import.resolution;
-    }
     if (wasm.flush_buffer.data_exports.get(name)) |symbol| return symbol.resolution;
-    return null;
+    const import = wasm.object_data_imports.getPtr(name) orelse return null;
+    return if (import.resolution == .unresolved) null else import.resolution;
 }
 
 /// The global that holds the address of an exported variable.
@@ -3362,12 +3363,8 @@ pub const FunctionImportId = enum(u32) {
                 const module_name = import.module_name.unwrap() orelse return false;
                 return module_name != wasm.preloaded_strings.env;
             },
-            .zcu_import => |i| {
-                const zcu = wasm.base.comp.zcu.?;
-                const ip = &zcu.intern_pool;
-                const ext = ip.indexToKey(ip.getNav(i.ptr(wasm).*).resolved.?.value).@"extern";
-                return ext.linkage == .strong;
-            },
+            // Not a weak one, see `addZcuImports`.
+            .zcu_import => true,
         };
     }
 };
@@ -3571,6 +3568,7 @@ pub const ZcuRelocation = struct {
         data_resolution: ObjectDataImport.Resolution,
         global_name: String,
         stack_pointer,
+        indirect_function_table,
         type_index: FunctionType.Index,
     };
 
@@ -4396,6 +4394,50 @@ fn resolveSymbols(wasm: *Wasm) link.Error!void {
     }
 }
 
+/// Decides between the exports of the Zcu and the definitions of the objects.
+fn resolveZcuCollisions(wasm: *Wasm) link.Error!void {
+    const zcu = wasm.base.comp.zcu orelse return;
+    const ip = &zcu.intern_pool;
+    for (wasm.nav_exports.keys(), wasm.nav_exports.values()) |exp, export_index| {
+        const linkage = export_index.ptr(zcu).opts.linkage;
+        if (ip.isFunctionType(ip.getNav(exp.nav_index).resolved.?.type)) {
+            const import = wasm.object_function_imports.getPtr(exp.name) orelse continue;
+            try wasm.resolveZcuCollision(exp.name, linkage, import);
+        } else {
+            const import = wasm.object_data_imports.getPtr(exp.name) orelse continue;
+            try wasm.resolveZcuCollision(exp.name, linkage, import);
+        }
+    }
+    for (wasm.uav_exports.keys(), wasm.uav_exports.values()) |exp, export_index| {
+        const import = wasm.object_data_imports.getPtr(exp.name) orelse continue;
+        try wasm.resolveZcuCollision(exp.name, export_index.ptr(zcu).opts.linkage, import);
+    }
+}
+
+fn resolveZcuCollision(
+    wasm: *Wasm,
+    name: String,
+    linkage: std.lang.GlobalLinkage,
+    /// `FunctionImport` or `ObjectDataImport`
+    import: anytype,
+) link.Error!void {
+    if (import.resolution == .unresolved) return;
+    if (linkage == .strong and import.flags.binding == .strong) {
+        var err = try wasm.base.comp.link_diags.addErrorWithNotes(1);
+        try err.addMsg("symbol collision: {s}", .{name.slice(wasm)});
+        import.source_location.addNote(&err, "defined here and in the Zig code", .{});
+        return;
+    }
+    const object = import.source_location.unpack(wasm).object_index.ptr(wasm);
+    if (import.flags.binding == .strong or (linkage == .weak and object.precedes_zcu)) {
+        try wasm.zcu_overridden.put(wasm.base.comp.gpa, name, {});
+        return;
+    }
+    import.resolution = .unresolved;
+    import.flags.undefined = true;
+    import.flags.exported = false;
+}
+
 /// For a component, `_start` can take the place of the entry.
 fn isComponentEntry(wasm: *const Wasm, name: String) bool {
     return name == wasm.preloaded_strings.@"wasi:cli/run@0.2.6#run" or
@@ -4411,8 +4453,36 @@ fn linkObject(wasm: *Wasm, object: ObjectIndex) link.Error!void {
 
 fn linkZcu(wasm: *Wasm) link.Error!void {
     const gpa = wasm.base.comp.gpa;
+    const ip = &wasm.base.comp.zcu.?.intern_pool;
+    for (wasm.linked_objects.items) |object| object.ptr(wasm).precedes_zcu = true;
     for (wasm.nav_exports.keys()) |exp| try wasm.zcu_defined.put(gpa, exp.name, {});
     for (wasm.uav_exports.keys()) |exp| try wasm.zcu_defined.put(gpa, exp.name, {});
+    // Like a weak reference in C, a weak extern is null if nothing defines it.
+    if (!wasm.base.isRelocatable()) for (wasm.zcu_externs.keys()) |nav_index| {
+        const nav = ip.getNav(nav_index);
+        if (nav.getExtern(ip).?.linkage != .weak) continue;
+        const zcu_import: ZcuImportIndex = @fromBackingInt(@intCast(wasm.imports.getIndex(nav_index).?));
+        const name = zcu_import.symbolName(wasm);
+        const flags: SymbolFlags = .{ .binding = .weak, .undefined = true };
+        if (ip.isFunctionType(nav.resolved.?.type)) {
+            const gop = try wasm.object_function_imports.getOrPut(gpa, name);
+            if (!gop.found_existing) gop.value_ptr.* = .{
+                .flags = flags,
+                .module_name = (zcu_import.moduleName(wasm).unwrap() orelse wasm.preloaded_strings.env).toOptional(),
+                .name = zcu_import.importName(wasm),
+                .source_location = .zig_object_nofile,
+                .resolution = .unresolved,
+                .type = zcu_import.functionType(wasm),
+            };
+        } else {
+            const gop = try wasm.object_data_imports.getOrPut(gpa, name);
+            if (!gop.found_existing) gop.value_ptr.* = .{
+                .flags = flags,
+                .source_location = .zig_object_nofile,
+                .resolution = .unresolved,
+            };
+        }
+    };
     wasm.is_zcu_linked = true;
     for (wasm.zcu_undefined.keys()) |name| try wasm.linkMemberIfNeeded(name);
 }
@@ -4578,6 +4648,7 @@ pub fn deinit(wasm: *Wasm) void {
     wasm.lazy_symbols.deinit(gpa);
     wasm.zcu_defined.deinit(gpa);
     wasm.zcu_undefined.deinit(gpa);
+    wasm.zcu_overridden.deinit(gpa);
     wasm.optional_exports.deinit(gpa);
 
     wasm.func_types.deinit(gpa);
@@ -4886,11 +4957,13 @@ fn resetSymbols(wasm: *Wasm) void {
         "lazy_symbols",
         "zcu_defined",
         "zcu_undefined",
+        "zcu_overridden",
         "optional_exports",
     }) |field_name| @field(wasm, field_name).clearRetainingCapacity();
     wasm.is_zcu_linked = false;
     for (wasm.objects.items) |*object| {
         object.is_linked = false;
+        object.precedes_zcu = false;
         object.is_included = false;
     }
     for (wasm.object_data_segments.items) |*segment| segment.flags.alive = false;
@@ -5057,6 +5130,20 @@ fn markInputs(wasm: *Wasm) link.Error!void {
             if (import.resolution == .unresolved and synthetic == null) continue;
             try markDataImport(wasm, name, import, import_index);
             try markGotGlobal(wasm, wasm.exportedDataGlobal(name).?);
+        }
+
+        // The other externs of the Zcu are not in the symbol table, see `addZcuImports`.
+        for (wasm.zcu_externs.keys()) |nav_index| {
+            const ip = &comp.zcu.?.intern_pool;
+            if (ip.getNav(nav_index).getExtern(ip).?.linkage != .weak) continue;
+            const name = wasm.imports.get(nav_index).?;
+            if (ip.isFunctionType(ip.getNav(nav_index).resolved.?.type)) {
+                const import_index: FunctionImport.Index = @fromBackingInt(@intCast(wasm.object_function_imports.getIndex(name).?));
+                try markFunctionImport(wasm, name, import_index.value(wasm), import_index);
+            } else {
+                const import_index: ObjectDataImport.Index = @fromBackingInt(@intCast(wasm.object_data_imports.getIndex(name).?));
+                try markDataImport(wasm, name, import_index.value(wasm), import_index);
+            }
         }
     }
 }
@@ -5598,7 +5685,10 @@ fn collectZcuReferences(wasm: *Wasm) Allocator.Error!void {
         for (fixupsOf(UavFixup, wasm.uav_fixups.items, code)) |fixup|
             try uavs.put(gpa, fixup.uavs_exe_index.key(wasm).*, {});
     }
-    for (wasm.zcu_externs.keys()) |nav_index| try wasm.zcu_undefined.put(gpa, wasm.imports.get(nav_index).?, {});
+    for (wasm.zcu_externs.keys()) |nav_index| {
+        if (ip.getNav(nav_index).getExtern(ip).?.linkage == .weak) continue;
+        try wasm.zcu_undefined.put(gpa, wasm.imports.get(nav_index).?, {});
+    }
 }
 
 /// `all` is sorted by offset, because values are lowered to the end of `string_bytes`.
@@ -5614,7 +5704,8 @@ fn fixupsOf(comptime Fixup: type, all: []const Fixup, code: DataPayload) []const
     return all[first..][0..len];
 }
 
-/// Adds the externs that the Zig code uses to the tables of `flush_buffer`.
+/// Adds the externs that the Zig code uses to the tables of `flush_buffer`. Weak ones are part of the
+/// symbol table instead.
 fn addZcuImports(wasm: *Wasm) Allocator.Error!void {
     const gpa = wasm.base.comp.gpa;
     const zcu = wasm.base.comp.zcu orelse return;
@@ -5623,7 +5714,9 @@ fn addZcuImports(wasm: *Wasm) Allocator.Error!void {
     for (wasm.imports.keys(), wasm.imports.values(), 0..) |nav_index, name, i| {
         if (!wasm.zcu_externs.contains(nav_index)) continue;
         const zcu_import: ZcuImportIndex = @fromBackingInt(@intCast(i));
-        if (ip.isFunctionType(ip.getNav(nav_index).resolved.?.type)) {
+        const nav = ip.getNav(nav_index);
+        if (!wasm.base.isRelocatable() and nav.getExtern(ip).?.linkage == .weak) continue;
+        if (ip.isFunctionType(nav.resolved.?.type)) {
             try f.function_imports.put(gpa, name, .fromZcuImport(zcu_import, wasm));
         } else {
             try f.data_imports.put(gpa, name, .fromZcuImport(zcu_import, wasm));
@@ -5667,6 +5760,7 @@ pub fn flush(
     try wasm.collectZcuReferences();
     try wasm.findOptionalExports();
     try wasm.resolveSymbols();
+    try wasm.resolveZcuCollisions();
     if (diags.hasErrors()) return error.AlreadyReported;
     wasm.flush_buffer.clear();
     try wasm.markInputs();
@@ -6300,47 +6394,9 @@ pub fn navAddr(wasm: *const Wasm, nav_index: InternPool.Nav.Index) u64 {
         .@"extern" => |ext| if (wasm.getExistingString(ext.name.toSlice(ip))) |symbol_name| {
             // Only data that nothing uses can refer to it.
             if (!wasm.zcu_externs.contains(ext.owner_nav)) return 0;
-            if (wasm.object_data_imports.getPtr(symbol_name)) |import| {
-                if (import.flags.binding == .weak) {
-                    if (wasm.flush_buffer.data_exports.get(symbol_name)) |symbol| {
-                        const data_loc = symbol.resolution.dataLoc(wasm);
-                        return wasm.flush_buffer.data_segments.get(data_loc.segment).? + data_loc.offset;
-                    }
-                }
-                switch (import.resolution.unpack(wasm)) {
-                    .unresolved,
-                    .__data_end,
-                    .__dso_handle,
-                    .__global_base,
-                    .__heap_base,
-                    .__heap_end,
-                    .__stack_high,
-                    .__stack_low,
-                    .__wasm_first_page_end,
-                    => {},
-                    .object => |object_data_index| {
-                        const object_data = object_data_index.ptr(wasm);
-                        const ds_id: DataSegmentId = .fromObjectDataSegment(wasm, object_data.segment);
-                        const segment_base_addr = wasm.flush_buffer.data_segments.get(ds_id).?;
-                        return segment_base_addr + object_data.offset;
-                    },
-                    .uav_exe,
-                    .nav_exe,
-                    => {
-                        const data_loc = import.resolution.dataLoc(wasm);
-                        return wasm.flush_buffer.data_segments.get(data_loc.segment).? + data_loc.offset;
-                    },
-                    .__zig_error_names,
-                    .__zig_error_name_table,
-                    .__zig_tag_names,
-                    .__zig_tag_name_table,
-                    .uav_obj,
-                    .nav_obj,
-                    => unreachable,
-                }
-            }
-            if (wasm.flush_buffer.data_exports.get(symbol_name)) |symbol| {
-                const data_loc = symbol.resolution.dataLoc(wasm);
+            if (wasm.dataResolutionByName(symbol_name)) |resolution| {
+                if (wasm.syntheticDataAddr(resolution)) |addr| return addr;
+                const data_loc = resolution.dataLoc(wasm);
                 return wasm.flush_buffer.data_segments.get(data_loc.segment).? + data_loc.offset;
             }
             if (ObjectDataImport.Resolution.fromSyntheticName(wasm, symbol_name)) |resolution| {
