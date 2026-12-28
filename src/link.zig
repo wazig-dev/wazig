@@ -707,7 +707,12 @@ pub const File = struct {
                     .mode = .read_write,
                 });
                 base.file = file;
-                try mf.remap(file);
+                // On Windows, `Compilation.update` closes the file to rename its directory, but keeps the mapping.
+                if (mf.memory_map.memory.len > 0) {
+                    mf.memory_map.file = file;
+                } else {
+                    try mf.remap(file);
+                }
             },
             .c, .spirv => if (base.file == null) {
                 dev.checkAny(&.{ .c_linker, .spirv_linker });
