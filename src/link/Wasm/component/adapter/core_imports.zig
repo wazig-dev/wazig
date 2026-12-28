@@ -125,7 +125,7 @@ pub fn extract(gpa: Allocator, core_bytes: []const u8) Error!Owned {
     const a = arena.allocator();
 
     const imports = try a.alloc(ImportEntry, module.imports.items.len);
-    const referenced = try referencedFunctions(a, &module);
+    const referenced = try referencedImports(a, &module);
     var func_import_idx: u32 = 0;
     for (module.imports.items, 0..) |im, i| {
         const this_func_idx = if (im.kind == .func) blk: {
@@ -172,19 +172,26 @@ pub fn extract(gpa: Allocator, core_bytes: []const u8) Error!Owned {
     };
 }
 
-/// Returns for each function whether code or an element segment refers to it.
+/// Returns for each imported function whether code or an element segment refers to it.
 /// Scans the code only once: a scan for each import takes a minute for a large program.
-fn referencedFunctions(arena: Allocator, module: *const Module) Allocator.Error![]const bool {
-    const referenced = try arena.alloc(bool, module.funcs.items.len);
+fn referencedImports(arena: Allocator, module: *const Module) Allocator.Error![]const bool {
+    const referenced = try arena.alloc(bool, module.num_func_imports);
     @memset(referenced, false);
+    if (referenced.len == 0) return referenced;
     for (module.funcs.items) |func| {
-        if (!markReferenced(func.code_bytes, referenced)) @memset(referenced, true);
+        if (!markReferenced(func.code_bytes, referenced)) {
+            @memset(referenced, true);
+            return referenced;
+        }
     }
     for (module.elem_segments.items) |segment| {
         for (segment.elem_var_indices.items) |var_| {
             if (var_.index < referenced.len) referenced[var_.index] = true;
         }
-        if (!markReferenced(segment.elem_expr_bytes, referenced)) @memset(referenced, true);
+        if (!markReferenced(segment.elem_expr_bytes, referenced)) {
+            @memset(referenced, true);
+            return referenced;
+        }
     }
     return referenced;
 }
@@ -374,6 +381,7 @@ test "extract: marks the imported functions that code and elements refer to" {
         "\x01m\x01d\x00\x00" ++ "\x01m\x01e\x00\x00" ++
         "\x03\x03\x02\x00\x00" ++ // two functions
         "\x04\x04\x01\x70\x00\x01" ++ // one table
+        "\x07\x05\x01\x01d\x00\x03" ++ // export function d, because `ref.func` needs a declaration
         "\x09\x07\x01\x00\x41\x00\x0b\x01\x02"; // elem: function c
     {
         // `call a`, then `ref.func d; drop; return_call e`
