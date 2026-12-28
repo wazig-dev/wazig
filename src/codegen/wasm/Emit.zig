@@ -295,14 +295,7 @@ pub fn lower(emit: *Emit) Error!void {
         .call_indirect, .return_call_indirect => {
             try code.ensureUnusedCapacity(gpa, 11);
             const op: std.wasm.Opcode = if (tags[inst] == .return_call_indirect) .return_call_indirect else .call_indirect;
-            const fn_info = comp.zcu.?.typeToFunc(.fromInterned(datas[inst].ip_index)).?;
-            const func_ty_index = wasm.getExistingFunctionType(
-                fn_info.cc,
-                fn_info.param_types.get(&comp.zcu.?.intern_pool),
-                .fromInterned(fn_info.return_type),
-                fn_info.is_var_args,
-                target,
-            ).?;
+            const func_ty_index = wasm.zcuFunctionType(datas[inst].ip_index);
             if (is_obj) {
                 code.appendAssumeCapacity(@backingInt(op));
                 try wasm.zcu_relocations.append(gpa, .{

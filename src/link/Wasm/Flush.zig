@@ -5,6 +5,7 @@ const Flush = @This();
 const Wasm = @import("../Wasm.zig");
 const Object = @import("Object.zig");
 const CustomSections = @import("CustomSections.zig");
+const Optimizer = Wasm.component.Optimizer;
 const Compilation = @import("../../Compilation.zig");
 const Zcu = @import("../../Zcu.zig");
 const Alignment = Wasm.Alignment;
@@ -70,7 +71,7 @@ code_relocs: std.ArrayList(Relocation) = .empty,
 data_relocs: std.ArrayList(Relocation) = .empty,
 
 custom_sections: CustomSections = .{},
-/// Functions with more locals than engines accept. `compactLargeFunctions` changes their code.
+/// Functions with more locals than engines accept. `compactLastFunction` changed their code.
 large_functions: std.ArrayList(Wasm.FunctionIndex) = .empty,
 
 /// For debug purposes only.
@@ -2038,10 +2039,6 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             .object_function => |i| {
                 const ptr = i.ptr(wasm);
                 const code = ptr.code.slice(wasm);
-                const params_len = ptr.type_index.ptr(wasm).params.slice(wasm).len;
-                if (params_len + localsLen(code) > Wasm.component.Optimizer.max_function_locals) {
-                    try f.large_functions.append(gpa, @fromBackingInt(@intCast(function_index)));
-                }
                 const size_start = binary_bytes.items.len;
                 try appendLeb128(gpa, binary_bytes, code.len);
                 const code_start = binary_bytes.items.len;
@@ -2065,6 +2062,12 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                         const new_start = size_start + w.end;
                         @memmove(binary_bytes.items[new_start..][0..new_len], binary_bytes.items[code_start..][0..new_len]);
                         binary_bytes.shrinkRetainingCapacity(new_start + new_len);
+                    }
+                    const params = ptr.type_index.ptr(wasm).params.slice(wasm);
+                    if (params.len + localsLen(code) > Optimizer.max_function_locals and (!optimize or keeps_code[function_index])) {
+                        if (try compactLastFunction(gpa, binary_bytes, size_start, params, is64)) {
+                            try f.large_functions.append(gpa, @fromBackingInt(@intCast(function_index)));
+                        }
                     }
                 }
             },
@@ -2632,17 +2635,15 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
 
     // Code of our own backend, if the optimizer does not run.
     var has_long_numbers = short_numbers and has_own_code and !optimize;
-    if (optimize or (!is_obj and f.large_functions.items.len != 0)) {
-        const Optimizer = Wasm.component.Optimizer;
-        const result = if (optimize) Optimizer.optimize(gpa, binary_bytes.items, .{
+    if (optimize) {
+        if (Optimizer.optimize(gpa, binary_bytes.items, .{
             .custom_sections = .preserve,
             .optimize_mode = if (comp.root_mod.optimize_mode == .fast) .fast else .small,
             .io = io,
             .cache = if (comp.cache_use == .incremental) &wasm.optimizer_cache else null,
             .keeps_code = keeps_code,
             .short_numbers = true,
-        }) else Optimizer.compactLargeFunctions(gpa, binary_bytes.items);
-        if (result) |opt_bytes| {
+        })) |opt_bytes| {
             defer gpa.free(opt_bytes);
             binary_bytes.clearRetainingCapacity();
             try binary_bytes.appendSlice(gpa, opt_bytes);
@@ -2652,10 +2653,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             error.UnsupportedOpcode,
             error.CustomSectionsPresent,
             error.ComponentNotSupported,
-            => {
-                f.large_functions.clearRetainingCapacity(); // They did not change.
-                if (optimize) has_long_numbers = true;
-            },
+            => has_long_numbers = true,
             error.InvalidInput,
             error.InvalidOutput,
             => |e| return diags.fail("failed to optimize core wasm module: {s}", .{@errorName(e)}),
@@ -4334,6 +4332,28 @@ fn applyRelocs(
             .type_index_leb => reloc_leb_type(sliced_code, .fromTypeIndex(pointee.type_index, &wasm.flush_buffer)),
         }
     }
+}
+
+/// Merges the locals of the function whose size is at `size_start` and that ends the output. Returns
+/// false and does nothing if its code has something that is not supported.
+fn compactLastFunction(
+    gpa: Allocator,
+    binary_bytes: *ArrayList(u8),
+    size_start: usize,
+    params: []const std.wasm.Valtype,
+    is_64: bool,
+) Allocator.Error!bool {
+    const size = Wasm.component.leb128.readU32Leb128(binary_bytes.items[size_start..]) catch unreachable;
+    const body = binary_bytes.items[size_start + size.bytes_read ..];
+    const new_body = Optimizer.compactLargeFunction(gpa, params, is_64, body) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        else => return false,
+    };
+    defer gpa.free(new_body);
+    binary_bytes.shrinkRetainingCapacity(size_start);
+    try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(new_body.len)));
+    try binary_bytes.appendSlice(gpa, new_body);
+    return true;
 }
 
 /// Removes the padding of the numbers that `applyRelocs` has written. Returns the new length.

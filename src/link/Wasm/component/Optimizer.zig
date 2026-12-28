@@ -34,7 +34,7 @@ pub const Options = struct {
     /// Makes it faster to optimize a module again after a small change. The result does not depend on it.
     cache: ?*Cache = null,
     /// For each function that is not an import: whether to leave its code as it is. It can be inlined into
-    /// others. Its own code only changes if it has too many locals for engines. Empty: no function.
+    /// others. Empty: no function.
     keeps_code: []const bool = &.{},
     /// Writes the numbers in the code in their shortest form, except in functions that keep it.
     short_numbers: bool = false,
@@ -227,43 +227,69 @@ pub fn optimize(allocator: std.mem.Allocator, wasm_bytes: []const u8, options: O
     return out_bytes;
 }
 
-/// Merges the locals of functions that have too many for engines, and changes nothing else.
-/// LLVM makes such functions without optimization, because it does not reuse locals then.
-pub fn compactLargeFunctions(allocator: std.mem.Allocator, wasm_bytes: []const u8) Error![]u8 {
-    var module = reader.readModule(allocator, wasm_bytes) catch |err| return switch (err) {
+/// Merges the locals of a function that has too many for engines, and changes nothing else. LLVM makes
+/// such functions without optimization, because it does not reuse locals then. `params` has the types of
+/// the parameters, and `body` the locals and the code. Returns the new body.
+pub fn compactLargeFunction(
+    allocator: std.mem.Allocator,
+    params: []const std.wasm.Valtype,
+    is_64: bool,
+    body: []const u8,
+) Error![]u8 {
+    // A module that has only the function.
+    var bytes: std.Io.Writer.Allocating = .init(allocator);
+    defer bytes.deinit();
+    writeSingleFunction(&bytes.writer, params, is_64, body) catch return error.OutOfMemory;
+    var module = reader.readModule(allocator, bytes.written()) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidInput,
     };
     defer module.deinit();
-
+    const func = &module.funcs.items[0];
     try preflightDeclarations(&module);
+    try preflightInstrBytes(null, func.code_bytes);
 
-    for (module.funcs.items[module.num_func_imports..]) |*func| {
-        if (!hasTooManyLocals(&module, func)) continue;
-        try preflightInstrBytes(&module, func.code_bytes);
-        _ = try compactLargeFunction(allocator, &module, func);
-    }
-
-    return writer.writeModule(allocator, &module) catch |err| switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.InvalidOutput,
-    };
-}
-
-fn hasTooManyLocals(module: *const Mod.Module, func: *const Mod.Func) bool {
-    const params_len = if (getFuncSignature(module, func)) |sig| sig.params.len else 0;
-    return params_len + func.local_types.items.len > max_function_locals;
-}
-
-fn compactLargeFunction(allocator: std.mem.Allocator, module: *Mod.Module, func: *Mod.Func) Error!bool {
     var arena_state: std.heap.ArenaAllocator = .init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-
     var root_list = try parseFuncBody(arena, func);
-    if (!try compactLocals(arena, module, func, &root_list, moduleIsMemory64(module))) return false;
-    replaceFuncCode(allocator, func, try encodeFuncBody(allocator, root_list.items));
-    return true;
+    if (try compactLocals(arena, &module, func, &root_list, is_64)) {
+        replaceFuncCode(allocator, func, try encodeFuncBody(allocator, root_list.items));
+    }
+
+    const new_module = writer.writeModule(allocator, &module) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidOutput,
+    };
+    defer allocator.free(new_module);
+    var pos = (shortener.findCode(new_module) orelse return error.InvalidOutput).first_function;
+    const len = readU32(new_module, &pos) catch return error.InvalidOutput;
+    return allocator.dupe(u8, new_module[pos..][0..len]) catch return error.OutOfMemory;
+}
+
+fn writeSingleFunction(
+    w: *std.Io.Writer,
+    params: []const std.wasm.Valtype,
+    is_64: bool,
+    body: []const u8,
+) std.Io.Writer.Error!void {
+    try w.writeAll("\x00asm\x01\x00\x00\x00");
+    var buffer: [5]u8 = undefined;
+    const params_len = buffer[0..leb128.writeU32Leb128(&buffer, @intCast(params.len))];
+    try w.writeByte(1); // One type: a function with the parameters, and no results.
+    try w.writeUleb128(3 + params_len.len + params.len);
+    try w.writeAll(&.{ 1, 0x60 });
+    try w.writeAll(params_len);
+    try w.writeAll(@ptrCast(params));
+    try w.writeByte(0);
+    try w.writeAll(&.{ 3, 2, 1, 0 }); // One function, of this type.
+    try w.writeAll(&.{ 5, 3, 1, if (is_64) 4 else 0, 0 }); // One memory.
+    const body_len = buffer[0..leb128.writeU32Leb128(&buffer, @intCast(body.len))];
+    try w.writeByte(10); // The code.
+    try w.writeUleb128(1 + body_len.len + body.len);
+    try w.writeByte(1);
+    try w.writeAll(body_len);
+    try w.writeAll(body);
 }
 
 /// Optimize a parsed WebAssembly module in place. `allocator` must be the one of the module.
@@ -303,9 +329,6 @@ pub fn optimizeModule(allocator: std.mem.Allocator, module: *Mod.Module, options
     for (keeps_code, module.funcs.items, 0..) |*keeps, *func, i| {
         keeps.* = func.is_import or func.code_bytes.len == 0 or
             (options.keeps_code.len > 0 and options.keeps_code[i - module.num_func_imports]);
-        if (keeps.* and hasTooManyLocals(module, func)) {
-            locals_compacted[i] = try compactLargeFunction(allocator, module, func);
-        }
     }
     const refs = allocator.alloc(?FuncRefs, module.funcs.items.len) catch return error.OutOfMemory;
     @memset(refs, null);
@@ -1037,7 +1060,8 @@ fn preflightFunc(module: *const Mod.Module, i: usize) Error!void {
     try preflightInstrBytes(module, module.funcs.items[i].code_bytes);
 }
 
-fn preflightInstrBytes(module: *const Mod.Module, bytes: []const u8) Error!void {
+/// `module`: null if the types are not known.
+fn preflightInstrBytes(module: ?*const Mod.Module, bytes: []const u8) Error!void {
     var pos: usize = 0;
     while (pos < bytes.len) {
         const byte = bytes[pos];
@@ -1127,7 +1151,7 @@ fn preflightInstrBytes(module: *const Mod.Module, bytes: []const u8) Error!void 
     }
 }
 
-fn preflightBlockType(module: *const Mod.Module, bytes: []const u8, pos: *usize) Error!void {
+fn preflightBlockType(module: ?*const Mod.Module, bytes: []const u8, pos: *usize) Error!void {
     if (pos.* >= bytes.len) return error.InvalidInput;
     const byte = bytes[pos.*];
     if (byte == 0x40 or isAllowedValTypeByte(byte)) {
@@ -1143,8 +1167,9 @@ fn preflightBlockType(module: *const Mod.Module, bytes: []const u8, pos: *usize)
     const s33 = readS33(bytes, pos) catch return error.InvalidInput;
     if (s33 < 0 or s33 > std.math.maxInt(u32)) return error.InvalidInput;
     const type_idx: u32 = @intCast(s33);
-    if (type_idx >= module.module_types.items.len) return error.InvalidInput;
-    switch (module.module_types.items[type_idx]) {
+    const module_types = (module orelse return).module_types.items;
+    if (type_idx >= module_types.len) return error.InvalidInput;
+    switch (module_types[type_idx]) {
         .func_type => {},
         else => return error.UnsupportedFeature,
     }
@@ -21142,20 +21167,19 @@ test "Optimizer: functions that keep their code" {
     const seven = [_]u8{ 0x41, 0x07, 0x0b };
     // `seven(p) + seven(p) + 1 + 2`
     const sum = [_]u8{ 0x20, 0x00, 0x10, 0x01, 0x20, 0x00, 0x10, 0x01, 0x6a, 0x41, 0x01, 0x6a, 0x41, 0x02, 0x6a, 0x0b };
-    // `ref.func 6; drop; call 1`, with long numbers
-    const reference = [_]u8{ 0xd2, 0x86, 0x80, 0x00, 0x1a, 0x20, 0x80, 0x00, 0x10, 0x81, 0x80, 0x00, 0x0b };
+    // `ref.func 5; drop; call 1`, with long numbers
+    const reference = [_]u8{ 0xd2, 0x85, 0x80, 0x00, 0x1a, 0x20, 0x80, 0x00, 0x10, 0x81, 0x80, 0x00, 0x0b };
     const load = [_]u8{ 0x20, 0x00, 0x28, 0x02, 0x84, 0x80, 0x00, 0x0b };
-    const codes = [_][]const u8{ &unused, &seven, &sum, &sum, &reference, &sum, &load, &load };
-    const keeps_code = [_]bool{ true, true, true, false, true, true, true, false };
-    const exported = [_]bool{ false, false, true, true, true, true, false, true };
+    const codes = [_][]const u8{ &unused, &seven, &sum, &sum, &reference, &load, &load };
+    const keeps_code = [_]bool{ true, true, true, false, true, true, false };
+    const exported = [_]bool{ false, false, true, true, true, false, true };
     for (codes, exported, 0..) |code, is_exported, i| {
         try mod.funcs.append(allocator, .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = code });
         if (is_exported) try mod.exports.append(allocator, .{ .name = &.{'a' + @as(u8, @intCast(i))}, .kind = .func, .var_ = .{ .index = @intCast(i) } });
     }
-    try mod.funcs.items[5].local_types.appendNTimes(allocator, .i32, max_function_locals + 1);
-    // Without this, `ref.func 6` is not valid.
+    // Without this, `ref.func 5` is not valid.
     try mod.elem_segments.append(allocator, .{ .kind = .declared });
-    try mod.elem_segments.items[0].elem_var_indices.append(allocator, .{ .index = 6 });
+    try mod.elem_segments.items[0].elem_var_indices.append(allocator, .{ .index = 5 });
     const wasm = try writer.writeModule(allocator, &mod);
     defer allocator.free(wasm);
 
@@ -21169,17 +21193,27 @@ test "Optimizer: functions that keep their code" {
         &.{ 0x20, 0x00, 0x10, 0x00, 0x20, 0x00, 0x10, 0x00, 0x6a, 0x41, 0x01, 0x6a, 0x41, 0x02, 0x6a, 0x0b },
         // `seven` is inlined into this one, although it keeps its code.
         &.{ 0x41, 0x11, 0x0b },
-        &.{ 0xd2, 0x05, 0x1a, 0x20, 0x80, 0x00, 0x10, 0x00, 0x0b },
-        &.{ 0x20, 0x00, 0x10, 0x00, 0x20, 0x00, 0x10, 0x00, 0x6a, 0x41, 0x01, 0x6a, 0x41, 0x02, 0x6a, 0x0b },
+        &.{ 0xd2, 0x04, 0x1a, 0x20, 0x80, 0x00, 0x10, 0x00, 0x0b },
         &load,
         &.{ 0x20, 0x00, 0x28, 0x02, 0x04, 0x0b },
     };
     try testing.expectEqual(expected.len, optimized_mod.funcs.items.len);
     for (expected, optimized_mod.funcs.items) |code, func| try testing.expectEqualSlices(u8, code, func.code_bytes);
-    // No engine accepts that function as it was.
-    try testing.expectEqual(0, optimized_mod.funcs.items[4].local_types.items.len);
     try testing.expectEqual(1, optimized_mod.elem_segments.items.len);
-    try testing.expectEqual(5, optimized_mod.elem_segments.items[0].elem_var_indices.items[0].index);
+    try testing.expectEqual(4, optimized_mod.elem_segments.items[0].elem_var_indices.items[0].index);
+}
+
+test "Optimizer: compactLargeFunction" {
+    // Two parameters, 50,001 locals of type i32, and one of type i64.
+    // `block (type 70); local.set 2 (local.get 0); end; local.get 2; local.set 50002; local.set 50003 (i64.const 1)`
+    const body = "\x02\xd1\x86\x03\x7f\x01\x7e" ++ "\x02\xc6\x00\x20\x00\x21\x02\x0b" ++
+        "\x20\x02\x21\xd2\x86\x03" ++ "\x42\x01\x21\xd3\x86\x03" ++
+        "\x20\xd2\x86\x03\x24\x01\x20\xd3\x86\x03\x24\x02\x0b";
+    const new_body = try compactLargeFunction(testing.allocator, &.{ .i32, .f32 }, false, body);
+    defer testing.allocator.free(new_body);
+    // Only the three locals that are used stay. The type of the block has its two bytes.
+    try testing.expectEqualStrings("\x02\x02\x7f\x01\x7e" ++ "\x02\xc6\x00\x20\x00\x21\x02\x0b" ++
+        "\x20\x02\x21\x03" ++ "\x42\x01\x21\x04" ++ "\x20\x03\x24\x01\x20\x04\x24\x02\x0b", new_body);
 }
 
 test "Optimizer: functions that are optimized at once need different new block types" {

@@ -343,6 +343,8 @@ mir_extra: std.ArrayList(u32) = .empty,
 mir_locals: std.ArrayList(std.wasm.Valtype) = .empty,
 
 params_scratch: std.ArrayList(std.wasm.Valtype) = .empty,
+/// The results of `zcuFunctionType` in this update. In the next one, a type can have another layout.
+zcu_function_types: std.AutoHashMapUnmanaged(InternPool.Index, FunctionType.Index) = .empty,
 returns_scratch: std.ArrayList(std.wasm.Valtype) = .empty,
 
 /// All Zcu error names in order, null-terminated, concatenated. No need to
@@ -1537,15 +1539,9 @@ pub const ZcuFunc = union {
         }
 
         pub fn typeIndex(i: @This(), wasm: *Wasm) FunctionType.Index {
-            const comp = wasm.base.comp;
-            const zcu = comp.zcu.?;
-            const target = &comp.root_mod.resolved_target.result;
-            const ip = &zcu.intern_pool;
+            const ip = &wasm.base.comp.zcu.?.intern_pool;
             switch (ip.indexToKey(i.key(wasm).*)) {
-                .func => |func| {
-                    const fn_info = zcu.typeToFunc(.fromInterned(func.ty)).?;
-                    return wasm.getExistingFunctionType(fn_info.cc, fn_info.param_types.get(ip), .fromInterned(fn_info.return_type), fn_info.is_var_args, target).?;
-                },
+                .func => |func| return wasm.zcuFunctionType(func.ty),
                 .enum_type => {
                     return i.value(wasm).tag_name.type_index;
                 },
@@ -3672,14 +3668,9 @@ pub const ZcuImportIndex = enum(u32) {
     }
 
     pub fn functionType(index: ZcuImportIndex, wasm: *Wasm) FunctionType.Index {
-        const comp = wasm.base.comp;
-        const target = &comp.root_mod.resolved_target.result;
-        const zcu = comp.zcu.?;
-        const ip = &zcu.intern_pool;
-        const nav_index = index.ptr(wasm).*;
-        const ext = ip.indexToKey(ip.getNav(nav_index).resolved.?.value).@"extern";
-        const fn_info = zcu.typeToFunc(.fromInterned(ext.ty)).?;
-        return getExistingFunctionType(wasm, fn_info.cc, fn_info.param_types.get(ip), .fromInterned(fn_info.return_type), fn_info.is_var_args, target).?;
+        const ip = &wasm.base.comp.zcu.?.intern_pool;
+        const ext = ip.indexToKey(ip.getNav(index.ptr(wasm).*).resolved.?.value).@"extern";
+        return wasm.zcuFunctionType(ext.ty);
     }
 
     pub fn globalType(index: ZcuImportIndex, wasm: *const Wasm) ObjectGlobal.Type {
@@ -5474,6 +5465,7 @@ pub fn deinit(wasm: *Wasm) void {
     wasm.dump_argv_list.deinit(gpa);
 
     wasm.params_scratch.deinit(gpa);
+    wasm.zcu_function_types.deinit(gpa);
     wasm.returns_scratch.deinit(gpa);
 
     wasm.error_name_bytes.deinit(gpa);
@@ -5909,6 +5901,7 @@ fn resetSymbols(wasm: *Wasm) void {
         "zcu_undefined",
         "zcu_overridden",
         "optional_exports",
+        "zcu_function_types",
     }) |field_name| @field(wasm, field_name).clearRetainingCapacity();
     wasm.is_zcu_linked = false;
     wasm.zcu_link_index = 0;
@@ -6967,6 +6960,7 @@ pub fn flush(
     defer wasm.zcu_funcs.shrinkRetainingCapacity(zcu_funcs_end_zcu);
 
     if (try wasm.lto.copyOnlyInput(wasm)) return;
+    defer wasm.zcu_function_types.clearRetainingCapacity();
     wasm.lto.reset();
     while (true) {
         wasm.resetSymbols();
@@ -7097,6 +7091,23 @@ pub fn internFunctionType(
         .params = try wasm.internValtypeList(wasm.params_scratch.items),
         .returns = try wasm.internValtypeList(wasm.returns_scratch.items),
     });
+}
+
+/// The type of a function of the Zcu, which `internFunctionType` has added before.
+pub fn zcuFunctionType(wasm: *Wasm, ty: InternPool.Index) FunctionType.Index {
+    if (wasm.zcu_function_types.get(ty)) |index| return index;
+    const comp = wasm.base.comp;
+    const zcu = comp.zcu.?;
+    const fn_info = zcu.typeToFunc(.fromInterned(ty)).?;
+    const index = wasm.getExistingFunctionType(
+        fn_info.cc,
+        fn_info.param_types.get(&zcu.intern_pool),
+        .fromInterned(fn_info.return_type),
+        fn_info.is_var_args,
+        &comp.root_mod.resolved_target.result,
+    ).?;
+    wasm.zcu_function_types.put(comp.gpa, ty, index) catch {}; // It is only slower without that.
+    return index;
 }
 
 pub fn getExistingFunctionType(
