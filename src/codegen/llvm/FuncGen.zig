@@ -2569,7 +2569,7 @@ fn airArrayToVector(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.
     return vector;
 }
 
-fn airFloatFromInt(fg: *FuncGen, inst: Air.Inst.Index) TodoError!Builder.Value {
+fn airFloatFromInt(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Value {
     const o = fg.object;
     const zcu = o.zcu;
     const ty_op = fg.air.instructions.items(.data)[@backingInt(inst)].ty_op;
@@ -2583,12 +2583,11 @@ fn airFloatFromInt(fg: *FuncGen, inst: Air.Inst.Index) TodoError!Builder.Value {
     const dest_scalar_ty = dest_ty.scalarType(zcu);
     const target = zcu.getTarget();
 
-    if (intrinsicsAllowed(.compiler_rt, dest_scalar_ty, target))
+    if (intrinsicsAllowed(.compiler_rt, dest_scalar_ty, target) and llvmConvertsInt(operand_scalar_info, target))
         return fg.wip.conv(.fromStdLang(operand_scalar_info.signedness), operand, .unneeded, try o.lowerType(dest_ty, .as_value), "");
 
-    const rt_int_ty = compilerRtPromoteInt(operand_scalar_info) orelse {
-        return fg.todo("float_from_int on {d} bit integer", .{operand_scalar_info.bits});
-    };
+    const rt_int_ty = compilerRtPromoteInt(operand_scalar_info) orelse
+        return fg.buildBigIntConversion(.float_from_int, operand, operand_ty, dest_ty);
     const vector_len = elementCount(operand_ty, zcu);
     const rt_llvm_int_ty = try o.lowerType(rt_int_ty, .as_value);
     const extended = try fg.wip.conv(
@@ -2620,7 +2619,7 @@ fn airIntFromFloat(
     fg: *FuncGen,
     inst: Air.Inst.Index,
     fast: Builder.FastMathKind,
-) TodoError!Builder.Value {
+) Allocator.Error!Builder.Value {
     _ = fast;
 
     const o = fg.object;
@@ -2637,14 +2636,13 @@ fn airIntFromFloat(
     const dest_llvm_ty = try o.lowerType(dest_ty, .as_value);
     const dest_scalar_info = dest_scalar_ty.intInfo(zcu);
 
-    if (intrinsicsAllowed(.compiler_rt, operand_scalar_ty, target)) {
+    if (intrinsicsAllowed(.compiler_rt, operand_scalar_ty, target) and llvmConvertsInt(dest_scalar_info, target)) {
         // TODO set fast math flag
         return fg.wip.conv(.unneeded, operand, .fromStdLang(dest_scalar_info.signedness), dest_llvm_ty, "");
     }
 
-    const rt_int_ty = compilerRtPromoteInt(dest_scalar_info) orelse {
-        return fg.todo("int_from_float to {d} bit integer", .{dest_scalar_info.bits});
-    };
+    const rt_int_ty = compilerRtPromoteInt(dest_scalar_info) orelse
+        return fg.buildBigIntConversion(.int_from_float, operand, operand_ty, dest_ty);
     const fn_name = try o.builder.strtabStringFmt("__fix{s}{s}f{s}i", .{
         switch (dest_scalar_info.signedness) {
             .signed => "",
@@ -2659,6 +2657,116 @@ fn airIntFromFloat(
         .return_type = rt_int_ty.toIntern(),
     }, &.{operand}, elementCount(operand_ty, zcu));
     return fg.wip.cast(.trunc, result, try o.lowerType(dest_ty, .as_value), "");
+}
+
+/// Whether to let LLVM convert between floats and integers of this size. With more than 128 bits, LLVM
+/// crashes for most CPUs, and for x86 its results are wrong if the integer is too large for the float.
+/// GPUs have no compiler_rt.
+fn llvmConvertsInt(int_info: InternPool.Key.IntType, target: *const std.Target) bool {
+    return int_info.bits <= 128 or switch (target.cpu.arch) {
+        .amdgcn, .nvptx, .nvptx64 => true,
+        else => false,
+    };
+}
+
+/// Converts between floats and integers with more than 128 bits. The functions of compiler_rt for that
+/// take a pointer to the integer, and its number of bits.
+fn buildBigIntConversion(
+    fg: *FuncGen,
+    op: enum { float_from_int, int_from_float },
+    operand: Builder.Value,
+    operand_ty: Type,
+    dest_ty: Type,
+) Allocator.Error!Builder.Value {
+    const o = fg.object;
+    const zcu = o.zcu;
+    const target = zcu.getTarget();
+    const operand_scalar_ty = operand_ty.scalarType(zcu);
+    const dest_scalar_ty = dest_ty.scalarType(zcu);
+    const int_ty, const float_ty = switch (op) {
+        .float_from_int => .{ operand_scalar_ty, dest_scalar_ty },
+        .int_from_float => .{ dest_scalar_ty, operand_scalar_ty },
+    };
+    const int_info = int_ty.intInfo(zcu);
+    const float_abbrev = compilerRtFloatAbbrev(target, float_ty.floatBits(target));
+    const fn_name = switch (op) {
+        .float_from_int => try o.builder.strtabStringFmt("__float{s}ei{s}f", .{
+            switch (int_info.signedness) {
+                .signed => "",
+                .unsigned => "un",
+            },
+            float_abbrev,
+        }),
+        .int_from_float => try o.builder.strtabStringFmt("__fix{s}{s}fei", .{
+            switch (int_info.signedness) {
+                .signed => "",
+                .unsigned => "uns",
+            },
+            float_abbrev,
+        }),
+    };
+    const fn_info: Object.FuncInfo = .{
+        .cc = target.cCallingConvention().?,
+        .param_types = switch (op) {
+            .float_from_int => &.{ .manyptr_const_u8_type, .usize_type },
+            .int_from_float => &.{ .manyptr_u8_type, .usize_type, float_ty.toIntern() },
+        },
+        .return_type = switch (op) {
+            .float_from_int => float_ty.toIntern(),
+            .int_from_float => .void_type,
+        },
+    };
+    const llvm_fn = try o.getLibcFunction(fg.pt, fn_name, fn_info);
+
+    // These functions read whole `u32`s, also the bits that the integer does not use.
+    const memory_bits: u24 = @intCast(std.mem.alignForward(u64, int_ty.abiSize(zcu), 4) * 8);
+    const memory_llvm_ty = try o.builder.intType(memory_bits);
+    const alignment = int_ty.abiAlignment(zcu).toLlvm();
+    const int_ptr = try fg.buildAlloca(memory_llvm_ty, alignment);
+    const bits = try o.builder.intValue(
+        try o.lowerType(.usize, .as_value),
+        if (memory_bits == int_ty.abiSize(zcu) * 8) int_info.bits else memory_bits,
+    );
+
+    const vector_len = elementCount(operand_ty, zcu);
+    const dest_is_by_ref = isByRef(dest_ty, zcu);
+    var result: Builder.Value = if (dest_is_by_ref)
+        try fg.buildZigAlloca(dest_ty, .none)
+    else if (vector_len != null)
+        try o.builder.poisonValue(try o.lowerType(dest_ty, .as_value))
+    else
+        .none;
+    for (0..vector_len orelse 1) |i| {
+        const index = try o.builder.intValue(.i32, i);
+        const elem = if (isByRef(operand_ty, zcu)) elem: {
+            const elem_ptr = try fg.ptraddConst(operand, i * operand_scalar_ty.abiSize(zcu));
+            break :elem try fg.load(elem_ptr, .none, operand_scalar_ty, .normal);
+        } else if (vector_len != null) try fg.wip.extractElement(operand, index, "") else operand;
+
+        const result_elem = switch (op) {
+            .float_from_int => result_elem: {
+                const signedness: Builder.Function.Instruction.Cast.Signedness = .fromStdLang(int_info.signedness);
+                const extended = try fg.wip.conv(signedness, elem, signedness, memory_llvm_ty, "");
+                _ = try fg.wip.store(.normal, extended, int_ptr, alignment);
+                break :result_elem try fg.buildCall(.{}, llvm_fn.typeOf(&o.builder), llvm_fn.toValue(&o.builder), fn_info, fn_info.param_types, &.{ int_ptr, bits });
+            },
+            .int_from_float => result_elem: {
+                _ = try fg.buildCall(.{}, llvm_fn.typeOf(&o.builder), llvm_fn.toValue(&o.builder), fn_info, fn_info.param_types, &.{ int_ptr, bits, elem });
+                const loaded = try fg.wip.load(.normal, memory_llvm_ty, int_ptr, alignment, "");
+                break :result_elem try fg.wip.conv(.unneeded, loaded, .unneeded, try o.lowerType(int_ty, .as_value), "");
+            },
+        };
+
+        if (dest_is_by_ref) {
+            const elem_ptr = try fg.ptraddConst(result, i * dest_scalar_ty.abiSize(zcu));
+            try fg.store(elem_ptr, .none, result_elem, dest_scalar_ty, .normal);
+        } else if (vector_len != null) {
+            result = try fg.wip.insertElement(result, result_elem, index, "");
+        } else {
+            result = result_elem;
+        }
+    }
+    return result;
 }
 
 fn sliceOrArrayPtr(fg: *FuncGen, ptr: Builder.Value, ty: Type) Allocator.Error!Builder.Value {
@@ -3234,9 +3342,12 @@ fn airAssembly(self: *FuncGen, inst: Air.Inst.Index) TodoError!Builder.Value {
         if (total_i != 0) {
             llvm_constraints.appendAssumeCapacity(',');
         }
+        // LLVM puts a constant for `r,m` into a constant pool, which WebAssembly does not have.
+        const only_register = target.cpu.arch.isWasm() and !is_by_ref and constraintAllowsRegister(constraint);
         for (constraint) |byte| {
             llvm_constraints.appendAssumeCapacity(switch (byte) {
                 ',' => '|',
+                'm' => if (only_register) 'r' else byte,
                 else => byte,
             });
         }

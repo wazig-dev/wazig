@@ -20,17 +20,23 @@
 #pragma GCC diagnostic ignored "-Winit-list-lifetime"
 #endif
 
+#include <llvm/ADT/MapVector.h>
+#include <llvm/ADT/StringExtras.h>
 #include <llvm/Analysis/AliasAnalysis.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Analysis/TargetTransformInfo.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/Demangle/Demangle.h>
+#include <llvm/IR/AttributeMask.h>
 #include <llvm/IR/DiagnosticInfo.h>
 #include <llvm/IR/DiagnosticPrinter.h>
+#include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/InlineAsm.h>
+#include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/Operator.h>
 #include <llvm/IR/OptBisect.h>
 #include <llvm/IR/PassManager.h>
 #include <llvm/IR/Verifier.h>
@@ -226,6 +232,99 @@ static SanitizerCoverageOptions getSanCovOptions(ZigLLVMCoverageOptions z) {
     return o;
 }
 
+// Whether the types only differ in pointers and integers of the same size.
+static bool isSameTypeExceptPointers(Type *a, Type *b, const DataLayout &layout) {
+    if (a == b) return true;
+    if (a->isPointerTy() != b->isPointerTy()) return CastInst::isBitOrNoopPointerCastable(a, b, layout);
+    if (a->getTypeID() != b->getTypeID() || a->getNumContainedTypes() != b->getNumContainedTypes()) return false;
+    if (auto *vector = dyn_cast<FixedVectorType>(a)) {
+        if (vector->getNumElements() != cast<FixedVectorType>(b)->getNumElements()) return false;
+    } else if (auto *array = dyn_cast<ArrayType>(a)) {
+        if (array->getNumElements() != cast<ArrayType>(b)->getNumElements()) return false;
+    } else if (auto *function = dyn_cast<FunctionType>(a)) {
+        if (function->isVarArg() || cast<FunctionType>(b)->isVarArg()) return false;
+    } else if (!a->isStructTy()) {
+        return false;
+    }
+    for (unsigned i = 0; i < a->getNumContainedTypes(); i++) {
+        if (!isSameTypeExceptPointers(a->getContainedType(i), b->getContainedType(i), layout)) return false;
+    }
+    return true;
+}
+
+// `MergeFunctionsPass` can replace a function by one that has pointers instead of integers, or the other
+// way around, but it does not change the types of the calls. Such calls are not valid for WebAssembly.
+// LLVM lets them call a new function with the right type, but if the pointers are in vectors, this
+// function is only `unreachable`. So add one for these calls that works.
+static void fixCallsOfMergedFunctions(Module &llvm_module) {
+    LLVMContext &context = llvm_module.getContext();
+    const DataLayout &layout = llvm_module.getDataLayout();
+    std::vector<Function *> functions;
+    for (Function &function : llvm_module) functions.push_back(&function);
+    for (Function *function : functions) {
+        FunctionType *type = function->getFunctionType();
+        MapVector<FunctionType *, std::vector<CallBase *>> calls;
+        for (Use &use : function->uses()) {
+            auto *call = dyn_cast<CallBase>(use.getUser());
+            if (!call || !call->isCallee(&use)) continue;
+            FunctionType *call_type = call->getFunctionType();
+            if (!isSameTypeExceptPointers(call_type, type, layout)) continue;
+            for (unsigned i = 0; i < type->getNumContainedTypes(); i++) {
+                if (type->getContainedType(i)->isVectorTy() && type->getContainedType(i) != call_type->getContainedType(i)) {
+                    calls[call_type].push_back(call);
+                    break;
+                }
+            }
+        }
+        for (auto &[call_type, same_type_calls] : calls) {
+            Function *wrapper = Function::Create(call_type, Function::PrivateLinkage, function->getName() + "_cast", llvm_module);
+            wrapper->setCallingConv(function->getCallingConv());
+            AttributeList attributes = function->getAttributes();
+            wrapper->setAttributes(attributes);
+            wrapper->removeFnAttr(Attribute::Naked);
+            wrapper->removeRetAttrs(AttributeFuncs::typeIncompatible(wrapper->getReturnType(), attributes.getRetAttrs()));
+            IRBuilder<> builder(BasicBlock::Create(context, "", wrapper));
+            SmallVector<Value *> args;
+            for (Argument &arg : wrapper->args()) {
+                arg.removeAttrs(AttributeFuncs::typeIncompatible(arg.getType(), attributes.getParamAttrs(arg.getArgNo())));
+                args.push_back(builder.CreateAggregateCast(&arg, type->getParamType(arg.getArgNo())));
+            }
+            CallInst *call = builder.CreateCall(function, args);
+            call->setTailCall();
+            call->setCallingConv(function->getCallingConv());
+            call->setAttributes(attributes.removeFnAttributes(context));
+            if (type->getReturnType()->isVoidTy()) {
+                builder.CreateRetVoid();
+            } else {
+                builder.CreateRet(builder.CreateAggregateCast(call, call_type->getReturnType()));
+            }
+            for (CallBase *same_type_call : same_type_calls) same_type_call->setCalledOperand(wrapper);
+        }
+    }
+}
+
+// LLVM's assembler for WebAssembly does not accept names in quotes as operands, but most names of Zig
+// functions need them, such as those of generic functions. So this changes them for inline assembly.
+static void simplifyNamesInAssembly(Module &llvm_module) {
+    for (Function &function : llvm_module) {
+        for (Instruction &instruction : instructions(function)) {
+            auto *call = dyn_cast<CallBase>(&instruction);
+            if (!call || !call->isInlineAsm()) continue;
+            for (Value *arg : call->args()) {
+                if (auto *address = dyn_cast<PtrToIntOperator>(arg)) arg = address->getPointerOperand();
+                auto *global = dyn_cast<GlobalValue>(arg->stripInBoundsOffsets());
+                if (!global || !global->hasLocalLinkage()) continue;
+                std::string name = global->getName().str();
+                for (char &c : name) {
+                    if (!isAlnum(c) && c != '_' && c != '.' && c != '$') c = '_';
+                }
+                if (name.empty() || isDigit(name[0])) name = "_" + name;
+                if (name != global->getName()) global->setName(name);
+            }
+        }
+    }
+}
+
 ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitToFile(LLVMTargetMachineRef targ_machine_ref, LLVMModuleRef module_ref,
     char **error_message, const ZigLLVMEmitOptions *options)
 {
@@ -410,6 +509,10 @@ ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitToFile(LLVMTargetMachineRef targ_machi
 
     // Optimization phase
     module_pm.run(llvm_module, module_am);
+    if (target_triple.isWasm()) {
+        if (pipeline_opts.MergeFunctions) fixCallsOfMergedFunctions(llvm_module);
+        simplifyNamesInAssembly(llvm_module);
+    }
 
     // Code generation phase
     codegen_pm.run(llvm_module);

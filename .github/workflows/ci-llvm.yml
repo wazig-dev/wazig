@@ -143,6 +143,8 @@ jobs:
       - name: Run the behavior tests with the LLVM backend
         run: |
           "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target x86_64-linux -mcpu=x86_64_v3 test/behavior.zig
+          # LLVM only merges functions if it optimizes, which changes the types of calls.
+          "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target wasm32-wasi -OReleaseSmall --test-cmd wasmtime --test-cmd-bin test/behavior.zig
 
       # The two CPUs use different instructions, so each can fail tests that pass on the other.
       # Debug info changes how code is generated, so run the tests without it too.

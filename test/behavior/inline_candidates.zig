@@ -204,7 +204,7 @@ fn neverInlineCallee(x: u32) u32 {
 
 test "noinline, never_inline and @returnAddress callees" {
     if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest;
+    if (builtin.cpu.arch.isWasm()) return error.SkipZigTest; // The address is always 0.
     if (builtin.zig_backend == .stage2_c) return error.SkipZigTest;
 
     const first = noinlineReturnAddress();

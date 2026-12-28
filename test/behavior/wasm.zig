@@ -125,7 +125,7 @@ test "asm .memory.copy" {
         :
         : [dst] "r" (@intFromPtr(&dst)),
           [src] "r" (@intFromPtr(&src)),
-    );
+        : .{ .memory = true });
 
     try std.testing.expectEqualSlices(u8, &src, &dst);
 }
@@ -140,7 +140,7 @@ test "asm .memory.fill" {
         \\ memory.fill 0
         :
         : [dst] "r" (@intFromPtr(&buf)),
-    );
+        : .{ .memory = true });
 
     try std.testing.expectEqualSlices(u8, &.{ 2, 2, 2, 2, 2, 2, 2, 2 }, &buf);
 }
@@ -159,7 +159,7 @@ test "asm .i64.load and .i64.store" {
         : [ret] "=r" (-> u64),
         : [ptr] "r" (@intFromPtr(&slot)),
           [value] "r" (value),
-    );
+        : .{ .memory = true });
 
     try expect(result == value);
     try expect(slot == value);
@@ -1143,6 +1143,7 @@ test "sroa unread fields, bitcast byte-array loads, and readonly by-ref arg alia
         }
 
         inline fn checkRedZone(sp: u32) bool {
+            if (builtin.zig_backend == .stage2_llvm) return true; // It may use the stack.
             const rz: [*]volatile u8 = @ptrFromInt(sp - 64);
             for (0..64) |i| {
                 if (rz[i] != 0xA5) return false;
@@ -1348,6 +1349,7 @@ test "auto calling convention error union, optional, and slice returns" {
         }
 
         inline fn checkRedZone(sp: u32) bool {
+            if (builtin.zig_backend == .stage2_llvm) return true; // It may use the stack.
             const rz: [*]volatile u8 = @ptrFromInt(sp - 64);
             for (0..64) |i| {
                 if (rz[i] != 0xA5) return false;
@@ -1491,6 +1493,7 @@ test "auto calling convention small aggregate parameters by value" {
         }
 
         inline fn checkRedZone(sp: u32) bool {
+            if (builtin.zig_backend == .stage2_llvm) return true; // It may use the stack.
             const rz: [*]volatile u8 = @ptrFromInt(sp - 64);
             for (0..64) |i| {
                 if (rz[i] != 0xA5) return false;
@@ -1606,6 +1609,7 @@ test "vector_index lane accesses in SROA and readonly alloc alias" {
         }
 
         inline fn checkRedZone(sp: u32) bool {
+            if (builtin.zig_backend == .stage2_llvm) return true; // It may use the stack.
             const rz: [*]volatile u8 = @ptrFromInt(sp - 64);
             for (0..64) |i| {
                 if (rz[i] != 0xA5) return false;
@@ -2213,6 +2217,7 @@ test "optional/union copy elision, rvalue method calls, and try read-only alloc 
 }
 
 test "wasm_multivalue calling convention (#229)" {
+    if (builtin.zig_backend != .stage2_wasm) return error.SkipZigTest;
     if (comptime !std.Target.wasm.featureSetHas(builtin.cpu.features, .multivalue)) return error.SkipZigTest;
 
     const S = struct {

@@ -109,8 +109,6 @@ test "operations on integers with unused limbs in memory" {
     if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
 
     @setEvalBranchQuota(100_000);
-    // LLVM crashes on aarch64 for conversions between floats and integers of more than 128 bits.
-    const floats = builtin.zig_backend != .stage2_llvm or builtin.cpu.arch != .aarch64; // TODO
     inline for (.{ i129, u129, i192, u193, i255, i256 }) |T| {
         const S = Ops(T);
         const signed = @typeInfo(T).int.signedness == .signed;
@@ -128,10 +126,10 @@ test "operations on integers with unused limbs in memory" {
                 try S.check(func, .{ a, 128 });
             }
             inline for (.{ S.bitNot, S.clz, S.ctz, S.popCount, S.bitReverse, S.widen, S.narrow }) |func| try S.check(func, .{a});
-            if (floats) try S.check(S.toFloat, .{a});
+            try S.check(S.toFloat, .{a});
         }
-        if (floats) try S.check(S.fromFloat, .{0x1.8p100});
-        if (floats and signed) try S.check(S.fromFloat, .{-0x1.8p100});
+        try S.check(S.fromFloat, .{0x1.8p100});
+        if (signed) try S.check(S.fromFloat, .{-0x1.8p100});
     }
     // `@byteSwap` needs whole bytes.
     inline for (.{ i136, u136, i192, u200, i256 }) |T| {
@@ -141,5 +139,43 @@ test "operations on integers with unused limbs in memory" {
             }
         };
         inline for (.{ 1000, std.math.maxInt(T), std.math.minInt(T) }) |a| try Ops(T).check(S.byteSwap, .{a});
+    }
+}
+
+test "conversions between floats and vectors of integers with more than 128 bits" {
+    if (builtin.zig_backend != .stage2_llvm) return error.SkipZigTest; // TODO
+
+    inline for (.{ i129, u200, i256, u256 }) |T| {
+        const min = std.math.minInt(T);
+        const max = std.math.maxInt(T);
+        inline for (.{ f16, f32, f64, f80, f128 }) |F| {
+            if (F == f128 and builtin.cpu.arch == .aarch64_be) continue; // TODO: https://github.com/wazig-dev/wazig/issues/215
+            const S = struct {
+                noinline fn toFloats(ints: @Vector(4, T)) @Vector(4, F) {
+                    return @floatFromInt(ints);
+                }
+                noinline fn fromFloats(floats: @Vector(4, F)) @Vector(4, T) {
+                    return @intFromFloat(floats);
+                }
+                noinline fn toFloat(int: T) F {
+                    return @floatFromInt(int);
+                }
+                noinline fn fromFloat(float: F) T {
+                    return @intFromFloat(float);
+                }
+            };
+            const ints: [4]T = .{ 1000, min / 3, max / 3, (1 << 127) + 1 };
+            const floats: [4]F = S.toFloats(ints);
+            inline for (ints, floats) |int, float| {
+                try expectEqual(@as(F, @floatFromInt(int)), float);
+                try expectEqual(float, S.toFloat(int));
+            }
+            const small: [4]F = .{ 0, 0x1.8p14, if (min < 0) -7 else 7, if (F == f16) 1.5 else 0x1.8p100 };
+            const converted: [4]T = S.fromFloats(small);
+            inline for (small, converted) |float, int| {
+                try expectEqual(@as(T, @intFromFloat(float)), int);
+                try expectEqual(int, S.fromFloat(float));
+            }
+        }
     }
 }
