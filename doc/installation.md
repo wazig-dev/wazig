@@ -81,6 +81,17 @@ Programs find the same headers as with WASI SDK 34, except for `wasi/wasip3.h` a
 
 It includes target-prefixed compiler names such as `wasm32-wasip2-clang` and `wasm32-wasip2-clang++`, which tools including Rust's `cc` crate look for.
 
+### Choosing the linker
+
+`wazig cc` and `wazig c++` link WebAssembly with LLD by default. To try wazig's own linker, pass `-fuse-ld=wazig`, for example with `LDFLAGS=-fuse-ld=wazig`, or for CMake 3.29 or later:
+
+```sh
+cmake -DCMAKE_LINKER_TYPE=WAZIG \
+  -DCMAKE_C_USING_LINKER_WAZIG=-fuse-ld=wazig -DCMAKE_CXX_USING_LINKER_WAZIG=-fuse-ld=wazig ...
+```
+
+`-fuse-ld=lld` asks for LLD. As in Clang, the last `-fuse-ld=` wins, `--ld-path=` wins over it, and neither has an effect with `-c`. Of a path, only the file name counts, because wazig never runs another linker. Unknown names are an error for WebAssembly, and a warning for other targets.
+
 ## `wazigb`
 
 `wazigb` uses only Zig's self-hosted backends. On Linux it is a static executable. It used to be called `wazigc`.

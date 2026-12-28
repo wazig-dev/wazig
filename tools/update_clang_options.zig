@@ -105,6 +105,14 @@ const known_options = [_]KnownOpt{
         .ident = "no_lto",
     },
     .{
+        .name = "fuse-ld",
+        .ident = "fuse_ld",
+    },
+    .{
+        .name = "ld-path",
+        .ident = "ld_path",
+    },
+    .{
         .name = "funwind-tables",
         .ident = "unwind_tables",
     },

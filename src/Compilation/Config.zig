@@ -103,6 +103,8 @@ pub const Options = struct {
     use_llvm: ?bool = null,
     use_lib_llvm: ?bool = null,
     use_lld: ?bool = null,
+    /// `use_lld == true` is only a wish: if LLD cannot do it, use our own linker instead of failing.
+    lld_optional: bool = false,
     use_clang: ?bool = null,
     use_new_linker: ?bool = null,
     pie: ?bool = null,
@@ -408,19 +410,20 @@ pub fn resolve(options: Options) ResolveError!Config {
     }
 
     // Make a decision on whether to use LLD or our own linker.
+    const require_lld = options.use_lld == true and !options.lld_optional;
     const use_lld = b: {
         if (!target_util.hasLldSupport(target.ofmt)) {
-            if (options.use_lld == true) return error.LldIncompatibleObjectFormat;
+            if (require_lld) return error.LldIncompatibleObjectFormat;
             break :b false;
         }
 
         if (!build_options.have_llvm) {
-            if (options.use_lld == true) return error.LldUnavailable;
+            if (require_lld) return error.LldUnavailable;
             break :b false;
         }
 
         if (target.os.tag == .wasip3 and options.any_non_single_threaded and options.any_c_source_files) {
-            if (options.use_lld == true) return error.LldIncompatibleWithWasip3Tls;
+            if (require_lld) return error.LldIncompatibleWithWasip3Tls;
             break :b false;
         }
 
@@ -432,7 +435,7 @@ pub fn resolve(options: Options) ResolveError!Config {
         // If we have Zig code (i.e. a ZCU) and are compiling with a self-hosted backend, then we
         // also need to use a self-hosted linker.
         if (options.have_zcu and !use_llvm) {
-            if (options.use_lld == true) return error.LldIncompatibleWithSelfHostedBackend;
+            if (require_lld) return error.LldIncompatibleWithSelfHostedBackend;
             break :b false;
         }
 
