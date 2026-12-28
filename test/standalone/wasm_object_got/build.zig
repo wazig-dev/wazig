@@ -326,6 +326,7 @@ pub fn build(b: *std.Build) void {
         run_step.dependOn(&run_custom_realloc.step);
     }
     object_exports.add(b, optimize, run_step, link_step);
+    run_step.dependOn(link_step);
     b.default_step = link_step;
 }
 

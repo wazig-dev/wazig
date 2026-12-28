@@ -20,6 +20,55 @@ pub fn add(
         link_step.dependOn(&checkExports(b, final, &.{ "function:add", "function:mul" }).step);
     }
 
+    const two_names = linkObject(
+        b,
+        "wasm32-freestanding",
+        optimize,
+        buildObject(b, "wasm32-freestanding", optimize, b.path("two_export_names.zig"), &.{"-fno-llvm"}, "two-names.o"),
+        &.{ "-flld", "-fno-entry" },
+        "two-names.wasm",
+    );
+    run_step.dependOn(&invokeI32(b, two_names, "one", &.{}, "7\n").step);
+    run_step.dependOn(&invokeI32(b, two_names, "two", &.{}, "7\n").step);
+
+    const extern_uses = linkObjects(
+        b,
+        "wasm32-freestanding",
+        optimize,
+        &.{
+            b.path("zig_extern_uses.zig"),
+            compileC(b, optimize, b.path("zig_extern_uses.c"), "zig-extern-uses.o", &.{}),
+        },
+        &.{ "-fno-llvm", "-fno-lld", "-fno-entry", "--import-symbols" },
+        "zig-extern-uses.wasm",
+    );
+    for ([_][]const u8{ "used_twice", "used_in_c" }) |name| {
+        const check_import = b.addSystemCommand(&.{ b.graph.zig_exe, "run" });
+        check_import.addFileArg(b.path("check_function_import.zig"));
+        check_import.addArg("--");
+        check_import.addFileArg(extern_uses);
+        check_import.addArgs(&.{ "env", name });
+        link_step.dependOn(&check_import.step);
+    }
+
+    for ([_][]const u8{ "memory_export.c", "memory_export.zig" }) |source| {
+        const memory_export = b.addSystemCommand(&.{
+            b.graph.zig_exe,
+            "build-exe",
+            "-target",
+            "wasm32-freestanding",
+            b.fmt("-O{s}", .{@tagName(optimize)}),
+            "-fno-lld",
+            "-fno-entry",
+        });
+        if (std.mem.endsWith(u8, source, ".zig")) memory_export.addArg("-fno-llvm");
+        memory_export.addFileArg(b.path(source));
+        _ = memory_export.addPrefixedOutputFileArg("-femit-bin=", "memory-export.wasm");
+        memory_export.expectExitCode(1);
+        memory_export.expectStdErrMatch("export name 'memory' is used by a function and by the memory");
+        link_step.dependOn(&memory_export.step);
+    }
+
     const inline_a = compileCpp(b, optimize, b.path("inline_export_a.cpp"), "inline-export-a.o");
     const inline_b = compileCpp(b, optimize, b.path("inline_export_b.cpp"), "inline-export-b.o");
     const inline_reloc = buildObjects(

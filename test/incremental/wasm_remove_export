@@ -1,0 +1,114 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip x86_64-linux-none-incremental-selfhosted-new-nopic
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip aarch64-macos-incremental-selfhosted-old-pie
+
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+export fn foo() i32 {
+    return 1;
+}
+export var bar: i32 = 2;
+export fn foo_in_data() i32 {
+    return 3;
+}
+export var bar_in_data: i32 = 4;
+
+const c = struct {
+    extern fn foo() i32;
+    extern var bar: i32;
+    extern fn foo_in_data() i32;
+    extern var bar_in_data: i32;
+};
+
+var function: *const fn () callconv(.c) i32 = &c.foo_in_data;
+var variable: *const i32 = &c.bar_in_data;
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ c.foo(), c.bar });
+    try stdout.interface.print("{} {}\n", .{ function(), variable.* });
+    function = &c.foo;
+    try stdout.interface.print("{}\n", .{function()});
+}
+#}
+#update
+#check stdout {
+1 2
+3 4
+1
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+fn five() callconv(.c) i32 {
+    return 5;
+}
+const six: i32 = 6;
+
+var function: *const fn () callconv(.c) i32 = &five;
+var variable: *const i32 = &six;
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ function(), variable.* });
+}
+#}
+#update {
+remove the exports and their users#}
+#check stdout {
+5 6
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const c = struct {
+    extern var bar: i32;
+};
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{c.bar});
+}
+#}
+#update {
+use a variable that nothing exports#}
+#check errors {
+error: zig compilation unit: undefined data: bar
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+export fn foo() i32 {
+    return 3;
+}
+export var bar: i32 = 4;
+
+const c = struct {
+    extern fn foo() i32;
+    extern var bar: i32;
+};
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ c.foo(), c.bar });
+}
+#}
+#update {
+add the exports again#}
+#check stdout {
+3 4
+#}
