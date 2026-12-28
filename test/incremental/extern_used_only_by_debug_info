@@ -1,0 +1,18 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+extern var missing: u32;
+pub fn main() void {
+    comptime std.debug.assert(@TypeOf(missing) == u32);
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.writeAll("no definition is necessary\n") catch {};
+}
+#}
+#update
+#check stdout {
+no definition is necessary
+#}

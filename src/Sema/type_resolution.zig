@@ -145,17 +145,52 @@ fn ensureLayoutResolvedInner(sema: *Sema, ty: Type, orig_ty: Type, reason: *cons
     }
 }
 
-/// Adds incremental dependencies on the layouts that decide the bytes of the comptime-known `val`,
-/// which comes from outside of the unit being analyzed. `val` may be a type. This is necessary because
-/// an unchanged value can have different bytes in the next update, see `Zcu.value_layout_deps`.
+/// Adds incremental dependencies on the layouts and the types of declarations that decide the bytes of
+/// the comptime-known `val`, which comes from outside of the unit being analyzed. `val` may be a type.
+/// This is necessary because an unchanged value can have different bytes in the next update, see
+/// `Zcu.value_layout_deps`.
 pub fn declareValueLayoutDependencies(sema: *Sema, val: InternPool.Index, src: LazySrcLoc) SemaError!void {
     const zcu = sema.pt.zcu;
     if (!zcu.comp.config.incremental) return;
     const cache = &zcu.value_layout_deps_cache;
-    const range = try cache.get(zcu.gpa, &zcu.intern_pool, zcu.generation, val);
+    const ip = &zcu.intern_pool;
+    const deps = try cache.get(zcu.gpa, ip, zcu.generation, val);
+    const skipped = try ensureContainerLayoutsResolved(sema, deps.containers, src);
+    for (deps.navs.start..deps.navs.start + deps.navs.len) |i| {
+        const nav = cache.navs.items[i];
+        if (ip.getNav(nav).analysis != null) {
+            // As for the containers, this is no dependency loop. The type of the declaration can also
+            // come from its value.
+            const unit: InternPool.AnalUnit = .wrap(.{ .nav_ty = nav });
+            if (zcu.analysis_in_progress.contains(unit)) continue;
+            if (zcu.analysis_in_progress.contains(.wrap(.{ .nav_val = nav })) and
+                (zcu.outdated.contains(unit) or zcu.potentially_outdated.contains(unit))) continue;
+            try sema.declareDependency(.{ .nav_ty = nav });
+            sema.pt.ensureNavTypeUpToDate(nav, &.{ .src = src, .type_layout_reason = undefined }) catch |err| switch (err) {
+                error.AnalysisFail => return sema.failTransitive(.{ .failed_unit = unit }),
+                else => |e| return e,
+            };
+        }
+        // The type may just have changed, so its containers are not known before.
+        const resolved = ip.getNav(nav).resolved orelse continue;
+        _ = try ensureContainerLayoutsResolved(sema, try cache.getType(zcu.gpa, ip, resolved.type), src);
+    }
+    if (deps.containers.len == 0 or skipped or cache.fresh.contains(val)) return;
+    if (try Zcu.value_layout_deps.isStale(zcu.gpa, &zcu.intern_pool, &cache.fresh, val)) {
+        // The value cannot exist anymore, so nothing references this unit.
+        return sema.failTransitive(.{ .stale_value = val });
+    }
+    // A loop can load every element of a large table.
+    try cache.fresh.put(zcu.gpa, val, {});
+}
+
+/// `range` is a part of `value_layout_deps_cache.containers`. Returns whether a layout was skipped,
+/// because it is being resolved.
+fn ensureContainerLayoutsResolved(sema: *Sema, range: Zcu.value_layout_deps.Cache.Range, src: LazySrcLoc) SemaError!bool {
+    const zcu = sema.pt.zcu;
     var skipped = false;
     for (range.start..range.start + range.len) |i| {
-        const ty = cache.containers.items[i];
+        const ty = zcu.value_layout_deps_cache.containers.items[i];
         if (sema.dependencies.contains(.{ .type_layout = ty })) continue;
         // The value does not need this layout more than its creator did, so this is no dependency loop.
         if (zcu.analysis_in_progress.contains(.wrap(.{ .type_layout = ty }))) {
@@ -164,13 +199,7 @@ pub fn declareValueLayoutDependencies(sema: *Sema, val: InternPool.Index, src: L
         }
         try sema.ensureLayoutResolved(.fromInterned(ty), src, .constant);
     }
-    if (range.len == 0 or skipped or cache.fresh.contains(val)) return;
-    if (try Zcu.value_layout_deps.isStale(zcu.gpa, &zcu.intern_pool, &cache.fresh, val)) {
-        // The value cannot exist anymore, so nothing references this unit.
-        return sema.failTransitive(.{ .stale_value = val });
-    }
-    // A loop can load every element of a large table.
-    try cache.fresh.put(zcu.gpa, val, {});
+    return skipped;
 }
 
 /// Asserts that `ty` is a non-tuple `struct` type, and ensures that its fields' default values

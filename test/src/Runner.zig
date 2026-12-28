@@ -895,7 +895,16 @@ fn handleCommand(
             comp.client.serveBodylessMessage(.update) catch |err| switch (err) {
                 error.WriteFailed => switch (comp.fw.err.?) {
                     error.Canceled => |e| return e,
-                    else => |e| return runner.fail("unable to send message to compiler: {t}", .{e}),
+                    else => |e| {
+                        // The compiler has probably exited, and its stderr says why. If not, it does now.
+                        comp.child.stdin.?.close(runner.io);
+                        comp.child.stdin = null;
+                        while (try comp.receiveMessage()) |_| {}
+                        const stderr = comp.mr.reader(1).buffered();
+                        return runner.fail("unable to send message to compiler: {t}{s}{s}", .{
+                            e, if (stderr.len > 0) ", its stderr:\n" else "", stderr,
+                        });
+                    },
                 },
             };
             comp.state = .update;

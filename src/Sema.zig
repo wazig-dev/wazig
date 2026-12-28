@@ -5653,15 +5653,7 @@ fn zirExport(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void
 
     const export_ty = ptr_ty.childType(zcu);
     try sema.ensureLayoutResolved(export_ty, src, .@"export");
-    if (!export_ty.validateExtern(.other, zcu)) {
-        return sema.failWithOwnedErrorMsg(block, msg: {
-            const msg = try sema.errMsg(src, "unable to export type '{f}'", .{export_ty.fmt(zcu)});
-            errdefer msg.destroy(sema.gpa);
-            try sema.explainWhyTypeIsNotExtern(msg, src, export_ty, .other);
-            try sema.addDeclaredHereNote(msg, export_ty);
-            break :msg msg;
-        });
-    }
+    try sema.validateExportType(block, src, export_ty);
 
     const ptr_info = ip.indexToKey(ptr_val.toIntern()).ptr;
     const target: Zcu.Exported = switch (ptr_info.base_addr) {
@@ -5685,10 +5677,42 @@ fn zirExport(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void
     if (ptr_info.byte_offset != 0) {
         return sema.fail(block, ptr_src, "TODO: export pointer in middle of value", .{});
     }
+    try sema.validateExportIsRuntime(block, src, target);
     try sema.exports.append(zcu.gpa, .{
         .opts = options,
         .src = src,
         .exported = target,
+    });
+}
+
+/// Asserts that the layout of `ty` is resolved.
+fn validateExportType(sema: *Sema, block: *Block, src: LazySrcLoc, ty: Type) CompileError!void {
+    if (ty.validateExtern(.other, sema.pt.zcu)) return;
+    return sema.failWithOwnedErrorMsg(block, msg: {
+        const msg = try sema.errMsg(src, "unable to export type '{f}'", .{ty.fmt(sema.pt.zcu)});
+        errdefer msg.destroy(sema.gpa);
+        try sema.explainWhyTypeIsNotExtern(msg, src, ty, .other);
+        try sema.addDeclaredHereNote(msg, ty);
+        break :msg msg;
+    });
+}
+
+/// Checks that the declaration or constant to export exists at runtime. A pointer to it can have been
+/// cast, so this needs its own type.
+fn validateExportIsRuntime(sema: *Sema, block: *Block, src: LazySrcLoc, exported: Zcu.Exported) CompileError!void {
+    const zcu = sema.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const ty: Type = .fromInterned(switch (exported) {
+        .nav => |nav| ip.getNav(nav).resolved.?.type,
+        .uav => |uav| ip.typeOf(uav),
+    });
+    if (ty.isRuntimeFnOrHasRuntimeBits(zcu)) return;
+    return sema.failWithOwnedErrorMsg(block, msg: {
+        const msg = try sema.errMsg(src, "unable to export value of type '{f}'", .{ty.fmt(zcu)});
+        errdefer msg.destroy(sema.gpa);
+        try sema.errNote(src, msg, "values of this type do not exist at runtime, and so have no address", .{});
+        try sema.addDeclaredHereNote(msg, ty);
+        break :msg msg;
     });
 }
 
@@ -5710,15 +5734,7 @@ pub fn analyzeExportSelfNav(
     const export_val: Value = .fromInterned(ip.getNav(orig_nav).resolved.?.value);
     const export_ty = export_val.typeOf(zcu);
 
-    if (!export_ty.validateExtern(.other, zcu)) {
-        return sema.failWithOwnedErrorMsg(block, msg: {
-            const msg = try sema.errMsg(src, "unable to export type '{f}'", .{export_ty.fmt(zcu)});
-            errdefer msg.destroy(gpa);
-            try sema.explainWhyTypeIsNotExtern(msg, src, export_ty, .other);
-            try sema.addDeclaredHereNote(msg, export_ty);
-            break :msg msg;
-        });
-    }
+    try sema.validateExportType(block, src, export_ty);
 
     const export_nav = switch (ip.indexToKey(export_val.toIntern())) {
         .@"extern" => |e| e.owner_nav,
@@ -5731,6 +5747,7 @@ pub fn analyzeExportSelfNav(
         },
         else => orig_nav,
     };
+    try sema.validateExportIsRuntime(block, src, .{ .nav = export_nav });
 
     try sema.exports.append(gpa, .{
         .opts = .{ .name = name },

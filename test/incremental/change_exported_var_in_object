@@ -1,0 +1,26 @@
+#obj {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+var g: [1]u8 = undefined;
+export var p: *const [1]*[1]u8 = &[_]*[1]u8{&g};
+export fn addr() usize {
+    return @intFromPtr(&g);
+}
+#}
+#update
+#check errors {
+#}
+
+#write main.zig {
+var g: [2]u8 = undefined;
+export var p: *const [1]*[2]u8 = &[_]*[2]u8{&g};
+export fn addr() usize {
+    return @intFromPtr(&g);
+}
+#}
+#update {
+change the size#}
+#check errors {
+#}

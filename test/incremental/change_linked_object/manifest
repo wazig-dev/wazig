@@ -4,13 +4,13 @@
 #skip x86_64-windows-none-incremental-selfhosted-old-pic
 #skip wasm32-wasi-none-incremental-selfhosted-old-nopic
 
+#write x.o a.o
 #exe {
 --gc-sections
 -Mroot=main.zig
 x.o
 #}
 
-#write x.o a.o
 #write main.zig {
 const std = @import("std");
 const io = std.Io.Threaded.global_single_threaded.io();

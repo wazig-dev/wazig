@@ -3121,6 +3121,12 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
         comp.link_prog_node = .none;
     };
 
+    // Regardless of errors, `comp.zcu` needs to update its generation number. This happens last, because
+    // the linker compares generations too, and `flush` can still emit constants.
+    defer if (comp.zcu) |zcu| {
+        zcu.generation += 1;
+    };
+
     try comp.performAllTheWork(main_progress_node, arena);
 
     if (comp.zcu) |zcu| {
@@ -4655,12 +4661,6 @@ fn performAllTheWork(
 
     var misc_group: Io.Group = .init;
     defer misc_group.cancel(io);
-
-    // Regardless of errors, `comp.zcu` needs to update its generation number. This happens only once
-    // the link queue is done, because the linker also compares generations.
-    defer if (comp.zcu) |zcu| {
-        zcu.generation += 1;
-    };
 
     try comp.link_queue.start(comp, update_arena);
     defer comp.link_queue.cancel(io);
