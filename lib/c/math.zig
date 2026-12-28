@@ -7,7 +7,9 @@ const expectApproxEqAbs = std.testing.expectApproxEqAbs;
 const expectApproxEqRel = std.testing.expectApproxEqRel;
 const symbol = @import("../c.zig").symbol;
 
+/// Otherwise LLVM lowers `@mulAdd` to a call of `fma` or `fmaf`.
 fn hasNativeFma(comptime T: type) bool {
+    if (builtin.abi.float() == .soft) return false;
     const bits = @typeInfo(T).float.bits;
     return switch (builtin.cpu.arch) {
         .aarch64, .aarch64_be => bits == 32 or bits == 64,
@@ -22,9 +24,6 @@ fn hasNativeFma(comptime T: type) bool {
             64 => builtin.cpu.has(.loongarch, .d),
             else => false,
         },
-        .mips, .mipsel, .mips64, .mips64el => (bits == 32 or bits == 64) and
-            !builtin.cpu.has(.mips, .nomadd4) and
-            (builtin.cpu.has(.mips, .mips32r2) or builtin.cpu.has(.mips, .mips64r2)),
         .powerpc, .powerpcle, .powerpc64, .powerpc64le => (bits == 32 or bits == 64) and builtin.cpu.has(.powerpc, .fpu),
         .riscv32, .riscv32be, .riscv64, .riscv64be => switch (bits) {
             32 => builtin.cpu.has(.riscv, .f),

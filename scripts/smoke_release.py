@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import errno
 import logging
 import os
 from pathlib import Path
@@ -84,6 +85,22 @@ pub fn main() !void {
     var status: c_int = 0;
     _ = std.c.waitpid(pid, &status, 0);
     std.debug.print("thread={d} jumps={d} child={d}\\n", .{ result, jumps, status >> 8 });
+}
+"""
+
+# The thread uses default attributes, and the large variable needs memory before libc is ready.
+STATIC_LIBC_C = """\
+#include <pthread.h>
+#include <stdio.h>
+static _Thread_local char large[100000] = {3};
+static void *worker(void *arg) { *(int *)arg = large[0]; return arg; }
+int main(void) {
+    pthread_attr_t attributes;
+    pthread_t thread;
+    int result = 0;
+    if (pthread_attr_init(&attributes) || pthread_create(&thread, &attributes, worker, &result)) return 1;
+    pthread_join(thread, NULL);
+    printf("result=%d\\n", result);
 }
 """
 
@@ -365,6 +382,19 @@ class Smoke:
                 + [f"-O{mode}", "-femit-bin=static"]
             )
             self.expect(self.run([str(self.work / "static")]), "thread=7 jumps=3 child=5")
+
+        (self.work / "static.c").write_text(STATIC_LIBC_C, encoding="utf-8")
+        self.run([*self.compiler, "cc", "-target", f"{platform.machine()}-linux-musl", "static.c", "-o", "static"])
+        self.expect(self.run([str(self.work / "static")]), "result=3")
+
+        for target, mode in (("arm-linux-musleabihf", "ReleaseSmall"), ("x86-linux-musl", "Debug")):
+            self.run([*self.compiler, "build-exe", "hello.zig", "-lc", "-target", target, f"-O{mode}", "-femit-bin=hello"])
+        if platform.machine() == "x86_64":
+            try:
+                self.expect(self.run([str(self.work / "hello")]), "hello from zig")
+            except OSError as error:
+                if error.errno != errno.ENOEXEC:  # Some kernels cannot run 32-bit programs.
+                    raise
 
     def mixed_languages(self, wasmtime: str | None) -> None:
         (self.work / "mixed.zig").write_text(MIXED_ZIG, encoding="utf-8")
