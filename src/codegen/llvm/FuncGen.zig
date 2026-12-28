@@ -6719,6 +6719,14 @@ fn airSplat(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Value 
         .vector => {
             const scalar = try self.resolveInst(ty_op.operand);
             if (isSingleElementVector(result_ty, zcu)) return scalar;
+            if (isByRef(result_ty, zcu)) {
+                const result_ptr = try self.buildZigAlloca(result_ty, .none);
+                for (0..result_ty.vectorLen(zcu)) |i| {
+                    const elem_ptr = try self.vectorElemPtr(result_ptr, result_ty, i);
+                    try self.store(elem_ptr, .none, scalar, result_ty.childType(zcu), .normal);
+                }
+                return result_ptr;
+            }
             return self.wip.splatVector(try o.lowerType(result_ty, .as_value), scalar, "");
         },
         .array => {
@@ -6760,7 +6768,38 @@ fn airSelect(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Value
     const a = try self.resolveInst(extra.lhs);
     const b = try self.resolveInst(extra.rhs);
 
+    const o = self.object;
+    const zcu = o.zcu;
+    const result_ty = self.typeOfIndex(inst);
+    if (isByRef(result_ty, zcu)) {
+        const elem_ty = result_ty.childType(zcu);
+        const elem_align = elem_ty.abiAlignment(zcu).toLlvm();
+        // Not a `select` of the pointers, because an element of `pred` can be undefined. Bytes, because
+        // only the padding can be undefined.
+        const llvm_elem_ty = try o.builder.vectorType(.normal, @intCast(elem_ty.abiSize(zcu)), .i8);
+        const result_ptr = try self.buildZigAlloca(result_ty, .none);
+        for (0..result_ty.vectorLen(zcu)) |i| {
+            const elem = try self.wip.select(
+                .normal,
+                try self.extractVectorElem(self.typeOf(pl_op.operand), pred, try o.builder.intValue(.i32, i), ""),
+                try self.wip.load(.normal, llvm_elem_ty, try self.vectorElemPtr(a, result_ty, i), elem_align, ""),
+                try self.wip.load(.normal, llvm_elem_ty, try self.vectorElemPtr(b, result_ty, i), elem_align, ""),
+                "",
+            );
+            _ = try self.wip.store(.normal, elem, try self.vectorElemPtr(result_ptr, result_ty, i), elem_align);
+        }
+        return result_ptr;
+    }
+
     return self.wip.select(.normal, pred, a, b, "");
+}
+
+/// Returns a pointer to an element of a vector that is by-ref, because LLVM does not support its
+/// elements on this target.
+fn vectorElemPtr(fg: *FuncGen, vector: Builder.Value, vector_ty: Type, index: u64) Allocator.Error!Builder.Value {
+    const zcu = fg.object.zcu;
+    assert(isByRef(vector_ty, zcu));
+    return fg.ptraddConst(vector, index * vector_ty.childType(zcu).abiSize(zcu));
 }
 
 fn airShuffleOne(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Value {
@@ -6772,6 +6811,19 @@ fn airShuffleOne(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Val
 
     const mask = unwrapped.mask;
     const operand_ty = fg.typeOf(unwrapped.operand);
+    if (isByRef(unwrapped.result_ty, zcu)) {
+        const operand = try fg.resolveInst(unwrapped.operand);
+        const result_ptr = try fg.buildZigAlloca(unwrapped.result_ty, .none);
+        for (mask, 0..) |mask_elem, i| {
+            const elem = switch (mask_elem.unwrap()) {
+                .elem => |idx| try fg.vectorElemPtr(operand, operand_ty, idx),
+                .value => |val| if (Value.fromInterned(val).isUndef(zcu)) continue else (try fg.resolveValue(.fromInterned(val))).toValue(),
+            };
+            const elem_ptr = try fg.vectorElemPtr(result_ptr, unwrapped.result_ty, i);
+            try fg.store(elem_ptr, .none, elem, unwrapped.result_ty.childType(zcu), .normal);
+        }
+        return result_ptr;
+    }
     if (isSingleElementVector(unwrapped.result_ty, zcu)) return switch (mask[0].unwrap()) {
         .elem => |idx| fg.extractVectorElem(
             operand_ty,
@@ -6888,6 +6940,21 @@ fn airShuffleTwo(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Val
     const unwrapped = fg.air.unwrapShuffleTwo(zcu, inst);
 
     const mask = unwrapped.mask;
+    if (isByRef(unwrapped.result_ty, zcu)) {
+        const operand_a = try fg.resolveInst(unwrapped.operand_a);
+        const operand_b = try fg.resolveInst(unwrapped.operand_b);
+        const result_ptr = try fg.buildZigAlloca(unwrapped.result_ty, .none);
+        for (mask, 0..) |mask_elem, i| {
+            const elem = switch (mask_elem.unwrap()) {
+                .a_elem => |idx| try fg.vectorElemPtr(operand_a, fg.typeOf(unwrapped.operand_a), idx),
+                .b_elem => |idx| try fg.vectorElemPtr(operand_b, fg.typeOf(unwrapped.operand_b), idx),
+                .undef => continue,
+            };
+            const elem_ptr = try fg.vectorElemPtr(result_ptr, unwrapped.result_ty, i);
+            try fg.store(elem_ptr, .none, elem, unwrapped.result_ty.childType(zcu), .normal);
+        }
+        return result_ptr;
+    }
     const llvm_elem_ty = try o.lowerType(unwrapped.result_ty.childType(zcu), .as_value);
     if (isSingleElementVector(unwrapped.result_ty, zcu)) {
         const operand, const idx = switch (mask[0].unwrap()) {
