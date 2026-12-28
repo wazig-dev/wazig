@@ -2985,6 +2985,7 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
             }
 
             if (ignore_hit) {
+                if (status == .hit) man.ignoreHit();
                 // Okay, now set this back so that `Manifest.finalize` will downgrade our lock later.
                 man.want_shared_lock = true;
             }
@@ -5253,6 +5254,20 @@ fn workerDocsWasmFallible(comp: *Compilation, prog_node: std.Progress.Node) SubU
     };
 }
 
+/// The output also depends on the files that an object from the cache was made from, such as headers.
+fn addHitToWholeManifest(comp: *Compilation, hit: *const Cache.Manifest) !void {
+    const io = comp.io;
+    const whole = switch (comp.cache_use) {
+        .whole => |whole| whole,
+        .incremental, .none => return,
+    };
+    const whole_cache_manifest = whole.cache_manifest orelse return;
+    try whole.cache_manifest_mutex.lock(io);
+    defer whole.cache_manifest_mutex.unlock(io);
+    // Both manifests are of `cache_parent`, so they have the same prefixes.
+    try whole_cache_manifest.addDiscoveredManifest(hit, .{ 0, 1, 2, 3, 4 });
+}
+
 pub fn obtainCObjectCacheManifest(
     comp: *const Compilation,
     owner_mod: *Module,
@@ -5825,7 +5840,10 @@ fn updateCObject(
                 },
             };
             log.debug("C object {q} cache {f}", .{ c_object.src.src_path, status.fmt(&man) });
-            if (status == .hit) break :d man.hitDigestHex();
+            if (status == .hit) {
+                try comp.addHitToWholeManifest(&man);
+                break :d man.hitDigestHex();
+            }
         }
         var argv: std.array_list.Managed([]const u8) = .init(gpa);
         defer argv.deinit();
@@ -6395,6 +6413,7 @@ fn updateWin32Resource(comp: *Compilation, win32_resource: *Win32Resource, win32
         }),
     };
     log.debug("win32 resource cache {f}", .{status.fmt(&man)});
+    if (status == .hit) try comp.addHitToWholeManifest(&man);
     const digest = if (status == .hit) man.hitDigestHex() else miss: {
         var zig_cache_tmp_dir = try comp.dirs.local_cache.handle.createDirPathOpen(io, "tmp", .{});
         defer zig_cache_tmp_dir.close(io);

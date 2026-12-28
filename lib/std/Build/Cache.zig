@@ -1018,6 +1018,15 @@ pub const Manifest = struct {
         return .hit;
     }
 
+    /// Continues as after a miss, to do the work again. Asserts that `want_shared_lock` was `false`
+    /// when `check` returned `CheckResult.hit`.
+    pub fn ignoreHit(m: *Manifest) void {
+        assert(m.state == .hit);
+        assert(m.have_exclusive_lock);
+        m.shrinkFilesToInput();
+        m.state = .miss;
+    }
+
     fn transitionToMissDiscovered(m: *Manifest) void {
         switch (m.state) {
             .input => unreachable,
@@ -1363,6 +1372,9 @@ pub const Manifest = struct {
 
         assert(disk_file.flags == input_file.flags);
 
+        // To compare with the contents now. `input_file.digest` is populated only if `have_digest` is set.
+        const prev_digest: BinDigest = disk_file.digest;
+
         if (input_path.have_digest) {
             if (mem.eql(u8, &disk_file.digest, &input_file.digest))
                 return .hit;
@@ -1422,7 +1434,7 @@ pub const Manifest = struct {
             hasher.update(file_or_dir_contents);
             hasher.final(&disk_file.digest);
 
-            if (mem.eql(u8, &disk_file.digest, &input_file.digest)) return .hit;
+            if (mem.eql(u8, &disk_file.digest, &prev_digest)) return .hit;
             return .{ .contents_changed = file_off };
         }
 
@@ -1473,7 +1485,7 @@ pub const Manifest = struct {
                 .populated => unreachable,
             };
 
-            if (mem.eql(u8, &disk_file.digest, &input_file.digest)) return .hit;
+            if (mem.eql(u8, &disk_file.digest, &prev_digest)) return .hit;
             return .{ .contents_changed = file_off };
         } else {
             const opened_file = if (input_path.have_handle)
@@ -1527,7 +1539,7 @@ pub const Manifest = struct {
                 .populated => unreachable,
             }
 
-            if (mem.eql(u8, &disk_file.digest, &input_file.digest)) return .hit;
+            if (mem.eql(u8, &disk_file.digest, &prev_digest)) return .hit;
             return .{ .contents_changed = file_off };
         }
     }
@@ -2497,6 +2509,77 @@ test "check that changing a file causes cache miss" {
         }
 
         try testing.expect(!mem.eql(u8, &digest1, &digest2));
+    }
+}
+
+test "same contents with another timestamp are a cache hit" {
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cwd = try std.process.currentPathAlloc(io, testing.allocator);
+    defer testing.allocator.free(cwd);
+
+    var cache: Cache = .{
+        .io = io,
+        .gpa = testing.allocator,
+        .manifest_dir = try tmp.dir.createDirPathOpen(io, "manifests", .{}),
+        .cwd = cwd,
+    };
+    defer cache.manifest_dir.close(io);
+    cache.addPrefix(.{ .path = null, .handle = Io.Dir.cwd() });
+    const root: Directory = .{ .path = std.testing.TmpDir.parent_dir_path, .handle = tmp.dir };
+    cache.addPrefix(root);
+
+    for ([_]bool{ false, true }) |request_contents| {
+        var digests: [3]HexDigest = undefined;
+        for (&digests, 0..) |*digest, i| {
+            const contents = if (i < 2) "same" else "changed";
+            try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = contents });
+            try tmp.dir.writeFile(io, .{ .sub_path = "second_file", .data = "same" });
+            // Creating and deleting a file changes the timestamp of the directory.
+            try tmp.dir.createDirPath(io, "dir");
+            try tmp.dir.writeFile(io, .{ .sub_path = "dir/temporary", .data = "" });
+            try tmp.dir.deleteFile(io, "dir/temporary");
+
+            // With a recent timestamp, the contents are compared even if the timestamp is the same,
+            // so this doesn't depend on its resolution.
+            var man = cache.obtain();
+            defer man.deinit();
+            man.hash.add(request_contents);
+            const file = try man.addInputPath(.{ .root_dir = root, .sub_path = "file" }, .{
+                .request_contents = request_contents,
+            });
+            _ = try man.addInputPath(.{ .root_dir = root, .sub_path = "dir" }, .{
+                .handle = .{ .dir = null },
+                .request_contents = request_contents,
+            });
+            _ = try man.addInputPath(.{ .root_dir = root, .sub_path = "second_file" }, .{
+                .request_contents = request_contents,
+            });
+
+            var diag: Manifest.CheckDiagnostic = undefined;
+            const result = try man.check(&diag, .none);
+            switch (i) {
+                0 => try testing.expectEqual(.incomplete_manifest, result),
+                1 => try testing.expectEqual(.hit, result),
+                2 => try testing.expectEqual(
+                    @as(Manifest.CheckResult, .{ .contents_changed = file.offset(&man) }),
+                    result,
+                ),
+                else => unreachable,
+            }
+            if (request_contents and result != .hit) try testing.expectEqualStrings(contents, file.contents(&man));
+            if (result == .hit) {
+                digest.* = man.hitDigestHex();
+            } else {
+                digest.* = man.missDigestHex();
+                try man.finalize();
+            }
+        }
+        try testing.expectEqual(digests[0], digests[1]);
+        try testing.expect(!mem.eql(u8, &digests[0], &digests[2]));
     }
 }
 

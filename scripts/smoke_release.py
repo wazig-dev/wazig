@@ -465,6 +465,20 @@ class Smoke:
             (folder / "inner.rsp").write_text(f"'-DVALUE=\"{value}\"'\n", encoding="utf-8")
             command = [*self.compiler, "run", "-lc", "-cflags", "@outer.rsp", "--", "main.c"]
             self.expect(self.run(command, cwd=folder), f"value={value}")
+
+        # A change of `other.c` compiles the program again, but takes `main.c` from the cache. The
+        # program still depends on the header.
+        (folder / "main.c").write_text(
+            '#include <stdio.h>\n#include "value.h"\nint other(void);\n'
+            'int main(void) { printf("header=%d other=%d\\n", VALUE, other()); }\n',
+            encoding="utf-8",
+        )
+        for header, other in ((1, 1), (1, 2), (2, 2)):
+            (folder / "value.h").write_text(f"#define VALUE {header}\n", encoding="utf-8")
+            (folder / "other.c").write_text(f"int other(void) {{ return {other}; }}\n", encoding="utf-8")
+            command = [*self.compiler, "run", "-lc", "main.c", "other.c"]
+            self.expect(self.run(command, cwd=folder), f"header={header} other={other}")
+
     def cc_wasi_target_names(self) -> None:
         (self.work / "target.c").write_text("int value;\n", encoding="utf-8")
         (self.work / "target.cpp").write_text("int value;\n", encoding="utf-8")
