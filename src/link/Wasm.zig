@@ -567,6 +567,7 @@ pub fn isUndefinedWeakFunction(wasm: *const Wasm, name: String) bool {
     if (wasm.flush_buffer.function_imports.get(name)) |id| {
         if (id.flags(wasm).binding == .strong) return false;
     }
+    if (wasm.flush_buffer.merged_function_imports.contains(name)) return false;
     if (wasm.function_exports.contains(name) or wasm.hidden_function_exports.contains(name)) return false;
     const import = wasm.object_function_imports.getPtr(name) orelse return false;
     if (import.flags.binding != .weak) return false;
@@ -742,11 +743,11 @@ pub const OutputFunctionIndex = enum(u32) {
         if (wasm.flush_buffer.intrinsic_function_imports.getIndex(name)) |i| return @fromBackingInt(@intCast(
             wasm.flush_buffer.function_imports.entries.len + i,
         ));
-        return fromFunctionIndex(wasm, FunctionIndex.fromSymbolName(wasm, name) orelse {
-            if (std.debug.runtime_safety) {
-                std.debug.panic("function index for symbol not found: {s}", .{name.slice(wasm)});
-            } else unreachable;
-        });
+        if (FunctionIndex.fromSymbolName(wasm, name)) |i| return fromFunctionIndex(wasm, i);
+        if (wasm.flush_buffer.merged_function_imports.get(name)) |other_name| return fromSymbolName(wasm, other_name);
+        if (std.debug.runtime_safety) {
+            std.debug.panic("function index for symbol not found: {s}", .{name.slice(wasm)});
+        } else unreachable;
     }
 };
 
@@ -4630,6 +4631,77 @@ fn resolveSymbols(wasm: *Wasm) link.Error!void {
     for (wasm.lto.needed_later.keys()) |name| try wasm.linkMemberUnlessDefined(name.slice(wasm));
 }
 
+const SymbolKind = enum {
+    function,
+    data,
+    global,
+    tag,
+    table,
+
+    fn description(kind: SymbolKind) []const u8 {
+        return switch (kind) {
+            .function => "a function",
+            .data => "a variable",
+            .global => "a global",
+            .tag => "a tag",
+            .table => "a table",
+        };
+    }
+};
+
+/// A name can only stand for one kind of symbol, also if nothing uses it.
+fn checkSymbolKinds(wasm: *Wasm) link.Error!void {
+    const kinds = comptime std.enums.values(SymbolKind);
+    inline for (kinds[1..], 1..) |kind, i| {
+        const imports = &@field(wasm, "object_" ++ @tagName(kind) ++ "_imports");
+        for (imports.keys(), imports.values()) |name, import| {
+            const is_defined = import.resolution != .unresolved;
+            try wasm.checkSymbolKind(name, kind, is_defined, import.source_location, kinds[0..i]);
+        }
+    }
+
+    const zcu = wasm.base.comp.zcu orelse return;
+    const ip = &zcu.intern_pool;
+    for (wasm.nav_exports.keys()) |exp| {
+        const is_function = ip.isFunctionType(ip.getNav(exp.nav_index).resolved.?.type);
+        try wasm.checkSymbolKind(exp.name, if (is_function) .function else .data, true, .zig_object_nofile, kinds);
+    }
+    for (wasm.uav_exports.keys()) |exp| {
+        try wasm.checkSymbolKind(exp.name, .data, true, .zig_object_nofile, kinds);
+    }
+    for (wasm.zcu_externs.keys()) |nav_index| {
+        if (wasm.isWeakExtern(nav_index)) continue; // It is in the tables of the objects.
+        const is_function = ip.isFunctionType(ip.getNav(nav_index).resolved.?.type);
+        const name = wasm.imports.get(nav_index).?;
+        try wasm.checkSymbolKind(name, if (is_function) .function else .data, false, .zig_object_nofile, kinds);
+    }
+}
+
+fn checkSymbolKind(
+    wasm: *Wasm,
+    name: String,
+    kind: SymbolKind,
+    is_defined: bool,
+    location: SourceLocation,
+    /// What to compare with, besides `kind` itself.
+    comptime object_kinds: []const SymbolKind,
+) link.Error!void {
+    inline for (object_kinds) |object_kind| if (object_kind != kind) {
+        const imports = &@field(wasm, "object_" ++ @tagName(object_kind) ++ "_imports");
+        if (imports.getPtr(name)) |import| {
+            var err = try wasm.base.comp.link_diags.addErrorWithNotes(2);
+            try err.addMsg("symbol type mismatch: {s}", .{name.slice(wasm)});
+            location.addNote(&err, "{s} as {s} here", .{
+                if (is_defined) "defined" else "used", kind.description(),
+            });
+            import.source_location.addNote(&err, "{s} as {s} here", .{
+                if (import.resolution != .unresolved) "defined" else "used", object_kind.description(),
+            });
+            return;
+        }
+    };
+}
+
 /// Decides between the exports of the Zcu and the definitions of the objects.
 fn resolveZcuCollisions(wasm: *Wasm) link.Error!void {
     const zcu = wasm.base.comp.zcu orelse return;
@@ -5719,18 +5791,17 @@ fn markGlobal(wasm: *Wasm, i: ObjectGlobalIndex, override_export: bool) link.Err
     const comp = wasm.base.comp;
     const gpa = comp.gpa;
     const gop = try wasm.globals.getOrPut(gpa, .fromObjectGlobal(wasm, i));
-    if (gop.found_existing) return;
 
     const rdynamic = comp.config.rdynamic;
     const is_obj = wasm.base.isRelocatable();
     const global = i.ptr(wasm);
-    try markObject(wasm, global.object_index);
-
     if (!is_obj and (override_export or global.flags.isExported(rdynamic))) try wasm.appendGlobalExportUnique(gpa, .{
         .name = global.name.unwrap().?,
         .resolution = .fromObjectGlobal(wasm, i),
     });
+    if (gop.found_existing) return;
 
+    try markObject(wasm, global.object_index);
     try wasm.markRelocations(global.relocations(wasm), .code, global.object_index);
 }
 
@@ -6198,11 +6269,16 @@ fn addZcuImports(wasm: *Wasm) Allocator.Error!void {
         if (!wasm.zcu_externs.contains(nav_index)) continue;
         const zcu_import: ZcuImportIndex = @fromBackingInt(@intCast(i));
         const nav = ip.getNav(nav_index);
-        if (!wasm.base.isRelocatable() and nav.getExtern(ip).?.linkage == .weak) continue;
+        const is_weak = nav.getExtern(ip).?.linkage == .weak;
+        if (is_weak and !wasm.base.isRelocatable()) continue;
         if (ip.isFunctionType(nav.resolved.?.type)) {
-            try f.function_imports.put(gpa, name, .fromZcuImport(zcu_import, wasm));
+            const gop = try f.function_imports.getOrPut(gpa, name);
+            if (gop.found_existing and is_weak) continue; // One strong reference is enough.
+            gop.value_ptr.* = .fromZcuImport(zcu_import, wasm);
         } else {
-            try f.data_imports.put(gpa, name, .fromZcuImport(zcu_import, wasm));
+            const gop = try f.data_imports.getOrPut(gpa, name);
+            if (gop.found_existing and is_weak) continue;
+            gop.value_ptr.* = .fromZcuImport(zcu_import, wasm);
         }
     }
 }
@@ -6250,6 +6326,7 @@ pub fn flush(
         if (try wasm.lto.compile(wasm)) break;
     }
     for (wasm.linked_objects.items, 0..) |object, i| object.ptr(wasm).link_index = @intCast(i);
+    try wasm.checkSymbolKinds();
     try wasm.resolveZcuCollisions();
     if (diags.hasErrors()) return error.AlreadyReported;
     wasm.flush_buffer.clear();

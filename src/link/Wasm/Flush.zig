@@ -34,6 +34,8 @@ binary_bytes: ArrayList(u8) = .empty,
 missing_exports: std.array_hash_map.Auto(String, void) = .empty,
 function_imports: std.array_hash_map.Auto(String, Wasm.FunctionImportId) = .empty,
 intrinsic_function_imports: std.array_hash_map.Auto(String, Wasm.FunctionType.Index) = .empty,
+/// Symbols that are not in `function_imports`, because the symbol in the value is the same import.
+merged_function_imports: std.array_hash_map.Auto(String, String) = .empty,
 /// Function aliases emitted after function symbols.
 function_export_symbols: std.array_hash_map.Auto(String, FunctionExportSymbol) = .empty,
 global_imports: std.array_hash_map.Auto(String, Wasm.GlobalImportId) = .empty,
@@ -232,6 +234,7 @@ pub fn clear(f: *Flush) void {
     f.data_segment_groups.clearRetainingCapacity();
     f.binary_bytes.clearRetainingCapacity();
     f.intrinsic_function_imports.clearRetainingCapacity();
+    f.merged_function_imports.clearRetainingCapacity();
     f.function_export_symbols.clearRetainingCapacity();
     f.data_exports.clearRetainingCapacity();
     f.indirect_function_table.clearRetainingCapacity();
@@ -256,6 +259,7 @@ pub fn deinit(f: *Flush, gpa: Allocator) void {
     f.missing_exports.deinit(gpa);
     f.function_imports.deinit(gpa);
     f.intrinsic_function_imports.deinit(gpa);
+    f.merged_function_imports.deinit(gpa);
     f.function_export_symbols.deinit(gpa);
     f.global_imports.deinit(gpa);
     f.tag_imports.deinit(gpa);
@@ -869,6 +873,8 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     defer function_exports.deinit(gpa);
 
     if (diags.hasErrors()) return error.AlreadyReported;
+
+    if (!is_obj) try f.mergeFunctionImports(wasm);
 
     if (is_obj) {
         var primary_names: std.StringHashMapUnmanaged(void) = .empty;
@@ -3408,6 +3414,34 @@ fn chooseImportTypes(f: *Flush, wasm: *Wasm) !void {
                 "function signature mismatch: {s} is declared as {f}, but called as {f}",
                 .{ name.slice(wasm), import_type.fmt(wasm), call.type.fmt(wasm) },
             );
+        }
+    }
+}
+
+/// Different symbols can import the same function, but a component can't have an import twice.
+fn mergeFunctionImports(f: *Flush, wasm: *Wasm) Allocator.Error!void {
+    const gpa = wasm.base.comp.gpa;
+    const Import = struct { String, String, Wasm.FunctionType.Index };
+    var symbols: std.array_hash_map.Auto(Import, String) = .empty;
+    defer symbols.deinit(gpa);
+    try symbols.ensureTotalCapacity(gpa, f.function_imports.entries.len);
+    var i: usize = 0;
+    while (i < f.function_imports.entries.len) {
+        const symbol = f.function_imports.keys()[i];
+        const id = f.function_imports.values()[i];
+        if (id.flags(wasm).binding == .weak) {
+            // Its address can be null.
+            i += 1;
+            continue;
+        }
+        const module_name = id.moduleName(wasm).unwrap() orelse wasm.preloaded_strings.env;
+        const gop = symbols.getOrPutAssumeCapacity(.{ module_name, id.importName(wasm), id.functionType(wasm) });
+        if (gop.found_existing) {
+            try f.merged_function_imports.put(gpa, symbol, gop.value_ptr.*);
+            f.function_imports.orderedRemoveAt(i);
+        } else {
+            gop.value_ptr.* = symbol;
+            i += 1;
         }
     }
 }

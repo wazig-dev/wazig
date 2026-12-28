@@ -1057,6 +1057,10 @@ pub const Object = struct {
                 if (other_global != llvm_global) {
                     // Another global already has this name; just use it in place of this global.
                     try llvm_global.replace(other_global, &o.builder);
+                    if (@"extern".linkage == .strong and other_global.ptrConst(&o.builder).linkage == .extern_weak) {
+                        // One strong reference is enough.
+                        other_global.ptr(&o.builder).linkage = .external;
+                    }
                     return;
                 }
             }

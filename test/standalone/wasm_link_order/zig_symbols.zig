@@ -64,6 +64,7 @@ const Context = struct {
 pub fn add(b: *std.Build, optimize: std.builtin.OptimizeMode, run_step: *std.Build.Step, link_step: *std.Build.Step) void {
     const context: Context = .{ .b = b, .optimize = optimize, .run_step = run_step, .link_step = link_step };
     const both = [_]struct { Backend, Linker }{ .{ .own, .own }, .{ .llvm, .lld } };
+    const all = both ++ .{.{ .llvm, .own }};
 
     // The tens digit tells who defines the function, and the last one who defines the variable. The
     // digits before them are what C code sees.
@@ -261,5 +262,105 @@ pub fn add(b: *std.Build, optimize: std.builtin.OptimizeMode, run_step: *std.Bui
             \\static int (*volatile pointer)(void) = hook;
             \\__attribute__((export_name("run"))) int run(void) { return pointer ? pointer() : 1000; }
         )}), "5");
+    }
+
+    const kinds = [_]struct { zig: []const u8, c: []const u8 }{
+        .{ .zig = "export fn f() void {}", .c = "int f = 1;" },
+        .{ .zig = "export fn f() void {}", .c = "extern int f; int *user(void) { return &f; }" },
+        .{ .zig = "export var f: c_int = 1;", .c = "int f(void); int user(void) { return f(); }" },
+        .{ .zig = "extern fn f() void; export fn user() void { f(); }", .c = "int f = 1;" },
+        .{ .zig = "extern var f: c_int; export fn user() c_int { return f; }", .c = "int f(void) { return 1; }" },
+    };
+    for (kinds, 0..) |kind, i| {
+        const object = context.compile(b.fmt("kind{d}", .{i}), kind.c);
+        for (all) |backend_and_linker| {
+            const backend, const linker = backend_and_linker;
+            const command = context.link(b.fmt("function and variable with one name, {d}", .{i}), backend, linker, kind.zig, &.{object});
+            command.expectExitCode(1);
+            command.expectStdErrMatch("symbol type mismatch: f\n");
+            link_step.dependOn(&command.step);
+        }
+    }
+
+    // A weak and a strong reference are a strong one, whichever is first.
+    for ([_][]const u8{ "weak_f.?() + f() + weak_v.?.* + v", "f() + weak_f.?() + v + weak_v.?.*" }) |uses| {
+        for (all) |backend_and_linker| {
+            const backend, const linker = backend_and_linker;
+            const object = b.addSystemCommand(&.{ b.graph.zig_exe, "build-obj", "-target", "wasm32-freestanding", backend.flag() });
+            object.addFileArg(b.addWriteFiles().add("references.zig", b.fmt(
+                \\extern fn f() c_int;
+                \\extern var v: c_int;
+                \\const weak_f = @extern(?*const fn () callconv(.c) c_int, .{{ .name = "f", .linkage = .weak }});
+                \\const weak_v = @extern(?*c_int, .{{ .name = "v", .linkage = .weak }});
+                \\export fn run() c_int {{
+                \\    return {s};
+                \\}}
+            , .{uses})));
+            const output = object.addPrefixedOutputFileArg("-femit-bin=", "references.o");
+
+            const missing_variable = context.link("a strong reference to a variable", backend, linker, "", &.{output});
+            missing_variable.expectExitCode(1);
+            missing_variable.expectStdErrMatch(if (linker == .own) "undefined data: v" else "undefined symbol: v");
+            link_step.dependOn(&missing_variable.step);
+
+            // An `extern fn` of Zig code is an import if nothing defines it.
+            const missing_function = context.link("a strong reference to a function", backend, linker, "export var v: c_int = 0;", &.{output});
+            const run = b.addSystemCommand(&.{ "wasmtime", "run", "--invoke", "run" });
+            run.addFileArg(missing_function.addPrefixedOutputFileArg("-femit-bin=", "program.wasm"));
+            run.expectExitCode(1);
+            run.expectStdErrMatch("unknown import: `env::f`");
+            run_step.dependOn(&run.step);
+        }
+    }
+
+    const exported_global = context.compile("exported_global",
+        \\asm(".globl exported_global\n.globaltype exported_global, i32\nexported_global:\n");
+        \\int get(void) {
+        \\    int value;
+        \\    asm("global.get exported_global\nlocal.set %0" : "=r"(value));
+        \\    return value;
+        \\}
+    );
+    for ([_]Linker{ .own, .lld }) |linker| {
+        const command = b.addSystemCommand(&.{
+            b.graph.zig_exe, "build-exe", "-target", "wasm32-freestanding", "-fno-entry", "-fstrip", "--export=get", "--export=exported_global", linker.flag(),
+        });
+        command.setName(b.fmt("export a global that its object uses ({t})", .{linker}));
+        command.addFileArg(exported_global);
+        const check = b.addSystemCommand(&.{ b.graph.zig_exe, "run" });
+        check.addFileArg(b.path("check_strings.zig"));
+        check.addArg("--");
+        check.addFileArg(command.addPrefixedOutputFileArg("-femit-bin=", "exported_global.wasm"));
+        check.addArg("exported_global");
+        link_step.dependOn(&check.step);
+    }
+
+    // A component can't have an import twice.
+    const same_import = context.compile("same_import",
+        \\#define IMPORT __attribute__((import_module("wasi:clocks/monotonic-clock@0.2.6"), import_name("now")))
+        \\IMPORT unsigned long long first(void);
+        \\IMPORT unsigned long long second(void);
+        \\unsigned long long user(void) {
+        \\    unsigned long long start = first();
+        \\    return second() - start;
+        \\}
+    );
+    for (all) |backend_and_linker| {
+        const backend, const linker = backend_and_linker;
+        const command = b.addSystemCommand(&.{ b.graph.zig_exe, "build-exe", "-target", "wasm32-wasip2", backend.flag(), linker.flag() });
+        command.setName(b.fmt("symbols for the same import ({t} backend, {t} linker)", .{ backend, linker }));
+        command.addFileArg(b.addWriteFiles().add("same_import.zig",
+            \\extern "wasi:clocks/monotonic-clock@0.2.6" fn now() u64;
+            \\extern fn user() u64;
+            \\pub fn main() u8 {
+            \\    const start = now();
+            \\    return if (user() < 1 << 40 and now() >= start) 0 else 1;
+            \\}
+        ));
+        command.addFileArg(same_import);
+        const run = b.addSystemCommand(&.{ "wasmtime", "run" });
+        run.addFileArg(command.addPrefixedOutputFileArg("-femit-bin=", "same_import.wasm"));
+        run.expectExitCode(0);
+        run_step.dependOn(&run.step);
     }
 }
