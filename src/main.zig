@@ -3380,7 +3380,13 @@ fn buildOutputType(
                 .object => relocatable and !compile_only,
                 .assembly, .preprocessor, .version => false,
             };
-            if (links) create_module.cli_linker = ld_path orelse fuse_ld;
+            if (links) {
+                create_module.cli_linker = ld_path orelse fuse_ld;
+            } else {
+                // `-rtlib` is for the link that comes later.
+                want_compiler_rt = null;
+                zig_cc_explicitly_link_compiler_rt = false;
+            }
 
             switch (c_out_mode orelse .link) {
                 .link => {

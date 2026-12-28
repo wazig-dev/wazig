@@ -842,11 +842,9 @@ fn elfLink(lld: *Lld, arena: Allocator) !void {
         target.cpu.arch == .xcore or
         target.cpu.arch == .xtensa);
     const inputs_len = link.countObjectInputs(comp.link_inputs) + comp.c_objects.items.len +
-        @intFromBool(zcu_obj_path != null);
-    // `zig cc -c -rtlib=compiler-rt` only compiles. The library is for the link that comes later.
-    const only_compiles = comp.clang_passthrough_mode and comp.c_objects.items.len == 1 and inputs_len == 1;
-    const has_runtime = compiler_rt_path != null or ubsan_rt_path != null;
-    const must_merge = inputs_len > 1 or (has_runtime and !only_compiles) or for (comp.link_inputs) |input| {
+        @intFromBool(zcu_obj_path != null) + @intFromBool(compiler_rt_path != null) +
+        @intFromBool(ubsan_rt_path != null);
+    const must_merge = inputs_len > 1 or for (comp.link_inputs) |input| {
         if (input == .archive) break true;
     } else false;
     if (is_obj and !lld_can_merge and must_merge)
