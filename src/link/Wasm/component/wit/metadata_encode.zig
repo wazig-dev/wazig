@@ -2993,6 +2993,37 @@ test "metadata_encode #234: cross-iface use of a type alias exports it from the 
     try testing.expect(exports_duration);
 }
 
+test "metadata_encode: source exports a used alias even when its own functions do not use it" {
+    const source =
+        \\package docs:alias@0.1.0;
+        \\interface a {
+        \\    type t = u64;
+        \\    unrelated: func();
+        \\}
+        \\interface b {
+        \\    use a.{t};
+        \\    consume: func(value: t);
+        \\}
+        \\world app { import a; import b; }
+    ;
+    const bytes = try encodeWorldFromSource(testing.allocator, source, "app");
+    defer testing.allocator.free(bytes);
+
+    const loader = @import("../loader.zig");
+    var arena_loaded = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_loaded.deinit();
+    const comp = try loader.load(bytes, arena_loaded.allocator());
+    const a = comp.types[0].component.decls[0].type.component.decls[0].type.instance;
+    for (a.decls) |decl| {
+        if (decl == .@"export" and decl.@"export".desc == .type and
+            std.mem.eql(u8, decl.@"export".name, "t"))
+        {
+            return;
+        }
+    }
+    return error.TestExpectedEqual;
+}
+
 // ── #182: auto-wrap bare resource refs with own<> ─────────────────────────
 //
 // The component-model spec / wit-component's reference encoder

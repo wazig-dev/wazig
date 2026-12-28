@@ -41,6 +41,7 @@ const fixup = @import("fixup.zig");
 const abi = @import("abi.zig");
 const gc = @import("gc.zig");
 const world_gc = @import("world_gc.zig");
+const type_exports = @import("type_exports.zig");
 const build_component = @import("../build_component.zig");
 const metadata_decode = @import("../wit/metadata_decode.zig");
 const interface_types = @import("../interface_types.zig");
@@ -178,20 +179,20 @@ pub fn splice(
     const gc_bytes = try world_gc.replaceEncodedWorldSection(a, gc_bytes_initial, gc_world_result.payload_bytes);
 
     // ── Phase A: decode + classify ─────────────────────────────────────────
-    const world = gc_world_result.world;
+    var world = gc_world_result.world;
 
     var adapter_owned = try core_imports.extract(gpa, gc_bytes);
     defer adapter_owned.deinit();
     var embed_owned = try core_imports.extract(gpa, embed_bytes);
     defer embed_owned.deinit();
 
-    const hoisted = try types_import.hoist(a, world);
-
     // Decode once while the embed's component-type section is still
     // attached. When present this metadata is authoritative for both
     // reactor exports and direct component imports; malformed metadata
     // must not silently fall back to flattened core signatures.
     const embed_metadata = try decodeEmbedMetadata(a, embed_bytes);
+    world = try type_exports.mergeMissing(a, world, embed_metadata);
+    const hoisted = try types_import.hoist(a, world);
 
     const preview1_slots = try collectPreview1Slots(a, embed_owned.interface, adapter_name);
     const buckets = try classifyAdapterImports(a, adapter_owned.interface, world, hoisted);
@@ -301,16 +302,16 @@ fn spliceN(gpa: Allocator, embed_bytes: []const u8, adapters: []const Adapter) !
     const primary_gc_bytes = try world_gc.replaceEncodedWorldSection(a, primary_gc_initial, gc_world_result.payload_bytes);
 
     // ── Phase A: decode + classify (primary only) ──────────────────────────
-    const world = gc_world_result.world;
+    var world = gc_world_result.world;
 
     var primary_owned = try core_imports.extract(gpa, primary_gc_bytes);
     defer primary_owned.deinit();
     var embed_owned = try core_imports.extract(gpa, embed_bytes);
     defer embed_owned.deinit();
 
-    const hoisted = try types_import.hoist(a, world);
-
     const embed_metadata = try decodeEmbedMetadata(a, embed_bytes);
+    world = try type_exports.mergeMissing(a, world, embed_metadata);
+    const hoisted = try types_import.hoist(a, world);
 
     const preview1_slots = try collectPreview1Slots(a, embed_owned.interface, primary.name);
     const buckets = try classifyAdapterImports(a, primary_owned.interface, world, hoisted);
