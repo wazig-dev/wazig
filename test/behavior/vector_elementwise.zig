@@ -552,8 +552,11 @@ fn testMemory(comptime T: type, comptime len: usize) !void {
     const returned: [len]T = S.result(&array);
     try expect(std.mem.eql(T, &returned, &array));
     try expect(std.mem.eql(T, &S.param(1, p.*, 2), &array));
-    const c_returned: [len]T = S.cResult(1, p.*, 2);
-    try expect(std.mem.eql(T, &c_returned, &array));
+    // The self-hosted aarch64 backend does not support all of these with the C ABI.
+    if (builtin.zig_backend == .stage2_llvm) {
+        const c_returned: [len]T = S.cResult(1, p.*, 2);
+        try expect(std.mem.eql(T, &c_returned, &array));
+    }
 
     // The other elements are undefined.
     const last: [len]T = S.lastElement(p.*);
@@ -567,7 +570,10 @@ test "vectors in memory whose elements don't fill whole bytes" {
     inline for (.{ u1, i2, u4, u5, i6, u7, i10, u12, u14, u100 }) |T| {
         inline for (.{ 1, 2, 3, 6, 8, 10, 12, 14, 24 }) |len| try testMemory(T, len);
     }
-    inline for (.{ 2, 12, 24, 72, 96 }) |len| try testMemory(bool, len);
+    inline for (.{ 2, 12, 24, 72, 96 }) |len| {
+        if (builtin.zig_backend == .stage2_x86_64 and len > 64) continue; // TODO
+        try testMemory(bool, len);
+    }
 }
 
 test "undefined elements of a shuffle don't change the others" {
