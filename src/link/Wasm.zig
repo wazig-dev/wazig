@@ -16,6 +16,7 @@ const Wasm = @This();
 pub const Archive = @import("Wasm/Archive.zig");
 const Lto = @import("Wasm/Lto.zig");
 const SharedLibrary = @import("Wasm/SharedLibrary.zig");
+const Report = @import("Wasm/Report.zig");
 pub const Object = @import("Wasm/Object.zig");
 pub const Flush = @import("Wasm/Flush.zig");
 pub const component = @import("Wasm/component/root.zig");
@@ -130,6 +131,8 @@ thin_member_arena: std.heap.ArenaAllocator,
 inputs: std.ArrayList(Input) = .empty,
 /// Members of static libraries, which are linked only if they define a symbol that is needed.
 lazy_members: std.ArrayList(LazyMember) = .empty,
+/// For `--why-extract`.
+extractions: std.ArrayList(Report.Extraction) = .empty,
 /// What `lazy_members` and `object_custom_segments` point to.
 input_contents: std.ArrayList(Contents) = .empty,
 
@@ -456,6 +459,7 @@ const PendingInput = struct {
     path: Path,
     contents: Contents,
     must_link: bool,
+    is_lazy: bool,
     rank: u32,
     /// Whether it is one of `runtimeLibraries`.
     is_runtime: bool,
@@ -493,8 +497,9 @@ const Input = union(enum) {
 };
 
 pub const LazyMember = struct {
-    archive_path: Path,
-    name: []const u8,
+    path: Path,
+    /// If the file at `path` is a static library, and not an object after `--start-lib`.
+    name: ?[]const u8,
     contents: []const u8,
     kind: enum { object, bitcode },
     is_runtime: bool = false,
@@ -4365,7 +4370,7 @@ pub const MemoryImport = extern struct {
     limits_has_max: bool,
     limits_is_shared: bool,
     limits_is_64: bool = false,
-    padding: [1]u8 = .{0},
+    limits_has_page_size: bool = false,
 
     pub fn limits(mi: *const MemoryImport) MemoryLimits {
         return .{
@@ -4373,6 +4378,7 @@ pub const MemoryImport = extern struct {
                 .has_max = mi.limits_has_max,
                 .is_shared = mi.limits_is_shared,
                 .is_64 = mi.limits_is_64,
+                .has_page_size = mi.limits_has_page_size,
             },
             .min = mi.limits_min,
             .max = mi.limits_max,
@@ -4793,6 +4799,7 @@ fn addPendingInput(wasm: *Wasm, kind: @FieldType(PendingInput, "kind"), obj: lin
         .path = obj.path,
         .contents = .{ .bytes = contents, .map = map },
         .must_link = obj.must_link,
+        .is_lazy = obj.lazy,
         .rank = undefined,
         .is_runtime = undefined,
         .is_llvm = undefined,
@@ -4897,6 +4904,10 @@ fn parsePendingInput(wasm: *Wasm, input: PendingInput) !void {
                 .symbols = symbols,
             } });
             owns_contents = false;
+        } else if (input.is_lazy) {
+            try wasm.input_contents.append(gpa, input_contents);
+            owns_contents = false;
+            try wasm.parseLazyObject(input);
         } else if (link.isLlvmBitcode(contents)) {
             const file = try wasm.lto.addFile(wasm, input.path, null, false, 0, contents);
             try wasm.inputs.append(gpa, .{ .bitcode = file });
@@ -4927,6 +4938,33 @@ fn parsePendingInput(wasm: *Wasm, input: PendingInput) !void {
             try wasm.parseArchive(input);
         },
     }
+}
+
+/// Finds the symbols of an object that is only linked if something needs one of them.
+fn parseLazyObject(wasm: *Wasm, input: PendingInput) !void {
+    const gpa = wasm.base.comp.gpa;
+    const contents = input.contents.bytes;
+    var symbols: std.ArrayList([]const u8) = .empty;
+    errdefer symbols.deinit(gpa);
+    const bitcode = if (link.isLlvmBitcode(contents)) bitcode: {
+        const file = try wasm.lto.addFile(wasm, input.path, null, false, 0, contents);
+        try file.ptr(&wasm.lto).definedSymbols(wasm, &symbols);
+        break :bitcode file;
+    } else null;
+    if (bitcode == null) try Archive.definedSymbols(gpa, contents, &symbols);
+
+    const index: u32 = @intCast(wasm.lazy_members.items.len);
+    try wasm.inputs.ensureUnusedCapacity(gpa, 1);
+    try wasm.lazy_members.append(gpa, .{
+        .path = input.path,
+        .name = null,
+        .contents = contents,
+        .kind = if (bitcode == null) .object else .bitcode,
+        .offset = 0,
+        .symbols = symbols,
+        .bitcode = bitcode,
+    });
+    wasm.inputs.appendAssumeCapacity(.{ .lazy_members = .{ .start = index, .end = index + 1 } });
 }
 
 pub fn parseObject(
@@ -4984,7 +5022,7 @@ fn parseArchive(wasm: *Wasm, input: PendingInput) !void {
                     else => |e| return wasm.failParseMember(input.path, member.name, e),
                 };
                 try wasm.lazy_members.append(gpa, .{
-                    .archive_path = input.path,
+                    .path = input.path,
                     .name = member.name,
                     .contents = contents,
                     .kind = .object,
@@ -5008,7 +5046,7 @@ fn parseArchive(wasm: *Wasm, input: PendingInput) !void {
                 errdefer symbols.deinit(gpa);
                 try file.ptr(&wasm.lto).definedSymbols(wasm, &symbols);
                 try wasm.lazy_members.append(gpa, .{
-                    .archive_path = input.path,
+                    .path = input.path,
                     .name = member.name,
                     .contents = contents,
                     .kind = .bitcode,
@@ -5025,7 +5063,7 @@ fn parseArchive(wasm: *Wasm, input: PendingInput) !void {
                 );
                 has_bitcode = true;
                 try wasm.lazy_members.append(gpa, .{
-                    .archive_path = input.path,
+                    .path = input.path,
                     .name = member.name,
                     .contents = contents,
                     .kind = .bitcode,
@@ -5085,11 +5123,16 @@ fn thinMembersChanged(wasm: *Wasm) Io.Cancelable!bool {
     }
     return false;
 }
-fn failParseMember(wasm: *Wasm, archive_path: Path, name: []const u8, err: anyerror) error{ OutOfMemory, AlreadyReported } {
+
+fn failParseMember(wasm: *Wasm, path: Path, member_name: ?[]const u8, err: anyerror) error{ OutOfMemory, AlreadyReported } {
+    const diags = &wasm.base.comp.link_diags;
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.AlreadyReported => error.AlreadyReported,
-        else => wasm.base.comp.link_diags.failParse(archive_path, "failed to parse archive member '{s}': {t}", .{ name, err }),
+        else => if (member_name) |name|
+            diags.failParse(path, "failed to parse archive member '{s}': {t}", .{ name, err })
+        else
+            diags.failParse(path, "failed to parse object: {t}", .{err}),
     };
 }
 
@@ -5109,20 +5152,20 @@ fn resolveSymbols(wasm: *Wasm) link.Error!void {
     };
 
     // These link a member also if there are only weak references.
-    for (comp.force_undefined_symbols.keys()) |name| try wasm.linkMemberUnlessDefined(name);
-    for (wasm.export_symbol_names) |name| try wasm.linkMemberUnlessDefined(name);
-    for (wasm.options.export_if_defined) |name| try wasm.linkMemberUnlessDefined(name);
+    for (comp.force_undefined_symbols.keys()) |name| try wasm.linkMemberUnlessDefined(name, "--undefined");
+    for (wasm.export_symbol_names) |name| try wasm.linkMemberUnlessDefined(name, "--export");
+    for (wasm.options.export_if_defined) |name| try wasm.linkMemberUnlessDefined(name, "--export-if-defined");
     if (!wasm.base.isRelocatable()) {
-        for (wasm.optional_exports.items) |name| try wasm.linkMemberUnlessDefined(name.slice(wasm));
+        for (wasm.optional_exports.items) |name| try wasm.linkMemberUnlessDefined(name.slice(wasm), "<component>");
         if (wasm.entry_name.unwrap()) |name| {
-            try wasm.linkMemberUnlessDefined(name.slice(wasm));
+            try wasm.linkMemberUnlessDefined(name.slice(wasm), "--entry");
             if (wasm.symbolState(name) != .defined and wasm.isComponentEntry(name)) {
-                try wasm.linkMemberUnlessDefined("_start");
+                try wasm.linkMemberUnlessDefined("_start", "--entry");
             }
         }
-        if (!wasm.objectCallsConstructors()) try wasm.linkMemberUnlessDefined("__wasm_call_dtors");
+        if (!wasm.objectCallsConstructors()) try wasm.linkMemberUnlessDefined("__wasm_call_dtors", "<internal>");
     }
-    for (wasm.lto.needed_later.keys()) |name| try wasm.linkMemberUnlessDefined(name.slice(wasm));
+    for (wasm.lto.needed_later.keys()) |name| try wasm.linkMemberUnlessDefined(name.slice(wasm), "<libcall>");
     try wasm.linkMembersForDiscarded();
 }
 
@@ -5416,7 +5459,7 @@ fn addLazyMember(wasm: *Wasm, index: u32) link.Error!void {
     for (wasm.lazy_members.items[index].symbols.items) |name| {
         const state = if (wasm.getExistingString(name)) |string| wasm.symbolState(string) else .absent;
         switch (state) {
-            .undefined => return wasm.linkMember(index),
+            .undefined => return wasm.linkMember(index, name, null),
             .defined => {},
             .absent, .weak_undefined => {
                 const gop = try wasm.lazy_symbols.getOrPut(gpa, name);
@@ -5439,40 +5482,61 @@ pub fn linkMemberIfNeeded(wasm: *Wasm, name: String) link.Error!void {
             if (try wasm.lto.needLater(wasm.base.comp.gpa, name, lazy_member)) return;
         },
     }
-    try wasm.linkMember(member orelse return);
+    try wasm.linkMember(member orelse return, name.slice(wasm), null);
 }
 
 /// Like `linkMemberIfNeeded`, but even if there is no reference or only a weak one.
-fn linkMemberUnlessDefined(wasm: *Wasm, name: []const u8) link.Error!void {
+fn linkMemberUnlessDefined(wasm: *Wasm, name: []const u8, reason: []const u8) link.Error!void {
     try wasm.lto.addRoot(wasm, name);
     const index = wasm.lazy_symbols.get(name) orelse return;
     if (wasm.getExistingString(name)) |string| {
         if (wasm.symbolState(string) == .defined) return;
     }
-    try wasm.linkMember(index);
+    try wasm.linkMember(index, name, .{ .option = reason });
 }
 
-fn linkMember(wasm: *Wasm, index: u32) link.Error!void {
+/// Without a `reason`, it is the file that needs the symbol.
+fn linkMember(wasm: *Wasm, index: u32, name: []const u8, reason: ?Report.Reason) link.Error!void {
     const member = wasm.lazy_members.items[index];
+    const is_linked = if (member.object) |object|
+        object.ptr(wasm).is_linked
+    else if (member.bitcode) |file|
+        file.ptr(&wasm.lto).is_linked
+    else
+        false;
+    if (is_linked) return;
+    if (wasm.options.why_extract != null) try wasm.extractions.append(wasm.base.comp.gpa, .{
+        .member = index,
+        .symbol = try wasm.internString(name),
+        .reason = reason orelse .{ .file = .ofReference(wasm, try wasm.internString(name)) },
+    });
     if (member.kind == .bitcode) return if (member.bitcode) |file|
         wasm.lto.linkFile(wasm, file)
     else
-        Lto.failWithoutLlvm(wasm, member.archive_path, member.name);
+        Lto.failWithoutLlvm(wasm, member.path, member.name);
     const object = member.object orelse object: {
-        const object = wasm.parseObject(member.archive_path, member.name, member.contents, false) catch |err|
-            return wasm.failParseMember(member.archive_path, member.name, err);
+        // Constructors of an object after `--start-lib` run if it is linked, even if nothing needs it then.
+        const object = wasm.parseObject(member.path, member.name, member.contents, member.name == null) catch |err|
+            return wasm.failParseMember(member.path, member.name, err);
         object.ptr(wasm).is_runtime = member.is_runtime;
         wasm.lazy_members.items[index].object = object;
         break :object object;
     };
-    if (object.ptr(wasm).is_linked) return;
-    log.debug("link {f}({s})", .{ member.archive_path, member.name });
-    if (wasm.lto.stage == .objects) for (member.symbols.items) |name| {
+    log.debug("link {f}({s})", .{ member.path, member.name orelse "" });
+    if (wasm.lto.stage == .objects) for (member.symbols.items) |symbol| {
         // LLVM can have removed a definition that wins against this one.
-        const string = wasm.getExistingString(name) orelse continue;
+        const string = wasm.getExistingString(symbol) orelse continue;
         if (wasm.symbolState(string) != .defined) _ = try wasm.lto.needLater(wasm.base.comp.gpa, string, null);
     };
     try wasm.linkObject(object);
+}
+
+/// Whether the output has a custom section that the linker writes itself.
+pub fn keepsSection(wasm: *const Wasm, name: []const u8) bool {
+    if (wasm.base.comp.config.debug_format != .strip) return true;
+    return for (wasm.options.keep_sections) |kept| {
+        if (mem.eql(u8, kept, name)) break true;
+    } else false;
 }
 
 pub fn componentExecModel(wasm: *const Wasm) std.builtin.WasiExecModel {
@@ -5573,6 +5637,7 @@ pub fn deinit(wasm: *Wasm) void {
     wasm.inputs.deinit(gpa);
     for (wasm.lazy_members.items) |*member| member.symbols.deinit(gpa);
     wasm.lazy_members.deinit(gpa);
+    wasm.extractions.deinit(gpa);
     for (wasm.input_contents.items) |*contents| contents.deinit(wasm.base.comp);
     wasm.input_contents.deinit(gpa);
     wasm.linked_objects.deinit(gpa);
@@ -6130,6 +6195,7 @@ fn resetSymbols(wasm: *Wasm) void {
         "comdat_owners",
         "discarded_symbols",
         "lazy_symbols",
+        "extractions",
         "zcu_defined",
         "zcu_undefined",
         "zcu_overridden",
@@ -7238,9 +7304,10 @@ pub fn flush(
         try wasm.collectZcuReferences();
         try wasm.findOptionalExports();
         try wasm.resolveSymbols();
-        if (diags.hasErrors()) return error.AlreadyReported;
-        if (try wasm.lto.compile(wasm)) break;
+        if (diags.hasErrors() or try wasm.lto.compile(wasm)) break;
     }
+    try Report.writeSymbols(wasm);
+    if (diags.hasErrors()) return error.AlreadyReported;
     for (wasm.linked_objects.items, 0..) |object, i| object.ptr(wasm).link_index = @intCast(i);
     try wasm.checkSymbolKinds();
     try wasm.resolveZcuCollisions();

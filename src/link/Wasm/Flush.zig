@@ -4,6 +4,7 @@
 const Flush = @This();
 const Wasm = @import("../Wasm.zig");
 const Object = @import("Object.zig");
+const Report = @import("Report.zig");
 const CustomSections = @import("CustomSections.zig");
 const Optimizer = Wasm.component.Optimizer;
 const MergedStrings = @import("MergedStrings.zig");
@@ -1276,11 +1277,12 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         .segments = f.data_segments.keys(),
     }));
 
-    const page_size = std.wasm.page_size; // 64kb
+    const page_size: u64 = if (is_obj) std.wasm.page_size else wasm.options.page_size;
     const max_memory_size: u64 = if (is64)
         std.math.maxInt(u64) - (page_size - 1)
     else
-        @as(u64, std.math.maxInt(u32)) + 1;
+        // The number of pages has to be a 32-bit number, too.
+        @min(@as(u64, std.math.maxInt(u32)) + 1, std.math.maxInt(u32) * page_size);
     const stack_alignment: Alignment = .@"16"; // wasm's stack alignment as specified by tool-convention
     const heap_alignment: Alignment = .@"16"; // wasm's heap alignment as specified by tool-convention
     const pointer_alignment: Alignment = .@"4";
@@ -1506,7 +1508,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         if (diags.hasErrors()) return error.AlreadyReported;
         memory_ptr = initial_memory;
     } else {
-        memory_ptr = mem.alignForward(u64, memory_ptr, std.wasm.page_size);
+        memory_ptr = mem.alignForward(u64, memory_ptr, page_size);
     }
     virtual_addrs.heap_end = memory_ptr;
 
@@ -1514,6 +1516,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     // minimum amount of pages on the memory section.
     wasm.memories.limits.min = memory_ptr / page_size;
     wasm.memories.limits.flags.is_64 = is64;
+    wasm.memories.limits.flags.has_page_size = page_size != std.wasm.page_size;
     log.debug("total memory pages: {d}", .{wasm.memories.limits.min});
 
     if (wasm.options.no_growable_memory and wasm.max_memory != null) {
@@ -1536,7 +1539,8 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         if (shared_memory) wasm.memories.limits.flags.is_shared = true;
         log.debug("maximum memory pages: {d}", .{wasm.memories.limits.max});
     } else if (shared_memory) {
-        wasm.memories.limits.max = 65536;
+        const max_pages = @min((1 << 32) / page_size, std.math.maxInt(u32));
+        wasm.memories.limits.max = @max(wasm.memories.limits.min, max_pages);
         wasm.memories.limits.flags.has_max = true;
         wasm.memories.limits.flags.is_shared = true;
     }
@@ -1695,6 +1699,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 .limits_has_max = wasm.memories.limits.flags.has_max,
                 .limits_is_shared = wasm.memories.limits.flags.is_shared,
                 .limits_is_64 = wasm.memories.limits.flags.is_64,
+                .limits_has_page_size = wasm.memories.limits.flags.has_page_size,
                 .source_location = .none,
             });
             total_imports += 1;
@@ -2761,7 +2766,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             symbol_table_offsets,
         );
         try f.custom_sections.writeRelocations(wasm, binary_bytes, first_custom_section, symbol_table_offsets);
-    } else if (comp.config.debug_format != .strip) {
+    } else if (wasm.keepsSection("name")) {
         try emitNameSection(wasm, f.data_segment_groups.items, binary_bytes);
     }
 
@@ -2807,10 +2812,10 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     if (!is_obj) try f.custom_sections.write(wasm, binary_bytes, f.large_functions.items);
 
     const names_own_backend = is_obj and has_own_code;
-    if (comp.config.debug_format != .strip or names_own_backend) {
+    if (wasm.keepsSection("producers") or names_own_backend) {
         try emitProducersSection(wasm, binary_bytes, names_own_backend);
     }
-    if (comp.config.debug_format != .strip or is_obj) try emitFeaturesSection(wasm, binary_bytes);
+    if (wasm.keepsSection("target_features") or is_obj) try emitFeaturesSection(wasm, binary_bytes);
 
     // An object has none, because a later link would join them.
     if (!is_obj) switch (wasm.base.build_id) {
@@ -2833,6 +2838,8 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         .hexstring => |hs| try emitBuildIdSection(gpa, binary_bytes, hs.toSlice()),
         .md5 => return diags.fail("build-id 'md5' is not supported for WebAssembly", .{}),
     };
+
+    if (!wasm.base.isStaticLib()) try Report.writeMap(wasm, binary_bytes.items, optimize);
 
     // Finally, write the entire binary into the file.
     if (wasm.base.isStaticLib()) {
@@ -3553,6 +3560,7 @@ fn emitLimits(
     try binary_bytes.append(gpa, @bitCast(limits.flags));
     try appendLeb128(gpa, binary_bytes, limits.min);
     if (limits.flags.has_max) try appendLeb128(gpa, binary_bytes, limits.max);
+    if (limits.flags.has_page_size) try binary_bytes.append(gpa, 0); // One byte is the only other size.
 }
 
 fn emitMemoryImport(

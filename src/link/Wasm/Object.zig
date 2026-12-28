@@ -930,7 +930,7 @@ pub fn parse(
                     opt_features, pos = try parseFeatures(wasm, ss, bytes, pos, path);
                 } else if (std.mem.eql(u8, section_name, "producers")) {
                     is_from_own_backend = try namesOwnBackend(bytes[pos..section_end]);
-                    if (comp.config.debug_format != .strip) try parseProducers(wasm, bytes[pos..section_end]);
+                    if (wasm.keepsSection("producers")) try parseProducers(wasm, bytes[pos..section_end]);
                     pos = section_end;
                 } else {
                     if (CustomSections.isCopied(wasm, section_name)) {
@@ -2180,7 +2180,8 @@ fn readLimits(bytes: []const u8, start_pos: usize) ReadError!struct { std.wasm.L
     const flags_byte, const min_pos = try readByte(bytes, start_pos);
     const flags: std.wasm.Limits.Flags = @bitCast(flags_byte);
     const min, const max_pos = try readLeb(u32, bytes, min_pos);
-    const max, const end_pos = if (flags.has_max) try readLeb(u32, bytes, max_pos) else .{ 0, max_pos };
+    const max, const page_size_pos = if (flags.has_max) try readLeb(u32, bytes, max_pos) else .{ 0, max_pos };
+    _, const end_pos = if (flags.has_page_size) try readLeb(u32, bytes, page_size_pos) else .{ 0, page_size_pos };
     return .{ .{
         .flags = flags,
         .min = min,

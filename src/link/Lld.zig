@@ -197,6 +197,13 @@ const Wasm = struct {
     wit_world: ?[]const u8,
     component_types: []const []const u8,
     wasi_adapter_path: ?[]const u8,
+    fn appendReportArgs(wasm: *const Wasm, arena: Allocator, argv: *std.array_list.Managed([]const u8)) !void {
+        if (wasm.options.trace) try argv.append("--trace");
+        for (wasm.options.trace_symbols) |name| try argv.append(try arena.print("--trace-symbol={s}", .{name}));
+        if (wasm.options.why_extract) |path| try argv.append(try arena.print("--why-extract={s}", .{path}));
+        if (wasm.options.map_file) |path| try argv.append(try arena.print("--Map={s}", .{path}));
+    }
+
     fn init(comp: *Compilation, options: link.File.OpenOptions) !Wasm {
         const target = &comp.root_mod.resolved_target.result;
         const default_entry_name: []const u8 = switch (comp.config.wasi_exec_model) {
@@ -1846,6 +1853,7 @@ fn appendWasmInputs(
     zcu_obj_path: ?Cache.Path,
 ) !void {
     var whole_archive = false;
+    var is_lazy = false;
     for (comp.link_inputs) |link_input| switch (link_input) {
         .object, .archive => |obj| {
             if (obj.must_link and !whole_archive) {
@@ -1854,6 +1862,10 @@ fn appendWasmInputs(
             } else if (!obj.must_link and whole_archive) {
                 try argv.append("--no-whole-archive");
                 whole_archive = false;
+            }
+            if (obj.lazy != is_lazy) {
+                try argv.append(if (obj.lazy) "--start-lib" else "--end-lib");
+                is_lazy = obj.lazy;
             }
             try argv.append(try obj.path.toString(arena));
         },
@@ -1864,6 +1876,7 @@ fn appendWasmInputs(
         .res => unreachable,
     };
     if (whole_archive) try argv.append("--no-whole-archive");
+    if (is_lazy) try argv.append("--end-lib");
 
     for (comp.c_objects.items) |c_object| {
         try argv.append(try c_object.status.success.object_path.toString(arena));
@@ -1924,6 +1937,7 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
         if (wasm.fatal_warnings) try argv.append("--fatal-warnings");
         if (wasm.options.allow_multiple_definition) try argv.append("--allow-multiple-definition");
         if (!wasm.options.check_features) try argv.append("--no-check-features");
+        try wasm.appendReportArgs(arena, &argv);
         try appendWasmLtoArgs(comp, arena, &argv);
         if (comp.config.debug_format == .strip) try argv.append("--strip-debug");
         if (target.cpu.arch == .wasm64) try argv.append("-mwasm64");
@@ -2035,6 +2049,10 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
         }
         if (wasm.options.allow_multiple_definition) try argv.append("--allow-multiple-definition");
         if (!wasm.options.check_features) try argv.append("--no-check-features");
+        for (wasm.options.keep_sections) |name| try argv.append(try arena.print("--keep-section={s}", .{name}));
+        if (wasm.options.page_size != std.wasm.page_size)
+            try argv.append(try arena.print("--page-size={d}", .{wasm.options.page_size}));
+        try wasm.appendReportArgs(arena, &argv);
 
         if (wasm.import_table) {
             assert(!wasm.export_table);

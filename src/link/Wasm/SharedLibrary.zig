@@ -166,6 +166,7 @@ fn skipLimits(bytes: []const u8, start_pos: usize) !usize {
     const flags: std.wasm.Limits.Flags = @bitCast(flags_byte);
     _, pos = try Object.readLeb(u64, bytes, pos);
     if (flags.has_max) _, pos = try Object.readLeb(u64, bytes, pos);
+    if (flags.has_page_size) _, pos = try Object.readLeb(u32, bytes, pos);
     return pos;
 }
 

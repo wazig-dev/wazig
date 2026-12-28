@@ -80,7 +80,7 @@ const Context = struct {
         fatal.expectExitCode(1);
         _ = c.output(fatal);
 
-        const imported_function = c.link(&.{"-Wl,--unresolved-symbols=import-dynamic"}, &.{"undefined_function.c"});
+        const imported_function = c.link(&.{"-Wl,--experimental-pic,--unresolved-symbols=import-dynamic"}, &.{"undefined_function.c"});
         c.expect(imported_function, &.{.{ "env", c.b.path("host.wat") }}, "call", "5\n");
         for ([_][]const []const u8{
             &.{ "-fPIE", "-Wl,--experimental-pic,--warn-unresolved-symbols,--fatal-warnings,--export=missing" },
@@ -117,6 +117,44 @@ const Context = struct {
         };
         c.expect(c.link(&.{"-Wl,-z,muldefs"}, &.{ "second.c", "first.c" }), &.{}, "get", "22\n");
 
+        c.addReportTests();
+        for ([_][]const u8{ "-fno-lto", "-flto" }) |lto| {
+            const command = c.linkCommand(&.{ lto, "-Wl,--allow-multiple-definition,--start-lib" }, &.{});
+            command.addFileArg(c.compile("second.c", lto));
+            command.addFileArg(c.compile("unused.c", lto));
+            command.addArg("-Wl,--end-lib");
+            command.addFileArg(c.compile("uses_value.c", lto));
+            command.addFileArg(c.compile("first.c", lto));
+            const program = c.output(command);
+            // `uses_value.c` needs `second.c` because it comes before `first.c`.
+            c.expect(program, &.{}, "get_value", "2\n");
+        }
+
+        const stripped = c.link(&.{"-Wl,--strip-all,--keep-section=name"}, &.{"options.c"});
+        c.expectText(stripped, &.{"\x04name"});
+
+        for ([_][]const u8{ "--export-memory=memory", "--import-memory" }) |memory| {
+            const small_pages = c.link(&.{c.b.fmt("-Wl,--page-size=1,{s}", .{memory})}, &.{"page_size.c"});
+            const preload: Preload = .{ "env", c.b.path("small_pages.wat") };
+            const preloads: []const Preload = if (memory[2] == 'i') &.{preload} else &.{};
+            c.expect(small_pages, preloads, "first_page_end", "1\n");
+            c.expect(small_pages, preloads, "grow_by_one", "1\n");
+        }
+
+        const large_memory = c.link(&.{"-Wl,--page-size=1,--max-memory=4294967295"}, &.{"page_size.c"});
+        c.expect(large_memory, &.{}, "grow_by_one", "1\n");
+        const too_large = c.linkCommand(&.{"-Wl,--page-size=1,--max-memory=4294967296"}, &.{"page_size.c"});
+        if (c.linker == .wazig) {
+            too_large.expectStdErrMatch("exceeds maximum 4294967295");
+            too_large.expectExitCode(1);
+        }
+        _ = c.output(too_large);
+        const library_command = c.linkCommand(&.{ "-shared", "-fPIC", "-fvisibility=default", "-Wl,--experimental-pic,--page-size=1" }, &.{"first.c"});
+        const shared_library = library_command.addPrefixedOutputFileArg("-o", "library.so");
+        const uses_library = c.linkCommand(&.{ "-fPIE", "-Wl,--experimental-pic,--page-size=1" }, &.{"uses_value.c"});
+        uses_library.addFileArg(shared_library);
+        _ = c.output(uses_library);
+
         const object = c.compile("thread_local.c", "-fno-lto");
         for ([_][]const u8{ "--check-features", "--no-check-features" }) |option| {
             const is_checked = std.mem.eql(u8, option, "--check-features");
@@ -130,6 +168,48 @@ const Context = struct {
             const program = c.output(command);
             if (!is_checked) c.expect(program, &.{}, "get", "3\n");
         }
+    }
+
+    /// Options that show what the linker did.
+    fn addReportTests(c: Context) void {
+        const b = c.b;
+        const archive = b.addSystemCommand(&.{ b.graph.zig_exe, "ar", "rcs" });
+        const library = archive.addOutputFileArg("libvalue.a");
+        archive.addFileArg(c.compile("second.c", "-fno-lto"));
+        archive.addFileArg(c.compile("unused.c", "-fno-lto"));
+
+        // Without a data section, `wasm-ld` leaves out the zeros.
+        if (c.linker == .wazig) {
+            const zeros = c.linkCommand(&.{}, &.{"zeros.c"});
+            const zeros_map = zeros.addPrefixedOutputFileArg("-Wl,-Map=", "zeros.map");
+            _ = c.output(zeros);
+            c.expectText(zeros_map, &.{ "   10000        0        4 .bss", ":(.bss.zero)\n" });
+        }
+
+        for ([_][]const u8{ "-fno-lto", "-flto" }) |lto| {
+            const command = c.linkCommand(&.{ lto, "-Wl,--trace,--trace-symbol=value,-y,unused" }, &.{});
+            const map = command.addPrefixedOutputFileArg("-Wl,-Map=", "program.map");
+            const why_extract = command.addPrefixedOutputFileArg("-Wl,--why-extract=", "why.txt");
+            command.addFileArg(c.compile("uses_value.c", lto));
+            command.addFileArg(library);
+            const program = c.output(command);
+            c.expect(program, &.{}, "get_value", "2\n");
+
+            for ([_][]const u8{
+                "object.o\n",
+                "libvalue.a(object.o)\n",
+                "object.o: reference to value\n",
+                "libvalue.a(object.o): definition of value\n",
+                "libvalue.a(object.o): lazy definition of unused\n",
+            }) |line| command.expectStdOutMatch(line);
+            c.expectText(why_extract, &.{ "reference\textracted\tsymbol\n", "object.o\t", "libvalue.a(object.o)\tvalue\n" });
+            c.expectText(map, &.{ " CODE\n", " DATA\n", "libvalue.a(object.o):(value)\n", "libvalue.a(object.o):(.data.result)\n" });
+        }
+    }
+
+    fn expectText(c: Context, file: std.Build.LazyPath, expected: []const []const u8) void {
+        const check = c.b.addCheckFile(file, .{ .expected_matches = expected });
+        c.link_step.dependOn(&check.step);
     }
 
     fn compile(c: Context, source: []const u8, lto: []const u8) std.Build.LazyPath {
@@ -169,7 +249,7 @@ const Context = struct {
     const Preload = struct { []const u8, std.Build.LazyPath };
 
     fn invoke(c: Context, program: std.Build.LazyPath, preloads: []const Preload, function: []const u8) *std.Build.Step.Run {
-        const command = c.b.addSystemCommand(&.{ "wasmtime", "run", "-Wthreads=y,shared-memory=y", "--invoke", function });
+        const command = c.b.addSystemCommand(&.{ "wasmtime", "run", "-Wthreads=y,shared-memory=y,custom-page-sizes=y", "--invoke", function });
         for (preloads) |preload| command.addPrefixedFileArg(c.b.fmt("--preload={s}=", .{preload[0]}), preload[1]);
         command.addFileArg(program);
         c.run_step.dependOn(&command.step);

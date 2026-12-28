@@ -600,7 +600,9 @@ pub const Limits = struct {
         has_max: bool,
         is_shared: bool,
         is_64: bool = false,
-        reserved: u5 = 0,
+        /// Whether the logarithm of the page size follows the limits of a memory.
+        has_page_size: bool = false,
+        reserved: u4 = 0,
     };
 };
 

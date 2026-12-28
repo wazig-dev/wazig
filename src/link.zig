@@ -473,6 +473,15 @@ pub const WasmLdOptions = struct {
     /// Turns off the warnings of `wasm-ld` for `-shared` and `-fPIE`.
     experimental_pic: bool = false,
     check_features: bool = true,
+    /// Custom sections that the output also has if it is stripped.
+    keep_sections: []const []const u8 = &.{},
+    /// 1 or 65536
+    page_size: u32 = std.wasm.page_size,
+    /// These show what the linker did. "-" stands for stdout.
+    trace: bool = false,
+    trace_symbols: []const []const u8 = &.{},
+    why_extract: ?[]const u8 = null,
+    map_file: ?[]const u8 = null,
 
     pub const MemoryImport = struct {
         module: []const u8,
@@ -499,6 +508,12 @@ pub const WasmLdOptions = struct {
         hash.add(options.allow_multiple_definition);
         hash.add(options.experimental_pic);
         hash.add(options.check_features);
+        hash.addListOfBytes(options.keep_sections);
+        hash.add(options.page_size);
+        hash.add(options.trace);
+        hash.addListOfBytes(options.trace_symbols);
+        hash.addOptionalBytes(options.why_extract);
+        hash.addOptionalBytes(options.map_file);
     }
 };
 
@@ -2149,6 +2164,8 @@ pub const UnresolvedInput = union(enum) {
         weak: bool = false,
         reexport: bool = false,
         must_link: bool = false,
+        /// Whether to use an object only if it is needed, like a member of a static library.
+        lazy: bool = false,
         hidden: bool = false,
         allow_so_scripts: bool = false,
         preferred_mode: std.lang.LinkMode,
@@ -2190,6 +2207,7 @@ pub const Input = union(enum) {
         path: Path,
         file: Io.File,
         must_link: bool,
+        lazy: bool = false,
         hidden: bool,
     };
 
@@ -2271,6 +2289,7 @@ pub fn hashInputs(man: *Cache.Manifest, link_inputs: []const Input) !void {
                     .request_handle = true,
                 });
                 man.hash.add(obj.must_link);
+                man.hash.add(obj.lazy);
                 man.hash.add(obj.hidden);
                 if (link_input == .archive) try hashThinArchiveMembers(man, obj);
             },
@@ -3003,6 +3022,7 @@ fn resolvePathInput(
                 .path = pq.path,
                 .file = file,
                 .must_link = pq.query.must_link,
+                .lazy = pq.query.lazy,
                 .hidden = pq.query.hidden,
             } });
             return null;

@@ -1116,6 +1116,8 @@ fn buildOutputType(
     var linker_growable_table: bool = false;
     var wasm_ld: link.WasmLdOptions = .{};
     var wasm_ld_export_if_defined: std.ArrayList([]const u8) = .empty;
+    var wasm_ld_keep_sections: std.ArrayList([]const u8) = .empty;
+    var wasm_ld_trace_symbols: std.ArrayList([]const u8) = .empty;
     var wasm_ld_allow_undefined = false;
     var wasm_ld_warn_unresolved = false;
     // The first option that is only for `wasm-ld`.
@@ -2194,6 +2196,7 @@ fn buildOutputType(
             var emit_llvm = false;
             var needed = false;
             var must_link = false;
+            var is_lazy = false;
             var pending_linker_library = false;
             var fuse_ld: ?CcLinker = null;
             var ld_path: ?CcLinker = null;
@@ -2245,6 +2248,7 @@ fn buildOutputType(
                     },
                     .positional => switch (file_ext orelse Compilation.classifyFileExt(mem.sliceTo(it.only_arg, 0))) {
                         .assembly, .assembly_with_cpp, .c, .cpp, .ll, .bc, .h, .hpp, .hm, .hmm, .m, .mm => {
+                            if (is_lazy) fatal("--start-lib only works for objects, not for {q}", .{it.only_arg});
                             try create_module.c_source_files.append(arena, .{
                                 // Populated after module creation.
                                 .owner = undefined,
@@ -2257,6 +2261,7 @@ fn buildOutputType(
                                 .path = Path.initCwd(it.only_arg),
                                 .query = .{
                                     .must_link = must_link,
+                                    .lazy = is_lazy,
                                     .needed = needed,
                                     .preferred_mode = lib_preferred_mode,
                                     .search_strategy = lib_search_strategy,
@@ -2511,6 +2516,13 @@ fn buildOutputType(
                                 mem.eql(u8, linker_arg, "-no-whole-archive"))
                             {
                                 must_link = false;
+                            } else if (mem.eql(u8, linker_arg, "--start-lib")) {
+                                if (is_lazy) fatal("nested --start-lib", .{});
+                                is_lazy = true;
+                                wasm_ld_arg = wasm_ld_arg orelse linker_arg;
+                            } else if (mem.eql(u8, linker_arg, "--end-lib")) {
+                                if (!is_lazy) fatal("--end-lib without --start-lib", .{});
+                                is_lazy = false;
                             } else if (isLinkerFlag(linker_arg, &.{ "Bdynamic", "dy", "call_shared" })) {
                                 lib_search_strategy = .no_fallback;
                                 lib_preferred_mode = .dynamic;
@@ -2780,6 +2792,13 @@ fn buildOutputType(
                             mem.eql(u8, it.only_arg, "-no-whole-archive"))
                         {
                             must_link = false;
+                        } else if (mem.eql(u8, it.only_arg, "--start-lib")) {
+                            if (is_lazy) fatal("nested --start-lib", .{});
+                            is_lazy = true;
+                            wasm_ld_arg = wasm_ld_arg orelse it.only_arg;
+                        } else if (mem.eql(u8, it.only_arg, "--end-lib")) {
+                            if (!is_lazy) fatal("--end-lib without --start-lib", .{});
+                            is_lazy = false;
                         } else if (isLinkerFlag(it.only_arg, &.{ "Bdynamic", "dy", "call_shared" })) {
                             lib_search_strategy = .no_fallback;
                             lib_preferred_mode = .dynamic;
@@ -3033,7 +3052,7 @@ fn buildOutputType(
                     linker_print_gc_sections = true;
                 } else if (mem.eql(u8, arg, "--print-icf-sections")) {
                     linker_print_icf_sections = true;
-                } else if (mem.eql(u8, arg, "--print-map")) {
+                } else if (isLinkerFlag(arg, &.{ "print-map", "M" })) {
                     linker_print_map = true;
                 } else if (mem.eql(u8, arg, "-n") or mem.eql(u8, arg, "--nmagic")) {
                     linker_nmagic = true;
@@ -3091,6 +3110,30 @@ fn buildOutputType(
                     wasm_ld.initial_heap = std.fmt.parseUnsigned(u64, next_arg, 10) catch |err| {
                         fatal("unable to parse initial heap size {q}: {t}", .{ next_arg, err });
                     };
+                    wasm_ld_arg = wasm_ld_arg orelse arg;
+                } else if (mem.eql(u8, arg, "--page-size")) {
+                    const next_arg = linker_args_it.nextOrFatal();
+                    wasm_ld.page_size = std.fmt.parseUnsigned(u32, next_arg, 10) catch 0;
+                    if (wasm_ld.page_size != 1 and wasm_ld.page_size != std.wasm.page_size)
+                        fatal("expected 1 or {d} after --page-size, found {q}", .{ std.wasm.page_size, next_arg });
+                    wasm_ld_arg = wasm_ld_arg orelse arg;
+                } else if (mem.eql(u8, arg, "--keep-section")) {
+                    try wasm_ld_keep_sections.append(arena, linker_args_it.nextOrFatal());
+                    wasm_ld_arg = wasm_ld_arg orelse arg;
+                } else if (mem.eql(u8, arg, "-t") or isLinkerFlag(arg, &.{"trace"})) {
+                    wasm_ld.trace = true;
+                    wasm_ld_arg = wasm_ld_arg orelse arg;
+                } else if (mem.eql(u8, arg, "-y") or isLinkerFlag(arg, &.{"trace-symbol"})) {
+                    try wasm_ld_trace_symbols.append(arena, linker_args_it.nextOrFatal());
+                    wasm_ld_arg = wasm_ld_arg orelse arg;
+                } else if (mem.cutPrefix(u8, arg, "-y")) |name| {
+                    try wasm_ld_trace_symbols.append(arena, name);
+                    wasm_ld_arg = wasm_ld_arg orelse arg;
+                } else if (isLinkerFlag(arg, &.{"why-extract"})) {
+                    wasm_ld.why_extract = linker_args_it.nextOrFatal();
+                    wasm_ld_arg = wasm_ld_arg orelse arg;
+                } else if (isLinkerFlag(arg, &.{"Map"})) {
+                    wasm_ld.map_file = linker_args_it.nextOrFatal();
                     wasm_ld_arg = wasm_ld_arg orelse arg;
                 } else if (mem.eql(u8, arg, "--no-growable-memory")) {
                     wasm_ld.no_growable_memory = true;
@@ -3928,6 +3971,11 @@ fn buildOutputType(
         if (wasm_ld_arg) |arg| fatal("unsupported linker arg: {s}", .{arg});
     }
     wasm_ld.export_if_defined = wasm_ld_export_if_defined.items;
+    wasm_ld.keep_sections = wasm_ld_keep_sections.items;
+    wasm_ld.trace_symbols = wasm_ld_trace_symbols.items;
+    if (linker_print_map) wasm_ld.map_file = "-";
+    if (wasm_ld.page_size != std.wasm.page_size and (target.os.tag == .wasip2 or target.os.tag == .wasip3))
+        fatal("--page-size={d} is not possible for a component", .{wasm_ld.page_size});
     if (wasm_ld_allow_undefined) {
         wasm_ld.unresolved_symbols = .ignore;
     } else if (wasm_ld_warn_unresolved and wasm_ld.unresolved_symbols == .report) {
