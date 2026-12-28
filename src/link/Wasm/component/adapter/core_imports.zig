@@ -125,6 +125,7 @@ pub fn extract(gpa: Allocator, core_bytes: []const u8) Error!Owned {
     const a = arena.allocator();
 
     const imports = try a.alloc(ImportEntry, module.imports.items.len);
+    const referenced = try referencedFunctions(a, &module);
     var func_import_idx: u32 = 0;
     for (module.imports.items, 0..) |im, i| {
         const this_func_idx = if (im.kind == .func) blk: {
@@ -139,7 +140,7 @@ pub fn extract(gpa: Allocator, core_bytes: []const u8) Error!Owned {
                 lookupFuncSig(&module, im.func.?.type_var.index)
             else
                 null,
-            .referenced = if (this_func_idx) |idx| functionIsReferenced(&module, idx) else false,
+            .referenced = if (this_func_idx) |idx| referenced[idx] else false,
         };
     }
 
@@ -171,34 +172,39 @@ pub fn extract(gpa: Allocator, core_bytes: []const u8) Error!Owned {
     };
 }
 
-fn functionIsReferenced(module: *const Module, target: u32) bool {
+/// Returns for each function whether code or an element segment refers to it.
+/// Scans the code only once: a scan for each import takes a minute for a large program.
+fn referencedFunctions(arena: Allocator, module: *const Module) Allocator.Error![]const bool {
+    const referenced = try arena.alloc(bool, module.funcs.items.len);
+    @memset(referenced, false);
     for (module.funcs.items) |func| {
-        if (codeReferencesFunc(func.code_bytes, target)) return true;
+        if (!markReferenced(func.code_bytes, referenced)) @memset(referenced, true);
     }
     for (module.elem_segments.items) |segment| {
         for (segment.elem_var_indices.items) |var_| {
-            if (var_.index == target) return true;
+            if (var_.index < referenced.len) referenced[var_.index] = true;
         }
-        if (codeReferencesFunc(segment.elem_expr_bytes, target)) return true;
+        if (!markReferenced(segment.elem_expr_bytes, referenced)) @memset(referenced, true);
     }
-    return false;
+    return referenced;
 }
 
-fn codeReferencesFunc(bytes: []const u8, target: u32) bool {
+/// Returns false if the code has an unknown instruction.
+fn markReferenced(bytes: []const u8, referenced: []bool) bool {
     var pos: usize = 0;
     while (pos < bytes.len) {
-        const opcode = instr.decodeOpcode(bytes, &pos) catch return true;
-        const shape = instr.immediateShape(opcode.prefix, opcode.code) orelse return true;
+        const opcode = instr.decodeOpcode(bytes, &pos) catch return false;
+        const shape = instr.immediateShape(opcode.prefix, opcode.code) orelse return false;
         const immediate_pos = pos;
-        instr.skipImmediates(shape, bytes, &pos) catch return true;
+        instr.skipImmediates(shape, bytes, &pos) catch return false;
         if (opcode.prefix == 0 and
             (opcode.code == 0x10 or opcode.code == 0x12 or opcode.code == 0xd2))
         {
-            const idx = leb128.readU32Leb128(bytes[immediate_pos..]) catch return true;
-            if (idx.value == target) return true;
+            const idx = leb128.readU32Leb128(bytes[immediate_pos..]) catch return false;
+            if (idx.value < referenced.len) referenced[idx.value] = true;
         }
     }
-    return false;
+    return true;
 }
 
 /// Resolve a func type index to its signature via the module's type
@@ -358,6 +364,33 @@ test "extract: findExport works" {
     const e = owned.interface.findExport("wasi_snapshot_preview1.fd_write");
     try testing.expect(e != null);
     try testing.expect(owned.interface.findExport("missing") == null);
+}
+
+test "extract: marks the imported functions that code and elements refer to" {
+    const prefix = "\x00asm\x01\x00\x00\x00" ++
+        "\x01\x04\x01\x60\x00\x00" ++ // type 0: () -> ()
+        "\x02\x1f\x05" ++ // import section: functions a, b, c, d, e
+        "\x01m\x01a\x00\x00" ++ "\x01m\x01b\x00\x00" ++ "\x01m\x01c\x00\x00" ++
+        "\x01m\x01d\x00\x00" ++ "\x01m\x01e\x00\x00" ++
+        "\x03\x03\x02\x00\x00" ++ // two functions
+        "\x04\x04\x01\x70\x00\x01" ++ // one table
+        "\x09\x07\x01\x00\x41\x00\x0b\x01\x02"; // elem: function c
+    {
+        // `call a`, then `ref.func d; drop; return_call e`
+        var owned = try extract(testing.allocator, prefix ++
+            "\x0a\x0e\x02" ++ "\x04\x00\x10\x00\x0b" ++ "\x07\x00\xd2\x03\x1a\x12\x04\x0b");
+        defer owned.deinit();
+        for ([_]bool{ true, false, true, true, true }, owned.interface.imports) |expected, import| {
+            try testing.expectEqual(expected, import.referenced);
+        }
+    }
+    {
+        // An unknown instruction could refer to any function.
+        var owned = try extract(testing.allocator, prefix ++
+            "\x0a\x08\x02" ++ "\x03\x00\xff\x0b" ++ "\x02\x00\x0b");
+        defer owned.deinit();
+        for (owned.interface.imports) |import| try testing.expect(import.referenced);
+    }
 }
 
 test "extract: rejects non-core wasm bytes" {
