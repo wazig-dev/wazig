@@ -834,16 +834,20 @@ fn elfLink(lld: *Lld, arena: Allocator) !void {
     //
     // For m68k, we go through this path because LLD doesn't support it yet, but LLVM can
     // produce usable object files.
-    if (output_mode == .Obj and
-        (comp.config.lto != .none or
-            target.cpu.arch.isBpf() or
-            target.cpu.arch == .lanai or
-            target.cpu.arch == .m68k or
-            target.cpu.arch.isSPARC() or
-            target.cpu.arch == .ve or
-            target.cpu.arch == .xcore or
-            target.cpu.arch == .xtensa))
-    {
+    const lld_can_merge = !(target.cpu.arch.isBpf() or
+        target.cpu.arch == .lanai or
+        target.cpu.arch == .m68k or
+        target.cpu.arch.isSPARC() or
+        target.cpu.arch == .ve or
+        target.cpu.arch == .xcore or
+        target.cpu.arch == .xtensa);
+    const inputs_len = link.countObjectInputs(comp.link_inputs) + comp.c_objects.items.len +
+        @intFromBool(zcu_obj_path != null);
+    if (is_obj and !lld_can_merge and inputs_len > 1)
+        return diags.fail("LLD cannot merge object files for {t}", .{target.cpu.arch});
+
+    // With LTO, a single input stays bitcode. LLD compiles several to one object.
+    if (is_obj and (!lld_can_merge or (comp.config.lto != .none and inputs_len == 1))) {
         // In this case we must do a simple file copy
         // here. TODO: think carefully about how we can avoid this redundant operation when doing
         // build-obj. See also the corresponding TODO in linkAsArchive.

@@ -81,6 +81,27 @@ pub fn build(b: *std.Build) void {
         run_step.dependOn(&exe.step);
     }
 
+    // `-r` merges bitcode to one object with all functions.
+    for ([_][]const u8{ "-flto", "-flto=thin" }) |lto| {
+        const merge = b.addSystemCommand(&.{ b.graph.zig_exe, "cc", "-target", "x86_64-linux-musl", lto, "-r" });
+        for ([_][]const u8{ "main.c", "add.c" }) |source| {
+            const compile_bitcode = b.addSystemCommand(&.{ b.graph.zig_exe, "cc", "-target", "x86_64-linux-musl", lto, "-c" });
+            compile_bitcode.addFileArg(b.path(source));
+            merge.addFileArg(compile_bitcode.addPrefixedOutputFileArg("-o", b.fmt("{s}.o", .{source})));
+        }
+        const link = b.addSystemCommand(&.{ b.graph.zig_exe, "cc", "-target", "x86_64-linux-musl" });
+        link.addFileArg(merge.addPrefixedOutputFileArg("-o", "merged.o"));
+        _ = link.addPrefixedOutputFileArg("-o", "main");
+        run_step.dependOn(&link.step);
+    }
+    const merge_bpf = b.addSystemCommand(&.{ b.graph.zig_exe, "cc", "-target", "bpfel-freestanding", "-O2", "-r" });
+    merge_bpf.addFileArg(b.path("add.c"));
+    merge_bpf.addFileArg(b.path("add.c"));
+    _ = merge_bpf.addPrefixedOutputFileArg("-o", "merged.o");
+    merge_bpf.expectStdErrMatch("LLD cannot merge object files for bpfel");
+    merge_bpf.expectExitCode(1);
+    run_step.dependOn(&merge_bpf.step);
+
     // For native targets, build systems ask for linkers that we do not have.
     expectMessage(b, run_step, "x86_64-linux-musl", &.{"-fuse-ld=mold"}, 0, "'-fuse-ld=mold' has no effect");
     expectMessage(b, run_step, "aarch64-macos", &.{"-fuse-ld=lld"}, 0, "'-fuse-ld=lld' has no effect");
