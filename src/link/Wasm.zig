@@ -4534,6 +4534,14 @@ pub fn prelink(wasm: *Wasm, prog_node: std.Progress.Node) link.Error!void {
 
     const comp = wasm.base.comp;
     try wasm.sortPendingInputs();
+    if (comp.config.debug_format != .strip and !wasm.base.isStaticLib()) {
+        // Debug information has most of them. To grow the list again and again takes a third of the time.
+        var relocations_len: usize = 0;
+        for (wasm.pending_inputs.items) |input| {
+            if (input.kind == .object) relocations_len += Object.countRelocations(input.contents);
+        }
+        try wasm.object_relocations.ensureUnusedCapacity(comp.gpa, relocations_len);
+    }
     var failed = false;
     for (wasm.pending_inputs.items) |*input| {
         wasm.parsePendingInput(input.*) catch |err| switch (err) {

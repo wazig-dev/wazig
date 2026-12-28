@@ -312,6 +312,26 @@ pub fn failBitcode(wasm: *Wasm, path: Path, archive_member_name: ?[]const u8) er
     );
 }
 
+/// The number of relocations in an object. The object can be malformed.
+pub fn countRelocations(bytes: []const u8) usize {
+    var total: usize = 0;
+    var pos: usize = std.wasm.magic.len + std.wasm.version.len;
+    while (pos < bytes.len) {
+        const section_tag = bytes[pos];
+        const len, pos = readLeb(u32, bytes, pos + 1) catch break;
+        if (len > bytes.len - pos) break;
+        const section = bytes[pos..][0..len];
+        pos += len;
+        if (section_tag != @backingInt(std.wasm.Section.custom)) continue;
+        const name, const name_end = readName(section, 0) catch break;
+        if (!std.mem.startsWith(u8, name, "reloc.")) continue;
+        _, const target_end = readLeb(u32, section, name_end) catch break;
+        const count, _ = readCount(section, target_end, section.len) catch break;
+        total += count;
+    }
+    return total;
+}
+
 pub fn parse(
     wasm: *Wasm,
     bytes: []const u8,
@@ -608,6 +628,14 @@ pub fn parse(
                     else
                         .none;
 
+                    if (comp.config.debug_format == .strip and targets == .none and
+                        std.mem.startsWith(u8, section_name, "reloc..debug"))
+                    {
+                        // Most relocations of an object with debug information.
+                        pos = section_end;
+                        continue;
+                    }
+
                     var prev_offset: u32 = 0;
                     try wasm.object_relocations.ensureUnusedCapacity(gpa, count);
                     for (0..count) |_| {
@@ -848,7 +876,7 @@ pub fn parse(
                     };
                 } else if (std.mem.eql(u8, section_name, "target_features")) {
                     opt_features, pos = try parseFeatures(wasm, bytes, pos, path);
-                } else if (std.mem.startsWith(u8, section_name, ".debug")) {
+                } else if (std.mem.startsWith(u8, section_name, ".debug") and comp.config.debug_format != .strip) {
                     const debug_content = bytes[pos..section_end];
                     pos = section_end;
 
