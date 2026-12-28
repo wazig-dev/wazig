@@ -39,6 +39,15 @@ pub fn add(b: *std.Build, optimize: std.builtin.OptimizeMode, run_step: *std.Bui
         run_step.dependOn(&check(b, module, null, "0\n").step);
     }
 
+    // LLD must find the names of tags and errors in an object of the self-hosted backend.
+    const names_command = b.addSystemCommand(&.{ b.graph.zig_exe, "build-obj", "-target", "wasm32-freestanding", "-fno-llvm" });
+    names_command.addFileArg(b.path("names.zig"));
+    const names_object = names_command.addPrefixedOutputFileArg("-femit-bin=", "names.o");
+    for ([_][]const u8{ "-flld", "-fno-lld" }) |linker| {
+        const module = link(b, optimize, "names.wasm", &.{names_object}, &.{linker}, &.{});
+        run_step.dependOn(&check(b, module, null, "0\n").step);
+    }
+
     // A definition in Zig code wins.
     const own_handle = link(
         b,

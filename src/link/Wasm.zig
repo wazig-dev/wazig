@@ -2769,8 +2769,9 @@ pub const DataSegmentId = enum(u32) {
 
     pub fn isStrings(id: DataSegmentId, wasm: *const Wasm) bool {
         return switch (unpack(id, wasm)) {
-            .__zig_error_names, .__zig_tag_names => true,
-
+            // These have only strings, but one symbol for all of them, and LLD moves each string on its own.
+            .__zig_error_names,
+            .__zig_tag_names,
             .__zig_error_name_table,
             .__zig_tag_name_table,
             => false,
