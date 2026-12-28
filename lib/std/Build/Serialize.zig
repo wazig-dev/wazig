@@ -285,6 +285,7 @@ pub fn write(b: *std.Build, wc: *Configuration.Wip, writer: *std.Io.Writer) !voi
                     break :e try wc.addExtraErased(Configuration.Step.InstallArtifact, .{
                         .flags = .{
                             .dylib_symlinks = ia.dylib_symlinks,
+                            .pdb_optional = ia.pdb_optional,
                             .bin_dir = ia.dest_dir != null,
                             .implib_dir = ia.implib_dir != null,
                             .pdb_dir = ia.pdb_dir != null,

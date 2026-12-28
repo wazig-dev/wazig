@@ -15,6 +15,8 @@ implib_dir: ?InstallDir,
 emitted_implib: ?LazyPath,
 
 pdb_dir: ?InstallDir,
+/// Whether it is no error if the compiler did not write a .pdb file.
+pdb_optional: bool,
 emitted_pdb: ?LazyPath,
 
 h_dir: ?InstallDir,
@@ -81,6 +83,8 @@ pub fn create(owner: *std.Build, artifact: *Step.Compile, options: Options) *Ins
         }),
         .dest_dir = dest_dir,
         .pdb_dir = pdb_dir,
+        // `producesPdbFile` cannot know which linker the compiler has.
+        .pdb_optional = options.pdb_dir == .default,
         .h_dir = switch (options.h_dir) {
             .disabled => null,
             .default => if (artifact.kind == .lib) .header else null,

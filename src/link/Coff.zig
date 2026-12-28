@@ -52,6 +52,8 @@ input_sections: std.ArrayList(Node.InputSection),
 input_section_pending_index: u32,
 inputs_complete: bool,
 exports_complete: bool,
+/// The symbols which `updateExports` gave aliases. See `Symbol.Extra.next_alias_si`.
+exported_symbols: std.ArrayList(Symbol.Index),
 pending_special_symbol: SpecialSymbol,
 strings: std.HashMapUnmanaged(
     u32,
@@ -1205,7 +1207,7 @@ pub const Reloc = extern struct {
         _,
 
         pub fn wrap(i: ?u32) Reloc.Index {
-            return @fromBackingInt(@intCast((i orelse return .none) + 1));
+            return @fromBackingInt(i orelse return .none);
         }
 
         pub fn get(ri: Reloc.Index, coff: *Coff) *Reloc {
@@ -1671,6 +1673,7 @@ fn create(
         .input_section_pending_index = 0,
         .inputs_complete = false,
         .exports_complete = false,
+        .exported_symbols = .empty,
         .pending_special_symbol = .entry,
         .strings = .empty,
         .string_bytes = .empty,
@@ -1755,6 +1758,7 @@ pub fn deinit(coff: *Coff) void {
     coff.pseudo_section_table.deinit(gpa);
     coff.object_section_table.deinit(gpa);
     coff.symbols.deinit(gpa);
+    coff.exported_symbols.deinit(gpa);
     coff.globals.deinit(gpa);
     coff.navs.deinit(gpa);
     coff.uavs.deinit(gpa);
@@ -3311,8 +3315,9 @@ fn flushSymbolTableEntry(coff: *Coff, index: u32) !void {
         break :entry entry;
     };
 
-    coff.targetStore(&entry.value, switch (sym.section_number) {
-        .UNDEFINED => if (entry.storage_class == .WEAK_EXTERNAL) 0 else sym.size(coff),
+    // A weak external has no value, although `sym` has the section of its default definition.
+    coff.targetStore(&entry.value, if (entry.storage_class == .WEAK_EXTERNAL) 0 else switch (sym.section_number) {
+        .UNDEFINED => sym.size(coff),
         .ABSOLUTE,
         .DEBUG,
         => unreachable,
@@ -3500,7 +3505,7 @@ const ObjectSectionAttributes = packed struct {
             .MEM_NOT_CACHED = attr.nocache,
             .MEM_DISCARDABLE = attr.discard,
             .LNK_REMOVE = attr.remove,
-            .CNT_INITIALIZED_DATA = attr.uninitialized,
+            .CNT_INITIALIZED_DATA = attr.initialized,
             .CNT_UNINITIALIZED_DATA = attr.uninitialized,
         };
     }
@@ -5711,7 +5716,7 @@ pub fn updateErrorData(coff: *Coff, pt: Zcu.PerThread) !void {
 
 fn flushImplib(
     coff: *Coff,
-    implib_file: []const u8,
+    implib_path: std.Build.Cache.Path,
 ) !void {
     // Emitting implibs is only valid for images
 
@@ -5769,13 +5774,7 @@ fn flushImplib(
     };
     defer members.deinit();
 
-    const lib_sub_path = try std.fs.path.join(gpa, &.{
-        std.fs.path.dirname(coff.base.emit.sub_path) orelse "",
-        implib_file,
-    });
-    defer gpa.free(lib_sub_path);
-
-    const lib_final_file = try coff.base.emit.root_dir.handle.createFile(io, lib_sub_path, .{ .truncate = true });
+    const lib_final_file = try implib_path.root_dir.handle.createFile(io, implib_path.sub_path, .{ .truncate = true });
     defer lib_final_file.close(io);
     var buffer: [1024]u8 = undefined;
     var file_writer = lib_final_file.writer(io, &buffer);
@@ -5932,7 +5931,6 @@ pub fn flush(
     tid: Zcu.PerThread.Id,
     prog_node: std.Progress.Node,
 ) link.Error!void {
-    _ = arena;
     _ = tid;
     const sub_prog_node = prog_node.start("COFF Flush", 0);
     defer sub_prog_node.end();
@@ -5965,9 +5963,11 @@ pub fn flush(
     if (coff.isImage())
         try coff.reportUndefs();
 
-    if (comp.emit_implib) |implib_file|
-        coff.flushImplib(implib_file) catch |err|
-            return comp.link_diags.fail("flushing implib '{s}' failed: {t}", .{ implib_file, err });
+    if (comp.emit_implib) |raw_emit_path| {
+        const implib_path = try comp.resolveEmitPathFlush(arena, .artifact, raw_emit_path);
+        coff.flushImplib(implib_path) catch |err|
+            return comp.link_diags.fail("flushing implib '{f}' failed: {t}", .{ implib_path, err });
+    }
 
     coff.mf.flush() catch |err| switch (err) {
         error.Canceled => |e| return e,
@@ -7429,17 +7429,64 @@ pub fn updateExports(
 ) link.Error!void {
     // TODO: delete old exports from first/second linker member table
     // TODO: delete old exports from symbol table inside section
+    const zcu = pt.zcu;
+    const gpa = zcu.gpa;
     const diags = &coff.base.comp.link_diags;
-    var alias_syms: std.array_hash_map.Auto(Symbol.Index, Symbol.Index) = .empty;
-    defer alias_syms.deinit(coff.base.comp.gpa);
+
+    // All exports with the same name share one global symbol, so only one of them can define it: the
+    // strong one, or else the first one.
+    var definitions: std.array_hash_map.Auto(InternPool.NullTerminatedString, Zcu.Export.Index) = .empty;
+    defer definitions.deinit(gpa);
     for (export_indices) |export_index| {
-        coff.updateExportInner(pt, export_index, &alias_syms) catch |err| switch (err) {
+        const opts = &export_index.ptr(zcu).opts;
+        const gop = try definitions.getOrPut(gpa, opts.name);
+        if (!gop.found_existing or
+            (opts.linkage == .strong and gop.value_ptr.ptr(zcu).opts.linkage == .weak))
+        {
+            gop.value_ptr.* = export_index;
+        }
+    }
+
+    // The aliases of a symbol can be others than in the last update, so make all of these lists again.
+    const OldAlias = struct { si: Symbol.Index, exported_si: Symbol.Index };
+    var old_aliases: std.ArrayList(OldAlias) = .empty;
+    defer old_aliases.deinit(gpa);
+    for (coff.exported_symbols.items) |exported_si| {
+        const size = exported_si.get(coff).size(coff);
+        var alias_sym = exported_si.get(coff);
+        while (alias_sym.flags.extra_tag == .next_alias_si) {
+            const alias_si = alias_sym.extra.next_alias_si;
+            try old_aliases.append(gpa, .{ .si = alias_si, .exported_si = exported_si });
+            alias_sym.setExtra(.{ .size = size });
+            alias_sym = alias_si.get(coff);
+        }
+    }
+    coff.exported_symbols.clearRetainingCapacity();
+
+    // Has the last alias of each exported symbol.
+    var alias_syms: std.array_hash_map.Auto(Symbol.Index, Symbol.Index) = .empty;
+    defer alias_syms.deinit(gpa);
+    var updated: std.array_hash_map.Auto(Symbol.Index, void) = .empty;
+    defer updated.deinit(gpa);
+    for (export_indices) |export_index| {
+        if (definitions.get(export_index.ptr(zcu).opts.name) != export_index) continue;
+        coff.updateExportInner(pt, export_index, &alias_syms, &updated) catch |err| switch (err) {
             error.MappedFileIo => return diags.fail(
                 "failed to write output file: {t}",
                 .{coff.mf.io_err.?},
             ),
             else => |e| return e,
         };
+    }
+    // Because exports are not deleted yet, a removed one still has to follow the symbol.
+    for (old_aliases.items) |alias| {
+        if (updated.contains(alias.si)) continue;
+        const exported_sym = alias.exported_si.get(coff);
+        const alias_sym = alias.si.get(coff);
+        if (alias_sym.ni != exported_sym.ni) continue;
+        alias_sym.rva = exported_sym.rva;
+        try coff.addAlias(&alias_syms, alias.exported_si, alias.si);
+        alias.si.applyTargetRelocs(coff, .none) catch unreachable;
     }
     coff.exports_complete = true;
 }
@@ -7448,6 +7495,7 @@ fn updateExportInner(
     pt: Zcu.PerThread,
     export_index: Zcu.Export.Index,
     alias_syms: *std.array_hash_map.Auto(Symbol.Index, Symbol.Index),
+    updated: *std.array_hash_map.Auto(Symbol.Index, void),
 ) Error!void {
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
@@ -7479,43 +7527,29 @@ fn updateExportInner(
 
     const machine = coff.targetLoad(&coff.headerPtr().machine);
     const exported_ni = exported_si.node(coff);
-    const exported_sym = exported_si.get(coff);
 
     const @"export" = export_index.ptr(zcu);
     const name = @"export".opts.name.toSlice(ip);
 
     // TODO: add an errMsg if this conflicts with an existing symbol
     const export_si = try coff.globalSymbol(.{ .name = name });
-    const export_sym = export_si.get(coff);
-    export_sym.ni = .wrap(exported_ni);
-    export_sym.rva = exported_sym.rva;
-    export_sym.section_number = exported_sym.section_number;
-    if (@"export".opts.linkage == .weak and !coff.isImage()) {
-        // exported_si needs to be ahead of export_si in the symbol table,
-        // so that its sti is known when creating the weak external aux entry
-        try coff.pendingSymbolTableEntry(exported_si);
-        export_sym.flags.weak_external_strat = .alias;
-        export_sym.setValue(.{ .weak_alias_si = exported_si });
+    // `/alternatename` can make one symbol of two names. The first export defines it.
+    if (!(try updated.getOrPut(gpa, export_si)).found_existing) {
+        const exported_sym = exported_si.get(coff);
+        const export_sym = export_si.get(coff);
+        export_sym.ni = .wrap(exported_ni);
+        export_sym.rva = exported_sym.rva;
+        export_sym.section_number = exported_sym.section_number;
+        if (@"export".opts.linkage == .weak and !coff.isImage()) {
+            // exported_si needs to be ahead of export_si in the symbol table,
+            // so that its sti is known when creating the weak external aux entry
+            try coff.pendingSymbolTableEntry(exported_si);
+            export_sym.flags.weak_external_strat = .alias;
+            export_sym.setValue(.{ .weak_alias_si = exported_si });
+        }
+        try coff.addAlias(alias_syms, exported_si, export_si);
     }
     defer export_si.applyTargetRelocs(coff, .none) catch unreachable;
-
-    const prev_alias_si: Symbol.Index = si: {
-        const gop = try alias_syms.getOrPut(gpa, exported_si);
-        const prev_alias_si = if (gop.found_existing) gop.value_ptr.* else exported_si;
-        gop.value_ptr.* = export_si;
-        break :si prev_alias_si;
-    };
-
-    // The last symbol in the alias list holds the size
-    const prev_alias_sym = prev_alias_si.get(coff);
-    switch (prev_alias_sym.flags.extra_tag) {
-        .size => export_sym.setExtra(.{ .size = prev_alias_sym.extra.size }),
-        // This export should have been deleted
-        .next_alias_si => assert(prev_alias_sym.extra.next_alias_si == export_si),
-        else => unreachable,
-    }
-
-    prev_alias_sym.setExtra(.{ .next_alias_si = export_si });
 
     if (!coff.isImage()) return;
 
@@ -7611,6 +7645,24 @@ fn updateExportInner(
         const reloc = gop.value_ptr.*.export_address_table_ri.get(coff);
         reloc.target = export_si;
     }
+}
+
+/// Adds `alias_si` to the aliases of `exported_si`. `last_aliases` has the last one of each symbol.
+fn addAlias(
+    coff: *Coff,
+    last_aliases: *std.array_hash_map.Auto(Symbol.Index, Symbol.Index),
+    exported_si: Symbol.Index,
+    alias_si: Symbol.Index,
+) std.mem.Allocator.Error!void {
+    const gpa = coff.base.comp.gpa;
+    try coff.exported_symbols.ensureUnusedCapacity(gpa, 1);
+    const gop = try last_aliases.getOrPut(gpa, exported_si);
+    if (!gop.found_existing) coff.exported_symbols.appendAssumeCapacity(exported_si);
+    const prev_sym = (if (gop.found_existing) gop.value_ptr.* else exported_si).get(coff);
+    gop.value_ptr.* = alias_si;
+    // The last symbol in the list holds the size.
+    alias_si.get(coff).setExtra(.{ .size = prev_sym.extra.size });
+    prev_sym.setExtra(.{ .next_alias_si = alias_si });
 }
 
 fn dumpStderr(coff: *Coff) Io.File.Writer.Error!void {

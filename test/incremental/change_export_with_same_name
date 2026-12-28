@@ -1,0 +1,100 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const x: u32 = 1;
+const y: u32 = 2;
+comptime {
+    @export(&x, .{ .name = "a", .linkage = .weak });
+    @export(&x, .{ .name = "b", .linkage = .strong });
+}
+fn load(comptime name: []const u8) u32 {
+    const ptr: *const volatile u32 = @extern(*const u32, .{ .name = name });
+    return ptr.*;
+}
+pub fn main() !void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d} {d}\n", .{ load("a"), load("b") });
+}
+#}
+#update {
+weak export#}
+#check stdout {
+1 1
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const x: u32 = 1;
+const y: u32 = 2;
+comptime {
+    @export(&x, .{ .name = "a", .linkage = .weak });
+    @export(&x, .{ .name = "b", .linkage = .strong });
+    @export(&y, .{ .name = "a", .linkage = .strong });
+}
+fn load(comptime name: []const u8) u32 {
+    const ptr: *const volatile u32 = @extern(*const u32, .{ .name = name });
+    return ptr.*;
+}
+pub fn main() !void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d} {d}\n", .{ load("a"), load("b") });
+}
+#}
+#update {
+a strong export of another symbol has the same name#}
+#check stdout {
+2 1
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const x: u32 = 1;
+const y: u32 = 2;
+comptime {
+    @export(&x, .{ .name = "a", .linkage = .weak });
+    @export(&x, .{ .name = "b", .linkage = .strong });
+}
+fn load(comptime name: []const u8) u32 {
+    const ptr: *const volatile u32 = @extern(*const u32, .{ .name = name });
+    return ptr.*;
+}
+pub fn main() !void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d} {d}\n", .{ load("a"), load("b") });
+}
+#}
+#update {
+only the weak export again#}
+#check stdout {
+1 1
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const x: u32 = 1;
+const y: u32 = 2;
+comptime {
+    @export(&y, .{ .name = "a", .linkage = .weak });
+    @export(&y, .{ .name = "b", .linkage = .strong });
+}
+fn load(comptime name: []const u8) u32 {
+    const ptr: *const volatile u32 = @extern(*const u32, .{ .name = name });
+    return ptr.*;
+}
+pub fn main() !void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d} {d}\n", .{ load("a"), load("b") });
+}
+#}
+#update {
+the other symbol gets both names#}
+#check stdout {
+2 2
+#}

@@ -132,6 +132,8 @@ jobs:
               "$zig" test "${flags[@]}" $mode test/behavior.zig || failed=1
             done
           done
+          # Weak and strong exports with the same name.
+          "$zig" test --zig-lib-dir lib -fno-llvm -target x86_64-windows --test-no-exec test/behavior/extern.zig || failed=1
           exit "$failed"
 
       - name: Run the behavior tests with the self-hosted WebAssembly backend

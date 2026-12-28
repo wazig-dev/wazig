@@ -560,7 +560,9 @@ pub const Step = extern struct {
             pdb_dir: bool,
             h_dir: bool,
             bin_sub_path: bool,
-            _: u21 = 0,
+            /// Whether to install nothing if the compiler did not write a .pdb file.
+            pdb_optional: bool,
+            _: u20 = 0,
         };
     };
 

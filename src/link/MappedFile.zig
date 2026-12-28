@@ -2487,6 +2487,13 @@ fn map(mf: *MappedFile, len: usize, options: struct { populate: bool }) Error!vo
         };
         return error.MappedFileIo;
     };
+    if (mf.memory_map.section == null) {
+        // The file could not be mapped, so the memory is only a copy of it. It would not see changes that
+        // the kernel makes in the file, and overwrite them later.
+        mf.flags.copy_file_range_unsupported = true;
+        mf.flags.fallocate_insert_range_unsupported = true;
+        mf.flags.fallocate_punch_hole_unsupported = true;
+    }
 }
 
 pub fn unmap(mf: *MappedFile) void {

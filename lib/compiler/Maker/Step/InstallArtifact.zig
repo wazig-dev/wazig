@@ -71,7 +71,15 @@ pub fn make(
     }
 
     if (conf_ia.pdb_dir.value) |pdb_dir| {
-        if (conf_comp.generated_pdb.value) |generated_pdb| {
+        if (conf_comp.generated_pdb.value) |generated_pdb| pdb: {
+            if (conf_ia.flags.pdb_optional) {
+                const src_path = maker.generatedPath(generated_pdb);
+                src_path.root_dir.handle.access(io, src_path.sub_path, .{}) catch |err| switch (err) {
+                    error.Canceled => |e| return e,
+                    error.FileNotFound => break :pdb,
+                    else => {},
+                };
+            }
             const p = try maker.installGenerated(arena, generated_pdb, pdb_dir, step_index);
             all_cached = all_cached and p == .fresh;
         }
