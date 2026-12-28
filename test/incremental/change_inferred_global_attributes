@@ -23,7 +23,7 @@ pub fn main() void {
 const p = @import("main.zig").p;
 var x = @as(u32, 5);
 fn r() u32 { return x; }
-pub fn go() void { @constCast(&x).* = if (@typeInfo(@TypeOf(&x)).pointer.attrs.@"const") 5 else 6; p("{d}", .{r()}); }
+pub fn go() void { if (!@typeInfo(@TypeOf(&x)).pointer.attrs.@"const") @constCast(&x).* = 6; p("{d}", .{r()}); }
 #}
 
 #write const_to_var3.zig {
@@ -71,7 +71,7 @@ fn th() void { r().* += 10; }
 const p = @import("main.zig").p;
 const x = @as(u32, 5);
 fn r() u32 { return x; }
-pub fn go() void { @constCast(&x).* = if (@typeInfo(@TypeOf(&x)).pointer.attrs.@"const") 5 else 6; p("{d}", .{r()}); }
+pub fn go() void { if (!@typeInfo(@TypeOf(&x)).pointer.attrs.@"const") @constCast(&x).* = 6; p("{d}", .{r()}); }
 #}
 
 #write const_to_var3.zig {
@@ -120,7 +120,7 @@ change#}
 const p = @import("main.zig").p;
 var x = @as(u32, 5);
 fn r() u32 { return x; }
-pub fn go() void { @constCast(&x).* = if (@typeInfo(@TypeOf(&x)).pointer.attrs.@"const") 5 else 6; p("{d}", .{r()}); }
+pub fn go() void { if (!@typeInfo(@TypeOf(&x)).pointer.attrs.@"const") @constCast(&x).* = 6; p("{d}", .{r()}); }
 #}
 
 #write const_to_var3.zig {

@@ -128,7 +128,11 @@ pub const Object = struct {
     uav_map: std.AutoHashMapUnmanaged(struct {
         val: InternPool.Index,
         @"addrspace": std.lang.AddressSpace,
-    }, Builder.Variable.Index),
+    }, struct {
+        variable: Builder.Variable.Index,
+        /// The last `Zcu.generation` which used this UAV.
+        generation: u32,
+    }),
     /// Same as `uav_map` but for llvm values not originating from the frontend.
     const_map: std.AutoHashMapUnmanaged(Builder.Constant, Builder.Variable.Index),
     /// Maps enum types to their corresponding LLVM functions for implementing the `tag_name` instruction.
@@ -1295,6 +1299,8 @@ pub const Object = struct {
     pub fn updateContainerType(o: *Object, pt: Zcu.PerThread, ty: InternPool.Index, success: bool) link.Error!void {
         _ = o.type_map.remove(ty);
         try o.type_pool.updateContainerType(pt, .{ .llvm = o }, ty, success);
+        // Nothing calls the functions of an enum without a valid layout or without runtime bits.
+        if (!success or !Type.fromInterned(ty).hasRuntimeBits(o.zcu)) return;
         if (o.named_enum_map.get(ty)) |llvm_function| {
             try o.updateIsNamedEnumValueFunction(.fromInterned(ty), llvm_function);
         }
@@ -3871,10 +3877,20 @@ pub const Object = struct {
         const gop = try o.uav_map.getOrPut(gpa, .{ .val = uav_val, .@"addrspace" = @"addrspace" });
         if (gop.found_existing) {
             // Keep the greater of the two alignments.
-            const llvm_variable = gop.value_ptr.*;
+            const llvm_variable = gop.value_ptr.variable;
             const llvm_old_align = llvm_variable.getAlignment(&o.builder);
             const llvm_new_align = llvm_old_align.max(@"align");
             llvm_variable.setAlignment(llvm_new_align, &o.builder);
+            // A type layout may have changed since an earlier update. Everything which uses this UAV
+            // depends on the same layouts, so if one did change then we are certain to get here.
+            const generation = gop.value_ptr.generation;
+            gop.value_ptr.generation = zcu.generation;
+            if (generation != zcu.generation and
+                zcu.layout_changes.affect(zcu.comp.io, ip, uav_val, generation))
+            {
+                errdefer o.uav_map.getPtr(.{ .val = uav_val, .@"addrspace" = @"addrspace" }).?.generation = generation;
+                try llvm_variable.setInitializer(try o.lowerValue(uav_val, .in_memory), &o.builder);
+            }
             return llvm_variable.ptrConst(&o.builder).global.toConst();
         }
         errdefer assert(o.uav_map.remove(.{ .val = uav_val, .@"addrspace" = @"addrspace" }));
@@ -3882,7 +3898,7 @@ pub const Object = struct {
         // Not the index of the value, because that depends on the thread that runs the analysis.
         const llvm_name = try o.builder.strtabStringFmt("__anon_{d}", .{o.uav_map.count() - 1});
         const llvm_variable = try o.builder.addVariable(llvm_name, .void, llvm_addrspace);
-        gop.value_ptr.* = llvm_variable;
+        gop.value_ptr.* = .{ .variable = llvm_variable, .generation = zcu.generation };
         try llvm_variable.setInitializer(try o.lowerValue(uav_val, .in_memory), &o.builder);
         llvm_variable.setMutability(.constant, &o.builder);
         llvm_variable.setAlignment(@"align", &o.builder);

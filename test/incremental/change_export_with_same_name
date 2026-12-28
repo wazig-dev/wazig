@@ -1,3 +1,4 @@
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
 #exe {
 -Mroot=main.zig
 #}

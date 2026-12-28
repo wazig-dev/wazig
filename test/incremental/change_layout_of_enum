@@ -1,0 +1,98 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const E = enum(u8) { a };
+noinline fn name(e: E) []const u8 {
+    return @tagName(e);
+}
+noinline fn fromInt(x: anytype) E {
+    return @fromBackingInt(x);
+}
+pub fn main() void {
+    var e: E = .a;
+    _ = &e;
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{s} {s}\n", .{ name(e), name(fromInt(@backingInt(e))) }) catch {};
+}
+#}
+
+#update
+#check stdout {
+a a
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const E = enum(u0) { a };
+noinline fn name(e: E) []const u8 {
+    return @tagName(e);
+}
+noinline fn fromInt(x: anytype) E {
+    return @fromBackingInt(x);
+}
+pub fn main() void {
+    var e: E = .a;
+    _ = &e;
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{s} {s}\n", .{ name(e), name(fromInt(@backingInt(e))) }) catch {};
+}
+#}
+
+#update {
+The enum has no bits#}
+#check stdout {
+a a
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const E = enum(u8) { a = 300 };
+noinline fn name(e: E) []const u8 {
+    return @tagName(e);
+}
+noinline fn fromInt(x: anytype) E {
+    return @fromBackingInt(x);
+}
+pub fn main() void {
+    var e: E = .a;
+    _ = &e;
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{s} {s}\n", .{ name(e), name(fromInt(@backingInt(e))) }) catch {};
+}
+#}
+
+#update {
+The enum has no valid layout#}
+#check errors {
+main.zig:3:26: error: type 'u8' cannot represent integer value '300'
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const E = enum(u16) { a = 300 };
+noinline fn name(e: E) []const u8 {
+    return @tagName(e);
+}
+noinline fn fromInt(x: anytype) E {
+    return @fromBackingInt(x);
+}
+pub fn main() void {
+    var e: E = .a;
+    _ = &e;
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{s} {s}\n", .{ name(e), name(fromInt(@backingInt(e))) }) catch {};
+}
+#}
+
+#update {
+The enum is valid again#}
+#check stdout {
+a a
+#}

@@ -178,7 +178,8 @@ var g: Q = undefined;
 const q = &g;
 const o: *anyopaque = q;
 fn addr(x: *anyopaque) usize { return @intFromPtr(x); }
-pub fn go() void { p("{}", .{addr(o) == @as(usize, @truncate(0xaaaaaaaaaaaaaaaa)) or addr(o) == @as(usize, @truncate(0xaaaaaaaaaaaaaaa8))}); }
+// Without a size, the address is the alignment with the LLVM backend, and 0xaa bytes with others.
+pub fn go() void { p("{}", .{addr(o) == 1 or addr(o) == @as(usize, @truncate(0xaaaaaaaaaaaaaaaa)) or addr(o) == @as(usize, @truncate(0xaaaaaaaaaaaaaaa8))}); }
 #}
 
 #update
@@ -350,7 +351,8 @@ var g: Q = undefined;
 const q = &g;
 const o: *anyopaque = q;
 fn addr(x: *anyopaque) usize { return @intFromPtr(x); }
-pub fn go() void { p("{}", .{addr(o) == @as(usize, @truncate(0xaaaaaaaaaaaaaaaa)) or addr(o) == @as(usize, @truncate(0xaaaaaaaaaaaaaaa8))}); }
+// Without a size, the address is the alignment with the LLVM backend, and 0xaa bytes with others.
+pub fn go() void { p("{}", .{addr(o) == 1 or addr(o) == @as(usize, @truncate(0xaaaaaaaaaaaaaaaa)) or addr(o) == @as(usize, @truncate(0xaaaaaaaaaaaaaaa8))}); }
 #}
 
 #update {
@@ -523,7 +525,8 @@ var g: Q = undefined;
 const q = &g;
 const o: *anyopaque = q;
 fn addr(x: *anyopaque) usize { return @intFromPtr(x); }
-pub fn go() void { p("{}", .{addr(o) == @as(usize, @truncate(0xaaaaaaaaaaaaaaaa)) or addr(o) == @as(usize, @truncate(0xaaaaaaaaaaaaaaa8))}); }
+// Without a size, the address is the alignment with the LLVM backend, and 0xaa bytes with others.
+pub fn go() void { p("{}", .{addr(o) == 1 or addr(o) == @as(usize, @truncate(0xaaaaaaaaaaaaaaaa)) or addr(o) == @as(usize, @truncate(0xaaaaaaaaaaaaaaa8))}); }
 #}
 
 #update {
