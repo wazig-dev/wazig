@@ -438,17 +438,22 @@ fn addDeclaredFunctionsTest(
         else => &undefined_on_preview3,
     });
 
-    const exe = b.addExecutable(.{
-        .name = b.fmt("declared-functions-{s}", .{name}),
-        .root_module = b.createModule(.{
-            .target = b.resolveTargetQuery(query),
-            .optimize = .debug,
-            .link_libc = true,
-        }),
-    });
-    exe.root_module.addCSourceFile(.{ .file = source });
-    exe.root_module.addIncludePath(files.getDirectory());
-    // Without this, the program is not linked.
-    _ = exe.getEmittedBin();
-    step.dependOn(&exe.step);
+    // wazig's own linker also fails if the type of a function differs from its declaration,
+    // unless it is declared as `void f(void)`.
+    for ([_]bool{ true, false }) |use_lld| {
+        const exe = b.addExecutable(.{
+            .name = b.fmt("declared-functions-{s}-{s}", .{ name, if (use_lld) "lld" else "no-lld" }),
+            .root_module = b.createModule(.{
+                .target = b.resolveTargetQuery(query),
+                .optimize = .debug,
+                .link_libc = true,
+            }),
+            .use_lld = use_lld,
+        });
+        exe.root_module.addCSourceFile(.{ .file = source });
+        exe.root_module.addIncludePath(files.getDirectory());
+        // Without this, the program is not linked.
+        _ = exe.getEmittedBin();
+        step.dependOn(&exe.step);
+    }
 }

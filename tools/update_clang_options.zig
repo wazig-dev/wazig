@@ -138,7 +138,7 @@ const known_options = [_]KnownOpt{
     },
     .{
         .name = "nostdinc++",
-        .ident = "nostdlib_cpp",
+        .ident = "nostdinc_cpp",
     },
     .{
         .name = "nostdlibinc",

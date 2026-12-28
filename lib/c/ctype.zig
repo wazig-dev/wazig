@@ -264,7 +264,8 @@ fn toascii(c: c_int) callconv(.c) c_int {
 const wint_t = c_uint;
 const wchar_t = c_int;
 const wctype_t = c_ulong;
-const wctrans_t = c_int;
+/// `const int *` in C, but never a valid address.
+const wctrans_t = usize;
 
 // Unicode lookup tables from musl libc
 const alpha_table = [_]u8{
