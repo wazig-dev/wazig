@@ -20,6 +20,7 @@ const Zcu = @import("../Zcu.zig");
 const aarch64_c_abi = @import("aarch64/abi.zig");
 const FuncGen = @import("llvm/FuncGen.zig");
 const isByRef = FuncGen.isByRef;
+const isInRegResult = FuncGen.isInRegResult;
 const isSingleElementVector = FuncGen.isSingleElementVector;
 const fnReturnStrat = FuncGen.fnReturnStrat;
 const iterateParamTypes = FuncGen.iterateParamTypes;
@@ -2001,7 +2002,7 @@ pub const Object = struct {
                 defer debug_param_types.deinit(gpa);
 
                 // Return type goes first.
-                if (try fnReturnStrat(o, fn_info.cc, .fromInterned(fn_info.return_type)) == .sret) {
+                if (try fnReturnStrat(o, fn_info.cc, fn_info.is_var_args, .fromInterned(fn_info.return_type)) == .sret) {
                     // Actual return type is void, then first arg is the sret pointer.
                     const ptr_ty = try pt.singleMutPtrType(.fromInterned(fn_info.return_type));
                     debug_param_types.appendAssumeCapacity(try o.getDebugType(pt, .void));
@@ -2624,8 +2625,8 @@ pub const Object = struct {
 
         if (fn_info.return_type == .noreturn_type) try attributes.addFnAttr(.noreturn, &o.builder);
 
-        const ret_strat = try fnReturnStrat(o, fn_info.cc, .fromInterned(fn_info.return_type));
-        var it = iterateParamTypes(o, fn_info.cc, fn_info.param_types, ret_strat);
+        const ret_strat = try fnReturnStrat(o, fn_info.cc, fn_info.is_var_args, .fromInterned(fn_info.return_type));
+        var it = iterateParamTypes(o, fn_info.cc, fn_info.is_var_args, fn_info.param_types, ret_strat);
         if (ret_strat == .sret) {
             try o.addSRetFnAttributes(
                 attributes,
@@ -2637,6 +2638,9 @@ pub const Object = struct {
             .signed => try attributes.addRetAttr(.signext, &o.builder),
             .unsigned => try attributes.addRetAttr(.zeroext, &o.builder),
         };
+        if (isInRegResult(fn_info.cc, .fromInterned(fn_info.return_type), ret_strat, zcu)) {
+            try attributes.addRetAttr(.inreg, &o.builder);
+        }
 
         if (it.errorReturnTraceIndex()) |i| try attributes.addParamAttr(i, .nonnull, &o.builder);
 
@@ -2921,10 +2925,28 @@ pub const Object = struct {
     }
 
     /// The type of a by-value parameter or result. The C ABI can pass a vector with one element in a
-    /// different register than the element.
-    pub fn lowerAbiType(o: *Object, ty: Type, cc: std.lang.CallingConvention) Allocator.Error!Builder.Type {
+    /// different register than the element. Clang uses these types too.
+    pub fn lowerAbiType(
+        o: *Object,
+        ty: Type,
+        cc: std.lang.CallingConvention,
+        use: enum { param, result },
+    ) Allocator.Error!Builder.Type {
+        const zcu = o.zcu;
         const llvm_ty = try o.lowerType(ty, .as_value);
-        if (cc == .auto or !isSingleElementVector(ty, o.zcu)) return llvm_ty;
+        if (cc == .auto or !isSingleElementVector(ty, zcu)) return llvm_ty;
+
+        const size = ty.abiSize(zcu);
+        const elem_ty = ty.childType(zcu);
+        if (elem_ty.toIntern() != .bool_type) switch (cc) {
+            .x86_64_sysv, .x86_64_x32 => {
+                if (size == 16 and !elem_ty.isRuntimeFloat()) return o.builder.vectorType(.normal, 2, .i64);
+            },
+            .aarch64_aapcs, .aarch64_aapcs_darwin, .aarch64_aapcs_win => if (use == .param) {
+                if (size == 16) return o.builder.vectorType(.normal, 4, .i32);
+            },
+            else => {},
+        };
         return o.builder.vectorType(.normal, 1, llvm_ty);
     }
 
@@ -3392,12 +3414,12 @@ pub const Object = struct {
         const zcu = o.zcu;
         const target = zcu.getTarget();
 
-        const ret_strat = try fnReturnStrat(o, fn_info.cc, .fromInterned(fn_info.return_type));
+        const ret_strat = try fnReturnStrat(o, fn_info.cc, fn_info.is_var_args, .fromInterned(fn_info.return_type));
 
         var llvm_params: std.ArrayList(Builder.Type) = .empty;
         defer llvm_params.deinit(o.gpa);
 
-        var it = iterateParamTypes(o, fn_info.cc, fn_info.param_types, ret_strat);
+        var it = iterateParamTypes(o, fn_info.cc, fn_info.is_var_args, fn_info.param_types, ret_strat);
         if (it.sretIndex() != null) try llvm_params.append(o.gpa, .ptr);
         if (it.errorReturnTraceIndex() != null) {
             // First parameter is a pointer to `std.lang.StackTrace`.
@@ -3412,7 +3434,7 @@ pub const Object = struct {
                 try llvm_params.append(o.gpa, if (isByRef(param_ty, zcu))
                     try o.lowerType(param_ty, .memory_access)
                 else
-                    try o.lowerAbiType(param_ty, fn_info.cc));
+                    try o.lowerAbiType(param_ty, fn_info.cc, .param));
             },
             .byref, .byref_mut => {
                 try llvm_params.append(o.gpa, .ptr);
@@ -3435,7 +3457,7 @@ pub const Object = struct {
             },
             .float_array => |count| {
                 const param_ty = Type.fromInterned(fn_info.param_types[it.zig_index - 1]);
-                const float_ty = try o.lowerType(aarch64_c_abi.getFloatArrayType(param_ty, zcu).?, .memory_access);
+                const float_ty = try o.lowerType(codegen.homogeneousFloats(param_ty, zcu).?.ty, .memory_access);
                 try llvm_params.append(o.gpa, try o.builder.arrayType(count, float_ty));
             },
             .i32_array, .i64_array => |arr_len| {
@@ -3449,7 +3471,7 @@ pub const Object = struct {
 
         const llvm_ret_ty: Builder.Type = switch (ret_strat) {
             .void, .sret => .void,
-            .by_val => try o.lowerAbiType(.fromInterned(fn_info.return_type), fn_info.cc),
+            .by_val => try o.lowerAbiType(.fromInterned(fn_info.return_type), fn_info.cc, .result),
             .mem_cast => |llvm_ret_ty| llvm_ret_ty,
         };
         const llvm_fn_kind: Builder.Type.Function.Kind = switch (fn_info.is_var_args) {

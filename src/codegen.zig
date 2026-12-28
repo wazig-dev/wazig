@@ -1091,6 +1091,69 @@ pub fn fieldOffset(ptr_agg_ty: Type, ptr_field_ty: Type, field_index: u32, zcu: 
     };
 }
 
+/// Describes a type that only has floats of the same size, without padding. Some C ABIs pass these in
+/// registers for floats.
+pub const HomogeneousFloats = struct {
+    /// `void` if there are none.
+    ty: Type,
+    count: u64,
+};
+pub fn homogeneousFloats(ty: Type, zcu: *Zcu) ?HomogeneousFloats {
+    var result: HomogeneousFloats = .{ .ty = .void, .count = 0 };
+    switch (ty.zigTypeTag(zcu)) {
+        .float => return .{ .ty = ty, .count = 1 },
+        .array => {
+            const len = ty.arrayLenIncludingSentinel(zcu);
+            if (len == 0) return null; // like clang
+            result = homogeneousFloats(ty.childType(zcu), zcu) orelse return null;
+            result.count *= len;
+        },
+        .@"struct", .@"union" => |tag| {
+            if (ty.containerLayout(zcu) == .@"packed") return null;
+            const fields_len = switch (tag) {
+                .@"struct" => ty.structFieldCount(zcu),
+                .@"union" => zcu.typeToUnion(ty).?.field_types.len,
+                else => unreachable,
+            };
+            for (0..fields_len) |field_index| {
+                const field = homogeneousFloats(ty.fieldType(field_index, zcu), zcu) orelse return null;
+                if (field.count == 0) continue;
+                if (result.count == 0) {
+                    result.ty = field.ty;
+                } else if (result.ty.bitSize(zcu) != field.ty.bitSize(zcu)) return null;
+                result.count = if (tag == .@"struct") result.count + field.count else @max(result.count, field.count);
+            }
+        },
+        else => return if (ty.hasRuntimeBits(zcu)) null else result,
+    }
+    if (ty.abiSize(zcu) != result.ty.abiSize(zcu) * result.count) return null;
+    return result;
+}
+
+/// The scalars in a struct that RISC-V and LoongArch pass on their own, because there are at most two,
+/// and one of them is in a register for floats.
+pub fn floatMembers(buf: *[2]FlattenedItem, ty: Type, zcu: *Zcu, float_register_bits: u16) ?[]FlattenedItem {
+    const target = zcu.getTarget();
+    var items_buf: [5]FlattenedItem = undefined; // with padding before, between and after them
+    const items = flattenType(&items_buf, ty, zcu, .{}) orelse return null;
+    var len: usize = 0;
+    var has_float = false;
+    for (items) |item| {
+        const item_ty = item.type orelse continue;
+        if (len == buf.len) return null;
+        if (item_ty.isRuntimeFloat()) {
+            if (item_ty.floatBits(target) > float_register_bits) return null;
+            has_float = true;
+        } else if (!item_ty.isAbiInt(zcu) and item_ty.toIntern() != .bool_type) {
+            return null;
+        } else if (item_ty.abiSize(zcu) * 8 > target.ptrBitWidth()) return null;
+        buf[len] = item;
+        len += 1;
+    }
+    return if (has_float) buf[0..len] else null;
+}
+
+/// An item without a type is padding.
 pub const FlattenedItem = struct { offset: u64, type: ?Type };
 pub fn flattenType(items_buf: []FlattenedItem, ty: Type, zcu: *Zcu, opts: struct {
     offset: u64 = 0,

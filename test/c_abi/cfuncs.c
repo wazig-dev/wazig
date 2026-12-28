@@ -16854,21 +16854,133 @@ void c_win64_varargs_f64_u64_f64_u64(double a, uint64_t b, double c, uint64_t d)
     assert_or_panic(d == UINT64_C(0x4020000000000000));
 }
 
-struct VariadicStruct {
+struct VariadicByte {
+    uint8_t a;
+};
+struct VariadicBig {
     uint64_t a;
     double b;
     uint64_t c;
 };
-void c_variadic_struct(int count, ...) {
+struct VariadicInts {
+    int32_t a;
+    int32_t b;
+};
+struct VariadicFloats {
+    float a;
+    float b;
+};
+struct VariadicMixed {
+    int32_t a;
+    double b;
+};
+void c_variadic_structs(int count, ...) {
     va_list ap;
     va_start(ap, count);
     for (int i = 0; i < count; i++) {
         assert_or_panic(va_arg(ap, int) == 1);
-        struct VariadicStruct s = va_arg(ap, struct VariadicStruct);
-        assert_or_panic(s.a == 2);
-        assert_or_panic(s.b == 3.0);
-        assert_or_panic(s.c == 4);
-        assert_or_panic(va_arg(ap, double) == 5.0);
+        struct VariadicByte byte = va_arg(ap, struct VariadicByte);
+        assert_or_panic(byte.a == 12);
+        byte = va_arg(ap, struct VariadicByte);
+        assert_or_panic(byte.a == 12);
+        struct VariadicBig big = va_arg(ap, struct VariadicBig);
+        assert_or_panic(big.a == 2);
+        assert_or_panic(big.b == 3.0);
+        assert_or_panic(big.c == 4);
+        struct VariadicInts ints = va_arg(ap, struct VariadicInts);
+        assert_or_panic(ints.a == 5);
+        assert_or_panic(ints.b == -6);
+        struct VariadicFloats floats = va_arg(ap, struct VariadicFloats);
+        assert_or_panic(floats.a == 7.0f);
+        assert_or_panic(floats.b == -8.0f);
+        struct VariadicMixed mixed = va_arg(ap, struct VariadicMixed);
+        assert_or_panic(mixed.a == 9);
+        assert_or_panic(mixed.b == -10.0);
+        assert_or_panic(va_arg(ap, double) == 11.0);
     }
     va_end(ap);
 }
+struct VariadicFloats c_variadic_result(int a, ...) {
+    va_list ap;
+    va_start(ap, a);
+    struct VariadicFloats result = {a, va_arg(ap, int)};
+    va_end(ap);
+    return result;
+}
+struct VariadicMixed c_struct_i32_f64(struct VariadicMixed x) {
+    return (struct VariadicMixed){-x.a, -x.b};
+}
+
+struct PointerAndDouble {
+    void *a;
+    double b;
+};
+struct PointerAndDouble c_struct_pointer_f64(struct PointerAndDouble x) {
+    return (struct PointerAndDouble){(char *)x.a + 1, -x.b};
+}
+
+struct UnionAndFloat {
+    union { float a, b; } a;
+    float b;
+};
+struct UnionAndFloat c_struct_union_f32(struct UnionAndFloat x) {
+    struct UnionAndFloat result;
+    result.a.b = x.b;
+    result.b = x.a.a;
+    return result;
+}
+
+#ifdef __SIZEOF_INT128__
+struct Int128AndInt {
+    __int128 a;
+    int b;
+};
+// The registers for the structs start with an even number on some targets.
+struct Int128AndInt c_struct_i128_i32(int a, struct { __int128 a; } b, int c, struct Int128AndInt d, int e) {
+    assert_or_panic(a == 1);
+    assert_or_panic(b.a == 2);
+    assert_or_panic(c == 3);
+    assert_or_panic(d.a == 4 && d.b == 5);
+    assert_or_panic(e == 6);
+    return (struct Int128AndInt){-d.a, -d.b};
+}
+#endif
+
+struct U16Pair {
+    uint16_t a;
+    uint16_t b;
+};
+struct ThreeBytes {
+    uint8_t a[3];
+};
+void c_structs_without_registers(
+    int a, int b, int c, int d, int e, int f, struct U16Pair g, int h,
+    double i, double j, double k, double l, double m, double n, double o, struct VariadicFloats p,
+    struct VariadicMixed q, struct VariadicInts r, struct ThreeBytes s, int t
+) {
+    assert_or_panic(a == 1 && b == 2 && c == 3 && d == 4 && e == 5 && f == 6);
+    assert_or_panic(g.a == 7 && g.b == 8);
+    assert_or_panic(h == 9);
+    assert_or_panic(i == 10 && j == 11 && k == 12 && l == 13 && m == 14 && n == 15 && o == 16);
+    assert_or_panic(p.a == 17 && p.b == 18);
+    assert_or_panic(q.a == 19 && q.b == 20);
+    assert_or_panic(r.a == 21 && r.b == 22);
+    assert_or_panic(s.a[0] == 23 && s.a[1] == 24 && s.a[2] == 25);
+    assert_or_panic(t == 26);
+}
+
+#define SECOND_VECTOR_1(name, type) \
+    typedef type vector_1_##name __attribute__((vector_size(sizeof(type)))); \
+    vector_1_##name c_second_vector_1_##name(int index, vector_1_##name a, vector_1_##name b) { \
+        assert_or_panic(index == 7); \
+        return b; \
+    }
+SECOND_VECTOR_1(i8, int8_t)
+SECOND_VECTOR_1(i16, int16_t)
+SECOND_VECTOR_1(i32, int32_t)
+SECOND_VECTOR_1(i64, int64_t)
+SECOND_VECTOR_1(float, float)
+SECOND_VECTOR_1(double, double)
+#ifdef __SIZEOF_INT128__
+SECOND_VECTOR_1(i128, __int128)
+#endif

@@ -1,8 +1,8 @@
 const assert = std.debug.assert;
 const std = @import("std");
-const InternPool = @import("../../InternPool.zig");
 const Type = @import("../../Type.zig");
 const Zcu = @import("../../Zcu.zig");
+const codegen = @import("../../codegen.zig");
 
 pub const Class = union(enum) {
     memory,
@@ -12,6 +12,15 @@ pub const Class = union(enum) {
     float_array: u8,
 };
 
+/// Without `float_array`.
+pub fn classifyTypeForIntRegisters(ty: Type, zcu: *Zcu) Class {
+    const class = classifyType(ty, zcu);
+    if (class != .float_array) return class;
+    const size = ty.abiSize(zcu);
+    if (size > 16) return .memory;
+    return if (size > 8) .double_integer else .integer;
+}
+
 /// For `float_array` the second element will be the amount of floats.
 pub fn classifyType(ty: Type, zcu: *Zcu) Class {
     assert(ty.hasRuntimeBits(zcu));
@@ -19,7 +28,9 @@ pub fn classifyType(ty: Type, zcu: *Zcu) Class {
     switch (ty.zigTypeTag(zcu)) {
         .@"struct" => {
             if (ty.containerLayout(zcu) == .@"packed") return .byval;
-            if (countFloats(ty, zcu)) |float| return .{ .float_array = float.count };
+            if (codegen.homogeneousFloats(ty, zcu)) |floats| {
+                if (floats.count <= 4) return .{ .float_array = @intCast(floats.count) };
+            }
 
             const bit_size = ty.abiSize(zcu) * 8;
             if (bit_size > 128) return .memory;
@@ -28,7 +39,9 @@ pub fn classifyType(ty: Type, zcu: *Zcu) Class {
         },
         .@"union" => {
             if (ty.containerLayout(zcu) == .@"packed") return .byval;
-            if (countFloats(ty, zcu)) |float| return .{ .float_array = float.count };
+            if (codegen.homogeneousFloats(ty, zcu)) |floats| {
+                if (floats.count <= 4) return .{ .float_array = @intCast(floats.count) };
+            }
 
             const bit_size = ty.abiSize(zcu) * 8;
             if (bit_size > 128) return .memory;
@@ -71,80 +84,5 @@ pub fn classifyType(ty: Type, zcu: *Zcu) Class {
         .enum_literal,
         .array,
         => unreachable,
-    }
-}
-
-const CountFloatsResult = struct {
-    ty: Type,
-    count: std.math.IntFittingRange(0, max_count),
-
-    const none: CountFloatsResult = .{ .ty = .void, .count = 0 };
-
-    const max_count = 4;
-};
-fn countFloats(ty: Type, zcu: *Zcu) ?CountFloatsResult {
-    const ip = &zcu.intern_pool;
-    if (!ty.hasRuntimeBits(zcu)) return .none;
-    switch (ty.zigTypeTag(zcu)) {
-        .@"union" => {
-            const loaded_union = zcu.typeToUnion(ty).?;
-            var result: CountFloatsResult = .none;
-            for (loaded_union.field_types.get(ip)) |field_ty| {
-                const float = countFloats(Type.fromInterned(field_ty), zcu) orelse return null;
-                if (result.ty.toIntern() == .void_type) {
-                    result.ty = float.ty;
-                } else if (result.ty.bitSize(zcu) != float.ty.bitSize(zcu)) return null;
-                result.count = @max(result.count, float.count);
-            }
-            if (ty.abiSize(zcu) != result.ty.abiSize(zcu) * result.count) return null;
-            return result;
-        },
-        .@"struct" => {
-            var result: CountFloatsResult = .none;
-            var field_it: InternPool.LoadedStructType.RuntimeOrderIterator = if (zcu.typeToStruct(ty)) |loaded_struct|
-                loaded_struct.iterateRuntimeOrder(ip)
-            else
-                .{ .runtime_order = null, .fields_len = ty.structFieldCount(zcu), .next_index = 0 };
-            while (field_it.next()) |field_index| {
-                if (ty.structFieldOffset(field_index, zcu) != result.ty.abiSize(zcu) * result.count) return null;
-                const field_ty = ty.fieldType(field_index, zcu);
-                const float = countFloats(field_ty, zcu) orelse return null;
-                if (result.ty.toIntern() == .void_type) {
-                    result.ty = float.ty;
-                } else if (result.ty.bitSize(zcu) != float.ty.bitSize(zcu)) return null;
-                if (float.count > CountFloatsResult.max_count - result.count) return null;
-                result.count += float.count;
-            }
-            if (ty.abiSize(zcu) != result.ty.abiSize(zcu) * result.count) return null;
-            return result;
-        },
-        .float => return .{ .ty = ty, .count = 1 },
-        else => return null,
-    }
-}
-
-pub fn getFloatArrayType(ty: Type, zcu: *Zcu) ?Type {
-    const ip = &zcu.intern_pool;
-    switch (ty.zigTypeTag(zcu)) {
-        .@"union" => {
-            const loaded_union = zcu.typeToUnion(ty).?;
-            for (loaded_union.field_types.get(ip)) |field_ty| {
-                if (getFloatArrayType(Type.fromInterned(field_ty), zcu)) |some| return some;
-            }
-            return null;
-        },
-        .@"struct" => {
-            var field_it: InternPool.LoadedStructType.RuntimeOrderIterator = if (zcu.typeToStruct(ty)) |loaded_struct|
-                loaded_struct.iterateRuntimeOrder(ip)
-            else
-                .{ .runtime_order = null, .fields_len = ty.structFieldCount(zcu), .next_index = 0 };
-            while (field_it.next()) |field_index| {
-                const field_ty = ty.fieldType(field_index, zcu);
-                if (getFloatArrayType(field_ty, zcu)) |some| return some;
-            }
-            return null;
-        },
-        .float => return ty,
-        else => return null,
     }
 }
