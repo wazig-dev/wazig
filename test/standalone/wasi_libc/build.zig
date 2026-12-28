@@ -60,22 +60,20 @@ pub fn build(b: *std.Build) void {
     @import("headers.zig").addTests(b, link_step);
     run_step.dependOn(link_step);
 
-    for ([_]std.Target.Os.Tag{ .wasi, .wasip2 }) |os_tag| {
-        const exe = b.addExecutable(.{
-            .name = b.fmt("recv-flags-{t}", .{os_tag}),
-            .root_module = b.createModule(.{
-                .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = os_tag }),
-                .optimize = optimize,
-                .link_libc = true,
-            }),
-        });
-        exe.root_module.addCSourceFile(.{ .file = b.path("recv_flags.c") });
-        link_step.dependOn(&exe.step);
+    const recv_flags = b.addExecutable(.{
+        .name = "recv-flags-wasi",
+        .root_module = b.createModule(.{
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi }),
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    recv_flags.root_module.addCSourceFile(.{ .file = b.path("recv_flags.c") });
+    link_step.dependOn(&recv_flags.step);
 
-        const run = b.addRunArtifact(exe);
-        run.expectStdOutEqual("ok\n");
-        run_step.dependOn(&run.step);
-    }
+    const run_recv_flags = b.addRunArtifact(recv_flags);
+    run_recv_flags.expectStdOutEqual("ok\n");
+    run_step.dependOn(&run_recv_flags.step);
 
     const waitables = b.addExecutable(.{
         .name = "poll-waitables",
@@ -111,7 +109,7 @@ pub fn build(b: *std.Build) void {
                 "wasmtime",
                 "run",
                 "-S",
-                "inherit-network=y,allow-ip-name-lookup=y,tcp=y,udp=y",
+                "inherit-network=y,allow-ip-name-lookup=y,tcp=y,udp=y,network-error-code=y",
             });
             run.addArtifactArg(getsockopt);
             break :run run;

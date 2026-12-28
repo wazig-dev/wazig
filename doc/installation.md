@@ -148,7 +148,7 @@ Releases are tested with Wasmtime 52.0.0. These flags turn on Wasmtime features 
 | `wasm32-wasip3` | Experimental | `-S p3=y -W component-model-async=y,component-model-more-async-builtins=y` |
 | `wasm64-wasip3` | Experimental | The same, plus `-W component-model-memory64=y` |
 
-Threads on Preview 3 also need `-fno-single-threaded` when compiling and `-W component-model-threading=y` when running. With `wazig`, add `-fno-llvm` too: LLVM does not support thread-local variables there, so C and C++ code compiled by `wazig` shares its `_Thread_local` variables between threads. Sockets also need `-S inherit-network=y`, and DNS lookups need `-S allow-ip-name-lookup=y`.
+Threads on Preview 3 also need `-fno-single-threaded` when compiling and `-W component-model-threading=y` when running. With `wazig`, add `-fno-llvm` too: LLVM does not support thread-local variables there, so C and C++ code compiled by `wazig` shares its `_Thread_local` variables between threads. Sockets also need `-S inherit-network=y`, and DNS lookups need `-S allow-ip-name-lookup=y`. Preview 2 socket programs also need `-S network-error-code=y`.
 
 WASI's libc has `dup`, `dup2`, `dup3`, `pipe`, and `pipe2`, but does not support them: they fail with `ENOTSUP`.
 
