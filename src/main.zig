@@ -966,6 +966,20 @@ const CliModule = struct {
     };
 };
 
+/// Linkers accept long options with one or two dashes.
+fn isLinkerFlag(arg: []const u8, names: []const []const u8) bool {
+    if (!mem.startsWith(u8, arg, "-")) return false;
+    const name = arg[if (mem.startsWith(u8, arg, "--")) 2 else 1..];
+    for (names) |candidate| if (mem.eql(u8, name, candidate)) return true;
+    return false;
+}
+
+/// `--import-memory=module,name` or `--import-memory=name`
+fn parseMemoryImport(value: []const u8) link.WasmLdOptions.MemoryImport {
+    const module, const name = mem.cutScalar(u8, value, ',') orelse .{ "env", value };
+    return .{ .module = module, .name = name };
+}
+
 fn normalizeClangWasiTarget(
     allocator: Allocator,
     target: []const u8,
@@ -1100,6 +1114,12 @@ fn buildOutputType(
     var linker_import_table: bool = false;
     var linker_export_table: bool = false;
     var linker_growable_table: bool = false;
+    var wasm_ld: link.WasmLdOptions = .{};
+    var wasm_ld_export_if_defined: std.ArrayList([]const u8) = .empty;
+    var wasm_ld_allow_undefined = false;
+    var wasm_ld_warn_unresolved = false;
+    // The first option that is only for `wasm-ld`.
+    var wasm_ld_arg: ?[]const u8 = null;
     var linker_initial_memory: ?u64 = null;
     var linker_max_memory: ?u64 = null;
     var linker_global_base: ?u64 = null;
@@ -2442,6 +2462,29 @@ fn buildOutputType(
                                             fatal("unable to parse --build-id style {q}: {t}", .{ value, err });
                                         };
                                         continue;
+                                    } else if (mem.eql(u8, key, "--library")) {
+                                        try addLibraryInput(
+                                            arena,
+                                            &create_module,
+                                            value,
+                                            must_link,
+                                            needed,
+                                            lib_preferred_mode,
+                                            lib_search_strategy,
+                                            allow_so_scripts,
+                                            &zig_cc_explicitly_link_compiler_rt,
+                                        );
+                                        continue;
+                                    } else if (mem.eql(u8, key, "--import-memory")) {
+                                        create_module.opts.import_memory = true;
+                                        wasm_ld.memory_import = parseMemoryImport(value);
+                                        wasm_ld_arg = wasm_ld_arg orelse key;
+                                        continue;
+                                    } else if (mem.eql(u8, key, "--export-memory")) {
+                                        create_module.opts.export_memory = true;
+                                        wasm_ld.memory_export_name = value;
+                                        wasm_ld_arg = wasm_ld_arg orelse key;
+                                        continue;
                                     } else if (mem.eql(u8, key, "--sort-common")) {
                                         // this ignores --sort=common=<anything>; ignoring plain --sort-common
                                         // is done below.
@@ -2468,17 +2511,10 @@ fn buildOutputType(
                                 mem.eql(u8, linker_arg, "-no-whole-archive"))
                             {
                                 must_link = false;
-                            } else if (mem.eql(u8, linker_arg, "-Bdynamic") or
-                                mem.eql(u8, linker_arg, "-dy") or
-                                mem.eql(u8, linker_arg, "-call_shared"))
-                            {
+                            } else if (isLinkerFlag(linker_arg, &.{ "Bdynamic", "dy", "call_shared" })) {
                                 lib_search_strategy = .no_fallback;
                                 lib_preferred_mode = .dynamic;
-                            } else if (mem.eql(u8, linker_arg, "-Bstatic") or
-                                mem.eql(u8, linker_arg, "-dn") or
-                                mem.eql(u8, linker_arg, "-non_shared") or
-                                mem.eql(u8, linker_arg, "-static"))
-                            {
+                            } else if (isLinkerFlag(linker_arg, &.{ "Bstatic", "dn", "non_shared", "static" })) {
                                 lib_search_strategy = .no_fallback;
                                 lib_preferred_mode = .static;
                             } else if (mem.eql(u8, linker_arg, "-search_paths_first")) {
@@ -2487,7 +2523,7 @@ fn buildOutputType(
                             } else if (mem.eql(u8, linker_arg, "-search_dylibs_first")) {
                                 lib_search_strategy = .mode_first;
                                 lib_preferred_mode = .dynamic;
-                            } else if (mem.eql(u8, linker_arg, "-l")) {
+                            } else if (mem.eql(u8, linker_arg, "-l") or mem.eql(u8, linker_arg, "--library")) {
                                 if (split_it.next()) |name| {
                                     try addLibraryInput(
                                         arena,
@@ -2696,6 +2732,29 @@ fn buildOutputType(
                                         fatal("unable to parse --build-id style {q}: {t}", .{ value, err });
                                     };
                                     continue;
+                                } else if (mem.eql(u8, key, "--library")) {
+                                    try addLibraryInput(
+                                        arena,
+                                        &create_module,
+                                        value,
+                                        must_link,
+                                        needed,
+                                        lib_preferred_mode,
+                                        lib_search_strategy,
+                                        allow_so_scripts,
+                                        &zig_cc_explicitly_link_compiler_rt,
+                                    );
+                                    break :blk;
+                                } else if (mem.eql(u8, key, "--import-memory")) {
+                                    create_module.opts.import_memory = true;
+                                    wasm_ld.memory_import = parseMemoryImport(value);
+                                    wasm_ld_arg = wasm_ld_arg orelse key;
+                                    break :blk;
+                                } else if (mem.eql(u8, key, "--export-memory")) {
+                                    create_module.opts.export_memory = true;
+                                    wasm_ld.memory_export_name = value;
+                                    wasm_ld_arg = wasm_ld_arg orelse key;
+                                    break :blk;
                                 } else if (mem.eql(u8, key, "--sort-common")) {
                                     // this ignores --sort-common=<anything>
                                     continue;
@@ -2721,17 +2780,10 @@ fn buildOutputType(
                             mem.eql(u8, it.only_arg, "-no-whole-archive"))
                         {
                             must_link = false;
-                        } else if (mem.eql(u8, it.only_arg, "-Bdynamic") or
-                            mem.eql(u8, it.only_arg, "-dy") or
-                            mem.eql(u8, it.only_arg, "-call_shared"))
-                        {
+                        } else if (isLinkerFlag(it.only_arg, &.{ "Bdynamic", "dy", "call_shared" })) {
                             lib_search_strategy = .no_fallback;
                             lib_preferred_mode = .dynamic;
-                        } else if (mem.eql(u8, it.only_arg, "-Bstatic") or
-                            mem.eql(u8, it.only_arg, "-dn") or
-                            mem.eql(u8, it.only_arg, "-non_shared") or
-                            mem.eql(u8, it.only_arg, "-static"))
-                        {
+                        } else if (isLinkerFlag(it.only_arg, &.{ "Bstatic", "dn", "non_shared", "static" })) {
                             lib_search_strategy = .no_fallback;
                             lib_preferred_mode = .static;
                         } else if (mem.eql(u8, it.only_arg, "-search_paths_first")) {
@@ -2740,7 +2792,7 @@ fn buildOutputType(
                         } else if (mem.eql(u8, it.only_arg, "-search_dylibs_first")) {
                             lib_search_strategy = .mode_first;
                             lib_preferred_mode = .dynamic;
-                        } else if (mem.eql(u8, it.only_arg, "-l")) {
+                        } else if (mem.eql(u8, it.only_arg, "-l") or mem.eql(u8, it.only_arg, "--library")) {
                             pending_linker_library = true;
                         } else if (mem.cutPrefix(u8, it.only_arg, "-l")) |name| {
                             try addLibraryInput(
@@ -2865,6 +2917,17 @@ fn buildOutputType(
                 }
             }
             if (pending_linker_library) fatal("expected library name after -Xlinker -l", .{});
+            if (mem.startsWith(u8, target_arch_os_abi orelse "", "wasm")) {
+                // For WebAssembly, most libraries are static, and `wasm-ld` finds them after `-Bdynamic`.
+                for (create_module.cli_link_inputs.items) |*input| switch (input.*) {
+                    .name_query => |*name_query| {
+                        const query = &name_query.query;
+                        if (query.preferred_mode == .dynamic and query.search_strategy == .no_fallback)
+                            query.search_strategy = .paths_first;
+                    },
+                    else => {},
+                };
+            }
             // Parse linker args.
             var linker_args_it = ArgsIterator{
                 .args = linker_args.items,
@@ -2994,20 +3057,88 @@ fn buildOutputType(
                     mem.eql(u8, arg, "-no-allow-shlib-undefined"))
                 {
                     linker_allow_shlib_undefined = false;
-                } else if (mem.eql(u8, arg, "-Bsymbolic")) {
+                } else if (isLinkerFlag(arg, &.{"Bsymbolic"})) {
                     linker_bind_global_refs_locally = true;
                 } else if (mem.eql(u8, arg, "--import-memory")) {
                     create_module.opts.import_memory = true;
                 } else if (mem.eql(u8, arg, "--export-memory")) {
                     create_module.opts.export_memory = true;
-                } else if (mem.eql(u8, arg, "--import-symbols") or
-                    // The names that `wasm-ld` has for it.
-                    mem.eql(u8, arg, "--import-undefined") or
-                    mem.eql(u8, arg, "--allow-undefined"))
-                {
+                } else if (mem.eql(u8, arg, "--import-symbols")) {
                     linker_import_symbols = true;
+                } else if (mem.eql(u8, arg, "--allow-undefined")) {
+                    linker_import_symbols = true;
+                    wasm_ld_allow_undefined = true;
+                } else if (mem.eql(u8, arg, "--import-undefined")) {
+                    wasm_ld.import_undefined = true;
                 } else if (mem.eql(u8, arg, "--experimental-pic")) {
-                    // This only turns off a warning of `wasm-ld`.
+                    wasm_ld.experimental_pic = true;
+                } else if (mem.eql(u8, arg, "--stack-first")) {
+                    // The default, except for `--global-base`.
+                    wasm_ld_arg = wasm_ld_arg orelse arg;
+                } else if (mem.eql(u8, arg, "--threads")) {
+                    const next_arg = linker_args_it.nextOrFatal();
+                    const threads = std.fmt.parseUnsigned(u32, next_arg, 10) catch 0;
+                    if (threads == 0) fatal("expected a positive number after --threads, found {q}", .{next_arg});
+                    // It does not change the output.
+                } else if (mem.eql(u8, arg, "--export-all")) {
+                    wasm_ld.export_all = true;
+                    wasm_ld_arg = wasm_ld_arg orelse arg;
+                } else if (mem.eql(u8, arg, "--export-if-defined")) {
+                    try wasm_ld_export_if_defined.append(arena, linker_args_it.nextOrFatal());
+                    wasm_ld_arg = wasm_ld_arg orelse arg;
+                } else if (mem.eql(u8, arg, "--initial-heap")) {
+                    const next_arg = linker_args_it.nextOrFatal();
+                    wasm_ld.initial_heap = std.fmt.parseUnsigned(u64, next_arg, 10) catch |err| {
+                        fatal("unable to parse initial heap size {q}: {t}", .{ next_arg, err });
+                    };
+                    wasm_ld_arg = wasm_ld_arg orelse arg;
+                } else if (mem.eql(u8, arg, "--no-growable-memory")) {
+                    wasm_ld.no_growable_memory = true;
+                    wasm_ld_arg = wasm_ld_arg orelse arg;
+                } else if (mem.eql(u8, arg, "--allow-undefined-file")) {
+                    const path = linker_args_it.nextOrFatal();
+                    const content = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(10 * 1024 * 1024)) catch |err| {
+                        fatal("unable to read {q}: {t}", .{ path, err });
+                    };
+                    var names: std.ArrayList([]const u8) = .empty;
+                    var lines = mem.tokenizeAny(u8, content, "\r\n");
+                    while (lines.next()) |line| {
+                        const name = mem.trim(u8, line, " \t");
+                        if (name.len != 0 and name[0] != '#') try names.append(arena, name);
+                    }
+                    // `wasm-ld` only reads the last one.
+                    wasm_ld.allow_undefined_file = path;
+                    wasm_ld.allow_undefined = names.items;
+                    wasm_ld_arg = wasm_ld_arg orelse arg;
+                } else if (mem.eql(u8, arg, "--unresolved-symbols")) {
+                    const policy = linker_args_it.nextOrFatal();
+                    if (mem.eql(u8, policy, "ignore-all")) {
+                        wasm_ld.unresolved_symbols = .ignore;
+                    } else if (mem.eql(u8, policy, "report-all")) {
+                        wasm_ld.unresolved_symbols = .report;
+                    } else if (mem.eql(u8, policy, "import-dynamic")) {
+                        wasm_ld.unresolved_symbols = .import_dynamic;
+                    } else fatal("expected [ignore-all|report-all|import-dynamic] after --unresolved-symbols, found {q}", .{policy});
+                    wasm_ld_arg = wasm_ld_arg orelse arg;
+                } else if (mem.eql(u8, arg, "--warn-unresolved-symbols")) {
+                    wasm_ld_warn_unresolved = true;
+                    wasm_ld_arg = wasm_ld_arg orelse arg;
+                } else if (mem.eql(u8, arg, "--error-unresolved-symbols")) {
+                    wasm_ld_warn_unresolved = false;
+                    wasm_ld_arg = wasm_ld_arg orelse arg;
+                } else if (mem.eql(u8, arg, "--allow-multiple-definition")) {
+                    wasm_ld.allow_multiple_definition = true;
+                    wasm_ld_arg = wasm_ld_arg orelse arg;
+                } else if (mem.eql(u8, arg, "--no-allow-multiple-definition")) {
+                    wasm_ld.allow_multiple_definition = false;
+                } else if (mem.eql(u8, arg, "--check-features")) {
+                    wasm_ld.check_features = true;
+                    wasm_ld_arg = wasm_ld_arg orelse arg;
+                } else if (mem.eql(u8, arg, "--no-check-features")) {
+                    wasm_ld.check_features = false;
+                    wasm_ld_arg = wasm_ld_arg orelse arg;
+                } else if (mem.eql(u8, arg, "--library-path")) {
+                    try create_module.lib_dir_args.append(arena, linker_args_it.nextOrFatal());
                 } else if (mem.eql(u8, arg, "--import-table")) {
                     linker_import_table = true;
                 } else if (mem.eql(u8, arg, "--export-table")) {
@@ -3073,6 +3204,9 @@ fn buildOutputType(
                         linker_z_defs = true;
                     } else if (mem.eql(u8, z_arg, "undefs")) {
                         linker_z_defs = false;
+                    } else if (mem.eql(u8, z_arg, "muldefs")) {
+                        wasm_ld.allow_multiple_definition = true;
+                        wasm_ld_arg = wasm_ld_arg orelse "-z muldefs";
                     } else if (mem.eql(u8, z_arg, "origin")) {
                         linker_z_origin = true;
                     } else if (mem.eql(u8, z_arg, "nocopyreloc")) {
@@ -3110,7 +3244,7 @@ fn buildOutputType(
                     have_version = true;
                 } else if (mem.eql(u8, arg, "-e") or mem.eql(u8, arg, "--entry")) {
                     entry = .{ .named = linker_args_it.nextOrFatal() };
-                } else if (mem.eql(u8, arg, "-u")) {
+                } else if (mem.eql(u8, arg, "-u") or mem.eql(u8, arg, "--undefined")) {
                     try force_undefined_symbols.put(arena, linker_args_it.nextOrFatal(), {});
                 } else if (mem.eql(u8, arg, "-w")) {
                     // This ignores the -w flag of ld64 and ld64.lld to suppress all linker warnings
@@ -3790,6 +3924,16 @@ fn buildOutputType(
         };
     }
 
+    if (target.ofmt != .wasm) {
+        if (wasm_ld_arg) |arg| fatal("unsupported linker arg: {s}", .{arg});
+    }
+    wasm_ld.export_if_defined = wasm_ld_export_if_defined.items;
+    if (wasm_ld_allow_undefined) {
+        wasm_ld.unresolved_symbols = .ignore;
+    } else if (wasm_ld_warn_unresolved and wasm_ld.unresolved_symbols == .report) {
+        wasm_ld.unresolved_symbols = .warn;
+    }
+
     if (target.ofmt != .coff) {
         if (manifest_file != null) {
             fatal("manifest file is not allowed unless the target object format is coff (Windows/UEFI)", .{});
@@ -4077,6 +4221,7 @@ fn buildOutputType(
         .linker_import_table = linker_import_table,
         .linker_export_table = linker_export_table,
         .linker_growable_table = linker_growable_table,
+        .linker_wasm_ld = wasm_ld,
         .linker_initial_memory = linker_initial_memory,
         .linker_max_memory = linker_max_memory,
         .linker_print_gc_sections = linker_print_gc_sections,

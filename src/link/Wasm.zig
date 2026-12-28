@@ -71,6 +71,11 @@ string_table: String.Table,
 entry_name: OptionalString,
 /// When true, will allow undefined symbols
 import_symbols: bool,
+options: link.WasmLdOptions,
+/// `options.allow_undefined`
+allowed_undefined: std.array_hash_map.Auto(String, void) = .empty,
+/// The names in `missing_exports` that are no error if nothing defines them.
+exports_if_defined: std.array_hash_map.Auto(String, void) = .empty,
 /// Whether warnings are errors.
 fatal_warnings: bool = false,
 /// Set of *global* symbol names to export to the host environment.
@@ -556,9 +561,24 @@ pub fn importsMemory(wasm: *const Wasm) bool {
     return wasm.base.comp.config.import_memory or wasm.pic == .shared_library;
 }
 
-/// Whether all symbols that are not hidden are exported.
-pub fn exportsDynamic(wasm: *const Wasm) bool {
-    return wasm.base.comp.config.rdynamic or wasm.pic == .shared_library;
+/// Which symbols are exported if nothing asks for each of them.
+pub const DefaultExports = enum {
+    none,
+    visible,
+    all,
+
+    pub fn contains(exports: DefaultExports, is_hidden: bool) bool {
+        return switch (exports) {
+            .none => false,
+            .visible => !is_hidden,
+            .all => true,
+        };
+    }
+};
+
+pub fn defaultExports(wasm: *const Wasm) DefaultExports {
+    if (wasm.options.export_all and !wasm.base.isRelocatable()) return .all;
+    return if (wasm.base.comp.config.rdynamic or wasm.pic == .shared_library) .visible else .none;
 }
 
 pub const TagExport = extern struct {
@@ -1210,17 +1230,16 @@ pub const SymbolFlags = packed struct(u32) {
         flags.ref_type = .funcref;
     }
 
-    pub fn isIncluded(flags: SymbolFlags, is_dynamic: bool, is_obj: bool, gc_sections: bool) bool {
+    pub fn isIncluded(flags: SymbolFlags, default_exports: DefaultExports, is_obj: bool, gc_sections: bool) bool {
         return flags.exported or
-            (!flags.undefined and is_dynamic and !flags.visibility_hidden) or
+            (!flags.undefined and default_exports.contains(flags.visibility_hidden)) or
             (is_obj and flags.binding != .local) or
             ((flags.no_strip or !gc_sections) and !flags.undefined);
     }
 
-    pub fn isExported(flags: SymbolFlags, is_dynamic: bool) bool {
+    pub fn isExported(flags: SymbolFlags, default_exports: DefaultExports) bool {
         if (flags.undefined or flags.binding == .local) return false;
-        if (is_dynamic and !flags.visibility_hidden) return true;
-        return flags.exported;
+        return flags.exported or default_exports.contains(flags.visibility_hidden);
     }
 
     /// Returns the name as how it will be output into the final object
@@ -4603,6 +4622,7 @@ pub fn createEmpty(
         .growable_table = options.growable_table,
         .import_symbols = options.import_symbols,
         .fatal_warnings = options.fatal_warnings,
+        .options = options.wasm_ld,
         .export_symbol_names = options.export_symbol_names,
         .global_base = options.global_base,
         .table_base = options.table_base,
@@ -4617,6 +4637,8 @@ pub fn createEmpty(
     errdefer wasm.base.destroy();
 
     if (options.object_host_name) |name| wasm.object_host_name = (try wasm.internString(name)).toOptional();
+    try wasm.allowed_undefined.ensureUnusedCapacity(comp.gpa, wasm.options.allow_undefined.len);
+    for (wasm.options.allow_undefined) |name| wasm.allowed_undefined.putAssumeCapacity(try wasm.internString(name), {});
 
     inline for (@typeInfo(PreloadedStrings).@"struct".field_names) |field_name| {
         @field(wasm.preloaded_strings, field_name) = try wasm.internString(field_name);
@@ -5022,6 +5044,7 @@ fn resolveSymbols(wasm: *Wasm) link.Error!void {
     // These link a member also if there are only weak references.
     for (comp.force_undefined_symbols.keys()) |name| try wasm.linkMemberUnlessDefined(name);
     for (wasm.export_symbol_names) |name| try wasm.linkMemberUnlessDefined(name);
+    for (wasm.options.export_if_defined) |name| try wasm.linkMemberUnlessDefined(name);
     if (!wasm.base.isRelocatable()) {
         for (wasm.optional_exports.items) |name| try wasm.linkMemberUnlessDefined(name.slice(wasm));
         if (wasm.entry_name.unwrap()) |name| {
@@ -5536,6 +5559,8 @@ pub fn deinit(wasm: *Wasm) void {
     wasm.tag_name_offs.deinit(gpa);
 
     wasm.missing_exports.deinit(gpa);
+    wasm.exports_if_defined.deinit(gpa);
+    wasm.allowed_undefined.deinit(gpa);
 }
 
 pub fn updateFunc(
@@ -5934,6 +5959,7 @@ fn resetSymbols(wasm: *Wasm) void {
         "weak_functions",
         "mismatch_functions",
         "missing_exports",
+        "exports_if_defined",
         "function_exports",
         "hidden_function_exports",
         "global_exports",
@@ -5980,11 +6006,42 @@ fn resetSymbols(wasm: *Wasm) void {
     wasm.any_function_type_mismatch = false;
 }
 
+fn markExport(wasm: *Wasm, name: String) Allocator.Error!void {
+    if (wasm.object_function_imports.getPtr(name)) |import| {
+        if (import.resolution != .unresolved) {
+            import.flags.exported = true;
+            if (import.resolution.unpack(wasm) == .object_function) return;
+        }
+    }
+    if (wasm.object_global_imports.getPtr(name)) |import| {
+        import.flags.exported = true;
+        if (import.resolution != .unresolved and import.resolution.unpack(wasm) == .object_global) return;
+    }
+    if (wasm.object_tag_imports.getPtr(name)) |import| {
+        import.flags.exported = true;
+        if (import.resolution != .unresolved) return;
+    }
+    if (wasm.object_table_imports.getPtr(name)) |import| {
+        if (import.resolution != .unresolved) {
+            import.flags.exported = true;
+            return;
+        }
+    }
+    try wasm.missing_exports.put(wasm.base.comp.gpa, name, {});
+}
+
+fn markExportIfDefined(wasm: *Wasm, name: []const u8) Allocator.Error!void {
+    const interned = try wasm.internString(name);
+    if (wasm.missing_exports.contains(interned)) return; // `--export` is stronger.
+    try wasm.exports_if_defined.put(wasm.base.comp.gpa, interned, {});
+    try wasm.markExport(interned);
+}
+
 /// Marks what the output needs, as far as the objects and the options decide it.
 fn markInputs(wasm: *Wasm) link.Error!void {
     const comp = wasm.base.comp;
     const gpa = comp.gpa;
-    const rdynamic = wasm.exportsDynamic();
+    const default_exports = wasm.defaultExports();
     const is_obj = wasm.base.isRelocatable();
     const gc_sections = wasm.base.gc_sections;
 
@@ -6004,31 +6061,15 @@ fn markInputs(wasm: *Wasm) link.Error!void {
         try wasm.global_imports.put(gpa, wasm.preloaded_strings.__table_base, .__table_base);
     }
 
-    for (wasm.export_symbol_names) |exp_name| {
-        const exp_name_interned = try wasm.internString(exp_name);
-        if (wasm.object_function_imports.getPtr(exp_name_interned)) |import| {
-            if (import.resolution != .unresolved) {
-                import.flags.exported = true;
-                if (import.resolution.unpack(wasm) == .object_function) continue;
-            }
-        }
-        if (wasm.object_global_imports.getPtr(exp_name_interned)) |import| {
-            import.flags.exported = true;
-            if (import.resolution != .unresolved and import.resolution.unpack(wasm) == .object_global) {
-                continue;
-            }
-        }
-        if (wasm.object_tag_imports.getPtr(exp_name_interned)) |import| {
-            import.flags.exported = true;
-            if (import.resolution != .unresolved) continue;
-        }
-        if (wasm.object_table_imports.getPtr(exp_name_interned)) |import| {
-            if (import.resolution != .unresolved) {
-                import.flags.exported = true;
-                continue;
-            }
-        }
-        try wasm.missing_exports.put(gpa, exp_name_interned, {});
+    for (wasm.export_symbol_names) |name| try wasm.markExport(try wasm.internString(name));
+    if (!is_obj) {
+        for (wasm.options.export_if_defined) |name| try wasm.markExportIfDefined(name);
+        // As `wasm-ld`, export what the linker defines.
+        if (default_exports == .all) for ([_][]const u8{
+            "__stack_pointer", "__wasm_call_ctors", "__dso_handle",  "__data_end",
+            "__stack_low",     "__stack_high",      "__global_base", "__heap_base",
+            "__heap_end",      "__memory_base",     "__table_base",  "__wasm_first_page_end",
+        }) |name| try wasm.markExportIfDefined(name);
     }
 
     if (wasm.entry_name.unwrap()) |entry_name| {
@@ -6093,7 +6134,7 @@ fn markInputs(wasm: *Wasm) link.Error!void {
     // These loops do both recursive marking of alive symbols well as checking for undefined symbols.
     // At the end, output functions and globals will be populated.
     for (wasm.object_function_imports.keys(), wasm.object_function_imports.values(), 0..) |name, *import, i| {
-        if (import.flags.isIncluded(rdynamic, is_obj, gc_sections)) {
+        if (import.flags.isIncluded(default_exports, is_obj, gc_sections)) {
             try markFunctionImport(wasm, name, import, @fromBackingInt(@intCast(i)));
         }
     }
@@ -6102,27 +6143,27 @@ fn markInputs(wasm: *Wasm) link.Error!void {
         try markFunction(wasm, exp.function_index, false);
     }
     for (wasm.object_global_imports.keys(), wasm.object_global_imports.values(), 0..) |name, *import, i| {
-        if (import.flags.isIncluded(rdynamic, is_obj, gc_sections)) {
+        if (import.flags.isIncluded(default_exports, is_obj, gc_sections)) {
             try markGlobalImport(wasm, name, import, @fromBackingInt(@intCast(i)));
         }
     }
 
     for (wasm.object_tag_imports.keys(), wasm.object_tag_imports.values(), 0..) |name, *import, i| {
-        if (import.flags.isIncluded(rdynamic, is_obj, gc_sections)) {
+        if (import.flags.isIncluded(default_exports, is_obj, gc_sections)) {
             try markTagImport(wasm, name, import, @fromBackingInt(@intCast(i)));
         }
     }
 
     for (wasm.object_table_imports.keys(), wasm.object_table_imports.values(), 0..) |name, *import, i| {
-        if (import.flags.isIncluded(rdynamic, is_obj, gc_sections)) {
+        if (import.flags.isIncluded(default_exports, is_obj, gc_sections)) {
             try markTableImport(wasm, name, import, @fromBackingInt(@intCast(i)));
         }
     }
 
     for (wasm.object_data_imports.keys(), wasm.object_data_imports.values(), 0..) |name, *import, i| {
-        if (import.flags.isIncluded(rdynamic, is_obj, gc_sections)) {
+        if (import.flags.isIncluded(default_exports, is_obj, gc_sections)) {
             try markDataImport(wasm, name, import, @fromBackingInt(@intCast(i)));
-            if (!is_obj and import.resolution != .unresolved and import.flags.isExported(rdynamic)) {
+            if (!is_obj and import.resolution != .unresolved and import.flags.isExported(default_exports)) {
                 const got: GotGlobal = .{ .data_export = name };
                 try markGotGlobal(wasm, got);
                 try wasm.appendGlobalExportUnique(gpa, .{
@@ -6334,7 +6375,7 @@ pub fn markFunctionImport(
     } else switch (import.resolution.unpack(wasm)) {
         .object_function => |object_function| {
             try markFunction(wasm, object_function, false);
-            if (!is_obj and import.flags.isExported(wasm.exportsDynamic())) {
+            if (!is_obj and import.flags.isExported(wasm.defaultExports())) {
                 const function_index = FunctionIndex.fromResolution(wasm, import.resolution).?;
                 try wasm.function_exports.put(gpa, name, function_index);
             }
@@ -6360,14 +6401,14 @@ fn markFunction(wasm: *Wasm, i: ObjectFunctionIndex, override_export: bool) link
     const gop = try wasm.functions.getOrPut(gpa, .fromObjectFunction(wasm, i));
     if (gop.found_existing) return;
 
-    const rdynamic = wasm.exportsDynamic();
+    const default_exports = wasm.defaultExports();
     const is_obj = wasm.base.isRelocatable();
     const function = i.ptr(wasm);
     try markObject(wasm, function.object_index);
 
-    if (!is_obj and (override_export or (function.flags.isExported(rdynamic) and wasm.isPrevailing(i)))) {
+    if (!is_obj and (override_export or (function.flags.isExported(default_exports) and wasm.isPrevailing(i)))) {
         const symbol_name = function.name.unwrap().?;
-        if (!override_export and function.flags.visibility_hidden) {
+        if (!override_export and !default_exports.contains(function.flags.visibility_hidden) and function.flags.visibility_hidden) {
             try wasm.hidden_function_exports.put(gpa, symbol_name, @fromBackingInt(@intCast(gop.index)));
         } else {
             try wasm.function_exports.put(gpa, symbol_name, @fromBackingInt(@intCast(gop.index)));
@@ -6479,10 +6520,10 @@ fn markGlobal(wasm: *Wasm, i: ObjectGlobalIndex, override_export: bool) link.Err
     const gpa = comp.gpa;
     const gop = try wasm.globals.getOrPut(gpa, .fromObjectGlobal(wasm, i));
 
-    const rdynamic = wasm.exportsDynamic();
+    const default_exports = wasm.defaultExports();
     const is_obj = wasm.base.isRelocatable();
     const global = i.ptr(wasm);
-    if (!is_obj and (override_export or global.flags.isExported(rdynamic))) try wasm.appendGlobalExportUnique(gpa, .{
+    if (!is_obj and (override_export or global.flags.isExported(default_exports))) try wasm.appendGlobalExportUnique(gpa, .{
         .name = global.name.unwrap().?,
         .resolution = .fromObjectGlobal(wasm, i),
     });
@@ -6516,7 +6557,7 @@ fn markTag(wasm: *Wasm, index: ObjectTagIndex, override_export: bool) link.Error
     const gpa = comp.gpa;
     const tag = index.ptr(wasm);
     const should_export = !wasm.base.isRelocatable() and
-        (override_export or tag.flags.isExported(wasm.exportsDynamic()));
+        (override_export or tag.flags.isExported(wasm.defaultExports()));
     const gop = try wasm.tags.getOrPut(gpa, .fromObjectTag(index));
     if (should_export) {
         const name = tag.name.unwrap().?;
@@ -8009,6 +8050,7 @@ test "exportSyntheticObjectGlobals and appendGlobalExportUnique export __stack_p
         .import_table = false,
         .export_table = false,
         .growable_table = false,
+        .options = .{},
         .table_base = null,
         .name = "test.wasm",
         .object_host_name = .none,

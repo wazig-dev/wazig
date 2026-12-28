@@ -444,6 +444,56 @@ pub const Diags = struct {
     }
 };
 
+/// Options of `wasm-ld` that only `zig cc` has.
+pub const WasmLdOptions = struct {
+    /// Export all symbols, also hidden ones.
+    export_all: bool = false,
+    /// To export if an object or a member of a static library defines them.
+    export_if_defined: []const []const u8 = &.{},
+    memory_import: ?MemoryImport = null,
+    memory_export_name: []const u8 = "memory",
+    initial_heap: ?u64 = null,
+    no_growable_memory: bool = false,
+    /// Whether the host may define any function.
+    import_undefined: bool = false,
+    /// Symbols that the host may define.
+    allow_undefined: []const []const u8 = &.{},
+    /// The file that `allow_undefined` comes from.
+    allow_undefined_file: ?[]const u8 = null,
+    unresolved_symbols: UnresolvedSymbols = .report,
+    allow_multiple_definition: bool = false,
+    /// Turns off the warnings of `wasm-ld` for `-shared` and `-fPIE`.
+    experimental_pic: bool = false,
+    check_features: bool = true,
+
+    pub const MemoryImport = struct {
+        module: []const u8,
+        name: []const u8,
+    };
+
+    pub const UnresolvedSymbols = enum { report, warn, ignore, import_dynamic };
+
+    pub fn importsUndefinedFunctions(options: *const WasmLdOptions) bool {
+        return options.import_undefined or options.unresolved_symbols == .import_dynamic;
+    }
+
+    pub fn addToHash(options: *const WasmLdOptions, hash: *std.Build.Cache.HashHelper) void {
+        hash.add(options.export_all);
+        hash.addListOfBytes(options.export_if_defined);
+        hash.addOptionalBytes(if (options.memory_import) |import| import.module else null);
+        hash.addOptionalBytes(if (options.memory_import) |import| import.name else null);
+        hash.addBytes(options.memory_export_name);
+        hash.addOptional(options.initial_heap);
+        hash.add(options.no_growable_memory);
+        hash.add(options.import_undefined);
+        hash.addListOfBytes(options.allow_undefined);
+        hash.add(options.unresolved_symbols);
+        hash.add(options.allow_multiple_definition);
+        hash.add(options.experimental_pic);
+        hash.add(options.check_features);
+    }
+};
+
 pub const File = struct {
     tag: Tag,
 
@@ -493,6 +543,7 @@ pub const File = struct {
         import_table: bool,
         export_table: bool,
         growable_table: bool,
+        wasm_ld: WasmLdOptions,
         initial_memory: ?u64,
         max_memory: ?u64,
         object_host_name: ?[]const u8,

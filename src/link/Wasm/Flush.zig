@@ -334,7 +334,10 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         else => unreachable,
     };
     const is_obj = wasm.base.isRelocatable();
-    const allow_undefined = is_obj or wasm.import_symbols;
+    const allow_undefined = is_obj or wasm.import_symbols or
+        (wasm.pic != .none and wasm.options.unresolved_symbols == .import_dynamic);
+    const import_functions = allow_undefined or wasm.options.importsUndefinedFunctions();
+    const has_tls = comp.config.shared_memory or wasm.hasCooperativeTls();
     const zcu_references = if (comp.zcu) |zcu| try zcu.resolveReferences() else null;
 
     if (wasm.table_base) |table_base| {
@@ -397,7 +400,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 const function_index = Wasm.FunctionIndex.fromIpNav(wasm, nav_export.nav_index).?;
                 const explicit = f.missing_exports.swapRemove(nav_export.name);
                 const opts = export_index.ptr(zcu).opts;
-                const is_hidden = !explicit and switch (opts.visibility) {
+                const is_hidden = !explicit and wasm.defaultExports() != .all and switch (opts.visibility) {
                     .hidden => true,
                     .default, .protected => false,
                 };
@@ -449,7 +452,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                     },
                 });
                 _ = f.data_imports.swapRemove(nav_export.name);
-                const is_dynamic = wasm.exportsDynamic() and opts.visibility == .default;
+                const is_dynamic = wasm.defaultExports().contains(opts.visibility != .default);
                 if ((explicit or is_dynamic) and !is_obj) {
                     const global_resolution: Wasm.GlobalImport.Resolution = .fromIpNav(
                         wasm,
@@ -486,7 +489,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 },
             });
             _ = f.data_imports.swapRemove(uav_export.name);
-            const is_dynamic = wasm.exportsDynamic() and opts.visibility == .default;
+            const is_dynamic = wasm.defaultExports().contains(opts.visibility != .default);
             if ((explicit or is_dynamic) and !is_obj) {
                 const global_resolution: Wasm.GlobalImport.Resolution = .fromIpIndex(
                     wasm,
@@ -724,6 +727,18 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     try f.checkIntrinsicTypes(wasm);
 
     if (!is_obj) {
+        if (!import_functions and wasm.pic == .none and wasm.options.unresolved_symbols != .report) {
+            // Calls of these functions trap, and their address is null, as if they were weak. In a
+            // position-independent module, the dynamic linker can still define them.
+            for (wasm.object_function_imports.keys(), wasm.object_function_imports.values()) |name, *import| {
+                if (!import.flags.alive or import.flags.binding == .weak or import.resolution != .unresolved) continue;
+                const id = f.function_imports.get(name) orelse continue; // Zig code defines it.
+                if (id.undefinedAllowed(wasm) or wasm.allowed_undefined.contains(name)) continue;
+                reportUndefined(wasm, import.source_location, "function", name);
+                import.flags.binding = .weak;
+                _ = f.function_imports.swapRemove(name);
+            }
+        }
         for (wasm.object_function_imports.keys(), wasm.object_function_imports.values(), 0..) |name, *import, i| {
             if (!import.flags.alive or import.flags.binding != .weak) continue;
             if (wasm.isDynamicSymbol(.{ .function_import = name })) continue;
@@ -821,12 +836,12 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 try wasm.function_exports.put(gpa, exp_name, Wasm.FunctionIndex.fromResolution(wasm, .__wasm_init_memory).?);
                 f.missing_exports.swapRemoveAt(exp_i);
                 continue;
-            } else if (exp_name == wasm.preloaded_strings.__wasm_apply_global_tls_relocs) {
+            } else if (has_tls and exp_name == wasm.preloaded_strings.__wasm_apply_global_tls_relocs) {
                 try wasm.addFunction(.__wasm_apply_global_tls_relocs, &.{}, &.{});
                 try wasm.function_exports.put(gpa, exp_name, Wasm.FunctionIndex.fromResolution(wasm, .__wasm_apply_global_tls_relocs).?);
                 f.missing_exports.swapRemoveAt(exp_i);
                 continue;
-            } else if (exp_name == wasm.preloaded_strings.__wasm_init_tls) {
+            } else if (has_tls and exp_name == wasm.preloaded_strings.__wasm_init_tls) {
                 try wasm.addFunction(.__wasm_init_tls, &.{if (is64) .i64 else .i32}, &.{});
                 try wasm.function_exports.put(gpa, exp_name, Wasm.FunctionIndex.fromResolution(wasm, .__wasm_init_tls).?);
                 f.missing_exports.swapRemoveAt(exp_i);
@@ -838,6 +853,17 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     }
 
     for (f.missing_exports.keys()) |exp_name| {
+        if (wasm.exports_if_defined.contains(exp_name)) continue;
+        // As in `wasm-ld`, the options for undefined symbols decide.
+        if (is_obj) continue;
+        switch (wasm.options.unresolved_symbols) {
+            .report => {},
+            .warn => if (!wasm.fatal_warnings) {
+                std.log.warn("manually specified export name '{s}' undefined", .{exp_name.slice(wasm)});
+                continue;
+            },
+            .ignore, .import_dynamic => continue,
+        }
         diags.addError("manually specified export name '{s}' undefined", .{exp_name.slice(wasm)});
     }
 
@@ -882,12 +908,12 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
 
     try f.redirectMismatchedCalls(wasm);
 
-    if (!allow_undefined) {
+    if (!import_functions) {
         for (f.function_imports.keys(), f.function_imports.values()) |name, function_import_id| {
             if (function_import_id.undefinedAllowed(wasm) or wasm.sharedFunction(name) != null) continue;
             if (wasm.isDynamicSymbol(.{ .function_import = name }) and function_import_id.flags(wasm).binding == .weak) continue;
             const src_loc = function_import_id.sourceLocation(wasm);
-            src_loc.addUndefinedError(wasm, "function", name);
+            reportUndefined(wasm, src_loc, "function", name);
         }
         for (f.got_imports.keys()) |got| switch (got) {
             .function_import => |name| {
@@ -897,28 +923,30 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 if (id.undefinedAllowed(wasm) or id.flags(wasm).binding == .weak) continue;
                 if (f.function_imports.contains(name)) continue; // Already reported.
                 if (Wasm.FunctionIndex.fromSymbolName(wasm, name) != null or wasm.sharedFunction(name) != null) continue;
-                id.sourceLocation(wasm).addUndefinedError(wasm, "function", name);
+                reportUndefined(wasm, id.sourceLocation(wasm), "function", name);
             },
             else => {},
         };
+    }
+    if (!allow_undefined) {
         for (f.global_imports.keys(), f.global_imports.values()) |name, global_import_id| {
             if (wasm.pic != .none and Wasm.GlobalImportId.fromDynamicLinker(wasm, name) != null) continue;
             const src_loc = global_import_id.sourceLocation(wasm);
-            src_loc.addUndefinedError(wasm, "global", name);
+            reportUndefined(wasm, src_loc, "global", name);
         }
         for (f.tag_imports.keys(), f.tag_imports.values()) |name, tag_import_id| {
             const src_loc = tag_import_id.value(wasm).source_location;
-            src_loc.addUndefinedError(wasm, "tag", name);
+            reportUndefined(wasm, src_loc, "tag", name);
         }
         for (wasm.table_imports.keys(), wasm.table_imports.values()) |name, table_import_id| {
             if (wasm.import_table and name == wasm.preloaded_strings.__indirect_function_table) continue;
             const src_loc = table_import_id.value(wasm).source_location;
-            src_loc.addUndefinedError(wasm, "table", name);
+            reportUndefined(wasm, src_loc, "table", name);
         }
         for (f.data_imports.keys(), f.data_imports.values()) |name, data_import_id| {
             if (wasm.definesSharedData(name)) continue;
             const src_loc = data_import_id.sourceLocation(wasm);
-            src_loc.addUndefinedError(wasm, "data", name);
+            reportUndefined(wasm, src_loc, "data", name);
         }
     }
 
@@ -1349,7 +1377,6 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         }
     }
 
-    const has_tls = shared_memory or wasm.hasCooperativeTls();
     if (has_tls and virtual_addrs.tls_base == null) {
         virtual_addrs.tls_base = 0;
         virtual_addrs.tls_size = 0;
@@ -1405,6 +1432,16 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     }
     virtual_addrs.heap_base = memory_ptr;
 
+    if (wasm.options.initial_heap) |initial_heap| {
+        if (!mem.isAlignedGeneric(u64, initial_heap, page_size)) {
+            diags.addError("initial heap value {d} is not {d}-byte aligned", .{ initial_heap, page_size });
+        } else if (initial_heap > max_memory_size -| memory_ptr) {
+            diags.addError("initial heap value {d} exceeds maximum {d}", .{ initial_heap, max_memory_size -| memory_ptr });
+        }
+        if (diags.hasErrors()) return error.AlreadyReported;
+        memory_ptr += initial_heap;
+    }
+
     if (wasm.initial_memory) |initial_memory| {
         if (!mem.isAlignedGeneric(u64, initial_memory, page_size)) {
             diags.addError("initial memory value {d} is not {d}-byte aligned", .{ initial_memory, page_size });
@@ -1428,7 +1465,11 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     wasm.memories.limits.flags.is_64 = is64;
     log.debug("total memory pages: {d}", .{wasm.memories.limits.min});
 
-    if (wasm.max_memory) |max_memory| {
+    if (wasm.options.no_growable_memory and wasm.max_memory != null) {
+        return diags.fail("--max-memory and --no-growable-memory cannot be used together", .{});
+    }
+    const fixed_size = if (wasm.options.no_growable_memory) memory_ptr else null;
+    if (wasm.max_memory orelse fixed_size) |max_memory| {
         if (!mem.isAlignedGeneric(u64, max_memory, page_size)) {
             diags.addError("maximum memory value {d} is not {d}-byte aligned", .{ max_memory, page_size });
         }
@@ -1584,10 +1625,20 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         total_imports += wasm.table_imports.entries.len;
 
         if (import_memory) {
-            const name = if (is_obj) wasm.preloaded_strings.__linear_memory else wasm.preloaded_strings.memory;
+            const name = if (is_obj)
+                wasm.preloaded_strings.__linear_memory
+            else if (wasm.options.memory_import) |import|
+                try wasm.internString(import.name)
+            else
+                wasm.preloaded_strings.memory;
+            const module_name = if (is_obj)
+                wasm.preloaded_strings.env
+            else if (wasm.options.memory_import) |import|
+                try wasm.internString(import.module)
+            else
+                wasm.object_host_name.unwrap() orelse wasm.preloaded_strings.env;
             try emitMemoryImport(wasm, binary_bytes, name, &.{
-                // TODO the import_memory option needs to specify from which module
-                .module_name = wasm.object_host_name.unwrap() orelse wasm.preloaded_strings.env,
+                .module_name = module_name,
                 .limits_min = wasm.memories.limits.min,
                 .limits_max = wasm.memories.limits.max,
                 .limits_has_max = wasm.memories.limits.flags.has_max,
@@ -1870,7 +1921,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         }
 
         if (export_memory) {
-            const name = "memory";
+            const name = wasm.options.memory_export_name;
             try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(name.len)));
             try binary_bytes.appendSlice(gpa, name);
             try binary_bytes.append(gpa, @backingInt(std.wasm.ExternalKind.memory));
@@ -2791,6 +2842,12 @@ fn emitNameSection(
     const comp = wasm.base.comp;
     const gpa = comp.gpa;
 
+    var export_names: std.AutoHashMapUnmanaged(Wasm.FunctionIndex, String) = .empty;
+    defer export_names.deinit(gpa);
+    for (wasm.function_exports.keys(), wasm.function_exports.values()) |name, function_index| {
+        _ = try export_names.getOrPutValue(gpa, function_index, name);
+    }
+
     const header_offset = try reserveCustomSectionHeader(gpa, binary_bytes);
     defer writeCustomSectionHeader(binary_bytes, header_offset);
 
@@ -2828,11 +2885,11 @@ fn emitNameSection(
             f.function_imports.entries.len + f.intrinsic_function_imports.entries.len..,
         ) |resolution, def_index, function_index| {
             const func_idx: Wasm.FunctionIndex = @fromBackingInt(@intCast(def_index));
-            const name = exportedFunctionName(wasm, func_idx) orelse resolution.name(wasm).?;
+            const name = if (export_names.get(func_idx)) |export_name| export_name.slice(wasm) else resolution.name(wasm).?;
             try appendFunctionName(gpa, binary_bytes, function_index, name, "");
         }
         for (f.command_exports.keys(), total_functions - f.command_exports.entries.len..) |func_idx, function_index| {
-            const name = exportedFunctionName(wasm, func_idx) orelse func_idx.ptr(wasm).name(wasm).?;
+            const name = if (export_names.get(func_idx)) |export_name| export_name.slice(wasm) else func_idx.ptr(wasm).name(wasm).?;
             try appendFunctionName(gpa, binary_bytes, function_index, name, ".command_export");
         }
     }
@@ -2920,13 +2977,6 @@ fn appendFunctionName(
     try binary_bytes.appendSlice(gpa, suffix);
 }
 
-fn exportedFunctionName(wasm: *const Wasm, func_idx: Wasm.FunctionIndex) ?[]const u8 {
-    for (wasm.function_exports.keys(), wasm.function_exports.values()) |exp_name, exp_func_idx| {
-        if (exp_func_idx == func_idx) return exp_name.slice(wasm);
-    }
-    return null;
-}
-
 /// Each thread has its own thread-local data, so with threads, an access to other data as
 /// thread-local would use a wrong address.
 fn checkTlsAccesses(f: *const Flush, wasm: *Wasm, allow_undefined: bool) !void {
@@ -2975,9 +3025,12 @@ fn checkTlsAccess(
 ) !void {
     const resolution = wasm.dataResolutionByName(name) orelse
         Wasm.ObjectDataImport.Resolution.fromSyntheticName(wasm, name) orelse {
-        // Without `allow_undefined`, a strong one is reported with other undefined data, unless a
-        // shared library defines it. But it is not in the thread-local data of this module then.
-        if (allow_undefined or !f.data_imports.contains(name) or wasm.definesSharedData(name)) {
+        // A strong one is an error like other undefined data, unless an option allows it or a shared
+        // library defines it. But it is not in the thread-local data of this module then.
+        const is_reported = !allow_undefined and wasm.options.unresolved_symbols != .ignore and
+            wasm.options.unresolved_symbols != .warn and !wasm.allowed_undefined.contains(name) and
+            f.data_imports.contains(name) and !wasm.definesSharedData(name);
+        if (!is_reported) {
             access.addError(wasm, "undefined thread-local data: {f}", .{name.fmtSymbol(wasm)});
         }
         return;
@@ -3083,7 +3136,21 @@ fn mergeFunctionExports(
 fn exportsTable(wasm: *const Wasm) bool {
     const has_table = wasm.tables.contains(.__indirect_function_table) or
         wasm.table_imports.contains(wasm.preloaded_strings.__indirect_function_table);
-    return has_table and (wasm.export_table or wasm.shouldExportTable());
+    return has_table and
+        (wasm.export_table or wasm.shouldExportTable() or (wasm.defaultExports() == .all and !wasm.import_table));
+}
+
+/// An error, a warning, or nothing, as the options say.
+fn reportUndefined(wasm: *Wasm, location: Wasm.SourceLocation, comptime kind: []const u8, name: String) void {
+    if (wasm.allowed_undefined.contains(name)) return;
+    switch (wasm.options.unresolved_symbols) {
+        .ignore => {},
+        .warn => if (wasm.fatal_warnings)
+            location.addUndefinedError(wasm, kind, name)
+        else
+            std.log.warn("{f}: undefined " ++ kind ++ ": {f}", .{ location.fmt(wasm), name.fmtSymbol(wasm) }),
+        .report, .import_dynamic => location.addUndefinedError(wasm, kind, name),
+    }
 }
 
 /// Whether this exports a variable, and only `-rdynamic` asks for it.
@@ -3108,9 +3175,10 @@ fn checkExportNames(
     var users: std.AutoHashMapUnmanaged(String, []const u8) = .empty;
     defer users.deinit(gpa);
 
-    if (comp.config.export_memory) try users.put(gpa, wasm.preloaded_strings.memory, "the memory");
+    if (comp.config.export_memory)
+        try users.put(gpa, try wasm.internString(wasm.options.memory_export_name), "the memory");
     if (exportsTable(wasm))
-        try users.put(gpa, wasm.preloaded_strings.__indirect_function_table, "the function table");
+        try addExportName(wasm, &users, wasm.preloaded_strings.__indirect_function_table, "the function table");
     for (function_exports.keys()) |name| try addExportName(wasm, &users, name, "a function");
     var i: usize = 0;
     while (i < wasm.global_exports.items.len) {

@@ -51,6 +51,9 @@
         .wasm_link_order = .{
             .path = "wasm_link_order",
         },
+        .wasm_ld_options = .{
+            .path = "wasm_ld_options",
+        },
         .wasm_linker_tags = .{
             .path = "wasm_linker_tags",
         },

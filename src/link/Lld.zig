@@ -192,6 +192,7 @@ const Wasm = struct {
     /// When true, will allow undefined symbols
     import_symbols: bool,
     fatal_warnings: bool,
+    options: link.WasmLdOptions,
     wit_path: ?[]const u8,
     wit_world: ?[]const u8,
     component_types: []const []const u8,
@@ -228,6 +229,7 @@ const Wasm = struct {
             .export_symbol_names = options.export_symbol_names,
             .import_symbols = options.import_symbols,
             .fatal_warnings = options.fatal_warnings,
+            .options = options.wasm_ld,
             .wit_path = options.wit_path,
             .wit_world = options.wit_world,
             .component_types = options.component_types,
@@ -1920,6 +1922,8 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
         try addCommonArgs(&argv, false);
         try argv.appendSlice(&.{ "--error-limit=0", "--relocatable" });
         if (wasm.fatal_warnings) try argv.append("--fatal-warnings");
+        if (wasm.options.allow_multiple_definition) try argv.append("--allow-multiple-definition");
+        if (!wasm.options.check_features) try argv.append("--no-check-features");
         try appendWasmLtoArgs(comp, arena, &argv);
         if (comp.config.debug_format == .strip) try argv.append("--strip-debug");
         if (target.cpu.arch == .wasm64) try argv.append("-mwasm64");
@@ -2002,12 +2006,35 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
         try appendWasmLtoArgs(comp, arena, &argv);
 
         if (import_memory) {
-            try argv.append("--import-memory");
+            try argv.append(if (wasm.options.memory_import) |import|
+                try arena.print("--import-memory={s},{s}", .{ import.module, import.name })
+            else
+                "--import-memory");
         }
 
         if (export_memory) {
-            try argv.append("--export-memory");
+            try argv.append(try arena.print("--export-memory={s}", .{wasm.options.memory_export_name}));
         }
+
+        if (wasm.options.export_all) try argv.append("--export-all");
+        for (wasm.options.export_if_defined) |name| {
+            try argv.append(try arena.print("--export-if-defined={s}", .{name}));
+        }
+        if (wasm.options.initial_heap) |size| try argv.append(try arena.print("--initial-heap={d}", .{size}));
+        if (wasm.options.no_growable_memory) try argv.append("--no-growable-memory");
+        if (wasm.options.experimental_pic) try argv.append("--experimental-pic");
+        if (wasm.options.import_undefined) try argv.append("--import-undefined");
+        if (wasm.options.allow_undefined_file) |path| {
+            try argv.append(try arena.print("--allow-undefined-file={s}", .{path}));
+        }
+        switch (wasm.options.unresolved_symbols) {
+            .report => {},
+            .warn => try argv.append("--warn-unresolved-symbols"),
+            .ignore => try argv.append("--unresolved-symbols=ignore-all"),
+            .import_dynamic => try argv.append("--unresolved-symbols=import-dynamic"),
+        }
+        if (wasm.options.allow_multiple_definition) try argv.append("--allow-multiple-definition");
+        if (!wasm.options.check_features) try argv.append("--no-check-features");
 
         if (wasm.import_table) {
             assert(!wasm.export_table);

@@ -1339,6 +1339,7 @@ pub fn checkFeatures(
     other_features: []const Wasm.String,
 ) void {
     const diags = &wasm.base.comp.link_diags;
+    if (!wasm.options.check_features) return;
     if (object.has_tls and !wasm.hasCooperativeTls()) {
         for ([_]std.Target.wasm.Feature{ .atomics, .bulk_memory }) |feature| {
             if (cpu_features.isEnabled(@backingInt(feature))) continue;
@@ -1471,16 +1472,52 @@ fn isReplaced(
     };
 }
 
+/// With `--allow-multiple-definition`, the first strong definition of a symbol wins, and the others
+/// become weak, so that references in their objects also use the first one.
+fn weakenDuplicate(wasm: *Wasm, symbol: *Symbol) void {
+    if (symbol.flags.binding != .strong) return;
+    const name = symbol.name.unwrap() orelse return;
+    const first = switch (symbol.pointee) {
+        inline .function, .global, .tag, .data => |_, kind| first: {
+            const table = switch (kind) {
+                .function => &wasm.object_function_imports,
+                .global => &wasm.object_global_imports,
+                .tag => &wasm.object_tag_imports,
+                .data => &wasm.object_data_imports,
+                else => comptime unreachable,
+            };
+            const import = table.getPtr(name) orelse return;
+            if (import.resolution == .unresolved) return;
+            break :first &import.flags.binding;
+        },
+        else => return,
+    };
+    if (first.* != .strong) return;
+    // An object that LLVM wrote comes later than all others, but maybe its bitcode came first.
+    if (wasm.lto.stage == .replacing and wasm.lto.prevails(name)) {
+        switch (symbol.pointee) {
+            .function => wasm.object_function_imports.get(name).?.resolution.unpack(wasm).object_function.ptr(wasm).flags.binding = .weak,
+            .data => wasm.object_data_imports.get(name).?.resolution.unpack(wasm).object.ptr(wasm).flags.binding = .weak,
+            else => return,
+        }
+        first.* = .weak;
+    } else {
+        symbol.flags.binding = .weak;
+    }
+}
+
 fn resolveSymbol(
     wasm: *Wasm,
     ss: *const ScratchSpace,
-    symbol: Symbol,
+    symbol_in_object: Symbol,
     path: Path,
     source_location: Wasm.SourceLocation,
 ) Allocator.Error!void {
     const gpa = wasm.base.comp.gpa;
     const diags = &wasm.base.comp.link_diags;
     const host_name = wasm.object_host_name;
+    var symbol = symbol_in_object;
+    if (wasm.options.allow_multiple_definition) weakenDuplicate(wasm, &symbol);
     switch (symbol.pointee) {
         .function_import => |index| {
             const ptr = index.ptr(ss);

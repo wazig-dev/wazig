@@ -350,6 +350,7 @@ pub fn linkFile(lto: *Lto, wasm: *Wasm, index: File.Index) link.Error!void {
         };
         if (gop.value_ptr.definition) |previous| {
             if (definition.weak) continue;
+            if (!previous.weak and wasm.options.allow_multiple_definition) continue;
             if (!previous.weak) {
                 var err = try wasm.base.comp.link_diags.addErrorWithNotes(2);
                 try err.addMsg("symbol collision: {s}", .{name.slice(wasm)});
@@ -487,13 +488,15 @@ fn symbolResolution(lto: *const Lto, wasm: *const Wasm, file: File.Index, file_s
         const definition = lto.symbols.get(name).?.definition orelse break :prevailing false;
         if (definition.file != file) break :prevailing false;
         const other = regular orelse break :prevailing true;
+        const is_first = !definition.after_object;
+        if (other == .strong and wasm.options.allow_multiple_definition) break :prevailing !definition.weak and is_first;
         // If both are strong, linking the compiled object reports the collision.
-        break :prevailing !definition.weak or (other == .weak and !definition.after_object);
+        break :prevailing !definition.weak or (other == .weak and is_first);
     };
     return .{
         .prevailing = prevailing,
         .visible = wasm.base.isRelocatable() or lto.roots.contains(name) or wasm.isUsedByRegularCode(name) or
-            (prevailing and wasm.exportsDynamic() and !file_symbol.flags.hidden),
+            (prevailing and wasm.defaultExports().contains(file_symbol.flags.hidden)),
     };
 }
 

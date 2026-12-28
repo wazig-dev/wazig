@@ -29,6 +29,7 @@ on:
       - test/standalone/wasm_cxx_exceptions/**
       - test/standalone/wasm_cxx_thread_local/**
       - test/standalone/wasm_cxx_weak/**
+      - test/standalone/wasm_ld_options/**
       - test/standalone/wasm_link_order/**
       - test/standalone/wasm_linker_tags/**
       - test/standalone/wasm_llvm_code/**
@@ -94,9 +95,9 @@ jobs:
           for name in \
             wasi_sockets \
             wasi_libc wasm_c_compat wasm_cc_linker wasm_custom_sections wasm_cxx_exceptions \
-            wasm_cxx_thread_local wasm_cxx_weak wasm_link_order wasm_linker_tags wasm_llvm_code \
-            wasm_lto wasm_memory_limits wasm_object_got wasm_optimizer_large_locals wasm_shared \
-            wasm_table_base
+            wasm_cxx_thread_local wasm_cxx_weak wasm_ld_options wasm_link_order wasm_linker_tags \
+            wasm_llvm_code wasm_lto wasm_memory_limits wasm_object_got wasm_optimizer_large_locals \
+            wasm_shared wasm_table_base
           do
             test_dir="test/standalone/$name"
             for mode in Debug ReleaseFast; do
