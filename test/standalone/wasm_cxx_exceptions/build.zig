@@ -309,7 +309,7 @@ pub fn build(b: *std.Build) void {
     }, "exceptions.cpp", "llvm-option.s");
     expectAssemblyMatch(b, run_step, llvm_option_asm, "try_table", true);
 
-    // LLVM reports an error if the exception model does not match these options.
+    // These options do not work together with `-fwasm-exceptions`, and must not crash LLVM.
     for ([_][]const u8{ "--wasm-enable-eh=false", "-enable-emscripten-sjlj" }) |option| {
         const other_model = b.addSystemCommand(&.{
             b.graph.zig_exe,
@@ -319,6 +319,7 @@ pub fn build(b: *std.Build) void {
             "-mcpu=generic+exception_handling",
             "-mllvm",
             option,
+            "-O2",
             "-c",
         });
         other_model.addFileArg(b.path("ordinary_exceptions.cpp"));

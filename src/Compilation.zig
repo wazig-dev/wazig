@@ -6900,7 +6900,8 @@ pub fn addCCArgs(
                 },
                 // The option can be one that only LLVM sees. Clang has to know it too.
                 .wasm => try argv.append("-fwasm-exceptions"),
-                .not_wasm, .other => {},
+                .not_wasm => try argv.append("-fignore-exceptions"),
+                .other => {},
             }
         }
     }
@@ -7141,10 +7142,11 @@ fn parseCxxExceptionOptions(
         const enabled = std.ascii.eqlIgnoreCase(value, "true") or mem.eql(u8, value, "1");
         if (mem.eql(u8, name, "wasm-enable-eh")) {
             options.model = if (enabled) .wasm else .not_wasm;
-        } else if (enabled and (mem.eql(u8, name, "enable-emscripten-cxx-exceptions") or
-            mem.eql(u8, name, "enable-emscripten-sjlj")))
-        {
+        } else if (enabled and mem.eql(u8, name, "enable-emscripten-cxx-exceptions")) {
             options.model = .other;
+        } else if (enabled and mem.eql(u8, name, "enable-emscripten-sjlj")) {
+            // Clang rejects this together with `-fwasm-exceptions`.
+            options.model = .not_wasm;
         }
     }
 }
