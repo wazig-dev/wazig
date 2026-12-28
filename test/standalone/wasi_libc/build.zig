@@ -72,20 +72,33 @@ pub fn build(b: *std.Build) void {
     run_waitables.expectStdOutEqual("ok\n");
     run_step.dependOn(&run_waitables.step);
 
-    const getsockopt = b.addExecutable(.{
-        .name = "getsockopt",
-        .root_module = b.createModule(.{
-            .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasip3 }),
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    getsockopt.root_module.addCSourceFile(.{ .file = b.path("getsockopt.c") });
-    link_step.dependOn(&getsockopt.step);
+    for ([_]std.Target.Os.Tag{ .wasip2, .wasip3 }) |os_tag| {
+        const getsockopt = b.addExecutable(.{
+            .name = b.fmt("getsockopt-{t}", .{os_tag}),
+            .root_module = b.createModule(.{
+                .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = os_tag }),
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        });
+        getsockopt.root_module.addCSourceFile(.{ .file = b.path("getsockopt.c") });
+        link_step.dependOn(&getsockopt.step);
 
-    const run_getsockopt = addRunPreview3(b, getsockopt, null);
-    run_getsockopt.expectStdOutEqual("ok\n");
-    run_step.dependOn(&run_getsockopt.step);
+        const run_getsockopt = if (os_tag == .wasip3) run: {
+            break :run addRunPreview3(b, getsockopt, null);
+        } else run: {
+            const run = b.addSystemCommand(&.{
+                "wasmtime",
+                "run",
+                "-S",
+                "inherit-network=y,allow-ip-name-lookup=y,tcp=y,udp=y",
+            });
+            run.addArtifactArg(getsockopt);
+            break :run run;
+        };
+        run_getsockopt.expectStdOutEqual("ok\n");
+        run_step.dependOn(&run_getsockopt.step);
+    }
 }
 
 /// `-fwasmtime` does not pass the flags that Preview 3 components need.

@@ -79,6 +79,8 @@ Its compiler launchers keep the WASI SDK default of compiling C++ with `-fexcept
 
 It includes target-prefixed compiler names such as `wasm32-wasip2-clang` and `wasm32-wasip2-clang++`, which tools including Rust's `cc` crate look for.
 
+The Preview 2 libc provides TCP, UDP, DNS, socket options, non-blocking I/O, and polling through `wasi:sockets@0.2.6`. Runtimes must enable the corresponding network capabilities. This is enough for ordinary POSIX socket programs. With the .NET 10.0.14 WASI runtime pack, a console application publishes and runs. A non-single-file application is run as `wasmtime run --dir . dotnet.wasm <assembly-name>`. An `HttpClient` application publishes but throws `PlatformNotSupportedException` from `Task.InternalWaitCore`, and a `System.Net.Sockets` application fails to link because the pack's networking object needs the private wasi-libc function `descriptor_table_get_ref`, which wazig does not provide.
+
 ## `wazigb`
 
 `wazigb` uses only Zig's self-hosted backends. On Linux it is a static executable. It used to be called `wazigc`.

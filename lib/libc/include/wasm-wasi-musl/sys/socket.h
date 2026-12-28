@@ -428,7 +428,7 @@ ssize_t recv (int, void *, size_t, int);
 ssize_t sendto (int, const void *, size_t, int, const struct sockaddr *, socklen_t);
 ssize_t recvfrom (int, void *__restrict, size_t, int, struct sockaddr *__restrict, socklen_t *__restrict);
 #endif
-#if (defined __wasilibc_unmodified_upstream) || (defined __wasip3__)
+#if (defined __wasilibc_unmodified_upstream) || (defined __wasilibc_use_wasip2) || (defined __wasip3__)
 ssize_t sendmsg (int, const struct msghdr *, int);
 ssize_t recvmsg (int, struct msghdr *, int);
 #endif

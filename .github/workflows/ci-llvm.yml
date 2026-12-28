@@ -19,6 +19,7 @@ on:
       - test/behavior.zig
       - test/behavior/**
       - test/standalone/wasi_libc/**
+      - test/standalone/wasi_sockets/**
       - test/standalone/wasi_cxx_no_exceptions/**
       - test/standalone/wasm_cxx_exceptions/**
       - test/standalone/wasm_cxx_thread_local/**
@@ -82,7 +83,7 @@ jobs:
         run: |
           zig="$RUNNER_TEMP/stage3/bin/zig"
           for name in \
-            wasi_libc wasm_cxx_exceptions wasm_cxx_thread_local wasm_cxx_weak wasm_linker_tags \
+            wasi_libc wasi_sockets wasm_cxx_exceptions wasm_cxx_thread_local wasm_cxx_weak wasm_linker_tags \
             wasm_memory_limits wasm_object_got wasm_optimizer_large_locals wasm_table_base
           do
             test_dir="test/standalone/$name"
