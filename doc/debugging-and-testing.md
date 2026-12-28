@@ -162,6 +162,21 @@ zig test --zig-lib-dir lib -fno-llvm -fno-lld -target wasm64-wasip3 \
   --test-cmd=--dir=. --test-cmd-bin test/wasip3_e2e.zig
 ```
 
+### Comparing the WebAssembly Linkers
+
+`scripts/compare_wasm_linkers.py` links the same objects with `wasm-ld` and with
+our own linker, and compares size, link time, memory, output, run time, debug
+information, and about 50 small programs for single features. It fails if our
+linker is worse than the limits for making it the default. What it does not
+check is in its help. Run it by hand on a quiet machine, before a release or
+after a change of the linker. It needs a compiler with LLVM, Wasmtime, and
+`llvm-symbolizer`:
+
+```sh
+python3 scripts/compare_wasm_linkers.py stage3 --work ../compare
+python3 scripts/compare_wasm_linkers.py stage3 --work ../compare --check cases
+```
+
 ## Testing Zig Code With LLDB
 
 [@jacobly0](https://github.com/jacobly0) maintains a fork of LLDB with Zig support:
