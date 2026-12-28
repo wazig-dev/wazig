@@ -676,6 +676,17 @@ pub const Node = extern struct {
             mf.updateWriters();
         }
 
+        /// Increases the size of `ni` to exactly `size`. Valid for any node.
+        ///
+        /// Asserts that `size` is larger than the current size, and aligned to `ni.alignment(mf)`.
+        pub fn growExact(ni: Node.Index, gpa: Allocator, mf: *MappedFile, size: u64) Error!void {
+            try mf.growNode(gpa, ni, size, .{
+                .exact_size = true,
+                .move_footers = true,
+            });
+            mf.updateWriters();
+        }
+
         /// Sets the size of `ni` to exactly `size`.
         ///
         /// Asserts that `ni` is a leaf node, i.e. has no children.

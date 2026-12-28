@@ -5969,6 +5969,13 @@ pub fn flush(
             ),
         };
     }
+    if (coff.isImage()) coff.alignObjectSections() catch |err| switch (err) {
+        else => |e| return e,
+        error.MappedFileIo => return comp.link_diags.fail(
+            "linker failed to align sections: {t}",
+            .{coff.mf.io_err.?},
+        ),
+    };
     while (try coff.idle()) {}
 
     if (coff.isImage())
@@ -5988,6 +5995,51 @@ pub fn flush(
     if (coff.options.enable_link_snapshots)
         coff.dumpStderr() catch |err|
             return comp.link_diags.fail("dumping link snapshot failed: {t}", .{err});
+}
+
+/// Object sections such as `.rdata$a` and `.rdata$b` directly follow each other in their pseudo section,
+/// but `MappedFile` only aligns their sizes. So this grows the section before one that is not aligned.
+/// It is done when all sizes are known, so that no other padding gets between the sections: some of them
+/// are parts of a list that ends at the first zero, like `.ctors`.
+fn alignObjectSections(coff: *Coff) !void {
+    const gpa = coff.base.comp.gpa;
+    const mf = &coff.mf;
+    var needed_alignments: std.ArrayList(Alignment) = .empty;
+    defer needed_alignments.deinit(gpa);
+    for (coff.pseudo_section_table.values()) |pseudo_si| {
+        const first_ni = pseudo_si.node(coff).first(mf).unwrap() orelse continue;
+        if (coff.getNode(first_ni) != .object_section or first_ni.next(mf) == .none) continue;
+
+        // The alignment of the node itself can be larger than what its content needs. The size is a
+        // multiple of it, so up to this alignment, the next section is aligned if this one is.
+        // Something empty needs no alignment.
+        needed_alignments.clearRetainingCapacity();
+        var needed: Alignment = .@"1";
+        var section_oni = pseudo_si.node(coff).last(mf);
+        while (section_oni.unwrap()) |section_ni| : (section_oni = section_ni.prev(mf)) {
+            _, const size = section_ni.location(mf).resolve(mf);
+            if (size > 0) {
+                needed = needed.min(section_ni.alignment(mf));
+                var child_oni = section_ni.first(mf);
+                if (child_oni == .none) needed = needed.max(section_ni.alignment(mf));
+                while (child_oni.unwrap()) |child_ni| : (child_oni = child_ni.next(mf)) {
+                    _, const child_size = child_ni.location(mf).resolve(mf);
+                    if (child_size > 0) needed = needed.max(child_ni.alignment(mf));
+                }
+            }
+            try needed_alignments.append(gpa, needed);
+        }
+
+        _ = needed_alignments.pop(); // The first section has the offset 0.
+        var prev_ni = first_ni;
+        while (prev_ni.next(mf).unwrap()) |section_ni| : (prev_ni = section_ni) {
+            const offset, _ = section_ni.location(mf).resolve(mf);
+            const aligned_offset = needed_alignments.pop().?.forward(offset);
+            if (aligned_offset == offset) continue;
+            const prev_offset, _ = prev_ni.location(mf).resolve(mf);
+            try prev_ni.growExact(gpa, mf, aligned_offset - prev_offset);
+        }
+    }
 }
 
 /// Runs a single "resolution" task.

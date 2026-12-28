@@ -1,0 +1,134 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const is_macho = @import("builtin").object_format == .macho;
+fn section(comptime name: []const u8) []const u8 {
+    return if (is_macho) "__DATA,__tbl" ++ name else ".tbl$" ++ name;
+}
+
+var a: u8 linksection(section("A")) = 1;
+threadlocal var t: u32 = 9;
+
+fn check(w: *std.Io.Writer, ptr: anytype) void {
+    const info = @typeInfo(@TypeOf(ptr)).pointer;
+    const alignment = info.attrs.@"align" orelse @alignOf(info.child);
+    var addr = @intFromPtr(ptr);
+    w.print("{any} {d}\n", .{ ptr.*, @as(*volatile usize, &addr).* % alignment }) catch {};
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    check(&w.interface, &a);
+    check(&w.interface, &t);
+}
+#}
+#update
+#check stdout {
+1 0
+9 0
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const is_macho = @import("builtin").object_format == .macho;
+fn section(comptime name: []const u8) []const u8 {
+    return if (is_macho) "__DATA,__tbl" ++ name else ".tbl$" ++ name;
+}
+
+var a: u8 linksection(section("A")) = 1;
+var b: u8 align(64) linksection(section("B")) = 2;
+threadlocal var t: u64 = 9;
+
+fn check(w: *std.Io.Writer, ptr: anytype) void {
+    const info = @typeInfo(@TypeOf(ptr)).pointer;
+    const alignment = info.attrs.@"align" orelse @alignOf(info.child);
+    var addr = @intFromPtr(ptr);
+    w.print("{any} {d}\n", .{ ptr.*, @as(*volatile usize, &addr).* % alignment }) catch {};
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    check(&w.interface, &a);
+    check(&w.interface, &b);
+    check(&w.interface, &t);
+}
+#}
+#update
+#check stdout {
+1 0
+2 0
+9 0
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const is_macho = @import("builtin").object_format == .macho;
+fn section(comptime name: []const u8) []const u8 {
+    return if (is_macho) "__DATA,__tbl" ++ name else ".tbl$" ++ name;
+}
+
+var a: [3]u8 linksection(section("A")) = .{ 1, 2, 3 };
+var b: u8 align(64) linksection(section("B")) = 2;
+var c: u8 align(16) linksection(section("AB")) = 3;
+threadlocal var t: u8 align(16) = 9;
+
+fn check(w: *std.Io.Writer, ptr: anytype) void {
+    const info = @typeInfo(@TypeOf(ptr)).pointer;
+    const alignment = info.attrs.@"align" orelse @alignOf(info.child);
+    var addr = @intFromPtr(ptr);
+    w.print("{any} {d}\n", .{ ptr.*, @as(*volatile usize, &addr).* % alignment }) catch {};
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    check(&w.interface, &a);
+    check(&w.interface, &b);
+    check(&w.interface, &c);
+    check(&w.interface, &t);
+}
+#}
+#update
+#check stdout {
+{ 1, 2, 3 } 0
+2 0
+3 0
+9 0
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const is_macho = @import("builtin").object_format == .macho;
+fn section(comptime name: []const u8) []const u8 {
+    return if (is_macho) "__DATA,__tbl" ++ name else ".tbl$" ++ name;
+}
+
+var a: [3]u8 linksection(section("A")) = .{ 1, 2, 3 };
+var b: u8 align(128) linksection(section("B")) = 2;
+var c: [100]u8 align(16) linksection(section("AB")) = @splat(0);
+threadlocal var t: u32 = 9;
+
+fn check(w: *std.Io.Writer, ptr: anytype) void {
+    const info = @typeInfo(@TypeOf(ptr)).pointer;
+    const alignment = info.attrs.@"align" orelse @alignOf(info.child);
+    var addr = @intFromPtr(ptr);
+    w.print("{any} {d}\n", .{ ptr.*, @as(*volatile usize, &addr).* % alignment }) catch {};
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    check(&w.interface, &a);
+    check(&w.interface, &b);
+    check(&w.interface, &c);
+    check(&w.interface, &t);
+}
+#}
+#update
+#check stdout {
+{ 1, 2, 3 } 0
+2 0
+{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } 0
+9 0
+#}

@@ -1551,7 +1551,6 @@ test "compare and exchange after storing each field" {
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_wasm and builtin.cpu.has(.wasm, .atomics)) return error.SkipZigTest; // https://github.com/wazig-dev/wazig/issues/191
 
     const S = struct {
         /// The bits above the fields keep what was in memory before.
