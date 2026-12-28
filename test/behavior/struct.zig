@@ -2592,3 +2592,31 @@ test "destructure a returned tuple whose struct field crosses a register boundar
     try expect(range.end == 104);
     try expect(range.ty == 3);
 }
+
+test "initialize a struct with a field that crosses a register" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        const Field = struct { a: u32, b: i32, c: u32 };
+        const Outer = struct { kind: enum { read, write }, field: Field };
+
+        noinline fn doTheTest(field: Field) !void {
+            try checkOuter(.{ .kind = .write, .field = field });
+            // This needs only a part of the field.
+            try checkA(field.a);
+        }
+        noinline fn checkOuter(outer: Outer) !void {
+            try expect(outer.kind == .write);
+            try expect(outer.field.a == 1);
+            try expect(outer.field.b == -2);
+            try expect(outer.field.c == 3);
+        }
+        noinline fn checkA(a: u32) !void {
+            try expect(a == 1);
+        }
+    };
+    try S.doTheTest(.{ .a = 1, .b = -2, .c = 3 });
+}

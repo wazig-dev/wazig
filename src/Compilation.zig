@@ -3029,6 +3029,7 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
         // changes. For now, to avoid crashing the linker in this case, don't kick off C object
         // updates if we've done prelink already. https://codeberg.org/ziglang/zig/issues/32081
     } else {
+        if (comp.bin_file) |lf| if (lf.cast(.wasm)) |wasm| wasm.forgetPendingCObjects();
         try comp.c_object_work_queue.ensureUnusedCapacity(gpa, comp.c_objects.items.len);
         for (comp.c_objects.items) |c_object| {
             comp.c_object_work_queue.pushBackAssumeCapacity(c_object);
@@ -3436,7 +3437,11 @@ fn flush(comp: *Compilation, arena: Allocator) (Io.Cancelable || Allocator.Error
             };
 
             const zcu_obj_path: ?Cache.Path = if (comp.bin_file != null) p: {
-                break :p try comp.resolveEmitPathFlush(arena, .temp, llvm_object.out_bin_basename);
+                const path = try comp.resolveEmitPathFlush(arena, .temp, llvm_object.out_bin_basename);
+                // Error messages of the linker need it after this update.
+                comp.mutex.lockUncancelable(io);
+                defer comp.mutex.unlock(io);
+                break :p try path.clone(comp.arena);
             } else null;
 
             const active = zcu.activate(tid);
@@ -3473,7 +3478,14 @@ fn flush(comp: *Compilation, arena: Allocator) (Io.Cancelable || Allocator.Error
                 error.AlreadyReported => {},
             };
 
-            if (zcu_obj_path) |path| {
+            if (zcu_obj_path) |path| prelink: {
+                if (comp.bin_file.?.cast(.wasm)) |wasm| if (wasm.base.post_prelink) {
+                    wasm.replaceLlvmObject(path) catch |err| switch (err) {
+                        error.Canceled, error.OutOfMemory => |e| return e,
+                        error.AlreadyReported => return,
+                    };
+                    break :prelink;
+                };
                 // Tell the linker backend about the ZCU object emitted by LLVM.
                 link.doPrelinkTask(comp, .{ .load_object = path });
                 // `link.Queue` has not called `prelink` because it knew we would want to send that
@@ -7866,8 +7878,14 @@ pub fn buildOutputFromZig(
         .any_unwind_tables = comp.root_mod.unwind_tables != .none,
         .any_error_tracing = false,
         .root_error_tracing = false,
-        // See `rt_without_lto`.
-        .lto = if (options.allow_lto and comp.root_mod.resolved_target.result.ofmt != .coff) comp.config.lto else .none,
+        .lto = lto: {
+            if (!options.allow_lto) break :lto .none;
+            // See `rt_without_lto`.
+            if (comp.root_mod.resolved_target.result.ofmt == .coff) break :lto .none;
+            // LLVM does not support the thread-local variables of cooperative threads.
+            if (wasip3_mt) break :lto .none;
+            break :lto comp.config.lto;
+        },
     }) catch |err| {
         comp.lockAndSetMiscFailure(misc_task_tag, "sub-compilation of {t} failed: failed to resolve compilation config: {t}", .{ misc_task_tag, err });
         return error.AlreadyReported;

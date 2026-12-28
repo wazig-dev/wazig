@@ -152,6 +152,7 @@ jobs:
           "$zig" init
           "$zig" build run
           "$zig" build test
+          "$zig" build -Dtarget=x86_64-windows
           # `build` has to get skipped and failed tests from the test runner, too.
           printf '%s\n' 'test "skipped" {' '    return error.SkipZigTest;' '}' 'test "fails" {' '    return error.Expected;' '}' >> src/main.zig
           if "$zig" build test --summary all > summary.txt 2>&1; then

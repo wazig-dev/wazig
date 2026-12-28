@@ -14,6 +14,7 @@
 
 const Wasm = @This();
 pub const Archive = @import("Wasm/Archive.zig");
+const Lto = @import("Wasm/Lto.zig");
 const Object = @import("Wasm/Object.zig");
 pub const Flush = @import("Wasm/Flush.zig");
 pub const component = @import("Wasm/component/root.zig");
@@ -92,7 +93,8 @@ growable_table: bool,
 name: []const u8,
 /// List of relocatable files to be linked into the final binary.
 objects: std.ArrayList(Object) = .empty,
-archive_builder: Archive.Builder = .{},
+/// Index into `inputs` of the object that LLVM wrote for the Zcu.
+llvm_input: ?u32 = null,
 /// Inputs that `prelink` has not parsed yet, in the order in which they arrived.
 pending_inputs: std.ArrayList(PendingInput) = .empty,
 /// Everything that can be linked, in link order.
@@ -104,6 +106,8 @@ lazy_member_contents: std.ArrayList([]const u8) = .empty,
 
 /// The objects that this update links, in the order in which `wasm-ld` would do it.
 linked_objects: std.ArrayList(ObjectIndex) = .empty,
+/// The inputs that are LLVM bitcode.
+lto: Lto = .{},
 /// The first member that defines a symbol, as an index into `lazy_members`. Has the members that
 /// were not linked when it was their turn.
 lazy_symbols: std.StringHashMapUnmanaged(u32) = .empty,
@@ -387,6 +391,8 @@ const PendingInput = struct {
     contents: []const u8,
     must_link: bool,
     rank: u32,
+    /// Whether LLVM wrote it for the Zcu.
+    is_llvm: bool,
 
     fn lessThan(_: void, a: PendingInput, b: PendingInput) bool {
         return a.rank < b.rank;
@@ -395,13 +401,16 @@ const PendingInput = struct {
 
 const Input = union(enum) {
     object: ObjectIndex,
+    bitcode: Lto.File.Index,
+    /// If the output is a static library.
+    member: Archive.NewMember,
     /// The members of a static library that `lazy_members` has at these indexes.
     lazy_members: struct { start: u32, end: u32 },
     /// The code of the Zcu, unless LLVM makes an object of it.
     zcu,
 };
 
-const LazyMember = struct {
+pub const LazyMember = struct {
     archive_path: Path,
     name: []const u8,
     contents: []const u8,
@@ -412,6 +421,8 @@ const LazyMember = struct {
     symbols: std.ArrayList([]const u8) = .empty,
     /// Set when the member is parsed. That happens once, even if later updates link it again.
     object: ?ObjectIndex = null,
+    /// Set if the member is bitcode, unless this compiler cannot read it.
+    bitcode: ?Lto.File.Index = null,
 };
 
 /// Index into `objects`.
@@ -907,6 +918,17 @@ pub const SourceLocation = enum(u32) {
             .object_index => |i| diags.addError("{f}: " ++ f, .{i.ptr(wasm).path} ++ args),
             .source_location_index => @panic("TODO"),
         }
+    }
+
+    pub fn addUndefinedError(sl: SourceLocation, wasm: *Wasm, comptime kind: []const u8, name: String) void {
+        switch (sl.unpack(wasm)) {
+            .object_index => |i| if (wasm.lto.fileThatNeeds(i, name)) |file| {
+                const diags = &wasm.base.comp.link_diags;
+                return diags.addError("{f}: undefined " ++ kind ++ ": {s}", .{ file.path, name.slice(wasm) });
+            },
+            else => {},
+        }
+        sl.addError(wasm, "undefined " ++ kind ++ ": {s}", .{name.slice(wasm)});
     }
 
     pub fn addNote(
@@ -4158,6 +4180,7 @@ fn addPendingInput(wasm: *Wasm, kind: @FieldType(PendingInput, "kind"), obj: lin
         .contents = contents,
         .must_link = obj.must_link,
         .rank = undefined,
+        .is_llvm = undefined,
     });
     obj.file.close(io);
 }
@@ -4203,7 +4226,9 @@ fn sortPendingInputs(wasm: *Wasm) Allocator.Error!u32 {
         .success => |success| try order.put(arena, success.object_path, {}),
         else => {},
     };
+    var llvm_rank: ?u32 = null;
     if (comp.zcu) |zcu| if (zcu.llvm_object) |llvm_object| {
+        llvm_rank = @intCast(order.count());
         try order.put(arena, try comp.resolveEmitPathFlush(arena, .temp, llvm_object.out_bin_basename), {});
     };
     const first_library_rank: u32 = @intCast(order.count());
@@ -4217,6 +4242,7 @@ fn sortPendingInputs(wasm: *Wasm) Allocator.Error!u32 {
             .object => 0,
             .archive => std.math.maxInt(u32),
         };
+        input.is_llvm = input.rank == llvm_rank;
     }
     mem.sort(PendingInput, wasm.pending_inputs.items, {}, PendingInput.lessThan);
     return first_library_rank;
@@ -4231,7 +4257,7 @@ fn parsePendingInput(wasm: *Wasm, input: PendingInput) !void {
     var owns_contents = true;
     defer if (owns_contents) gpa.free(input.contents);
 
-    if (comp.verbose_link) {
+    if (comp.verbose_link and !wasm.base.post_prelink) {
         comp.mutex.lockUncancelable(comp.io); // protect comp.arena
         defer comp.mutex.unlock(comp.io);
         try wasm.dump_argv_list.append(gpa, try input.path.toString(comp.arena));
@@ -4239,8 +4265,23 @@ fn parsePendingInput(wasm: *Wasm, input: PendingInput) !void {
 
     switch (input.kind) {
         .object => if (wasm.base.isStaticLib()) {
-            if (link.isLlvmBitcode(input.contents)) return Object.failBitcode(wasm, input.path, null);
-            try wasm.archive_builder.append(gpa, std.fs.path.basename(input.path.sub_path), input.contents);
+            var symbols: std.ArrayList([]const u8) = .empty;
+            errdefer symbols.deinit(gpa);
+            if (link.isLlvmBitcode(input.contents)) {
+                const file = try wasm.lto.addFile(wasm, input.path, null, false, 0, input.contents);
+                try file.ptr(&wasm.lto).definedSymbols(wasm, &symbols);
+            } else {
+                try Archive.definedSymbols(gpa, input.contents, &symbols);
+            }
+            try wasm.inputs.append(gpa, .{ .member = .{
+                .name = std.fs.path.basename(input.path.sub_path),
+                .contents = input.contents,
+                .symbols = symbols,
+            } });
+            owns_contents = false;
+        } else if (link.isLlvmBitcode(input.contents)) {
+            const file = try wasm.lto.addFile(wasm, input.path, null, false, 0, input.contents);
+            try wasm.inputs.append(gpa, .{ .bitcode = file });
         } else {
             const object = try wasm.parseObject(input.path, null, input.contents, true);
             try wasm.inputs.append(gpa, .{ .object = object });
@@ -4253,7 +4294,7 @@ fn parsePendingInput(wasm: *Wasm, input: PendingInput) !void {
     }
 }
 
-fn parseObject(
+pub fn parseObject(
     wasm: *Wasm,
     path: Path,
     archive_member_name: ?[]const u8,
@@ -4316,8 +4357,31 @@ fn parseArchive(wasm: *Wasm, input: PendingInput) !void {
                     .symbols = symbols,
                 });
             },
-            .bitcode => {
-                if (input.must_link) return Object.failBitcode(wasm, input.path, member.name);
+            .bitcode => if (build_options.have_llvm) {
+                const file = if (it.is_thin) file: {
+                    comp.mutex.lockUncancelable(comp.io); // protect comp.arena
+                    defer comp.mutex.unlock(comp.io);
+                    const path = try Archive.thinMemberPath(comp.arena, input.path, member.name);
+                    break :file try wasm.lto.addFile(wasm, path, null, true, 0, contents);
+                } else try wasm.lto.addFile(wasm, input.path, member.name, true, contents.ptr - input.contents.ptr, contents);
+                if (input.must_link) {
+                    try wasm.inputs.append(gpa, .{ .bitcode = file });
+                    continue;
+                }
+                var symbols: std.ArrayList([]const u8) = .empty;
+                errdefer symbols.deinit(gpa);
+                try file.ptr(&wasm.lto).definedSymbols(wasm, &symbols);
+                try wasm.lazy_members.append(gpa, .{
+                    .archive_path = input.path,
+                    .name = member.name,
+                    .contents = contents,
+                    .kind = .bitcode,
+                    .offset = member.offset,
+                    .symbols = symbols,
+                    .bitcode = file,
+                });
+            } else {
+                if (input.must_link) return Lto.failWithoutLlvm(wasm, input.path, member.name);
                 if (it.symbol_table.bytes.len == 0) return comp.link_diags.failParse(
                     input.path,
                     "'{s}' is LLVM bitcode, but the archive has no symbol table: run ranlib",
@@ -4375,8 +4439,11 @@ fn failParseMember(wasm: *Wasm, archive_path: Path, name: []const u8, err: anyer
 /// its symbols, but not for a weak reference. If nothing needs it yet, later inputs still can.
 fn resolveSymbols(wasm: *Wasm) link.Error!void {
     const comp = wasm.base.comp;
+    wasm.lto.startResolve();
     for (wasm.inputs.items) |input| switch (input) {
         .object => |object| try wasm.linkObject(object),
+        .bitcode => |file| try wasm.lto.linkFile(wasm, file),
+        .member => {},
         .lazy_members => |range| for (range.start..range.end) |i| try wasm.addLazyMember(@intCast(i)),
         .zcu => try wasm.linkZcu(),
     };
@@ -4384,14 +4451,16 @@ fn resolveSymbols(wasm: *Wasm) link.Error!void {
     // These link a member also if there are only weak references.
     for (comp.force_undefined_symbols.keys()) |name| try wasm.linkMemberUnlessDefined(name);
     for (wasm.export_symbol_names) |name| try wasm.linkMemberUnlessDefined(name);
-    if (wasm.base.isRelocatable()) return;
-    for (wasm.optional_exports.items) |name| try wasm.linkMemberUnlessDefined(name.slice(wasm));
-    if (wasm.entry_name.unwrap()) |name| {
-        try wasm.linkMemberUnlessDefined(name.slice(wasm));
-        if (wasm.symbolState(name) != .defined and wasm.isComponentEntry(name)) {
-            try wasm.linkMemberUnlessDefined("_start");
+    if (!wasm.base.isRelocatable()) {
+        for (wasm.optional_exports.items) |name| try wasm.linkMemberUnlessDefined(name.slice(wasm));
+        if (wasm.entry_name.unwrap()) |name| {
+            try wasm.linkMemberUnlessDefined(name.slice(wasm));
+            if (wasm.symbolState(name) != .defined and wasm.isComponentEntry(name)) {
+                try wasm.linkMemberUnlessDefined("_start");
+            }
         }
     }
+    for (wasm.lto.needed_later.keys()) |name| try wasm.linkMemberUnlessDefined(name.slice(wasm));
 }
 
 /// Decides between the exports of the Zcu and the definitions of the objects.
@@ -4428,8 +4497,9 @@ fn resolveZcuCollision(
         import.source_location.addNote(&err, "defined here and in the Zig code", .{});
         return;
     }
-    const object = import.source_location.unpack(wasm).object_index.ptr(wasm);
-    if (import.flags.binding == .strong or (linkage == .weak and object.precedes_zcu)) {
+    const object = import.source_location.unpack(wasm).object_index;
+    const is_first = if (wasm.lto.isOutput(object)) wasm.lto.prevails(name) else object.ptr(wasm).precedes_zcu;
+    if (import.flags.binding == .strong or (linkage == .weak and is_first)) {
         try wasm.zcu_overridden.put(wasm.base.comp.gpa, name, {});
         return;
     }
@@ -4442,6 +4512,16 @@ fn resolveZcuCollision(
 fn isComponentEntry(wasm: *const Wasm, name: String) bool {
     return name == wasm.preloaded_strings.@"wasi:cli/run@0.2.6#run" or
         name == wasm.preloaded_strings.@"wasi:cli/run@0.3.0#run";
+}
+
+/// Adds the symbols of the objects that LLVM compiled from the bitcode.
+pub fn replaceBitcode(wasm: *Wasm, lto_objects: []const ObjectIndex, position: usize) link.Error!void {
+    assert(wasm.lto.stage == .replacing);
+    for (lto_objects) |object| {
+        object.ptr(wasm).is_linked = true;
+        try Object.resolve(object, wasm);
+    }
+    try wasm.linked_objects.insertSlice(wasm.base.comp.gpa, position, lto_objects);
 }
 
 fn linkObject(wasm: *Wasm, object: ObjectIndex) link.Error!void {
@@ -4491,7 +4571,12 @@ const SymbolState = enum { absent, weak_undefined, undefined, defined };
 
 fn symbolState(wasm: *const Wasm, name: String) SymbolState {
     if (wasm.is_zcu_linked and wasm.zcu_defined.contains(name)) return .defined;
-    var state: SymbolState = if (wasm.is_zcu_linked and wasm.zcu_undefined.contains(name)) .undefined else .absent;
+    const lto_state = wasm.lto.symbolState(name);
+    if (lto_state == .defined) return .defined;
+    var state: SymbolState = if (lto_state == .undefined or (wasm.is_zcu_linked and wasm.zcu_undefined.contains(name)))
+        .undefined
+    else
+        .absent;
     if (wasm.object_function_imports.getPtr(name)) |import| {
         if (import.resolution != .unresolved) return .defined;
         if (state == .absent) state = if (import.flags.binding == .weak) .weak_undefined else .undefined;
@@ -4508,6 +4593,44 @@ fn symbolState(wasm: *const Wasm, name: String) SymbolState {
         }
     }
     return state;
+}
+
+/// Whether an object or the Zcu defines the symbol. LTO needs this to choose between definitions.
+pub fn regularDefinition(wasm: *const Wasm, name: String) ?enum { weak, strong } {
+    var is_defined = false;
+    inline for (.{
+        &wasm.object_function_imports,
+        &wasm.object_data_imports,
+        &wasm.object_global_imports,
+        &wasm.object_tag_imports,
+        &wasm.object_table_imports,
+    }) |imports| {
+        if (imports.getPtr(name)) |import| if (import.resolution != .unresolved) {
+            if (import.flags.binding != .weak) return .strong;
+            is_defined = true;
+        };
+    }
+    if (wasm.is_zcu_linked and wasm.zcu_defined.contains(name)) {
+        const zcu = wasm.base.comp.zcu.?;
+        inline for (.{ &wasm.nav_exports, &wasm.uav_exports }) |exports| {
+            for (exports.keys(), exports.values()) |key, exp| {
+                if (key.name == name and exp.ptr(zcu).opts.linkage != .weak) return .strong;
+            }
+        }
+        is_defined = true;
+    }
+    return if (is_defined) .weak else null;
+}
+
+/// Whether an object or the Zcu defines the symbol or refers to it.
+pub fn isUsedByRegularCode(wasm: *const Wasm, name: String) bool {
+    return wasm.object_function_imports.contains(name) or
+        wasm.object_data_imports.contains(name) or
+        wasm.object_global_imports.contains(name) or
+        wasm.object_tag_imports.contains(name) or
+        wasm.object_table_imports.contains(name) or
+        wasm.zcu_defined.contains(name) or
+        wasm.zcu_undefined.contains(name);
 }
 
 fn addLazyMember(wasm: *Wasm, index: u32) link.Error!void {
@@ -4527,12 +4650,23 @@ fn addLazyMember(wasm: *Wasm, index: u32) link.Error!void {
 
 /// Links the member that defines the symbol, if there is one and nothing else defines it.
 pub fn linkMemberIfNeeded(wasm: *Wasm, name: String) link.Error!void {
-    if (wasm.symbolState(name) != .undefined) return;
-    try wasm.linkMember(wasm.lazy_symbols.get(name.slice(wasm)) orelse return);
+    const state = wasm.symbolState(name);
+    if (state == .defined) return;
+    const member: ?u32 = if (state == .undefined) wasm.lazy_symbols.get(name.slice(wasm)) else null;
+    switch (wasm.lto.stage) {
+        .bitcode => {},
+        .replacing => return,
+        .objects => {
+            const lazy_member = if (member) |i| &wasm.lazy_members.items[i] else null;
+            if (try wasm.lto.needLater(wasm.base.comp.gpa, name, lazy_member)) return;
+        },
+    }
+    try wasm.linkMember(member orelse return);
 }
 
 /// Like `linkMemberIfNeeded`, but even if there is no reference or only a weak one.
 fn linkMemberUnlessDefined(wasm: *Wasm, name: []const u8) link.Error!void {
+    try wasm.lto.addRoot(wasm, name);
     const index = wasm.lazy_symbols.get(name) orelse return;
     if (wasm.getExistingString(name)) |string| {
         if (wasm.symbolState(string) == .defined) return;
@@ -4542,7 +4676,10 @@ fn linkMemberUnlessDefined(wasm: *Wasm, name: []const u8) link.Error!void {
 
 fn linkMember(wasm: *Wasm, index: u32) link.Error!void {
     const member = wasm.lazy_members.items[index];
-    if (member.kind == .bitcode) return Object.failBitcode(wasm, member.archive_path, member.name);
+    if (member.kind == .bitcode) return if (member.bitcode) |file|
+        wasm.lto.linkFile(wasm, file)
+    else
+        Lto.failWithoutLlvm(wasm, member.archive_path, member.name);
     const object = member.object orelse object: {
         const object = wasm.parseObject(member.archive_path, member.name, member.contents, false) catch |err|
             return wasm.failParseMember(member.archive_path, member.name, err);
@@ -4551,6 +4688,11 @@ fn linkMember(wasm: *Wasm, index: u32) link.Error!void {
     };
     if (object.ptr(wasm).is_linked) return;
     log.debug("link {f}({s})", .{ member.archive_path, member.name });
+    if (wasm.lto.stage == .objects) for (member.symbols.items) |name| {
+        // LLVM can have removed a definition that wins against this one.
+        const string = wasm.getExistingString(name) orelse continue;
+        if (wasm.symbolState(string) != .defined) _ = try wasm.lto.needLater(wasm.base.comp.gpa, string, null);
+    };
     try wasm.linkObject(object);
 }
 
@@ -4636,7 +4778,10 @@ pub fn deinit(wasm: *Wasm) void {
     wasm.object_comdat_symbols.deinit(gpa);
     for (wasm.objects.items) |*object| object.linking.deinit(gpa);
     wasm.objects.deinit(gpa);
-    wasm.archive_builder.deinit(gpa);
+    for (wasm.inputs.items) |*input| switch (input.*) {
+        .member => |*member| member.deinit(gpa),
+        else => {},
+    };
     for (wasm.pending_inputs.items) |input| gpa.free(input.contents);
     wasm.pending_inputs.deinit(gpa);
     wasm.inputs.deinit(gpa);
@@ -4645,6 +4790,7 @@ pub fn deinit(wasm: *Wasm) void {
     for (wasm.lazy_member_contents.items) |contents| gpa.free(contents);
     wasm.lazy_member_contents.deinit(gpa);
     wasm.linked_objects.deinit(gpa);
+    wasm.lto.deinit(gpa);
     wasm.lazy_symbols.deinit(gpa);
     wasm.zcu_defined.deinit(gpa);
     wasm.zcu_undefined.deinit(gpa);
@@ -4890,6 +5036,41 @@ pub fn loadInput(wasm: *Wasm, input: link.Input) !void {
     }
 }
 
+/// Takes the object that LLVM wrote in this update instead of that of the previous update.
+pub fn replaceLlvmObject(wasm: *Wasm, path: Path) link.Error!void {
+    const comp = wasm.base.comp;
+    // The next update tries again.
+    const first_msg = comp.link_diags.msgs.items.len;
+    defer for (comp.link_diags.msgs.items[first_msg..]) |*msg| {
+        msg.until_next_update = true;
+    };
+    const object = link.openObject(comp.io, path, false, false) catch |err|
+        return comp.link_diags.failParse(path, "failed to open object: {t}", .{err});
+    wasm.addPendingInput(.object, object) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        else => |e| return comp.link_diags.failParse(path, "failed to read object: {t}", .{e}),
+    };
+    try wasm.prelink(comp.link_prog_node);
+}
+
+/// If the previous update failed before `prelink`, forgets the C objects of it, because this update
+/// adds them again.
+pub fn forgetPendingCObjects(wasm: *Wasm) void {
+    const comp = wasm.base.comp;
+    for (comp.c_objects.items) |c_object| {
+        const path = switch (c_object.status) {
+            .success => |success| success.object_path,
+            else => continue,
+        };
+        for (wasm.pending_inputs.items, 0..) |input, i| {
+            if (!input.path.eql(path)) continue;
+            comp.gpa.free(input.contents);
+            _ = wasm.pending_inputs.swapRemove(i);
+            break;
+        }
+    }
+}
+
 pub fn prelink(wasm: *Wasm, prog_node: std.Progress.Node) link.Error!void {
     const tracy = trace(@src());
     defer tracy.end();
@@ -4916,6 +5097,17 @@ pub fn prelink(wasm: *Wasm, prog_node: std.Progress.Node) link.Error!void {
                 failed = true;
             },
         };
+        if (!failed and input.is_llvm) {
+            if (wasm.llvm_input) |i| {
+                switch (wasm.inputs.items[i]) {
+                    .member => |*member| member.deinit(comp.gpa),
+                    else => {},
+                }
+                _ = wasm.inputs.swapRemove(i);
+            } else {
+                wasm.llvm_input = @intCast(wasm.inputs.items.len - 1);
+            }
+        }
         sub_prog_node.completeOne();
     }
     if (needs_zcu) try wasm.inputs.append(comp.gpa, .zcu);
@@ -5756,10 +5948,16 @@ pub fn flush(
     const zcu_funcs_end_zcu: u32 = @intCast(wasm.zcu_funcs.entries.len);
     defer wasm.zcu_funcs.shrinkRetainingCapacity(zcu_funcs_end_zcu);
 
-    wasm.resetSymbols();
-    try wasm.collectZcuReferences();
-    try wasm.findOptionalExports();
-    try wasm.resolveSymbols();
+    if (try wasm.lto.copyOnlyInput(wasm)) return;
+    wasm.lto.reset();
+    while (true) {
+        wasm.resetSymbols();
+        try wasm.collectZcuReferences();
+        try wasm.findOptionalExports();
+        try wasm.resolveSymbols();
+        if (diags.hasErrors()) return error.AlreadyReported;
+        if (try wasm.lto.compile(wasm)) break;
+    }
     try wasm.resolveZcuCollisions();
     if (diags.hasErrors()) return error.AlreadyReported;
     wasm.flush_buffer.clear();

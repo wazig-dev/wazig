@@ -1,0 +1,57 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip x86_64-linux-none-incremental-selfhosted-new-nopic
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+#skip aarch64-macos-incremental-selfhosted-old-pie
+
+#exe {
+add.c
+-Mroot=main.zig
+#}
+
+#write add.c {
+int add(int a, int b) {
+    return a + b;
+}
+#}
+#write main.zig {
+extern fn add(a: c_int, b: c_int) c_int;
+pub fn main() void {
+    @compileError("not yet");
+}
+#}
+#update
+#check errors {
+main.zig:3:5: error: not yet
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+extern fn add(a: c_int, b: c_int) c_int;
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{add(1, 2)});
+}
+#}
+#update {
+the first link#}
+#check stdout {
+3
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+extern fn add(a: c_int, b: c_int) c_int;
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{add(3, 4)});
+}
+#}
+#update {
+the second link#}
+#check stdout {
+7
+#}

@@ -9052,10 +9052,15 @@ fn bitcastNeedsWrapping(cg: *CodeGen, dest_ty: Type, src_ty: Type) bool {
     if (dest_ty.eql(src_ty)) return false;
     const src_class = cg.bitcastClass(src_ty);
     const dest_class = cg.bitcastClass(dest_ty);
+    // See `clearPadding`. A load clears the padding of a packed type which is not `isByRef`.
+    const src_has_padding = switch (src_ty.zigTypeTag(cg.pt.zcu)) {
+        .@"struct", .@"union" => isByRef(src_ty, cg.pt.zcu, cg.target),
+        else => false,
+    };
     return switch (dest_class) {
         .int => |dest_int| dest_int.bits != cg.intBackingBits(dest_int.bits) and
             switch (src_class) {
-                .int => |src_int| src_int.is_signed != dest_int.is_signed,
+                .int => |src_int| src_int.is_signed != dest_int.is_signed or src_has_padding,
                 .float, .aggregate => true,
             },
         .float, .aggregate => false,

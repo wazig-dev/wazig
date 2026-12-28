@@ -1364,3 +1364,167 @@ test "equality of packed types wider than 64 bits ignores padding bits" {
         try S.check(U, &u, &.{ .fields = other }, false);
     }
 }
+
+/// Uses `value` from memory in which only its fields were stored, so that the bits above them have
+/// other values than in a constant.
+fn expectBitsAboveIgnored(comptime T: type, comptime value: T) !void {
+    const Int = @Int(.unsigned, @bitSizeOf(T));
+    const Outer = struct { field: T, other: u8 };
+    const Tagged = union(enum) { payload: T, other: u32 };
+    const S = struct {
+        noinline fn store(ptr: *T, v: T) void {
+            for (std.mem.asBytes(ptr)) |*byte| @as(*volatile u8, byte).* = 0xff;
+            inline for (@typeInfo(T).@"struct".field_names) |name| @field(ptr, name) = @field(v, name);
+        }
+        noinline fn load(ptr: *const T) T {
+            return ptr.*;
+        }
+        noinline fn eql(a: T, b: T) bool {
+            return a == b and !(a != b);
+        }
+        noinline fn select(a: T) u8 {
+            return if (a == value) 1 else 2;
+        }
+        noinline fn isZero(a: T) bool {
+            return if (a == @as(T, @bitCast(@as(Int, 0)))) true else false;
+        }
+        noinline fn toInt(a: T) Int {
+            return @bitCast(a);
+        }
+        noinline fn contains(items: []const T, needle: T) bool {
+            for (items) |item| if (item == needle) return true;
+            return false;
+        }
+        noinline fn elem(items: [2]T, index: usize) T {
+            return items[index];
+        }
+        noinline fn field(outer: Outer) T {
+            return outer.field;
+        }
+        noinline fn unwrap(opt: ?T) T {
+            return opt.?;
+        }
+        noinline fn payload(tagged: Tagged) T {
+            return switch (tagged) {
+                .payload => |t| t,
+                .other => unreachable,
+            };
+        }
+    };
+    var array: [2]T = undefined;
+    for (&array) |*elem| S.store(elem, value);
+    try expect(S.eql(S.load(&array[0]), value));
+    try expect(S.select(S.load(&array[0])) == 1);
+    try expect(S.isZero(S.load(&array[0])) == (@as(Int, @bitCast(value)) == 0));
+    try expect(S.toInt(S.load(&array[0])) == @as(Int, @bitCast(value)));
+    try expect(S.contains(&array, value));
+    try expect(S.eql(S.elem(array, 1), value));
+
+    var outer: Outer = undefined;
+    S.store(&outer.field, value);
+    try expect(S.eql(S.field(outer), value));
+    try expect(S.toInt(S.field(outer)) == @as(Int, @bitCast(value)));
+
+    var opt: ?T = value;
+    S.store(&opt.?, value);
+    try expect(S.eql(S.unwrap(opt), value));
+    try expect(S.select(S.unwrap(opt)) == 1);
+
+    var tagged: Tagged = .{ .payload = value };
+    S.store(&tagged.payload, value);
+    try expect(S.eql(S.payload(tagged), value));
+}
+
+test "undefined bits above the fields are ignored" {
+    if (builtin.zig_backend == .stage2_c) return error.SkipZigTest; // https://github.com/wazig-dev/wazig/issues/169
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const Bools = packed struct { a: bool, b: bool, c: bool };
+    try expectBitsAboveIgnored(Bools, .{ .a = true, .b = false, .c = true });
+    try expectBitsAboveIgnored(Bools, .{ .a = false, .b = false, .c = false });
+    const Signed = packed struct(i3) { a: i2, b: i1 };
+    try expectBitsAboveIgnored(Signed, .{ .a = -2, .b = -1 });
+    try expectBitsAboveIgnored(Signed, .{ .a = 1, .b = 0 });
+    try expectBitsAboveIgnored(packed struct(i8) { a: i8 }, .{ .a = -1 });
+    try expectBitsAboveIgnored(packed struct(u40) { a: u20, b: u20 }, .{ .a = 0x12345, .b = 6 });
+    try expectBitsAboveIgnored(packed struct(u70) { a: u35, b: u35 }, .{ .a = 0x12345, .b = 6 });
+}
+
+test "switch with undefined bits above the fields" {
+    if (builtin.zig_backend == .stage2_c) return error.SkipZigTest; // https://github.com/wazig-dev/wazig/issues/169
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const P = packed struct {
+        a: bool,
+        b: bool,
+        c: bool,
+
+        noinline fn store(ptr: *@This(), a: bool, b: bool, c: bool) void {
+            for (std.mem.asBytes(ptr)) |*byte| @as(*volatile u8, byte).* = 0xff;
+            ptr.a = a;
+            ptr.b = b;
+            ptr.c = c;
+        }
+        // Few prongs become a chain of comparisons, many a table.
+        noinline fn chain(items: [2]@This(), index: usize) u8 {
+            return switch (items[index]) {
+                .{ .a = true, .b = false, .c = true } => 1,
+                else => 2,
+            };
+        }
+        noinline fn table(items: [2]@This(), index: usize) u8 {
+            return switch (items[index]) {
+                .{ .a = false, .b = false, .c = false } => 1,
+                .{ .a = true, .b = false, .c = false } => 2,
+                .{ .a = false, .b = true, .c = false } => 3,
+                .{ .a = true, .b = true, .c = false } => 4,
+                .{ .a = false, .b = false, .c = true } => 5,
+                .{ .a = true, .b = false, .c = true } => 6,
+                else => 7,
+            };
+        }
+        noinline fn loop(items: [2]@This()) u8 {
+            return sw: switch (items[0]) {
+                .{ .a = false, .b = true, .c = false } => continue :sw items[1],
+                .{ .a = true, .b = false, .c = true } => 1,
+                else => 2,
+            };
+        }
+    };
+    var items: [2]P = undefined;
+    items[0].store(false, true, false);
+    items[1].store(true, false, true);
+    try expect(P.chain(items, 0) == 2);
+    try expect(P.chain(items, 1) == 1);
+    try expect(P.table(items, 0) == 3);
+    try expect(P.table(items, 1) == 6);
+    try expect(P.loop(items) == 1);
+}
+
+test "compare and exchange with undefined bits above the fields" {
+    if (builtin.zig_backend == .stage2_c) return error.SkipZigTest; // https://github.com/wazig-dev/wazig/issues/169
+    if (builtin.zig_backend == .stage2_x86_64) return error.SkipZigTest; // https://github.com/wazig-dev/wazig/issues/169
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const P = packed struct {
+        a: u3,
+
+        noinline fn compareAndSet(ptr: *@This(), expected: []const @This(), index: usize) bool {
+            return @cmpxchgStrong(@This(), ptr, expected[index], .{ .a = 7 }, .seq_cst, .seq_cst) == null;
+        }
+    };
+    var expected: [2]P = undefined;
+    for (std.mem.asBytes(&expected)) |*byte| @as(*volatile u8, byte).* = 0xf9;
+    var p: P = .{ .a = 1 };
+    try expect(P.compareAndSet(&p, &expected, 1));
+    try expectEqual(P{ .a = 7 }, p);
+}

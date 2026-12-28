@@ -129,4 +129,60 @@ ZIG_EXTERN_C bool ZigLLDLinkWasm(int argc, const char **argv, bool can_exit_earl
 ZIG_EXTERN_C bool ZigLLVMWriteArchive(const char *archive_name, const char **file_names, size_t file_name_count,
     ZigLLVMArchiveKind archive_kind, size_t *err_file_index_out, char **err_msg_out);
 
+// synchronize with codegen/llvm/bindings.zig::BitcodeSymbol
+struct ZigLLVMBitcodeSymbol {
+    const char *name_ptr;
+    size_t name_len;
+    // Null if the symbol is not in a comdat.
+    const char *comdat_name_ptr;
+    size_t comdat_name_len;
+    bool is_undefined;
+    bool is_weak;
+    bool is_hidden;
+    bool is_function;
+    bool is_tls;
+};
+
+// Calls `on_symbol` for each symbol of a bitcode file. The names are only valid during the call.
+// Fails if the bitcode is for another architecture than `arch`.
+//
+// On error, populates `*error_message`, which the caller frees using `free`, and returns `true`.
+ZIG_EXTERN_C bool ZigLLVMReadBitcodeSymbols(const char *bytes_ptr, size_t bytes_len, const char *arch, void *context,
+    void (*on_symbol)(void *context, const ZigLLVMBitcodeSymbol *symbol), char **error_message);
+
+// synchronize with codegen/llvm/bindings.zig::LtoInput
+struct ZigLLVMLtoInput {
+    // Has to be different for each input.
+    const char *id;
+    const char *bytes_ptr;
+    size_t bytes_len;
+    // One for each symbol, in the order of `ZigLLVMReadBitcodeSymbols`.
+    const uint8_t *resolutions_ptr;
+    size_t resolutions_len;
+};
+
+// synchronize with codegen/llvm/bindings.zig::LtoResolution
+enum ZigLLVMLtoResolution {
+    // The linker has chosen this definition.
+    ZigLLVMLtoResolution_Prevailing = 1,
+    // Something that is not bitcode uses the symbol, or it is exported.
+    ZigLLVMLtoResolution_Visible = 2,
+};
+
+// synchronize with codegen/llvm/bindings.zig::LtoReloc
+enum ZigLLVMLtoReloc : uint8_t {
+    ZigLLVMLtoReloc_Static,
+    ZigLLVMLtoReloc_PIC,
+    // As the options said that the bitcode was compiled with.
+    ZigLLVMLtoReloc_AsCompiled,
+};
+
+// Compiles bitcode files to object files, as one program. Calls `on_object` for each of them.
+//
+// On error, populates `*error_message`, which the caller frees using `free`, and returns `true`.
+// Other diagnostics go to stderr.
+ZIG_EXTERN_C bool ZigLLVMRunLto(const ZigLLVMLtoInput *inputs_ptr, size_t inputs_len, const char *cpu,
+    const char *features, unsigned opt_level, ZigLLVMLtoReloc reloc, bool wasm_exceptions, void *context,
+    void (*on_object)(void *context, const char *bytes_ptr, size_t bytes_len), char **error_message);
+
 #endif

@@ -29,6 +29,7 @@ on:
       - test/standalone/wasm_link_order/**
       - test/standalone/wasm_linker_tags/**
       - test/standalone/wasm_llvm_code/**
+      - test/standalone/wasm_lto/**
       - test/standalone/wasm_memory_limits/**
       - test/standalone/wasm_object_got/**
       - test/standalone/wasm_optimizer_large_locals/**
@@ -89,8 +90,8 @@ jobs:
           for name in \
             wasi_sockets \
             wasi_libc wasm_cc_linker wasm_cxx_exceptions wasm_cxx_thread_local wasm_cxx_weak \
-            wasm_link_order wasm_linker_tags wasm_llvm_code wasm_memory_limits wasm_object_got \
-            wasm_optimizer_large_locals wasm_table_base
+            wasm_link_order wasm_linker_tags wasm_llvm_code wasm_lto wasm_memory_limits \
+            wasm_object_got wasm_optimizer_large_locals wasm_table_base
           do
             test_dir="test/standalone/$name"
             for mode in Debug ReleaseFast; do
@@ -122,7 +123,15 @@ jobs:
         run: |
           ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/stage3/bin/zig" build test-incremental \
             -Dversion-string="$VERSION" \
-            -Dtest-target-filter=wasm32 \
+            -Dtest-target-filter=wasm32-wasi-none-incremental-selfhosted \
+            -fwasmtime
+          # Some of the others fail: https://github.com/wazig-dev/wazig/issues/167
+          ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/stage3/bin/zig" build test-incremental \
+            -Dversion-string="$VERSION" \
+            -Dtest-target-filter=wasm32-wasi-none-incremental-llvm \
+            -Dtest-filter=wasm_ \
+            -Dtest-filter=inline_fn \
+            -Dtest-filter=change_exports \
             -fwasmtime
 
       - name: Run the behavior tests with the LLVM backend

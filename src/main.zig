@@ -265,6 +265,7 @@ const Cmd = enum {
     @"ld.lld",
     @"lld-link",
     @"wasm-ld",
+    @"wasm-lto",
 
     cc,
     @"c++",
@@ -383,6 +384,10 @@ fn mainArgs(
         .@"ld.lld", .@"lld-link", .@"wasm-ld" => {
             dev.check(.lld_linker);
             return process.exit(try lldMain(arena, args, true));
+        },
+        .@"wasm-lto" => {
+            dev.check(.wasm_linker);
+            return process.exit(try @import("link/Wasm/Lto.zig").main(arena, io, args));
         },
         .cc => {
             dev.check(.cc_command);
@@ -4836,12 +4841,11 @@ fn createModule(
                 fatal("LTO requires LLVM, and this compiler was built without it", .{})
             else if (!target_util.hasLldSupport(target.ofmt))
                 fatal("LTO requires LLD, which does not support {t} files", .{target.ofmt})
-            else if (create_module.opts.use_lld == false)
-                fatal("LTO requires LLD, so it cannot be used with {s}", .{
-                    if (create_module.cli_linker) |linker| linker.arg else "-fno-lld",
-                })
             else
-                fatal("LTO requires LLD, which does not support C and C++ with threads on wasip3", .{}),
+                fatal("LTO requires LLD for {t} files, so it cannot be used with {s}", .{
+                    target.ofmt,
+                    if (create_module.cli_linker) |linker| linker.arg else "-fno-lld",
+                }),
             error.SanitizeThreadRequiresLibCpp => fatal("thread sanitization is (for now) implemented in C++, so it requires linking libc++", .{}),
             error.LibCRequiresLibUnwind => fatal("libc of the specified target requires linking libunwind", .{}),
             error.LibCppRequiresLibUnwind => fatal("libc++ requires linking libunwind", .{}),

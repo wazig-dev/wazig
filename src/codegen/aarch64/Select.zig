@@ -1512,6 +1512,9 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index, block_pred: ?Air.In
             switch (arg_vi.parent(isel)) {
                 .unallocated, .stack_slot => if (arg_vi.hint(isel)) |arg_ra| {
                     try arg_vi.defLiveIn(isel, arg_ra, comptime &.initFill(.free));
+                    const func_type = zcu.typeToFunc(.fromInterned(ip.getNav(isel.nav_index).resolved.?.type)).?;
+                    if (isel.foreignExtension(func_type.cc, isel.air.typeOfIndex(air.inst_index, ip))) |info|
+                        try isel.normalizeIntReg(arg_ra, arg_ra, info);
                 } else {
                     var arg_part_it = arg_vi.parts(isel);
                     while (arg_part_it.next()) |arg_part| {
@@ -1989,6 +1992,11 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index, block_pred: ?Air.In
                 }
             }
             try call.finishReturn(isel);
+            if (maybe_def_ret_vi != null) {
+                const cc = if (call_info.func_type) |func_type| func_type.cc else isel.target.cCallingConvention().?;
+                if (isel.foreignExtension(cc, isel.air.typeOfIndex(air.inst_index, ip))) |info|
+                    try isel.normalizeIntReg(.r0, .r0, info);
+            }
 
             try call.prepareCallee(isel);
             if (call_info.callee == .global) {
@@ -3485,14 +3493,13 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index, block_pred: ?Air.In
                         var agg_part_it = agg_vi.field(agg_ty, @divExact(field_bit_offset, 8), @divExact(field_bit_size, 8));
                         while (try agg_part_it.next(isel)) |agg_part| {
                             const agg_part_size = agg_part.vi.size(isel);
-                            var field_part_it = field_vi.value.field(ty_pl.ty, agg_part.offset, agg_part_size);
-                            if (try field_part_it.only(isel)) |field_part_vi| {
-                                try field_part_vi.copy(isel, field_ty, agg_part.vi);
+                            if (agg_part_size == field_vi.value.size(isel)) {
+                                try field_vi.value.copy(isel, field_ty, agg_part.vi);
                                 continue;
                             }
-                            // The aggregate's part spans several parts of the
-                            // field, as when a field crossing a register
-                            // boundary is returned in registers.
+                            // The aggregate has the field in several parts, as when a
+                            // field crossing a register boundary is returned in
+                            // registers. The field's own parts can be different.
                             try field_vi.value.copyField(
                                 isel,
                                 field_ty,
@@ -7450,7 +7457,12 @@ fn selectBitCast(isel: *Select, inst: Air.Inst.Index, air_tag: Air.Inst.Tag) !vo
             const dst_int_info = dst_ty.intInfo(zcu);
             const src_int_info: std.lang.Type.Int = if (src_tag == .bool) .{ .signedness = undefined, .bits = 1 } else src_ty.intInfo(zcu);
             assert(dst_int_info.bits == src_int_info.bits);
-            if (dst_tag != .@"struct" and src_tag != .@"struct" and src_tag != .bool and dst_int_info.signedness == src_int_info.signedness) {
+            // The bits of a packed type above its backing integer can be undefined.
+            const is_packed = switch (dst_tag) {
+                .@"struct", .@"union" => true,
+                else => src_tag == .@"struct" or src_tag == .@"union",
+            };
+            if (!is_packed and src_tag != .bool and dst_int_info.signedness == src_int_info.signedness) {
                 try dst_vi.value.move(isel, ty_op.operand);
             } else switch (dst_int_info.bits) {
                 0 => unreachable,
@@ -7493,6 +7505,8 @@ fn selectBitCast(isel: *Select, inst: Air.Inst.Index, air_tag: Air.Inst.Tag) !vo
                 },
                 64 => try dst_vi.value.move(isel, ty_op.operand),
                 65...127 => |dst_bits| {
+                    if (isel.target.cpu.arch.endian() != .little)
+                        return isel.fail("wide backing-integer conversion on big endian target", .{});
                     const src_vi = try isel.use(ty_op.operand);
                     var dst_hi64_it = dst_vi.value.field(dst_ty, 8, 8);
                     const dst_hi64_vi = try dst_hi64_it.only(isel);
@@ -8758,10 +8772,8 @@ fn selectAggregateInit(isel: *Select, inst: Air.Inst.Index) !void {
                         const field_vi = try isel.use(elems[field_index]);
                         var agg_part_it = agg_vi.value.field(agg_ty, field_offset, field_size);
                         while (try agg_part_it.next(isel)) |agg_part| {
-                            var field_part_it = field_vi.field(field_ty, agg_part.offset, agg_part.vi.size(isel));
-                            const field_part_vi = try field_part_it.only(isel);
-                            // The field's own parts may straddle this part.
-                            if (field_part_vi) |part_vi| try agg_part.vi.copy(isel, field_ty, part_vi) else try agg_vi.value.copyField(
+                            // The field's own parts can be different from those of the aggregate.
+                            if (agg_part.vi.size(isel) == field_size) try agg_part.vi.copy(isel, field_ty, field_vi) else try agg_vi.value.copyField(
                                 isel,
                                 agg_ty,
                                 field_offset + agg_part.offset,
@@ -8796,10 +8808,8 @@ fn selectAggregateInit(isel: *Select, inst: Air.Inst.Index) !void {
                     const field_vi = try isel.use(elem);
                     var agg_part_it = agg_vi.value.field(agg_ty, field_offset, field_size);
                     while (try agg_part_it.next(isel)) |agg_part| {
-                        var field_part_it = field_vi.field(field_ty, agg_part.offset, agg_part.vi.size(isel));
-                        const field_part_vi = try field_part_it.only(isel);
-                        // The field's own parts may straddle this part.
-                        if (field_part_vi) |part_vi| try agg_part.vi.copy(isel, field_ty, part_vi) else try agg_vi.value.copyField(
+                        // The field's own parts can be different from those of the aggregate.
+                        if (agg_part.vi.size(isel) == field_size) try agg_part.vi.copy(isel, field_ty, field_vi) else try agg_vi.value.copyField(
                             isel,
                             agg_ty,
                             field_offset + agg_part.offset,
@@ -9832,6 +9842,7 @@ fn atomicCmpxchg(isel: *Select, result_ty: ZigType, extra: Air.Cmpxchg, dst: ?Va
         .bits = int_info.?.bits,
     });
     try new_mat.finish(isel);
+    if (isel.packedExtension(ty)) |info| try isel.normalizeIntReg(expected_mat.ra, expected_mat.ra, info);
     try expected_mat.finish(isel);
     try ptr_mat.finish(isel);
 }
@@ -9905,6 +9916,8 @@ fn atomicRmw(isel: *Select, ptr: Air.Inst.Ref, extra: Air.AtomicRmw, dst: ?Value
     const loop_load = isel.instructions.items.len;
     try isel.emit(.ldxr(old, ptr_mat.ra.x(), @intCast(std.math.log2_int(u64, size)), acquire));
     isel.instructions.items[loop_branch] = .cbnz(status_ra.w(), -@as(i21, @intCast((loop_load - loop_branch) << 2)));
+    // `Min` and `Max` compare it.
+    if (isel.packedExtension(ty)) |info| try isel.normalizeIntReg(operand_mat.ra, operand_mat.ra, info);
     try operand_mat.finish(isel);
     try ptr_mat.finish(isel);
 }
@@ -10234,6 +10247,44 @@ fn elemPtr(
         },
     }
     try index_mat.finish(isel);
+}
+
+/// The backing integer of a packed struct or packed union, by which a register
+/// that holds a value of type `ty` must be extended before all of its bits are
+/// used, or null if that is not needed.
+///
+/// Such a value can come from memory in which only its fields were stored, so
+/// that the bits above them are still undefined, and a load of an element, a
+/// field or a payload does not extend it. The upper limb of a wider integer is
+/// always extended where it is used.
+fn packedExtension(isel: *Select, ty: ZigType) ?InternPool.Key.IntType {
+    const zcu = isel.pt.zcu;
+    switch (ty.zigTypeTag(zcu)) {
+        else => return null,
+        .@"struct", .@"union" => {},
+    }
+    const info = ty.intInfo(zcu);
+    return switch (info.bits) {
+        1...31, 33...63 => info,
+        else => null,
+    };
+}
+
+/// The integer by which a register that holds a parameter or result of type `ty` must be extended
+/// when it comes from a function with the calling convention `cc`, or null if that is not needed.
+///
+/// AAPCS64 does not define the bits above a small value, so code from other compilers can leave
+/// anything there. Apple's ABI requires that they are extended to 32 bits already.
+fn foreignExtension(isel: *Select, cc: std.lang.CallingConvention, ty: ZigType) ?InternPool.Key.IntType {
+    if (cc == .auto or cc == .naked or isel.target.os.tag.isDarwin()) return null;
+    const zcu = isel.pt.zcu;
+    const info: InternPool.Key.IntType = if (ty.toIntern() == .bool_type)
+        .{ .signedness = .unsigned, .bits = 1 }
+    else if (ty.isAbiInt(zcu))
+        ty.intInfo(zcu)
+    else
+        return null;
+    return if (info.bits < 32) info else null;
 }
 
 fn normalizeIntReg(isel: *Select, dst: Register.Alias, src: Register.Alias, info: InternPool.Key.IntType) !void {
@@ -12331,6 +12382,8 @@ fn beginLoopSwitch(isel: *Select, inst: Air.Inst.Index) !*Loop {
 fn loadLoopSwitchCondition(isel: *Select, inst: Air.Inst.Index, reg: Register) !void {
     const cond_vi = isel.live_values.get(inst).?;
     const slot = cond_vi.parent(isel).stack_slot;
+    const cond_ty = isel.air.typeOf(isel.air.unwrapSwitch(inst).operand, &isel.pt.zcu.intern_pool);
+    if (isel.packedExtension(cond_ty)) |info| try isel.normalizeIntReg(reg.alias, reg.alias, info);
     try isel.loadReg(reg.alias, cond_vi.size(isel), cond_vi.signedness(isel), slot.base, slot.offset);
     isel.freeReg(reg.alias);
 }
@@ -12440,7 +12493,11 @@ fn switchChain(isel: *Select, inst: Air.Inst.Index, loop: ?*Loop, cond_int_info:
         }
         if (loop != null) try isel.loadLoopSwitchCondition(inst, cond_reg);
     }
-    if (cond_mat) |mat| try mat.finish(isel);
+    if (cond_mat) |mat| {
+        if (isel.packedExtension(isel.air.typeOf(switch_br.operand, &zcu.intern_pool))) |info|
+            try isel.normalizeIntReg(mat.ra, mat.ra, info);
+        try mat.finish(isel);
+    }
 }
 
 /// The compare chain of a `switch_br` on an integer of 65 to
@@ -12649,7 +12706,11 @@ fn switchTable(
     try isel.emit(.adr(addr_ra.x(), @intCast((isel.instructions.items.len + 1 - table_label) << 2)));
     try isel.emitBranch(.{ .flags = .hi }, default_label);
     try isel.rangeCheck(cond_reg, idx_reg, min, max, null);
-    if (cond_mat) |mat| try mat.finish(isel) else try isel.loadLoopSwitchCondition(inst, cond_reg);
+    if (cond_mat) |mat| {
+        if (isel.packedExtension(isel.air.typeOf(switch_br.operand, &zcu.intern_pool))) |info|
+            try isel.normalizeIntReg(mat.ra, mat.ra, info);
+        try mat.finish(isel);
+    } else try isel.loadLoopSwitchCondition(inst, cond_reg);
     return true;
 }
 
@@ -12974,6 +13035,8 @@ fn zeroTestOperand(isel: *Select, cond_inst: Air.Inst.Index) !?struct { Value.In
             const size = ty.abiSize(zcu);
             if (size == 0 or size > 8) return null;
             if (!(ty.toIntern() == .bool_type or ty.isAbiInt(zcu) or ty.isPtrAtRuntime(zcu))) return null;
+            // `cmpUse` extends the operand first.
+            if (isel.packedExtension(ty) != null) return null;
             const operand, const constant = if (bin_op.rhs.toInterned()) |rhs|
                 .{ bin_op.lhs, rhs }
             else if (bin_op.lhs.toInterned()) |lhs|
@@ -13420,6 +13483,7 @@ fn cmpUse(
             .neq => .ne,
         });
 
+        const packed_extension = isel.packedExtension(ty);
         if (int_info.bits <= 64) if (isel.constantImmediate(rhs_vi)) |imm| {
             const sf: codegen.aarch64.encoding.Register.GeneralSize = if (lhs_vi.size(isel) <= 4) .word else .doubleword;
             if (AddSubtractImmediate.encode(.sub, imm, sf)) |enc| {
@@ -13432,6 +13496,7 @@ fn cmpUse(
                     .word => lhs_part_mat.ra.w(),
                     .doubleword => lhs_part_mat.ra.x(),
                 });
+                if (packed_extension) |info| try isel.normalizeIntReg(lhs_part_mat.ra, lhs_part_mat.ra, info);
                 try lhs_part_mat.finish(isel);
                 return;
             }
@@ -13507,6 +13572,9 @@ fn cmpUse(
                         });
                 }
             }
+            // In place as well, for the same reason.
+            if (packed_extension) |info| for ([_]Register.Alias{ lhs_part_mat.ra, rhs_part_mat.ra }) |part_ra|
+                try isel.normalizeIntReg(part_ra, part_ra, info);
             try rhs_part_mat.finish(isel);
             try lhs_part_mat.finish(isel);
         }

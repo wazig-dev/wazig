@@ -335,6 +335,65 @@ extern fn ZigLLVMWriteArchive(
     err_msg_out: *[*:0]u8,
 ) bool;
 
+pub const BitcodeSymbol = extern struct {
+    name_ptr: [*]const u8,
+    name_len: usize,
+    comdat_name_ptr: ?[*]const u8,
+    comdat_name_len: usize,
+    is_undefined: bool,
+    is_weak: bool,
+    is_hidden: bool,
+    is_function: bool,
+    is_tls: bool,
+};
+
+pub const ReadBitcodeSymbols = ZigLLVMReadBitcodeSymbols;
+extern fn ZigLLVMReadBitcodeSymbols(
+    bytes_ptr: [*]const u8,
+    bytes_len: usize,
+    arch: [*:0]const u8,
+    context: *anyopaque,
+    on_symbol: *const fn (context: *anyopaque, symbol: *const BitcodeSymbol) callconv(.c) void,
+    error_message: *[*:0]u8,
+) bool;
+
+pub const LtoResolution = packed struct(u8) {
+    /// The linker has chosen this definition.
+    prevailing: bool = false,
+    /// Something that is not bitcode uses the symbol, or it is exported.
+    visible: bool = false,
+    _: u6 = 0,
+};
+
+pub const LtoReloc = enum(u8) {
+    static,
+    pic,
+    /// As the options said that the bitcode was compiled with.
+    as_compiled,
+};
+
+pub const LtoInput = extern struct {
+    id: [*:0]const u8,
+    bytes_ptr: [*]const u8,
+    bytes_len: usize,
+    resolutions_ptr: [*]const LtoResolution,
+    resolutions_len: usize,
+};
+
+pub const RunLto = ZigLLVMRunLto;
+extern fn ZigLLVMRunLto(
+    inputs_ptr: [*]const LtoInput,
+    inputs_len: usize,
+    cpu: [*:0]const u8,
+    features: [*:0]const u8,
+    opt_level: c_uint,
+    reloc: LtoReloc,
+    wasm_exceptions: bool,
+    context: *anyopaque,
+    on_object: *const fn (context: *anyopaque, bytes_ptr: [*]const u8, bytes_len: usize) callconv(.c) void,
+    error_message: *[*:0]u8,
+) bool;
+
 pub const ParseCommandLineOptions = ZigLLVMParseCommandLineOptions;
 extern fn ZigLLVMParseCommandLineOptions(argc: usize, argv: [*]const [*:0]const u8) void;
 

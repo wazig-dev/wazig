@@ -23,6 +23,7 @@ pub fn build(b: *std.Build) void {
         // .NET passes the path of this linker of the WASI SDK.
         &.{"-fuse-ld=C:\\wasi-sdk\\bin\\wasm-component-ld.exe"},
         &.{"-flto=auto"},
+        &.{ "-flto", "-fuse-ld=wazig" },
         &.{ "-flto=thin", "-fuse-ld=lld" },
     }) |options| {
         for ([_][]const u8{ "wasm32-wasip1", "wasm32-wasip2" }) |target| {
@@ -39,7 +40,7 @@ pub fn build(b: *std.Build) void {
 
     // Which linker was used.
     expectMessage(b, run_step, "wasm32-wasip1", &.{ "-v", "-fuse-ld=lld" }, 0, "wasm-ld ");
-    expectMessage(b, run_step, "wasm32-wasip1", &.{ "-flto", "-fuse-ld=wazig" }, 1, "LTO requires LLD, so it cannot be used with -fuse-ld=wazig");
+    expectMessage(b, run_step, "x86_64-linux-musl", &.{ "-flto", "-fuse-ld=wazig" }, 1, "LTO requires LLD for elf files, so it cannot be used with -fuse-ld=wazig");
 
     // Clang does not accept unknown linkers for WebAssembly either, but only if it links.
     expectMessage(b, run_step, "wasm32-wasip1", &.{"-fuse-ld=mold"}, 1, "option '-fuse-ld=mold' is not supported");
@@ -50,23 +51,6 @@ pub fn build(b: *std.Build) void {
     compile.expectStdErrEqual("");
     compile.expectExitCode(0);
     run_step.dependOn(&compile.step);
-
-    // Bitcode needs LLD, also if it is in an archive.
-    const bitcode = b.addSystemCommand(&.{ b.graph.zig_exe, "cc", "-target", "wasm32-wasip1", "-flto", "-c" });
-    bitcode.addFileArg(b.path("add.c"));
-    const object = bitcode.addPrefixedOutputFileArg("-o", "add.o");
-    const ar = b.addSystemCommand(&.{ b.graph.zig_exe, "ar", "rcs" });
-    const archive = ar.addOutputFileArg("libadd.a");
-    ar.addFileArg(object);
-    for ([_]std.Build.LazyPath{ object, archive }, [_][]const u8{ "this file", "add.o" }) |input, name| {
-        const cc = b.addSystemCommand(&.{ b.graph.zig_exe, "cc", "-target", "wasm32-wasip1", "-fuse-ld=wazig" });
-        cc.addFileArg(b.path("main.c"));
-        cc.addFileArg(input);
-        _ = cc.addPrefixedOutputFileArg("-o", "main.wasm");
-        cc.expectExitCode(1);
-        cc.expectStdErrMatch(b.fmt("{s} is LLVM bitcode, for example from -flto, and wazig's own linker cannot link it", .{name}));
-        run_step.dependOn(&cc.step);
-    }
 
     // LTO needs the LLVM backend, also for targets where Debug builds use another one.
     for ([_]?[]const u8{ null, "-fno-llvm" }) |option| {

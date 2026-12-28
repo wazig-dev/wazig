@@ -182078,7 +182078,9 @@ fn airBitCast(self: *CodeGen, inst: Air.Inst.Index) !void {
             else => {},
         }
 
-        if (dst_ty.isAbiInt(zcu) and src_ty.isAbiInt(zcu) and src_ty.zigTypeTag(zcu) != .@"struct" and
+        // The bits of a packed type above its backing integer can be undefined.
+        if (dst_ty.isAbiInt(zcu) and src_ty.isAbiInt(zcu) and
+            src_ty.zigTypeTag(zcu) != .@"struct" and src_ty.zigTypeTag(zcu) != .@"union" and
             dst_ty.intInfo(zcu).signedness == src_ty.intInfo(zcu).signedness) break :result dst_mcv;
 
         const abi_size = dst_ty.abiSize(zcu);
