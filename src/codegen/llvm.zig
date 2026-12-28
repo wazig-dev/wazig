@@ -3793,7 +3793,7 @@ pub const Object = struct {
             .eu_payload => |eu_ptr| try o.lowerPtr(
                 eu_ptr,
                 offset + codegen.errUnionPayloadOffset(
-                    Value.fromInterned(eu_ptr).typeOf(zcu).childType(zcu),
+                    Value.fromInterned(eu_ptr).typeOf(zcu).childType(zcu).errorUnionPayload(zcu),
                     zcu,
                 ),
             ),
