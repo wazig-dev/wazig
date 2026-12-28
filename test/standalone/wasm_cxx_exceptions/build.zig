@@ -84,6 +84,15 @@ pub fn build(b: *std.Build) void {
             addRun(b, run_step, exe, os_tag, main_output);
         }
 
+        // The CPU feature is enough for C++.
+        const feature_only_cxx = b.addExecutable(.{
+            .name = b.fmt("eh-{t}-feature-only", .{os_tag}),
+            .root_module = createModule(b, target, optimize),
+        });
+        feature_only_cxx.root_module.addCSourceFiles(.{ .files = &.{ "main.cpp", "archive_exceptions.cpp" } });
+        link_step.dependOn(&feature_only_cxx.step);
+        addRun(b, run_step, feature_only_cxx, os_tag, main_output);
+
         const no_lld = addExecutable(b, target, optimize, b.fmt("eh-{t}-no-lld", .{os_tag}));
         no_lld.use_lld = false;
         link_step.dependOn(&no_lld.step);
@@ -261,6 +270,41 @@ pub fn build(b: *std.Build) void {
         "-wasm-enable-eh",
     }, "exceptions.cpp", "eh.s");
     expectAssemblyMatch(b, run_step, eh_asm, "try_table", true);
+
+    // `-fexceptions`, which the launchers of `wazig wasi-sdk` pass, turns exceptions on, but does not
+    // say how they work.
+    const feature_asm = compileToAssembly(b, "c++", &.{
+        "-target",
+        "wasm32-wasip1",
+        "-mcpu=generic+exception_handling",
+        "-fexceptions",
+        "-O2",
+    }, "exceptions.cpp", "feature.s");
+    expectAssemblyMatch(b, run_step, feature_asm, "try_table", true);
+
+    const no_exceptions = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "c++",
+        "-target",
+        "wasm32-wasip2",
+        "-mcpu=generic+exception_handling",
+        "-fexceptions",
+        "-fno-exceptions",
+        "-c",
+    });
+    no_exceptions.addFileArg(b.path("no_exceptions.cpp"));
+    no_exceptions.addArgs(&.{ "-o", "/dev/null" });
+    run_step.dependOn(&no_exceptions.step);
+
+    // There is no library that catches exceptions here, so the program must not need one.
+    const freestanding_asm = compileToAssembly(b, "c++", &.{
+        "-target",
+        "wasm32-freestanding",
+        "-mcpu=generic+exception_handling",
+        "-O2",
+    }, "exceptions.cpp", "freestanding.s");
+    expectAssemblyMatch(b, run_step, freestanding_asm, "might_throw", true);
+    expectAssemblyMatch(b, run_step, freestanding_asm, "try_table|__cxa_begin_catch", false);
 
     const sjlj_asm = compileToAssembly(b, "cc", &.{
         "-target",
