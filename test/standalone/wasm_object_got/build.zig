@@ -1,4 +1,5 @@
 const std = @import("std");
+const data_symbols = @import("data_symbols.zig");
 const object_exports = @import("object_exports.zig");
 
 pub fn build(b: *std.Build) void {
@@ -327,6 +328,7 @@ pub fn build(b: *std.Build) void {
     }
     object_exports.add(b, optimize, run_step, link_step);
     run_step.dependOn(link_step);
+    data_symbols.add(b, optimize, run_step);
     b.default_step = link_step;
 }
 

@@ -731,6 +731,12 @@ pub fn dataResolutionByName(wasm: *const Wasm, name: String) ?ObjectDataImport.R
     return null;
 }
 
+/// The global that holds the address of an exported variable.
+pub fn exportedDataGlobal(wasm: *const Wasm, name: String) ?GotGlobal {
+    const resolution = wasm.dataResolutionByName(name) orelse return null;
+    return if (resolution.flags(wasm).tls) .{ .tls_data_import = name } else .{ .data_import = name };
+}
+
 /// Index into `Wasm.globals`.
 pub const GlobalIndex = enum(u32) {
     _,
@@ -1729,7 +1735,7 @@ pub const GlobalImport = extern struct {
                 .asm_global => |i| i.name(wasm),
                 .got_global => |i| switch (i.value(wasm)) {
                     .data => |data| data.ptr(wasm).name.slice(wasm),
-                    .data_import => |symbol_name| symbol_name.slice(wasm),
+                    .data_import, .tls_data_import => |symbol_name| symbol_name.slice(wasm),
                     .function => |function| function.ptr(wasm).name.slice(wasm),
                     .function_import => |symbol_name| symbol_name.slice(wasm),
                 },
@@ -1774,6 +1780,8 @@ pub const GlobalImport = extern struct {
 pub const GotGlobal = union(enum) {
     data: ObjectData.Index,
     data_import: String,
+    /// For an exported thread-local variable: its offset in the block of a thread.
+    tls_data_import: String,
     function: ObjectFunctionIndex,
     function_import: String,
 
@@ -2288,9 +2296,13 @@ pub const ObjectDataImport = extern struct {
         __zig_error_name_table,
         __zig_tag_names,
         __zig_tag_name_table,
+        __data_end,
+        __dso_handle,
         __global_base,
         __heap_base,
         __heap_end,
+        __stack_high,
+        __stack_low,
         __wasm_first_page_end,
         /// Next, an `ObjectData.Index`.
         /// Next, index into `uavs_obj` or `uavs_exe` depending on whether emitting an object.
@@ -2305,9 +2317,13 @@ pub const ObjectDataImport = extern struct {
             __zig_error_name_table,
             __zig_tag_names,
             __zig_tag_name_table,
+            __data_end,
+            __dso_handle,
             __global_base,
             __heap_base,
             __heap_end,
+            __stack_high,
+            __stack_low,
             __wasm_first_page_end,
             object: ObjectData.Index,
             uav_exe: UavsExeIndex,
@@ -2323,9 +2339,13 @@ pub const ObjectDataImport = extern struct {
                 .__zig_error_name_table => .__zig_error_name_table,
                 .__zig_tag_names => .__zig_tag_names,
                 .__zig_tag_name_table => .__zig_tag_name_table,
+                .__data_end => .__data_end,
+                .__dso_handle => .__dso_handle,
                 .__global_base => .__global_base,
                 .__heap_base => .__heap_base,
                 .__heap_end => .__heap_end,
+                .__stack_high => .__stack_high,
+                .__stack_low => .__stack_low,
                 .__wasm_first_page_end => .__wasm_first_page_end,
                 _ => {
                     const object_index = @backingInt(r) - first_object;
@@ -2362,15 +2382,36 @@ pub const ObjectDataImport = extern struct {
                 .__zig_error_name_table => .__zig_error_name_table,
                 .__zig_tag_names => .__zig_tag_names,
                 .__zig_tag_name_table => .__zig_tag_name_table,
+                .__data_end => .__data_end,
+                .__dso_handle => .__dso_handle,
                 .__global_base => .__global_base,
                 .__heap_base => .__heap_base,
                 .__heap_end => .__heap_end,
+                .__stack_high => .__stack_high,
+                .__stack_low => .__stack_low,
                 .__wasm_first_page_end => .__wasm_first_page_end,
                 .object => |i| @fromBackingInt(@intCast(first_object + @backingInt(i))),
                 inline .uav_exe, .uav_obj => |i| @fromBackingInt(@intCast(first_object + wasm.object_datas.items.len + @backingInt(i))),
                 .nav_exe => |i| @fromBackingInt(@intCast(first_object + wasm.object_datas.items.len + wasm.uavs_exe.entries.len + @backingInt(i))),
                 .nav_obj => |i| @fromBackingInt(@intCast(first_object + wasm.object_datas.items.len + wasm.uavs_obj.entries.len + @backingInt(i))),
             };
+        }
+
+        /// The linker defines these symbols if something refers to them and nothing defines them.
+        pub fn fromSyntheticName(wasm: *const Wasm, name_string: String) ?Resolution {
+            inline for (.{
+                .__data_end,
+                .__dso_handle,
+                .__global_base,
+                .__heap_base,
+                .__heap_end,
+                .__stack_high,
+                .__stack_low,
+                .__wasm_first_page_end,
+            }) |tag| {
+                if (name_string == @field(wasm.preloaded_strings, @tagName(tag))) return tag;
+            }
+            return null;
         }
 
         pub fn fromObjectDataIndex(wasm: *const Wasm, object_data_index: ObjectData.Index) Resolution {
@@ -2403,9 +2444,13 @@ pub const ObjectDataImport = extern struct {
                 .__zig_error_name_table,
                 .__zig_tag_names,
                 .__zig_tag_name_table,
+                .__data_end,
+                .__dso_handle,
                 .__global_base,
                 .__heap_base,
                 .__heap_end,
+                .__stack_high,
+                .__stack_low,
                 .__wasm_first_page_end,
                 .uav_exe,
                 .uav_obj,
@@ -2429,9 +2474,13 @@ pub const ObjectDataImport = extern struct {
                 .__zig_error_name_table => .{ .segment = .__zig_error_name_table, .offset = 0 },
                 .__zig_tag_names => .{ .segment = .__zig_tag_names, .offset = 0 },
                 .__zig_tag_name_table => .{ .segment = .__zig_tag_name_table, .offset = 0 },
+                .__data_end,
+                .__dso_handle,
                 .__global_base,
                 .__heap_base,
                 .__heap_end,
+                .__stack_high,
+                .__stack_low,
                 .__wasm_first_page_end,
                 => unreachable,
                 .uav_exe => |i| .{ .segment = .pack(wasm, .{ .uav_exe = i }), .offset = 0 },
@@ -2449,11 +2498,15 @@ pub const ObjectDataImport = extern struct {
                 .__zig_tag_names,
                 .__zig_tag_name_table,
                 => .{ .binding = .local },
+                .__data_end,
+                .__dso_handle,
                 .__global_base,
                 .__heap_base,
                 .__heap_end,
+                .__stack_high,
+                .__stack_low,
                 .__wasm_first_page_end,
-                => unreachable,
+                => .{ .visibility_hidden = true, .absolute = true },
                 .object => |i| i.ptr(wasm).flags,
                 inline .nav_exe, .nav_obj => |i| {
                     const zcu = wasm.base.comp.zcu.?;
@@ -2498,9 +2551,13 @@ pub const ObjectDataImport = extern struct {
                 .__zig_error_name_table => @tagName(.__zig_error_name_table),
                 .__zig_tag_names => @tagName(.__zig_tag_names),
                 .__zig_tag_name_table => @tagName(.__zig_tag_name_table),
+                .__data_end => @tagName(.__data_end),
+                .__dso_handle => @tagName(.__dso_handle),
                 .__global_base => @tagName(.__global_base),
                 .__heap_base => @tagName(.__heap_base),
                 .__heap_end => @tagName(.__heap_end),
+                .__stack_high => @tagName(.__stack_high),
+                .__stack_low => @tagName(.__stack_low),
                 .__wasm_first_page_end => @tagName(.__wasm_first_page_end),
                 inline .uav_exe, .uav_obj => |i| std.mem.print(buf, "__anon_{d}", .{i}) catch unreachable,
                 inline .nav_exe, .nav_obj => |i| i.name(wasm),
@@ -2526,7 +2583,15 @@ pub const ObjectDataImport = extern struct {
                     const elem_size = Zcu.Type.slice_const_u8_sentinel_0.abiSize(zcu);
                     return @intCast(table_len * elem_size);
                 },
-                .__global_base, .__heap_base, .__heap_end, .__wasm_first_page_end => 0,
+                .__data_end,
+                .__dso_handle,
+                .__global_base,
+                .__heap_base,
+                .__heap_end,
+                .__stack_high,
+                .__stack_low,
+                .__wasm_first_page_end,
+                => 0,
                 .object => |i| i.ptr(wasm).size,
                 inline .uav_exe, .uav_obj, .nav_exe, .nav_obj => |i| i.value(wasm).code.len,
             };
@@ -2996,12 +3061,16 @@ pub const Func = extern struct {
 /// Type reflection is used on the field names to autopopulate each field
 /// during initialization.
 const PreloadedStrings = struct {
+    __data_end: String,
+    __dso_handle: String,
     __global_base: String,
     __heap_base: String,
     __heap_end: String,
     __indirect_function_table: String,
     __linear_memory: String,
     __memory_base: String,
+    __stack_high: String,
+    __stack_low: String,
     __stack_pointer: String,
     __table_base: String,
     __tls_align: String,
@@ -4575,12 +4644,26 @@ pub fn prelink(wasm: *Wasm, prog_node: std.Progress.Node) link.Error!void {
     }
     if (!is_obj) {
         for (wasm.missing_exports.keys()) |name| {
+            const synthetic = ObjectDataImport.Resolution.fromSyntheticName(wasm, name);
+            if (synthetic) |resolution| switch (resolution) {
+                // These are globals already.
+                .__heap_base, .__heap_end => {},
+                else => {
+                    const gop = try wasm.object_data_imports.getOrPut(gpa, name);
+                    if (!gop.found_existing) gop.value_ptr.* = .{
+                        // Weak, so that a definition in Zig code wins.
+                        .flags = .{ .binding = .weak, .undefined = true },
+                        .source_location = .none,
+                        .resolution = .unresolved,
+                    };
+                },
+            };
             const import_index_usize = wasm.object_data_imports.getIndex(name) orelse continue;
             const import_index: ObjectDataImport.Index = @fromBackingInt(@intCast(import_index_usize));
             const import = import_index.value(wasm);
-            if (import.resolution == .unresolved) continue;
+            if (import.resolution == .unresolved and synthetic == null) continue;
             try markDataImport(wasm, name, import, import_index);
-            try markGotGlobal(wasm, .{ .data_import = name });
+            try markGotGlobal(wasm, wasm.exportedDataGlobal(name).?);
         }
     }
 
@@ -4884,14 +4967,8 @@ pub fn markDataImport(
 
     if (import.resolution == .unresolved) {
         if (!is_obj) {
-            if (name == wasm.preloaded_strings.__global_base) {
-                import.resolution = .__global_base;
-            } else if (name == wasm.preloaded_strings.__heap_base) {
-                import.resolution = .__heap_base;
-            } else if (name == wasm.preloaded_strings.__heap_end) {
-                import.resolution = .__heap_end;
-            } else if (name == wasm.preloaded_strings.__wasm_first_page_end) {
-                import.resolution = .__wasm_first_page_end;
+            if (ObjectDataImport.Resolution.fromSyntheticName(wasm, name)) |resolution| {
+                import.resolution = resolution;
             } else if (import.flags.binding == .weak) {
                 return;
             } else {
@@ -5768,9 +5845,14 @@ pub fn uavAddr(wasm: *const Wasm, ip_index: InternPool.Index) u64 {
 pub fn syntheticDataAddr(wasm: *const Wasm, resolution: ObjectDataImport.Resolution) ?u64 {
     const virtual_addrs = wasm.flush_buffer.virtual_addrs;
     return switch (resolution.unpack(wasm)) {
+        .__data_end => virtual_addrs.data_end,
+        // Any address that is unique to the module will do. `wasm-ld` uses the same one.
+        .__dso_handle => virtual_addrs.global_base,
         .__global_base => virtual_addrs.global_base,
         .__heap_base => virtual_addrs.heap_base,
         .__heap_end => virtual_addrs.heap_end,
+        .__stack_high => virtual_addrs.stack_pointer,
+        .__stack_low => virtual_addrs.stack_low,
         .__wasm_first_page_end => virtual_addrs.wasm_first_page_end,
         else => null,
     };
@@ -5815,9 +5897,13 @@ pub fn navAddr(wasm: *const Wasm, nav_index: InternPool.Nav.Index) u64 {
                         const segment_base_addr = wasm.flush_buffer.data_segments.get(ds_id).?;
                         return segment_base_addr + object_data.offset;
                     },
+                    .__data_end,
+                    .__dso_handle,
                     .__global_base,
                     .__heap_base,
                     .__heap_end,
+                    .__stack_high,
+                    .__stack_low,
                     .__wasm_first_page_end,
                     => return wasm.syntheticDataAddr(import.resolution).?,
                     .uav_exe,
@@ -5838,6 +5924,9 @@ pub fn navAddr(wasm: *const Wasm, nav_index: InternPool.Nav.Index) u64 {
             if (wasm.flush_buffer.data_exports.get(symbol_name)) |symbol| {
                 const data_loc = symbol.resolution.dataLoc(wasm);
                 return wasm.flush_buffer.data_segments.get(data_loc.segment).? + data_loc.offset;
+            }
+            if (ObjectDataImport.Resolution.fromSyntheticName(wasm, symbol_name)) |resolution| {
+                return wasm.syntheticDataAddr(resolution).?;
             }
         },
         else => {},

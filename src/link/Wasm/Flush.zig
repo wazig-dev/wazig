@@ -502,6 +502,9 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                         f.data_imports.swapRemoveAt(i);
                         continue;
                     }
+                } else if (!is_obj and Wasm.ObjectDataImport.Resolution.fromSyntheticName(wasm, symbol_name) != null) {
+                    f.data_imports.swapRemoveAt(i);
+                    continue;
                 }
                 i += 1;
             }
@@ -695,6 +698,17 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     }
 
     if (!is_obj) {
+        // `prelink` made a global for the address of each of these variables.
+        var data_i: usize = 0;
+        while (data_i < f.missing_exports.entries.len) {
+            const name = f.missing_exports.keys()[data_i];
+            const has_global = if (wasm.exportedDataGlobal(name)) |got| wasm.got_globals.contains(got) else false;
+            if (has_global) {
+                try exportObjectDataAddress(wasm, name);
+                f.missing_exports.swapRemoveAt(data_i);
+            } else data_i += 1;
+        }
+
         try wasm.exportSyntheticObjectGlobals(gpa, &f.missing_exports);
 
         if (wasm.shouldExportStackPointer()) {
@@ -1029,6 +1043,8 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     const virtual_addrs = &f.virtual_addrs;
     virtual_addrs.* = .{
         .global_base = undefined,
+        .data_end = undefined,
+        .stack_low = undefined,
         .stack_pointer = undefined,
         .heap_base = undefined,
         .heap_end = undefined,
@@ -1041,6 +1057,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
 
     if (place_stack_first and !is_obj) {
         memory_ptr = stack_alignment.forward(memory_ptr);
+        virtual_addrs.stack_low = memory_ptr;
         memory_ptr = std.math.add(u64, memory_ptr, wasm.base.stack_size) catch {
             diags.addError("stack size {d} overflows the memory address space", .{wasm.base.stack_size});
             return error.AlreadyReported;
@@ -1159,8 +1176,11 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         };
     }
 
+    virtual_addrs.data_end = memory_ptr;
+
     if (!place_stack_first and !is_obj) {
         memory_ptr = stack_alignment.forward(memory_ptr);
+        virtual_addrs.stack_low = memory_ptr;
         memory_ptr = std.math.add(u64, memory_ptr, wasm.base.stack_size) catch {
             diags.addError("stack size {d} overflows the memory address space", .{wasm.base.stack_size});
             return error.AlreadyReported;
@@ -1528,6 +1548,13 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                             is64,
                         );
                     },
+                    .tls_data_import => |name| try appendGlobal(
+                        gpa,
+                        binary_bytes,
+                        0,
+                        RelocAddr.fromSymbolNameTls(wasm, name, 0).addr,
+                        is64,
+                    ),
                     .function => |function| try appendGlobal(
                         gpa,
                         binary_bytes,
@@ -2426,6 +2453,9 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
 
 const VirtualAddrs = struct {
     global_base: u64,
+    data_end: u64,
+    stack_low: u64,
+    /// The initial value, which is the upper end of the stack.
     stack_pointer: u64,
     heap_base: u64,
     heap_end: u64,
@@ -2878,8 +2908,7 @@ fn exportObjectDataAddress(wasm: *Wasm, name: String) !void {
     const import_index: Wasm.ObjectDataImport.Index = @fromBackingInt(@intCast(import_index_usize));
     try wasm.markDataImport(name, import_index.value(wasm), import_index);
 
-    const got: Wasm.GotGlobal = .{ .data_import = name };
-    const got_index = wasm.got_globals.getIndex(got).?;
+    const got_index = wasm.got_globals.getIndex(wasm.exportedDataGlobal(name).?).?;
     const resolution: Wasm.GlobalImport.Resolution = .pack(wasm, .{
         .got_global = @fromBackingInt(@intCast(got_index)),
     });
