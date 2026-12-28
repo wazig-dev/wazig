@@ -589,10 +589,7 @@ const SocketState = struct {
     sndtimeo_ns: u64 = 0,
     reuseaddr: bool = false,
     nodelay: bool = false,
-    network_error: ?NetworkErrorFn = null,
 };
-
-pub const NetworkErrorFn = *const fn (i32, wasi.errno_t) callconv(.c) wasi.errno_t;
 
 /// The Preview 1 adapter can allocate descriptors through at least 134 after
 /// stdio and preopens. Keep sockets in a disjoint high range.
@@ -630,7 +627,7 @@ fn socketState() *SocketGlobalState {
     return &socket_state;
 }
 
-pub fn socketErrorToErrno(code: u8) wasi.errno_t {
+fn socketErrorToErrno(code: u8) wasi.errno_t {
     return switch (code) {
         0 => .IO,
         1 => .ACCES,
@@ -667,15 +664,16 @@ fn socketResult8(ret: *const [8]u8, out: *i32) wasi.errno_t {
     return .SUCCESS;
 }
 
-fn streamErrorToErrno(sock: *SocketState, handle: i32, fallback: wasi.errno_t) wasi.errno_t {
-    if (sock.network_error) |resolve| return resolve(handle, fallback);
+/// The function that gives the exact code, `network-error-code`, is unstable: a program that
+/// imports it only starts if the runtime turns it on.
+fn streamErrorToErrno(handle: i32, assumed: wasi.errno_t) wasi.errno_t {
     @"[resource-drop]error"(handle);
-    return fallback;
+    return assumed;
 }
 
-fn streamResultToErrno(sock: *SocketState, ret: *const [12]u8) wasi.errno_t {
+fn streamResultToErrno(ret: *const [12]u8) wasi.errno_t {
     if (ret[0] == 0) return .SUCCESS;
-    return if (ret[4] == 1) .PIPE else streamErrorToErrno(sock, std.mem.readInt(i32, ret[8..12], .little), .PIPE);
+    return if (ret[4] == 1) .PIPE else streamErrorToErrno(std.mem.readInt(i32, ret[8..12], .little), .PIPE);
 }
 
 fn ensureNetwork() i32 {
@@ -2215,7 +2213,7 @@ fn tcpRead(
                 sock.rd_eof = true;
                 return .SUCCESS;
             }
-            const err = streamErrorToErrno(sock, std.mem.readInt(i32, ret[8..12], .little), .CONNRESET);
+            const err = streamErrorToErrno(std.mem.readInt(i32, ret[8..12], .little), .CONNRESET);
             sock.pending_error = err;
             return if (out_read.* > 0) .SUCCESS else err;
         }
@@ -2256,7 +2254,7 @@ fn prefetchTcp(sock: *SocketState) wasi.errno_t {
             sock.rd_eof = true;
             return .SUCCESS;
         }
-        const err = streamErrorToErrno(sock, std.mem.readInt(i32, ret[8..12], .little), .CONNRESET);
+        const err = streamErrorToErrno(std.mem.readInt(i32, ret[8..12], .little), .CONNRESET);
         sock.pending_error = err;
         return err;
     }
@@ -2322,17 +2320,17 @@ fn tcpWrite(
     var flush_ret: [12]u8 align(4) = @splat(0);
     if (sock.sndtimeo_ns == 0) {
         @"[method]output-stream.blocking-flush"(sock.output, &flush_ret);
-        return streamResultToErrno(sock, &flush_ret);
+        return streamResultToErrno(&flush_ret);
     }
     @"[method]output-stream.flush"(sock.output, &flush_ret);
-    const flush_err = streamResultToErrno(sock, &flush_ret);
+    const flush_err = streamResultToErrno(&flush_ret);
     if (flush_err != .SUCCESS) return flush_err;
     const pollable = @"[method]output-stream.subscribe"(sock.output);
     if (!waitOwnedPollable(pollable, sock.sndtimeo_ns)) return .AGAIN;
     var check: [16]u8 align(8) = @splat(0);
     @"[method]output-stream.check-write"(sock.output, &check);
     if (check[0] == 0) return .SUCCESS;
-    return if (check[8] == 1) .PIPE else streamErrorToErrno(sock, std.mem.readInt(i32, check[12..16], .little), .PIPE);
+    return if (check[8] == 1) .PIPE else streamErrorToErrno(std.mem.readInt(i32, check[12..16], .little), .PIPE);
 }
 
 const AbiIpv4SocketAddress = extern struct {
@@ -3040,12 +3038,6 @@ pub fn isSocketFd(fd: wasi.fd_t) bool {
     return getSocket(fd) != null;
 }
 
-pub fn setSocketNetworkError(fd: wasi.fd_t, resolve: NetworkErrorFn) wasi.errno_t {
-    const sock = getSocket(fd) orelse return .BADF;
-    sock.network_error = resolve;
-    return .SUCCESS;
-}
-
 pub const FdPollErrorStatus = struct {
     valid: bool,
     has_err: bool,
@@ -3396,7 +3388,7 @@ pub fn poll_oneoff(
                             event_err = if (check[8] == 1)
                                 .PIPE
                             else
-                                streamErrorToErrno(sock, std.mem.readInt(i32, check[12..16], .little), .PIPE);
+                                streamErrorToErrno(std.mem.readInt(i32, check[12..16], .little), .PIPE);
                             sock.pending_error = event_err;
                         } else {
                             nbytes = std.mem.readInt(u64, check[8..16], .little);

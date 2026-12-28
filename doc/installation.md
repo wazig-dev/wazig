@@ -85,6 +85,17 @@ Programs for Preview 2 and 3 can use sockets and DNS, if the runtime allows it. 
 
 .NET console apps for WASI 0.2 work with this layout. Apps that use `System.Net.Sockets` do not link yet: they need `descriptor_table_get_ref`, an internal function of wasi-libc that wazig does not have.
 
+### Choosing the linker
+
+`wazig cc` and `wazig c++` link WebAssembly with LLD by default. To try wazig's own linker, pass `-fuse-ld=wazig`, for example with `LDFLAGS=-fuse-ld=wazig`, or for CMake 3.29 or later:
+
+```sh
+cmake -DCMAKE_LINKER_TYPE=WAZIG \
+  -DCMAKE_C_USING_LINKER_WAZIG=-fuse-ld=wazig -DCMAKE_CXX_USING_LINKER_WAZIG=-fuse-ld=wazig ...
+```
+
+`-fuse-ld=lld` asks for LLD. As in Clang, the last `-fuse-ld=` wins, `--ld-path=` wins over it, and neither has an effect with `-c`. Of a path, only the file name counts, because wazig never runs another linker. Unknown names are an error for WebAssembly, and a warning for other targets.
+
 ## `wazigb`
 
 `wazigb` uses only Zig's self-hosted backends. On Linux it is a static executable. It used to be called `wazigc`.

@@ -316,7 +316,8 @@ pub fn skipImmediates(shape: Imm, bytes: []const u8, pos: *usize) Error!void {
         },
         .br_table => {
             const count = try readU32At(bytes, pos);
-            for (0..count + 1) |_| _ = try readU32At(bytes, pos);
+            for (0..count) |_| _ = try readU32At(bytes, pos);
+            _ = try readU32At(bytes, pos); // the default target
         },
         .mem_arg => try skipMemArg(bytes, pos),
         .mem_arg_lane => {

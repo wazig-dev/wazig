@@ -1231,6 +1231,7 @@ fn buildOutputType(
         .cli_wasm_exception_handling = false,
         .cli_nostdlib = false,
         .cli_nostdlib_cpp = false,
+        .cli_linker = null,
         .sysroot = null,
         .lib_dir_args = .empty, // populated from CLI arg parsing
         .lib_directories = .empty, // populated by createModule()
@@ -2162,6 +2163,10 @@ fn buildOutputType(
             var needed = false;
             var must_link = false;
             var pending_linker_library = false;
+            var fuse_ld: ?CcLinker = null;
+            var ld_path: ?CcLinker = null;
+            var compile_only = false;
+            var relocatable = false;
             var file_ext: ?Compilation.FileExt = null;
             while (it.has_next) {
                 if (!(it.next(io) catch |err| fatal("unable to parse command line parameters: {t}", .{err})))
@@ -2178,7 +2183,14 @@ fn buildOutputType(
                             out_path = it.only_arg;
                         }
                     },
-                    .c, .r => c_out_mode = .object, // -c or -r
+                    .c => { // -c
+                        c_out_mode = .object;
+                        compile_only = true;
+                    },
+                    .r => { // -r
+                        c_out_mode = .object;
+                        relocatable = true;
+                    },
                     .asm_only => c_out_mode = .assembly, // -S
                     .preprocess_only => c_out_mode = .preprocessor, // -E
                     .version => {
@@ -2297,6 +2309,8 @@ fn buildOutputType(
                         }
                     },
                     .no_lto => create_module.opts.lto = .none,
+                    .fuse_ld => fuse_ld = .{ .arg = it.other_args[0], .name = it.only_arg },
+                    .ld_path => ld_path = .{ .arg = it.other_args[0], .name = it.only_arg },
                     .red_zone => mod_opts.red_zone = true,
                     .no_red_zone => mod_opts.red_zone = false,
                     .omit_frame_pointer => mod_opts.omit_frame_pointer = true,
@@ -3351,6 +3365,14 @@ fn buildOutputType(
             } else false;
             if (emit_pch) c_out_mode = .preprocessor;
 
+            // As in Clang, `--ld-path=` wins, and neither means anything if nothing is linked.
+            const links = switch (c_out_mode orelse .link) {
+                .link => true,
+                .object => relocatable and !compile_only,
+                .assembly, .preprocessor, .version => false,
+            };
+            if (links) create_module.cli_linker = ld_path orelse fuse_ld;
+
             switch (c_out_mode orelse .link) {
                 .link => {
                     create_module.opts.output_mode = if (is_shared_lib) .Lib else .Exe;
@@ -4275,6 +4297,41 @@ fn buildOutputType(
     return cleanExit(io);
 }
 
+/// The linker that `zig cc` was asked to use.
+const CcLinker = struct {
+    /// The option, for messages.
+    arg: []const u8,
+    /// The value of the option.
+    name: []const u8,
+
+    const Choice = enum { default, lld, wazig, unsupported };
+
+    /// Paths count by their file name, because build systems pass the path of an LLD, or of the
+    /// WASI SDK's `wasm-component-ld`, whose work we do ourselves.
+    fn choice(linker: CcLinker, ofmt: std.Target.ObjectFormat) Choice {
+        var name = fs.path.basenameWindows(linker.name);
+        if (std.ascii.endsWithIgnoreCase(name, ".exe")) name = name[0 .. name.len - ".exe".len];
+        // For example `lld-22` or `wasm-ld-22`.
+        const unversioned = mem.trimEnd(u8, name, "0123456789.");
+        if (unversioned.len != name.len and mem.endsWith(u8, unversioned, "-"))
+            name = unversioned[0 .. unversioned.len - 1];
+
+        if (name.len == 0 or mem.eql(u8, name, "ld")) return .default;
+        if (mem.eql(u8, name, "wazig")) return .wazig;
+        if (mem.eql(u8, name, "lld")) return .lld;
+        switch (ofmt) {
+            .wasm => {
+                if (mem.eql(u8, name, "wasm-ld")) return .lld;
+                if (mem.eql(u8, name, "wasm-component-ld")) return .default;
+            },
+            .elf => if (mem.eql(u8, name, "ld.lld")) return .lld,
+            .coff => if (mem.eql(u8, name, "ld.lld") or mem.eql(u8, name, "lld-link")) return .lld,
+            else => {},
+        }
+        return .unsupported;
+    }
+};
+
 const CreateModule = struct {
     dirs: std.zig.Directories,
     modules: std.array_hash_map.String(CliModule),
@@ -4306,6 +4363,8 @@ const CreateModule = struct {
     cli_nostdlib: bool,
     /// Likewise for -nostdlib++.
     cli_nostdlib_cpp: bool,
+    /// What zig cc got with `-fuse-ld=` or `--ld-path=`, if this links anything.
+    cli_linker: ?CcLinker,
     sysroot: ?[]const u8,
     lib_dir_args: std.ArrayList([]const u8),
     lib_directories: std.ArrayList(Directory),
@@ -4642,6 +4701,23 @@ fn createModule(
             else => {},
         };
 
+        if (create_module.cli_linker) |linker| switch (linker.choice(target.ofmt)) {
+            .default => {},
+            .lld => {
+                create_module.opts.use_lld = true;
+                create_module.opts.lld_optional = true;
+            },
+            .wazig => create_module.opts.use_lld = false,
+            // Clang fails too if it does not know the linker. But for native targets, build systems
+            // ask for linkers such as mold, and Zig has always ignored that. The warning avoids the
+            // words that CMake looks for, because then all of its checks of other options would fail.
+            .unsupported => if (target.cpu.arch.isWasm()) {
+                fatal("option '{s}' is not supported: use 'lld', or 'wazig' for wazig's own linker", .{linker.arg});
+            } else {
+                warn("'{s}' has no effect: only 'lld' and 'wazig' are available", .{linker.arg});
+            },
+        };
+
         create_module.resolved_options = Compilation.Config.resolve(create_module.opts) catch |err| switch (err) {
             error.WasiExecModelRequiresWasi => fatal("only WASI OS targets support execution model", .{}),
             error.SharedMemoryIsWasmOnly => fatal("only WebAssembly CPU targets support shared memory", .{}),
@@ -4682,6 +4758,10 @@ fn createModule(
             error.IncrementalMachOWithLlvm => fatal("incremental compilation for macho targets does not support the LLVM backend", .{}),
             error.IncrementalAarch64MachODynamicLibrary => fatal("incremental compilation for aarch64 Mach-O dynamic libraries is not supported", .{}),
         };
+
+        if (create_module.opts.lld_optional and !create_module.resolved_options.use_lld) {
+            warn("'{s}' has no effect: wazig links this target with its own linker", .{create_module.cli_linker.?.arg});
+        }
     }
 
     const root: Compilation.Path = try .fromUnresolved(arena, create_module.dirs, &.{cli_mod.root_path});

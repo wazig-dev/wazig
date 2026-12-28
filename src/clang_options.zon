@@ -4580,11 +4580,16 @@
 .{ .name = "dsym-dir", .syntax = .joined_or_separate },
 .{ .name = "fopenmp=", .syntax = .joined },
 .{ .name = "fplugin=", .syntax = .joined },
-.{ .name = "fuse-ld=", .syntax = .joined },
+.{
+    .name = "fuse-ld=",
+    .ze = .fuse_ld,
+    .syntax = .joined,
+},
 .{ .name = "fveclib=", .syntax = .joined },
 .{ .name = "isysroot", .syntax = .joined_or_separate },
 .{
     .name = "ld-path=",
+    .ze = .ld_path,
     .syntax = .joined,
     .pd1 = false,
     .pd2 = true,

@@ -56,6 +56,7 @@ pub fn build(b: *std.Build) void {
     addPosixTests(b, optimize, files.getDirectory(), link_step, run_step);
     addArgumentsTests(b, optimize, link_step, run_step);
     addSetjmpTests(b, optimize, link_step, run_step);
+    addErrnoTests(b, optimize, link_step, run_step);
 
     @import("headers.zig").addTests(b, link_step);
     run_step.dependOn(link_step);
@@ -110,7 +111,7 @@ pub fn build(b: *std.Build) void {
                 "wasmtime",
                 "run",
                 "-S",
-                "inherit-network=y,allow-ip-name-lookup=y,tcp=y,udp=y,network-error-code=y",
+                "inherit-network=y,allow-ip-name-lookup=y,tcp=y,udp=y",
             });
             run.addArtifactArg(getsockopt);
             break :run run;
@@ -140,6 +141,44 @@ fn addRunPreview3(
     }
     run.addArtifactArg(exe);
     return run;
+}
+
+fn addErrnoTests(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    link_step: *std.Build.Step,
+    run_step: *std.Build.Step,
+) void {
+    // Code for Preview 3 always calls a function to get `errno`, so other tests are enough for it.
+    for ([_]std.Target.Os.Tag{ .wasi, .wasip2 }) |os_tag| {
+        for ([_]std.zig.LtoMode{ .none, .full }) |lto| {
+            const exe = b.addExecutable(.{
+                .name = b.fmt("errno-{t}-lto-{t}", .{ os_tag, lto }),
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("errno.zig"),
+                    .target = b.resolveTargetQuery(.{
+                        .cpu_arch = .wasm32,
+                        .os_tag = os_tag,
+                        // With these features, LLVM keeps thread-local variables.
+                        .cpu_features_add = if (lto == .none)
+                            std.Target.wasm.featureSet(&.{ .atomics, .bulk_memory })
+                        else
+                            .empty,
+                    }),
+                    .optimize = optimize,
+                    .link_libc = true,
+                    .link_libcpp = true,
+                }),
+            });
+            exe.lto = lto;
+            exe.root_module.addCSourceFile(.{ .file = b.path("errno.cpp") });
+            link_step.dependOn(&exe.step);
+
+            const run = b.addRunArtifact(exe);
+            run.expectStdOutEqual("ok\n");
+            run_step.dependOn(&run.step);
+        }
+    }
 }
 
 fn addPosixTests(

@@ -33,6 +33,9 @@
         .wasi_cxx_no_exceptions = .{
             .path = "wasi_cxx_no_exceptions",
         },
+        .wasm_cc_linker = .{
+            .path = "wasm_cc_linker",
+        },
         .wasm_cxx_exceptions = .{
             .path = "wasm_cxx_exceptions",
         },

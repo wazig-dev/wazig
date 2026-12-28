@@ -8,7 +8,6 @@ const wasi = std.os.wasi;
 const net = if (builtin.os.tag == .wasip2) wasi.p2 else wasi.p3;
 const p2_socket_ops = if (builtin.os.tag == .wasip2) @import("wasi_p2_sockets.zig") else struct {
     fn install() void {}
-    fn configure(_: wasi.fd_t) void {}
 };
 
 comptime {
@@ -308,10 +307,7 @@ fn socketWasi(domain: c_int, sock_type: c_int, protocol: c_int) callconv(.c) c_i
 
     var fd: wasi.fd_t = -1;
     switch (net.sockCreate(kind, family, nonblocking, &fd)) {
-        .SUCCESS => {
-            p2_socket_ops.configure(fd);
-            return fd;
-        },
+        .SUCCESS => return fd,
         else => |e| {
             setErrno(e);
             return -1;
@@ -399,7 +395,6 @@ fn accept4Wasi(sockfd: c_int, addr: ?*anyopaque, addrlen: ?*u32, flags: c_int) c
     const need_addr = addr != null;
     switch (net.sockAcceptAddr(sockfd, fdflags, &new_fd, if (need_addr) &peer_addr else null)) {
         .SUCCESS => {
-            p2_socket_ops.configure(new_fd);
             if (need_addr) writeSockaddr(peer_addr, addr, addrlen);
             return new_fd;
         },

@@ -103,7 +103,7 @@ const enomem_val: c_int = ENOMEM;
 // __errno_location.c
 // =========================================================================
 fn errnoLocationImpl() callconv(.c) *c_int {
-    return std.c._errno();
+    return &@import("wasi_cloudlibc.zig").errno;
 }
 
 // =========================================================================

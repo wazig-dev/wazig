@@ -27,7 +27,7 @@ pub fn build(b: *std.Build) void {
                     "wasmtime",
                     "run",
                     "-S",
-                    "inherit-network=y,allow-ip-name-lookup=y,tcp=y,udp=y,network-error-code=y",
+                    "inherit-network=y,allow-ip-name-lookup=y,tcp=y,udp=y",
                 })
             else
                 b.addSystemCommand(&.{
@@ -45,7 +45,7 @@ pub fn build(b: *std.Build) void {
             run_step.dependOn(&run.step);
 
             if (os_tag == .wasip2 and use_lld) {
-                const denied = b.addSystemCommand(&.{ "wasmtime", "run", "-S", "tcp=y,udp=y,network-error-code=y" });
+                const denied = b.addSystemCommand(&.{ "wasmtime", "run", "-S", "tcp=y,udp=y" });
                 denied.addArtifactArg(exe);
                 denied.addArg("network-denied");
                 denied.expectStdOutEqual("denied\n");
@@ -55,7 +55,7 @@ pub fn build(b: *std.Build) void {
                     "wasmtime",
                     "run",
                     "-S",
-                    "inherit-network=y,allow-ip-name-lookup=y,tcp=y,udp=y,network-error-code=y",
+                    "inherit-network=y,allow-ip-name-lookup=y,tcp=y,udp=y",
                 });
                 input_ready.addArg("--dir");
                 input_ready.addDirectoryArg2(files.getDirectory(), .{ .suffix = "::/files" });
@@ -68,7 +68,7 @@ pub fn build(b: *std.Build) void {
                 const delayed = b.addSystemCommand(&.{
                     "sh",
                     "-c",
-                    \\(sleep 0.05; printf x) | wasmtime run -S inherit-network=y,allow-ip-name-lookup=y,tcp=y,udp=y,network-error-code=y --dir "$2::/files" "$1" mixed-delayed
+                    \\(sleep 0.05; printf x) | wasmtime run -S inherit-network=y,allow-ip-name-lookup=y,tcp=y,udp=y --dir "$2::/files" "$1" mixed-delayed
                     ,
                     "sh",
                 });
@@ -81,7 +81,7 @@ pub fn build(b: *std.Build) void {
                     const zero_timeout = b.addSystemCommand(&.{
                         "sh",
                         "-c",
-                        \\(sleep 0.3; printf z) | wasmtime run -S inherit-network=y,allow-ip-name-lookup=y,tcp=y,udp=y,network-error-code=y --dir "$2::/files" "$1" "$3"
+                        \\(sleep 0.3; printf z) | wasmtime run -S inherit-network=y,allow-ip-name-lookup=y,tcp=y,udp=y --dir "$2::/files" "$1" "$3"
                         ,
                         "sh",
                     });
@@ -108,7 +108,7 @@ pub fn build(b: *std.Build) void {
                         "-c",
                         \\python3 "$2" "$3" "$5" & server=$!
                         \\sleep 0.1
-                        \\wasmtime run -S inherit-network=y,allow-ip-name-lookup=y,tcp=y,udp=y,network-error-code=y "$1" "$4" "$5"
+                        \\wasmtime run -S inherit-network=y,allow-ip-name-lookup=y,tcp=y,udp=y "$1" "$4" "$5"
                         \\client_status=$?
                         \\wait $server
                         \\server_status=$?
