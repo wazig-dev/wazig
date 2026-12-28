@@ -619,7 +619,8 @@ pub const SocketOps = extern struct {
     fdstat_get: *const fn (wasi.fd_t, *wasi.fdstat_t) callconv(.c) wasi.errno_t,
     fdstat_set_flags: *const fn (wasi.fd_t, wasi.fdflags_t) callconv(.c) wasi.errno_t,
     filestat_get: *const fn (wasi.fd_t, *wasi.filestat_t) callconv(.c) wasi.errno_t,
-    poll: *const fn (?[*]SocketPollFd, usize, c_int, AdapterPollFn, AdapterFdstatFn) callconv(.c) c_int,
+    poll: *const fn (wasi.fd_t, i16) callconv(.c) i16,
+    pollable: *const fn (wasi.fd_t, i16) callconv(.c) i32,
     ioctl: *const fn (wasi.fd_t, c_int, *c_int) callconv(.c) c_int,
 };
 
@@ -628,9 +629,6 @@ pub const SocketPollFd = extern struct {
     events: i16,
     revents: i16,
 };
-
-pub const AdapterPollFn = *const fn (?[*]SocketPollFd, usize, c_int) callconv(.c) c_int;
-pub const AdapterFdstatFn = *const fn (wasi.fd_t, *wasi.fdstat_t) callconv(.c) wasi.errno_t;
 
 fn socketState() *SocketGlobalState {
     return &socket_state;
@@ -3196,7 +3194,8 @@ pub fn socketBytesAvailable(fd: wasi.fd_t, out: *usize) wasi.errno_t {
 
 /// The pollable that becomes ready when `socketPollNow` should look at the socket again for one
 /// of `POLLIN` and `POLLOUT`, or null if nothing can change.
-fn socketPollable(sock: *SocketState, event: i16) ?i32 {
+pub fn socketPollable(fd: wasi.fd_t, event: i16) ?i32 {
+    const sock = getSocket(fd).?;
     if (sock.kind == .udp_socket) {
         if (event == 0 or sock.udp_in < 0) return null;
         return if (event == POLLIN)
@@ -3216,81 +3215,51 @@ fn socketPollable(sock: *SocketState, event: i16) ?i32 {
     };
 }
 
-pub fn waitSocketPollables(
-    fds: [*]const SocketPollFd,
-    nfds: usize,
-    timeout_ms: c_int,
-    wake: *u8,
-) wasi.errno_t {
-    const max_handles = 2 * nfds + 1;
-    const handles = std.heap.wasm_allocator.alloc(i32, max_handles) catch return .NOMEM;
-    defer std.heap.wasm_allocator.free(handles);
-    const kinds = std.heap.wasm_allocator.alloc(u8, max_handles) catch return .NOMEM;
-    defer std.heap.wasm_allocator.free(kinds);
+/// Whether standard input has data or is at its end.
+pub fn stdinReady() bool {
+    const pollable = @"[method]input-stream.subscribe"(getStdinHandle());
+    defer @"[resource-drop]pollable"(pollable);
+    return @"[method]pollable.ready"(pollable) != 0;
+}
+
+/// Waits until standard input or a socket in `fds` may be ready, or until the timeout. Returns whether
+/// the time is over. `handles` needs space for two handles for each descriptor, and one more.
+pub fn waitPollables(ops: ?*const SocketOps, fds: []const SocketPollFd, handles: [*]i32, timeout_ms: c_int) bool {
     var count: usize = 0;
-    for (fds[0..nfds]) |fd| {
-        if (fd.fd < 0) continue;
-        if (getSocket(fd.fd)) |sock| {
-            const wanted = fd.events & (POLLIN | POLLOUT);
-            for ([_]i16{ POLLIN, POLLOUT }) |event| {
-                if (wanted & event == 0) continue;
-                handles[count] = socketPollable(sock, event) orelse continue;
-                kinds[count] = 1;
+    for (fds) |fd| {
+        const wanted = fd.events & (POLLIN | POLLOUT);
+        if (ops != null and ops.?.is_socket(fd.fd)) {
+            for (if (wanted == 0) &[_]i16{0} else &[_]i16{ POLLIN, POLLOUT }) |event| {
+                if (wanted & event != event) continue;
+                const handle = ops.?.pollable(fd.fd, event);
+                if (handle < 0) continue;
+                handles[count] = handle;
                 count += 1;
             }
-            if (wanted == 0) if (socketPollable(sock, 0)) |handle| {
-                handles[count] = handle;
-                kinds[count] = 1;
-                count += 1;
-            };
-            continue;
+        } else if (fd.fd == 0 and wanted & POLLIN != 0) {
+            handles[count] = @"[method]input-stream.subscribe"(getStdinHandle());
+            count += 1;
         }
-        const stream = if (fd.fd == 0 and fd.events & 0x1 != 0)
-            getStdinHandle()
-        else if (fd.fd == 1 and fd.events & 0x2 != 0)
-            getStdoutHandle()
-        else if (fd.fd == 2 and fd.events & 0x2 != 0)
-            getStderrHandle()
-        else
-            continue;
-        handles[count] = if (fd.fd == 0)
-            @"[method]input-stream.subscribe"(stream)
-        else
-            @"[method]output-stream.subscribe"(stream);
-        kinds[count] = switch (fd.fd) {
-            0 => 2,
-            1 => 8,
-            2 => 16,
-            else => unreachable,
-        };
-        count += 1;
     }
-
     if (timeout_ms >= 0) {
         handles[count] = @"subscribe-duration"(@as(u64, @intCast(timeout_ms)) * std.time.ns_per_ms);
-        kinds[count] = 4;
         count += 1;
     } else if (count == 0) {
         // Nothing that is waited for can happen, but the host does not accept an empty list.
         handles[count] = @"subscribe-duration"(std.time.ns_per_hour);
-        kinds[count] = 1;
         count += 1;
     }
-    defer {
-        for (handles[0..count]) |handle| @"[resource-drop]pollable"(handle);
-    }
+    defer for (handles[0..count]) |handle| @"[resource-drop]pollable"(handle);
 
     var ready_ret: [8]u8 align(4) = @splat(0);
-    poll(handles.ptr, count, &ready_ret);
+    poll(handles, count, &ready_ret);
     const ready_ptr_addr = std.mem.readInt(usize, ready_ret[0..4], .little);
     const ready_len = std.mem.readInt(usize, ready_ret[4..8], .little);
     defer if (ready_len > 0) freeGuestSlice(@ptrFromInt(ready_ptr_addr), ready_len * @sizeOf(u32));
     const ready_indices: [*]const u32 = @ptrFromInt(ready_ptr_addr);
-    wake.* = 0;
-    for (ready_indices[0..ready_len]) |index| {
-        if (index < count) wake.* |= kinds[index];
-    }
-    return .SUCCESS;
+    // The timer is the last one.
+    return timeout_ms >= 0 and
+        std.mem.findScalar(u32, ready_indices[0..ready_len], @intCast(count - 1)) != null;
 }
 
 pub fn poll_oneoff(

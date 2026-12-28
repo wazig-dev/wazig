@@ -55,6 +55,7 @@ pub fn build(b: *std.Build) void {
 
     addPosixTests(b, optimize, files.getDirectory(), link_step, run_step);
     addArgumentsTests(b, optimize, link_step, run_step);
+    addPollTests(b, optimize, .wasip2, files.getDirectory(), link_step, run_step);
     addSetjmpTests(b, optimize, link_step, run_step);
     addErrnoTests(b, optimize, link_step, run_step);
     addMetadataTests(b, optimize, link_step, run_step);
@@ -122,20 +123,22 @@ pub fn build(b: *std.Build) void {
     }
 }
 
+const wasmtime_preview3 = [_][]const u8{
+    "wasmtime",
+    "run",
+    "-W",
+    "component-model-async=y,component-model-more-async-builtins=y",
+    "-S",
+    "p3=y,inherit-network=y,allow-ip-name-lookup=y",
+};
+
 /// `-fwasmtime` does not pass the flags that Preview 3 components need.
 fn addRunPreview3(
     b: *std.Build,
     exe: *std.Build.Step.Compile,
     files: ?std.Build.LazyPath,
 ) *std.Build.Step.Run {
-    const run = b.addSystemCommand(&.{
-        "wasmtime",
-        "run",
-        "-W",
-        "component-model-async=y,component-model-more-async-builtins=y",
-        "-S",
-        "p3=y,inherit-network=y,allow-ip-name-lookup=y",
-    });
+    const run = b.addSystemCommand(&wasmtime_preview3);
     if (files) |dir| {
         run.addArg("--dir");
         run.addDirectoryArg2(dir, .{ .suffix = "::/files" });
@@ -209,6 +212,69 @@ fn addMetadataTests(
         const run = if (case.os_tag == .wasip3) addRunPreview3(b, exe, null) else b.addRunArtifact(exe);
         run.expectStdOutEqual("ok\n");
         run_step.dependOn(&run.step);
+    }
+}
+
+/// Standard error is the other end of standard input, so the program decides when there is input.
+const run_with_pipe =
+    \\dir=$(mktemp -d) && mkfifo "$dir/pipe" || exit 1
+    \\"$@" <> "$dir/pipe" 2>&0
+    \\status=$?; rm -r "$dir"; exit $status
+;
+
+fn addPollTests(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    os_tag: std.Target.Os.Tag,
+    files: std.Build.LazyPath,
+    link_step: *std.Build.Step,
+    run_step: *std.Build.Step,
+) void {
+    for ([_]struct { name: []const u8, use_lld: bool = true, use_socket: bool = false }{
+        .{ .name = "poll" },
+        .{ .name = "poll-no-lld", .use_lld = false },
+        .{ .name = "poll-socket", .use_socket = true },
+    }) |case| {
+        const exe = b.addExecutable(.{
+            .name = b.fmt("{s}-{t}", .{ case.name, os_tag }),
+            .root_module = b.createModule(.{
+                .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = os_tag }),
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+            .use_lld = case.use_lld,
+        });
+        exe.root_module.addCSourceFile(.{
+            .file = b.path("poll.c"),
+            .flags = if (case.use_socket) &.{"-DUSE_SOCKET"} else &.{},
+        });
+        link_step.dependOn(&exe.step);
+
+        const scripts = [_][]const u8{
+            run_with_pipe,
+            // Input arrives while the program waits for it.
+            \\(sleep 1; echo) | "$@" wait
+            ,
+            \\"$@" wait < /dev/null
+            ,
+        };
+        for (scripts) |script| {
+            const run = b.addSystemCommand(&([_][]const u8{ "sh", "-c", script, "sh" } ++ wasmtime_preview3));
+            run.addArg("--dir");
+            run.addDirectoryArg2(files, .{ .suffix = "::/files" });
+            run.addArtifactArg(exe);
+            run.expectStdOutEqual("ok\n");
+            run_step.dependOn(&run.step);
+        }
+
+        if (!case.use_socket) {
+            // Programs that do not use sockets must not need them.
+            const run = b.addSystemCommand(&.{ "grep", "-c", "wasi:sockets" });
+            run.addArtifactArg(exe);
+            run.expectStdOutEqual("0\n");
+            run.expectExitCode(1);
+            run_step.dependOn(&run.step);
+        }
     }
 }
 

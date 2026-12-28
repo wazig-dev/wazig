@@ -1443,23 +1443,8 @@ fn scandiratFree(dirents: ?[*]*anyopaque, count: usize) void {
 }
 
 fn pollWasi(fds: ?[*]PollFd, nfds: usize, timeout: c_int) callconv(.c) c_int {
-    if (comptime builtin.os.tag == .wasip2) {
-        if (p2_sockets.installed) |ops| {
-            if (fds) |poll_fds| for (poll_fds[0..nfds]) |pollfd| {
-                if (pollfd.fd >= 0 and ops.is_socket(pollfd.fd))
-                    return ops.poll(@ptrCast(poll_fds), nfds, timeout, &pollAdapter, &adapterFdstat);
-            };
-        }
-    }
+    if (builtin.os.tag == .wasip2) return p2_sockets.poll(@ptrCast(fds), nfds, timeout);
     return pollWasiP1(fds, nfds, timeout);
-}
-
-fn pollAdapter(fds_opt: ?[*]p2.SocketPollFd, nfds: usize, timeout: c_int) callconv(.c) c_int {
-    return pollWasiP1(if (fds_opt) |fds| @ptrCast(fds) else null, nfds, timeout);
-}
-
-fn adapterFdstat(fd: wasi.fd_t, stat: *wasi.fdstat_t) callconv(.c) wasi.errno_t {
-    return wasi.fd_fdstat_get(fd, stat);
 }
 
 /// Declared in `wasi/poll-waitables.h`.
@@ -1639,16 +1624,6 @@ fn pollWasiP1(fds: ?[*]PollFd, nfds: usize, timeout: c_int) c_int {
     return retval;
 }
 
-/// Whether `select` handles error sets, closed descriptors, and failed connections as POSIX
-/// describes. On Preview 2, that is so as soon as the program uses sockets.
-inline fn selectIsComplete() bool {
-    return switch (builtin.os.tag) {
-        .wasip3 => true,
-        .wasip2 => p2_sockets.installed != null,
-        else => false,
-    };
-}
-
 fn descriptorIsOpen(fd: c_int) bool {
     if (comptime builtin.os.tag == .wasip3) return wasi.p3.fdPollErrorStatus(fd).valid;
     if (socketOps(fd) != null) return true;
@@ -1669,7 +1644,8 @@ fn pselectWasi(
         return -1;
     }
 
-    const complete = selectIsComplete();
+    // Whether `select` handles error sets, closed descriptors, and failed connections as POSIX describes.
+    const complete = builtin.os.tag != .wasi;
     if (!complete) {
         if (errorfds) |ef| {
             if (ef.__nfds > 0) {

@@ -66,8 +66,8 @@ static void test_mixed_poll(void) {
         {.fd = directory, .events = POLLIN},
         {.fd = closed, .events = POLLIN},
     };
-    errno = 0;
-    check(poll(before, 5, 0) == -1 && errno == ENOSYS, "poll files before socket");
+    check(poll(before, 5, 0) >= 4, "poll files before socket");
+    check_file_poll_results(before);
 
     int socket_fd = socket(AF_INET, SOCK_DGRAM, 0);
     check(socket_fd >= 0, "socket for mixed poll");
@@ -80,8 +80,8 @@ static void test_mixed_poll(void) {
     check((mixed[5].revents & POLLOUT) != 0, "socket writable in mixed poll");
 
     for (size_t i = 0; i < 5; ++i) mixed[i].revents = 0;
-    errno = 0;
-    check(poll(mixed, 5, 0) == -1 && errno == ENOSYS, "poll only files after socket");
+    check(poll(mixed, 5, 0) >= 4, "poll only files after socket");
+    check_file_poll_results(mixed);
 
     fd_set read_set;
     fd_set write_set;
@@ -90,14 +90,12 @@ static void test_mixed_poll(void) {
     FD_SET(regular, &read_set);
     FD_SET(STDOUT_FILENO, &write_set);
     struct timeval zero = {0};
-    errno = 0;
-    check(select(regular + 1, &read_set, &write_set, NULL, &zero) == -1 && errno == ENOSYS,
-          "select files after socket");
+    check(select(regular + 1, &read_set, &write_set, NULL, &zero) == 2, "select files after socket");
 
     FD_ZERO(&read_set);
     FD_SET(closed, &read_set);
     errno = 0;
-    check(select(closed + 1, &read_set, NULL, NULL, &zero) == -1 && errno == ENOSYS,
+    check(select(closed + 1, &read_set, NULL, NULL, &zero) == -1 && errno == EBADF,
           "select closed descriptor");
 
     check(close(socket_fd) == 0, "close mixed poll socket");
@@ -123,12 +121,6 @@ static void test_delayed_stdin_zero(int with_socket) {
         {.fd = STDIN_FILENO, .events = POLLIN},
         {.fd = socket_fd, .events = 0},
     };
-    if (!with_socket) {
-        errno = 0;
-        check(poll(fds, 1, 0) == -1 && errno == ENOSYS, "zero-timeout stdin without socket");
-        check(close(socket_fd) == 0, "close omitted zero-timeout stdin socket");
-        return;
-    }
     int ready = 0;
     for (int attempt = 0; attempt < 1000 && !ready; ++attempt) {
         ready = poll(fds, with_socket ? 2 : 1, 0);
@@ -1071,12 +1063,7 @@ int main(int argc, char **argv) {
         }
         fail(argv[1]);
     }
-#ifdef __wasip2__
-    errno = 0;
-    check(poll(NULL, 0, 0) == -1 && errno == ENOSYS, "empty poll list");
-#else
     check(poll(NULL, 0, 0) == 0, "empty poll list");
-#endif
 #ifdef __wasip2__
     test_mixed_poll();
 #endif
