@@ -4,8 +4,10 @@
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <string>
+#include <system_error>
 
 extern "C" int zigGetErrno(void);
 extern "C" void zigSetErrno(int value);
@@ -22,6 +24,11 @@ thread_local int thread_local_data = 1;
 int main() {
     thread_local_data += 1;
     CHECK(std::stoi("42") == 42);
+
+    // libc++ gets the error from `errno`.
+    std::error_code error;
+    std::filesystem::file_size("/missing", error);
+    CHECK(error == std::errc::no_such_file_or_directory);
 
     errno = 0;
     CHECK(std::strtol("99999999999999999999", nullptr, 10) == LONG_MAX);
