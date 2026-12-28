@@ -3376,9 +3376,15 @@ pub fn poll_oneoff(
                     if (sock.state == .listening) {
                         nbytes = 1;
                     } else if (sock.state == .connected) {
-                        const recv_err = prefetchTcp(sock);
-                        if (recv_err == .AGAIN) continue;
-                        if (recv_err != .SUCCESS) event_err = recv_err;
+                        const had_cached_data = sock.peek_data != null;
+                        if (!sock.rd_eof) {
+                            const recv_err = prefetchTcp(sock);
+                            if (recv_err == .AGAIN) {
+                                if (!had_cached_data) continue;
+                            } else if (recv_err != .SUCCESS) {
+                                event_err = recv_err;
+                            }
+                        }
                         if (sock.peek_data) |data| nbytes = data.len - sock.peek_offset;
                         if (sock.rd_eof and sock.wr_closed) event_flags = wasi.EVENT_FD_READWRITE_HANGUP;
                     }
