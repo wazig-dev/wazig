@@ -9,6 +9,7 @@ pub fn p(comptime fmt: []const u8, args: anytype) void {
     var w = std.Io.File.stdout().writerStreaming(io, &.{});
     w.interface.print(fmt ++ "\n", args) catch {};
 }
+// Pointers in `S` take 8 bytes on 32-bit targets too, so that its layout does not depend on the target.
 pub fn main() void {
     @import("default_ref_var_ptr.zig").go();
     @import("default_len_var_ptr.zig").go();
@@ -28,7 +29,7 @@ pub fn main() void {
 const p = @import("main.zig").p;
 fn n(x: anytype) usize { _ = x; return 3; }
 const A = u8;
-const S = struct { a: A, z: u32 = 7, me: ?*const S = &S.d, pub var d: S = .{ .a = undefined, .z = 7 }; };
+const S = struct { a: A, z: u32 = 7, me: [8 / @sizeOf(usize)]?*const S align(8) = @splat(&S.d), pub var d: S = .{ .a = undefined, .z = 7 }; };
 pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
 fn use(s: *const S) u32 { return s.z; }
 #}
@@ -37,7 +38,7 @@ fn use(s: *const S) u32 { return s.z; }
 const p = @import("main.zig").p;
 fn n(x: anytype) usize { _ = x; return 3; }
 const A = u8;
-const S = struct { a: A, z: u32 = 7, me: usize = n(&S.d), pub var d: S = .{ .a = undefined, .z = 7 }; };
+const S = struct { a: A, z: u32 = 7, me: u64 = n(&S.d), pub var d: S = .{ .a = undefined, .z = 7 }; };
 pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
 fn use(s: *const S) u32 { return s.z; }
 #}
@@ -46,7 +47,7 @@ fn use(s: *const S) u32 { return s.z; }
 const p = @import("main.zig").p;
 fn n(x: anytype) usize { _ = x; return 3; }
 const A = u8;
-const S = struct { a: A, z: u32 = 7, me: ?*const S = null, pub const q = &S.d; pub var d: S = .{ .a = undefined, .z = 7 }; };
+const S = struct { a: A, z: u32 = 7, me: [8 / @sizeOf(usize)]?*const S align(8) = @splat(null), pub const q = &S.d; pub var d: S = .{ .a = undefined, .z = 7 }; };
 const w = S.q;
 pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(w) }); }
 fn use(s: *const S) u32 { return s.z; }
@@ -56,7 +57,7 @@ fn use(s: *const S) u32 { return s.z; }
 const p = @import("main.zig").p;
 fn n(x: anytype) usize { _ = x; return 3; }
 const A = u8;
-const S = struct { a: A, t: ?*const T = &T.d, z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
+const S = struct { a: A, t: [8 / @sizeOf(usize)]?*const T align(8) = @splat(&T.d), z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
 const T = struct { b: A = undefined, s: ?*const S = &S.d, pub var d: T = .{}; };
 pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
 fn use(s: *const S) u32 { return s.z; }
@@ -66,7 +67,7 @@ fn use(s: *const S) u32 { return s.z; }
 const p = @import("main.zig").p;
 fn n(x: anytype) usize { _ = x; return 3; }
 const A = u8;
-const S = struct { a: A, t: ?*const T = tp, z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
+const S = struct { a: A, t: [8 / @sizeOf(usize)]?*const T align(8) = @splat(tp), z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
 const T = struct { b: A = undefined, s: ?*const S = sp, pub const d: T = .{}; };
 const tp = &T.d;
 const sp = &S.d;
@@ -167,7 +168,7 @@ fn use(s: *const S) u32 { return s.z; }
 const p = @import("main.zig").p;
 fn n(x: anytype) usize { _ = x; return 3; }
 const A = [4]u64;
-const S = struct { a: A, z: u32 = 7, me: ?*const S = &S.d, pub var d: S = .{ .a = undefined, .z = 7 }; };
+const S = struct { a: A, z: u32 = 7, me: [8 / @sizeOf(usize)]?*const S align(8) = @splat(&S.d), pub var d: S = .{ .a = undefined, .z = 7 }; };
 pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
 fn use(s: *const S) u32 { return s.z; }
 #}
@@ -176,7 +177,7 @@ fn use(s: *const S) u32 { return s.z; }
 const p = @import("main.zig").p;
 fn n(x: anytype) usize { _ = x; return 3; }
 const A = [4]u64;
-const S = struct { a: A, z: u32 = 7, me: usize = n(&S.d), pub var d: S = .{ .a = undefined, .z = 7 }; };
+const S = struct { a: A, z: u32 = 7, me: u64 = n(&S.d), pub var d: S = .{ .a = undefined, .z = 7 }; };
 pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
 fn use(s: *const S) u32 { return s.z; }
 #}
@@ -185,7 +186,7 @@ fn use(s: *const S) u32 { return s.z; }
 const p = @import("main.zig").p;
 fn n(x: anytype) usize { _ = x; return 3; }
 const A = [4]u64;
-const S = struct { a: A, z: u32 = 7, me: ?*const S = null, pub const q = &S.d; pub var d: S = .{ .a = undefined, .z = 7 }; };
+const S = struct { a: A, z: u32 = 7, me: [8 / @sizeOf(usize)]?*const S align(8) = @splat(null), pub const q = &S.d; pub var d: S = .{ .a = undefined, .z = 7 }; };
 const w = S.q;
 pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(w) }); }
 fn use(s: *const S) u32 { return s.z; }
@@ -195,7 +196,7 @@ fn use(s: *const S) u32 { return s.z; }
 const p = @import("main.zig").p;
 fn n(x: anytype) usize { _ = x; return 3; }
 const A = [4]u64;
-const S = struct { a: A, t: ?*const T = &T.d, z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
+const S = struct { a: A, t: [8 / @sizeOf(usize)]?*const T align(8) = @splat(&T.d), z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
 const T = struct { b: A = undefined, s: ?*const S = &S.d, pub var d: T = .{}; };
 pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
 fn use(s: *const S) u32 { return s.z; }
@@ -205,7 +206,7 @@ fn use(s: *const S) u32 { return s.z; }
 const p = @import("main.zig").p;
 fn n(x: anytype) usize { _ = x; return 3; }
 const A = [4]u64;
-const S = struct { a: A, t: ?*const T = tp, z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
+const S = struct { a: A, t: [8 / @sizeOf(usize)]?*const T align(8) = @splat(tp), z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
 const T = struct { b: A = undefined, s: ?*const S = sp, pub const d: T = .{}; };
 const tp = &T.d;
 const sp = &S.d;
@@ -307,7 +308,7 @@ change#}
 const p = @import("main.zig").p;
 fn n(x: anytype) usize { _ = x; return 3; }
 const A = u0;
-const S = struct { a: A, z: u32 = 7, me: ?*const S = &S.d, pub var d: S = .{ .a = undefined, .z = 7 }; };
+const S = struct { a: A, z: u32 = 7, me: [8 / @sizeOf(usize)]?*const S align(8) = @splat(&S.d), pub var d: S = .{ .a = undefined, .z = 7 }; };
 pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
 fn use(s: *const S) u32 { return s.z; }
 #}
@@ -316,7 +317,7 @@ fn use(s: *const S) u32 { return s.z; }
 const p = @import("main.zig").p;
 fn n(x: anytype) usize { _ = x; return 3; }
 const A = u0;
-const S = struct { a: A, z: u32 = 7, me: usize = n(&S.d), pub var d: S = .{ .a = undefined, .z = 7 }; };
+const S = struct { a: A, z: u32 = 7, me: u64 = n(&S.d), pub var d: S = .{ .a = undefined, .z = 7 }; };
 pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
 fn use(s: *const S) u32 { return s.z; }
 #}
@@ -325,7 +326,7 @@ fn use(s: *const S) u32 { return s.z; }
 const p = @import("main.zig").p;
 fn n(x: anytype) usize { _ = x; return 3; }
 const A = u0;
-const S = struct { a: A, z: u32 = 7, me: ?*const S = null, pub const q = &S.d; pub var d: S = .{ .a = undefined, .z = 7 }; };
+const S = struct { a: A, z: u32 = 7, me: [8 / @sizeOf(usize)]?*const S align(8) = @splat(null), pub const q = &S.d; pub var d: S = .{ .a = undefined, .z = 7 }; };
 const w = S.q;
 pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(w) }); }
 fn use(s: *const S) u32 { return s.z; }
@@ -335,7 +336,7 @@ fn use(s: *const S) u32 { return s.z; }
 const p = @import("main.zig").p;
 fn n(x: anytype) usize { _ = x; return 3; }
 const A = u0;
-const S = struct { a: A, t: ?*const T = &T.d, z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
+const S = struct { a: A, t: [8 / @sizeOf(usize)]?*const T align(8) = @splat(&T.d), z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
 const T = struct { b: A = undefined, s: ?*const S = &S.d, pub var d: T = .{}; };
 pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
 fn use(s: *const S) u32 { return s.z; }
@@ -345,7 +346,7 @@ fn use(s: *const S) u32 { return s.z; }
 const p = @import("main.zig").p;
 fn n(x: anytype) usize { _ = x; return 3; }
 const A = u0;
-const S = struct { a: A, t: ?*const T = tp, z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
+const S = struct { a: A, t: [8 / @sizeOf(usize)]?*const T align(8) = @splat(tp), z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
 const T = struct { b: A = undefined, s: ?*const S = sp, pub const d: T = .{}; };
 const tp = &T.d;
 const sp = &S.d;

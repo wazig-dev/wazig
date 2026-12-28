@@ -1,0 +1,44 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip x86_64-linux-none-incremental-selfhosted-new-nopic
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip aarch64-macos-incremental-selfhosted-old-pie
+
+#obj {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+var g: [1]u8 = undefined;
+export var p: *const [1]*[1]u8 = &[_]*[1]u8{&g};
+export fn addr() usize {
+    return @intFromPtr(&g);
+}
+#}
+#update
+#check errors {
+#}
+
+#write main.zig {
+var g: [0]u8 = undefined;
+export var p: *const [1]*[0]u8 = &[_]*[0]u8{&g};
+export fn addr() usize {
+    return @intFromPtr(&g);
+}
+#}
+#update {
+no runtime bits#}
+#check errors {
+#}
+
+#write main.zig {
+var g: [2]u8 = undefined;
+export var p: *const [1]*[2]u8 = &[_]*[2]u8{&g};
+export fn addr() usize {
+    return @intFromPtr(&g);
+}
+#}
+#update {
+runtime bits again#}
+#check errors {
+#}

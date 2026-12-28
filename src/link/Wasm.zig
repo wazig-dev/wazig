@@ -203,6 +203,9 @@ navs_exe: std.array_hash_map.Auto(InternPool.Nav.Index, ZcuDataExe) = .empty,
 uavs_obj: std.array_hash_map.Auto(InternPool.Index, ZcuDataObj) = .empty,
 /// Tracks ref count to optimize LEB encodings for UAV references.
 uavs_exe: std.array_hash_map.Auto(InternPool.Index, ZcuDataExe) = .empty,
+/// Indexes of UAVs in the table above whose data has to be lowered again, because the layout of a
+/// type changed after an earlier update lowered it. Empty except while lowering.
+outdated_uavs: std.ArrayList(u32) = .empty,
 /// Sparse table of uavs that need to be emitted with greater alignment than
 /// the default for the type.
 overaligned_uavs: std.array_hash_map.Auto(InternPool.Index, Alignment) = .empty,
@@ -1135,6 +1138,8 @@ pub const AsmGlobalIndex = enum(u32) {
 pub const ZcuDataObj = extern struct {
     code: DataPayload,
     relocs: ZcuRelocation.Slice,
+    /// See `ZcuDataExe.generation`.
+    generation: u32,
 };
 
 /// Used when not emitting a relocatable object.
@@ -1142,6 +1147,8 @@ pub const ZcuDataExe = extern struct {
     code: DataPayload,
     /// Tracks how many references there are for the purposes of sorting data segments.
     count: u32,
+    /// The last `Zcu.generation` which used this data. Set only for UAVs, see `refUav`.
+    generation: u32,
 };
 
 /// An abstraction for calling `lowerZcuData` repeatedly until all data entries
@@ -1173,21 +1180,28 @@ const ZcuDataStarts = struct {
 
     fn finishObj(zds: ZcuDataStarts, wasm: *Wasm, pt: Zcu.PerThread) !void {
         var uavs_i = zds.uavs_i;
-        while (uavs_i < wasm.uavs_obj.entries.len) : (uavs_i += 1) {
+        while (nextUav(wasm, &uavs_i, wasm.uavs_obj.entries.len)) |i| {
             // Call to `lowerZcuData` here possibly creates more entries in these tables.
-            const uav = wasm.uavs_obj.keys()[uavs_i];
-            const zcu_data = try lowerZcuData(wasm, pt, uav);
-            wasm.uavs_obj.values()[uavs_i] = zcu_data;
+            const zcu_data = try lowerZcuData(wasm, pt, wasm.uavs_obj.keys()[i]);
+            wasm.uavs_obj.values()[i].code = zcu_data.code;
+            wasm.uavs_obj.values()[i].relocs = zcu_data.relocs;
         }
     }
 
     fn finishExe(zds: ZcuDataStarts, wasm: *Wasm, pt: Zcu.PerThread) !void {
         var uavs_i = zds.uavs_i;
-        while (uavs_i < wasm.uavs_exe.entries.len) : (uavs_i += 1) {
+        while (nextUav(wasm, &uavs_i, wasm.uavs_exe.entries.len)) |i| {
             // Call to `lowerZcuData` here possibly creates more entries in these tables.
-            const zcu_data = try lowerZcuData(wasm, pt, wasm.uavs_exe.keys()[uavs_i]);
-            wasm.uavs_exe.values()[uavs_i].code = zcu_data.code;
+            const zcu_data = try lowerZcuData(wasm, pt, wasm.uavs_exe.keys()[i]);
+            wasm.uavs_exe.values()[i].code = zcu_data.code;
         }
+    }
+
+    /// Returns the index of the next UAV to lower: first the new ones, then the outdated ones.
+    fn nextUav(wasm: *Wasm, uavs_i: *u32, uavs_len: usize) ?u32 {
+        if (uavs_i.* == uavs_len) return wasm.outdated_uavs.pop();
+        defer uavs_i.* += 1;
+        return uavs_i.*;
     }
 };
 
@@ -4221,6 +4235,7 @@ pub fn deinit(wasm: *Wasm) void {
     wasm.navs_obj.deinit(gpa);
     wasm.uavs_exe.deinit(gpa);
     wasm.uavs_obj.deinit(gpa);
+    wasm.outdated_uavs.deinit(gpa);
     wasm.overaligned_uavs.deinit(gpa);
     wasm.zcu_funcs.deinit(gpa);
     wasm.nav_exports.deinit(gpa);
@@ -4316,7 +4331,6 @@ pub fn updateFunc(
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
     const ip = &zcu.intern_pool;
-    const is_obj = wasm.base.isRelocatable();
     const target = &zcu.comp.root_mod.resolved_target.result;
     const owner_nav = zcu.funcInfo(func_index).owner_nav;
     log.debug("updateFunc {f}", .{ip.getNav(owner_nav).fqn.fmt(ip)});
@@ -4359,17 +4373,7 @@ pub fn updateFunc(
             const gop = try wasm.overaligned_uavs.getOrPut(gpa, uav_val);
             gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.maxStrict(uav_align) else uav_align;
         }
-        if (is_obj) {
-            const gop = try wasm.uavs_obj.getOrPut(gpa, uav_val);
-            if (!gop.found_existing) gop.value_ptr.* = undefined; // `zds` handles lowering
-        } else {
-            const gop = try wasm.uavs_exe.getOrPut(gpa, uav_val);
-            if (!gop.found_existing) gop.value_ptr.* = .{
-                .code = undefined, // `zds` handles lowering
-                .count = 0,
-            };
-            gop.value_ptr.count += 1;
-        }
+        _ = try wasm.refUav(uav_val);
     }
     try zds.finish(wasm, pt); // actually generates the UAVs
 
@@ -4432,11 +4436,10 @@ pub fn updateNav(wasm: *Wasm, pt: Zcu.PerThread, nav_index: InternPool.Nav.Index
     assert(!wasm.imports.contains(nav_index));
 
     if (!Zcu.Type.fromInterned(nav.resolved.?.type).hasRuntimeBits(zcu)) {
-        if (is_obj) {
-            assert(!wasm.navs_obj.contains(nav_index));
-        } else {
-            assert(!wasm.navs_exe.contains(nav_index));
-        }
+        // An earlier update may have lowered data for it. Keep the entry, because old data that
+        // nothing uses anymore can still refer to it. In an object file, the old data stays too, like
+        // that of declarations which are gone.
+        if (wasm.navs_exe.getPtr(nav_index)) |data| data.code = .{ .off = .none, .len = 0 };
         return;
     }
 
@@ -4474,7 +4477,6 @@ pub fn updateExports(
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
     const ip = &zcu.intern_pool;
-    const is_obj = wasm.base.isRelocatable();
 
     // `export_indices` has every export of the Zig code, not only those that changed.
     wasm.nav_exports.clearRetainingCapacity();
@@ -4492,17 +4494,7 @@ pub fn updateExports(
             .uav => |uav_index| {
                 // Lower the UAV, as the export may be the only reference.
                 const zds: ZcuDataStarts = .init(wasm);
-                if (is_obj) {
-                    const gop = try wasm.uavs_obj.getOrPut(gpa, uav_index);
-                    if (!gop.found_existing) gop.value_ptr.* = undefined;
-                } else {
-                    const gop = try wasm.uavs_exe.getOrPut(gpa, uav_index);
-                    if (!gop.found_existing) gop.value_ptr.* = .{
-                        .code = undefined,
-                        .count = 0,
-                    };
-                    gop.value_ptr.count += 1;
-                }
+                _ = try wasm.refUav(uav_index);
                 try zds.finish(wasm, pt);
                 try wasm.uav_exports.put(gpa, .{ .uav_index = uav_index, .name = name }, export_idx);
             },
@@ -5813,9 +5805,8 @@ pub fn addUavReloc(
         gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.maxStrict(this_align) else this_align;
     }
 
+    const uav_index = try wasm.refUav(uav_val);
     if (wasm.base.isRelocatable()) {
-        const gop = try wasm.uavs_obj.getOrPut(gpa, uav_val);
-        if (!gop.found_existing) gop.value_ptr.* = undefined; // to avoid recursion, `ZcuDataStarts` will lower the value later
         try wasm.zcu_relocations.append(gpa, .{
             .offset = @intCast(reloc_offset),
             .pointee = .{ .data_uav = uav_val },
@@ -5827,18 +5818,47 @@ pub fn addUavReloc(
             .addend = wasm.relocAddend(addend),
         });
     } else {
-        const gop = try wasm.uavs_exe.getOrPut(gpa, uav_val);
-        if (!gop.found_existing) gop.value_ptr.* = .{
-            .code = undefined, // to avoid recursion, `ZcuDataStarts` will lower the value later
-            .count = 0,
-        };
-        gop.value_ptr.count += 1;
         try wasm.uav_fixups.append(gpa, .{
-            .uavs_exe_index = @fromBackingInt(@intCast(gop.index)),
+            .uavs_exe_index = @fromBackingInt(uav_index),
             .offset = @intCast(reloc_offset),
             .addend = addend,
         });
     }
+}
+
+/// Adds a use of `uav_val`, and returns its index in `uavs_obj` or `uavs_exe`. If its data has to be
+/// lowered, the caller does that later with `ZcuDataStarts`, to avoid recursion.
+fn refUav(wasm: *Wasm, uav_val: InternPool.Index) Allocator.Error!u32 {
+    const comp = wasm.base.comp;
+    const zcu = comp.zcu.?;
+    const gpa = comp.gpa;
+    const index: usize, const found_existing: bool, const generation: *u32 = if (wasm.base.isRelocatable()) ref: {
+        const gop = try wasm.uavs_obj.getOrPut(gpa, uav_val);
+        if (!gop.found_existing) gop.value_ptr.* = .{
+            .code = undefined,
+            .relocs = undefined,
+            .generation = zcu.generation,
+        };
+        break :ref .{ gop.index, gop.found_existing, &gop.value_ptr.generation };
+    } else ref: {
+        const gop = try wasm.uavs_exe.getOrPut(gpa, uav_val);
+        if (!gop.found_existing) gop.value_ptr.* = .{
+            .code = undefined,
+            .count = 0,
+            .generation = zcu.generation,
+        };
+        gop.value_ptr.count += 1;
+        break :ref .{ gop.index, gop.found_existing, &gop.value_ptr.generation };
+    };
+    // A type layout may have changed since an earlier update. Everything which uses this UAV depends
+    // on the same layouts, so if one did change then we are certain to get here.
+    if (found_existing and generation.* != zcu.generation) {
+        if (zcu.layout_changes.affect(comp.io, &zcu.intern_pool, uav_val, generation.*)) {
+            try wasm.outdated_uavs.append(gpa, @intCast(index));
+        }
+        generation.* = zcu.generation;
+    }
+    return @intCast(index);
 }
 
 pub fn refNavObj(wasm: *Wasm, nav_index: InternPool.Nav.Index) !NavsObjIndex {
@@ -5850,6 +5870,7 @@ pub fn refNavObj(wasm: *Wasm, nav_index: InternPool.Nav.Index) !NavsObjIndex {
         // Lowering the value is delayed to avoid recursion.
         .code = undefined,
         .relocs = undefined,
+        .generation = undefined,
     };
     return @fromBackingInt(@intCast(gop.index));
 }
@@ -5866,6 +5887,7 @@ pub fn refNavExe(wasm: *Wasm, nav_index: InternPool.Nav.Index) !NavsExeIndex {
             // Lowering the value is delayed to avoid recursion.
             .code = undefined,
             .count = 0,
+            .generation = undefined,
         };
     }
     return @fromBackingInt(@intCast(gop.index));
@@ -6193,6 +6215,7 @@ fn lowerZcuData(wasm: *Wasm, pt: Zcu.PerThread, ip_index: InternPool.Index) !Zcu
             .off = relocs_start,
             .len = relocs_len,
         },
+        .generation = undefined,
     };
 }
 

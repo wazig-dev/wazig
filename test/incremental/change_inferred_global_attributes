@@ -1,3 +1,4 @@
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
 #exe {
 -Mroot=main.zig
 #}

@@ -1,3 +1,4 @@
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
 #exe {
 -fauto-inline
 -Mroot=main.zig

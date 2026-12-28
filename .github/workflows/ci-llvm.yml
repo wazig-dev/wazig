@@ -107,13 +107,11 @@ jobs:
             )
           done
 
-      # Other wasm32 tests still fail: https://github.com/wazig-dev/wazig/issues/95
-      - name: Run the incremental tests of the WebAssembly linker
+      - name: Run the incremental tests for WebAssembly
         run: |
           ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/stage3/bin/zig" build test-incremental \
             -Dversion-string="$VERSION" \
             -Dtest-target-filter=wasm32 \
-            -Dtest-filter=wasm_ \
             -fwasmtime
 
       # The two CPUs use different instructions, so each can fail tests that pass on the other.
