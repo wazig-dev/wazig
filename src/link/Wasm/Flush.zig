@@ -1863,6 +1863,34 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         section_index += 1;
     }
 
+    // They decide whether code can move.
+    f.custom_sections.clear(gpa);
+    if (!wasm.base.isStaticLib()) try f.custom_sections.collect(wasm);
+
+    // The optimizer is for the code of our own backend. Other compilers have optimized their code
+    // already, and inlining more of it only makes the output larger.
+    const keeps_code = try gpa.alloc(bool, functions_len);
+    defer gpa.free(keeps_code);
+    @memset(keeps_code, false);
+    var has_own_code = false;
+    for (keeps_code[0..wasm.functions.count()], wasm.functions.keys()) |*keeps, resolution| {
+        switch (resolution.unpack(wasm)) {
+            .object_function => |i| {
+                keeps.* = !i.ptr(wasm).object_index.ptr(wasm).is_from_own_backend;
+                if (!keeps.*) has_own_code = true;
+            },
+            .zcu_func => has_own_code = true,
+            else => {}, // Too small to start the optimizer for them.
+        }
+    }
+    // The optimizer moves code, and removes functions.
+    const optimize = !is_obj and has_own_code and
+        !f.custom_sections.has_indexes and !f.custom_sections.has_code_positions;
+    // Objects have 5 or 10 bytes for each number that depends on the link. Most need less, which
+    // makes programs smaller, but moves code. The optimizer does this at the end, because it decides
+    // by the size of the code.
+    const short_numbers = !is_obj and !f.custom_sections.has_code_positions;
+
     // Code section.
     if (functions_len != 0) {
         const header_offset = try reserveVecSectionHeader(gpa, binary_bytes);
@@ -1878,16 +1906,19 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 const code_start = try reserveSize(gpa, binary_bytes);
                 defer replaceSize(binary_bytes, code_start);
                 try emitCallCtorsFunction(wasm, binary_bytes);
+                if (short_numbers and !optimize) shortenFunction(binary_bytes, code_start + max_size_encoding);
             },
             .__wasm_init_memory => {
                 const code_start = try reserveSize(gpa, binary_bytes);
                 defer replaceSize(binary_bytes, code_start);
                 try emitInitMemoryFunction(wasm, binary_bytes);
+                if (short_numbers and !optimize) shortenFunction(binary_bytes, code_start + max_size_encoding);
             },
             .__wasm_init_tls => {
                 const code_start = try reserveSize(gpa, binary_bytes);
                 defer replaceSize(binary_bytes, code_start);
                 try emitInitTlsFunction(wasm, binary_bytes);
+                if (short_numbers and !optimize) shortenFunction(binary_bytes, code_start + max_size_encoding);
             },
             .weak_function, .mismatch_function => {
                 try appendLeb128(gpa, binary_bytes, @as(u32, 3));
@@ -1904,6 +1935,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 if (params_len + localsLen(code) > Wasm.component.Optimizer.max_function_locals) {
                     try f.large_functions.append(gpa, @fromBackingInt(@intCast(function_index)));
                 }
+                const size_start = binary_bytes.items.len;
                 try appendLeb128(gpa, binary_bytes, code.len);
                 const code_start = binary_bytes.items.len;
                 const output_offset: u32 = @intCast(binary_bytes.items.len - section_offset);
@@ -1919,6 +1951,14 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                     );
                 } else {
                     applyRelocs(binary_bytes.items[code_start..], ptr.offset, null, ptr.relocations(wasm), ptr.object_index, wasm);
+                    if (short_numbers and (!optimize or keeps_code[function_index])) {
+                        const new_len = shortenRelocs(binary_bytes.items[code_start..], ptr.offset, ptr.relocations(wasm), wasm);
+                        var w: std.Io.Writer = .fixed(binary_bytes.items[size_start..code_start]);
+                        w.writeUleb128(new_len) catch unreachable; // It is not longer than the old one.
+                        const new_start = size_start + w.end;
+                        @memmove(binary_bytes.items[new_start..][0..new_len], binary_bytes.items[code_start..][0..new_len]);
+                        binary_bytes.shrinkRetainingCapacity(new_start + new_len);
+                    }
                 }
             },
             .zcu_func => |i| {
@@ -1982,6 +2022,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             const code_start = try reserveSize(gpa, binary_bytes);
             defer replaceSize(binary_bytes, code_start);
             try emitCommandExportFunction(wasm, binary_bytes, function_index);
+            if (short_numbers and !optimize) shortenFunction(binary_bytes, code_start + max_size_encoding);
         }
 
         replaceVecSectionHeader(binary_bytes, header_offset, .code, @intCast(functions_len));
@@ -2170,9 +2211,6 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         data_section_index = section_index;
         section_index += 1;
     }
-
-    f.custom_sections.clear(gpa);
-    if (!wasm.base.isStaticLib()) try f.custom_sections.collect(wasm);
 
     if (is_obj) {
         const first_custom_section = section_index;
@@ -2484,15 +2522,17 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         try emitNameSection(wasm, f.data_segment_groups.items, binary_bytes);
     }
 
-    // The optimizer moves code, and removes functions.
-    const optimize = wasm.hasOptimizer() and
-        !f.custom_sections.has_indexes and !f.custom_sections.has_code_positions;
-    if (!is_obj and !wasm.base.isStaticLib() and (optimize or f.large_functions.items.len != 0)) {
+    // Code of our own backend, if the optimizer does not run.
+    var has_long_numbers = short_numbers and has_own_code and !optimize;
+    if (optimize or (!is_obj and f.large_functions.items.len != 0)) {
         const Optimizer = Wasm.component.Optimizer;
         const result = if (optimize) Optimizer.optimize(gpa, binary_bytes.items, .{
             .custom_sections = .preserve,
             .optimize_mode = if (comp.root_mod.optimize_mode == .fast) .fast else .small,
             .io = io,
+            .cache = if (comp.cache_use == .incremental) &wasm.optimizer_cache else null,
+            .keeps_code = keeps_code,
+            .short_numbers = true,
         }) else Optimizer.compactLargeFunctions(gpa, binary_bytes.items);
         if (result) |opt_bytes| {
             defer gpa.free(opt_bytes);
@@ -2504,22 +2544,26 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             error.UnsupportedOpcode,
             error.CustomSectionsPresent,
             error.ComponentNotSupported,
-            => f.large_functions.clearRetainingCapacity(), // They did not change.
+            => {
+                f.large_functions.clearRetainingCapacity(); // They did not change.
+                if (optimize) has_long_numbers = true;
+            },
             error.InvalidInput,
             error.InvalidOutput,
             => |e| return diags.fail("failed to optimize core wasm module: {s}", .{@errorName(e)}),
         }
     }
-    if (!is_obj and !wasm.base.isStaticLib() and !f.custom_sections.has_code_positions) {
-        // This moves code. It comes after the optimizer, whose passes were made for code that has
-        // the numbers of our backend.
-        const len = Wasm.component.binary.shorten.shortenNumbers(binary_bytes.items);
-        binary_bytes.shrinkRetainingCapacity(len);
+
+    if (has_long_numbers) {
+        binary_bytes.shrinkRetainingCapacity(Wasm.component.binary.shorten.shortenNumbers(binary_bytes.items));
     }
 
     if (!is_obj) try f.custom_sections.write(wasm, binary_bytes, f.large_functions.items);
 
-    if (comp.config.debug_format != .strip) try emitProducersSection(wasm, binary_bytes);
+    const names_own_backend = is_obj and has_own_code;
+    if (comp.config.debug_format != .strip or names_own_backend) {
+        try emitProducersSection(wasm, binary_bytes, names_own_backend);
+    }
     if (comp.config.debug_format != .strip or is_obj) try emitFeaturesSection(wasm, binary_bytes);
 
     // An object has none, because a later link would join them.
@@ -2993,7 +3037,7 @@ fn emitBuildIdSection(gpa: Allocator, binary_bytes: *ArrayList(u8), build_id: []
 }
 
 /// Writes which languages and tools made the linked objects, and that wazig linked them.
-fn emitProducersSection(wasm: *Wasm, binary_bytes: *ArrayList(u8)) !void {
+fn emitProducersSection(wasm: *Wasm, binary_bytes: *ArrayList(u8), names_own_backend: bool) !void {
     const comp = wasm.base.comp;
     const gpa = comp.gpa;
 
@@ -3018,10 +3062,16 @@ fn emitProducersSection(wasm: *Wasm, binary_bytes: *ArrayList(u8)) !void {
     };
     // Of several versions, the first one counts.
     for (own[0..if (comp.zcu == null) 1 else 2]) |producer| try addProducer(gpa, &fields, producer);
+    const own_backend_name = try wasm.internString(Object.own_backend_name);
+    if (names_own_backend) try addProducer(gpa, &fields, .{
+        .field = own[0].field,
+        .name = own_backend_name,
+        .version = own[0].version,
+    });
     for (wasm.linked_objects.items) |object| {
         const producers = object.ptr(wasm).producers;
         for (wasm.object_producers.items[producers.off..][0..producers.len]) |producer| {
-            try addProducer(gpa, &fields, producer);
+            if (producer.name != own_backend_name) try addProducer(gpa, &fields, producer);
         }
     }
 
@@ -4077,6 +4127,103 @@ fn applyRelocs(
             .type_index_leb => reloc_leb_type(sliced_code, .fromTypeIndex(pointee.type_index, &wasm.flush_buffer)),
         }
     }
+}
+
+/// Removes the padding of the numbers that `applyRelocs` has written. Returns the new length.
+fn shortenRelocs(code: []u8, code_offset: u32, relocs: Wasm.ObjectRelocation.IterableSlice, wasm: *const Wasm) usize {
+    var read: usize = 0;
+    var write: usize = 0;
+    for (relocs.slice.tags(wasm), relocs.slice.offsets(wasm)) |tag, offset| {
+        if (offset >= relocs.end) break;
+        const start = offset - code_offset;
+        if (start < read) continue; // Two relocations for the same number, in a malformed object.
+        const len: usize, const signedness: std.lang.Signedness = switch (tag) {
+            .function_index_leb,
+            .function_import_index_leb,
+            .global_index_leb,
+            .global_import_index_leb,
+            .global_data_index_leb,
+            .global_data_import_index_leb,
+            .global_function_index_leb,
+            .global_function_import_index_leb,
+            .tag_index_leb,
+            .tag_import_index_leb,
+            .memory_addr_leb,
+            .memory_addr_import_leb,
+            .table_number_leb,
+            .table_import_number_leb,
+            => .{ 5, .unsigned },
+            .memory_addr_leb64,
+            .memory_addr_import_leb64,
+            => .{ 10, .unsigned },
+            .table_index_rel_sleb,
+            .table_index_sleb,
+            .table_import_index_rel_sleb,
+            .table_import_index_sleb,
+            .memory_addr_rel_sleb,
+            .memory_addr_sleb,
+            .memory_addr_tls_sleb,
+            .memory_addr_import_rel_sleb,
+            .memory_addr_import_sleb,
+            .memory_addr_import_tls_sleb,
+            => .{ 5, .signed },
+            .table_index_rel_sleb64,
+            .table_index_sleb64,
+            .table_import_index_rel_sleb64,
+            .table_import_index_sleb64,
+            .memory_addr_rel_sleb64,
+            .memory_addr_sleb64,
+            .memory_addr_tls_sleb64,
+            .memory_addr_import_rel_sleb64,
+            .memory_addr_import_sleb64,
+            .memory_addr_import_tls_sleb64,
+            => .{ 10, .signed },
+            .type_index_leb => .{
+                5,
+                // The byte before the type is the opcode, except for some instructions of the GC
+                // proposal, which LLVM does not have.
+                switch (code[start -| 1]) {
+                    0x11, 0x13 => .unsigned, // call_indirect, return_call_indirect
+                    // block, loop, if, try_table. Signed, because 0x40 is a block without a type.
+                    0x02, 0x03, 0x04, 0x1f => .signed,
+                    else => continue,
+                },
+            },
+            .function_index_i32,
+            .table_index_i32,
+            .table_index_i64,
+            .function_import_index_i32,
+            .table_import_index_i32,
+            .table_import_index_i64,
+            .global_index_i32,
+            .global_import_index_i32,
+            .global_data_index_i32,
+            .global_data_import_index_i32,
+            .global_function_index_i32,
+            .global_function_import_index_i32,
+            .memory_addr_i32,
+            .memory_addr_i64,
+            .memory_addr_locrel_i32,
+            .memory_addr_import_i32,
+            .memory_addr_import_i64,
+            .memory_addr_import_locrel_i32,
+            => continue,
+        };
+        const number_len = Wasm.component.leb128.removePadding(code[start..][0..len], signedness);
+        const copied = code[read .. start + number_len];
+        @memmove(code[write..][0..copied.len], copied);
+        write += copied.len;
+        read = start + len;
+    }
+    const rest = code[read..];
+    @memmove(code[write..][0..rest.len], rest);
+    return write + rest.len;
+}
+
+/// Like `shortenRelocs`, for a function without relocations.
+fn shortenFunction(binary_bytes: *ArrayList(u8), code_start: u32) void {
+    const len = Wasm.component.binary.shorten.shortenFunction(binary_bytes.items[code_start..]);
+    binary_bytes.shrinkRetainingCapacity(code_start + len);
 }
 
 fn gotGlobalIndex(wasm: *const Wasm, got: Wasm.GotGlobal) Wasm.GlobalIndex {

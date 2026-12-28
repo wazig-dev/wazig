@@ -99,7 +99,8 @@ fn readU32(bytes: []const u8, pos: *usize) ?u32 {
     return number.value;
 }
 
-fn shortenFunction(function: []u8) usize {
+/// `function` has the locals and the instructions. Returns the new length.
+pub fn shortenFunction(function: []u8) usize {
     const locals_end = skipLocals(function) orelse return function.len;
     var c: Copy = .{ .bytes = function };
     c.number(.unsigned);
@@ -107,16 +108,14 @@ fn shortenFunction(function: []u8) usize {
         c.number(.unsigned);
         c.valueType();
     }
-    while (c.read < function.len) {
-        var end = c.read;
-        const instruction = instr.decode(function, &end) catch break;
-        instr.skipImmediates(instruction.shape, function, &end) catch break;
-        c.byte();
-        if (instruction.prefix != 0) c.number(.unsigned);
-        c.immediates(instruction.shape);
-        std.debug.assert(c.read == end);
-    }
-    c.raw(function.len - c.read);
+    c.instructions();
+    return c.write;
+}
+
+/// The same for code without locals.
+pub fn shortenCode(code: []u8) usize {
+    var c: Copy = .{ .bytes = code };
+    c.instructions();
     return c.write;
 }
 
@@ -174,6 +173,19 @@ const Copy = struct {
             },
             else => c.number(.signed),
         }
+    }
+
+    fn instructions(c: *Copy) void {
+        while (c.read < c.bytes.len) {
+            var end = c.read;
+            const instruction = instr.decode(c.bytes, &end) catch break;
+            instr.skipImmediates(instruction.shape, c.bytes, &end) catch break;
+            c.byte();
+            if (instruction.prefix != 0) c.number(.unsigned);
+            c.immediates(instruction.shape);
+            std.debug.assert(c.read == end);
+        }
+        c.raw(c.bytes.len - c.read);
     }
 
     fn immediates(c: *Copy, shape: instr.Imm) void {

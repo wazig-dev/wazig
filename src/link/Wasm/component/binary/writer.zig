@@ -595,7 +595,7 @@ const Writer = struct {
         try self.writeU32Leb(@intCast(defined));
         for (module.funcs.items[module.num_func_imports..]) |func| {
             const body_ph = self.buf.items.len;
-            try self.appendSlice(&[5]u8{ 0, 0, 0, 0, 0 }); // body size placeholder
+            try self.appendSlice(&@as([leb128.max_u32_bytes]u8, @splat(0))); // body size placeholder
             const body_start = self.buf.items.len;
 
             // Write compressed local declarations (run-length encoded)
@@ -628,9 +628,9 @@ const Writer = struct {
             }
 
             const body_size: u32 = @intCast(self.buf.items.len - body_start);
-            var tmp: [5]u8 = undefined;
-            leb128.writeFixedU32Leb128(&tmp, body_size);
-            @memcpy(self.buf.items[body_ph .. body_ph + 5], &tmp);
+            const new_start = body_ph + leb128.writeU32Leb128(self.buf.items[body_ph..body_start], body_size);
+            @memmove(self.buf.items[new_start..][0..body_size], self.buf.items[body_start..]);
+            self.buf.shrinkRetainingCapacity(new_start + body_size);
         }
         self.endSection(ph);
     }

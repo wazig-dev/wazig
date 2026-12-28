@@ -5,10 +5,13 @@ Links the same objects with both, and checks most conditions for making our link
 
   cases  About 50 small programs, one for each option or feature: the result is the same, or the
          difference is in ACCEPTED.
-  size   Stripped SQLite and Bullet, in all modes: at most 0.5% larger, not slower to link (5% are
-         allowed for noise), and at most 1.3 times the memory.
+  size   Stripped SQLite, Bullet, and a small program that needs much of libc++, in all modes: at most
+         0.5% larger, not slower to link (5% are allowed for noise), and at most 1.3 times the memory.
+         With --wazigb the same for a compiler without LLVM, which has only our linker.
   run    They print the same, and ours is at most 3% slower.
-  dwarf  At least 99.5% of the places in the code have the same file, line, and column.
+  dwarf  The same for programs with debug information, but at most 2% larger. And at least 99.5% of the
+         places in the code have the same file, line, and column.
+  lto    SQLite and Bullet with -flto and -flto=thin: the limits of `size` and `run`.
 
 Exits with 1 if a condition is not met. Run it by hand on a quiet machine: it downloads SQLite and
 Bullet, compiles them, and measures times. It needs a compiler with LLVM, Wasmtime, and for `dwarf`
@@ -39,11 +42,15 @@ import zipfile
 
 LINKERS = {"wasm-ld": "-flld", "own": "-fno-lld"}
 MODES = ("ReleaseFast", "ReleaseSmall", "ReleaseSafe", "Debug")
-CHECKS = ("cases", "size", "run", "dwarf")
+CHECKS = ("cases", "size", "run", "dwarf", "lto")
+LTO_MODES = ("ReleaseFast -flto", "ReleaseFast -flto=thin")
 
 SIZE_LIMIT = 1.005
+DEBUG_SIZE_LIMIT = 1.02  # `wasm-ld` also joins a string with the end of a longer one.
 MEMORY_LIMIT = 1.3
 LINK_TIME_LIMIT = 1.05
+# SQLite in Debug has a function with more locals than engines accept, and only ours merges them.
+SQLITE_DEBUG_LINK_TIME_LIMIT = 1.2
 RUN_TIME_LIMIT = 1.03
 DWARF_LIMIT = 0.995
 
@@ -147,6 +154,29 @@ int main(int argc, char **argv) {
         std::cout << line.str() << "\n";
     }
     for (auto &[name, count] : counts) std::cout << name << " " << count << "\n";
+}
+"""
+
+# Little code of its own, but the linker has to read all of libc++.
+LIBCXX_MAIN = r"""
+#include <iostream>
+#include <map>
+#include <regex>
+#include <sstream>
+#include <string>
+
+int main(int argc, char **argv) {
+    int count = argc > 1 ? std::stoi(argv[1]) : 1;
+    std::regex pattern("([a-z]+)([0-9]+)");
+    std::map<std::string, long> sums;
+    for (int i = 0; i < count; i++) {
+        std::ostringstream text;
+        text << "key" << i % 7 << " word" << i;
+        std::string string = text.str();
+        for (std::sregex_iterator match(string.begin(), string.end(), pattern), end; match != end; ++match)
+            sums[(*match)[1]] += std::stol((*match)[2]);
+    }
+    for (auto &[key, sum] : sums) std::cout << key << " " << sum << "\n";
 }
 """
 
@@ -367,9 +397,9 @@ def function_bodies(data):
 
 
 class Compiler:
-    def __init__(self, zig, work, wasmtime):
+    def __init__(self, zig, work, wasmtime, cache="cache"):
         self.zig, self.work, self.wasmtime = zig, work, wasmtime
-        self.env = {**os.environ, "ZIG_GLOBAL_CACHE_DIR": str(work / "cache")}
+        self.env = {**os.environ, "ZIG_GLOBAL_CACHE_DIR": str(work / cache)}
 
     def __call__(self, *args, **extra_env):
         return run_process([self.zig, *args], env={**self.env, **extra_env}, cwd=self.work)
@@ -412,10 +442,14 @@ def download(work):
                 extract = "import sys, tarfile; tarfile.open(sys.argv[1]).extractall(sys.argv[2], filter='data')"
                 subprocess.run([sys.executable, "-c", extract, path, source], check=True)
     (source / "bullet_main.cpp").write_text(BULLET_MAIN)
+    (source / "libcxx_main.cpp").write_text(LIBCXX_MAIN)
 
 
-def program_objects(compiler, modes):
-    """Compiles SQLite and Bullet, with debug information. Returns {program: {mode: objects}}."""
+def program_objects(compiler, programs, modes):
+    """Compiles programs with debug information. Returns {program: {mode: objects}}.
+
+    More options for the compiler can follow after the name of the mode.
+    """
     source = compiler.work / "src"
     sqlite, bullet = source / "sqlite-amalgamation-3510100", source / "bullet3-3.25" / "src"
     sqlite_flags = [f"-D_WASI_EMULATED_{name.upper().replace('-', '_')}" for name in WASI_EMULATED]
@@ -424,9 +458,10 @@ def program_objects(compiler, modes):
     bullet_flags = ["-w", "-fno-exceptions", "-std=c++17", f"-I{bullet}"]
     # Compiles again if something changed.
     version = compiler("version")["output"]
-    key = hashlib.sha256(f"{version}{DOWNLOADS}{C_FLAGS}{sqlite_flags}{bullet_flags}{BULLET_MAIN}".encode()).hexdigest()[:16]
-    jobs, objects = [], {"sqlite": {}, "bullet": {}}
+    key = hashlib.sha256(f"{version}{DOWNLOADS}{C_FLAGS}{sqlite_flags}{bullet_flags}{BULLET_MAIN}{LIBCXX_MAIN}".encode()).hexdigest()[:16]
+    jobs, objects = [], {program: {} for program in programs}
     for mode in modes:
+        name, *options = mode.split()
         for program, language, flags, files in (
             ("sqlite", "cc", sqlite_flags, [sqlite / "sqlite3.c", source / "speedtest1.c"]),
             ("bullet", "c++", bullet_flags, [
@@ -436,11 +471,14 @@ def program_objects(compiler, modes):
                 )),
                 source / "bullet_main.cpp",
             ]),
+            ("libcxx", "c++", ["-fno-exceptions", "-std=c++17"], [source / "libcxx_main.cpp"]),
         ):  # fmt: skip
-            folder = compiler.work / "obj" / key / mode / program
+            if program not in programs:
+                continue
+            folder = compiler.work / "obj" / key / mode.replace(" ", "") / program
             objects[program][mode] = [folder / f"{file.stem}.o" for file in files]
             for file, output in zip(files, objects[program][mode]):
-                jobs.append((language, "wasm32-wasi", ["-g", *C_FLAGS[mode], *flags], file, output))
+                jobs.append((language, "wasm32-wasi", ["-g", *C_FLAGS[name], *options, *flags], file, output))
     print(f"compiling {len(jobs)} files", flush=True)
     with ThreadPoolExecutor(max(1, (os.cpu_count() or 2) - 1)) as pool:
         list(pool.map(lambda job: compiler.compile(*job), jobs))
@@ -449,9 +487,9 @@ def program_objects(compiler, modes):
 
 def link_inputs(compiler, program, mode, objects, strip):
     """All files of a link, with libc and compiler-rt, so that both linkers get the same ones."""
-    libraries = ["-lc", "-lc++"] if program == "bullet" else ["-lc", *(f"-lwasi-emulated-{n}" for n in WASI_EMULATED)]
+    libraries = ["-lc", *(f"-lwasi-emulated-{n}" for n in WASI_EMULATED)] if program == "sqlite" else ["-lc", "-lc++"]
     result = compiler(
-        "build-exe", "-target", "wasm32-wasi", f"-O{mode}", strip, *objects, *libraries,
+        "build-exe", "-target", "wasm32-wasi", f"-O{mode}".split()[0], *mode.split()[1:], strip, *objects, *libraries,
         "-flld", "--verbose-link", "-femit-bin=inputs.wasm",
     )  # fmt: skip
     command = next((line for line in result["output"].splitlines() if line.startswith("wasm-ld ")), None)
@@ -460,18 +498,22 @@ def link_inputs(compiler, program, mode, objects, strip):
     return [arg for arg in command.split(" ") if arg.endswith((".o", ".a")) and not arg.startswith("-")]
 
 
-def link_program(compiler, program, mode, objects, strip, reps):
-    """Links with both linkers, one after the other, and returns {linker: measurements}."""
+def link_program(compiler, program, mode, objects, strip, reps, wazigb=None):
+    """Links with all linkers, one after the other, and returns {linker: measurements}."""
     inputs = link_inputs(compiler, program, mode, objects, strip)
-    runs = {linker: [] for linker in LINKERS}
+    linkers = {linker: (compiler, flag) for linker, flag in LINKERS.items()}
+    if wazigb:
+        linkers["wazigb"] = (wazigb, "-fno-lld")
+    runs = {linker: [] for linker in linkers}
     outputs = {
-        linker: compiler.work / "out" / f"{program}-{mode}{strip}-{linker}.wasm" for linker in LINKERS
+        linker: compiler.work / "out" / f"{program}-{mode.replace(' ', '')}{strip}-{linker}.wasm"
+        for linker in linkers
     }
     for _ in range(reps + 1):  # The first one warms up the file cache.
-        for linker, flag in LINKERS.items():
+        for linker, (zig, flag) in linkers.items():
             shutil.rmtree(compiler.work / "link-cache", ignore_errors=True)
-            result = compiler(
-                "build-exe", "-target", "wasm32-wasi", f"-O{mode}", strip, flag, *inputs,
+            result = zig(
+                "build-exe", "-target", "wasm32-wasi", f"-O{mode}".split()[0], *mode.split()[1:], strip, flag, *inputs,
                 "-fno-compiler-rt", "-fno-ubsan-rt", "--stack", "16777216", f"-femit-bin={outputs[linker]}",
                 ZIG_LOCAL_CACHE_DIR="link-cache",
             )  # fmt: skip
@@ -511,38 +553,53 @@ def percent(new, old):
     return f"{(new / old - 1) * 100:+.1f}%"
 
 
-def check_size(compiler, objects, modes, reps, report):
-    rows, links = [], {}
-    for program, mode in itertools.product(objects, modes):
-        both = links[program, mode] = link_program(compiler, program, mode, objects[program][mode], "-fstrip", reps)
-        lld, own, name = both["wasm-ld"], both["own"], f"{program} {mode}"
-        rows.append([
-            name, f"{lld['size']:,}",
-            f"{own['size']:,} ({percent(own['size'], lld['size'])})"
-            + report.check(own["size"] <= lld["size"] * SIZE_LIMIT, f"{name}: size"),
-            f"{lld['wall']:.3f} s",
-            f"{own['wall']:.3f} s"
-            + report.check(own["wall"] <= lld["wall"] * LINK_TIME_LIMIT, f"{name}: link time"),
-            f"{lld['peak']:.0f} MiB",
-            f"{own['peak']:.0f} MiB"
-            + report.check(own["peak"] <= lld["peak"] * MEMORY_LIMIT, f"{name}: memory"),
-        ])  # fmt: skip
-    report.table(
-        "Stripped programs",
-        ["Program", "Size, `wasm-ld`", "Size, own", "Link, `wasm-ld`", "Link, own", "Memory, `wasm-ld`", "Memory, own"],
-        rows,
-    )
+def check_links(title, compiler, wazigb, objects, strip, reps, report):
+    """Links all programs, compares size, time, and memory, and returns {(program, mode): measurements}."""
+    links = {
+        (program, mode): link_program(compiler, program, mode, files, strip, reps, wazigb)
+        for program, by_mode in objects.items()
+        for mode, files in by_mode.items()
+    }
+    size_limit = SIZE_LIMIT if strip == "-fstrip" else DEBUG_SIZE_LIMIT
+    for linker, linker_title in (("own", "Own"), ("wazigb", "`wazigb`")):
+        rows = []
+        for (program, mode), link in links.items():
+            if linker not in link:
+                continue
+            lld, own, name = link["wasm-ld"], link[linker], f"{program} {mode}"
+            failure = f"{title}, {name}" if linker == "own" else f"{title}, {name} with {linker}"
+            time_limit = SQLITE_DEBUG_LINK_TIME_LIMIT if name == "sqlite Debug" else LINK_TIME_LIMIT
+            rows.append([
+                name, f"{lld['size']:,}",
+                f"{own['size']:,} ({percent(own['size'], lld['size'])})"
+                + report.check(own["size"] <= lld["size"] * size_limit, f"{failure}: size"),
+                f"{lld['wall']:.3f} s",
+                f"{own['wall']:.3f} s"
+                + report.check(own["wall"] <= lld["wall"] * time_limit, f"{failure}: link time"),
+                f"{lld['peak']:.0f} MiB",
+                f"{own['peak']:.0f} MiB"
+                + report.check(own["peak"] <= lld["peak"] * MEMORY_LIMIT, f"{failure}: memory"),
+            ])  # fmt: skip
+        if rows:
+            report.table(
+                f"{title}, {linker_title.lower()}",
+                [
+                    "Program", "Size, `wasm-ld`", f"Size, {linker_title}", "Link, `wasm-ld`", f"Link, {linker_title}",
+                    "Memory, `wasm-ld`", f"Memory, {linker_title}",
+                ],
+                rows,
+            )
     return links
 
 
-RUN_ARGS = {"sqlite": ["--memdb", "--size", "50"], "bullet": ["200"]}
+RUN_ARGS = {"sqlite": ["--memdb", "--size", "50"], "bullet": ["200"], "libcxx": ["20000"]}
 
 
 def check_run(compiler, links, reps, report):
     rows = []
     for (program, mode), both in links.items():
         name = f"{program} {mode}"
-        times, outputs = {linker: [] for linker in LINKERS}, {linker: set() for linker in LINKERS}
+        times, outputs = {linker: [] for linker in both}, {linker: set() for linker in both}
         for linker, link in both.items():
             link["compiled"] = link["file"].with_suffix(".cwasm")
             link["compiled"].unlink(missing_ok=True)
@@ -550,7 +607,7 @@ def check_run(compiler, links, reps, report):
             link["error"] = result["output"] if result["code"] else ""
             if link["error"]:
                 print(f"{name}, {linker}: Wasmtime cannot compile it:\n{link['error'][:1000]}", flush=True)
-        for _, linker in itertools.product(range(reps), LINKERS):
+        for _, linker in itertools.product(range(reps), both):
             if both[linker]["compiled"].exists():
                 result = compiler.run("--allow-precompiled", both[linker]["compiled"], *RUN_ARGS[program])
                 times[linker].append(result["cpu"])
@@ -573,6 +630,8 @@ def check_run(compiler, links, reps, report):
             same = outputs["wasm-ld"] == outputs["own"]
             result = ("same" if same else "different") + report.check(same, f"{name}: output")
             result += report.check(own <= lld * RUN_TIME_LIMIT, f"{name}: run time")
+        if "wazigb" in both and not (good("wazigb") and outputs["wazigb"] == outputs["own"]):
+            result += ", with `wazigb` different" + report.check(False, f"{name} with wazigb: output")
         rows.append([
             name,
             f"{lld:.3f} s" if lld else "–",
@@ -582,10 +641,11 @@ def check_run(compiler, links, reps, report):
     report.table("Run time in Wasmtime", ["Program", "`wasm-ld`", "Own", "Output"], rows)
 
 
-def check_dwarf(compiler, objects, modes, symbolizer, report):
+def check_dwarf(links, symbolizer, report):
     def symbols(file, addresses):
         process = subprocess.run(
-            [symbolizer, f"--obj={file}", "--output-style=JSON"],
+            # With `short`, functions come from the debug information and not from the `name` section.
+            [symbolizer, f"--obj={file}", "--output-style=JSON", "--functions=short"],
             input="".join(f"{address:#x}\n" for address in addresses), capture_output=True, text=True, check=False,
         )  # fmt: skip
         results = [json.loads(line) for line in process.stdout.splitlines() if line.startswith("{")]
@@ -608,28 +668,28 @@ def check_dwarf(compiler, objects, modes, symbolizer, report):
         ]
 
     rows = []
-    for program, mode in itertools.product(objects, modes):
-        both = link_program(compiler, program, mode, objects[program][mode], "-fno-strip", 1)
+    for (program, mode), both in links.items():
         bodies = {}
         for linker, link in both.items():
             functions = list(function_bodies(link["file"].read_bytes()))
             counts = Counter(size for _, size in functions)
             # The linkers order functions in different ways, so a size that is unique identifies one.
             bodies[linker] = {size: start for start, size in functions if counts[size] == 1 and size > 20}
-        sizes = sorted(bodies["wasm-ld"].keys() & bodies["own"].keys())
-        offsets = [(size, offset) for size in sizes for offset in (0, size // 4, size // 2, 3 * size // 4, size - 2)]
-        lld, own = (places(both[k]["file"], [bodies[k][s] + o for s, o in offsets]) for k in LINKERS)
-        known = [(a, b) for a, b in zip(lld, own) if a and a[0][1]]
-        same = sum(a == b for a, b in known)
-        name = f"{program} {mode}"
-        # If few functions have the same size with both, or few have line numbers, this says nothing.
-        good = len(sizes) >= 0.9 * len(bodies["wasm-ld"]) and len(known) > 100 and same >= DWARF_LIMIT * len(known)
-        rows.append([
-            name, f"{both['wasm-ld']['size']:,}", f"{both['own']['size']:,}",
-            f"{len(sizes):,} of {len(bodies['wasm-ld']):,}",
-            f"{same:,} of {len(known):,}" + report.check(good, f"{name}: DWARF"),
-        ])  # fmt: skip
-    report.table("Programs with debug information", ["Program", "Size, `wasm-ld`", "Size, own", "Functions compared", "Same line"], rows)
+        for linker in list(both)[1:]:
+            sizes = sorted(bodies["wasm-ld"].keys() & bodies[linker].keys())
+            offsets = [(size, offset) for size in sizes for offset in (0, size // 4, size // 2, 3 * size // 4, size - 2)]
+            lld, own = (places(both[k]["file"], [bodies[k][s] + o for s, o in offsets]) for k in ("wasm-ld", linker))
+            known = [(a, b) for a, b in zip(lld, own) if a and a[0][1]]
+            same = sum(a == b for a, b in known)
+            name = f"{program} {mode}" + ("" if linker == "own" else f" with {linker}")
+            # If few functions have the same size with both, or few have line numbers, this says nothing.
+            good = len(sizes) >= 0.9 * len(bodies["wasm-ld"]) and len(known) > 100 and same >= DWARF_LIMIT * len(known)
+            rows.append([
+                name,
+                f"{len(sizes):,} of {len(bodies['wasm-ld']):,}",
+                f"{same:,} of {len(known):,}" + report.check(good, f"{name}: DWARF"),
+            ])  # fmt: skip
+    report.table("Places in the code", ["Program", "Functions compared", "Same line"], rows)
 
 
 # ---- Cases --------------------------------------------------------------------------------------
@@ -818,12 +878,19 @@ CASES = {
     "virtual functions with -fPIC": (WASI, [*COMMAND, "-lc++"], [("virtual.cpp", "-fPIC")], ""),
     "thread_local with a constructor": (WASI, [*COMMAND, "-lc++"], [("thread_local.cpp",)], ""),
     "names of imports and exports": (WASI, COMMAND, [("names.c",)], None),
+    "-flto": (WASI, COMMAND, [("main.c", "-flto"), ("f.c", "-flto")], ""),
+    "-flto=thin": (WASI, COMMAND, [("main.c", "-flto=thin"), ("f.c", "-flto=thin")], ""),
+    "-flto of one object": (WASI, COMMAND, [("main.c",), ("f.c", "-flto")], ""),
+    "-flto, constructor priorities": (WASI, COMMAND, [("priority.c", "-flto")], ""),
+    "-flto, undefined symbol": (WASI, COMMAND, [("undefined.c", "-flto")], ""),
+    "-flto, custom sections": (FREE, ["-fno-entry", "-fstrip"], [("custom_a.s",), ("f.c", "-flto")], None),
 }  # fmt: skip
 
 # Cases that should not link or run, with a pattern for the result of `wasm-ld`.
 FAILING = {
     "undefined symbol": "error: undefined symbol",
     "undefined symbol in a library": "error: undefined symbol",
+    "-flto, undefined symbol": "error: undefined symbol",
     "another signature, called": r"exit code [1-9]\d*: before",
 }
 
@@ -939,7 +1006,8 @@ def prepare_work(folder):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("compiler", help="`wazig` with LLVM: the program, or the folder that `zig build` made")
-    parser.add_argument("--work", type=Path, default=Path("compare-wasm-linkers"), help="folder for all files. Its objects of SQLite and Bullet are used again the next time.")
+    parser.add_argument("--work", type=Path, default=Path("compare-wasm-linkers"), help="folder for all files. Its objects are used again the next time.")
+    parser.add_argument("--wazigb", help="also check a compiler without LLVM: the program, or the folder that `zig build` made")
     parser.add_argument("--check", nargs="+", choices=CHECKS, default=CHECKS, help="only these conditions")
     parser.add_argument("--mode", nargs="+", choices=MODES, default=MODES)
     parser.add_argument("--case", nargs="+", choices=CASES, metavar="NAME", help="only these cases")
@@ -949,27 +1017,36 @@ def main():
     args = parser.parse_args()
     sys.stdout.reconfigure(encoding="utf-8")
 
-    zig = Path(args.compiler)
-    if zig.is_dir():
-        zig = zig / "bin" / "zig"
+    def find_compiler(path):
+        return find_tool(str(Path(path) / "bin" / "zig") if Path(path).is_dir() else path, None)
+
     if args.reps < 1:
         parser.error("--reps must be at least 1")
-    compiler = Compiler(find_tool(str(zig), None), prepare_work(args.work), find_tool(args.wasmtime, "wasmtime"))
+    compiler = Compiler(find_compiler(args.compiler), prepare_work(args.work), find_tool(args.wasmtime, "wasmtime"))
+    # With a cache of its own, because the version of both can be the same.
+    wazigb = Compiler(find_compiler(args.wazigb), compiler.work, None, "cache-wazigb") if args.wazigb else None
     (compiler.work / "out").mkdir(exist_ok=True)
     symbolizer = find_tool(args.symbolizer, "llvm-symbolizer") if "dwarf" in args.check else None
 
     report = Report()
     if "cases" in args.check:
         check_cases(compiler, args.case, report)
-    if {"size", "run", "dwarf"} & set(args.check):
+    if {"size", "run", "dwarf", "lto"} & set(args.check):
         download(compiler.work)
-        objects = program_objects(compiler, args.mode)
+    if {"size", "run", "dwarf"} & set(args.check):
+        objects = program_objects(compiler, RUN_ARGS, args.mode)
         if "size" in args.check or "run" in args.check:
-            links = check_size(compiler, objects, args.mode, args.reps, report if "size" in args.check else Report())
+            size_report = report if "size" in args.check else Report()
+            links = check_links("Stripped programs", compiler, wazigb, objects, "-fstrip", args.reps, size_report)
             if "run" in args.check:
                 check_run(compiler, links, args.reps, report)
         if "dwarf" in args.check:
-            check_dwarf(compiler, objects, args.mode, symbolizer, report)
+            links = check_links("Debug information", compiler, wazigb, objects, "-fno-strip", args.reps, report)
+            check_dwarf(links, symbolizer, report)
+    if "lto" in args.check:
+        objects = program_objects(compiler, ("sqlite", "bullet"), LTO_MODES)
+        links = check_links("LTO", compiler, None, objects, "-fstrip", 1, report)
+        check_run(compiler, links, args.reps, report)
 
     if report.failures:
         print(f"\nNot met: {', '.join(report.failures)}")

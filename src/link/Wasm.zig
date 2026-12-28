@@ -99,6 +99,8 @@ objects: std.ArrayList(Object) = .empty,
 llvm_input: ?u32 = null,
 /// What was parsed before the first object that replaced another one.
 checkpoint: ?Checkpoint = null,
+/// Only for incremental builds.
+optimizer_cache: component.Optimizer.Cache = .{},
 /// Inputs that `prelink` has not parsed yet, in the order in which they arrived.
 pending_inputs: std.ArrayList(PendingInput) = .empty,
 /// Everything that can be linked, in link order.
@@ -106,7 +108,7 @@ inputs: std.ArrayList(Input) = .empty,
 /// Members of static libraries, which are linked only if they define a symbol that is needed.
 lazy_members: std.ArrayList(LazyMember) = .empty,
 /// What `lazy_members` and `object_custom_segments` point to.
-input_contents: std.ArrayList([]const u8) = .empty,
+input_contents: std.ArrayList(Contents) = .empty,
 
 /// The objects that this update links, in the order in which `wasm-ld` would do it.
 linked_objects: std.ArrayList(ObjectIndex) = .empty,
@@ -404,11 +406,22 @@ pub const FuncTableFixup = extern struct {
     offset: u32,
 };
 
+const Contents = struct {
+    bytes: []const u8,
+    /// Null: `bytes` was allocated.
+    map: ?Io.File.MemoryMap = null,
+
+    fn deinit(contents: *Contents, comp: *const Compilation) void {
+        if (contents.map) |*map| map.destroy(comp.io) else comp.gpa.free(contents.bytes);
+        contents.* = undefined;
+    }
+};
+
 /// The content of an object or an archive that arrived, but is not parsed yet.
 const PendingInput = struct {
     kind: enum { object, archive },
     path: Path,
-    contents: []const u8,
+    contents: Contents,
     must_link: bool,
     rank: u32,
     /// Whether LLVM wrote it for the Zcu.
@@ -601,19 +614,13 @@ pub fn isNullFunctionNav(wasm: *const Wasm, nav_index: InternPool.Nav.Index) boo
     return wasm.isUndefinedWeakFunction(wasm.imports.get(ext.owner_nav) orelse return false);
 }
 
-/// Whether `Flush` runs the optimizer. That is for the code of our own backend: LLVM has optimized
-/// its code already, and inlining more of it only makes the output larger. A compiler without LLVM
-/// uses our own backend for the C library and compiler-rt too.
-pub fn hasOptimizer(wasm: *const Wasm) bool {
-    const comp = wasm.base.comp;
-    return !wasm.base.isRelocatable() and
-        (!build_options.have_llvm or (comp.zcu != null and !comp.config.use_llvm));
-}
-
-/// Whether the output has the debug information of the objects. The optimizer moves code, and has no
-/// table of the moves. Our own backend writes no debug information.
+/// Whether the output has the debug information of the objects. It keeps `Flush` from running the
+/// optimizer, which moves code. Zig code of our own backend needs that, and has no debug information.
+/// The C library can be such code too, but in a C program, the debug information is more important.
 pub fn keepsDebugInfo(wasm: *const Wasm) bool {
-    return wasm.base.comp.config.debug_format != .strip and !wasm.hasOptimizer();
+    const comp = wasm.base.comp;
+    const is_own_zig_code = comp.zcu != null and !comp.config.use_llvm;
+    return comp.config.debug_format != .strip and (wasm.base.isRelocatable() or !is_own_zig_code);
 }
 
 /// Returns true when `wasip3` cooperative threads require non-shared-memory
@@ -4386,18 +4393,33 @@ fn addPendingInput(wasm: *Wasm, kind: @FieldType(PendingInput, "kind"), obj: lin
     const size = std.math.cast(usize, try file_reader.getSize()) orelse return error.FileTooBig;
 
     try wasm.pending_inputs.ensureUnusedCapacity(gpa, 1);
-    const contents = try gpa.alloc(u8, size);
-    errdefer gpa.free(contents);
+    // Much of the inputs is not used, such as the debug information if the output is stripped. In an
+    // incremental build, others may change the files while we still need the old contents.
+    const can_map = builtin.os.tag != .wasi and wasm.base.comp.cache_use != .incremental and
+        !wasm.base.isStaticLib() and size > 0;
+    const map: ?Io.File.MemoryMap = if (can_map) Io.File.MemoryMap.create(io, obj.file, .{
+        .len = size,
+        .protection = .{ .read = true, .write = false },
+        .populate = false,
+    }) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => null,
+    } else null;
 
-    const n = file_reader.interface.readSliceShort(contents) catch |err| switch (err) {
-        error.ReadFailed => return file_reader.err.?,
+    const contents = if (map) |m| m.memory else contents: {
+        const contents = try gpa.alloc(u8, size);
+        errdefer gpa.free(contents);
+        const n = file_reader.interface.readSliceShort(contents) catch |err| switch (err) {
+            error.ReadFailed => return file_reader.err.?,
+        };
+        if (n != contents.len) return error.UnexpectedEndOfFile;
+        break :contents contents;
     };
-    if (n != contents.len) return error.UnexpectedEndOfFile;
 
     wasm.pending_inputs.appendAssumeCapacity(.{
         .kind = kind,
         .path = obj.path,
-        .contents = contents,
+        .contents = .{ .bytes = contents, .map = map },
         .must_link = obj.must_link,
         .rank = undefined,
         .is_llvm = undefined,
@@ -4470,12 +4492,14 @@ fn sortPendingInputs(wasm: *Wasm) Allocator.Error!u32 {
 
 /// Takes ownership of `input.contents`.
 fn parsePendingInput(wasm: *Wasm, input: PendingInput) !void {
+    var input_contents = input.contents;
+    const contents = input_contents.bytes;
     log.debug("parse {t} {f}", .{ input.kind, input.path });
     const comp = wasm.base.comp;
     const gpa = comp.gpa;
 
     var owns_contents = true;
-    defer if (owns_contents) gpa.free(input.contents);
+    defer if (owns_contents) input_contents.deinit(comp);
 
     if (comp.verbose_link and !wasm.base.post_prelink) {
         comp.mutex.lockUncancelable(comp.io); // protect comp.arena
@@ -4487,32 +4511,32 @@ fn parsePendingInput(wasm: *Wasm, input: PendingInput) !void {
         .object => if (wasm.base.isStaticLib()) {
             var symbols: std.ArrayList([]const u8) = .empty;
             errdefer symbols.deinit(gpa);
-            if (link.isLlvmBitcode(input.contents)) {
-                const file = try wasm.lto.addFile(wasm, input.path, null, false, 0, input.contents);
+            if (link.isLlvmBitcode(contents)) {
+                const file = try wasm.lto.addFile(wasm, input.path, null, false, 0, contents);
                 try file.ptr(&wasm.lto).definedSymbols(wasm, &symbols);
             } else {
-                try Archive.definedSymbols(gpa, input.contents, &symbols);
+                try Archive.definedSymbols(gpa, contents, &symbols);
             }
             try wasm.inputs.append(gpa, .{ .member = .{
                 .name = std.fs.path.basename(input.path.sub_path),
-                .contents = input.contents,
+                .contents = contents,
                 .symbols = symbols,
             } });
             owns_contents = false;
-        } else if (link.isLlvmBitcode(input.contents)) {
-            const file = try wasm.lto.addFile(wasm, input.path, null, false, 0, input.contents);
+        } else if (link.isLlvmBitcode(contents)) {
+            const file = try wasm.lto.addFile(wasm, input.path, null, false, 0, contents);
             try wasm.inputs.append(gpa, .{ .bitcode = file });
         } else {
             try wasm.input_contents.ensureUnusedCapacity(gpa, 1);
-            const object = try wasm.parseObject(input.path, null, input.contents, true);
+            const object = try wasm.parseObject(input.path, null, contents, true);
             if (object.ptr(wasm).custom_segments.len != 0) {
-                wasm.input_contents.appendAssumeCapacity(input.contents);
+                wasm.input_contents.appendAssumeCapacity(input_contents);
                 owns_contents = false;
             }
             try wasm.inputs.append(gpa, .{ .object = object });
         },
         .archive => {
-            try wasm.input_contents.append(gpa, input.contents);
+            try wasm.input_contents.append(gpa, input_contents);
             owns_contents = false;
             try wasm.parseArchive(input);
         },
@@ -4541,7 +4565,7 @@ fn parseArchive(wasm: *Wasm, input: PendingInput) !void {
     const start: u32 = @intCast(wasm.lazy_members.items.len);
     var has_bitcode = false;
 
-    var it: Archive.Iterator = try .init(input.contents);
+    var it: Archive.Iterator = try .init(input.contents.bytes);
     while (try it.next()) |member| {
         const contents = if (it.is_thin) contents: {
             const contents = wasm.readThinMember(input.path, member.name) catch |err| switch (err) {
@@ -4553,7 +4577,7 @@ fn parseArchive(wasm: *Wasm, input: PendingInput) !void {
                 ),
             };
             errdefer gpa.free(contents);
-            try wasm.input_contents.append(gpa, contents);
+            try wasm.input_contents.append(gpa, .{ .bytes = contents });
             break :contents contents;
         } else member.contents;
 
@@ -4588,7 +4612,7 @@ fn parseArchive(wasm: *Wasm, input: PendingInput) !void {
                     defer comp.mutex.unlock(comp.io);
                     const path = try Archive.thinMemberPath(comp.arena, input.path, member.name);
                     break :file try wasm.lto.addFile(wasm, path, null, true, 0, contents);
-                } else try wasm.lto.addFile(wasm, input.path, member.name, true, contents.ptr - input.contents.ptr, contents);
+                } else try wasm.lto.addFile(wasm, input.path, member.name, true, contents.ptr - input.contents.bytes.ptr, contents);
                 if (input.must_link) {
                     try wasm.inputs.append(gpa, .{ .bitcode = file });
                     continue;
@@ -5088,12 +5112,13 @@ pub fn deinit(wasm: *Wasm) void {
         .member => |*member| member.deinit(gpa),
         else => {},
     };
-    for (wasm.pending_inputs.items) |input| gpa.free(input.contents);
+    for (wasm.pending_inputs.items) |*input| input.contents.deinit(wasm.base.comp);
+    wasm.optimizer_cache.deinit(gpa);
     wasm.pending_inputs.deinit(gpa);
     wasm.inputs.deinit(gpa);
     for (wasm.lazy_members.items) |*member| member.symbols.deinit(gpa);
     wasm.lazy_members.deinit(gpa);
-    for (wasm.input_contents.items) |contents| gpa.free(contents);
+    for (wasm.input_contents.items) |*contents| contents.deinit(wasm.base.comp);
     wasm.input_contents.deinit(gpa);
     wasm.linked_objects.deinit(gpa);
     wasm.lto.deinit(gpa);
@@ -5418,7 +5443,7 @@ const Checkpoint = struct {
 
         const objects_len = checkpoint.length("objects");
         for (wasm.objects.items[objects_len..]) |*object| object.linking.deinit(gpa);
-        for (wasm.input_contents.items[checkpoint.length("input_contents")..]) |contents| gpa.free(contents);
+        for (wasm.input_contents.items[checkpoint.length("input_contents")..]) |*contents| contents.deinit(wasm.base.comp);
         for (wasm.lazy_members.items) |*member| {
             if (member.object) |object| if (@backingInt(object) >= objects_len) {
                 member.object = null;
@@ -5440,9 +5465,12 @@ pub fn replaceLlvmObject(wasm: *Wasm, path: Path) link.Error!void {
     };
     const object = link.openObject(comp.io, path, false, false) catch |err|
         return comp.link_diags.failParse(path, "failed to open object: {t}", .{err});
-    wasm.addPendingInput(.object, object) catch |err| switch (err) {
-        error.OutOfMemory, error.Canceled => |e| return e,
-        else => |e| return comp.link_diags.failParse(path, "failed to read object: {t}", .{e}),
+    wasm.addPendingInput(.object, object) catch |err| {
+        object.file.close(comp.io);
+        switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => |e| return comp.link_diags.failParse(path, "failed to read object: {t}", .{e}),
+        }
     };
     if (wasm.checkpoint) |*checkpoint| try checkpoint.restore(wasm) else wasm.checkpoint = .init(wasm);
     try wasm.prelink(comp.link_prog_node);
@@ -5457,9 +5485,9 @@ pub fn forgetPendingCObjects(wasm: *Wasm) void {
             .success => |success| success.object_path,
             else => continue,
         };
-        for (wasm.pending_inputs.items, 0..) |input, i| {
+        for (wasm.pending_inputs.items, 0..) |*input, i| {
             if (!input.path.eql(path)) continue;
-            comp.gpa.free(input.contents);
+            input.contents.deinit(comp);
             _ = wasm.pending_inputs.swapRemove(i);
             break;
         }
@@ -5478,12 +5506,12 @@ pub fn prelink(wasm: *Wasm, prog_node: std.Progress.Node) link.Error!void {
     var needs_zcu = comp.zcu != null and comp.zcu.?.llvm_object == null;
     var failed = false;
     for (wasm.pending_inputs.items) |*pending_input| {
-        const input = pending_input.*;
-        pending_input.contents = &.{};
-        if (needs_zcu and input.rank >= first_library_rank) {
+        if (needs_zcu and pending_input.rank >= first_library_rank) {
             try wasm.inputs.append(comp.gpa, .zcu);
             needs_zcu = false;
         }
+        const input = pending_input.*;
+        pending_input.contents = .{ .bytes = &.{} };
         wasm.parsePendingInput(input) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             error.AlreadyReported => failed = true,

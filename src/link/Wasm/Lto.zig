@@ -80,7 +80,7 @@ pub const File = struct {
         }
         try wasm.input_contents.ensureUnusedCapacity(gpa, 1);
         const buffer = try gpa.alloc(u8, len);
-        wasm.input_contents.appendAssumeCapacity(buffer);
+        wasm.input_contents.appendAssumeCapacity(.{ .bytes = buffer });
         var rest = buffer;
         for (file.symbols) |symbol| {
             if (symbol.flags.undefined) continue;
@@ -539,7 +539,7 @@ fn runChild(lto: *const Lto, wasm: *Wasm, arena: Allocator, request: []const u8)
     const bytes = output_path.root_dir.handle.readFileAlloc(io, output_path.sub_path, gpa, .unlimited) catch |err|
         return diags.fail("failed to read '{f}': {t}", .{ output_path, err });
     // Custom sections of the objects point there.
-    wasm.input_contents.appendAssumeCapacity(bytes);
+    wasm.input_contents.appendAssumeCapacity(.{ .bytes = bytes });
     var objects: std.ArrayList(Wasm.ObjectIndex) = .empty;
     defer objects.deinit(gpa);
     const object_path: Path = .{

@@ -62,8 +62,14 @@ link_index: u32 = undefined,
 has_tls: bool,
 /// Objects for old CPUs refer to the function table by its index, without a relocation.
 uses_first_table: bool,
+/// Whether the object has code of our own backend.
+is_from_own_backend: bool,
 /// The symbol table, which `resolve` reads in every update.
 linking: ScratchSpace,
+
+/// What `Flush` writes as `processed-by` into the `producers` section of objects with code of our own
+/// backend, so that the optimizer works on it, and not on the code of other compilers.
+pub const own_backend_name = "wazig-backend";
 
 pub const RelativeSlice = struct {
     off: u32,
@@ -441,6 +447,7 @@ pub fn parse(
 
     var start_function: Wasm.OptionalObjectFunctionIndex = .none;
     var opt_features: ?Wasm.Feature.Set = null;
+    var is_from_own_backend = false;
     var saw_linking_section = false;
     var has_tls = false;
     var table_import_symbol_count: usize = 0;
@@ -914,8 +921,9 @@ pub fn parse(
                     };
                 } else if (std.mem.eql(u8, section_name, "target_features")) {
                     opt_features, pos = try parseFeatures(wasm, ss, bytes, pos, path);
-                } else if (std.mem.eql(u8, section_name, "producers") and comp.config.debug_format != .strip) {
-                    try parseProducers(wasm, bytes[pos..section_end]);
+                } else if (std.mem.eql(u8, section_name, "producers")) {
+                    is_from_own_backend = try namesOwnBackend(bytes[pos..section_end]);
+                    if (comp.config.debug_format != .strip) try parseProducers(wasm, bytes[pos..section_end]);
                     pos = section_end;
                 } else {
                     if (CustomSections.isCopied(wasm, section_name)) {
@@ -1304,6 +1312,7 @@ pub fn parse(
         .is_root = is_root,
         .has_tls = has_tls,
         .uses_first_table = uses_first_table,
+        .is_from_own_backend = is_from_own_backend,
         .linking = linking,
     };
 }
@@ -1966,6 +1975,28 @@ fn mergeUndefinedSymbolFlags(
     if (new.explicit_name) existing.explicit_name = true;
 }
 
+/// Reads the content of a `producers` section.
+fn namesOwnBackend(bytes: []const u8) ReadError!bool {
+    const fields_len, var pos = try readLeb(u32, bytes, 0);
+    for (0..fields_len) |_| {
+        const field, pos = try readName(bytes, pos);
+        const values_len, pos = try readLeb(u32, bytes, pos);
+        for (0..values_len) |_| {
+            const name, pos = try readName(bytes, pos);
+            _, pos = try readName(bytes, pos); // The version.
+            if (std.mem.eql(u8, field, "processed-by") and std.mem.eql(u8, name, own_backend_name)) return true;
+        }
+    }
+    return false;
+}
+
+test namesOwnBackend {
+    try std.testing.expect(!try namesOwnBackend("\x00"));
+    try std.testing.expect(!try namesOwnBackend("\x01\x08language\x01\x0dwazig-backend\x00"));
+    try std.testing.expect(!try namesOwnBackend("\x02\x08language\x01\x03C11\x00\x0cprocessed-by\x01\x05clang\x0222"));
+    try std.testing.expect(try namesOwnBackend("\x01\x0cprocessed-by\x02\x05wazig\x011\x0dwazig-backend\x011"));
+}
+
 fn readByte(bytes: []const u8, pos: usize) ReadError!struct { u8, usize } {
     if (pos >= bytes.len) return error.MalformedObject;
     return .{ bytes[pos], pos + 1 };
@@ -1991,6 +2022,18 @@ fn readAddend(tag: RelocationType, bytes: []const u8, pos: usize) ReadError!stru
 
 fn readLeb(comptime T: type, bytes: []const u8, pos: usize) ReadError!struct { T, usize } {
     if (pos >= bytes.len) return error.MalformedObject;
+    if (@bitSizeOf(T) >= 32) {
+        // Almost all numbers have so few bytes that they fit, and objects have millions of them.
+        var value: u32 = 0;
+        for (bytes[pos..][0..@min(4, bytes.len - pos)], 1..) |byte, len| {
+            const bits: u5 = @intCast(7 * len);
+            value |= @as(u32, byte & 0x7f) << (bits - 7);
+            if (byte & 0x80 != 0) continue;
+            if (@typeInfo(T).int.signedness == .unsigned) return .{ value, pos + len };
+            const unused = @as(u5, 0) -% bits; // 32 - bits
+            return .{ @as(i32, @bitCast(value << unused)) >> unused, pos + len };
+        }
+    }
     var reader: std.Io.Reader = .fixed(bytes[pos..]);
     const value = reader.takeLeb128(T) catch return error.MalformedObject;
     return .{ value, pos + reader.seek };
@@ -2092,6 +2135,26 @@ fn skipInit(bytes: []const u8, pos: usize) !usize {
     const op, const final_pos = try readEnum(std.wasm.Opcode, bytes, end_pos);
     if (op != .end) return error.InitExprMissingEnd;
     return final_pos;
+}
+
+test readLeb {
+    var buffer: [16]u8 = undefined;
+    inline for (.{ u32, u64, i32, i64 }) |T| {
+        for (0..@bitSizeOf(T)) |bits| {
+            const power = @as(T, 1) << @intCast(bits);
+            for ([_]T{ power, power -% 1, ~power, 0 -% power }) |value| {
+                var writer: std.Io.Writer = .fixed(&buffer);
+                try writer.writeLeb128(value);
+                try std.testing.expectEqual(.{ value, writer.end }, try readLeb(T, writer.buffered(), 0));
+                for (0..writer.end) |len| {
+                    try std.testing.expectError(error.MalformedObject, readLeb(T, buffer[0..len], 0));
+                }
+            }
+        }
+        // Objects have numbers with more bytes than necessary.
+        try std.testing.expectEqual(.{ @as(T, 1), 5 }, try readLeb(T, "\x81\x80\x80\x80\x00", 0));
+        try std.testing.expectEqual(.{ @as(T, 1), 3 }, try readLeb(T, "\x81\x80\x00", 0));
+    }
 }
 
 test "malformed lengths, indexes, and names" {

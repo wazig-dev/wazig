@@ -13,8 +13,8 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(link_step);
     b.default_step = link_step; // Running needs Wasmtime.
 
-    // Only our own linker has an optimizer. It runs for Zig code that was compiled without LLVM, and
-    // then sees the C code too. `volatile` loads and stores of shared memory must stay as they are.
+    // Only our own linker has an optimizer. It works on Zig code that was compiled without LLVM.
+    // `volatile` loads and stores of shared memory must stay as they are.
     for ([_]bool{ false, true }) |with_zig| {
         const link = b.addSystemCommand(&.{
             b.graph.zig_exe,             "build-exe",
@@ -42,6 +42,38 @@ pub fn build(b: *std.Build) void {
             run.addArg("code");
             run.addFileArg(wasm);
             run.addArgs(args);
+            run.expectExitCode(0);
+            link_step.dependOn(&run.step);
+        }
+    }
+
+    // An object says that it was compiled without LLVM, also if it is stripped. In the program, only its
+    // code is optimized: a call is replaced by the function in Zig, and stays in C. The debug
+    // information of the C code would prevent that.
+    {
+        const compile = b.addSystemCommand(&.{
+            b.graph.zig_exe, "build-obj",           "-fno-llvm",                 "-fstrip",
+            "-target",       "wasm32-freestanding", b.fmt("-O{t}", .{optimize}),
+        });
+        compile.addFileArg(b.path("multiply.zig"));
+        const object = compile.addPrefixedOutputFileArg("-femit-bin=", "multiply.o");
+
+        const link = b.addSystemCommand(&.{
+            b.graph.zig_exe, "build-exe", "-fno-lld",          "-target",                   "wasm32-freestanding",
+            "-fno-entry",    "-fstrip",   "--export=from_zig", b.fmt("-O{t}", .{optimize}),
+        });
+        link.addFileArg(object);
+        link.addArgs(&.{ "-cflags", "-O2", "-fno-sanitize=undefined", "--" });
+        link.addFileArg(b.path("noinline.c"));
+        const wasm = link.addPrefixedOutputFileArg("-femit-bin=", "multiply.wasm");
+        for ([_][2][]const u8{
+            .{ "from_zig", "410b6c" }, // i32.const 11; i32.mul
+            .{ "first", "41026a" }, // i32.const 2; i32.add
+        }) |args| {
+            const run = b.addRunArtifact(check);
+            run.addArg("code");
+            run.addFileArg(wasm);
+            run.addArgs(&args);
             run.expectExitCode(0);
             link_step.dependOn(&run.step);
         }

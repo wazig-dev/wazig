@@ -11,6 +11,7 @@ const Mod = @import("Module.zig");
 const leb128 = @import("leb128.zig");
 const instr = @import("binary/instr.zig");
 const reader = @import("binary/reader.zig");
+const shortener = @import("binary/shorten.zig");
 const writer = @import("binary/writer.zig");
 
 pub const CustomSectionPolicy = enum {
@@ -30,6 +31,150 @@ pub const Options = struct {
     /// To optimize several functions at once. The result does not depend on it, but the allocator
     /// has to be thread-safe.
     io: ?std.Io = null,
+    /// Makes it faster to optimize a module again after a small change. The result does not depend on it.
+    cache: ?*Cache = null,
+    /// For each function that is not an import: whether to leave its code as it is. It can be inlined into
+    /// others. Its own code only changes if it has too many locals for engines. Empty: no function.
+    keeps_code: []const bool = &.{},
+    /// Writes the numbers in the code in their shortest form, except in functions that keep it.
+    short_numbers: bool = false,
+};
+
+/// What `Options.cache` keeps from one module to the next: functions before and after `runPasses`.
+pub const Cache = struct {
+    entries: std.AutoHashMapUnmanaged(Key, Entry) = .empty,
+
+    const Hasher = std.crypto.auth.siphash.SipHash128(1, 3);
+    const Key = [Hasher.mac_length]u8;
+
+    const Entry = struct {
+        body: OptimizedBody,
+        local_types: []const types.ValType,
+        local_type_idxs: []const u32,
+        questions: []const Question,
+        is_used: bool,
+
+        fn deinit(entry: *const Entry, gpa: std.mem.Allocator) void {
+            gpa.free(entry.body.code_bytes);
+            gpa.free(entry.local_types);
+            gpa.free(entry.local_type_idxs);
+            gpa.free(entry.questions);
+        }
+    };
+
+    pub fn deinit(cache: *Cache, gpa: std.mem.Allocator) void {
+        var it = cache.entries.valueIterator();
+        while (it.next()) |entry| entry.deinit(gpa);
+        cache.entries.deinit(gpa);
+        cache.* = undefined;
+    }
+
+    /// Hashes everything that the passes look at, except other functions.
+    fn moduleHasher(module: *const Mod.Module, optimize_mode: OptimizeMode, is_post_inline: bool, uses_simd: bool) Hasher {
+        var h: Hasher = .init(&@splat(0));
+        h.update(&.{ @backingInt(optimize_mode), @intFromBool(is_post_inline), @intFromBool(uses_simd) });
+        hashInt(&h, module.module_types.items.len);
+        for (module.module_types.items) |entry| switch (entry) {
+            .func_type => |ft| {
+                h.update("f");
+                hashSlice(&h, ft.params);
+                hashSlice(&h, ft.results);
+                hashSlice(&h, ft.param_type_idxs);
+                hashSlice(&h, ft.result_type_idxs);
+            },
+            else => h.update("-"), // See `preflightDeclarations`.
+        };
+        hashInt(&h, module.num_func_imports);
+        hashInt(&h, module.funcs.items.len);
+        for (module.funcs.items) |*func| {
+            hashInt(&h, func.decl.type_var.index);
+            hashSlice(&h, func.decl.sig.params);
+            hashSlice(&h, func.decl.sig.results);
+        }
+        hashInt(&h, module.globals.items.len);
+        for (module.globals.items) |global| {
+            hashInt(&h, @as(u32, @bitCast(@as(i32, @backingInt(global.type.val_type)))));
+            hashInt(&h, @backingInt(global.type.mutability));
+        }
+        h.update(&.{ @intFromBool(moduleIsMemory64(module)), @intFromBool(moduleHasSharedMemory(module)) });
+        return h;
+    }
+
+    fn key(module_hasher: Hasher, func: *const Mod.Func) Key {
+        var h = module_hasher;
+        hashInt(&h, func.decl.type_var.index);
+        hashSlice(&h, func.decl.sig.params);
+        hashSlice(&h, func.decl.sig.results);
+        hashSlice(&h, func.local_types.items);
+        hashSlice(&h, func.local_type_idxs.items);
+        hashSlice(&h, func.code_bytes);
+        return h.finalResult();
+    }
+
+    fn hashInt(h: *Hasher, int: anytype) void {
+        h.update(std.mem.asBytes(&@as(u64, int)));
+    }
+
+    fn hashSlice(h: *Hasher, slice: anytype) void {
+        hashInt(h, slice.len);
+        h.update(std.mem.sliceAsBytes(slice));
+    }
+
+    /// Fills in the result of the job, if the cache has it.
+    fn load(cache: *Cache, gpa: std.mem.Allocator, job: *OptimizeJob, func: *const Mod.Func) Error!bool {
+        const entry = cache.entries.getPtr(job.key) orelse return false;
+        entry.is_used = true;
+        job.questions.appendSlice(gpa, entry.questions) catch return error.OutOfMemory;
+        job.func = func.*;
+        job.func.local_types = .empty;
+        job.func.local_type_idxs = .empty;
+        errdefer job.func.local_types.deinit(gpa);
+        errdefer job.func.local_type_idxs.deinit(gpa);
+        job.func.local_types.appendSlice(gpa, entry.local_types) catch return error.OutOfMemory;
+        job.func.local_type_idxs.appendSlice(gpa, entry.local_type_idxs) catch return error.OutOfMemory;
+        var body = entry.body;
+        body.code_bytes = gpa.dupe(u8, body.code_bytes) catch return error.OutOfMemory;
+        job.result = body;
+        return true;
+    }
+
+    fn store(cache: *Cache, gpa: std.mem.Allocator, job: *const OptimizeJob) Error!void {
+        // `optimizeFuncs` returns the error.
+        var body = (job.result orelse return) catch return;
+        cache.entries.ensureUnusedCapacity(gpa, 1) catch return error.OutOfMemory;
+        const local_types = gpa.dupe(types.ValType, job.func.local_types.items) catch return error.OutOfMemory;
+        errdefer gpa.free(local_types);
+        const local_type_idxs = gpa.dupe(u32, job.func.local_type_idxs.items) catch return error.OutOfMemory;
+        errdefer gpa.free(local_type_idxs);
+        const questions = gpa.dupe(Question, job.questions.items) catch return error.OutOfMemory;
+        errdefer gpa.free(questions);
+        body.code_bytes = gpa.dupe(u8, body.code_bytes) catch return error.OutOfMemory;
+        const gop = cache.entries.getOrPutAssumeCapacity(job.key);
+        if (gop.found_existing) gop.value_ptr.deinit(gpa); // Two functions are equal.
+        gop.value_ptr.* = .{
+            .body = body,
+            .local_types = local_types,
+            .local_type_idxs = local_type_idxs,
+            .questions = questions,
+            .is_used = true,
+        };
+    }
+
+    /// Forgets what this module did not need, so that the cache does not grow.
+    fn removeUnused(cache: *Cache, gpa: std.mem.Allocator) void {
+        const old_count = cache.entries.count();
+        var it = cache.entries.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.is_used) {
+                entry.value_ptr.is_used = false;
+            } else {
+                entry.value_ptr.deinit(gpa);
+                cache.entries.removeByPtr(entry.key_ptr);
+            }
+        }
+        // Removed entries make the map slow until then.
+        if (cache.entries.count() != old_count) cache.entries.rehash(std.hash_map.AutoContext(Key){});
+    }
 };
 
 pub const Error = error{
@@ -91,21 +236,12 @@ pub fn compactLargeFunctions(allocator: std.mem.Allocator, wasm_bytes: []const u
     };
     defer module.deinit();
 
-    try preflightModule(null, &module);
+    try preflightDeclarations(&module);
 
-    const is_64 = moduleIsMemory64(&module);
     for (module.funcs.items[module.num_func_imports..]) |*func| {
-        const params_len = if (getFuncSignature(&module, func)) |sig| sig.params.len else 0;
-        if (params_len + func.local_types.items.len <= max_function_locals) continue;
-
-        var arena_state: std.heap.ArenaAllocator = .init(allocator);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-
-        var root_list = try parseFuncBody(arena, func);
-        if (try compactLocals(arena, &module, func, &root_list, is_64)) {
-            replaceFuncCode(allocator, func, try encodeFuncBody(allocator, root_list.items));
-        }
+        if (!hasTooManyLocals(&module, func)) continue;
+        try preflightInstrBytes(&module, func.code_bytes);
+        _ = try compactLargeFunction(allocator, &module, func);
     }
 
     return writer.writeModule(allocator, &module) catch |err| switch (err) {
@@ -114,8 +250,25 @@ pub fn compactLargeFunctions(allocator: std.mem.Allocator, wasm_bytes: []const u
     };
 }
 
+fn hasTooManyLocals(module: *const Mod.Module, func: *const Mod.Func) bool {
+    const params_len = if (getFuncSignature(module, func)) |sig| sig.params.len else 0;
+    return params_len + func.local_types.items.len > max_function_locals;
+}
+
+fn compactLargeFunction(allocator: std.mem.Allocator, module: *Mod.Module, func: *Mod.Func) Error!bool {
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var root_list = try parseFuncBody(arena, func);
+    if (!try compactLocals(arena, module, func, &root_list, moduleIsMemory64(module))) return false;
+    replaceFuncCode(allocator, func, try encodeFuncBody(allocator, root_list.items));
+    return true;
+}
+
 /// Optimize a parsed WebAssembly module in place. `allocator` must be the one of the module.
 pub fn optimizeModule(allocator: std.mem.Allocator, module: *Mod.Module, options: Options) Error!void {
+    defer if (options.cache) |cache| cache.removeUnused(allocator);
     try preflightModule(options.io, module);
 
     if (module.customs.items.len > 0) {
@@ -145,35 +298,59 @@ pub fn optimizeModule(allocator: std.mem.Allocator, module: *Mod.Module, options
     defer allocator.free(locals_compacted);
     @memset(locals_compacted, false);
 
+    const keeps_code = allocator.alloc(bool, module.funcs.items.len) catch return error.OutOfMemory;
+    defer allocator.free(keeps_code);
+    for (keeps_code, module.funcs.items, 0..) |*keeps, *func, i| {
+        keeps.* = func.is_import or func.code_bytes.len == 0 or
+            (options.keeps_code.len > 0 and options.keeps_code[i - module.num_func_imports]);
+        if (keeps.* and hasTooManyLocals(module, func)) {
+            locals_compacted[i] = try compactLargeFunction(allocator, module, func);
+        }
+    }
+    const refs = allocator.alloc(?FuncRefs, module.funcs.items.len) catch return error.OutOfMemory;
+    @memset(refs, null);
+    defer {
+        for (refs) |r| if (r) |func_refs| allocator.free(func_refs.list);
+        allocator.free(refs);
+    }
+    if (options.keeps_code.len > 0) {
+        try forEachDefinedFunc(options.io, module, FuncRefs.Collector{
+            .allocator = allocator,
+            .module = module,
+            .keeps_code = keeps_code,
+            .refs = refs,
+        }, FuncRefs.Collector.collect);
+    }
+
     const uses_simd = moduleUsesSimd(module);
     const ro_callee_cache = allocator.alloc(u8, module.funcs.items.len) catch return error.OutOfMemory;
     defer allocator.free(ro_callee_cache);
     @memset(ro_callee_cache, 0);
     var param_range_cache: ParamRangeCache = .empty;
     defer param_range_cache.deinit(allocator);
-    // Keeps its memory from one function to the next. To return it takes as long as all passes together.
-    var func_arena_state = std.heap.ArenaAllocator.init(allocator);
-    defer func_arena_state.deinit();
+    // One for each worker. They keep their memory, because to return it takes as long as all passes together.
+    var arenas: [max_workers]std.heap.ArenaAllocator = @splat(.init(allocator));
+    defer for (&arenas) |*arena| arena.deinit();
 
     var jobs: std.ArrayListUnmanaged(OptimizeJob) = .empty;
     defer jobs.deinit(allocator);
-    for (module.funcs.items, 0..) |func, i| {
-        if (func.is_import or func.code_bytes.len == 0) continue;
-        jobs.append(allocator, .{ .index = @intCast(i) }) catch return error.OutOfMemory;
+    for (keeps_code, 0..) |keeps, i| {
+        if (!keeps) jobs.append(allocator, .{ .index = @intCast(i) }) catch return error.OutOfMemory;
     }
-    try optimizeFuncs(allocator, &func_arena_state, module, options, jobs.items, false, uses_simd, ro_callee_cache, &param_range_cache, locals_compacted);
+    try optimizeFuncs(allocator, &arenas, module, options, jobs.items, false, uses_simd, ro_callee_cache, &param_range_cache, locals_compacted);
 
     // Post-Round-0 read-only stack-copy call elision sweep: now that all internal callees
     // have been optimized, re-check only functions still containing `memory.copy` (`0xfc 0x0a`)
     // so callers ordered before their callees benefit from exact callee parameter ranges.
     param_range_cache.clearRetainingCapacity();
     @memset(ro_callee_cache, 0);
+    const callees: Callees = .{ .read_only = ro_callee_cache, .param_ranges = &param_range_cache };
     for (module.num_func_imports..module.funcs.items.len) |i| {
         const func = &module.funcs.items[i];
-        if (func.is_import or func.code_bytes.len == 0) continue;
+        if (keeps_code[i]) continue;
         if (std.mem.indexOf(u8, func.code_bytes, &.{ 0xfc, 0x0a, 0x00, 0x00 }) == null) continue;
-        defer _ = func_arena_state.reset(.retain_capacity);
-        if (try runPostRound0RoCopyElision(allocator, func_arena_state.allocator(), module, func, options.optimize_mode, ro_callee_cache, &param_range_cache)) {
+        defer _ = arenas[0].reset(.retain_capacity);
+        if (try runPostRound0RoCopyElision(allocator, arenas[0].allocator(), module, func, options.optimize_mode, &callees)) {
             locals_compacted[i] = true;
         }
     }
@@ -188,54 +365,165 @@ pub fn optimizeModule(allocator: std.mem.Allocator, module: *Mod.Module, options
 
         for (0..max_inline_rounds) |round| {
             @memset(modified_funcs, false);
-            const any_inlined = try inlineTrivialFunctions(allocator, options.io, module, options.optimize_mode, round > 0, modified_funcs);
+            const any_inlined = try inlineTrivialFunctions(allocator, options.io, module, options.optimize_mode, round > 0, keeps_code, refs, modified_funcs);
             if (!any_inlined) break;
             param_range_cache.clearRetainingCapacity();
             jobs.clearRetainingCapacity();
             for (modified_funcs, 0..) |modified, i| {
                 if (modified) jobs.append(allocator, .{ .index = @intCast(i) }) catch return error.OutOfMemory;
             }
-            try optimizeFuncs(allocator, &func_arena_state, module, options, jobs.items, true, uses_simd, ro_callee_cache, &param_range_cache, locals_compacted);
+            try optimizeFuncs(allocator, &arenas, module, options, jobs.items, true, uses_simd, ro_callee_cache, &param_range_cache, locals_compacted);
         }
     }
 
-    try removeDeadFunctions(allocator, options.io, module, locals_compacted);
+    if (options.short_numbers) {
+        try forEachDefinedFunc(options.io, module, Shortener{ .module = module, .keeps_code = keeps_code }, Shortener.shorten);
+    }
+    try removeDeadFunctions(allocator, options.io, module, refs, locals_compacted);
 }
 
-/// `error.NeedsOtherFunctions`: the function depends on others that are optimized at the same time.
-const PassError = Error || error{NeedsOtherFunctions};
+const Shortener = struct {
+    module: *Mod.Module,
+    keeps_code: []const bool,
+
+    fn shorten(s: Shortener, i: usize) Error!void {
+        const func = &s.module.funcs.items[i];
+        if (s.keeps_code[i]) return;
+        const allocator = s.module.allocator;
+        const code = allocator.dupe(u8, func.code_bytes) catch return error.OutOfMemory;
+        errdefer allocator.free(code);
+        const short = allocator.realloc(code, shortener.shortenCode(code)) catch return error.OutOfMemory;
+        replaceFuncCode(allocator, func, short);
+    }
+};
+
+/// Which functions the code of a function refers to. This is for functions that keep their code, so that
+/// it has to be decoded only once.
+const FuncRefs = struct {
+    list: []const Ref,
+    /// See `usesTable`.
+    uses_table: bool,
+
+    const Ref = struct {
+        /// Where the code has the index.
+        pos: u32,
+        func: u32,
+        is_call: bool,
+    };
+
+    const Collector = struct {
+        allocator: std.mem.Allocator,
+        module: *const Mod.Module,
+        keeps_code: []const bool,
+        refs: []?FuncRefs,
+
+        fn collect(c: Collector, i: usize) Error!void {
+            if (!c.keeps_code[i]) return;
+            const code = c.module.funcs.items[i].code_bytes;
+            var list: std.ArrayListUnmanaged(Ref) = .empty;
+            errdefer list.deinit(c.allocator);
+            var uses_table = false;
+            var pos: usize = 0;
+            while (pos < code.len) {
+                const decoded = instr.decode(code, &pos) catch return error.InvalidInput;
+                const immediates = pos;
+                instr.skipImmediates(decoded.shape, code, &pos) catch return error.InvalidInput;
+                if (refersToFunc(decoded)) {
+                    var func_pos = immediates;
+                    list.append(c.allocator, .{
+                        .pos = @intCast(immediates),
+                        .func = readU32(code, &func_pos) catch return error.InvalidInput,
+                        .is_call = decoded.code != 0xd2,
+                    }) catch return error.OutOfMemory;
+                }
+                if (usesTable(decoded)) uses_table = true;
+            }
+            c.refs[i] = .{
+                .list = list.toOwnedSlice(c.allocator) catch return error.OutOfMemory,
+                .uses_table = uses_table,
+            };
+        }
+    };
+
+    /// The same as `rewriteExprFuncIndices`.
+    fn renumber(refs: *const FuncRefs, allocator: std.mem.Allocator, code: []const u8, old_to_new: []const u32) Error![]u8 {
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer out.deinit(allocator);
+        out.ensureTotalCapacity(allocator, code.len) catch return error.OutOfMemory;
+        var end: usize = 0;
+        for (refs.list) |ref| {
+            if (ref.func >= old_to_new.len) return error.InvalidInput;
+            out.appendSlice(allocator, code[end..ref.pos]) catch return error.OutOfMemory;
+            try appendU32Leb(allocator, &out, old_to_new[ref.func]);
+            end = ref.pos;
+            _ = readU32(code, &end) catch return error.InvalidInput;
+        }
+        out.appendSlice(allocator, code[end..]) catch return error.OutOfMemory;
+        return out.toOwnedSlice(allocator) catch return error.OutOfMemory;
+    }
+};
+
+/// Whether the instruction is `call`, `return_call` or `ref.func`.
+fn refersToFunc(decoded: instr.Decoded) bool {
+    return decoded.prefix == 0 and (decoded.code == 0x10 or decoded.code == 0x12 or decoded.code == 0xd2);
+}
+
+/// Whether the instruction needs the element segments, or the tables.
+fn usesTable(decoded: instr.Decoded) bool {
+    return switch (decoded.prefix) {
+        0 => switch (decoded.code) {
+            0x11, 0x13, 0x25, 0x26 => true, // call_indirect, return_call_indirect, table.get, table.set
+            0xd2 => true, // `ref.func`: a segment has to declare the function.
+            else => false,
+        },
+        0xfc => decoded.code >= 12 and decoded.code <= 17,
+        else => false,
+    };
+}
 
 const OptimizedBody = struct {
     code_bytes: []const u8,
     locals_compacted: bool,
+    /// Whether the code has a block with the results of the function, and the module had no type for
+    /// that. The code uses the number that the next new type would get.
+    has_new_type: bool,
 };
 
 const OptimizeJob = struct {
     index: u32,
+    key: Cache.Key = undefined,
     /// The function with its new code and locals.
     func: Mod.Func = undefined,
-    result: PassError!OptimizedBody = error.NeedsOtherFunctions,
-    /// The result is right only if none of these functions is read-only.
-    assumed_not_read_only: std.ArrayListUnmanaged(u32) = .empty,
+    /// Null: not optimized yet.
+    result: ?Error!OptimizedBody = null,
+    /// The result is right only if these have the same answers when it is the turn of the function.
+    questions: std.ArrayListUnmanaged(Question) = .empty,
 
-    fn deinit(job: *OptimizeJob, allocator: std.mem.Allocator) void {
-        if (job.result) |body| {
+    /// Forgets the result.
+    fn clear(job: *OptimizeJob, allocator: std.mem.Allocator) void {
+        if (job.result) |result| if (result) |body| {
             allocator.free(body.code_bytes);
             job.func.local_types.deinit(allocator);
             job.func.local_type_idxs.deinit(allocator);
-        } else |_| {}
-        job.assumed_not_read_only.deinit(allocator);
+        } else |_| {};
+        job.result = null;
+        job.questions.clearRetainingCapacity();
+    }
+
+    fn deinit(job: *OptimizeJob, allocator: std.mem.Allocator) void {
+        job.clear(allocator);
+        job.questions.deinit(allocator);
         job.* = undefined;
     }
 };
 
 /// Optimizes the functions of the jobs, whose indexes ascend. The result is the same as if one was
 /// optimized after the other: a function sees the new code of those before it, and the old code of
-/// those after it. First all are optimized at once, but those that depend on others give up. Then, in
-/// their order, each result is put into the module, or the function is optimized now.
+/// those after it. First all are optimized at once, and see only old code. Then, in their order, each
+/// result is put into the module. If it would be different now, the function is optimized again.
 fn optimizeFuncs(
     allocator: std.mem.Allocator,
-    arena_state: *std.heap.ArenaAllocator,
+    arenas: *[max_workers]std.heap.ArenaAllocator,
     module: *Mod.Module,
     options: Options,
     jobs: []OptimizeJob,
@@ -248,63 +536,136 @@ fn optimizeFuncs(
     var done: usize = 0;
     defer for (jobs[done..]) |*job| job.deinit(allocator);
 
-    var code_len: usize = 0;
-    for (jobs) |job| code_len += module.funcs.items[job.index].code_bytes.len;
-    const worker_count = workerCount(options.io, code_len);
-    if (worker_count > 1) {
-        // The largest first, so that no worker starts with one when the others are done.
-        const order = allocator.alloc(u32, jobs.len) catch return error.OutOfMemory;
-        defer allocator.free(order);
-        for (order, 0..) |*o, i| o.* = @intCast(i);
-        std.mem.sortUnstable(u32, order, OptimizeWorkers.Context{ .module = module, .jobs = jobs }, OptimizeWorkers.Context.largerFirst);
+    const old_types_len: u32 = @intCast(module.module_types.items.len);
 
-        var workers: OptimizeWorkers = .{
-            .allocator = allocator,
-            .module = module,
-            .optimize_mode = options.optimize_mode,
-            .jobs = jobs,
-            .order = order,
-            .is_post_inline = is_post_inline,
-            .uses_simd = uses_simd,
-        };
+    // Those that have to be optimized now, the largest first, so that no worker starts with a large one
+    // when the others are done.
+    var order: std.ArrayListUnmanaged(u32) = .empty;
+    defer order.deinit(allocator);
+    order.ensureTotalCapacity(allocator, jobs.len) catch return error.OutOfMemory;
+    if (options.cache) |cache| {
+        const module_hasher = Cache.moduleHasher(module, options.optimize_mode, is_post_inline, uses_simd);
+        for (jobs, 0..) |*job, i| {
+            const func = &module.funcs.items[job.index];
+            job.key = Cache.key(module_hasher, func);
+            if (!try cache.load(allocator, job, func)) order.appendAssumeCapacity(@intCast(i));
+        }
+    } else for (0..jobs.len) |i| order.appendAssumeCapacity(@intCast(i));
+
+    var workers: OptimizeWorkers = .{
+        .allocator = allocator,
+        .arenas = arenas,
+        .module = module,
+        .optimize_mode = options.optimize_mode,
+        .jobs = jobs,
+        .order = order.items,
+        .read_only = ro_callee_cache,
+        .is_post_inline = is_post_inline,
+        .uses_simd = uses_simd,
+    };
+    var code_len: usize = 0;
+    for (order.items) |i| code_len += module.funcs.items[jobs[i].index].code_bytes.len;
+    const worker_count = workerCount(options.io, code_len, 4096);
+    if (worker_count > 1) {
+        std.mem.sortUnstable(u32, order.items, OptimizeWorkers.Context{ .module = module, .jobs = jobs }, OptimizeWorkers.Context.largerFirst);
         runWorkers(options.io.?, worker_count, OptimizeWorkers.run, &workers);
+        if (options.cache) |cache| for (order.items) |i| try cache.store(allocator, &jobs[i]);
     }
 
-    var has_simd_cache: ?bool = uses_simd;
+    const is_64 = moduleIsMemory64(module);
+    const callees: Callees = .{ .read_only = ro_callee_cache, .param_ranges = param_range_cache };
+    var module_view = try ModuleView.init(allocator, module);
+    defer module_view.deinit(allocator);
     for (jobs) |*job| {
         const func = &module.funcs.items[job.index];
         if (is_post_inline) ro_callee_cache[job.index] = 0;
-        const result: PassError!OptimizedBody = for (job.assumed_not_read_only.items) |callee| {
-            if (isFuncReadOnly(module, callee, ro_callee_cache)) break error.NeedsOtherFunctions;
-        } else job.result;
-        if (result) |body| {
-            replaceFuncCode(allocator, func, body.code_bytes);
-            func.local_types.deinit(allocator);
-            func.local_type_idxs.deinit(allocator);
-            func.local_types = job.func.local_types;
-            func.local_type_idxs = job.func.local_type_idxs;
-            job.result = error.NeedsOtherFunctions; // It is not ours any more.
-            if (body.locals_compacted) locals_compacted[job.index] = true;
-        } else |err| switch (err) {
-            error.NeedsOtherFunctions => {
-                defer _ = arena_state.reset(.retain_capacity);
-                if (try optimizeFuncBody(allocator, arena_state.allocator(), module, func, options.optimize_mode, is_post_inline, &has_simd_cache, ro_callee_cache, param_range_cache)) {
-                    locals_compacted[job.index] = true;
-                }
-            },
-            else => |e| return e,
+        const is_right = job.result != null and for (job.questions.items) |question| {
+            if (!try question.hasSameAnswer(allocator, module, &callees, is_64)) break false;
+        } else true;
+        if (!is_right) {
+            job.clear(allocator);
+            defer _ = arenas[0].reset(.retain_capacity);
+            job.result = workers.optimizeJob(arenas[0].allocator(), &module_view, job, .{
+                .read_only = ro_callee_cache,
+                .param_ranges = param_range_cache,
+                .questions = &job.questions,
+            });
+            if (options.cache) |cache| try cache.store(allocator, job);
         }
+
+        const body = try job.result.?;
+        var code_bytes = body.code_bytes;
+        if (body.has_new_type) {
+            const type_idx = try findOrAddResultType(module, getFuncSignature(module, func).?.results);
+            if (type_idx != old_types_len) {
+                code_bytes = try renumberBlockType(allocator, body.code_bytes, old_types_len, type_idx);
+                allocator.free(body.code_bytes);
+            }
+        }
+        job.result = null; // It is not ours any more.
+        replaceFuncCode(allocator, func, code_bytes);
+        func.local_types.deinit(allocator);
+        func.local_type_idxs.deinit(allocator);
+        func.local_types = job.func.local_types;
+        func.local_type_idxs = job.func.local_type_idxs;
+        if (body.locals_compacted) locals_compacted[job.index] = true;
         job.deinit(allocator);
         done += 1;
     }
 }
 
+/// The module, with a list of types of its own for new ones. Others look at the list of the module.
+const ModuleView = struct {
+    module: Mod.Module,
+
+    fn init(allocator: std.mem.Allocator, module: *const Mod.Module) Error!ModuleView {
+        var view: ModuleView = .{ .module = module.* };
+        view.module.module_types = module.module_types.clone(allocator) catch return error.OutOfMemory;
+        errdefer view.module.module_types.deinit(allocator);
+        view.module.type_meta = module.type_meta.clone(allocator) catch return error.OutOfMemory;
+        return view;
+    }
+
+    fn deinit(view: *ModuleView, allocator: std.mem.Allocator) void {
+        view.module.module_types.deinit(allocator);
+        view.module.type_meta.deinit(allocator);
+        view.* = undefined;
+    }
+};
+
+/// Replaces the type `old` of blocks.
+fn renumberBlockType(allocator: std.mem.Allocator, code: []const u8, old: u32, new: u32) Error![]const u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    out.ensureTotalCapacity(allocator, code.len + 8) catch return error.OutOfMemory;
+    var pos: usize = 0;
+    while (pos < code.len) {
+        const start = pos;
+        const decoded = instr.decode(code, &pos) catch return error.InvalidInput;
+        const immediates = pos;
+        instr.skipImmediates(decoded.shape, code, &pos) catch return error.InvalidInput;
+        if (decoded.prefix == 0 and decoded.code >= 0x02 and decoded.code <= 0x04) {
+            var type_pos = immediates;
+            const block_type = readS33(code, &type_pos) catch return error.InvalidInput;
+            if (block_type == old) {
+                out.appendSlice(allocator, code[start..immediates]) catch return error.OutOfMemory;
+                out.appendSlice(allocator, blockTypeBytes(new).slice()) catch return error.OutOfMemory;
+                continue;
+            }
+        }
+        out.appendSlice(allocator, code[start..pos]) catch return error.OutOfMemory;
+    }
+    return out.toOwnedSlice(allocator) catch return error.OutOfMemory;
+}
+
 const OptimizeWorkers = struct {
     allocator: std.mem.Allocator,
+    arenas: *[max_workers]std.heap.ArenaAllocator,
     module: *Mod.Module,
     optimize_mode: OptimizeMode,
     jobs: []OptimizeJob,
     order: []const u32,
+    read_only: []const u8,
     is_post_inline: bool,
     uses_simd: bool,
     next: std.atomic.Value(usize) = .init(0),
@@ -320,15 +681,28 @@ const OptimizeWorkers = struct {
         }
     };
 
-    fn run(w: *OptimizeWorkers, _: usize) void {
-        var arena_state: std.heap.ArenaAllocator = .init(w.allocator);
-        defer arena_state.deinit();
-        var has_simd_cache: ?bool = w.uses_simd;
+    fn run(w: *OptimizeWorkers, worker: usize) void {
+        const arena_state = &w.arenas[worker];
+        // If there is no memory, the functions are optimized later.
+        const read_only = w.allocator.dupe(u8, w.read_only) catch return;
+        defer w.allocator.free(read_only);
+        if (w.is_post_inline) for (w.jobs) |*job| {
+            read_only[job.index] = 0;
+        };
+        var param_ranges: ParamRangeCache = .empty;
+        defer param_ranges.deinit(w.allocator);
+        var module_view = ModuleView.init(w.allocator, w.module) catch return;
+        defer module_view.deinit(w.allocator);
         while (true) {
             const next = w.next.fetchAdd(1, .monotonic);
             if (next >= w.order.len) return;
             const job = &w.jobs[w.order[next]];
-            job.result = w.optimizeJob(arena_state.allocator(), job, &has_simd_cache);
+            job.result = w.optimizeJob(arena_state.allocator(), &module_view, job, .{
+                .read_only = read_only,
+                .param_ranges = &param_ranges,
+                .questions = &job.questions,
+                .old = .{ .func = job.index, .read_only = w.read_only },
+            });
             _ = arena_state.reset(.retain_capacity);
         }
     }
@@ -336,54 +710,98 @@ const OptimizeWorkers = struct {
     fn optimizeJob(
         w: *OptimizeWorkers,
         arena: std.mem.Allocator,
+        view: *ModuleView,
         job: *OptimizeJob,
-        has_simd_cache: *?bool,
-    ) PassError!OptimizedBody {
+        callees: Callees,
+    ) Error!OptimizedBody {
         // The function in the module must not change, because other workers may look at it.
         job.func = w.module.funcs.items[job.index];
         job.func.local_types = job.func.local_types.clone(w.allocator) catch return error.OutOfMemory;
         errdefer job.func.local_types.deinit(w.allocator);
         job.func.local_type_idxs = job.func.local_type_idxs.clone(w.allocator) catch return error.OutOfMemory;
         errdefer job.func.local_type_idxs.deinit(w.allocator);
-        return runPasses(w.allocator, arena, w.module, &job.func, w.optimize_mode, w.is_post_inline, has_simd_cache, .{
-            .in_parallel = &job.assumed_not_read_only,
-        });
+
+        const module = &view.module;
+        const types_len = module.module_types.items.len;
+        const type_meta_len = module.type_meta.items.len;
+        defer if (module.module_types.items.len > types_len) {
+            // Only that of its own results.
+            std.debug.assert(module.module_types.items.len == types_len + 1);
+            module.allocator.free(module.module_types.items[types_len].func_type.results);
+            module.module_types.shrinkRetainingCapacity(types_len);
+            module.type_meta.shrinkRetainingCapacity(type_meta_len);
+        };
+        var has_simd_cache: ?bool = w.uses_simd;
+        return runPasses(w.allocator, arena, module, &job.func, w.optimize_mode, w.is_post_inline, &has_simd_cache, &callees);
     }
 };
 
-/// What a pass may know about the functions that a function calls.
-const Callees = union(enum) {
-    /// Other functions are done or have not started, and types can be added to the module.
-    in_order: struct {
-        ro_cache: []u8,
-        param_range_cache: *ParamRangeCache,
+/// What the passes know about the functions that a function calls.
+const Callees = struct {
+    /// For `isFuncReadOnly`.
+    read_only: []u8,
+    param_ranges: *ParamRangeCache,
+    /// Lists every question, so that it can be asked again later.
+    questions: ?*std.ArrayListUnmanaged(Question) = null,
+    /// Set if several functions are optimized at once, so the answers are about their old code.
+    old: ?struct {
+        /// The index of the function that asks.
+        func: u32,
+        /// `read_only` as it was before. When it is the turn of the function, this is still the answer
+        /// for the functions after it.
+        read_only: []const u8,
+    } = null,
+
+    fn isReadOnly(callees: *const Callees, gpa: std.mem.Allocator, module: *const Mod.Module, func: u32) Error!bool {
+        const answer = if (callees.old) |old|
+            if (func > old.func and func < old.read_only.len and old.read_only[func] != 0)
+                old.read_only[func] == 1
+            else
+                isFuncReadOnly(module, func, callees.read_only)
+        else
+            isFuncReadOnly(module, func, callees.read_only);
+        try callees.addQuestion(gpa, .{ .func = func, .param = 0, .answer = .{ .read_only = answer } });
+        return answer;
+    }
+
+    fn paramRange(callees: *const Callees, gpa: std.mem.Allocator, module: *const Mod.Module, func: u32, param: u32, is_64: bool) Error!?ParamAccessRange {
+        var visiting: [4]u64 = undefined;
+        const answer = try analyzeCalleeParamRange(gpa, module, func, param, 0, is_64, &visiting, 0, callees.param_ranges);
+        try callees.addQuestion(gpa, .{ .func = func, .param = param, .answer = .{ .param_range = answer } });
+        return answer;
+    }
+
+    fn addQuestion(callees: *const Callees, gpa: std.mem.Allocator, question: Question) Error!void {
+        const questions = callees.questions orelse return;
+        questions.append(gpa, question) catch return error.OutOfMemory;
+    }
+};
+
+const Question = struct {
+    func: u32,
+    param: u32,
+    answer: union(enum) {
+        read_only: bool,
+        param_range: ?ParamAccessRange,
     },
-    /// Other functions are optimized at the same time. Their old code is all that can be seen. If
-    /// it is not read-only, most likely the new code is not either, so list it to check it later.
-    in_parallel: *std.ArrayListUnmanaged(u32),
 
-    fn isReadOnly(callees: Callees, gpa: std.mem.Allocator, module: *const Mod.Module, func: u32) PassError!bool {
-        switch (callees) {
-            .in_order => |in_order| return isFuncReadOnly(module, func, in_order.ro_cache),
-            .in_parallel => |assumed_not_read_only| {
-                if (std.mem.indexOfScalar(u32, assumed_not_read_only.items, func) != null) return false;
-                if (isFuncReadOnly(module, func, &.{})) return error.NeedsOtherFunctions;
-                assumed_not_read_only.append(gpa, func) catch return error.OutOfMemory;
-                return false;
-            },
-        }
+    fn hasSameAnswer(question: Question, gpa: std.mem.Allocator, module: *const Mod.Module, callees: *const Callees, is_64: bool) Error!bool {
+        return switch (question.answer) {
+            .read_only => |answer| try callees.isReadOnly(gpa, module, question.func) == answer,
+            .param_range => |answer| std.meta.eql(answer, try callees.paramRange(gpa, module, question.func, question.param, is_64)),
+        };
     }
 };
 
-/// How many threads are worth it for `code_len` bytes of code.
-fn workerCount(io: ?std.Io, code_len: usize) usize {
+/// How many threads are worth it for `code_len` bytes of code, if each gets at least `code_per_worker`.
+fn workerCount(io: ?std.Io, code_len: usize, code_per_worker: usize) usize {
     if (builtin.single_threaded or io == null) return 1;
+    const min_len = if (builtin.is_test) 512 else code_per_worker;
     const cpu_count = std.Thread.getCpuCount() catch 1;
-    return std.math.clamp(code_len / min_code_per_worker, 1, @min(cpu_count, max_workers));
+    return std.math.clamp(code_len / min_len, 1, @min(cpu_count, max_workers));
 }
 
 const max_workers = 32;
-const min_code_per_worker = if (builtin.is_test) 512 else 32768;
 
 /// Runs `func(context, worker)` for each worker, at the same time.
 fn runWorkers(io: std.Io, worker_count: usize, comptime func: anytype, context: anytype) void {
@@ -432,7 +850,7 @@ fn forEachDefinedFunc(
 
     var code_len: usize = 0;
     for (module.funcs.items[module.num_func_imports..]) |f| code_len += f.code_bytes.len;
-    const worker_count = workerCount(io, code_len);
+    const worker_count = workerCount(io, code_len, 32768);
     if (worker_count == 1) {
         for (module.num_func_imports..module.funcs.items.len) |i| try func(context, i);
         return;
@@ -810,6 +1228,12 @@ fn newInstrList(arena: std.mem.Allocator, capacity: usize) Error!InstrList {
     return list;
 }
 
+fn create(arena: std.mem.Allocator, value: anytype) Error!*@TypeOf(value) {
+    const ptr = arena.create(@TypeOf(value)) catch return error.OutOfMemory;
+    ptr.* = value;
+    return ptr;
+}
+
 const BlockInstr = struct {
     block_type: BlockTypeBytes,
     body: InstrList = .empty,
@@ -825,9 +1249,10 @@ const IfInstr = struct {
 const Instr = union(enum) {
     unreachable_,
     nop,
-    block: BlockInstr,
-    loop: BlockInstr,
-    if_: IfInstr,
+    // Pointers, because most instructions are small, and all passes copy lists of them.
+    block: *BlockInstr,
+    loop: *BlockInstr,
+    if_: *IfInstr,
     br: u32,
     br_if: u32,
     br_table: []u32,
@@ -886,60 +1311,74 @@ fn parseInstrBlock(
     allow_else: bool,
     out_list: *InstrList,
 ) Error!EndKind {
-    while (pos.* < bytes.len) {
+    var stack: InstrList = .empty;
+    return parseInstrs(arena, bytes, pos, allow_else, &stack, out_list);
+}
+
+/// `stack` has the instructions of all blocks that have not ended yet, so that only it has to grow.
+fn parseInstrs(
+    arena: std.mem.Allocator,
+    bytes: []const u8,
+    pos: *usize,
+    allow_else: bool,
+    stack: *InstrList,
+    out_list: *InstrList,
+) Error!EndKind {
+    const stack_start = stack.items.len;
+    const end: EndKind = while (pos.* < bytes.len) {
         const instr_start = pos.*;
         const b = bytes[pos.*];
         pos.* += 1;
 
         switch (b) {
-            0x0b => return .end,
+            0x0b => break .end,
             0x05 => {
                 if (!allow_else) return error.InvalidInput;
-                return .else_;
+                break .else_;
             },
-            0x00 => out_list.append(arena, .unreachable_) catch return error.OutOfMemory,
-            0x01 => out_list.append(arena, .nop) catch return error.OutOfMemory,
+            0x00 => try pushInstr(arena, stack, .unreachable_),
+            0x01 => try pushInstr(arena, stack, .nop),
             0x02 => {
                 const bt = try readBlockTypeBytes(bytes, pos);
                 var body: InstrList = .empty;
-                const end_kind = try parseInstrBlock(arena, bytes, pos, false, &body);
+                const end_kind = try parseInstrs(arena, bytes, pos, false, stack, &body);
                 if (end_kind != .end) return error.InvalidInput;
-                out_list.append(arena, .{ .block = .{ .block_type = bt, .body = body } }) catch return error.OutOfMemory;
+                try pushInstr(arena, stack, .{ .block = try create(arena, BlockInstr{ .block_type = bt, .body = body }) });
             },
             0x03 => {
                 const bt = try readBlockTypeBytes(bytes, pos);
                 var body: InstrList = .empty;
-                const end_kind = try parseInstrBlock(arena, bytes, pos, false, &body);
+                const end_kind = try parseInstrs(arena, bytes, pos, false, stack, &body);
                 if (end_kind != .end) return error.InvalidInput;
-                out_list.append(arena, .{ .loop = .{ .block_type = bt, .body = body } }) catch return error.OutOfMemory;
+                try pushInstr(arena, stack, .{ .loop = try create(arena, BlockInstr{ .block_type = bt, .body = body }) });
             },
             0x04 => {
                 const bt = try readBlockTypeBytes(bytes, pos);
                 var then_body: InstrList = .empty;
                 var else_body: InstrList = .empty;
-                const end_kind = try parseInstrBlock(arena, bytes, pos, true, &then_body);
+                const end_kind = try parseInstrs(arena, bytes, pos, true, stack, &then_body);
                 var has_else = false;
                 if (end_kind == .else_) {
                     has_else = true;
-                    const else_end = try parseInstrBlock(arena, bytes, pos, false, &else_body);
+                    const else_end = try parseInstrs(arena, bytes, pos, false, stack, &else_body);
                     if (else_end != .end) return error.InvalidInput;
                 }
-                out_list.append(arena, .{
-                    .if_ = .{
+                try pushInstr(arena, stack, .{
+                    .if_ = try create(arena, IfInstr{
                         .block_type = bt,
                         .then_body = then_body,
                         .has_else = has_else,
                         .else_body = else_body,
-                    },
-                }) catch return error.OutOfMemory;
+                    }),
+                });
             },
             0x0c => {
                 const label = readU32(bytes, pos) catch return error.InvalidInput;
-                out_list.append(arena, .{ .br = label }) catch return error.OutOfMemory;
+                try pushInstr(arena, stack, .{ .br = label });
             },
             0x0d => {
                 const label = readU32(bytes, pos) catch return error.InvalidInput;
-                out_list.append(arena, .{ .br_if = label }) catch return error.OutOfMemory;
+                try pushInstr(arena, stack, .{ .br_if = label });
             },
             0x0e => {
                 const count = readU32(bytes, pos) catch return error.InvalidInput;
@@ -948,59 +1387,72 @@ fn parseInstrBlock(
                 for (0..total) |i| {
                     targets[i] = readU32(bytes, pos) catch return error.InvalidInput;
                 }
-                out_list.append(arena, .{ .br_table = targets }) catch return error.OutOfMemory;
+                try pushInstr(arena, stack, .{ .br_table = targets });
             },
-            0x0f => out_list.append(arena, .return_) catch return error.OutOfMemory,
+            0x0f => try pushInstr(arena, stack, .return_),
             0x10 => {
                 const idx = readU32(bytes, pos) catch return error.InvalidInput;
-                out_list.append(arena, .{ .call = idx }) catch return error.OutOfMemory;
+                try pushInstr(arena, stack, .{ .call = idx });
             },
             0x12 => {
                 const idx = readU32(bytes, pos) catch return error.InvalidInput;
-                out_list.append(arena, .{ .return_call = idx }) catch return error.OutOfMemory;
+                try pushInstr(arena, stack, .{ .return_call = idx });
             },
             0x13 => {
                 _ = readU32(bytes, pos) catch return error.InvalidInput;
                 _ = readU32(bytes, pos) catch return error.InvalidInput;
-                out_list.append(arena, .{ .return_call_indirect = bytes[instr_start..pos.*] }) catch return error.OutOfMemory;
+                try pushInstr(arena, stack, .{ .return_call_indirect = bytes[instr_start..pos.*] });
             },
             0x20 => {
                 const idx = readU32(bytes, pos) catch return error.InvalidInput;
-                out_list.append(arena, .{ .local_get = idx }) catch return error.OutOfMemory;
+                try pushInstr(arena, stack, .{ .local_get = idx });
             },
             0x21 => {
                 const idx = readU32(bytes, pos) catch return error.InvalidInput;
-                out_list.append(arena, .{ .local_set = idx }) catch return error.OutOfMemory;
+                try pushInstr(arena, stack, .{ .local_set = idx });
             },
             0x22 => {
                 const idx = readU32(bytes, pos) catch return error.InvalidInput;
-                out_list.append(arena, .{ .local_tee = idx }) catch return error.OutOfMemory;
+                try pushInstr(arena, stack, .{ .local_tee = idx });
             },
             0x41 => {
                 const val = readS32(bytes, pos) catch return error.InvalidInput;
-                out_list.append(arena, .{ .i32_const = val }) catch return error.OutOfMemory;
+                try pushInstr(arena, stack, .{ .i32_const = val });
             },
             0x42 => {
                 const val = readS64(bytes, pos) catch return error.InvalidInput;
-                out_list.append(arena, .{ .i64_const = val }) catch return error.OutOfMemory;
+                try pushInstr(arena, stack, .{ .i64_const = val });
             },
             0x45...0xc4 => {
-                out_list.append(arena, .{ .numeric_op = b }) catch return error.OutOfMemory;
+                try pushInstr(arena, stack, .{ .numeric_op = b });
             },
             0xd2 => {
                 const idx = readU32(bytes, pos) catch return error.InvalidInput;
-                out_list.append(arena, .{ .ref_func = idx }) catch return error.OutOfMemory;
+                try pushInstr(arena, stack, .{ .ref_func = idx });
             },
             else => {
                 var probe = instr_start;
                 const decoded = instr.decode(bytes, &probe) catch return error.InvalidInput;
                 instr.skipImmediates(decoded.shape, bytes, &probe) catch return error.InvalidInput;
                 pos.* = probe;
-                out_list.append(arena, .{ .raw = bytes[instr_start..pos.*] }) catch return error.OutOfMemory;
+                try pushInstr(arena, stack, .{ .raw = bytes[instr_start..pos.*] });
             },
         }
+    } else return error.InvalidInput;
+
+    out_list.* = try newInstrList(arena, stack.items.len - stack_start);
+    out_list.appendSliceAssumeCapacity(stack.items[stack_start..]);
+    stack.items.len = stack_start; // `shrinkRetainingCapacity` fills the rest with 0xaa in safe builds.
+    return end;
+}
+
+fn pushInstr(arena: std.mem.Allocator, list: *InstrList, inst: Instr) Error!void {
+    if (list.items.len == list.capacity) {
+        var larger = try newInstrList(arena, @max(64, list.capacity * 2));
+        larger.appendSliceAssumeCapacity(list.items);
+        list.* = larger;
     }
-    return error.InvalidInput;
+    list.appendAssumeCapacity(inst);
 }
 
 fn encodeInstrList(allocator: std.mem.Allocator, list: []const Instr, buf: *std.ArrayListUnmanaged(u8)) Error!void {
@@ -1161,27 +1613,6 @@ inline fn maxMemArgOffset(is_64: bool) u64 {
     return if (is_64) std.math.maxInt(u64) else std.math.maxInt(u32);
 }
 
-fn optimizeFuncBody(
-    allocator: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    module: *Mod.Module,
-    func: *Mod.Func,
-    optimize_mode: OptimizeMode,
-    is_post_inline: bool,
-    has_simd_cache: *?bool,
-    ro_callee_cache: []u8,
-    param_range_cache: *ParamRangeCache,
-) Error!bool {
-    const body = runPasses(allocator, arena, module, func, optimize_mode, is_post_inline, has_simd_cache, .{
-        .in_order = .{ .ro_cache = ro_callee_cache, .param_range_cache = param_range_cache },
-    }) catch |err| switch (err) {
-        error.NeedsOtherFunctions => unreachable,
-        else => |e| return e,
-    };
-    replaceFuncCode(allocator, func, body.code_bytes);
-    return body.locals_compacted;
-}
-
 /// Returns the new code, and changes only the locals of `func`.
 fn runPasses(
     allocator: std.mem.Allocator,
@@ -1191,10 +1622,11 @@ fn runPasses(
     optimize_mode: OptimizeMode,
     is_post_inline: bool,
     has_simd_cache: *?bool,
-    callees: Callees,
-) PassError!OptimizedBody {
+    callees: *const Callees,
+) Error!OptimizedBody {
     const is_64 = moduleIsMemory64(module);
     const shared_memory = moduleHasSharedMemory(module);
+    const old_types_len = module.module_types.items.len;
 
     var root_list = try parseFuncBody(arena, func);
 
@@ -1231,7 +1663,7 @@ fn runPasses(
         }
     }
 
-    if (try outlineAndMergeSharedExits(arena, module, func, &root_list, is_64, callees == .in_order)) {
+    if (try outlineAndMergeSharedExits(arena, module, func, &root_list, is_64)) {
         // Post-outline cleanup folds `block { <cond>; br_if 0; br @err_C }` into
         // `<cond>; i32.eqz; br_if @err_C`, inverts comparisons, and forwards newly adjacent loads.
         for (0..2) |_| {
@@ -1250,6 +1682,7 @@ fn runPasses(
     return .{
         .code_bytes = try encodeFuncBody(allocator, root_list.items),
         .locals_compacted = compacted,
+        .has_new_type = module.module_types.items.len > old_types_len,
     };
 }
 
@@ -1259,20 +1692,13 @@ fn runPostRound0RoCopyElision(
     module: *Mod.Module,
     func: *Mod.Func,
     optimize_mode: OptimizeMode,
-    ro_callee_cache: []u8,
-    param_range_cache: *ParamRangeCache,
+    callees: *const Callees,
 ) Error!bool {
     if (moduleHasSharedMemory(module)) return false;
     const is_64 = moduleIsMemory64(module);
     var root_list = try parseFuncBody(arena, func);
 
-    const changed_calls = eliminateReadOnlyStackCopyCalls(allocator, arena, module, func, &root_list, is_64, .{
-        .in_order = .{ .ro_cache = ro_callee_cache, .param_range_cache = param_range_cache },
-    }) catch |err| switch (err) {
-        error.NeedsOtherFunctions => unreachable,
-        else => |e| return e,
-    };
-    if (!changed_calls) return false;
+    if (!try eliminateReadOnlyStackCopyCalls(allocator, arena, module, func, &root_list, is_64, callees)) return false;
 
     for (0..2) |_| {
         var changed = false;
@@ -1481,9 +1907,9 @@ fn rewriteLocalGetInSlice(slice: []Instr, from_local: u32, to_local: u32) void {
             .local_get => |*idx| if (idx.* == from_local) {
                 idx.* = to_local;
             },
-            .block => |*b| rewriteLocalGetInSlice(b.body.items, from_local, to_local),
-            .loop => |*l| rewriteLocalGetInSlice(l.body.items, from_local, to_local),
-            .if_ => |*i| {
+            .block => |b| rewriteLocalGetInSlice(b.body.items, from_local, to_local),
+            .loop => |l| rewriteLocalGetInSlice(l.body.items, from_local, to_local),
+            .if_ => |i| {
                 rewriteLocalGetInSlice(i.then_body.items, from_local, to_local);
                 if (i.has_else) rewriteLocalGetInSlice(i.else_body.items, from_local, to_local);
             },
@@ -2269,21 +2695,21 @@ fn stripEarlyExitSpRestoresInSlice(
                 out.append(arena, slice[i]) catch return error.OutOfMemory;
             },
             .block => |b_in| {
-                var b = b_in;
+                var b = b_in.*;
                 var new_body: InstrList = .empty;
                 try stripEarlyExitSpRestoresInSlice(arena, b.body.items, frame, is_64, &new_body);
                 b.body = new_body;
-                out.append(arena, .{ .block = b }) catch return error.OutOfMemory;
+                out.append(arena, .{ .block = try create(arena, b) }) catch return error.OutOfMemory;
             },
             .loop => |l_in| {
-                var l = l_in;
+                var l = l_in.*;
                 var new_body: InstrList = .empty;
                 try stripEarlyExitSpRestoresInSlice(arena, l.body.items, frame, is_64, &new_body);
                 l.body = new_body;
-                out.append(arena, .{ .loop = l }) catch return error.OutOfMemory;
+                out.append(arena, .{ .loop = try create(arena, l) }) catch return error.OutOfMemory;
             },
             .if_ => |if_in| {
-                var if_inst = if_in;
+                var if_inst = if_in.*;
                 var new_then: InstrList = .empty;
                 try stripEarlyExitSpRestoresInSlice(arena, if_inst.then_body.items, frame, is_64, &new_then);
                 if_inst.then_body = new_then;
@@ -2292,7 +2718,7 @@ fn stripEarlyExitSpRestoresInSlice(
                     try stripEarlyExitSpRestoresInSlice(arena, if_inst.else_body.items, frame, is_64, &new_else);
                     if_inst.else_body = new_else;
                 }
-                out.append(arena, .{ .if_ = if_inst }) catch return error.OutOfMemory;
+                out.append(arena, .{ .if_ = try create(arena, if_inst) }) catch return error.OutOfMemory;
             },
             else => |inst| out.append(arena, inst) catch return error.OutOfMemory,
         }
@@ -2514,13 +2940,13 @@ fn tryForwardDeadStackCopyInSlice(
 
     for (cur_list.items) |*inst| {
         switch (inst.*) {
-            .block => |*b| {
+            .block => |b| {
                 if (try tryForwardDeadStackCopyInSlice(arena, root_body, &b.body, fp, sp_save, frame_size, is_64)) return true;
             },
-            .loop => |*l| {
+            .loop => |l| {
                 if (try tryForwardDeadStackCopyInSlice(arena, root_body, &l.body, fp, sp_save, frame_size, is_64)) return true;
             },
-            .if_ => |*if_inst| {
+            .if_ => |if_inst| {
                 if (try tryForwardDeadStackCopyInSlice(arena, root_body, &if_inst.then_body, fp, sp_save, frame_size, is_64)) return true;
                 if (if_inst.has_else and try tryForwardDeadStackCopyInSlice(arena, root_body, &if_inst.else_body, fp, sp_save, frame_size, is_64)) return true;
             },
@@ -2964,7 +3390,7 @@ fn rewriteDerivedPtrsInSlice(
     while (i < slice.len) {
         switch (slice[i]) {
             .block => |b_in| {
-                var b = b_in;
+                var b = b_in.*;
                 const undo_mark = undo_log.items.len;
                 const mod_start = mod_log.items.len;
                 var new_body: InstrList = .empty;
@@ -2982,12 +3408,12 @@ fn rewriteDerivedPtrsInSlice(
                     }
                 }
                 if (!in_nested_block) mod_log.clearRetainingCapacity();
-                out.append(arena, .{ .block = b }) catch return error.OutOfMemory;
+                out.append(arena, .{ .block = try create(arena, b) }) catch return error.OutOfMemory;
                 i += 1;
                 continue;
             },
             .loop => |l_in| {
-                var l = l_in;
+                var l = l_in.*;
                 try invalidateModifiedDerivedInSlice(gpa, l.body.items, bindings, active_bindings, cur_undo);
                 const undo_mark = undo_log.items.len;
                 const mod_start = mod_log.items.len;
@@ -3017,12 +3443,12 @@ fn rewriteDerivedPtrsInSlice(
                     }
                 }
                 if (!in_nested_block) mod_log.clearRetainingCapacity();
-                out.append(arena, .{ .loop = l }) catch return error.OutOfMemory;
+                out.append(arena, .{ .loop = try create(arena, l) }) catch return error.OutOfMemory;
                 i += 1;
                 continue;
             },
             .if_ => |if_in| {
-                var if_inst = if_in;
+                var if_inst = if_in.*;
                 const mod_start = mod_log.items.len;
                 const undo_mark = undo_log.items.len;
                 var new_then: InstrList = .empty;
@@ -3048,7 +3474,7 @@ fn rewriteDerivedPtrsInSlice(
                     }
                 }
                 if (!in_nested_block) mod_log.clearRetainingCapacity();
-                out.append(arena, .{ .if_ = if_inst }) catch return error.OutOfMemory;
+                out.append(arena, .{ .if_ = try create(arena, if_inst) }) catch return error.OutOfMemory;
                 i += 1;
                 continue;
             },
@@ -3584,25 +4010,25 @@ fn rewriteScalarizedSlotsInSlice(
     while (i < slice.len) {
         switch (slice[i]) {
             .block => |b_in| {
-                var b = b_in;
+                var b = b_in.*;
                 var new_body: InstrList = .empty;
                 try rewriteScalarizedSlotsInSlice(arena, b.body.items, fp, slots, &new_body);
                 b.body = new_body;
-                out.append(arena, .{ .block = b }) catch return error.OutOfMemory;
+                out.append(arena, .{ .block = try create(arena, b) }) catch return error.OutOfMemory;
                 i += 1;
                 continue;
             },
             .loop => |l_in| {
-                var l = l_in;
+                var l = l_in.*;
                 var new_body: InstrList = .empty;
                 try rewriteScalarizedSlotsInSlice(arena, l.body.items, fp, slots, &new_body);
                 l.body = new_body;
-                out.append(arena, .{ .loop = l }) catch return error.OutOfMemory;
+                out.append(arena, .{ .loop = try create(arena, l) }) catch return error.OutOfMemory;
                 i += 1;
                 continue;
             },
             .if_ => |if_in| {
-                var if_inst = if_in;
+                var if_inst = if_in.*;
                 var new_then: InstrList = .empty;
                 try rewriteScalarizedSlotsInSlice(arena, if_inst.then_body.items, fp, slots, &new_then);
                 if_inst.then_body = new_then;
@@ -3611,7 +4037,7 @@ fn rewriteScalarizedSlotsInSlice(
                     try rewriteScalarizedSlotsInSlice(arena, if_inst.else_body.items, fp, slots, &new_else);
                     if_inst.else_body = new_else;
                 }
-                out.append(arena, .{ .if_ = if_inst }) catch return error.OutOfMemory;
+                out.append(arena, .{ .if_ = try create(arena, if_inst) }) catch return error.OutOfMemory;
                 i += 1;
                 continue;
             },
@@ -4605,7 +5031,7 @@ fn forwardAndEliminateMemBlock(
             .block => |b_in| {
                 last_unteed_load = null;
                 for (pending_stores.items) |*ps| ps.active = false;
-                var b = b_in;
+                var b = b_in.*;
                 var blk_active: std.ArrayListUnmanaged(TrackedMemEntry) = if (active.items.len > 0)
                     active.clone(gpa) catch return error.OutOfMemory
                 else
@@ -4626,12 +5052,12 @@ fn forwardAndEliminateMemBlock(
                 if (child_ev) |ev| {
                     applyMemClobberEvents(active, ev.items[ev_start..], non_escaping_fp);
                 }
-                out.append(arena, .{ .block = b }) catch return error.OutOfMemory;
+                out.append(arena, .{ .block = try create(arena, b) }) catch return error.OutOfMemory;
             },
             .if_ => |if_in| {
                 last_unteed_load = null;
                 for (pending_stores.items) |*ps| ps.active = false;
-                var if_inst = if_in;
+                var if_inst = if_in.*;
                 var local_ev: std.ArrayListUnmanaged(MemClobberEvent) = .empty;
                 defer local_ev.deinit(gpa);
                 const child_ev: ?*std.ArrayListUnmanaged(MemClobberEvent) = if (mem_events) |ev|
@@ -4664,12 +5090,12 @@ fn forwardAndEliminateMemBlock(
                 if (child_ev) |ev| {
                     applyMemClobberEvents(active, ev.items[ev_start..], non_escaping_fp);
                 }
-                out.append(arena, .{ .if_ = if_inst }) catch return error.OutOfMemory;
+                out.append(arena, .{ .if_ = try create(arena, if_inst) }) catch return error.OutOfMemory;
             },
             .loop => |lp_in| {
                 last_unteed_load = null;
                 for (pending_stores.items) |*ps| ps.active = false;
-                var lp = lp_in;
+                var lp = lp_in.*;
                 if (active.items.len > 0) {
                     try invalidateClobberedMemEntries(&lp.body, gpa, active, non_escaping_fp);
                 }
@@ -4681,7 +5107,7 @@ fn forwardAndEliminateMemBlock(
                 if (try forwardAndEliminateMemBlock(gpa, arena, module, func, &lp.body, &lp_active, mem_events, non_escaping_fp, skip_exact_fp_store_forward, false)) {
                     changed = true;
                 }
-                out.append(arena, .{ .loop = lp }) catch return error.OutOfMemory;
+                out.append(arena, .{ .loop = try create(arena, lp) }) catch return error.OutOfMemory;
             },
             .br_if => {
                 for (pending_stores.items) |*ps| ps.active = false;
@@ -5395,8 +5821,8 @@ fn sliceHasRoCopyCallCandidate(
     fp: u32,
     is_64: bool,
     module: *const Mod.Module,
-    callees: Callees,
-) PassError!bool {
+    callees: *const Callees,
+) Error!bool {
     for (slice, 0..) |inst, i| {
         switch (inst) {
             .block => |b| if (try sliceHasRoCopyCallCandidate(gpa, b.body.items, fp, is_64, module, callees)) return true,
@@ -5545,7 +5971,7 @@ fn matchBlockFpPtrOffsetInner(
     return true;
 }
 
-fn matchBlockFpPtrOffset(b: BlockInstr, fp: u32, is_64: bool) ?FpAliasBinding {
+fn matchBlockFpPtrOffset(b: *const BlockInstr, fp: u32, is_64: bool) ?FpAliasBinding {
     const ptr_bt: u8 = if (is_64) 0x7e else 0x7f;
     if (b.block_type.len != 1 or b.block_type.bytes[0] != ptr_bt) return null;
     var found_off: ?u64 = null;
@@ -5781,8 +6207,7 @@ fn runFpLivenessAndElideRoCopies(
     fp: u32,
     frame_size: u64,
     is_64: bool,
-    ro_cache: []u8,
-    param_range_cache: *ParamRangeCache,
+    callees: *const Callees,
     aliases: *FpAliasTable,
     branch_targets: *std.ArrayListUnmanaged(FpLivenessState),
     state: *FpLivenessState,
@@ -5933,7 +6358,7 @@ fn runFpLivenessAndElideRoCopies(
                     while (scan < limit) : (scan += 1) {
                         const s_inst = items[scan];
                         if (s_inst == .call) {
-                            if (isFuncReadOnly(module, s_inst.call, ro_cache)) {
+                            if (try callees.isReadOnly(gpa, module, s_inst.call)) {
                                 call_pos = scan;
                             }
                             break;
@@ -5982,18 +6407,7 @@ fn runFpLivenessAndElideRoCopies(
                         // As with `eliminateLeafStackCopy` and `forwardDeadStackCopyLoads`, this follows
                         // Zig's by-value stack-copy ABI contract where `src` is a valid aligned memory
                         // slice of at least `cand.copy_len` bytes.
-                        var visiting: [4]u64 = undefined;
-                        const pr = (try analyzeCalleeParamRange(
-                            gpa,
-                            module,
-                            callee_fidx,
-                            matched_param,
-                            0,
-                            is_64,
-                            &visiting,
-                            0,
-                            param_range_cache,
-                        )) orelse break :blk_pair;
+                        const pr = (try callees.paramRange(gpa, module, callee_fidx, matched_param, is_64)) orelse break :blk_pair;
                         if (!pr.has_read or pr.has_write or pr.has_ptr_cmp or pr.has_other_mem_load or pr.read_max_end > cand.copy_len) break :blk_pair;
 
                         const src_alias_off: ?u64 = if (cand.src_local != fp)
@@ -6135,18 +6549,7 @@ fn runFpLivenessAndElideRoCopies(
                         if (matchFpOrAliasPtrExprExact(arg_slice, fp, aliases, is_64)) |m| {
                             if (!accounted[arg_start]) {
                                 any_fp_arg = true;
-                                var visiting: [4]u64 = undefined;
-                                if (try analyzeCalleeParamRange(
-                                    gpa,
-                                    module,
-                                    inst.call,
-                                    @intCast(k),
-                                    0,
-                                    is_64,
-                                    &visiting,
-                                    0,
-                                    param_range_cache,
-                                )) |pr| {
+                                if (try callees.paramRange(gpa, module, inst.call, @intCast(k), is_64)) |pr| {
                                     var adj = pr;
                                     if (m.maybe_non_fp) adj.has_write = false;
                                     comb.mergeShifted(adj, m.offset);
@@ -6340,8 +6743,7 @@ fn runFpLivenessAndElideRoCopies(
                     fp,
                     frame_size,
                     is_64,
-                    ro_cache,
-                    param_range_cache,
+                    callees,
                     aliases,
                     branch_targets,
                     state,
@@ -6370,8 +6772,7 @@ fn runFpLivenessAndElideRoCopies(
                     fp,
                     frame_size,
                     is_64,
-                    ro_cache,
-                    param_range_cache,
+                    callees,
                     aliases,
                     branch_targets,
                     &then_state,
@@ -6390,8 +6791,7 @@ fn runFpLivenessAndElideRoCopies(
                         fp,
                         frame_size,
                         is_64,
-                        ro_cache,
-                        param_range_cache,
+                        callees,
                         aliases,
                         branch_targets,
                         &else_state,
@@ -6423,8 +6823,7 @@ fn runFpLivenessAndElideRoCopies(
                         fp,
                         frame_size,
                         is_64,
-                        ro_cache,
-                        param_range_cache,
+                        callees,
                         aliases,
                         branch_targets,
                         &iter_state,
@@ -6450,8 +6849,7 @@ fn runFpLivenessAndElideRoCopies(
                         fp,
                         frame_size,
                         is_64,
-                        ro_cache,
-                        param_range_cache,
+                        callees,
                         aliases,
                         branch_targets,
                         &final_state,
@@ -6573,16 +6971,14 @@ fn eliminateReadOnlyStackCopyCalls(
     func: *const Mod.Func,
     root_list: *InstrList,
     is_64: bool,
-    callees: Callees,
-) PassError!bool {
+    callees: *const Callees,
+) Error!bool {
     const frame = detectShadowStackFrame(root_list.items, is_64) orelse return false;
     if (frame.frame_size == 0 or frame.frame_size > max_fp_liveness_bytes) return false;
 
     const body_slice = root_list.items[frame.body_start..frame.body_end];
     if (sliceWritesLocal(body_slice, frame.fp)) return false;
     if (!try sliceHasRoCopyCallCandidate(gpa, body_slice, frame.fp, is_64, module, callees)) return false;
-    const ro_cache = callees.in_order.ro_cache;
-    const param_range_cache = callees.in_order.param_range_cache;
 
     const param_count: usize = if (getFuncSignature(module, func)) |sig| sig.params.len else 0;
     const total_locals: usize = param_count + func.local_types.items.len;
@@ -6617,8 +7013,7 @@ fn eliminateReadOnlyStackCopyCalls(
         frame.fp,
         frame.frame_size,
         is_64,
-        ro_cache,
-        param_range_cache,
+        callees,
         &aliases,
         &branch_targets,
         &dry_state,
@@ -6640,8 +7035,7 @@ fn eliminateReadOnlyStackCopyCalls(
         frame.fp,
         frame.frame_size,
         is_64,
-        ro_cache,
-        param_range_cache,
+        callees,
         &aliases,
         &branch_targets,
         &state,
@@ -6949,7 +7343,7 @@ fn foldSelfOffsetStoresInBlock(
     if (ancestors.len < 64) {
         for (list.items, 0..) |*inst, idx| {
             switch (inst.*) {
-                .block => |*b| {
+                .block => |b| {
                     var next_anc: [64]SelfOffsetAncestor = undefined;
                     @memcpy(next_anc[0..ancestors.len], ancestors);
                     next_anc[ancestors.len] = .{
@@ -6960,7 +7354,7 @@ fn foldSelfOffsetStoresInBlock(
                         changed = true;
                     }
                 },
-                .loop => |*lp| {
+                .loop => |lp| {
                     var next_anc: [64]SelfOffsetAncestor = undefined;
                     @memcpy(next_anc[0..ancestors.len], ancestors);
                     next_anc[ancestors.len] = .{
@@ -6972,7 +7366,7 @@ fn foldSelfOffsetStoresInBlock(
                         changed = true;
                     }
                 },
-                .if_ => |*if_inst| {
+                .if_ => |if_inst| {
                     var next_anc: [64]SelfOffsetAncestor = undefined;
                     @memcpy(next_anc[0..ancestors.len], ancestors);
                     next_anc[ancestors.len] = .{
@@ -7127,13 +7521,13 @@ fn coalesceConstantStoresInBlock(
     var changed = false;
     for (list.items) |*inst| {
         switch (inst.*) {
-            .block => |*b| {
+            .block => |b| {
                 if (try coalesceConstantStoresInBlock(arena, &b.body, module, has_simd_cache, skip_local)) changed = true;
             },
-            .loop => |*lp| {
+            .loop => |lp| {
                 if (try coalesceConstantStoresInBlock(arena, &lp.body, module, has_simd_cache, skip_local)) changed = true;
             },
-            .if_ => |*if_inst| {
+            .if_ => |if_inst| {
                 if (try coalesceConstantStoresInBlock(arena, &if_inst.then_body, module, has_simd_cache, skip_local)) changed = true;
                 if (if_inst.has_else) {
                     if (try coalesceConstantStoresInBlock(arena, &if_inst.else_body, module, has_simd_cache, skip_local)) changed = true;
@@ -7741,20 +8135,20 @@ fn hoistLoopInvariantInBlock(
     for (list.items) |inst| {
         switch (inst) {
             .block => |b_in| {
-                var b = b_in;
+                var b = b_in.*;
                 if (try hoistLoopInvariantInBlock(arena, module, func, &b.body, non_escaping_fp)) changed = true;
-                out.append(arena, .{ .block = b }) catch return error.OutOfMemory;
+                out.append(arena, .{ .block = try create(arena, b) }) catch return error.OutOfMemory;
             },
             .if_ => |if_in| {
-                var if_inst = if_in;
+                var if_inst = if_in.*;
                 if (try hoistLoopInvariantInBlock(arena, module, func, &if_inst.then_body, non_escaping_fp)) changed = true;
                 if (if_inst.has_else) {
                     if (try hoistLoopInvariantInBlock(arena, module, func, &if_inst.else_body, non_escaping_fp)) changed = true;
                 }
-                out.append(arena, .{ .if_ = if_inst }) catch return error.OutOfMemory;
+                out.append(arena, .{ .if_ = try create(arena, if_inst) }) catch return error.OutOfMemory;
             },
             .loop => |lp_in| {
-                var lp = lp_in;
+                var lp = lp_in.*;
                 if (try hoistLoopInvariantInBlock(arena, module, func, &lp.body, non_escaping_fp)) changed = true;
 
                 var effects: LoopSideEffects = .{};
@@ -7862,7 +8256,7 @@ fn hoistLoopInvariantInBlock(
                     changed = true;
                 }
 
-                out.append(arena, .{ .loop = lp }) catch return error.OutOfMemory;
+                out.append(arena, .{ .loop = try create(arena, lp) }) catch return error.OutOfMemory;
             },
             else => {
                 out.append(arena, inst) catch return error.OutOfMemory;
@@ -7941,9 +8335,9 @@ fn collectModifiedLocals(
         switch (inst) {
             .local_set => |x| modified.put(arena, x, {}) catch return error.OutOfMemory,
             .local_tee => |x| modified.put(arena, x, {}) catch return error.OutOfMemory,
-            .block => |*b| try collectModifiedLocals(&b.body, arena, modified),
-            .loop => |*l| try collectModifiedLocals(&l.body, arena, modified),
-            .if_ => |*i| {
+            .block => |b| try collectModifiedLocals(&b.body, arena, modified),
+            .loop => |l| try collectModifiedLocals(&l.body, arena, modified),
+            .if_ => |i| {
                 try collectModifiedLocals(&i.then_body, arena, modified);
                 if (i.has_else) try collectModifiedLocals(&i.else_body, arena, modified);
             },
@@ -8063,7 +8457,7 @@ fn simplifyLocalsBlock(
                 continue;
             },
             .block => |b_in| {
-                var b = b_in;
+                var b = b_in.*;
                 var blk_bindings: std.AutoHashMapUnmanaged(u32, Instr) = if (bindings.count() > 0)
                     bindings.clone(gpa) catch return error.OutOfMemory
                 else
@@ -8074,11 +8468,11 @@ fn simplifyLocalsBlock(
                 if (bindings.count() > 0 and mod_seq.* > entry_seq) {
                     invalidateBindingsModifiedSince(bindings, local_last_mod, entry_seq);
                 }
-                out.append(arena, .{ .block = b }) catch return error.OutOfMemory;
+                out.append(arena, .{ .block = try create(arena, b) }) catch return error.OutOfMemory;
                 continue;
             },
             .if_ => |if_in| {
-                var if_inst = if_in;
+                var if_inst = if_in.*;
                 const entry_seq = mod_seq.*;
                 {
                     var then_bindings: std.AutoHashMapUnmanaged(u32, Instr) = if (bindings.count() > 0)
@@ -8099,11 +8493,11 @@ fn simplifyLocalsBlock(
                 if (bindings.count() > 0 and mod_seq.* > entry_seq) {
                     invalidateBindingsModifiedSince(bindings, local_last_mod, entry_seq);
                 }
-                out.append(arena, .{ .if_ = if_inst }) catch return error.OutOfMemory;
+                out.append(arena, .{ .if_ = try create(arena, if_inst) }) catch return error.OutOfMemory;
                 continue;
             },
             .loop => |lp_in| {
-                var lp = lp_in;
+                var lp = lp_in.*;
                 if (bindings.count() > 0) {
                     var modified: std.AutoHashMapUnmanaged(u32, void) = .empty;
                     defer modified.deinit(gpa);
@@ -8120,7 +8514,7 @@ fn simplifyLocalsBlock(
                     .empty;
                 defer lp_bindings.deinit(gpa);
                 if (try simplifyLocalsBlock(gpa, arena, &lp.body, &lp_bindings, local_last_mod, mod_seq, optimize_mode, initial_reads)) changed = true;
-                out.append(arena, .{ .loop = lp }) catch return error.OutOfMemory;
+                out.append(arena, .{ .loop = try create(arena, lp) }) catch return error.OutOfMemory;
                 continue;
             },
             .raw => |r| {
@@ -8315,7 +8709,7 @@ fn eliminateDeadLocalsStructured(
                     liveBitClear(live, x);
                 }
             },
-            .block => |*b| {
+            .block => |b| {
                 const slot = targets.addOne(arena) catch return error.OutOfMemory;
                 liveBitsCopy(slot, live, words);
                 if (try eliminateDeadLocalsStructured(arena, targets, &b.body, live, total_locals, dry_run, loop_depth)) {
@@ -8323,7 +8717,7 @@ fn eliminateDeadLocalsStructured(
                 }
                 _ = targets.pop();
             },
-            .if_ => |*if_inst| {
+            .if_ => |if_inst| {
                 var after_if: LiveBits = undefined;
                 liveBitsCopy(&after_if, live, words);
                 const slot = targets.addOne(arena) catch return error.OutOfMemory;
@@ -8344,7 +8738,7 @@ fn eliminateDeadLocalsStructured(
                 liveBitsCopy(live, &then_live, words);
                 liveBitsOrInPlace(live, &else_live, words);
             },
-            .loop => |*l| {
+            .loop => |l| {
                 var after_loop: LiveBits = undefined;
                 liveBitsCopy(&after_loop, live, words);
                 var loop_in: LiveBits = undefined;
@@ -8414,17 +8808,17 @@ fn eliminateOverwrittenLocalStores(
                 exit_below = false;
                 @memset(state_buf, 0);
             },
-            .block => |*b| {
+            .block => |b| {
                 if (eliminateOverwrittenLocalStores(state_buf, &b.body, false)) changed = true;
                 exit_below = false;
                 @memset(state_buf, 0);
             },
-            .loop => |*l| {
+            .loop => |l| {
                 if (eliminateOverwrittenLocalStores(state_buf, &l.body, false)) changed = true;
                 exit_below = false;
                 @memset(state_buf, 0);
             },
-            .if_ => |*if_inst| {
+            .if_ => |if_inst| {
                 if (eliminateOverwrittenLocalStores(state_buf, &if_inst.then_body, false)) changed = true;
                 if (if_inst.has_else and eliminateOverwrittenLocalStores(state_buf, &if_inst.else_body, false)) changed = true;
                 exit_below = false;
@@ -8500,20 +8894,20 @@ fn eliminateDeadLocalStores(
                 out.append(arena, inst) catch return error.OutOfMemory;
             },
             .block => |b_in| {
-                var b = b_in;
+                var b = b_in.*;
                 if (try eliminateDeadLocalStores(arena, &b.body, read_counts)) changed = true;
-                out.append(arena, .{ .block = b }) catch return error.OutOfMemory;
+                out.append(arena, .{ .block = try create(arena, b) }) catch return error.OutOfMemory;
             },
             .loop => |l_in| {
-                var l = l_in;
+                var l = l_in.*;
                 if (try eliminateDeadLocalStores(arena, &l.body, read_counts)) changed = true;
-                out.append(arena, .{ .loop = l }) catch return error.OutOfMemory;
+                out.append(arena, .{ .loop = try create(arena, l) }) catch return error.OutOfMemory;
             },
             .if_ => |if_in| {
-                var if_inst = if_in;
+                var if_inst = if_in.*;
                 if (try eliminateDeadLocalStores(arena, &if_inst.then_body, read_counts)) changed = true;
                 if (if_inst.has_else and try eliminateDeadLocalStores(arena, &if_inst.else_body, read_counts)) changed = true;
-                out.append(arena, .{ .if_ = if_inst }) catch return error.OutOfMemory;
+                out.append(arena, .{ .if_ = try create(arena, if_inst) }) catch return error.OutOfMemory;
             },
             else => {
                 out.append(arena, inst) catch return error.OutOfMemory;
@@ -8564,24 +8958,24 @@ fn unstackMultiParamLocalSets(arena: std.mem.Allocator, list: *InstrList) Error!
     while (i < list.items.len) {
         switch (list.items[i]) {
             .block => |b_in| {
-                var b = b_in;
+                var b = b_in.*;
                 if (try unstackMultiParamLocalSets(arena, &b.body)) changed = true;
-                out.append(arena, .{ .block = b }) catch return error.OutOfMemory;
+                out.append(arena, .{ .block = try create(arena, b) }) catch return error.OutOfMemory;
                 i += 1;
                 continue;
             },
             .loop => |l_in| {
-                var l = l_in;
+                var l = l_in.*;
                 if (try unstackMultiParamLocalSets(arena, &l.body)) changed = true;
-                out.append(arena, .{ .loop = l }) catch return error.OutOfMemory;
+                out.append(arena, .{ .loop = try create(arena, l) }) catch return error.OutOfMemory;
                 i += 1;
                 continue;
             },
             .if_ => |if_in| {
-                var if_inst = if_in;
+                var if_inst = if_in.*;
                 if (try unstackMultiParamLocalSets(arena, &if_inst.then_body)) changed = true;
                 if (if_inst.has_else and try unstackMultiParamLocalSets(arena, &if_inst.else_body)) changed = true;
-                out.append(arena, .{ .if_ = if_inst }) catch return error.OutOfMemory;
+                out.append(arena, .{ .if_ = try create(arena, if_inst) }) catch return error.OutOfMemory;
                 i += 1;
                 continue;
             },
@@ -8678,13 +9072,13 @@ fn replaceNeverWrittenLocalsInSlice(
                     }
                 }
             },
-            .block => |*b| {
+            .block => |b| {
                 if (replaceNeverWrittenLocalsInSlice(b.body.items, param_count, write_counts, local_types)) changed = true;
             },
-            .loop => |*l| {
+            .loop => |l| {
                 if (replaceNeverWrittenLocalsInSlice(l.body.items, param_count, write_counts, local_types)) changed = true;
             },
-            .if_ => |*i| {
+            .if_ => |i| {
                 if (replaceNeverWrittenLocalsInSlice(i.then_body.items, param_count, write_counts, local_types)) changed = true;
                 if (i.has_else and replaceNeverWrittenLocalsInSlice(i.else_body.items, param_count, write_counts, local_types)) changed = true;
             },
@@ -8771,9 +9165,9 @@ fn markUsedLocals(list: *const InstrList, param_count: u32, used: []bool) void {
                     used[idx - param_count] = true;
                 }
             },
-            .block => |*b| markUsedLocals(&b.body, param_count, used),
-            .loop => |*l| markUsedLocals(&l.body, param_count, used),
-            .if_ => |*i| {
+            .block => |b| markUsedLocals(&b.body, param_count, used),
+            .loop => |l| markUsedLocals(&l.body, param_count, used),
+            .if_ => |i| {
                 markUsedLocals(&i.then_body, param_count, used);
                 if (i.has_else) markUsedLocals(&i.else_body, param_count, used);
             },
@@ -8794,9 +9188,9 @@ fn rewriteLocalIndices(list: *InstrList, param_count: u32, remap: []const u32) v
             .local_tee => |*idx| if (idx.* >= param_count and idx.* - param_count < remap.len) {
                 idx.* = remap[idx.* - param_count];
             },
-            .block => |*b| rewriteLocalIndices(&b.body, param_count, remap),
-            .loop => |*l| rewriteLocalIndices(&l.body, param_count, remap),
-            .if_ => |*i| {
+            .block => |b| rewriteLocalIndices(&b.body, param_count, remap),
+            .loop => |l| rewriteLocalIndices(&l.body, param_count, remap),
+            .if_ => |i| {
                 rewriteLocalIndices(&i.then_body, param_count, remap);
                 if (i.has_else) rewriteLocalIndices(&i.else_body, param_count, remap);
             },
@@ -8859,14 +9253,14 @@ fn collectLocalLiveInfo(
                     }
                 }
             },
-            .block => |*b| {
+            .block => |b| {
                 const sub_scope: u32 = @intCast(scope_active.items.len);
                 try scope_active.append(arena, true);
                 try collectLocalLiveInfo(arena, &b.body, param_count, info, loops, scope_active, pos, sub_scope);
                 scope_active.items[sub_scope] = false;
                 pos.* += 1; // end
             },
-            .loop => |*l| {
+            .loop => |l| {
                 const loop_start = cur_pos;
                 const loop_idx = loops.items.len;
                 try loops.append(arena, .{ .start = loop_start, .end = loop_start });
@@ -8877,7 +9271,7 @@ fn collectLocalLiveInfo(
                 loops.items[loop_idx].end = pos.*;
                 pos.* += 1; // end
             },
-            .if_ => |*i| {
+            .if_ => |i| {
                 const then_scope: u32 = @intCast(scope_active.items.len);
                 try scope_active.append(arena, true);
                 try collectLocalLiveInfo(arena, &i.then_body, param_count, info, loops, scope_active, pos, then_scope);
@@ -9108,11 +9502,7 @@ fn valTypeByteForBlock(vt: types.ValType) ?u8 {
     };
 }
 
-fn findOrAddEmptyParamBlockType(
-    module: *Mod.Module,
-    results: []const types.ValType,
-    may_add: bool,
-) PassError!?BlockTypeBytes {
+fn findOrAddEmptyParamBlockType(module: *Mod.Module, results: []const types.ValType) Error!?BlockTypeBytes {
     var bt: BlockTypeBytes = .{};
     if (results.len == 0) {
         bt.bytes[0] = 0x40;
@@ -9127,37 +9517,42 @@ fn findOrAddEmptyParamBlockType(
     for (results) |r| {
         if (valTypeByteForBlock(r) == null) return null;
     }
-    var found_idx: ?u32 = null;
+    return blockTypeBytes(try findOrAddResultType(module, results));
+}
+
+/// The number of the function type without parameters that has these results.
+fn findOrAddResultType(module: *Mod.Module, results: []const types.ValType) Error!u32 {
     for (module.module_types.items, 0..) |entry, idx| {
         switch (entry) {
             .func_type => |ft| {
                 if (ft.params.len == 0 and ft.result_type_idxs.len == 0 and
                     std.mem.eql(types.ValType, ft.results, results))
                 {
-                    found_idx = @intCast(idx);
-                    break;
+                    return @intCast(idx);
                 }
             },
             else => {},
         }
     }
-    const type_idx: u32 = found_idx orelse blk: {
-        if (!may_add) return error.NeedsOtherFunctions;
-        const old_len = module.module_types.items.len;
-        const dup_results = module.allocator.dupe(types.ValType, results) catch return error.OutOfMemory;
-        errdefer module.allocator.free(dup_results);
-        module.module_types.append(module.allocator, .{
-            .func_type = .{
-                .params = &.{},
-                .results = dup_results,
-            },
-        }) catch return error.OutOfMemory;
-        if (module.type_meta.items.len == old_len) {
-            module.type_meta.append(module.allocator, .{}) catch return error.OutOfMemory;
-        }
-        break :blk @intCast(old_len);
-    };
+    const old_len = module.module_types.items.len;
+    const dup_results = module.allocator.dupe(types.ValType, results) catch return error.OutOfMemory;
+    errdefer module.allocator.free(dup_results);
+    module.module_types.ensureUnusedCapacity(module.allocator, 1) catch return error.OutOfMemory;
+    if (module.type_meta.items.len == old_len) {
+        module.type_meta.append(module.allocator, .{}) catch return error.OutOfMemory;
+    }
+    module.module_types.appendAssumeCapacity(.{
+        .func_type = .{
+            .params = &.{},
+            .results = dup_results,
+        },
+    });
+    return @intCast(old_len);
+}
+
+fn blockTypeBytes(type_idx: u32) BlockTypeBytes {
     // Encode non-negative type_idx as s33 signed LEB128.
+    var bt: BlockTypeBytes = .{};
     var v: u64 = type_idx;
     var n: u8 = 0;
     while (true) {
@@ -9241,21 +9636,21 @@ fn rewriteSpRestoreReturns(
         }
         switch (slice[i]) {
             .block => |b_in| {
-                var b = b_in;
+                var b = b_in.*;
                 var new_body: InstrList = .empty;
                 try rewriteSpRestoreReturns(arena, b.body.items, sp_save, depth + 1, &new_body);
                 b.body = new_body;
-                out.append(arena, .{ .block = b }) catch return error.OutOfMemory;
+                out.append(arena, .{ .block = try create(arena, b) }) catch return error.OutOfMemory;
             },
             .loop => |l_in| {
-                var l = l_in;
+                var l = l_in.*;
                 var new_body: InstrList = .empty;
                 try rewriteSpRestoreReturns(arena, l.body.items, sp_save, depth + 1, &new_body);
                 l.body = new_body;
-                out.append(arena, .{ .loop = l }) catch return error.OutOfMemory;
+                out.append(arena, .{ .loop = try create(arena, l) }) catch return error.OutOfMemory;
             },
             .if_ => |if_in| {
-                var if_inst = if_in;
+                var if_inst = if_in.*;
                 var new_then: InstrList = .empty;
                 try rewriteSpRestoreReturns(arena, if_inst.then_body.items, sp_save, depth + 1, &new_then);
                 if_inst.then_body = new_then;
@@ -9264,7 +9659,7 @@ fn rewriteSpRestoreReturns(
                     try rewriteSpRestoreReturns(arena, if_inst.else_body.items, sp_save, depth + 1, &new_else);
                     if_inst.else_body = new_else;
                 }
-                out.append(arena, .{ .if_ = if_inst }) catch return error.OutOfMemory;
+                out.append(arena, .{ .if_ = try create(arena, if_inst) }) catch return error.OutOfMemory;
             },
             else => out.append(arena, slice[i]) catch return error.OutOfMemory,
         }
@@ -9278,8 +9673,7 @@ fn outlineSharedShadowStackEpilogue(
     func: *const Mod.Func,
     root_list: *InstrList,
     is_64: bool,
-    may_add_types: bool,
-) PassError!bool {
+) Error!bool {
     const items = root_list.items;
     if (items.len < 8) return false;
     const sub_op = ptrSubOp(is_64);
@@ -9308,7 +9702,7 @@ fn outlineSharedShadowStackEpilogue(
     if (ret_count < 4) return false;
 
     const sig = getFuncSignature(module, func) orelse return false;
-    const bt = (try findOrAddEmptyParamBlockType(module, sig.results, may_add_types)) orelse return false;
+    const bt = (try findOrAddEmptyParamBlockType(module, sig.results)) orelse return false;
 
     var new_body: InstrList = .empty;
     try rewriteSpRestoreReturns(arena, body, sp_save, 0, &new_body);
@@ -9317,10 +9711,10 @@ fn outlineSharedShadowStackEpilogue(
     new_root.ensureTotalCapacity(arena, 9) catch return error.OutOfMemory;
     new_root.appendSlice(arena, items[0..6]) catch return error.OutOfMemory;
     new_root.append(arena, .{
-        .block = .{
+        .block = try create(arena, BlockInstr{
             .block_type = bt,
             .body = new_body,
-        },
+        }),
     }) catch return error.OutOfMemory;
     new_root.append(arena, .{ .local_get = sp_save }) catch return error.OutOfMemory;
     new_root.append(arena, .{ .raw = items[5].raw }) catch return error.OutOfMemory; // global.set 0
@@ -9538,21 +9932,21 @@ fn rewriteDeferExits(
     for (slice, 0..) |inst, idx| {
         switch (inst) {
             .block => |b_in| {
-                var b = b_in;
+                var b = b_in.*;
                 var nb: InstrList = .empty;
                 try rewriteDeferExits(arena, b.body.items, depth + 1, result_arity, target_stmt, &nb);
                 b.body = nb;
-                out.append(arena, .{ .block = b }) catch return error.OutOfMemory;
+                out.append(arena, .{ .block = try create(arena, b) }) catch return error.OutOfMemory;
             },
             .loop => |l_in| {
-                var l = l_in;
+                var l = l_in.*;
                 var nb: InstrList = .empty;
                 try rewriteDeferExits(arena, l.body.items, depth + 1, result_arity, target_stmt, &nb);
                 l.body = nb;
-                out.append(arena, .{ .loop = l }) catch return error.OutOfMemory;
+                out.append(arena, .{ .loop = try create(arena, l) }) catch return error.OutOfMemory;
             },
             .if_ => |i_in| {
-                var i = i_in;
+                var i = i_in.*;
                 var nt: InstrList = .empty;
                 try rewriteDeferExits(arena, i.then_body.items, depth + 1, result_arity, target_stmt, &nt);
                 i.then_body = nt;
@@ -9561,7 +9955,7 @@ fn rewriteDeferExits(
                     try rewriteDeferExits(arena, i.else_body.items, depth + 1, result_arity, target_stmt, &ne);
                     i.else_body = ne;
                 }
-                out.append(arena, .{ .if_ = i }) catch return error.OutOfMemory;
+                out.append(arena, .{ .if_ = try create(arena, i) }) catch return error.OutOfMemory;
             },
             .br => |l| {
                 if (l == depth) {
@@ -9678,10 +10072,10 @@ fn mergeSharedExitDefer(
     var new_outer: InstrList = .empty;
     new_outer.ensureTotalCapacity(arena, 1 + chosen.slice.len) catch return error.OutOfMemory;
     new_outer.append(arena, .{
-        .block = .{
+        .block = try create(arena, BlockInstr{
             .block_type = exit_blk.block_type,
             .body = inner_body,
-        },
+        }),
     }) catch return error.OutOfMemory;
     new_outer.appendSlice(arena, chosen.slice) catch return error.OutOfMemory;
     exit_blk.body = new_outer;
@@ -9767,21 +10161,21 @@ fn rewriteConstExits(
     for (slice, 0..) |inst, idx| {
         switch (inst) {
             .block => |b_in| {
-                var b = b_in;
+                var b = b_in.*;
                 var nb: InstrList = .empty;
                 try rewriteConstExits(arena, b.body.items, depth + 1, result_arity, selected, &nb);
                 b.body = nb;
-                out.append(arena, .{ .block = b }) catch return error.OutOfMemory;
+                out.append(arena, .{ .block = try create(arena, b) }) catch return error.OutOfMemory;
             },
             .loop => |l_in| {
-                var l = l_in;
+                var l = l_in.*;
                 var nb: InstrList = .empty;
                 try rewriteConstExits(arena, l.body.items, depth + 1, result_arity, selected, &nb);
                 l.body = nb;
-                out.append(arena, .{ .loop = l }) catch return error.OutOfMemory;
+                out.append(arena, .{ .loop = try create(arena, l) }) catch return error.OutOfMemory;
             },
             .if_ => |i_in| {
-                var i = i_in;
+                var i = i_in.*;
                 var nt: InstrList = .empty;
                 try rewriteConstExits(arena, i.then_body.items, depth + 1, result_arity, selected, &nt);
                 i.then_body = nt;
@@ -9790,7 +10184,7 @@ fn rewriteConstExits(
                     try rewriteConstExits(arena, i.else_body.items, depth + 1, result_arity, selected, &ne);
                     i.else_body = ne;
                 }
-                out.append(arena, .{ .if_ = i }) catch return error.OutOfMemory;
+                out.append(arena, .{ .if_ = try create(arena, i) }) catch return error.OutOfMemory;
             },
             .br => |l| {
                 if (l == depth) {
@@ -9898,10 +10292,10 @@ fn mergeSharedConstantExits(
         var wrapped: InstrList = .empty;
         wrapped.ensureTotalCapacity(arena, 2 + sel.tuple.len) catch return error.OutOfMemory;
         wrapped.append(arena, .{
-            .block = .{
+            .block = try create(arena, BlockInstr{
                 .block_type = empty_bt,
                 .body = cur_body,
-            },
+            }),
         }) catch return error.OutOfMemory;
         wrapped.appendSlice(arena, sel.tuple) catch return error.OutOfMemory;
         if (si + 1 < selected.len) {
@@ -9946,21 +10340,21 @@ fn rewriteDirectReturns(
                 }
             },
             .block => |b_in| {
-                var b = b_in;
+                var b = b_in.*;
                 var nb: InstrList = .empty;
                 try rewriteDirectReturns(arena, b.body.items, depth + 1, &nb);
                 b.body = nb;
-                out.append(arena, .{ .block = b }) catch return error.OutOfMemory;
+                out.append(arena, .{ .block = try create(arena, b) }) catch return error.OutOfMemory;
             },
             .loop => |l_in| {
-                var l = l_in;
+                var l = l_in.*;
                 var nb: InstrList = .empty;
                 try rewriteDirectReturns(arena, l.body.items, depth + 1, &nb);
                 l.body = nb;
-                out.append(arena, .{ .loop = l }) catch return error.OutOfMemory;
+                out.append(arena, .{ .loop = try create(arena, l) }) catch return error.OutOfMemory;
             },
             .if_ => |i_in| {
-                var i = i_in;
+                var i = i_in.*;
                 var nt: InstrList = .empty;
                 try rewriteDirectReturns(arena, i.then_body.items, depth + 1, &nt);
                 i.then_body = nt;
@@ -9969,7 +10363,7 @@ fn rewriteDirectReturns(
                     try rewriteDirectReturns(arena, i.else_body.items, depth + 1, &ne);
                     i.else_body = ne;
                 }
-                out.append(arena, .{ .if_ = i }) catch return error.OutOfMemory;
+                out.append(arena, .{ .if_ = try create(arena, i) }) catch return error.OutOfMemory;
             },
             else => out.append(arena, inst) catch return error.OutOfMemory,
         }
@@ -9999,17 +10393,16 @@ fn outlineAndMergeSharedExits(
     func: *const Mod.Func,
     root_list: *InstrList,
     is_64: bool,
-    may_add_types: bool,
-) PassError!bool {
-    var changed = try outlineSharedShadowStackEpilogue(arena, module, func, root_list, is_64, may_add_types);
+) Error!bool {
+    var changed = try outlineSharedShadowStackEpilogue(arena, module, func, root_list, is_64);
 
     if (isOutlinedShadowStackEpilogue(root_list.items, is_64)) {
-        var cur_blk: *BlockInstr = &root_list.items[6].block;
+        var cur_blk = root_list.items[6].block;
         // Hoist up to 2 consecutive shared `defer` statements into inner `@defer` blocks.
         for (0..2) |_| {
             if (try mergeSharedExitDefer(arena, module, cur_blk)) {
                 changed = true;
-                cur_blk = &cur_blk.body.items[0].block;
+                cur_blk = cur_blk.body.items[0].block;
             } else {
                 break;
             }
@@ -10029,7 +10422,7 @@ fn outlineAndMergeSharedExits(
         countDirectReturns(items) >= 4)
     {
         const sig = getFuncSignature(module, func) orelse return changed;
-        const bt = (try findOrAddEmptyParamBlockType(module, sig.results, may_add_types)) orelse return changed;
+        const bt = (try findOrAddEmptyParamBlockType(module, sig.results)) orelse return changed;
         var rewritten: InstrList = .empty;
         try rewriteDirectReturns(arena, items, 0, &rewritten);
         var cand_blk: BlockInstr = .{ .block_type = bt, .body = rewritten };
@@ -10038,7 +10431,7 @@ fn outlineAndMergeSharedExits(
         for (0..2) |_| {
             if (try mergeSharedExitDefer(arena, module, cur_blk)) {
                 merged = true;
-                cur_blk = &cur_blk.body.items[0].block;
+                cur_blk = cur_blk.body.items[0].block;
             } else {
                 break;
             }
@@ -10048,7 +10441,7 @@ fn outlineAndMergeSharedExits(
         }
         if (merged) {
             var new_root: InstrList = .empty;
-            new_root.append(arena, .{ .block = cand_blk }) catch return error.OutOfMemory;
+            new_root.append(arena, .{ .block = try create(arena, cand_blk) }) catch return error.OutOfMemory;
             root_list.* = new_root;
             changed = true;
         }
@@ -10585,13 +10978,13 @@ fn foldConstants(arena: std.mem.Allocator, list: *InstrList, optimize_mode: Opti
 
     for (list.items) |*inst| {
         switch (inst.*) {
-            .block => |*b| {
+            .block => |b| {
                 if (try foldConstants(arena, &b.body, optimize_mode)) changed = true;
             },
-            .loop => |*l| {
+            .loop => |l| {
                 if (try foldConstants(arena, &l.body, optimize_mode)) changed = true;
             },
-            .if_ => |*i| {
+            .if_ => |i| {
                 if (try foldConstants(arena, &i.then_body, optimize_mode)) changed = true;
                 if (i.has_else and try foldConstants(arena, &i.else_body, optimize_mode)) changed = true;
             },
@@ -11371,9 +11764,9 @@ fn decrementOuterLabels(instrs: []Instr, min_depth: u32) void {
                     if (l.* > min_depth) l.* -= 1;
                 }
             },
-            .block => |*b| decrementOuterLabels(b.body.items, min_depth + 1),
-            .loop => |*l| decrementOuterLabels(l.body.items, min_depth + 1),
-            .if_ => |*i| {
+            .block => |b| decrementOuterLabels(b.body.items, min_depth + 1),
+            .loop => |l| decrementOuterLabels(l.body.items, min_depth + 1),
+            .if_ => |i| {
                 decrementOuterLabels(i.then_body.items, min_depth + 1);
                 if (i.has_else) decrementOuterLabels(i.else_body.items, min_depth + 1);
             },
@@ -11601,7 +11994,7 @@ const WasmTryGuardInfo = struct {
     handler_writes_err: bool,
 };
 
-fn matchWasmTryGuard(b: BlockInstr) ?WasmTryGuardInfo {
+fn matchWasmTryGuard(b: *const BlockInstr) ?WasmTryGuardInfo {
     if (!b.block_type.isEmpty()) return null;
     const items = b.body.items;
     if (items.len < 4) return null;
@@ -11749,22 +12142,22 @@ fn rewriteWasmTryBlockExits(
     for (items, 0..) |inst, idx| {
         switch (inst) {
             .block => |b_in| {
-                var b = b_in;
+                var b = b_in.*;
                 try rewriteWasmTryBlockExits(arena, &b.body, depth + 1, val_blk, err_local, handler, substitute_err);
-                out.append(arena, .{ .block = b }) catch return error.OutOfMemory;
+                out.append(arena, .{ .block = try create(arena, b) }) catch return error.OutOfMemory;
             },
             .loop => |l_in| {
-                var l = l_in;
+                var l = l_in.*;
                 try rewriteWasmTryBlockExits(arena, &l.body, depth + 1, val_blk, err_local, handler, substitute_err);
-                out.append(arena, .{ .loop = l }) catch return error.OutOfMemory;
+                out.append(arena, .{ .loop = try create(arena, l) }) catch return error.OutOfMemory;
             },
             .if_ => |i_in| {
-                var i = i_in;
+                var i = i_in.*;
                 try rewriteWasmTryBlockExits(arena, &i.then_body, depth + 1, val_blk, err_local, handler, substitute_err);
                 if (i.has_else) {
                     try rewriteWasmTryBlockExits(arena, &i.else_body, depth + 1, val_blk, err_local, handler, substitute_err);
                 }
-                out.append(arena, .{ .if_ = i }) catch return error.OutOfMemory;
+                out.append(arena, .{ .if_ = try create(arena, i) }) catch return error.OutOfMemory;
             },
             .br => |l| {
                 if (l == depth) {
@@ -11815,13 +12208,13 @@ fn simplifyControlFlow(arena: std.mem.Allocator, module: *const Mod.Module, list
 
     for (list.items) |*inst| {
         switch (inst.*) {
-            .block => |*b| {
+            .block => |b| {
                 if (try simplifyControlFlow(arena, module, &b.body)) changed = true;
             },
-            .loop => |*l| {
+            .loop => |l| {
                 if (try simplifyControlFlow(arena, module, &l.body)) changed = true;
             },
-            .if_ => |*i| {
+            .if_ => |i| {
                 if (try simplifyControlFlow(arena, module, &i.then_body)) changed = true;
                 if (i.has_else and try simplifyControlFlow(arena, module, &i.else_body)) changed = true;
             },
@@ -11863,22 +12256,22 @@ fn simplifyControlFlow(arena: std.mem.Allocator, module: *const Mod.Module, list
                         out.appendSlice(arena, chosen_body.items) catch return error.OutOfMemory;
                     } else {
                         out.append(arena, .{
-                            .block = .{
+                            .block = try create(arena, BlockInstr{
                                 .block_type = if_inst.block_type,
                                 .body = chosen_body,
-                            },
+                            }),
                         }) catch return error.OutOfMemory;
                     }
                     continue;
                 }
             },
             .block => |b_inst_in| {
-                var b_inst = b_inst_in;
+                var b_inst = b_inst_in.*;
 
                 // Chained inline `try` jump-threading: thread a guard block
                 // (`local.get $err; i32.eqz; br_if 0; <handler>`) directly into an immediately
                 // preceding void block (Variant A) or `block (result i32); local.set $err` (Variant B).
-                if (matchWasmTryGuard(b_inst)) |guard| blk_thread: {
+                if (matchWasmTryGuard(&b_inst)) |guard| blk_thread: {
                     const val_blk: bool = if (out.items.len >= 1 and
                         out.items[out.items.len - 1] == .block and
                         out.items[out.items.len - 1].block.block_type.isEmpty())
@@ -11930,7 +12323,7 @@ fn simplifyControlFlow(arena: std.mem.Allocator, module: *const Mod.Module, list
                     );
                     // Strip trailing `br 0` and immediately inline the threaded block if possible
                     // so enclosing `try` blocks in the same pass see direct constant error exits.
-                    var tb = out.items[target_idx].block;
+                    var tb = out.items[target_idx].block.*;
                     if (tb.body.items.len > 0 and
                         tb.body.items[tb.body.items.len - 1] == .br and
                         tb.body.items[tb.body.items.len - 1].br == 0 and
@@ -11943,7 +12336,7 @@ fn simplifyControlFlow(arena: std.mem.Allocator, module: *const Mod.Module, list
                         decrementOuterLabels(tb.body.items, 0);
                         out.appendSlice(arena, tb.body.items) catch return error.OutOfMemory;
                     } else {
-                        out.items[target_idx].block = tb;
+                        out.items[target_idx].block = try create(arena, tb);
                     }
                     changed = true;
                     continue;
@@ -12026,10 +12419,10 @@ fn simplifyControlFlow(arena: std.mem.Allocator, module: *const Mod.Module, list
                         out.append(arena, items[0]) catch return error.OutOfMemory;
                         out.append(arena, .{ .numeric_op = 0x45 }) catch return error.OutOfMemory;
                         out.append(arena, .{
-                            .if_ = .{
+                            .if_ = try create(arena, IfInstr{
                                 .block_type = b_inst.block_type,
                                 .then_body = then_body,
-                            },
+                            }),
                         }) catch return error.OutOfMemory;
                         changed = true;
                         continue;
@@ -12044,10 +12437,10 @@ fn simplifyControlFlow(arena: std.mem.Allocator, module: *const Mod.Module, list
                         then_body.append(arena, .unreachable_) catch return error.OutOfMemory;
                         out.append(arena, items[0]) catch return error.OutOfMemory;
                         out.append(arena, .{
-                            .if_ = .{
+                            .if_ = try create(arena, IfInstr{
                                 .block_type = b_inst.block_type,
                                 .then_body = then_body,
-                            },
+                            }),
                         }) catch return error.OutOfMemory;
                         changed = true;
                         continue;
@@ -12075,10 +12468,10 @@ fn simplifyControlFlow(arena: std.mem.Allocator, module: *const Mod.Module, list
                                 out.appendSlice(arena, setup_slice) catch return error.OutOfMemory;
                                 out.appendSlice(arena, cond_slice) catch return error.OutOfMemory;
                                 out.append(arena, .{
-                                    .if_ = .{
+                                    .if_ = try create(arena, IfInstr{
                                         .block_type = b_inst.block_type,
                                         .then_body = then_body,
-                                    },
+                                    }),
                                 }) catch return error.OutOfMemory;
                                 changed = true;
                                 continue;
@@ -12086,7 +12479,7 @@ fn simplifyControlFlow(arena: std.mem.Allocator, module: *const Mod.Module, list
                         }
                     }
                 }
-                out.append(arena, .{ .block = b_inst }) catch return error.OutOfMemory;
+                out.append(arena, .{ .block = try create(arena, b_inst) }) catch return error.OutOfMemory;
                 continue;
             },
             else => {},
@@ -12105,7 +12498,7 @@ fn eliminateDeadCode(list: *InstrList) bool {
 
     for (list.items, 0..) |*inst, i| {
         switch (inst.*) {
-            .block => |*b| {
+            .block => |b| {
                 if (eliminateDeadCode(&b.body)) changed = true;
                 // In a void block (`0x40`), an `unreachable` immediately after a loop
                 // whose body ends with an unconditional transfer (e.g. `br 0`) can never
@@ -12122,10 +12515,10 @@ fn eliminateDeadCode(list: *InstrList) bool {
                     }
                 }
             },
-            .loop => |*l| {
+            .loop => |l| {
                 if (eliminateDeadCode(&l.body)) changed = true;
             },
-            .if_ => |*if_inst| {
+            .if_ => |if_inst| {
                 if (eliminateDeadCode(&if_inst.then_body)) changed = true;
                 if (if_inst.has_else and eliminateDeadCode(&if_inst.else_body)) changed = true;
             },
@@ -12171,15 +12564,11 @@ fn scanExprFuncRefs(
     var pos: usize = 0;
     while (pos < bytes.len) {
         const decoded = instr.decode(bytes, &pos) catch return error.InvalidInput;
-        if (decoded.prefix == 0 and (decoded.code == 0x10 or decoded.code == 0x12 or decoded.code == 0xd2)) {
+        if (usesTable(decoded)) uses_table.* = true;
+        if (refersToFunc(decoded)) {
             const idx = readU32(bytes, &pos) catch return error.InvalidInput;
             try markLiveFunc(num_funcs, live, worklist, allocator, idx);
         } else {
-            if ((decoded.prefix == 0 and (decoded.code == 0x11 or decoded.code == 0x13 or decoded.code == 0x25 or decoded.code == 0x26)) or
-                (decoded.prefix == 0xfc and decoded.code >= 12 and decoded.code <= 17))
-            {
-                uses_table.* = true;
-            }
             instr.skipImmediates(decoded.shape, bytes, &pos) catch return error.InvalidInput;
         }
     }
@@ -12198,7 +12587,7 @@ fn rewriteExprFuncIndices(
     while (pos < bytes.len) {
         const start = pos;
         const decoded = instr.decode(bytes, &pos) catch return error.InvalidInput;
-        if (decoded.prefix == 0 and (decoded.code == 0x10 or decoded.code == 0x12 or decoded.code == 0xd2)) {
+        if (refersToFunc(decoded)) {
             const old_idx = readU32(bytes, &pos) catch return error.InvalidInput;
             if (old_idx >= old_to_new.len) return error.InvalidInput;
             const new_idx = old_to_new[old_idx];
@@ -12882,7 +13271,7 @@ fn markExprExternalRefs(
     var pos: usize = 0;
     while (pos < bytes.len) {
         const decoded = instr.decode(bytes, &pos) catch return error.InvalidInput;
-        if (decoded.prefix == 0 and (decoded.code == 0x10 or decoded.code == 0x12 or decoded.code == 0xd2)) {
+        if (refersToFunc(decoded)) {
             const idx = readU32(bytes, &pos) catch return error.InvalidInput;
             if (idx < num_funcs) is_externally_used[idx] = true;
         } else {
@@ -12925,6 +13314,7 @@ fn hasRedZoneStackPrologue(bytes: []const u8, is_64: bool) bool {
 fn computeLiveFunctions(
     allocator: std.mem.Allocator,
     module: *const Mod.Module,
+    refs: []const ?FuncRefs,
     live: []bool,
 ) Error!bool {
     const num_funcs = module.funcs.items.len;
@@ -12994,7 +13384,10 @@ fn computeLiveFunctions(
         };
         if (fidx < module.num_func_imports or fidx >= num_funcs) continue;
         const func = module.funcs.items[fidx];
-        if (func.code_bytes.len > 0) {
+        if (refs[fidx]) |func_refs| {
+            for (func_refs.list) |ref| try markLiveFunc(num_funcs, live, &worklist, allocator, ref.func);
+            if (func_refs.uses_table) uses_table = true;
+        } else if (func.code_bytes.len > 0) {
             try scanExprFuncRefs(func.code_bytes, num_funcs, live, &worklist, &uses_table, allocator);
         }
     }
@@ -13040,6 +13433,8 @@ fn inlineTrivialFunctions(
     module: *Mod.Module,
     optimize_mode: OptimizeMode,
     prune_unreachable: bool,
+    keeps_code: []const bool,
+    refs: []const ?FuncRefs,
     modified_funcs: []bool,
 ) Error!bool {
     const num_funcs = module.funcs.items.len;
@@ -13049,7 +13444,7 @@ fn inlineTrivialFunctions(
     const live = allocator.alloc(bool, num_funcs) catch return error.OutOfMemory;
     defer allocator.free(live);
     if (prune_unreachable) {
-        _ = try computeLiveFunctions(allocator, module, live);
+        _ = try computeLiveFunctions(allocator, module, refs, live);
     } else {
         @memset(live, true);
     }
@@ -13100,6 +13495,7 @@ fn inlineTrivialFunctions(
     }
     try forEachDefinedFunc(io, module, CallCounter{
         .module = module,
+        .refs = refs,
         .live = live,
         .call_counts = call_counts,
         .is_externally_used = is_externally_used,
@@ -13211,6 +13607,7 @@ fn inlineTrivialFunctions(
         .call_counts = call_counts,
         .trivials = trivials,
         .orig_kinds = orig_kinds,
+        .keeps_code = keeps_code,
         .modified_funcs = modified_funcs,
         .any_inlined = &any_inlined,
     }, Inliner.inlineInto);
@@ -13219,6 +13616,7 @@ fn inlineTrivialFunctions(
 
 const CallCounter = struct {
     module: *const Mod.Module,
+    refs: []const ?FuncRefs,
     live: []const bool,
     call_counts: []u32,
     is_externally_used: []bool,
@@ -13227,6 +13625,17 @@ const CallCounter = struct {
         const num_funcs = c.module.funcs.items.len;
         const bytes = c.module.funcs.items[i].code_bytes;
         if (!c.live[i]) return;
+        if (c.refs[i]) |refs| {
+            for (refs.list) |ref| {
+                if (ref.func >= num_funcs) continue;
+                if (ref.is_call) {
+                    _ = @atomicRmw(u32, &c.call_counts[ref.func], .Add, 1, .monotonic);
+                } else {
+                    @atomicStore(bool, &c.is_externally_used[ref.func], true, .monotonic);
+                }
+            }
+            return;
+        }
         var pos: usize = 0;
         while (pos < bytes.len) {
             const decoded = instr.decode(bytes, &pos) catch return error.InvalidInput;
@@ -13253,6 +13662,7 @@ const Inliner = struct {
     call_counts: []const u32,
     trivials: []const TrivialKind,
     orig_kinds: []const OrigKind,
+    keeps_code: []const bool,
     modified_funcs: []bool,
     any_inlined: *std.atomic.Value(bool),
 
@@ -13263,9 +13673,8 @@ const Inliner = struct {
         const trivials = inliner.trivials;
         const orig_kinds = inliner.orig_kinds;
 
-        if (!inliner.live[i]) return;
+        if (!inliner.live[i] or inliner.keeps_code[i]) return;
         const func = &module.funcs.items[i];
-        if (func.is_import or func.code_bytes.len == 0) return;
 
         if (orig_kinds[i] == .forward) {
             switch (trivials[i]) {
@@ -13571,6 +13980,7 @@ fn removeDeadFunctions(
     allocator: std.mem.Allocator,
     io: ?std.Io,
     module: *Mod.Module,
+    refs: []const ?FuncRefs,
     locals_compacted: []const bool,
 ) Error!void {
     const num_funcs = module.funcs.items.len;
@@ -13586,7 +13996,7 @@ fn removeDeadFunctions(
 
     const live = allocator.alloc(bool, num_funcs) catch return error.OutOfMemory;
     defer allocator.free(live);
-    const elems_seeded = try computeLiveFunctions(allocator, module, live);
+    const elems_seeded = try computeLiveFunctions(allocator, module, refs, live);
 
     if (!elems_seeded) {
         for (module.elem_segments.items) |*seg| {
@@ -13664,16 +14074,20 @@ fn removeDeadFunctions(
     // Rewrite function indices in live defined functions before compacting module.funcs.
     const Renumberer = struct {
         module: *Mod.Module,
+        refs: []const ?FuncRefs,
         live: []const bool,
         old_to_new: []const u32,
 
         fn renumber(r: @This(), i: usize) Error!void {
             const func = &r.module.funcs.items[i];
             if (!r.live[i] or func.code_bytes.len == 0) return;
-            replaceFuncCode(r.module.allocator, func, try rewriteExprFuncIndices(r.module.allocator, func.code_bytes, r.old_to_new));
+            replaceFuncCode(r.module.allocator, func, if (r.refs[i]) |func_refs|
+                try func_refs.renumber(r.module.allocator, func.code_bytes, r.old_to_new)
+            else
+                try rewriteExprFuncIndices(r.module.allocator, func.code_bytes, r.old_to_new));
         }
     };
-    try forEachDefinedFunc(io, module, Renumberer{ .module = module, .live = live, .old_to_new = old_to_new }, Renumberer.renumber);
+    try forEachDefinedFunc(io, module, Renumberer{ .module = module, .refs = refs, .live = live, .old_to_new = old_to_new }, Renumberer.renumber);
 
     for (module.elem_segments.items) |*seg| {
         for (seg.elem_var_indices.items) |*v| {
@@ -18206,19 +18620,21 @@ test "Optimizer: contiguous constant scalar store coalescing and trailing self-o
         defer pr_cache.deinit(allocator);
         var func_arena = std.heap.ArenaAllocator.init(allocator);
         defer func_arena.deinit();
-        _ = try optimizeFuncBody(allocator, func_arena.allocator(), &mod, &mod.funcs.items[0], .fast, false, &has_simd_cache, &ro_cache, &pr_cache);
+        const body0 = try runPasses(allocator, func_arena.allocator(), &mod, &mod.funcs.items[0], .fast, false, &has_simd_cache, &.{ .read_only = &ro_cache, .param_ranges = &pr_cache });
+        defer allocator.free(body0.code_bytes);
         _ = func_arena.reset(.retain_capacity);
         try testing.expectEqual(@as(?bool, false), has_simd_cache);
         // Verify `has_simd_cache` is reused directly without rescanning `mod`:
         has_simd_cache = true;
-        _ = try optimizeFuncBody(allocator, func_arena.allocator(), &mod, &mod.funcs.items[1], .fast, false, &has_simd_cache, &ro_cache, &pr_cache);
+        const body1 = try runPasses(allocator, func_arena.allocator(), &mod, &mod.funcs.items[1], .fast, false, &has_simd_cache, &.{ .read_only = &ro_cache, .param_ranges = &pr_cache });
+        defer allocator.free(body1.code_bytes);
         try testing.expectEqual(@as(?bool, true), has_simd_cache);
         {
             var arena_state = std.heap.ArenaAllocator.init(allocator);
             defer arena_state.deinit();
             var parse_pos: usize = 0;
             var parsed: InstrList = .empty;
-            _ = try parseInstrBlock(arena_state.allocator(), mod.funcs.items[1].code_bytes, &parse_pos, false, &parsed);
+            _ = try parseInstrBlock(arena_state.allocator(), body1.code_bytes, &parse_pos, false, &parsed);
             var cached_v128_stores: usize = 0;
             for (parsed.items) |inst| {
                 if (decodeStoreAccess(inst)) |acc| {
@@ -20679,10 +21095,149 @@ test "Optimizer: several functions at once give the same module as one after the
         const at_once = try optimize(allocator, wasm, .{ .optimize_mode = optimize_mode, .io = testing.io });
         defer allocator.free(at_once);
         try testing.expectEqualSlices(u8, in_order, at_once);
+
+        // With a cache: at first, again, and after a change of one function. It is not read-only any more,
+        // so the two that call it need their copies.
+        var cache: Cache = .{};
+        defer cache.deinit(allocator);
+        for (0..2) |_| {
+            const cached = try optimize(allocator, wasm, .{ .optimize_mode = optimize_mode, .io = testing.io, .cache = &cache });
+            defer allocator.free(cached);
+            try testing.expectEqualSlices(u8, in_order, cached);
+        }
+        const entries_len = cache.entries.count();
+        const changed_func = &mod.funcs.items[2];
+        const code_before = changed_func.code_bytes;
+        changed_func.code_bytes = try std.mem.concat(arena, u8, &.{ &.{ 0x20, 0x00, 0x41, 0x07, 0x36, 0x02, 0x04 }, code_before });
+        defer changed_func.code_bytes = code_before;
+        const changed_wasm = try writer.writeModule(allocator, &mod);
+        defer allocator.free(changed_wasm);
+        const expected = try optimize(allocator, changed_wasm, .{ .optimize_mode = optimize_mode });
+        defer allocator.free(expected);
+        const actual = try optimize(allocator, changed_wasm, .{ .optimize_mode = optimize_mode, .cache = &cache });
+        defer allocator.free(actual);
+        try testing.expectEqualSlices(u8, expected, actual);
+        try testing.expectEqual(2, std.mem.count(u8, actual, &.{ 0xfc, 0x0a, 0x00, 0x00 }));
+        try testing.expect(cache.entries.count() <= entries_len + 4);
         // Neither of the two copies is left.
         try testing.expect(std.mem.indexOf(u8, in_order, &.{ 0xfc, 0x0a, 0x00, 0x00 }) == null);
         var optimized = try reader.readModule(allocator, in_order);
         defer optimized.deinit();
         try testing.expectEqual(group_count * 3, optimized.funcs.items.len);
+    }
+}
+
+test "Optimizer: functions that keep their code" {
+    const allocator = testing.allocator;
+    var mod = Mod.Module.init(allocator);
+    defer mod.deinit();
+    try mod.memories.append(allocator, .{ .type = .{ .limits = .{ .initial = 1 } } });
+    try mod.module_types.append(allocator, .{ .func_type = .{
+        .params = try allocator.dupe(types.ValType, &.{.i32}),
+        .results = try allocator.dupe(types.ValType, &.{.i32}),
+    } });
+    try mod.type_meta.append(allocator, .{});
+
+    const unused = [_]u8{ 0x41, 0x00, 0x0b };
+    const seven = [_]u8{ 0x41, 0x07, 0x0b };
+    // `seven(p) + seven(p) + 1 + 2`
+    const sum = [_]u8{ 0x20, 0x00, 0x10, 0x01, 0x20, 0x00, 0x10, 0x01, 0x6a, 0x41, 0x01, 0x6a, 0x41, 0x02, 0x6a, 0x0b };
+    // `ref.func 6; drop; call 1`, with long numbers
+    const reference = [_]u8{ 0xd2, 0x86, 0x80, 0x00, 0x1a, 0x20, 0x80, 0x00, 0x10, 0x81, 0x80, 0x00, 0x0b };
+    const load = [_]u8{ 0x20, 0x00, 0x28, 0x02, 0x84, 0x80, 0x00, 0x0b };
+    const codes = [_][]const u8{ &unused, &seven, &sum, &sum, &reference, &sum, &load, &load };
+    const keeps_code = [_]bool{ true, true, true, false, true, true, true, false };
+    const exported = [_]bool{ false, false, true, true, true, true, false, true };
+    for (codes, exported, 0..) |code, is_exported, i| {
+        try mod.funcs.append(allocator, .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = code });
+        if (is_exported) try mod.exports.append(allocator, .{ .name = &.{'a' + @as(u8, @intCast(i))}, .kind = .func, .var_ = .{ .index = @intCast(i) } });
+    }
+    try mod.funcs.items[5].local_types.appendNTimes(allocator, .i32, max_function_locals + 1);
+    // Without this, `ref.func 6` is not valid.
+    try mod.elem_segments.append(allocator, .{ .kind = .declared });
+    try mod.elem_segments.items[0].elem_var_indices.append(allocator, .{ .index = 6 });
+    const wasm = try writer.writeModule(allocator, &mod);
+    defer allocator.free(wasm);
+
+    const optimized = try optimize(allocator, wasm, .{ .optimize_mode = .small, .keeps_code = &keeps_code, .short_numbers = true });
+    defer allocator.free(optimized);
+    var optimized_mod = try reader.readModule(allocator, optimized);
+    defer optimized_mod.deinit();
+    const expected = [_][]const u8{
+        // `unused` is not there any more, so all indexes are smaller.
+        &seven,
+        &.{ 0x20, 0x00, 0x10, 0x00, 0x20, 0x00, 0x10, 0x00, 0x6a, 0x41, 0x01, 0x6a, 0x41, 0x02, 0x6a, 0x0b },
+        // `seven` is inlined into this one, although it keeps its code.
+        &.{ 0x41, 0x11, 0x0b },
+        &.{ 0xd2, 0x05, 0x1a, 0x20, 0x80, 0x00, 0x10, 0x00, 0x0b },
+        &.{ 0x20, 0x00, 0x10, 0x00, 0x20, 0x00, 0x10, 0x00, 0x6a, 0x41, 0x01, 0x6a, 0x41, 0x02, 0x6a, 0x0b },
+        &load,
+        &.{ 0x20, 0x00, 0x28, 0x02, 0x04, 0x0b },
+    };
+    try testing.expectEqual(expected.len, optimized_mod.funcs.items.len);
+    for (expected, optimized_mod.funcs.items) |code, func| try testing.expectEqualSlices(u8, code, func.code_bytes);
+    // No engine accepts that function as it was.
+    try testing.expectEqual(0, optimized_mod.funcs.items[4].local_types.items.len);
+    try testing.expectEqual(1, optimized_mod.elem_segments.items.len);
+    try testing.expectEqual(5, optimized_mod.elem_segments.items[0].elem_var_indices.items[0].index);
+}
+
+test "Optimizer: functions that are optimized at once need different new block types" {
+    const allocator = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var mod = Mod.Module.init(allocator);
+    defer mod.deinit();
+    try mod.memories.append(allocator, .{ .type = .{ .limits = .{ .initial = 1 } } });
+    try mod.globals.append(allocator, .{
+        .type = .{ .val_type = .i32, .mutability = .mutable },
+        .init_expr_bytes = &.{ 0x41, 0x80, 0x80, 0x04 },
+    });
+    const results = [_][]const types.ValType{ &.{ .i32, .i32 }, &.{ .i32, .i64 }, &.{ .i32, .i32 }, &.{ .i64, .i32 } };
+    // The new types get the numbers 62, 63 and 64, and only the last one needs two bytes in a block.
+    for (0..62) |i| {
+        try mod.module_types.append(allocator, .{ .func_type = .{
+            .params = try allocator.dupe(types.ValType, if (i < results.len) &.{.i32} else &.{ .i64, .i64 }),
+            .results = try allocator.dupe(types.ValType, if (i < results.len) results[i] else &.{}),
+        } });
+        try mod.type_meta.append(allocator, .{});
+    }
+    for (results, 0..) |result_types, i| {
+        // Puts the parameter on the stack, and returns constants for 0 to 4 and for the rest.
+        var code: std.ArrayListUnmanaged(u8) = .empty;
+        try code.appendSlice(arena, &.{
+            0x23, 0x00, 0x22, 0x01, 0x41, 0xc0, 0x00, 0x6b, 0x22, 0x02, 0x24, 0x00, // sp_save = 1, fp = 2
+            0x20, 0x02, 0x20, 0x00, 0x36, 0x02, 0x08, 0x20, 0x02, 0x10, @intCast(i), // calls itself with fp
+        });
+        for (result_types) |_| try code.append(arena, 0x1a);
+        for (0..6) |k| {
+            if (k < 5) try code.appendSlice(arena, &.{ 0x20, 0x00, 0x41, @intCast(k), 0x46, 0x04, 0x40 });
+            for (result_types) |t| try code.appendSlice(arena, &.{ if (t == .i32) 0x41 else 0x42, @intCast(k + 10) });
+            try code.appendSlice(arena, &.{ 0x20, 0x01, 0x24, 0x00, 0x0f, 0x0b });
+        }
+        var func: Mod.Func = .{ .decl = .{ .type_var = .{ .index = @intCast(i) } }, .code_bytes = code.items };
+        try func.local_types.appendNTimes(allocator, .i32, 2);
+        try mod.funcs.append(allocator, func);
+        try mod.exports.append(allocator, .{ .name = &.{'a' + @as(u8, @intCast(i))}, .kind = .func, .var_ = .{ .index = @intCast(i) } });
+    }
+    const wasm = try writer.writeModule(allocator, &mod);
+    defer allocator.free(wasm);
+
+    const in_order = try optimize(allocator, wasm, .{ .optimize_mode = .small });
+    defer allocator.free(in_order);
+    var optimized = try reader.readModule(allocator, in_order);
+    defer optimized.deinit();
+    try testing.expectEqual(65, optimized.module_types.items.len);
+    try testing.expect(std.mem.indexOf(u8, optimized.funcs.items[3].code_bytes, &.{ 0x02, 0xc0, 0x00 }) != null);
+
+    // The first time, each function takes 62 for its new type.
+    var cache: Cache = .{};
+    defer cache.deinit(allocator);
+    for (0..2) |_| {
+        const at_once = try optimize(allocator, wasm, .{ .optimize_mode = .small, .cache = &cache });
+        defer allocator.free(at_once);
+        try testing.expectEqualSlices(u8, in_order, at_once);
     }
 }

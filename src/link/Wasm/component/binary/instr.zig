@@ -182,8 +182,22 @@ pub fn decodeOpcode(bytes: []const u8, pos: *usize) Error!Opcode {
     return .{ .prefix = prefix, .code = code };
 }
 
+/// `immediateShape` for the opcodes that have no prefix, because these are almost all.
+const shapes = blk: {
+    var table: [256]?Imm = undefined;
+    for (&table, 0..) |*shape, code| shape.* = immediateShape(0, code);
+    break :blk table;
+};
+
 /// Read the opcode at `pos`, advancing past it and its prefix.
 pub fn decode(bytes: []const u8, pos: *usize) Error!Decoded {
+    if (pos.* < bytes.len) {
+        const byte = bytes[pos.*];
+        if (shapes[byte]) |shape| {
+            pos.* += 1;
+            return .{ .prefix = 0, .code = byte, .shape = shape };
+        }
+    }
     const opcode = try decodeOpcode(bytes, pos);
     return .{
         .prefix = opcode.prefix,
@@ -193,18 +207,33 @@ pub fn decode(bytes: []const u8, pos: *usize) Error!Decoded {
 }
 
 fn readU32At(bytes: []const u8, pos: *usize) Error!u32 {
+    // Most numbers have only one byte.
+    if (pos.* < bytes.len and bytes[pos.*] < 0x80) {
+        defer pos.* += 1;
+        return bytes[pos.*];
+    }
     const r = leb128.readU32Leb128(bytes[pos.*..]) catch return error.TruncatedBody;
     pos.* += r.bytes_read;
     return r.value;
 }
 
 fn readU64At(bytes: []const u8, pos: *usize) Error!u64 {
+    // Most numbers have only one byte.
+    if (pos.* < bytes.len and bytes[pos.*] < 0x80) {
+        defer pos.* += 1;
+        return bytes[pos.*];
+    }
     const r = leb128.readU64Leb128(bytes[pos.*..]) catch return error.TruncatedBody;
     pos.* += r.bytes_read;
     return r.value;
 }
 
 fn readS64At(bytes: []const u8, pos: *usize) Error!i64 {
+    // Most numbers have only one byte.
+    if (pos.* < bytes.len and bytes[pos.*] < 0x80) {
+        defer pos.* += 1;
+        return @as(i7, @bitCast(@as(u7, @truncate(bytes[pos.*]))));
+    }
     const r = leb128.readS64Leb128(bytes[pos.*..]) catch return error.TruncatedBody;
     pos.* += r.bytes_read;
     return r.value;
@@ -544,4 +573,3 @@ test "WasmFX continuation instructions and resume handler clauses round-trip" {
     const bad_dec = try decode(&bad_handler, &bad_pos);
     try std.testing.expectError(error.UnsupportedOpcode, skipImmediates(bad_dec.shape, &bad_handler, &bad_pos));
 }
-
