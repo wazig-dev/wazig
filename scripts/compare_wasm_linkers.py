@@ -583,8 +583,7 @@ def check_run(compiler, links, reps, report):
 
 
 def check_dwarf(compiler, objects, modes, symbolizer, report):
-    def places(file, addresses):
-        # `llvm-symbolizer` takes offsets in the file.
+    def symbols(file, addresses):
         process = subprocess.run(
             [symbolizer, f"--obj={file}", "--output-style=JSON"],
             input="".join(f"{address:#x}\n" for address in addresses), capture_output=True, text=True, check=False,
@@ -592,8 +591,20 @@ def check_dwarf(compiler, objects, modes, symbolizer, report):
         results = [json.loads(line) for line in process.stdout.splitlines() if line.startswith("{")]
         if process.returncode or len(results) != len(addresses):
             raise Failure(f"{symbolizer} failed for {file}:\n{process.stderr[:2000]}")
+        return [result.get("Symbol", []) for result in results]
+
+    def places(file, offsets):
+        # Some versions of `llvm-symbolizer` count from the start of the file, and others from the start
+        # of the code. With the right ones, it finds functions that start where some of the places are.
+        code = next(r.pos for section, r in sections(file.read_bytes()) if section == 10)
+
+        def known_starts(results):
+            starts = (int(s[-1].get("StartAddress") or "0", 16) if s else 0 for s in results)
+            return sum(start in (offset, offset - code) for start, offset in zip(starts, offsets))
+
+        answers = (symbols(file, [offset - base for offset in offsets]) for base in (0, code))
         return [
-            [(s["FileName"], s["Line"], s["Column"]) for s in result.get("Symbol", [])] for result in results
+            [(s["FileName"], s["Line"], s["Column"]) for s in result] for result in max(answers, key=known_starts)
         ]
 
     rows = []
@@ -819,7 +830,6 @@ FAILING = {
 # Differences that do not matter: patterns for both results, and the reason.
 ACCEPTED = {
     "--global-base in the stack": ("error", "exit code 0: f=42", "ours puts the stack after the data"),
-    "--build-id=sha1": ("links\n.*", "error", "`--build-id=fast` works"),
     "equal strings": (
         "exit code 0: a long shared string literal a long shared string literal 1",
         "exit code 0: a long shared string literal a long shared string literal 0",

@@ -78,9 +78,9 @@ pub const File = struct {
         for (file.symbols) |symbol| {
             if (!symbol.flags.undefined) len += symbol.name.slice(wasm).len;
         }
-        try wasm.lazy_member_contents.ensureUnusedCapacity(gpa, 1);
+        try wasm.input_contents.ensureUnusedCapacity(gpa, 1);
         const buffer = try gpa.alloc(u8, len);
-        wasm.lazy_member_contents.appendAssumeCapacity(buffer);
+        wasm.input_contents.appendAssumeCapacity(buffer);
         var rest = buffer;
         for (file.symbols) |symbol| {
             if (symbol.flags.undefined) continue;
@@ -535,8 +535,11 @@ fn runChild(lto: *const Lto, wasm: *Wasm, arena: Allocator, request: []const u8)
     if (result.stderr.len > 0) log.warn("LTO:\n{s}", .{result.stderr});
 
     defer output_path.root_dir.handle.deleteFile(io, output_path.sub_path) catch {};
-    const bytes = output_path.root_dir.handle.readFileAlloc(io, output_path.sub_path, arena, .unlimited) catch |err|
+    try wasm.input_contents.ensureUnusedCapacity(gpa, 1);
+    const bytes = output_path.root_dir.handle.readFileAlloc(io, output_path.sub_path, gpa, .unlimited) catch |err|
         return diags.fail("failed to read '{f}': {t}", .{ output_path, err });
+    // Custom sections of the objects point there.
+    wasm.input_contents.appendAssumeCapacity(bytes);
     var objects: std.ArrayList(Wasm.ObjectIndex) = .empty;
     defer objects.deinit(gpa);
     const object_path: Path = .{

@@ -105,13 +105,15 @@ pending_inputs: std.ArrayList(PendingInput) = .empty,
 inputs: std.ArrayList(Input) = .empty,
 /// Members of static libraries, which are linked only if they define a symbol that is needed.
 lazy_members: std.ArrayList(LazyMember) = .empty,
-/// What `lazy_members` points to.
-lazy_member_contents: std.ArrayList([]const u8) = .empty,
+/// What `lazy_members` and `object_custom_segments` point to.
+input_contents: std.ArrayList([]const u8) = .empty,
 
 /// The objects that this update links, in the order in which `wasm-ld` would do it.
 linked_objects: std.ArrayList(ObjectIndex) = .empty,
 /// The inputs that are LLVM bitcode.
 lto: Lto = .{},
+/// The first linked object that has each COMDAT group.
+comdat_objects: std.AutoHashMapUnmanaged(String, ObjectIndex) = .empty,
 /// The first member that defines a symbol, as an index into `lazy_members`. Has the members that
 /// were not linked when it was their turn.
 lazy_symbols: std.StringHashMapUnmanaged(u32) = .empty,
@@ -178,8 +180,11 @@ object_data_segments: std.ArrayList(ObjectDataSegment) = .empty,
 /// constants.
 object_datas: std.ArrayList(ObjectData) = .empty,
 object_data_imports: std.array_hash_map.Auto(String, ObjectDataImport) = .empty,
-/// Non-synthetic section that can essentially be mem-cpy'd into place after performing relocations.
+/// Custom sections that the output has if the object is linked. See `CustomSections`.
 object_custom_segments: std.array_hash_map.Auto(ObjectSectionIndex, CustomSegment) = .empty,
+
+/// What the `producers` sections of all objects say about the tools that made them.
+object_producers: std.ArrayList(Producer) = .empty,
 
 /// All comdat information for all objects.
 object_comdats: std.ArrayList(Comdat) = .empty,
@@ -596,6 +601,21 @@ pub fn isNullFunctionNav(wasm: *const Wasm, nav_index: InternPool.Nav.Index) boo
     return wasm.isUndefinedWeakFunction(wasm.imports.get(ext.owner_nav) orelse return false);
 }
 
+/// Whether `Flush` runs the optimizer. That is for the code of our own backend: LLVM has optimized
+/// its code already, and inlining more of it only makes the output larger. A compiler without LLVM
+/// uses our own backend for the C library and compiler-rt too.
+pub fn hasOptimizer(wasm: *const Wasm) bool {
+    const comp = wasm.base.comp;
+    return !wasm.base.isRelocatable() and
+        (!build_options.have_llvm or (comp.zcu != null and !comp.config.use_llvm));
+}
+
+/// Whether the output has the debug information of the objects. The optimizer moves code, and has no
+/// table of the moves. Our own backend writes no debug information.
+pub fn keepsDebugInfo(wasm: *const Wasm) bool {
+    return wasm.base.comp.config.debug_format != .strip and !wasm.hasOptimizer();
+}
+
 /// Returns true when `wasip3` cooperative threads require non-shared-memory
 /// TLS (`__tls_base`/`__wasm_init_tls` with a passive TLS data segment).
 pub fn hasCooperativeTls(wasm: *const Wasm) bool {
@@ -741,15 +761,22 @@ pub const OutputFunctionIndex = enum(u32) {
     }
 
     pub fn fromSymbolName(wasm: *const Wasm, name: String) OutputFunctionIndex {
+        return fromSymbolNameOptional(wasm, name) orelse {
+            if (std.debug.runtime_safety) {
+                std.debug.panic("function index for symbol not found: {s}", .{name.slice(wasm)});
+            } else unreachable;
+        };
+    }
+
+    /// Returns null if the output does not have the function.
+    pub fn fromSymbolNameOptional(wasm: *const Wasm, name: String) ?OutputFunctionIndex {
         if (wasm.flush_buffer.function_imports.getIndex(name)) |i| return @fromBackingInt(@intCast(i));
         if (wasm.flush_buffer.intrinsic_function_imports.getIndex(name)) |i| return @fromBackingInt(@intCast(
             wasm.flush_buffer.function_imports.entries.len + i,
         ));
         if (FunctionIndex.fromSymbolName(wasm, name)) |i| return fromFunctionIndex(wasm, i);
-        if (wasm.flush_buffer.merged_function_imports.get(name)) |other_name| return fromSymbolName(wasm, other_name);
-        if (std.debug.runtime_safety) {
-            std.debug.panic("function index for symbol not found: {s}", .{name.slice(wasm)});
-        } else unreachable;
+        const other_name = wasm.flush_buffer.merged_function_imports.get(name) orelse return null;
+        return fromSymbolNameOptional(wasm, other_name);
     }
 };
 
@@ -850,20 +877,26 @@ pub const GlobalIndex = enum(u32) {
     }
 
     pub fn fromSymbolName(wasm: *const Wasm, name: String) GlobalIndex {
+        return fromSymbolNameOptional(wasm, name).?;
+    }
+
+    /// Returns null if the output does not have the global.
+    pub fn fromSymbolNameOptional(wasm: *const Wasm, name: String) ?GlobalIndex {
         if (wasm.flush_buffer.global_imports.getIndex(name)) |i| return @fromBackingInt(@intCast(i));
-        if (name == wasm.preloaded_strings.__heap_base) return fromResolution(wasm, .__heap_base).?;
-        if (name == wasm.preloaded_strings.__heap_end) return fromResolution(wasm, .__heap_end).?;
-        if (name == wasm.preloaded_strings.__memory_base) return fromResolution(wasm, .__memory_base).?;
-        if (name == wasm.preloaded_strings.__stack_pointer) return fromResolution(wasm, .__stack_pointer).?;
-        if (name == wasm.preloaded_strings.__table_base) return fromResolution(wasm, .__table_base).?;
-        if (name == wasm.preloaded_strings.__tls_align) return fromResolution(wasm, .__tls_align).?;
-        if (name == wasm.preloaded_strings.__tls_base) return fromResolution(wasm, .__tls_base).?;
-        if (name == wasm.preloaded_strings.__tls_size) return fromResolution(wasm, .__tls_size).?;
+        if (name == wasm.preloaded_strings.__heap_base) return fromResolution(wasm, .__heap_base);
+        if (name == wasm.preloaded_strings.__heap_end) return fromResolution(wasm, .__heap_end);
+        if (name == wasm.preloaded_strings.__memory_base) return fromResolution(wasm, .__memory_base);
+        if (name == wasm.preloaded_strings.__stack_pointer) return fromResolution(wasm, .__stack_pointer);
+        if (name == wasm.preloaded_strings.__table_base) return fromResolution(wasm, .__table_base);
+        if (name == wasm.preloaded_strings.__tls_align) return fromResolution(wasm, .__tls_align);
+        if (name == wasm.preloaded_strings.__tls_base) return fromResolution(wasm, .__tls_base);
+        if (name == wasm.preloaded_strings.__tls_size) return fromResolution(wasm, .__tls_size);
         if (wasm.asm_globals.getIndex(name)) |i| {
-            return fromResolution(wasm, .pack(wasm, .{ .asm_global = @fromBackingInt(@intCast(i)) })).?;
+            return fromResolution(wasm, .pack(wasm, .{ .asm_global = @fromBackingInt(@intCast(i)) }));
         }
-        const import = wasm.object_global_imports.getPtr(name).?;
-        return fromResolution(wasm, import.resolution).?;
+        const import = wasm.object_global_imports.getPtr(name) orelse return null;
+        if (import.resolution == .unresolved) return null;
+        return fromResolution(wasm, import.resolution);
     }
 };
 
@@ -3197,12 +3230,40 @@ pub const UavIndex = enum(u32) {
     _,
 };
 
-pub const CustomSegment = extern struct {
-    payload: Payload,
-    flags: SymbolFlags,
-    section_name: String,
+pub const CustomSegment = struct {
+    name: String,
+    object_index: ObjectIndex,
+    /// Points into `input_contents`.
+    payload: []const u8,
+    /// Points into `input_contents`.
+    relocation_bytes: []const u8 = &.{},
+    relocations_len: u32 = 0,
 
-    pub const Payload = DataPayload;
+    /// The position in the output section of the same name. Populated by `flush`, null if the output
+    /// does not have it.
+    output_offset: ?u32 = null,
+    /// Whether another object has the same section. Populated by `flush`.
+    is_duplicate: bool = false,
+    /// The part of `CustomSections.moved_strings` that is for this section. Populated by `flush`.
+    moved_strings_start: u32 = 0,
+    moved_strings_len: u32 = 0,
+
+    pub fn relocations(cs: *const CustomSegment) Object.RelocationIterator {
+        return .{
+            .bytes = cs.relocation_bytes,
+            .remaining = cs.relocations_len,
+            .section_len = @intCast(cs.payload.len),
+        };
+    }
+};
+
+/// See https://github.com/WebAssembly/tool-conventions/blob/main/ProducersSection.md
+pub const Producer = extern struct {
+    /// Such as `language` or `processed-by`.
+    field: String,
+    name: String,
+    /// Can be empty.
+    version: String,
 };
 
 /// An index into string_bytes where a wasm expression is found.
@@ -3791,15 +3852,14 @@ pub const ObjectRelocation = struct {
     /// When `offset` is zero, its position is immediately after the id and size of the section.
     offset: u32,
     pointee: Pointee,
-    /// Populated only for `memory_addr_*`, `function_offset_i32` and `section_offset_i32`.
+    /// Populated only for `memory_addr_*`.
     addend: i64,
 
+    /// Relocations of custom sections are not here. See `CustomSections`.
     pub const Tag = enum(u8) {
         // These use `Pointee.function`.
         function_index_i32,
         function_index_leb,
-        function_offset_i32,
-        function_offset_i64,
         table_index_i32,
         table_index_i64,
         table_index_rel_sleb,
@@ -3809,8 +3869,6 @@ pub const ObjectRelocation = struct {
         // These use `Pointee.symbol_name`.
         function_import_index_i32,
         function_import_index_leb,
-        function_import_offset_i32,
-        function_import_offset_i64,
         table_import_index_i32,
         table_import_index_i64,
         table_import_index_rel_sleb,
@@ -3863,8 +3921,6 @@ pub const ObjectRelocation = struct {
         memory_addr_import_sleb64,
         memory_addr_import_tls_sleb,
         memory_addr_import_tls_sleb64,
-        /// Uses `Pointee.section`.
-        section_offset_i32,
         /// Uses `Pointee.table`.
         table_number_leb,
         /// Uses `Pointee.symbol_name`.
@@ -3877,8 +3933,6 @@ pub const ObjectRelocation = struct {
                 .tag_index_leb => .tag_index_leb,
                 .function_index_i32 => .function_index_i32,
                 .function_index_leb => .function_index_leb,
-                .function_offset_i32 => .function_offset_i32,
-                .function_offset_i64 => .function_offset_i64,
                 .global_index_i32 => .global_index_i32,
                 .global_index_leb => .global_index_leb,
                 .memory_addr_i32 => .memory_addr_i32,
@@ -3892,7 +3946,6 @@ pub const ObjectRelocation = struct {
                 .memory_addr_sleb64 => .memory_addr_sleb64,
                 .memory_addr_tls_sleb => .memory_addr_tls_sleb,
                 .memory_addr_tls_sleb64 => .memory_addr_tls_sleb64,
-                .section_offset_i32 => .section_offset_i32,
                 .table_index_i32 => .table_index_i32,
                 .table_index_i64 => .table_index_i64,
                 .table_index_rel_sleb => .table_index_rel_sleb,
@@ -3901,6 +3954,7 @@ pub const ObjectRelocation = struct {
                 .table_index_sleb64 => .table_index_sleb64,
                 .table_number_leb => .table_number_leb,
                 .type_index_leb => .type_index_leb,
+                .function_offset_i32, .function_offset_i64, .section_offset_i32 => unreachable,
             };
         }
 
@@ -3909,8 +3963,6 @@ pub const ObjectRelocation = struct {
                 .tag_index_leb => .tag_import_index_leb,
                 .function_index_i32 => .function_import_index_i32,
                 .function_index_leb => .function_import_index_leb,
-                .function_offset_i32 => .function_import_offset_i32,
-                .function_offset_i64 => .function_import_offset_i64,
                 .global_index_i32 => .global_import_index_i32,
                 .global_index_leb => .global_import_index_leb,
                 .memory_addr_i32 => .memory_addr_import_i32,
@@ -3924,7 +3976,7 @@ pub const ObjectRelocation = struct {
                 .memory_addr_sleb64 => .memory_addr_import_sleb64,
                 .memory_addr_tls_sleb => .memory_addr_import_tls_sleb,
                 .memory_addr_tls_sleb64 => .memory_addr_import_tls_sleb64,
-                .section_offset_i32 => unreachable,
+                .function_offset_i32, .function_offset_i64, .section_offset_i32 => unreachable,
                 .table_index_i32 => .table_import_index_i32,
                 .table_index_i64 => .table_import_index_i64,
                 .table_index_rel_sleb => .table_import_index_rel_sleb,
@@ -3941,7 +3993,6 @@ pub const ObjectRelocation = struct {
         symbol_name: String,
         data: ObjectData.Index,
         type_index: FunctionType.Index,
-        section: ObjectSectionIndex,
         function: ObjectFunctionIndex,
         global: ObjectGlobalIndex,
         tag: ObjectTagIndex,
@@ -4452,11 +4503,16 @@ fn parsePendingInput(wasm: *Wasm, input: PendingInput) !void {
             const file = try wasm.lto.addFile(wasm, input.path, null, false, 0, input.contents);
             try wasm.inputs.append(gpa, .{ .bitcode = file });
         } else {
+            try wasm.input_contents.ensureUnusedCapacity(gpa, 1);
             const object = try wasm.parseObject(input.path, null, input.contents, true);
+            if (object.ptr(wasm).custom_segments.len != 0) {
+                wasm.input_contents.appendAssumeCapacity(input.contents);
+                owns_contents = false;
+            }
             try wasm.inputs.append(gpa, .{ .object = object });
         },
         .archive => {
-            try wasm.lazy_member_contents.append(gpa, input.contents);
+            try wasm.input_contents.append(gpa, input.contents);
             owns_contents = false;
             try wasm.parseArchive(input);
         },
@@ -4497,7 +4553,7 @@ fn parseArchive(wasm: *Wasm, input: PendingInput) !void {
                 ),
             };
             errdefer gpa.free(contents);
-            try wasm.lazy_member_contents.append(gpa, contents);
+            try wasm.input_contents.append(gpa, contents);
             break :contents contents;
         } else member.contents;
 
@@ -4758,19 +4814,24 @@ fn isComponentEntry(wasm: *const Wasm, name: String) bool {
 /// Adds the symbols of the objects that LLVM compiled from the bitcode.
 pub fn replaceBitcode(wasm: *Wasm, lto_objects: []const ObjectIndex, position: usize) link.Error!void {
     assert(wasm.lto.stage == .replacing);
-    for (lto_objects) |object| {
-        object.ptr(wasm).is_linked = true;
-        try Object.resolve(object, wasm);
-    }
+    for (lto_objects) |object| try wasm.resolveObject(object);
     try wasm.linked_objects.insertSlice(wasm.base.comp.gpa, position, lto_objects);
     if (wasm.lto.precedes_zcu) wasm.zcu_link_index += @intCast(lto_objects.len);
 }
 
 fn linkObject(wasm: *Wasm, object: ObjectIndex) link.Error!void {
-    object.ptr(wasm).is_linked = true;
-    try Object.resolve(object, wasm);
+    try wasm.resolveObject(object);
     // Members that the object needs come before it.
     try wasm.linked_objects.append(wasm.base.comp.gpa, object);
+}
+
+fn resolveObject(wasm: *Wasm, object: ObjectIndex) link.Error!void {
+    object.ptr(wasm).is_linked = true;
+    const comdats = object.ptr(wasm).comdats;
+    for (wasm.object_comdats.items[comdats.off..][0..comdats.len]) |comdat| {
+        _ = try wasm.comdat_objects.getOrPutValue(wasm.base.comp.gpa, comdat.name, object);
+    }
+    try Object.resolve(object, wasm);
 }
 
 fn linkZcu(wasm: *Wasm) link.Error!void {
@@ -5016,6 +5077,7 @@ pub fn deinit(wasm: *Wasm) void {
     wasm.object_data_segments.deinit(gpa);
     wasm.object_datas.deinit(gpa);
     wasm.object_custom_segments.deinit(gpa);
+    wasm.object_producers.deinit(gpa);
     wasm.object_init_funcs.deinit(gpa);
     wasm.object_comdats.deinit(gpa);
     wasm.object_relocations_table.deinit(gpa);
@@ -5031,10 +5093,11 @@ pub fn deinit(wasm: *Wasm) void {
     wasm.inputs.deinit(gpa);
     for (wasm.lazy_members.items) |*member| member.symbols.deinit(gpa);
     wasm.lazy_members.deinit(gpa);
-    for (wasm.lazy_member_contents.items) |contents| gpa.free(contents);
-    wasm.lazy_member_contents.deinit(gpa);
+    for (wasm.input_contents.items) |contents| gpa.free(contents);
+    wasm.input_contents.deinit(gpa);
     wasm.linked_objects.deinit(gpa);
     wasm.lto.deinit(gpa);
+    wasm.comdat_objects.deinit(gpa);
     wasm.lazy_symbols.deinit(gpa);
     wasm.zcu_defined.deinit(gpa);
     wasm.zcu_undefined.deinit(gpa);
@@ -5303,9 +5366,10 @@ const Checkpoint = struct {
         "object_data_segments",
         "object_datas",
         "object_custom_segments",
+        "object_producers",
         "object_comdats",
         "object_comdat_symbols",
-        "lazy_member_contents",
+        "input_contents",
     };
 
     fn init(wasm: *const Wasm) Checkpoint {
@@ -5350,7 +5414,7 @@ const Checkpoint = struct {
 
         const objects_len = checkpoint.length("objects");
         for (wasm.objects.items[objects_len..]) |*object| object.linking.deinit(gpa);
-        for (wasm.lazy_member_contents.items[checkpoint.length("lazy_member_contents")..]) |contents| gpa.free(contents);
+        for (wasm.input_contents.items[checkpoint.length("input_contents")..]) |contents| gpa.free(contents);
         for (wasm.lazy_members.items) |*member| {
             if (member.object) |object| if (@backingInt(object) >= objects_len) {
                 member.object = null;
@@ -5489,6 +5553,7 @@ fn resetSymbols(wasm: *Wasm) void {
         "object_indirect_function_import_set",
         "object_indirect_function_set",
         "linked_objects",
+        "comdat_objects",
         "lazy_symbols",
         "zcu_defined",
         "zcu_undefined",
@@ -6075,13 +6140,6 @@ fn markRelocations(
     for (relocs.slice.tags(wasm), relocs.slice.pointees(wasm), relocs.slice.offsets(wasm)) |tag, pointee, offset| {
         if (offset >= relocs.end) break;
         const supported = switch (tag) {
-            // These are offsets in the output file, which only debug information needs.
-            .function_offset_i32,
-            .function_offset_i64,
-            .function_import_offset_i32,
-            .function_import_offset_i64,
-            => wasm.base.isRelocatable(),
-            .section_offset_i32 => false,
             .memory_addr_locrel_i32, .memory_addr_import_locrel_i32 => location == .data,
             else => true,
         };
@@ -6089,8 +6147,6 @@ fn markRelocations(
         switch (tag) {
             .function_import_index_leb,
             .function_import_index_i32,
-            .function_import_offset_i32,
-            .function_import_offset_i64,
             => {
                 const name = pointee.symbol_name;
                 const i: FunctionImport.Index = @fromBackingInt(@intCast(wasm.object_function_imports.getIndex(name).?));
@@ -6162,8 +6218,6 @@ fn markRelocations(
 
             .function_index_leb,
             .function_index_i32,
-            .function_offset_i32,
-            .function_offset_i64,
             => try markFunction(wasm, pointee.function, false),
             .table_index_sleb,
             .table_index_i32,
@@ -6197,8 +6251,6 @@ fn markRelocations(
             .tag_index_leb => try markTag(wasm, pointee.tag.chaseWeak(wasm), false),
             .table_number_leb,
             => try markTable(wasm, pointee.table.chaseWeak(wasm)),
-
-            .section_offset_i32 => unreachable,
 
             .memory_addr_leb,
             .memory_addr_sleb,
@@ -7374,6 +7426,7 @@ test "exportSyntheticObjectGlobals and appendGlobalExportUnique export __stack_p
         .import_table = false,
         .export_table = false,
         .growable_table = false,
+        .table_base = null,
         .name = "test.wasm",
         .object_host_name = .none,
         .dump_argv_list = .empty,

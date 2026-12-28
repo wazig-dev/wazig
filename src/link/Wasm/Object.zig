@@ -2,6 +2,8 @@ const Object = @This();
 
 const link = @import("../../link.zig");
 const Wasm = @import("../Wasm.zig");
+const CustomSections = @import("CustomSections.zig");
+const leb128 = @import("component/leb128.zig");
 const Alignment = Wasm.Alignment;
 
 const std = @import("std");
@@ -33,6 +35,10 @@ functions: RelativeSlice,
 data_segments: RelativeSlice,
 /// Points into Wasm object_custom_segments
 custom_segments: RelativeSlice,
+/// The `Wasm.ObjectSectionIndex` of section 0 of the object.
+first_section: u32,
+/// Points into `Wasm.object_producers`
+producers: RelativeSlice,
 /// Points into Wasm object_init_funcs
 init_funcs: RelativeSlice,
 /// Points into Wasm object_comdats
@@ -154,8 +160,43 @@ pub const RelocationType = enum(u8) {
     memory_addr_tls_sleb64 = 25,
     function_index_i32 = 26,
 
+    fn hasAddend(t: RelocationType) bool {
+        return switch (t) {
+            .memory_addr_leb,
+            .memory_addr_sleb,
+            .memory_addr_i32,
+            .memory_addr_rel_sleb,
+            .memory_addr_leb64,
+            .memory_addr_sleb64,
+            .memory_addr_i64,
+            .memory_addr_rel_sleb64,
+            .memory_addr_tls_sleb,
+            .memory_addr_locrel_i32,
+            .memory_addr_tls_sleb64,
+            .function_offset_i32,
+            .function_offset_i64,
+            .section_offset_i32,
+            => true,
+
+            .function_index_leb,
+            .function_index_i32,
+            .table_index_sleb,
+            .table_index_i32,
+            .table_index_sleb64,
+            .table_index_i64,
+            .table_index_rel_sleb,
+            .table_index_rel_sleb64,
+            .type_index_leb,
+            .global_index_leb,
+            .global_index_i32,
+            .tag_index_leb,
+            .table_number_leb,
+            => false,
+        };
+    }
+
     /// The number of bytes that applying the relocation overwrites.
-    fn patchSize(t: RelocationType) u32 {
+    pub fn patchSize(t: RelocationType) u32 {
         return switch (t) {
             .table_index_i32,
             .memory_addr_i32,
@@ -225,6 +266,45 @@ pub const Symbol = struct {
         table: Wasm.ObjectTableIndex,
         table_import: ScratchSpace.TableImportIndex,
     };
+};
+
+/// Reads the entries of a `reloc.*` section without interpreting them. Debug information has many.
+pub const RelocationIterator = struct {
+    bytes: []const u8,
+    remaining: u32,
+    /// The size of the section that the relocations are for.
+    section_len: u32,
+
+    pub const Relocation = struct {
+        type: RelocationType,
+        offset: u32,
+        /// Into the symbol table of the object, or into its types.
+        index: u32,
+        addend: i64,
+    };
+
+    pub fn next(it: *RelocationIterator) ReadError!?Relocation {
+        if (it.remaining == 0) return null;
+        it.remaining -= 1;
+        if (it.bytes.len == 0) return error.MalformedObject;
+        const tag = std.enums.fromInt(RelocationType, it.bytes[0]) orelse return error.MalformedObject;
+        it.bytes = it.bytes[1..];
+        const offset = try it.number(leb128.readU32Leb128);
+        const index = try it.number(leb128.readU32Leb128);
+        const addend = if (tag.hasAddend()) try it.number(leb128.readS64Leb128) else 0;
+        if (offset > it.section_len or tag.patchSize() > it.section_len - offset) return error.MalformedObject;
+        return .{ .type = tag, .offset = offset, .index = index, .addend = addend };
+    }
+
+    /// Faster than `readLeb`.
+    fn number(
+        it: *RelocationIterator,
+        comptime read: anytype,
+    ) ReadError!@FieldType(@typeInfo(@typeInfo(@TypeOf(read)).@"fn".return_type.?).error_union.payload, "value") {
+        const result = read(it.bytes) catch return error.MalformedObject;
+        it.bytes = it.bytes[result.bytes_read..];
+        return result.value;
+    }
 };
 
 /// What the symbol table of an object refers to, with indexes of the object. Kept for `resolve`.
@@ -318,6 +398,7 @@ pub const ScratchSpace = struct {
     }
 };
 
+/// The custom sections of the object keep pointing into `bytes`.
 pub fn parse(
     wasm: *Wasm,
     bytes: []const u8,
@@ -350,6 +431,7 @@ pub fn parse(
     const tags_start: u32 = @intCast(wasm.object_tags.items.len);
     const init_funcs_start: u32 = @intCast(wasm.object_init_funcs.items.len);
     const comdats_start: u32 = @intCast(wasm.object_comdats.items.len);
+    const producers_start: u32 = @intCast(wasm.object_producers.items.len);
     const local_section_index_base = wasm.object_total_sections;
     const object_index: Wasm.ObjectIndex = @fromBackingInt(@intCast(wasm.objects.items.len));
 
@@ -596,19 +678,29 @@ pub fn parse(
                     // "Relocation sections can only target code, data and custom sections."
                     const local_section, pos = try readLeb(u32, bytes, pos);
                     const count, pos = try readCount(bytes, pos, section_end);
+                    if (pos > section_end) return error.MalformedObject;
                     if (local_section >= wasm.object_total_sections - local_section_index_base) return error.MalformedObject;
                     const section: Wasm.ObjectSectionIndex = @fromBackingInt(@intCast(local_section_index_base + local_section));
 
                     log.debug("found {d} relocations for section={d}", .{ count, section });
 
+                    if (section != code_section_index and section != global_section_index and section != data_section_index) {
+                        // A custom section. The relocations are for `CustomSections`, if the output can have it.
+                        if (wasm.object_custom_segments.getPtr(section)) |segment| {
+                            if (segment.relocations_len != 0) return error.MalformedObject;
+                            segment.relocation_bytes = bytes[pos..section_end];
+                            segment.relocations_len = count;
+                        }
+                        pos = section_end;
+                        continue;
+                    }
+
                     var targets: RelocationTargets = if (section == code_section_index)
                         .{ .functions = wasm.object_functions.items[functions_start..] }
                     else if (section == global_section_index)
                         .{ .globals = wasm.object_globals.items[globals_start..] }
-                    else if (section == data_section_index)
-                        .{ .data_segments = wasm.object_data_segments.items[data_segment_start..] }
                     else
-                        .none;
+                        .{ .data_segments = wasm.object_data_segments.items[data_segment_start..] };
 
                     var prev_offset: u32 = 0;
                     try wasm.object_relocations.ensureUnusedCapacity(gpa, count);
@@ -671,39 +763,10 @@ pub fn parse(
                                     else => return error.MalformedObject,
                                 });
                             },
-                            .function_offset_i32, .function_offset_i64 => {
-                                const addend, pos = try readAddend(tag, bytes, pos);
-                                wasm.object_relocations.appendAssumeCapacity(switch (sym.pointee) {
-                                    .function => if (sym.flags.binding == .local) .{
-                                        .tag = .fromType(tag),
-                                        .offset = offset,
-                                        .pointee = .{ .function = sym.pointee.function },
-                                        .addend = addend,
-                                    } else .{
-                                        .tag = .fromTypeImport(tag),
-                                        .offset = offset,
-                                        .pointee = .{ .symbol_name = sym.name.unwrap().? },
-                                        .addend = addend,
-                                    },
-                                    .function_import => .{
-                                        .tag = .fromTypeImport(tag),
-                                        .offset = offset,
-                                        .pointee = .{ .symbol_name = sym.name.unwrap().? },
-                                        .addend = addend,
-                                    },
-                                    else => return error.MalformedObject,
-                                });
-                            },
-                            .section_offset_i32 => {
-                                const addend: i32, pos = try readLeb(i32, bytes, pos);
-                                if (sym.pointee != .section) return error.MalformedObject;
-                                wasm.object_relocations.appendAssumeCapacity(.{
-                                    .tag = .section_offset_i32,
-                                    .offset = offset,
-                                    .pointee = .{ .section = sym.pointee.section },
-                                    .addend = addend,
-                                });
-                            },
+                            .function_offset_i32,
+                            .function_offset_i64,
+                            .section_offset_i32,
+                            => return diags.failParse(path, "relocation {t} is only supported in custom sections", .{tag}),
                             .type_index_leb => unreachable, // handled above
                             .function_index_leb,
                             .function_index_i32,
@@ -851,22 +914,17 @@ pub fn parse(
                     };
                 } else if (std.mem.eql(u8, section_name, "target_features")) {
                     opt_features, pos = try parseFeatures(wasm, ss, bytes, pos, path);
-                } else if (std.mem.startsWith(u8, section_name, ".debug")) {
-                    const debug_content = bytes[pos..section_end];
+                } else if (std.mem.eql(u8, section_name, "producers") and comp.config.debug_format != .strip) {
+                    try parseProducers(wasm, bytes[pos..section_end]);
                     pos = section_end;
-
-                    const data_off: u32 = @intCast(wasm.string_bytes.items.len);
-                    try wasm.string_bytes.appendSlice(gpa, debug_content);
-
-                    try wasm.object_custom_segments.put(gpa, section_index, .{
-                        .payload = .{
-                            .off = @fromBackingInt(@intCast(data_off)),
-                            .len = @intCast(debug_content.len),
-                        },
-                        .flags = .{},
-                        .section_name = try wasm.internString(section_name),
-                    });
                 } else {
+                    if (CustomSections.isCopied(wasm, section_name)) {
+                        try wasm.object_custom_segments.put(gpa, section_index, .{
+                            .name = try wasm.internString(section_name),
+                            .object_index = object_index,
+                            .payload = bytes[pos..section_end],
+                        });
+                    }
                     pos = section_end;
                 }
             },
@@ -1233,6 +1291,11 @@ pub fn parse(
         .custom_segments = .{
             .off = custom_segment_start,
             .len = @intCast(wasm.object_custom_segments.entries.len - custom_segment_start),
+        },
+        .first_section = local_section_index_base,
+        .producers = .{
+            .off = producers_start,
+            .len = @intCast(wasm.object_producers.items.len - producers_start),
         },
         .code_section_index = code_section_index,
         .global_section_index = global_section_index,
@@ -1860,6 +1923,26 @@ fn parseFeatures(
     };
 }
 
+/// Reads which languages and tools made the object.
+fn parseProducers(wasm: *Wasm, bytes: []const u8) (Allocator.Error || ReadError)!void {
+    const fields_len, var pos = try readCount(bytes, 0, bytes.len);
+    for (0..fields_len) |_| {
+        const field, pos = try readName(bytes, pos);
+        const field_index = try wasm.internString(field);
+        const values_len, pos = try readCount(bytes, pos, bytes.len);
+        for (0..values_len) |_| {
+            const name, pos = try readName(bytes, pos);
+            const version, pos = try readName(bytes, pos);
+            try wasm.object_producers.append(wasm.base.comp.gpa, .{
+                .field = field_index,
+                .name = try wasm.internString(name),
+                .version = try wasm.internString(version),
+            });
+        }
+    }
+    if (pos != bytes.len) return error.MalformedObject;
+}
+
 const ReadError = error{MalformedObject};
 
 fn linkerDefinesGlobalMutability(wasm: *const Wasm, name: Wasm.String) bool {
@@ -1962,7 +2045,6 @@ fn definedIndex(index: u32, imports_len: usize, start: u32, end: usize) ReadErro
 
 /// The ranges of a section that relocations are applied to, in the order of their offsets.
 const RelocationTargets = union(enum) {
-    none,
     functions: []const Wasm.ObjectFunction,
     globals: []const Wasm.ObjectGlobal,
     data_segments: []const Wasm.ObjectDataSegment,
@@ -1972,11 +2054,9 @@ const RelocationTargets = union(enum) {
     /// between calls.
     fn canPatch(targets: *RelocationTargets, offset: u32, size: u32) bool {
         switch (targets.*) {
-            .none => return true,
             inline else => |*items, tag| while (items.len > 0) : (items.* = items.*[1..]) {
                 const item = &items.*[0];
                 const len: u32 = switch (tag) {
-                    .none => comptime unreachable,
                     .functions => item.code.len,
                     .globals => item.size,
                     .data_segments => item.payload.len,
@@ -2047,13 +2127,31 @@ test "relocations must fit in the range that contains them" {
     try std.testing.expect(!targets.canPatch(21, 5));
 }
 
+test "relocations of custom sections must fit in the section" {
+    var it: RelocationIterator = .{ .bytes = "\x09\x00\x01\x7f\x0d\x04\x02", .remaining = 2, .section_len = 8 };
+    try std.testing.expectEqual(
+        RelocationIterator.Relocation{ .type = .section_offset_i32, .offset = 0, .index = 1, .addend = -1 },
+        try it.next(),
+    );
+    try std.testing.expectEqual(
+        RelocationIterator.Relocation{ .type = .global_index_i32, .offset = 4, .index = 2, .addend = 0 },
+        try it.next(),
+    );
+    try std.testing.expectEqual(null, try it.next());
+
+    it = .{ .bytes = "\x0d\x05\x02", .remaining = 1, .section_len = 8 };
+    try std.testing.expectError(error.MalformedObject, it.next());
+    it = .{ .bytes = "\x0d\x00", .remaining = 1, .section_len = 8 };
+    try std.testing.expectError(error.MalformedObject, it.next());
+}
+
 test "Object.parse bounds checking on empty and truncated inputs" {
     try std.testing.expectError(
         error.BadObjectMagic,
-        Object.parse(undefined, &.{}, undefined, null, false, false),
+        Object.parse(undefined, &.{}, undefined, null, false),
     );
     try std.testing.expectError(
         error.BadObjectMagic,
-        Object.parse(undefined, "\x00asm", undefined, null, false, false),
+        Object.parse(undefined, "\x00asm", undefined, null, false),
     );
 }

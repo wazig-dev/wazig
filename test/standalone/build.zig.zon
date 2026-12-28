@@ -36,6 +36,9 @@
         .wasm_cc_linker = .{
             .path = "wasm_cc_linker",
         },
+        .wasm_custom_sections = .{
+            .path = "wasm_custom_sections",
+        },
         .wasm_cxx_exceptions = .{
             .path = "wasm_cxx_exceptions",
         },

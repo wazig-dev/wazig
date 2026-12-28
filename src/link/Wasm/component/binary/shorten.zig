@@ -14,11 +14,11 @@ const code_section = 10;
 ///
 /// This moves code, so the module must not have debug information.
 pub fn shortenNumbers(module: []u8) usize {
-    const section = findCode(module) orelse return module.len;
+    const section = findMovableCode(module) orelse return module.len;
     var read = section.first_function;
     var write = read;
     while (read < section.end) {
-        const size = readU32(module, &read) orelse unreachable; // `findCode` has checked it.
+        const size = readU32(module, &read) orelse unreachable; // `findMovableCode` has checked it.
         const function = module[read..][0..size];
         const new_size = shortenFunction(function);
         // The new size does not take more space than the old one, so this does not reach `function`.
@@ -36,6 +36,16 @@ pub fn shortenNumbers(module: []u8) usize {
     return write + rest.len;
 }
 
+/// Whether a custom section of this name has offsets in the code.
+pub fn refersToCode(name: []const u8) bool {
+    for ([_][]const u8{
+        ".debug_", "external_debug_info", "metadata.code.", "reloc.", "sourceMappingURL",
+    }) |prefix| {
+        if (std.mem.startsWith(u8, name, prefix)) return true;
+    }
+    return false;
+}
+
 const CodeSection = struct {
     size_start: usize,
     size_end: usize,
@@ -43,7 +53,17 @@ const CodeSection = struct {
     end: usize,
 };
 
-fn findCode(module: []const u8) ?CodeSection {
+/// Returns null if the module has no code, is malformed, or has other sections that refer to the code.
+fn findMovableCode(module: []const u8) ?CodeSection {
+    return findCodeSection(module, true);
+}
+
+/// Returns null if the module has no code or is malformed.
+pub fn findCode(module: []const u8) ?CodeSection {
+    return findCodeSection(module, false);
+}
+
+fn findCodeSection(module: []const u8, must_be_movable: bool) ?CodeSection {
     var found: ?CodeSection = null;
     var pos: usize = 8;
     while (pos < module.len) {
@@ -57,13 +77,7 @@ fn findCode(module: []const u8) ?CodeSection {
         if (id == 0) {
             const name_len = readU32(module[0..end], &pos) orelse return null;
             if (name_len > end - pos) return null;
-            const name = module[pos..][0..name_len];
-            // These sections, or what they refer to, have offsets in the code.
-            for ([_][]const u8{
-                ".debug_", "external_debug_info", "metadata.code.", "reloc.", "sourceMappingURL",
-            }) |prefix| {
-                if (std.mem.startsWith(u8, name, prefix)) return null;
-            }
+            if (must_be_movable and refersToCode(module[pos..][0..name_len])) return null;
         } else if (id == code_section) {
             var functions = readU32(module[0..end], &pos) orelse return null;
             found = .{ .size_start = size_start, .size_end = contents, .first_function = pos, .end = end };

@@ -4011,8 +4011,9 @@ pub fn saveState(comp: *Compilation) !void {
             addBuf(&bufs, @ptrCast(wasm.object_data_imports.keys()));
             addBuf(&bufs, @ptrCast(wasm.object_data_imports.values()));
             addBuf(&bufs, @ptrCast(wasm.object_custom_segments.keys()));
-            addBuf(&bufs, @ptrCast(wasm.object_custom_segments.values()));
+            addBuf(&bufs, @ptrCast(wasm.object_producers.items));
             // TODO make it well-defined memory layout
+            // addBuf(&bufs, @ptrCast(wasm.object_custom_segments.values()));
             // addBuf(&bufs, @ptrCast(wasm.object_comdats.items));
             addBuf(&bufs, @ptrCast(wasm.object_relocations_table.keys()));
             addBuf(&bufs, @ptrCast(wasm.object_relocations_table.values()));
