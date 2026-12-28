@@ -25,6 +25,27 @@ static void check(int ok, const char *what) {
     if (!ok) fail(what);
 }
 
+// Waits without `usleep`, which returns at once on Preview 2.
+static void wait_ms(int ms) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    struct pollfd nothing = {.fd = fd, .events = 0};
+    check(fd >= 0 && poll(&nothing, 1, ms) == 0, "wait");
+    close(fd);
+}
+
+static int poll_one(int fd, short events, int timeout) {
+    struct pollfd pollfd = {.fd = fd, .events = events};
+    check(poll(&pollfd, 1, timeout) >= 0, "poll");
+    return pollfd.revents;
+}
+
+static int socket_error(int fd) {
+    int error = -1;
+    socklen_t length = sizeof(error);
+    check(getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) == 0, "SO_ERROR");
+    return error;
+}
+
 static void check_file_poll_results(const struct pollfd *fds) {
     check((fds[1].revents & POLLOUT) != 0, "stdout writable");
     check((fds[2].revents & POLLIN) != 0, "regular file readable");
@@ -112,7 +133,7 @@ static void test_delayed_stdin_zero(int with_socket) {
     for (int attempt = 0; attempt < 1000 && !ready; ++attempt) {
         ready = poll(fds, with_socket ? 2 : 1, 0);
         check(ready >= 0, "poll zero-timeout stdin");
-        if (!ready) usleep(1000);
+        if (!ready) wait_ms(1);
     }
     check(ready == 1 && (fds[0].revents & POLLIN) != 0, "delayed zero-timeout stdin result");
     check(close(socket_fd) == 0, "close zero-timeout stdin socket");
@@ -182,10 +203,7 @@ static void test_tcp(void) {
     check(listener_ready, "listener readable");
     check(client_ready, "client writable");
 
-    int socket_error = -1;
-    socklen_t socket_error_len = sizeof(socket_error);
-    check(getsockopt(client, SOL_SOCKET, SO_ERROR, &socket_error, &socket_error_len) == 0, "SO_ERROR");
-    check(socket_error == 0, "connect completed");
+    check(socket_error(client) == 0, "connect completed");
 
     int peer = accept4(listener, NULL, NULL, SOCK_NONBLOCK);
     check(peer >= 0, "accept4");
@@ -232,9 +250,11 @@ static void test_tcp(void) {
         {.iov_base = vector_out, .iov_len = sizeof(first) - 1},
         {.iov_base = vector_out + sizeof(first) - 1, .iov_len = sizeof(second)},
     };
+    check(poll_one(peer, POLLIN, 5000) == POLLIN, "poll vector data");
     ssize_t vector_read = readv(peer, read_iov, 2);
     check(vector_read > 0, "readv tcp");
     if ((size_t)vector_read < sizeof(vector_out)) {
+        check(poll_one(peer, POLLIN, 5000) == POLLIN, "poll rest of vector data");
         check(read(peer, vector_out + vector_read, sizeof(vector_out) - (size_t)vector_read) ==
                   (ssize_t)(sizeof(vector_out) - (size_t)vector_read),
               "finish vector read");
@@ -248,6 +268,7 @@ static void test_tcp(void) {
     check(send(client, peek_first, sizeof(peek_first) - 1, 0) == sizeof(peek_first) - 1,
           "send first TCP peek data");
     char peek_buffer[6] = {0};
+    check(poll_one(peer, POLLIN, 5000) == POLLIN, "poll first TCP peek data");
     check(recv(peer, peek_buffer, sizeof(peek_first) - 1, MSG_PEEK) == sizeof(peek_first) - 1,
           "first TCP MSG_PEEK");
     struct pollfd peek_ready = {.fd = peer, .events = POLLIN};
@@ -256,8 +277,11 @@ static void test_tcp(void) {
     check(send(client, peek_second, sizeof(peek_second) - 1, 0) == sizeof(peek_second) - 1,
           "send more TCP peek data");
     int peek_available = -1;
-    check(ioctl(peer, FIONREAD, &peek_available) == 0 && peek_available == (int)sizeof(peek_buffer),
-          "FIONREAD after TCP peek");
+    for (int attempt = 0; attempt < 100 && peek_available != (int)sizeof(peek_buffer); ++attempt) {
+        check(ioctl(peer, FIONREAD, &peek_available) == 0, "FIONREAD");
+        wait_ms(10);
+    }
+    check(peek_available == (int)sizeof(peek_buffer), "FIONREAD after TCP peek");
     check(recv(peer, peek_buffer, sizeof(peek_buffer), MSG_PEEK) == sizeof(peek_buffer),
           "second TCP MSG_PEEK");
     check(memcmp(peek_buffer, "abcdef", sizeof(peek_buffer)) == 0, "combined TCP peek data");
@@ -362,16 +386,11 @@ static void test_tcp(void) {
     check(ioctl(peer, FIONBIO, &blocking) == 0, "FIONBIO nonblocking");
     check(shutdown(client, SHUT_WR) == 0, "shutdown");
     check(close(client) == 0, "close client");
+    int half_closed = poll_one(peer, POLLIN, 5000);
+    check((half_closed & POLLIN) && !(half_closed & POLLHUP), "poll peer half-close");
 #ifdef __wasip2__
-    fds[0] = (struct pollfd){.fd = peer, .events = POLLIN | POLLOUT};
-#else
-    fds[0] = (struct pollfd){.fd = peer, .events = POLLIN};
+    check(poll_one(peer, POLLIN | POLLOUT, 5000) == (POLLIN | POLLOUT), "peer half-close readiness");
 #endif
-    check(poll(fds, 1, 5000) == 1, "poll peer close");
-#ifdef __wasip2__
-    check((fds[0].revents & (POLLIN | POLLOUT)) == (POLLIN | POLLOUT), "peer half-close readiness");
-#endif
-    check((fds[0].revents & POLLHUP) == 0, "peer half-close is not hangup");
     check(read(peer, response, sizeof(response)) == 0, "tcp eof");
     check(close(peer) == 0, "close peer");
     check(close(listener) == 0, "close listener");
@@ -444,6 +463,7 @@ static void test_udp_family(int family) {
     check(sendto(client, peek_message, sizeof(peek_message), 0, (struct sockaddr *)&storage, length) ==
               sizeof(peek_message),
           "send UDP peek data");
+    check(poll_one(server, POLLIN, 5000) == POLLIN, "poll UDP peek data");
     int available = -1;
     check(ioctl(server, FIONREAD, &available) == 0 && available == (int)sizeof(peek_message),
           "FIONREAD UDP");
@@ -503,12 +523,14 @@ static void test_udp_family(int family) {
           "message contents");
 
     check(connect(client, (struct sockaddr *)&storage, length) == 0, "connect udp");
-#ifdef __wasip2__
+    check(sendto(client, message, sizeof(message), 0, (struct sockaddr *)&storage, length) == sizeof(message),
+          "sendto the connected address");
+    check(recv(server, buffer, sizeof(buffer), 0) == sizeof(message), "recv sendto connected udp");
+    struct sockaddr_storage other = storage;
+    ((struct sockaddr_in *)&other)->sin_port ^= htons(1);  // At the same place for IPv6.
     errno = 0;
-    check(sendto(client, message, sizeof(message), 0, (struct sockaddr *)&storage, length) == -1 &&
-              errno == EISCONN,
-          "sendto connected UDP");
-#endif
+    check(sendto(client, message, sizeof(message), 0, (struct sockaddr *)&other, length) == -1 && errno == EISCONN,
+          "sendto another address");
     check(send(client, message, sizeof(message), 0) == sizeof(message), "send connected udp");
     check(recv(server, buffer, sizeof(buffer), 0) == sizeof(message), "recv connected udp");
     struct sockaddr unspec = {.sa_family = AF_UNSPEC};
@@ -563,7 +585,8 @@ static void test_file_socket_descriptor_ranges(void) {
     }
     check(count >= 128, "adapter descriptor capacity");
     int socket_fd = socket(AF_INET, SOCK_DGRAM, 0);
-    check(socket_fd >= 4096, "socket descriptor range");
+    check(socket_fd >= 0 && socket_fd < FD_SETSIZE, "socket descriptor range");
+    for (size_t i = 0; i < count; ++i) check(files[i] != socket_fd, "different descriptors");
     char first = 0;
     char last = 0;
     check(read(files[0], &first, 1) == 1 && first == 'r', "read first adapter descriptor");
@@ -656,9 +679,93 @@ static void test_socket_errors(void) {
     value = 0;
     value_len = sizeof(value);
     check(getsockopt(refused_client, SOL_SOCKET, SO_ERROR, &value, &value_len) == 0 &&
-              value == ECONNREFUSED,
+              (refused_immediate || value == ECONNREFUSED),
           "SO_ERROR refused connection");
     close(refused_client);
+
+#ifdef __wasip2__
+    refused_client = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    errno = 0;
+    if (connect(refused_client, (struct sockaddr *)&address, sizeof(address)) == -1 && errno == EINPROGRESS)
+        check(poll_one(refused_client, 0, 5000) == (POLLERR | POLLHUP), "poll refused connection for errors only");
+    close(refused_client);
+#endif
+}
+
+static void connect_pair(int *client, int *peer) {
+    struct sockaddr_in address;
+    int listener = make_listener(&address);
+    *client = socket(AF_INET, SOCK_STREAM, 0);
+    check(*client >= 0 && connect(*client, (struct sockaddr *)&address, sizeof(address)) == 0, "connect pair");
+    int fd;
+    do fd = accept(listener, NULL, NULL);
+    while (fd < 0 && errno == EAGAIN);
+    check(fd >= 0, "accept pair");
+    int blocking = 0;
+    check(ioctl(fd, FIONBIO, &blocking) == 0, "blocking pair");
+    *peer = fd;
+    close(listener);
+}
+
+// A client that sends a request, closes its side, and then waits for the reply.
+static void test_reply_after_shutdown(void) {
+    int client, peer;
+    connect_pair(&client, &peer);
+    check(send(client, "request", 7, 0) == 7 && shutdown(client, SHUT_WR) == 0, "send request");
+    char data[16];
+    check(recv(peer, data, 7, MSG_WAITALL) == 7 && recv(peer, data, 1, 0) == 0, "receive request");
+    check(send(peer, "reply", 5, 0) == 5, "send reply");
+#ifdef __wasip2__
+    check(poll_one(client, POLLOUT, 1000) == POLLOUT, "poll after own shutdown");
+#endif
+    check(socket_error(client) == 0, "no error after own shutdown");
+    check(poll_one(client, POLLIN, 5000) == POLLIN, "poll reply");
+    check(recv(client, data, 5, MSG_WAITALL) == 5 && memcmp(data, "reply", 5) == 0, "receive reply");
+    errno = 0;
+    check(send(client, "x", 1, 0) == -1 && errno == EPIPE, "send after own shutdown");
+    close(client);
+    close(peer);
+}
+
+static void test_select_closed_socket(void) {
+    int open_fd = socket(AF_INET, SOCK_DGRAM, 0);
+    int closed_fd = socket(AF_INET, SOCK_DGRAM, 0);
+    check(open_fd >= 0 && closed_fd >= 0 && close(closed_fd) == 0, "sockets for select");
+    fd_set reads;
+    FD_ZERO(&reads);
+    FD_SET(open_fd, &reads);
+    FD_SET(closed_fd, &reads);
+    struct timeval timeout = {0};
+    errno = 0;
+    check(select(FD_SETSIZE, &reads, NULL, NULL, &timeout) == -1 && errno == EBADF, "select closed socket");
+
+    // The error set is allowed, and empty afterwards.
+    fd_set errors;
+    FD_ZERO(&reads);
+    FD_ZERO(&errors);
+    FD_SET(open_fd, &reads);
+    FD_SET(open_fd, &errors);
+    check(select(FD_SETSIZE, &reads, NULL, &errors, &timeout) == 0 && !FD_ISSET(open_fd, &errors), "select errors");
+    close(open_fd);
+}
+
+static void test_udp_errors(void) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    check(poll_one(fd, POLLIN, 0) == 0, "poll new UDP socket");
+
+    // Find a port that nothing uses.
+    struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t length = sizeof(address);
+    int unused = socket(AF_INET, SOCK_DGRAM, 0);
+    check(bind(unused, (struct sockaddr *)&address, length) == 0 &&
+              getsockname(unused, (struct sockaddr *)&address, &length) == 0 && close(unused) == 0,
+          "unused port");
+    check(connect(fd, (struct sockaddr *)&address, length) == 0 && send(fd, "x", 1, 0) == 1, "send to unused port");
+    check(poll_one(fd, POLLIN, 5000) & POLLERR, "poll refused datagram");
+    char byte;
+    errno = 0;
+    check(recv(fd, &byte, 1, 0) == -1 && errno == ECONNREFUSED, "receive after refused datagram");
+    close(fd);
 }
 
 static void test_descriptor_reuse(void) {
@@ -703,77 +810,105 @@ static int connect_test_server(int port) {
     return fd;
 }
 
+enum { stream_size = 5000000 };
+
+static char *make_stream(void) {
+    char *data = malloc(stream_size);
+    check(data != NULL, "allocate stream");
+    for (size_t i = 0; i < stream_size; ++i) data[i] = (char)(i % 251);
+    return data;
+}
+
 static void test_send_exit(int port) {
     int fd = connect_test_server(port);
-    size_t size = 5000000;
-    char *data = malloc(size);
-    check(data != NULL, "allocate exit send");
-    memset(data, 0x5a, size);
-    check(send(fd, data, size, 0) == (ssize_t)size, "blocking send before exit");
+    check(send(fd, make_stream(), stream_size, 0) == stream_size, "blocking send before exit");
+}
+
+// After a timeout, the program sends the rest again. The server checks that nothing arrives twice.
+static void test_send_timeout(int port) {
+    int fd = connect_test_server(port);
+    struct timeval timeout = {.tv_usec = 20000};
+    check(setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0, "SO_SNDTIMEO");
+    char *data = make_stream();
+    int timeouts = 0;
+    for (size_t sent = 0; sent < stream_size;) {
+        size_t rest = stream_size - sent;
+        ssize_t n = send(fd, data + sent, rest < 200000 ? rest : 200000, 0);
+        if (n < 0) {
+            check(errno == EAGAIN, "send timeout");
+            ++timeouts;
+        } else {
+            sent += (size_t)n;
+        }
+    }
+    check(timeouts > 0, "the server is slow enough for a timeout");
+    close(fd);
+}
+
+// `poll` must neither take the whole stream from the host nor become slow.
+static void test_poll_stream(int port) {
+    int fd = connect_test_server(port);
+    struct timespec start, end;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    size_t total = 0;
+    for (;;) {
+        unsigned char data[4096];
+        check(poll_one(fd, POLLIN, 10000) & POLLIN, "poll stream");
+        ssize_t n = recv(fd, data, sizeof(data), 0);
+        check(n >= 0, "receive stream");
+        if (n == 0) break;
+        for (ssize_t i = 0; i < n; ++i) check(data[i] == (total + (size_t)i) % 251, "stream contents");
+        total += (size_t)n;
+        check(__builtin_wasm_memory_size(0) < 512, "memory for a stream");
+    }
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    check(total == 8000000, "stream length");
+    check(end.tv_sec - start.tv_sec < 10, "stream speed");
 }
 
 static void test_send_flush_error(int port) {
     int fd = connect_test_server(port);
     check(send(fd, "x", 1, 0) == 1, "reset handshake");
-    usleep(500000);
-    size_t size = 5000000;
-    char *data = malloc(size);
-    check(data != NULL, "allocate failed flush send");
+    wait_ms(300);
+    char *data = make_stream();
     errno = 0;
-    ssize_t result = send(fd, data, size, 0);
+    ssize_t result = send(fd, data, stream_size, 0);
     if (result >= 0) result = send(fd, data, 1, 0);
-    check(result == -1 && (errno == ECONNRESET || errno == EPIPE), "blocking flush error");
-    free(data);
-    close(fd);
+    check(result == -1 && (errno == ECONNRESET || errno == EPIPE), "send after reset");
+}
+
+static void check_reset(int fd) {
+    char byte;
+    errno = 0;
+    check(recv(fd, &byte, 1, 0) == -1 && errno == ECONNRESET, "recv reset connection");
+    check(recv(fd, &byte, 1, 0) == 0, "recv reports a reset once");
 }
 
 static void test_reset_connection(int port) {
     int fd = connect_test_server(port);
     check(send(fd, "x", 1, 0) == 1, "reset handshake");
-    usleep(100000);
-    char byte;
-#ifdef __wasip2__
-    int saw_reset = 0;
-    for (int attempt = 0; attempt < 100 && !saw_reset; ++attempt) {
-        errno = 0;
-        if (recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT) == -1) {
-            if (errno == ECONNRESET)
-                saw_reset = 1;
-            else
-                check(errno == EAGAIN || errno == EWOULDBLOCK, "probe reset connection");
-        }
-        if (!saw_reset) usleep(1000);
-    }
-    check(saw_reset, "observe reset connection");
-#endif
-    struct pollfd reset_poll = {.fd = fd, .events = POLLIN | POLLOUT};
-    short reset_events = 0;
-    for (int attempt = 0; attempt < 50 &&
-         (reset_events & (POLLOUT | POLLERR)) != (POLLOUT | POLLERR);
-         ++attempt) {
-        reset_poll.revents = 0;
-        check(poll(&reset_poll, 1, 100) >= 0, "poll reset connection");
-        reset_events |= reset_poll.revents;
-        if ((reset_events & (POLLOUT | POLLERR)) != (POLLOUT | POLLERR)) usleep(1000);
-    }
-#ifdef __wasip2__
-    check((reset_events & (POLLOUT | POLLERR)) == (POLLOUT | POLLERR),
-          "poll reset write and error");
-#else
-    check((reset_events & POLLERR) != 0, "poll reset error");
-#endif
-    fd_set read_set;
-    fd_set write_set;
-    FD_ZERO(&read_set);
-    FD_ZERO(&write_set);
-    FD_SET(fd, &read_set);
-    FD_SET(fd, &write_set);
+    wait_ms(300);
+    int events = poll_one(fd, POLLIN | POLLOUT, 5000);
+    check((events & (POLLIN | POLLOUT | POLLERR)) == (POLLIN | POLLOUT | POLLERR), "poll reset connection");
+    fd_set reads, writes;
+    FD_ZERO(&reads);
+    FD_ZERO(&writes);
+    FD_SET(fd, &reads);
+    FD_SET(fd, &writes);
     struct timeval timeout = {.tv_sec = 1};
-    check(select(fd + 1, &read_set, &write_set, NULL, &timeout) > 0, "select reset connection");
-    check(FD_ISSET(fd, &read_set) || FD_ISSET(fd, &write_set), "select reset readiness");
-    errno = 0;
-    check(recv(fd, &byte, 1, 0) == -1 && errno == ECONNRESET, "recv reset connection");
-    close(fd);
+    check(select(fd + 1, &reads, &writes, NULL, &timeout) == 2, "select reset connection");
+    check_reset(fd);
+}
+
+static void test_data_before_reset(int port) {
+    int fd = connect_test_server(port);
+    check(send(fd, "x", 1, 0) == 1, "reset handshake");
+    check(poll_one(fd, POLLIN, 5000) == POLLIN, "poll data before reset");
+    wait_ms(1000);
+    check(poll_one(fd, POLLIN | POLLOUT, 5000) & POLLIN, "poll data and reset");
+    char data[8];
+    check(recv(fd, data, sizeof(data), 0) == 4 && memcmp(data, "data", 4) == 0, "recv data before reset");
+    check_reset(fd);
 }
 
 static void test_connect_timeout(int port) {
@@ -830,21 +965,25 @@ int main(int argc, char **argv) {
         puts("ok");
         return 0;
     }
-    if (argc > 2 && strcmp(argv[1], "send-exit") == 0) {
-        test_send_exit(atoi(argv[2]));
-        return 0;
-    }
-    if (argc > 2 && strcmp(argv[1], "send-flush-error") == 0) {
-        test_send_flush_error(atoi(argv[2]));
-        return 0;
-    }
-    if (argc > 2 && strcmp(argv[1], "reset-connection") == 0) {
-        test_reset_connection(atoi(argv[2]));
-        return 0;
-    }
-    if (argc > 2 && strcmp(argv[1], "connect-timeout") == 0) {
-        test_connect_timeout(atoi(argv[2]));
-        return 0;
+    if (argc > 2) {
+        const struct {
+            const char *name;
+            void (*run)(int port);
+        } cases[] = {
+            {"send-exit", test_send_exit},
+            {"send-timeout", test_send_timeout},
+            {"poll-stream", test_poll_stream},
+            {"send-flush-error", test_send_flush_error},
+            {"reset-connection", test_reset_connection},
+            {"data-before-reset", test_data_before_reset},
+            {"connect-timeout", test_connect_timeout},
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+            if (strcmp(argv[1], cases[i].name) != 0) continue;
+            cases[i].run(atoi(argv[2]));
+            return 0;
+        }
+        fail(argv[1]);
     }
 #ifdef __wasip2__
     errno = 0;
@@ -857,6 +996,9 @@ int main(int argc, char **argv) {
 #endif
     test_file_socket_descriptor_ranges();
     test_socket_errors();
+    test_reply_after_shutdown();
+    test_select_closed_socket();
+    test_udp_errors();
     test_descriptor_reuse();
     test_dns();
     test_tcp();

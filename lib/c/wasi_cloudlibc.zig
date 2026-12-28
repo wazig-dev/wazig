@@ -1639,6 +1639,23 @@ fn pollWasiP1(fds: ?[*]PollFd, nfds: usize, timeout: c_int) c_int {
     return retval;
 }
 
+/// Whether `select` handles error sets, closed descriptors, and failed connections as POSIX
+/// describes. On Preview 2, that is so as soon as the program uses sockets.
+inline fn selectIsComplete() bool {
+    return switch (builtin.os.tag) {
+        .wasip3 => true,
+        .wasip2 => p2_sockets.installed != null,
+        else => false,
+    };
+}
+
+fn descriptorIsOpen(fd: c_int) bool {
+    if (comptime builtin.os.tag == .wasip3) return wasi.p3.fdPollErrorStatus(fd).valid;
+    if (socketOps(fd) != null) return true;
+    var stat: wasi.fdstat_t = undefined;
+    return wasi.fd_fdstat_get(fd, &stat) == .SUCCESS;
+}
+
 fn pselectWasi(
     nfds: c_int,
     readfds: ?*FdSet,
@@ -1652,7 +1669,8 @@ fn pselectWasi(
         return -1;
     }
 
-    if (builtin.os.tag != .wasip3) {
+    const complete = selectIsComplete();
+    if (!complete) {
         if (errorfds) |ef| {
             if (ef.__nfds > 0) {
                 setErrno(.NOSYS);
@@ -1669,9 +1687,9 @@ fn pselectWasi(
     const wrs = writefds orelse &empty2;
     const ers = errorfds orelse &empty3;
 
-    if (builtin.os.tag == .wasip3) {
+    if (complete) {
         for (ers.__fds[0..ers.__nfds]) |fd| {
-            if (fd < nfds and !std.os.wasi.p3.fdPollErrorStatus(fd).valid) {
+            if (fd < nfds and !descriptorIsOpen(fd)) {
                 setErrno(.BADF);
                 return -1;
             }
@@ -1712,13 +1730,13 @@ fn pselectWasi(
             return -1;
         }
         if (ts.tv_sec < 0) {
-            if (builtin.os.tag == .wasip3) {
+            if (complete) {
                 setErrno(.INVAL);
                 return -1;
             }
             poll_timeout = 0;
         } else {
-            // Convert to milliseconds with clamping (rounding positive sub-ms timeouts up on wasip3).
+            // Convert to milliseconds with clamping (rounding positive sub-ms timeouts up if `complete`).
             const sec: u64 = @intCast(ts.tv_sec);
             const mul_result = @mulWithOverflow(sec, NSEC_PER_SEC);
             if (mul_result[1] != 0) {
@@ -1729,7 +1747,7 @@ fn pselectWasi(
                     poll_timeout = std.math.maxInt(c_int);
                 } else {
                     const total_ns = add_result[0];
-                    const ms = if (builtin.os.tag == .wasip3 and total_ns > 0)
+                    const ms = if (complete and total_ns > 0)
                         (total_ns +| 999_999) / 1_000_000
                     else
                         total_ns / 1_000_000;
@@ -1747,7 +1765,7 @@ fn pselectWasi(
     if (pollWasi(if (poll_nfds > 0) poll_fds else null, poll_nfds, poll_timeout) < 0)
         return -1;
 
-    if (builtin.os.tag == .wasip3) {
+    if (complete) {
         for (0..poll_nfds) |i| {
             if (poll_fds[i].revents & POLLNVAL != 0) {
                 setErrno(.BADF);
@@ -1759,26 +1777,16 @@ fn pselectWasi(
     // Clear and rebuild fd sets.
     rds.__nfds = 0;
     wrs.__nfds = 0;
-    if (builtin.os.tag == .wasip3) ers.__nfds = 0;
+    if (complete) ers.__nfds = 0;
     for (0..wr_start) |i| {
-        const mask = if (builtin.os.tag == .wasip3)
-            POLLRDNORM | POLLHUP | POLLERR
-        else if (builtin.os.tag == .wasip2 and socketOps(poll_fds[i].fd) != null)
-            POLLRDNORM | POLLHUP | POLLERR
-        else
-            POLLRDNORM;
+        const mask = if (complete) POLLRDNORM | POLLHUP | POLLERR else POLLRDNORM;
         if (poll_fds[i].revents & mask != 0) {
             rds.__fds[rds.__nfds] = poll_fds[i].fd;
             rds.__nfds += 1;
         }
     }
     for (wr_start..poll_nfds) |i| {
-        const mask = if (builtin.os.tag == .wasip3)
-            POLLWRNORM | POLLHUP | POLLERR
-        else if (builtin.os.tag == .wasip2 and socketOps(poll_fds[i].fd) != null)
-            POLLWRNORM | POLLHUP | POLLERR
-        else
-            POLLWRNORM;
+        const mask = if (complete) POLLWRNORM | POLLHUP | POLLERR else POLLWRNORM;
         if (poll_fds[i].revents & mask != 0) {
             wrs.__fds[wrs.__nfds] = poll_fds[i].fd;
             wrs.__nfds += 1;

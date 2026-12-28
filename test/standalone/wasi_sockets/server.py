@@ -1,38 +1,66 @@
+"""Runs a client against a server that misbehaves in a way that a client in the same program cannot show.
+
+Usage: server.py <mode> <client command...>, where the port replaces the argument PORT.
+"""
+
 import socket
 import struct
+import subprocess
 import sys
+import time
+
+PATTERN = bytes(i % 251 for i in range(251 * 1024))
+
+
+def check_pattern(data: bytes, offset: int) -> None:
+    start = offset % 251
+    if data != PATTERN[start : start + len(data)]:
+        raise SystemExit(f"wrong data at {offset}")
+
+
+def receive(connection: socket.socket, expected: int, delay: float) -> None:
+    total = 0
+    while data := connection.recv(65536):
+        check_pattern(data, total)
+        total += len(data)
+        time.sleep(delay)
+    if total != expected:
+        raise SystemExit(f"received {total}, expected {expected}")
+
+
+def reset(connection: socket.socket) -> None:
+    connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    connection.close()
+
 
 mode = sys.argv[1]
-port = int(sys.argv[2])
-
 server = socket.socket()
-server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-server.bind(("127.0.0.1", port))
+server.bind(("127.0.0.1", 0))
 server.listen(1)
-if mode == "noaccept":
-    import time
-
-    time.sleep(3)
-    server.close()
-    raise SystemExit(0)
-
-connection, _ = server.accept()
-
-if mode == "receive":
-    total = 0
-    while True:
-        data = connection.recv(65536)
-        if not data:
-            break
-        total += len(data)
-    if total != 5_000_000:
-        raise SystemExit(f"received {total}, expected 5000000")
-elif mode == "reset":
-    if len(connection.recv(1)) != 1:
-        raise SystemExit("reset handshake was not received")
-    connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-else:
-    raise SystemExit(f"unknown mode: {mode}")
-
-connection.close()
-server.close()
+server.settimeout(30)
+port = str(server.getsockname()[1])
+client = subprocess.Popen([port if arg == "PORT" else arg for arg in sys.argv[2:]])
+if mode != "noaccept":
+    connection, _ = server.accept()
+    connection.settimeout(30)
+    if mode == "receive":
+        receive(connection, 5_000_000, 0)
+    elif mode == "receive-slowly":
+        time.sleep(0.5)
+        receive(connection, 5_000_000, 0.005)
+    elif mode == "send":
+        for offset in range(0, 8_000_000, 100_000):
+            start = offset % 251
+            connection.sendall(PATTERN[start : start + 100_000])
+        connection.close()
+    elif mode == "reset":
+        connection.recv(1)
+        reset(connection)
+    elif mode == "send-reset":
+        connection.recv(1)
+        connection.sendall(b"data")
+        time.sleep(0.5)
+        reset(connection)
+    else:
+        raise SystemExit(f"unknown mode: {mode}")
+sys.exit(client.wait(60))

@@ -58,95 +58,6 @@ fn filestatGet(fd: wasi.fd_t, stat: *wasi.filestat_t) callconv(.c) wasi.errno_t 
     return p2.fd_filestat_get(fd, stat);
 }
 
-fn pollSockets(fds: ?[*]p2.SocketPollFd, nfds: usize, timeout: c_int) c_int {
-    const max_subs = 2 * nfds + 1;
-    const subs = std.heap.wasm_allocator.alloc(wasi.subscription_t, max_subs) catch return fail(.NOMEM);
-    defer std.heap.wasm_allocator.free(subs);
-    var nsubs: usize = 0;
-
-    if (fds) |poll_fds| {
-        for (poll_fds[0..nfds]) |*pollfd| {
-            pollfd.revents = 0;
-            if (pollfd.fd < 0) continue;
-            if (pollfd.events & POLLRDNORM != 0) {
-                subs[nsubs] = std.mem.zeroes(wasi.subscription_t);
-                subs[nsubs].userdata = @intFromPtr(pollfd);
-                subs[nsubs].u.tag = .FD_READ;
-                subs[nsubs].u.u.fd_read.fd = pollfd.fd;
-                nsubs += 1;
-            }
-            if (pollfd.events & POLLWRNORM != 0) {
-                subs[nsubs] = std.mem.zeroes(wasi.subscription_t);
-                subs[nsubs].userdata = @intFromPtr(pollfd);
-                subs[nsubs].u.tag = .FD_WRITE;
-                subs[nsubs].u.u.fd_write.fd = pollfd.fd;
-                nsubs += 1;
-            }
-            if (pollfd.events & (POLLRDNORM | POLLWRNORM) == 0) {
-                const status = p2.fdPollErrorStatus(pollfd.fd);
-                if (!status.valid) pollfd.revents |= POLLNVAL;
-                if (status.has_err) pollfd.revents |= POLLERR;
-                if (status.has_hup) pollfd.revents |= POLLHUP;
-            }
-        }
-    }
-
-    var effective_timeout = timeout;
-    if (fds) |poll_fds| for (poll_fds[0..nfds]) |pollfd| {
-        if (pollfd.revents != 0) {
-            effective_timeout = 0;
-            break;
-        }
-    };
-    if (effective_timeout >= 0) {
-        subs[nsubs] = std.mem.zeroes(wasi.subscription_t);
-        subs[nsubs].u.tag = .CLOCK;
-        subs[nsubs].u.u.clock.id = .MONOTONIC;
-        subs[nsubs].u.u.clock.timeout = @as(u64, @intCast(effective_timeout)) * 1_000_000;
-        nsubs += 1;
-    }
-    if (nsubs == 0) return fail(.INVAL);
-
-    const events = std.heap.wasm_allocator.alloc(wasi.event_t, nsubs) catch return fail(.NOMEM);
-    defer std.heap.wasm_allocator.free(events);
-    var nevents: usize = 0;
-    const poll_err = p2.poll_oneoff(&subs[0], &events[0], nsubs, &nevents);
-    if (poll_err != .SUCCESS) return fail(poll_err);
-
-    if (fds) |poll_fds| for (poll_fds[0..nfds]) |*pollfd| {
-        pollfd.revents &= POLLNVAL;
-    };
-    for (events[0..nevents]) |event| {
-        if (event.type != .FD_READ and event.type != .FD_WRITE) continue;
-        const pollfd: *p2.SocketPollFd = @ptrFromInt(@as(usize, @intCast(event.userdata)));
-        if (event.@"error" == .BADF) {
-            pollfd.revents |= POLLNVAL;
-        } else if (event.@"error" == .PIPE) {
-            pollfd.revents |= POLLHUP | POLLERR;
-            if (event.type == .FD_WRITE) pollfd.revents |= POLLWRNORM;
-        } else if (event.@"error" != .SUCCESS) {
-            pollfd.revents |= POLLERR;
-            if (event.type == .FD_WRITE) pollfd.revents |= POLLWRNORM;
-        } else if (event.type == .FD_READ) {
-            pollfd.revents |= POLLRDNORM;
-            if (event.fd_readwrite.flags & wasi.EVENT_FD_READWRITE_HANGUP != 0)
-                pollfd.revents |= POLLHUP;
-        } else {
-            pollfd.revents |= POLLWRNORM;
-            if (event.fd_readwrite.flags & wasi.EVENT_FD_READWRITE_HANGUP != 0)
-                pollfd.revents |= POLLHUP;
-        }
-    }
-
-    var ready: c_int = 0;
-    if (fds) |poll_fds| for (poll_fds[0..nfds]) |*pollfd| {
-        if (pollfd.revents & POLLERR != 0 and pollfd.events & POLLWRNORM != 0)
-            pollfd.revents |= POLLWRNORM;
-        ready += @intFromBool(pollfd.revents != 0);
-    };
-    return ready;
-}
-
 fn pollMixed(
     fds_opt: ?[*]p2.SocketPollFd,
     nfds: usize,
@@ -155,34 +66,28 @@ fn pollMixed(
     fdstat_adapter: p2.AdapterFdstatFn,
 ) callconv(.c) c_int {
     const fds = fds_opt orelse return poll_adapter(null, 0, timeout);
-    const bytes = nfds * @sizeOf(p2.SocketPollFd);
-    const file_mem: [*]align(@alignOf(p2.SocketPollFd)) u8 = @alignCast(c_malloc(bytes) orelse return fail(.NOMEM));
+    const file_mem = c_malloc(nfds * @sizeOf(p2.SocketPollFd)) orelse return fail(.NOMEM);
     defer c_free(@ptrCast(file_mem));
-    const socket_mem: [*]align(@alignOf(p2.SocketPollFd)) u8 = @alignCast(c_malloc(bytes) orelse return fail(.NOMEM));
-    defer c_free(@ptrCast(socket_mem));
-    const file_fds: [*]p2.SocketPollFd = @ptrCast(file_mem);
-    const socket_fds: [*]p2.SocketPollFd = @ptrCast(socket_mem);
+    const file_fds: [*]p2.SocketPollFd = @ptrCast(@alignCast(file_mem));
 
     const started = if (timeout > 0) p2.monotonic_clock.now() else 0;
     var remaining = timeout;
     var wake: u8 = 0;
     while (true) {
-        for (fds[0..nfds], 0..) |pollfd, i| {
-            file_fds[i] = pollfd;
-            socket_fds[i] = pollfd;
-            file_fds[i].revents = 0;
-            socket_fds[i].revents = 0;
-            if (pollfd.fd >= 0 and isSocket(pollfd.fd))
-                file_fds[i].fd = -1
-            else
-                socket_fds[i].fd = -1;
+        var have_files = false;
+        for (fds[0..nfds], file_fds) |pollfd, *file| {
+            file.* = .{ .fd = pollfd.fd, .events = pollfd.events, .revents = 0 };
+            if (pollfd.fd >= 0 and isSocket(pollfd.fd)) file.fd = -1;
+            have_files = have_files or file.fd >= 0;
         }
+        if (have_files and pollAdapterNow(file_fds, nfds, poll_adapter, fdstat_adapter) < 0) return -1;
 
-        if (pollAdapterNow(file_fds, nfds, poll_adapter, fdstat_adapter) < 0) return -1;
-        if (pollSockets(socket_fds, nfds, 0) < 0) return -1;
         var ready: c_int = 0;
-        for (fds[0..nfds], 0..) |*pollfd, i| {
-            pollfd.revents = file_fds[i].revents | socket_fds[i].revents;
+        for (fds[0..nfds], file_fds) |*pollfd, file| {
+            pollfd.revents = if (pollfd.fd >= 0 and isSocket(pollfd.fd))
+                p2.socketPollNow(pollfd.fd, pollfd.events)
+            else
+                file.revents;
             if (pollfd.fd == 0 and pollfd.events & POLLRDNORM != 0 and wake & 2 != 0)
                 pollfd.revents |= POLLRDNORM;
             if (pollfd.fd == 1 and pollfd.events & POLLWRNORM != 0 and wake & 8 != 0)
@@ -241,26 +146,10 @@ fn pollAdapterNow(
 fn ioctl(fd: wasi.fd_t, request: c_int, result: *c_int) callconv(.c) c_int {
     switch (request) {
         FIONREAD => {
-            var subscriptions: [2]wasi.subscription_t = .{
-                std.mem.zeroes(wasi.subscription_t),
-                std.mem.zeroes(wasi.subscription_t),
-            };
-            subscriptions[0].u.tag = .FD_READ;
-            subscriptions[0].u.u.fd_read.fd = fd;
-            subscriptions[1].u.tag = .CLOCK;
-            subscriptions[1].u.u.clock.id = .MONOTONIC;
-            var events: [2]wasi.event_t = undefined;
-            var event_count: usize = 0;
-            const err = p2.poll_oneoff(&subscriptions[0], &events[0], subscriptions.len, &event_count);
+            var available: usize = 0;
+            const err = p2.socketBytesAvailable(fd, &available);
             if (err != .SUCCESS) return fail(err);
-            for (events[0..event_count]) |event| {
-                if (event.@"error" != .SUCCESS) return fail(event.@"error");
-                if (event.type == .FD_READ) {
-                    result.* = @intCast(@min(event.fd_readwrite.nbytes, std.math.maxInt(c_int)));
-                    return 0;
-                }
-            }
-            result.* = 0;
+            result.* = std.math.cast(c_int, available) orelse std.math.maxInt(c_int);
             return 0;
         },
         FIONBIO => {

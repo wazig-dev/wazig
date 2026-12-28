@@ -27,16 +27,16 @@ pub fn build(b: *std.Build) void {
                     "wasmtime",
                     "run",
                     "-S",
-                    "inherit-network=y,allow-ip-name-lookup=y,tcp=y,udp=y",
+                    "inherit-network=y,allow-ip-name-lookup=y",
                 })
             else
                 b.addSystemCommand(&.{
                     "wasmtime",
                     "run",
                     "-W",
-                    "component-model-async=y,component-model-async-stackful=y,component-model-more-async-builtins=y",
+                    "component-model-async=y,component-model-more-async-builtins=y",
                     "-S",
-                    "p3=y,inherit-network=y,allow-ip-name-lookup=y,tcp=y,udp=y",
+                    "p3=y,inherit-network=y,allow-ip-name-lookup=y",
                 });
             run.addArg("--dir");
             run.addDirectoryArg2(files.getDirectory(), .{ .suffix = "::/files" });
@@ -55,7 +55,7 @@ pub fn build(b: *std.Build) void {
                     "wasmtime",
                     "run",
                     "-S",
-                    "inherit-network=y,allow-ip-name-lookup=y,tcp=y,udp=y",
+                    "inherit-network=y,allow-ip-name-lookup=y",
                 });
                 input_ready.addArg("--dir");
                 input_ready.addDirectoryArg2(files.getDirectory(), .{ .suffix = "::/files" });
@@ -68,7 +68,7 @@ pub fn build(b: *std.Build) void {
                 const delayed = b.addSystemCommand(&.{
                     "sh",
                     "-c",
-                    \\(sleep 0.05; printf x) | wasmtime run -S inherit-network=y,allow-ip-name-lookup=y,tcp=y,udp=y --dir "$2::/files" "$1" mixed-delayed
+                    \\(sleep 0.05; printf x) | wasmtime run -S inherit-network=y,allow-ip-name-lookup=y --dir "$2::/files" "$1" mixed-delayed
                     ,
                     "sh",
                 });
@@ -81,7 +81,7 @@ pub fn build(b: *std.Build) void {
                     const zero_timeout = b.addSystemCommand(&.{
                         "sh",
                         "-c",
-                        \\(sleep 0.3; printf z) | wasmtime run -S inherit-network=y,allow-ip-name-lookup=y,tcp=y,udp=y --dir "$2::/files" "$1" "$3"
+                        \\(sleep 0.3; printf z) | wasmtime run -S inherit-network=y,allow-ip-name-lookup=y --dir "$2::/files" "$1" "$3"
                         ,
                         "sh",
                     });
@@ -92,35 +92,22 @@ pub fn build(b: *std.Build) void {
                     run_step.dependOn(&zero_timeout.step);
                 }
 
-                const external_cases = [_]struct {
-                    server_mode: []const u8,
-                    client_mode: []const u8,
-                    port: []const u8,
-                }{
-                    .{ .server_mode = "receive", .client_mode = "send-exit", .port = "32170" },
-                    .{ .server_mode = "reset", .client_mode = "send-flush-error", .port = "32171" },
-                    .{ .server_mode = "reset", .client_mode = "reset-connection", .port = "32172" },
-                    .{ .server_mode = "noaccept", .client_mode = "connect-timeout", .port = "32173" },
+                const external_cases = [_]struct { server: []const u8, client: []const u8 }{
+                    .{ .server = "receive", .client = "send-exit" },
+                    .{ .server = "receive-slowly", .client = "send-timeout" },
+                    .{ .server = "send", .client = "poll-stream" },
+                    .{ .server = "reset", .client = "send-flush-error" },
+                    .{ .server = "reset", .client = "reset-connection" },
+                    .{ .server = "send-reset", .client = "data-before-reset" },
+                    .{ .server = "noaccept", .client = "connect-timeout" },
                 };
                 for (external_cases) |case| {
-                    const external = b.addSystemCommand(&.{
-                        "sh",
-                        "-c",
-                        \\python3 "$2" "$3" "$5" & server=$!
-                        \\sleep 0.1
-                        \\wasmtime run -S inherit-network=y,allow-ip-name-lookup=y,tcp=y,udp=y "$1" "$4" "$5"
-                        \\client_status=$?
-                        \\wait $server
-                        \\server_status=$?
-                        \\test $client_status -eq 0 -a $server_status -eq 0
-                        ,
-                        "sh",
-                    });
-                    external.addArtifactArg(exe);
+                    const external = b.addSystemCommand(&.{"python3"});
                     external.addFileArg(b.path("server.py"));
-                    external.addArg(case.server_mode);
-                    external.addArg(case.client_mode);
-                    external.addArg(case.port);
+                    external.addArgs(&.{ case.server, "wasmtime", "run", "-S", "inherit-network=y,allow-ip-name-lookup=y" });
+                    external.addArtifactArg(exe);
+                    external.addArgs(&.{ case.client, "PORT" });
+                    external.expectExitCode(0);
                     run_step.dependOn(&external.step);
                 }
             }
