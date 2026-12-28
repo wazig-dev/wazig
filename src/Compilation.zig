@@ -6882,18 +6882,18 @@ pub fn addCCArgs(
         try parseCxxExceptionOptions(arena, comp.io, mod.cc_argv, 0, &options);
         try parseCxxExceptionOptions(arena, comp.io, extra_flags, 0, &options);
 
-        if (!libcxx.hasExceptions(comp.getTarget())) {
-            if (options.enabled != true and !options.has_config) switch (options.model) {
-                .default, .not_wasm => try argv.append("-fno-exceptions"),
-                .wasm, .other => {},
-            };
+        const libcxx_has_exceptions = libcxx.hasExceptions(comp.getTarget());
+        if (!libcxx_has_exceptions and options.enabled != true and !options.has_config and
+            (options.model == .default or options.model == .not_wasm))
+        {
+            try argv.append("-fno-exceptions");
         } else if (target.cpu.has(.wasm, .exception_handling) and options.enabled != false) {
             // With this feature but without an exception model, LLVM drops every `catch`, or
             // crashes if it optimizes the code. On WASI, libc++abi and libunwind can catch, so make
             // it work. For other targets there are no such libraries, so keep dropping it, but do
             // it in Clang, before LLVM can crash.
             switch (options.model) {
-                .default => if (target.os.tag.isWasi()) {
+                .default => if (target.os.tag.isWasi() and libcxx_has_exceptions) {
                     try argv.append("-fwasm-exceptions");
                 } else if (!options.has_config) {
                     try argv.append("-fignore-exceptions");
@@ -7139,7 +7139,7 @@ fn parseCxxExceptionOptions(
         const option = mem.trimStart(u8, mllvm_arg, "-");
         const name = mem.sliceTo(option, '=');
         const value = if (name.len == option.len) "true" else option[name.len + 1 ..];
-        const enabled = std.ascii.eqlIgnoreCase(value, "true") or mem.eql(u8, value, "1");
+        const enabled = value.len == 0 or std.ascii.eqlIgnoreCase(value, "true") or mem.eql(u8, value, "1");
         if (mem.eql(u8, name, "wasm-enable-eh")) {
             options.model = if (enabled) .wasm else .not_wasm;
         } else if (enabled and mem.eql(u8, name, "enable-emscripten-cxx-exceptions")) {

@@ -50,26 +50,28 @@ pub fn build(b: *std.Build) void {
     });
     run_step.dependOn(&root_feature.step);
 
-    const c_with_exceptions = b.createModule(.{
-        .root_source_file = b.path("c_module.zig"),
-        .target = target_with_exceptions,
-        .optimize = optimize,
-    });
-    c_with_exceptions.addCSourceFile(.{
-        .file = b.path("exceptions.cpp"),
-        .flags = &.{"-fwasm-exceptions"},
-    });
-    const root_without_exceptions = b.createModule(.{
-        .root_source_file = b.path("root.zig"),
-        .target = target_without_exceptions,
-        .optimize = optimize,
-    });
-    root_without_exceptions.addImport("c", c_with_exceptions);
-    const c_feature = b.addObject(.{
-        .name = "root-no-feature-c-feature",
-        .root_module = root_without_exceptions,
-    });
-    run_step.dependOn(&c_feature.step);
+    for ([_][]const u8{ "-fwasm-exceptions", "-fexceptions" }) |flag| {
+        const c_with_exceptions = b.createModule(.{
+            .root_source_file = b.path("c_module.zig"),
+            .target = target_with_exceptions,
+            .optimize = optimize,
+        });
+        c_with_exceptions.addCSourceFile(.{
+            .file = b.path("exceptions.cpp"),
+            .flags = &.{flag},
+        });
+        const root_without_exceptions = b.createModule(.{
+            .root_source_file = b.path("root.zig"),
+            .target = target_without_exceptions,
+            .optimize = optimize,
+        });
+        root_without_exceptions.addImport("c", c_with_exceptions);
+        const c_feature = b.addObject(.{
+            .name = "root-no-feature-c-feature",
+            .root_module = root_without_exceptions,
+        });
+        run_step.dependOn(&c_feature.step);
+    }
 
     for ([_]std.Target.Os.Tag{ .wasip2, .wasip3 }) |os_tag| {
         const target = b.resolveTargetQuery(.{
