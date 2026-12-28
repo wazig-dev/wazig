@@ -54,6 +54,7 @@ pub fn build(b: *std.Build) void {
     }
 
     addPosixTests(b, optimize, files.getDirectory(), link_step, run_step);
+    addTimerTests(b, optimize, link_step, run_step);
     addArgumentsTests(b, optimize, link_step, run_step);
     addPollTests(b, optimize, .wasip2, files.getDirectory(), link_step, run_step);
     addSetjmpTests(b, optimize, link_step, run_step);
@@ -304,6 +305,29 @@ fn addPosixTests(
             break :run run;
         };
         run.expectStdOutEqual("ok\n");
+        run_step.dependOn(&run.step);
+    }
+}
+
+fn addTimerTests(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    link_step: *std.Build.Step,
+    run_step: *std.Build.Step,
+) void {
+    // `posix.c` waits with libc.
+    for ([_]std.Target.Os.Tag{ .wasi, .wasip2, .wasip3 }) |os_tag| {
+        const exe = b.addExecutable(.{
+            .name = b.fmt("timer-{t}", .{os_tag}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("timer.zig"),
+                .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = os_tag }),
+                .optimize = optimize,
+            }),
+        });
+        link_step.dependOn(&exe.step);
+
+        const run = if (os_tag == .wasip3) addRunPreview3(b, exe, null) else b.addRunArtifact(exe);
         run_step.dependOn(&run.step);
     }
 }

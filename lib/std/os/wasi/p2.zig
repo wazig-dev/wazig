@@ -3303,18 +3303,9 @@ pub fn poll_oneoff(
         const sub = subs[i];
         switch (sub.u.tag) {
             .CLOCK => {
-                const clock_sub = sub.u.u.clock;
-                const is_abstime = (clock_sub.flags & wasi.SUBSCRIPTION_CLOCK_ABSTIME) != 0;
-                const pollable: i32 = if (is_abstime and clock_sub.id == .MONOTONIC)
-                    @"subscribe-instant"(clock_sub.timeout)
-                else
-                    @"subscribe-duration"(clock_sub.timeout);
-                @"[method]pollable.block"(pollable);
-                @"[resource-drop]pollable"(pollable);
-
                 events[out_idx] = .{
                     .userdata = sub.userdata,
-                    .@"error" = .SUCCESS,
+                    .@"error" = waitClock(sub.u.u.clock),
                     .type = .CLOCK,
                     .fd_readwrite = .{
                         .nbytes = 0,
