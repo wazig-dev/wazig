@@ -4760,7 +4760,7 @@ fn createModule(
         };
 
         if (create_module.opts.lld_optional and !create_module.resolved_options.use_lld) {
-            warn("'{s}' has no effect: LLD cannot link this, so wazig's own linker does", .{create_module.cli_linker.?.arg});
+            warn("'{s}' has no effect: wazig links this target with its own linker", .{create_module.cli_linker.?.arg});
         }
     }
 

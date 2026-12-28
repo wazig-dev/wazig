@@ -103,7 +103,8 @@ pub const Options = struct {
     use_llvm: ?bool = null,
     use_lib_llvm: ?bool = null,
     use_lld: ?bool = null,
-    /// `use_lld == true` is only a wish: if LLD cannot do it, use our own linker instead of failing.
+    /// `use_lld == true` is only a wish: where our own linker is the better or the only choice, use
+    /// that instead of failing.
     lld_optional: bool = false,
     use_clang: ?bool = null,
     use_new_linker: ?bool = null,
@@ -439,7 +440,10 @@ pub fn resolve(options: Options) ResolveError!Config {
             break :b false;
         }
 
-        if (options.use_lld) |x| break :b x;
+        if (options.use_lld) |x| {
+            if (x and options.lld_optional and target_util.preferNewLinkerOverLld(target)) break :b false;
+            break :b x;
+        }
 
         // If the user didn't specify whether to use LLD but did specify to use the new linker,
         // assume no LLD.

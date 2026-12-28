@@ -46,6 +46,7 @@ pub fn build(b: *std.Build) void {
     compile.addFileArg(b.path("add.c"));
     _ = compile.addPrefixedOutputFileArg("-o", "add.o");
     compile.expectStdErrEqual("");
+    compile.expectExitCode(0);
     run_step.dependOn(&compile.step);
 
     // For native targets, build systems ask for linkers that we do not have.
