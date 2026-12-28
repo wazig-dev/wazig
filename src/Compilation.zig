@@ -3976,13 +3976,11 @@ pub fn saveState(comp: *Compilation) !void {
             // TODO add as header fields
             // entry_resolution: FunctionImport.Resolution
             // function_exports_len: u32
-            // global_exports_len: u32
-            // functions_end_prelink: u32
-            // globals_end_prelink: u32
             // error_name_table_ref_count: u32
             // tag_name_table_ref_count: u32
             // any_tls_relocs: bool
             // any_passive_inits: bool
+            // zcu_passive_inits: bool
         },
         else => log.err("TODO implement saving linker state for {s}", .{@tagName(lf.tag)}),
     }

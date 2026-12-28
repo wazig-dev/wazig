@@ -1797,16 +1797,6 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
     const wasm_exception_handling = target.cpu.has(.wasm, .exception_handling);
 
     const is_obj = comp.config.output_mode == .Obj;
-    const compiler_rt_path: ?Cache.Path = blk: {
-        if (comp.compiler_rt_lib) |lib| break :blk lib.full_object_path;
-        if (comp.compiler_rt_obj) |obj| break :blk obj.full_object_path;
-        break :blk null;
-    };
-    const ubsan_rt_path: ?Cache.Path = blk: {
-        if (comp.ubsan_rt_lib) |lib| break :blk lib.full_object_path;
-        if (comp.ubsan_rt_obj) |obj| break :blk obj.full_object_path;
-        break :blk null;
-    };
 
     if (is_obj) {
         // LLD's WASM driver does not support the equivalent of `-r` so we do a simple file copy
@@ -2089,22 +2079,8 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
             try argv.append(try p.toString(arena));
         }
 
-        if (is_exe_or_dyn_lib) {
-            if (comp.libcxxabi_static_lib) |lib| try argv.append(try lib.full_object_path.toString(arena));
-            if (comp.libcxx_static_lib) |lib| try argv.append(try lib.full_object_path.toString(arena));
-            if (comp.config.link_libunwind) {
-                if (comp.libunwind_static_lib) |lib| try argv.append(try lib.full_object_path.toString(arena));
-            }
-            if (comp.zigc_static_lib) |zigc| try argv.append(try zigc.full_object_path.toString(arena));
-            if (wasi_setjmp_lib) |lib| try argv.append(try lib.full_object_path.toString(arena));
-        }
-
-        if (compiler_rt_path) |p| {
-            try argv.append(try p.toString(arena));
-        }
-
-        if (ubsan_rt_path) |p| {
-            try argv.append(try p.toStringZ(arena));
+        for (link.File.Wasm.runtimeLibraries(comp)) |library| {
+            if (library) |path| try argv.append(try path.toString(arena));
         }
 
         try spawnLldExtra(comp, arena, argv.items, .{

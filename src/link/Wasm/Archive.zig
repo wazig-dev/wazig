@@ -304,8 +304,6 @@ pub fn parseObject(
     file_contents: []const u8,
     object_offset: u32,
     path: Path,
-    host_name: Wasm.OptionalString,
-    scratch_space: *Object.ScratchSpace,
     must_link: bool,
     gc_sections: bool,
 ) !Object {
@@ -339,7 +337,7 @@ pub fn parseObject(
     }
     const contents = file_contents[object_offset + @sizeOf(Header) ..][0..object_file_size];
 
-    return Object.parse(wasm, contents, path, object_name, host_name, scratch_space, must_link, gc_sections);
+    return Object.parse(wasm, contents, path, object_name, must_link, gc_sections);
 }
 
 test "Archive.parse bounds checking on empty and truncated inputs" {

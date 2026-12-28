@@ -275,8 +275,6 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         }
     }
 
-    // The previous update may have found the entry in Zig code that no longer exists.
-    if (wasm.entry_resolution.isNavOrUnresolved(wasm)) wasm.entry_resolution = .unresolved;
     const entry_name = if (wasm.entry_resolution == .unresolved) wasm.entry_name else .none;
 
     if (comp.zcu) |zcu| {
@@ -502,6 +500,9 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                         f.data_imports.swapRemoveAt(i);
                         continue;
                     }
+                } else if (!is_obj and Wasm.ObjectDataImport.Resolution.fromSyntheticName(wasm, symbol_name) != null) {
+                    f.data_imports.swapRemoveAt(i);
+                    continue;
                 }
                 i += 1;
             }
@@ -671,12 +672,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 id.flags(wasm).binding == .strong
             else
                 false;
-            if (has_export or has_strong_import) {
-                if (import.resolution != .unresolved and import.resolution.unpack(wasm) == .weak_function) {
-                    import.resolution = .unresolved;
-                }
-                continue;
-            }
+            if (has_export or has_strong_import) continue;
             if (import.resolution == .unresolved) {
                 const import_index: Wasm.FunctionImport.Index = @fromBackingInt(@intCast(i));
                 try wasm.markFunctionImport(name, import, import_index);
@@ -695,6 +691,17 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     }
 
     if (!is_obj) {
+        // `prelink` made a global for the address of each of these variables.
+        var data_i: usize = 0;
+        while (data_i < f.missing_exports.entries.len) {
+            const name = f.missing_exports.keys()[data_i];
+            const has_global = if (wasm.exportedDataGlobal(name)) |got| wasm.got_globals.contains(got) else false;
+            if (has_global) {
+                try exportObjectDataAddress(wasm, name);
+                f.missing_exports.swapRemoveAt(data_i);
+            } else data_i += 1;
+        }
+
         try wasm.exportSyntheticObjectGlobals(gpa, &f.missing_exports);
 
         if (wasm.shouldExportStackPointer()) {
@@ -773,11 +780,9 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
 
     if (entry_name.unwrap()) |name| {
         if (wasm.entry_resolution == .unresolved) {
-            if ((target.os.tag == .wasip2 or target.os.tag == .wasip3) and comp.config.wasi_exec_model == .reactor and
-                name == wasm.preloaded_strings._initialize)
-            {
-                wasm.entry_name = .none;
-            } else {
+            const is_optional = (target.os.tag == .wasip2 or target.os.tag == .wasip3) and
+                comp.config.wasi_exec_model == .reactor and name == wasm.preloaded_strings._initialize;
+            if (!is_optional) {
                 var err = try diags.addErrorWithNotes(1);
                 try err.addMsg("entry symbol '{s}' missing", .{name.slice(wasm)});
                 err.addNote("'-fno-entry' suppresses this error", .{});
@@ -842,20 +847,26 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         const out_index = Wasm.OutputFunctionIndex.fromIpNavOptional(wasm, nav_index) orelse continue;
         f.indirect_function_table.putAssumeCapacity(out_index, {});
     }
-    for (wasm.object_indirect_function_import_set.keys()) |symbol_name|
+    for (wasm.object_indirect_function_import_set.keys()) |symbol_name| {
+        if (wasm.isUndefinedWeakFunction(symbol_name)) continue;
         f.indirect_function_table.putAssumeCapacity(.fromSymbolName(wasm, symbol_name), {});
+    }
     for (wasm.object_indirect_function_set.keys()) |object_function_index|
         f.indirect_function_table.putAssumeCapacity(.fromObjectFunction(wasm, object_function_index), {});
 
     try f.sorted_init_funcs.ensureUnusedCapacity(gpa, wasm.object_init_funcs.items.len);
-    for (wasm.object_init_funcs.items) |init_func| {
-        const func = init_func.function_index.ptr(wasm);
-        if (!func.object_index.ptr(wasm).is_included) continue;
-        f.sorted_init_funcs.appendAssumeCapacity(init_func);
+    for (wasm.objects.items) |*object| {
+        if (!object.is_included) continue;
+        for (wasm.object_init_funcs.items[object.init_funcs.off..][0..object.init_funcs.len]) |init_func| {
+            var resolved = init_func;
+            resolved.function_index = init_func.resolve(wasm);
+            f.sorted_init_funcs.appendAssumeCapacity(resolved);
+        }
     }
     if (f.sorted_init_funcs.items.len > 0) {
-        // Zig has no constructors so these are only for object file inputs.
-        mem.sortUnstable(Wasm.InitFunc, f.sorted_init_funcs.items, {}, Wasm.InitFunc.lessThan);
+        // Zig has no constructors so these are only for object file inputs. Those of the same
+        // priority run in link order.
+        mem.sort(Wasm.InitFunc, f.sorted_init_funcs.items, {}, Wasm.InitFunc.lessThan);
         if (!is_obj) try wasm.functions.put(gpa, .__wasm_call_ctors, {});
     }
 
@@ -1029,6 +1040,8 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     const virtual_addrs = &f.virtual_addrs;
     virtual_addrs.* = .{
         .global_base = undefined,
+        .data_end = undefined,
+        .stack_low = undefined,
         .stack_pointer = undefined,
         .heap_base = undefined,
         .heap_end = undefined,
@@ -1041,6 +1054,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
 
     if (place_stack_first and !is_obj) {
         memory_ptr = stack_alignment.forward(memory_ptr);
+        virtual_addrs.stack_low = memory_ptr;
         memory_ptr = std.math.add(u64, memory_ptr, wasm.base.stack_size) catch {
             diags.addError("stack size {d} overflows the memory address space", .{wasm.base.stack_size});
             return error.AlreadyReported;
@@ -1159,8 +1173,11 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         };
     }
 
+    virtual_addrs.data_end = memory_ptr;
+
     if (!place_stack_first and !is_obj) {
         memory_ptr = stack_alignment.forward(memory_ptr);
+        virtual_addrs.stack_low = memory_ptr;
         memory_ptr = std.math.add(u64, memory_ptr, wasm.base.stack_size) catch {
             diags.addError("stack size {d} overflows the memory address space", .{wasm.base.stack_size});
             return error.AlreadyReported;
@@ -1528,6 +1545,13 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                             is64,
                         );
                     },
+                    .tls_data_import => |name| try appendGlobal(
+                        gpa,
+                        binary_bytes,
+                        0,
+                        RelocAddr.fromSymbolNameTls(wasm, name, 0).addr,
+                        is64,
+                    ),
                     .function => |function| try appendGlobal(
                         gpa,
                         binary_bytes,
@@ -2442,6 +2466,9 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
 
 const VirtualAddrs = struct {
     global_base: u64,
+    data_end: u64,
+    stack_low: u64,
+    /// The initial value, which is the upper end of the stack.
     stack_pointer: u64,
     heap_base: u64,
     heap_end: u64,
@@ -2880,7 +2907,7 @@ fn registerZigDataExport(
     symbol: DataExportSymbol,
 ) Allocator.Error!bool {
     if (wasm.object_data_imports.getPtr(name)) |import| {
-        if (import.resolution != .unresolved) {
+        if (import.resolution != .unresolved and !import.resolution.isSynthetic()) {
             if (import.flags.binding != .weak or symbol.flags.binding == .weak) return false;
         }
     }
@@ -2894,8 +2921,7 @@ fn exportObjectDataAddress(wasm: *Wasm, name: String) !void {
     const import_index: Wasm.ObjectDataImport.Index = @fromBackingInt(@intCast(import_index_usize));
     try wasm.markDataImport(name, import_index.value(wasm), import_index);
 
-    const got: Wasm.GotGlobal = .{ .data_import = name };
-    const got_index = wasm.got_globals.getIndex(got).?;
+    const got_index = wasm.got_globals.getIndex(wasm.exportedDataGlobal(name).?).?;
     const resolution: Wasm.GlobalImport.Resolution = .pack(wasm, .{
         .got_global = @fromBackingInt(@intCast(got_index)),
     });
@@ -3684,18 +3710,8 @@ const RelocAddr = struct {
 
     fn fromSymbolNameTls(wasm: *const Wasm, name: String, addend: i64) RelocAddr {
         const flush = &wasm.flush_buffer;
-        if (wasm.object_data_imports.getPtr(name)) |import| {
-            if (import.flags.binding != .weak and import.resolution != .unresolved) {
-                return fromDataLocTls(flush, import.resolution.dataLoc(wasm), addend);
-            }
-        }
-        if (flush.data_exports.get(name)) |symbol| {
-            return fromDataLocTls(flush, symbol.resolution.dataLoc(wasm), addend);
-        }
-        if (wasm.object_data_imports.getPtr(name)) |import| {
-            if (import.flags.binding == .weak and import.resolution != .unresolved) {
-                return fromDataLocTls(flush, import.resolution.dataLoc(wasm), addend);
-            }
+        if (wasm.dataResolutionByName(name)) |resolution| {
+            return fromDataLocTls(flush, resolution.dataLoc(wasm), addend);
         }
         if (wasm.data_imports.get(name)) |id| {
             return fromDataLocTls(flush, .fromDataImportId(wasm, id), addend);

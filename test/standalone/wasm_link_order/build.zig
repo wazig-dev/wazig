@@ -1,0 +1,132 @@
+//! Links with wazig's own WebAssembly linker and with `wasm-ld`, which must agree.
+
+const std = @import("std");
+
+const Linker = enum {
+    own,
+    lld,
+
+    fn flag(linker: Linker) []const u8 {
+        return switch (linker) {
+            .own => "-fno-lld",
+            .lld => "-flld",
+        };
+    }
+};
+
+pub fn build(b: *std.Build) void {
+    const optimize = b.standardOptimizeOption(.{});
+    const run_step = b.step("run", "Run the programs of both WebAssembly linkers");
+
+    for (std.enums.values(Linker)) |linker| {
+        const sources = link(b, optimize, linker, "sources");
+        for ([_][]const u8{ "first.c", "second.c", "third.c", "init.c" }) |source| sources.addFileArg(b.path(source));
+        expectOutput(b, run_step, sources, "constructors 123, weak function 1\n");
+
+        const objects = link(b, optimize, linker, "objects");
+        objects.addFileArg(compile(b, optimize, "main.c"));
+        objects.addFileArg(compile(b, optimize, "constructor.c"));
+        expectOutput(b, run_step, objects, "constructors 4\n");
+
+        const hook = link(b, optimize, linker, "a weak function that Zig code defines");
+        hook.addArg(switch (linker) {
+            .own => "-fno-llvm",
+            .lld => "-fllvm",
+        });
+        hook.addFileArg(b.path("hook.zig"));
+        hook.addFileArg(b.path("hook.c"));
+        expectOutput(b, run_step, hook, "hook called 1 times\n");
+
+        const ar = b.addSystemCommand(&.{ b.graph.zig_exe, "ar", "rcs" });
+        const archive = ar.addOutputFileArg("libconstructor.a");
+        ar.addFileArg(compile(b, optimize, "constructor.c"));
+        const whole_archive = b.addSystemCommand(&.{ b.graph.zig_exe, "cc", "-target", "wasm32-wasi" });
+        whole_archive.addArg(switch (linker) {
+            .own => "-fuse-ld=wazig",
+            .lld => "-fuse-ld=lld",
+        });
+        whole_archive.setName(b.fmt("link whole archive with {t}", .{linker}));
+        whole_archive.addFileArg(compile(b, optimize, "main.c"));
+        whole_archive.addArg("-Wl,--whole-archive");
+        whole_archive.addFileArg(archive);
+        const program = whole_archive.addPrefixedOutputFileArg("-o", "program.wasm");
+        expectProgramOutput(b, run_step, whole_archive, program, "constructors 4\n");
+    }
+
+    // LLD does not merge objects.
+    const merge = zig(b, "build-obj", optimize, .own);
+    merge.addFileArg(compile(b, optimize, "main.c"));
+    merge.addFileArg(compile(b, optimize, "constructor.c"));
+    const merged = merge.addPrefixedOutputFileArg("-femit-bin=", "merged.o");
+    for (std.enums.values(Linker)) |linker| {
+        const command = link(b, optimize, linker, "merged");
+        command.addFileArg(merged);
+        expectOutput(b, run_step, command, "constructors 4\n");
+    }
+
+    // Only link by default, because running needs Wasmtime.
+    const link_step = b.step("link", "Link the programs without running them");
+    for (run_step.dependencies.items) |run_program| {
+        for (run_program.dependencies.items) |link_program| link_step.dependOn(link_program);
+    }
+    b.default_step = link_step;
+}
+
+fn zig(
+    b: *std.Build,
+    subcommand: []const u8,
+    optimize: std.builtin.OptimizeMode,
+    linker: Linker,
+) *std.Build.Step.Run {
+    return b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        subcommand,
+        "-target",
+        "wasm32-wasi",
+        b.fmt("-O{t}", .{optimize}),
+        "-lc",
+        linker.flag(),
+    });
+}
+
+fn link(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    linker: Linker,
+    name: []const u8,
+) *std.Build.Step.Run {
+    const command = zig(b, "build-exe", optimize, linker);
+    command.setName(b.fmt("link {s} with {t}", .{ name, linker }));
+    return command;
+}
+
+fn compile(b: *std.Build, optimize: std.builtin.OptimizeMode, source: []const u8) std.Build.LazyPath {
+    const command = zig(b, "build-obj", optimize, .own);
+    command.addFileArg(b.path(source));
+    return command.addPrefixedOutputFileArg("-femit-bin=", b.fmt("{s}.o", .{source}));
+}
+
+/// Adds the output file to the command, which must be complete apart from that, and runs the program.
+fn expectOutput(
+    b: *std.Build,
+    run_step: *std.Build.Step,
+    command: *std.Build.Step.Run,
+    expected: []const u8,
+) void {
+    const program = command.addPrefixedOutputFileArg("-femit-bin=", "program.wasm");
+    expectProgramOutput(b, run_step, command, program, expected);
+}
+
+fn expectProgramOutput(
+    b: *std.Build,
+    run_step: *std.Build.Step,
+    command: *std.Build.Step.Run,
+    program: std.Build.LazyPath,
+    expected: []const u8,
+) void {
+    const run = b.addSystemCommand(&.{ "wasmtime", "run" });
+    run.addFileArg(program);
+    run.setName(b.fmt("run: {s}", .{command.step.name}));
+    run.expectStdOutEqual(expected);
+    run_step.dependOn(&run.step);
+}
