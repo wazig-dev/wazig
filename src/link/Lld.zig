@@ -535,6 +535,11 @@ fn coffLink(lld: *Lld, arena: Allocator) !void {
                 if (try zcuExports(zcu, symbol)) try argv.append(try arena.print("-INCLUDE:{s}{s}", .{ prefix, symbol }));
             }
         };
+        // Only 32-bit x86 uses `.eh_frame`. LLD does not count what this section refers to, so it would
+        // remove the function that finds the handler of a C++ exception.
+        if (comp.config.lto != .none and comp.config.link_libcpp and target.cpu.arch == .x86 and target.abi.isGnu()) {
+            try argv.append("-INCLUDE:___gxx_personality_v0");
+        }
 
         if (is_dyn_lib) {
             try argv.append("-DLL");
@@ -1777,7 +1782,7 @@ fn ordinaryCxxBitcodeNote(comp: *Compilation, arena: Allocator) !?[]const u8 {
     );
 }
 
-fn wasmUseLegacyEh(comp: *const Compilation) bool {
+pub fn wasmUseLegacyEh(comp: *const Compilation) bool {
     var use_legacy: ?bool = null;
     updateWasmUseLegacyEh(&use_legacy, comp.global_cc_argv);
     updateWasmUseLegacyEh(&use_legacy, comp.root_mod.cc_argv);

@@ -25,6 +25,7 @@
 #include <llvm/Analysis/TargetTransformInfo.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/IR/DiagnosticInfo.h>
+#include <llvm/IR/DiagnosticPrinter.h>
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/LegacyPassManager.h>
@@ -33,6 +34,7 @@
 #include <llvm/IR/PassManager.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/InitializePasses.h>
+#include <llvm/LTO/LTO.h>
 #include <llvm/MC/TargetRegistry.h>
 #include <llvm/Passes/OptimizationLevel.h>
 #include <llvm/Passes/PassBuilder.h>
@@ -40,6 +42,7 @@
 #include <llvm/Object/Archive.h>
 #include <llvm/Object/ArchiveWriter.h>
 #include <llvm/PassRegistry.h>
+#include <llvm/Support/Caching.h>
 #include <llvm/Support/CommandLine.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/Process.h>
@@ -499,6 +502,133 @@ bool ZigLLVMWriteArchive(const char *archive_name, const char **file_names, size
         return true;
     }
 
+    return false;
+}
+
+bool ZigLLVMReadBitcodeSymbols(const char *bytes_ptr, size_t bytes_len, const char *arch, void *context,
+    void (*on_symbol)(void *context, const ZigLLVMBitcodeSymbol *symbol), char **error_message)
+{
+    Expected<std::unique_ptr<lto::InputFile>> file =
+        lto::InputFile::create(MemoryBufferRef(StringRef(bytes_ptr, bytes_len), "bitcode"));
+    if (!file) {
+        *error_message = strdup(toString(file.takeError()).c_str());
+        return true;
+    }
+    const Triple triple((*file)->getTargetTriple());
+    if (triple.getArchName() != arch) {
+        *error_message = strdup(("it is for " + triple.getArchName() + ", not for " + arch).str().c_str());
+        return true;
+    }
+
+    const auto comdats = (*file)->getComdatTable();
+    for (const lto::InputFile::Symbol &symbol : (*file)->symbols()) {
+        const StringRef name = symbol.getName();
+        const int comdat_index = symbol.getComdatIndex();
+        const StringRef comdat_name = comdat_index == -1 ? StringRef() : comdats[comdat_index].first;
+        const ZigLLVMBitcodeSymbol info = {
+            name.data(),
+            name.size(),
+            comdat_index == -1 ? nullptr : comdat_name.data(),
+            comdat_name.size(),
+            symbol.isUndefined(),
+            symbol.isWeak(),
+            symbol.getVisibility() != GlobalValue::DefaultVisibility,
+            symbol.isExecutable(),
+            symbol.isTLS(),
+        };
+        on_symbol(context, &info);
+    }
+    return false;
+}
+
+bool ZigLLVMRunLto(const ZigLLVMLtoInput *inputs_ptr, size_t inputs_len, const char *cpu,
+    const char *features, unsigned opt_level, ZigLLVMLtoReloc reloc, bool wasm_exceptions, void *context,
+    void (*on_object)(void *context, const char *bytes_ptr, size_t bytes_len), char **error_message)
+{
+    std::string errors;
+    std::mutex mutex;
+
+    lto::Config config;
+    // For code that LLVM adds. Functions in the bitcode have their own features.
+    config.CPU = cpu;
+    SmallVector<StringRef> features_list;
+    StringRef(features).split(features_list, ',', -1, false);
+    for (StringRef feature : features_list) config.MAttrs.push_back(feature.str());
+    config.Options.UseInitArray = true;
+    // The linker removes unused functions and data by section.
+    config.Options.FunctionSections = true;
+    config.Options.DataSections = true;
+    // LTO does not inherit Clang's exception settings from the bitcode.
+    if (wasm_exceptions) config.Options.ExceptionModel = ExceptionHandling::Wasm;
+    switch (reloc) {
+        case ZigLLVMLtoReloc_Static: config.RelocModel = Reloc::Static; break;
+        case ZigLLVMLtoReloc_PIC: config.RelocModel = Reloc::PIC_; break;
+        case ZigLLVMLtoReloc_AsCompiled: config.RelocModel = std::nullopt; break;
+    }
+    config.OptLevel = opt_level;
+    config.CGOptLevel = *CodeGenOpt::getLevel(opt_level);
+    config.DiagHandler = [&](const DiagnosticInfo &info) {
+        std::string text;
+        raw_string_ostream stream(text);
+        DiagnosticPrinterRawOStream printer(stream);
+        info.print(printer);
+
+        std::lock_guard<std::mutex> guard(mutex);
+        switch (info.getSeverity()) {
+            case DS_Error:
+                if (!errors.empty()) errors += "\n";
+                errors += text;
+                break;
+            case DS_Warning:
+                errs() << "warning: " << text << "\n";
+                break;
+            case DS_Remark:
+            case DS_Note:
+                errs() << "note: " << text << "\n";
+                break;
+        }
+    };
+
+    lto::LTO lto(std::move(config), lto::createInProcessThinBackend(heavyweight_hardware_concurrency()));
+
+    auto fail = [&](Error err) {
+        std::string text = toString(std::move(err));
+        if (!errors.empty()) text = errors + "\n" + text;
+        *error_message = strdup(text.c_str());
+        return true;
+    };
+
+    for (size_t i = 0; i < inputs_len; i += 1) {
+        const ZigLLVMLtoInput &input = inputs_ptr[i];
+        Expected<std::unique_ptr<lto::InputFile>> file =
+            lto::InputFile::create(MemoryBufferRef(StringRef(input.bytes_ptr, input.bytes_len), input.id));
+        if (!file) return fail(file.takeError());
+
+        const size_t symbols_len = (*file)->symbols().size();
+        if (symbols_len != input.resolutions_len)
+            return fail(createStringError("%s: the number of symbols changed", input.id));
+        std::vector<lto::SymbolResolution> resolutions(symbols_len);
+        for (size_t j = 0; j < symbols_len; j += 1) {
+            resolutions[j].Prevailing = (input.resolutions_ptr[j] & ZigLLVMLtoResolution_Prevailing) != 0;
+            resolutions[j].VisibleToRegularObj = (input.resolutions_ptr[j] & ZigLLVMLtoResolution_Visible) != 0;
+        }
+        if (Error err = lto.add(std::move(*file), resolutions)) return fail(std::move(err));
+    }
+
+    // Threads write to different elements at the same time.
+    std::vector<SmallString<0>> objects(lto.getMaxTasks());
+    Error err = lto.run([&](unsigned task, const Twine &) {
+        return std::make_unique<CachedFileStream>(std::make_unique<raw_svector_ostream>(objects[task]));
+    });
+    if (err) return fail(std::move(err));
+    if (!errors.empty()) {
+        *error_message = strdup(errors.c_str());
+        return true;
+    }
+
+    for (const SmallString<0> &object : objects) {
+        if (!object.empty()) on_object(context, object.data(), object.size());
+    }
     return false;
 }
 

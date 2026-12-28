@@ -79,12 +79,15 @@ pub fn build(b: *std.Build) void {
             .os_tag = os_tag,
             .cpu_features_add = std.Target.wasm.featureSet(&.{.exception_handling}),
         });
-        for ([_]std.zig.LtoMode{ .none, .full, .thin }) |lto| {
-            const exe = addExecutable(b, target, optimize, b.fmt("eh-{t}-{t}", .{ os_tag, lto }));
+        for ([_]std.zig.LtoMode{ .none, .full, .thin }) |lto| for ([_]bool{ true, false }) |use_lld| {
+            const exe = addExecutable(b, target, optimize, b.fmt("eh-{t}-{t}-{s}", .{
+                os_tag, lto, if (use_lld) "lld" else "no-lld",
+            }));
             exe.lto = lto;
+            exe.use_lld = use_lld;
             link_step.dependOn(&exe.step);
             addRun(b, run_step, exe, os_tag, main_output);
-        }
+        };
 
         // The CPU feature is enough for C++.
         const feature_only_cxx = b.addExecutable(.{
@@ -94,11 +97,6 @@ pub fn build(b: *std.Build) void {
         feature_only_cxx.root_module.addCSourceFiles(.{ .files = &.{ "main.cpp", "archive_exceptions.cpp" } });
         link_step.dependOn(&feature_only_cxx.step);
         addRun(b, run_step, feature_only_cxx, os_tag, main_output);
-
-        const no_lld = addExecutable(b, target, optimize, b.fmt("eh-{t}-no-lld", .{os_tag}));
-        no_lld.use_lld = false;
-        link_step.dependOn(&no_lld.step);
-        addRun(b, run_step, no_lld, os_tag, main_output);
 
         const archive = b.addLibrary(.{
             .linkage = .static,
@@ -172,9 +170,13 @@ pub fn build(b: *std.Build) void {
             .cpu_features_add = std.Target.wasm.featureSet(&.{.exception_handling}),
         });
 
-        const threads = addThreadedExecutable(b, target, optimize, b.fmt("eh-threads-{t}", .{cpu_arch}), "threads.cpp");
-        link_step.dependOn(&threads.step);
-        addThreadedRun(b, run_step, threads, cpu_arch, null);
+        for ([_]std.zig.LtoMode{ .none, .full, .thin }) |lto| {
+            const name = b.fmt("eh-threads-{t}-{t}", .{ cpu_arch, lto });
+            const threads = addThreadedExecutable(b, target, optimize, name, "threads.cpp");
+            threads.lto = lto;
+            link_step.dependOn(&threads.step);
+            addThreadedRun(b, run_step, threads, cpu_arch, null);
+        }
 
         const terminate = addThreadedExecutable(b, target, optimize, b.fmt("eh-thread-terminate-{t}", .{cpu_arch}), "thread_terminate.cpp");
         link_step.dependOn(&terminate.step);

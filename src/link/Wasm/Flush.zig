@@ -786,24 +786,24 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         for (f.function_imports.keys(), f.function_imports.values()) |name, function_import_id| {
             if (function_import_id.undefinedAllowed(wasm)) continue;
             const src_loc = function_import_id.sourceLocation(wasm);
-            src_loc.addError(wasm, "undefined function: {s}", .{name.slice(wasm)});
+            src_loc.addUndefinedError(wasm, "function", name);
         }
         for (f.global_imports.keys(), f.global_imports.values()) |name, global_import_id| {
             const src_loc = global_import_id.sourceLocation(wasm);
-            src_loc.addError(wasm, "undefined global: {s}", .{name.slice(wasm)});
+            src_loc.addUndefinedError(wasm, "global", name);
         }
         for (f.tag_imports.keys(), f.tag_imports.values()) |name, tag_import_id| {
             const src_loc = tag_import_id.value(wasm).source_location;
-            src_loc.addError(wasm, "undefined tag: {s}", .{name.slice(wasm)});
+            src_loc.addUndefinedError(wasm, "tag", name);
         }
         for (wasm.table_imports.keys(), wasm.table_imports.values()) |name, table_import_id| {
             if (wasm.import_table and name == wasm.preloaded_strings.__indirect_function_table) continue;
             const src_loc = table_import_id.value(wasm).source_location;
-            src_loc.addError(wasm, "undefined table: {s}", .{name.slice(wasm)});
+            src_loc.addUndefinedError(wasm, "table", name);
         }
         for (f.data_imports.keys(), f.data_imports.values()) |name, data_import_id| {
             const src_loc = data_import_id.sourceLocation(wasm);
-            src_loc.addError(wasm, "undefined data: {s}", .{name.slice(wasm)});
+            src_loc.addUndefinedError(wasm, "data", name);
         }
     }
 
@@ -2379,19 +2379,15 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     // Finally, write the entire binary into the file.
     var file_writer = wasm.base.file.?.writer(io, &.{});
     if (wasm.base.isStaticLib()) {
-        const builder = &wasm.archive_builder;
-        // restore for incremental
-        const file_names_len = builder.file_names.items.len;
-        defer builder.file_names.shrinkRetainingCapacity(file_names_len);
-        const members_len = builder.members.items.len;
-        defer builder.members.shrinkRetainingCapacity(members_len);
-        const symbol_names_len = builder.symbol_names.items.len;
-        defer builder.symbol_names.shrinkRetainingCapacity(symbol_names_len);
-        const symbol_offsets_len = builder.symbol_offsets.items.len;
-        defer builder.symbol_offsets.shrinkRetainingCapacity(symbol_offsets_len);
+        var builder: Wasm.Archive.Builder = .{};
+        defer builder.deinit(gpa);
+        for (wasm.inputs.items) |input| switch (input) {
+            .member => |member| try builder.appendWithSymbols(gpa, member.name, member.contents, member.symbols.items),
+            else => {},
+        };
 
         // TODO: pass ZCU data and symbols to write, so reparsing not needed
-        if (comp.zcu != null) {
+        if (comp.zcu != null and comp.zcu.?.llvm_object == null) {
             const name = try std.fmt.allocPrint(gpa, "{s}_zcu.o", .{comp.root_name});
             defer gpa.free(name);
             try builder.append(gpa, name, binary_bytes.items);
@@ -2666,7 +2662,7 @@ const FunctionExport = struct {
 
 fn isArchiveFunction(wasm: *const Wasm, function_index: Wasm.FunctionIndex) bool {
     return switch (function_index.ptr(wasm).unpack(wasm)) {
-        .object_function => |i| i.ptr(wasm).object_index.ptr(wasm).archive_member_name != .none,
+        .object_function => |i| wasm.lto.isFromLibrary(wasm, i),
         else => false,
     };
 }
@@ -2693,8 +2689,7 @@ fn mergeFunctionExports(
     }
     for ([_]bool{ false, true }) |archive_members| {
         for (wasm.object_function_exports.items) |exp| {
-            const object = exp.function_index.ptr(wasm).object_index.ptr(wasm);
-            if ((object.archive_member_name != .none) != archive_members) continue;
+            if (wasm.lto.isFromLibrary(wasm, exp.function_index) != archive_members) continue;
             const function_index = exp.functionIndex(wasm) orelse continue;
             const gop = try exports.getOrPut(gpa, exp.name);
             if (!gop.found_existing or gop.value_ptr.automatic) {

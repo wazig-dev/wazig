@@ -1,6 +1,5 @@
 const Object = @This();
 
-const build_options = @import("build_options");
 const link = @import("../../link.zig");
 const Wasm = @import("../Wasm.zig");
 const Alignment = Wasm.Alignment;
@@ -304,19 +303,6 @@ pub const ScratchSpace = struct {
     }
 };
 
-/// With LTO, compilers write LLVM bitcode instead of WebAssembly objects.
-pub fn failBitcode(wasm: *Wasm, path: Path, archive_member_name: ?[]const u8) error{AlreadyReported} {
-    const reason = if (build_options.have_llvm)
-        "wazig's own linker cannot link it: use LLD, or compile it without -flto"
-    else
-        "this compiler was built without LLVM: compile it without -flto";
-    return wasm.base.comp.link_diags.failParse(
-        path,
-        "{s} is LLVM bitcode, for example from -flto, and " ++ reason,
-        .{archive_member_name orelse "this file"},
-    );
-}
-
 pub fn parse(
     wasm: *Wasm,
     bytes: []const u8,
@@ -324,8 +310,6 @@ pub fn parse(
     archive_member_name: ?[]const u8,
     is_root: bool,
 ) anyerror!Object {
-    if (link.isLlvmBitcode(bytes)) return failBitcode(wasm, path, archive_member_name);
-
     var pos: usize = 0;
 
     if (bytes.len < std.wasm.magic.len + std.wasm.version.len or
@@ -1351,6 +1335,24 @@ pub fn resolve(object_index: Wasm.ObjectIndex, wasm: *Wasm) link.Error!void {
     }
 }
 
+/// Whether another definition takes the place of a definition.
+fn isReplaced(
+    wasm: *const Wasm,
+    binding: Wasm.SymbolFlags.Binding,
+    source_location: Wasm.SourceLocation,
+    name: Wasm.String,
+    new_binding: Wasm.SymbolFlags.Binding,
+) bool {
+    if (binding != .weak) return false;
+    if (new_binding != .weak) return true;
+    // The new object is one that LLVM wrote. Its bitcode was maybe the first with a weak definition.
+    if (wasm.lto.stage != .replacing or !wasm.lto.prevails(name)) return false;
+    return switch (source_location.unpack(wasm)) {
+        .object_index => |object| !wasm.lto.isOutput(object),
+        else => true,
+    };
+}
+
 fn resolveSymbol(
     wasm: *Wasm,
     ss: *const ScratchSpace,
@@ -1640,7 +1642,7 @@ fn resolveSymbol(
                     return;
                 }
                 if (gop.value_ptr.resolution == .unresolved or
-                    (gop.value_ptr.flags.binding == .weak and symbol.flags.binding != .weak))
+                    isReplaced(wasm, gop.value_ptr.flags.binding, gop.value_ptr.source_location, name, symbol.flags.binding))
                 {
                     gop.value_ptr.source_location = source_location;
                     gop.value_ptr.module_name = host_name;
@@ -1698,7 +1700,7 @@ fn resolveSymbol(
                     return;
                 }
                 if (gop.value_ptr.resolution == .unresolved or
-                    (gop.value_ptr.flags.binding == .weak and symbol.flags.binding != .weak))
+                    isReplaced(wasm, gop.value_ptr.flags.binding, gop.value_ptr.source_location, name, symbol.flags.binding))
                 {
                     gop.value_ptr.source_location = source_location;
                     gop.value_ptr.module_name = host_name;
@@ -1748,7 +1750,7 @@ fn resolveSymbol(
                     return;
                 }
                 if (gop.value_ptr.resolution == .unresolved or
-                    (gop.value_ptr.flags.binding == .weak and symbol.flags.binding != .weak))
+                    isReplaced(wasm, gop.value_ptr.flags.binding, gop.value_ptr.source_location, name, symbol.flags.binding))
                 {
                     gop.value_ptr.source_location = source_location;
                     gop.value_ptr.module_name = host_name;
@@ -1791,7 +1793,7 @@ fn resolveSymbol(
             const gop = try wasm.object_data_imports.getOrPut(gpa, name);
             if (gop.found_existing) {
                 if (gop.value_ptr.resolution == .unresolved or
-                    (gop.value_ptr.flags.binding == .weak and ptr.flags.binding != .weak))
+                    isReplaced(wasm, gop.value_ptr.flags.binding, gop.value_ptr.source_location, name, ptr.flags.binding))
                 {
                     gop.value_ptr.source_location = source_location;
                     gop.value_ptr.resolution = .fromObjectDataIndex(wasm, index);

@@ -24,6 +24,19 @@ const Header = extern struct {
     }
 };
 
+/// A member of a static library that is written later.
+pub const NewMember = struct {
+    name: []const u8,
+    contents: []const u8,
+    symbols: std.ArrayList([]const u8),
+
+    pub fn deinit(member: *NewMember, gpa: Allocator) void {
+        gpa.free(member.contents);
+        member.symbols.deinit(gpa);
+        member.* = undefined;
+    }
+};
+
 pub const Builder = struct {
     file_names: std.ArrayList(u8) = .empty,
     members: std.ArrayList(u8) = .empty,
@@ -39,6 +52,19 @@ pub const Builder = struct {
     }
 
     pub fn append(b: *Builder, gpa: Allocator, name: []const u8, data: []const u8) !void {
+        var symbols: std.ArrayList([]const u8) = .empty;
+        defer symbols.deinit(gpa);
+        try definedSymbols(gpa, data, &symbols);
+        try b.appendWithSymbols(gpa, name, data, symbols.items);
+    }
+
+    pub fn appendWithSymbols(
+        b: *Builder,
+        gpa: Allocator,
+        name: []const u8,
+        data: []const u8,
+        symbols: []const []const u8,
+    ) !void {
         const member_offset: u32 = @intCast(b.members.items.len);
         const name_offset = b.file_names.items.len;
 
@@ -53,10 +79,7 @@ pub const Builder = struct {
         try w.writeAll(data);
         if (data.len % 2 != 0) try w.writeByte('\n');
 
-        var symbols: std.ArrayList([]const u8) = .empty;
-        defer symbols.deinit(gpa);
-        try definedSymbols(gpa, data, &symbols);
-        for (symbols.items) |symbol| {
+        for (symbols) |symbol| {
             try b.symbol_names.appendSlice(gpa, symbol);
             try b.symbol_names.append(gpa, 0);
             try b.symbol_offsets.append(gpa, member_offset);

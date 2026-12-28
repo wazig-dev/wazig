@@ -171,15 +171,13 @@ const cases = [_]Case{
     .{
         .name = "bitcode that is needed",
         .inputs = &.{ "needs_hook", "[needed strong_hook:lto]" },
-        .linkers = &.{.own},
-        .expect = .{ .failure = "strong_hook.o is LLVM bitcode, for example from -flto" },
+        .expect = .{ .result = "7" },
     },
     .{
         .name = "bitcode without a symbol table",
         .inputs = &.{ "needs_hook", "[strong_hook:lto]", "weak_hook_only" },
         .archive_options = &.{"rcS"},
-        .linkers = &.{.own},
-        .expect = .{ .failure = "'strong_hook.o' is LLVM bitcode, but the archive has no symbol table" },
+        .expect = .{ .result = "7" },
     },
 };
 

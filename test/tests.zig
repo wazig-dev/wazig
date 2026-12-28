@@ -2293,6 +2293,17 @@ pub const incremental_matrix: []const RunnerTarget = &.{
         .linker = .old,
         .pic = .nopic,
     },
+    .{
+        .target = .{
+            .cpu_arch = .wasm32,
+            .os_tag = .wasi,
+            .abi = .none,
+        },
+        .cache_mode = .incremental,
+        .backend = .llvm,
+        .linker = .old,
+        .pic = .nopic,
+    },
     // zorg: its own backend on its main host, where every update links libSystem again.
     .{
         .target = .{

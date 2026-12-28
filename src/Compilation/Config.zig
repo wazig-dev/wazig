@@ -443,7 +443,8 @@ pub fn resolve(options: Options) ResolveError!Config {
             break :b false;
         }
 
-        if (options.lto != null and options.lto != .none) {
+        // For WebAssembly, our own linker can do LTO too.
+        if (options.lto != null and options.lto != .none and target.ofmt != .wasm) {
             if (options.use_lld == false) return error.LtoRequiresLld;
             break :b true;
         }
@@ -536,7 +537,7 @@ pub fn resolve(options: Options) ResolveError!Config {
     };
 
     const lto: std.zig.LtoMode = b: {
-        if (!use_lld) {
+        if (!use_lld and !(target.ofmt == .wasm and build_options.have_llvm)) {
             // zig ld LTO support is tracked by
             // https://github.com/ziglang/zig/issues/8680
             if (options.lto != null and options.lto != .none) return error.LtoRequiresLld;
