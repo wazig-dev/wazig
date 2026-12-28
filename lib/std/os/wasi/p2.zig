@@ -578,20 +578,25 @@ const SocketState = struct {
     udp_in: i32 = -1,
     udp_out: i32 = -1,
     udp_remote: ?IpSocketAddress = null,
+    udp_peek_data: ?[]u8 = null,
+    udp_peek_addr: ?IpSocketAddress = null,
     peek_data: ?[]u8 = null,
     peek_offset: usize = 0,
     rd_eof: bool = false,
+    wr_closed: bool = false,
     pending_error: wasi.errno_t = .SUCCESS,
     rcvtimeo_ns: u64 = 0,
     sndtimeo_ns: u64 = 0,
     reuseaddr: bool = false,
     nodelay: bool = false,
+    network_error: ?NetworkErrorFn = null,
 };
 
-/// The Preview 1 adapter used by wazig reserves descriptors 0 through 127 for
-/// stdio, preopens, files, directories, and pipes. Keep socket descriptors
-/// outside that table so adapter-owned and socket-owned descriptors cannot collide.
-pub const first_socket_fd: wasi.fd_t = 128;
+pub const NetworkErrorFn = *const fn (i32, wasi.errno_t) callconv(.c) wasi.errno_t;
+
+/// The Preview 1 adapter can allocate descriptors through at least 134 after
+/// stdio and preopens. Keep sockets in a disjoint high range.
+pub const first_socket_fd: wasi.fd_t = 4096;
 const socket_fd_base = first_socket_fd;
 const max_socket_descriptors = 4096;
 const SocketGlobalState = struct {
@@ -625,7 +630,7 @@ fn socketState() *SocketGlobalState {
     return &socket_state;
 }
 
-fn socketErrorToErrno(code: u8) wasi.errno_t {
+pub fn socketErrorToErrno(code: u8) wasi.errno_t {
     return switch (code) {
         0 => .IO,
         1 => .ACCES,
@@ -662,6 +667,17 @@ fn socketResult8(ret: *const [8]u8, out: *i32) wasi.errno_t {
     return .SUCCESS;
 }
 
+fn streamErrorToErrno(sock: *SocketState, handle: i32, fallback: wasi.errno_t) wasi.errno_t {
+    if (sock.network_error) |resolve| return resolve(handle, fallback);
+    @"[resource-drop]error"(handle);
+    return fallback;
+}
+
+fn streamResultToErrno(sock: *SocketState, ret: *const [12]u8) wasi.errno_t {
+    if (ret[0] == 0) return .SUCCESS;
+    return if (ret[4] == 1) .PIPE else streamErrorToErrno(sock, std.mem.readInt(i32, ret[8..12], .little), .PIPE);
+}
+
 fn ensureNetwork() i32 {
     const state = socketState();
     if (state.network_handle < 0) state.network_handle = @"instance-network"();
@@ -675,13 +691,13 @@ fn allocSocketFdAtLeast(sock: *SocketState, min_fd: wasi.fd_t) ?wasi.fd_t {
         @memset(slots, null);
         state.socket_slots = slots.ptr;
     }
-    const start: usize = @intCast(@max(socket_fd_base, min_fd));
+    const start: usize = @intCast(@max(socket_fd_base, min_fd) - socket_fd_base);
     const slots = state.socket_slots.?[0..max_socket_descriptors];
     if (start >= slots.len) return null;
     for (slots[start..], start..) |slot, i| {
         if (slot == null) {
             slots[i] = sock;
-            return @intCast(i);
+            return socket_fd_base + @as(wasi.fd_t, @intCast(i));
         }
     }
     return null;
@@ -692,23 +708,24 @@ fn allocSocketFd(sock: *SocketState) ?wasi.fd_t {
 }
 
 fn getSocket(fd: wasi.fd_t) ?*SocketState {
-    if (fd < 0) return null;
+    if (fd < socket_fd_base) return null;
     const slots_ptr = socketState().socket_slots orelse return null;
     const slots = slots_ptr[0..max_socket_descriptors];
-    const idx: usize = @intCast(fd);
+    const idx: usize = @intCast(fd - socket_fd_base);
     if (idx >= slots.len) return null;
     return slots[idx];
 }
 
 fn removeSocket(fd: wasi.fd_t) ?*SocketState {
     const sock = getSocket(fd) orelse return null;
-    const idx: usize = @intCast(fd);
+    const idx: usize = @intCast(fd - socket_fd_base);
     socketState().socket_slots.?[idx] = null;
     return sock;
 }
 
 fn dropSocket(sock: *SocketState) void {
     if (sock.peek_data) |data| std.heap.wasm_allocator.free(data);
+    if (sock.udp_peek_data) |data| std.heap.wasm_allocator.free(data);
     if (sock.input >= 0) @"[resource-drop]input-stream"(sock.input);
     if (sock.output >= 0) @"[resource-drop]output-stream"(sock.output);
     if (sock.udp_in >= 0) udp.@"[resource-drop]incoming-datagram-stream"(sock.udp_in);
@@ -2132,7 +2149,12 @@ fn finishTcpConnect(sock: *SocketState, block: bool) wasi.errno_t {
             return err;
         }
         if (!block) return .INPROGRESS;
-        if (!waitSocket(sock, sock.sndtimeo_ns)) return .AGAIN;
+        if (!waitSocket(sock, sock.sndtimeo_ns)) {
+            if (sock.sndtimeo_ns == 0) return .AGAIN;
+            sock.state = .closed;
+            sock.pending_error = .TIMEDOUT;
+            return .TIMEDOUT;
+        }
     }
 }
 
@@ -2145,7 +2167,16 @@ fn tcpRead(
 ) wasi.errno_t {
     out_read.* = 0;
     if (sock.state != .connected) return .NOTCONN;
+    if (sock.pending_error != .SUCCESS) {
+        const err = sock.pending_error;
+        sock.pending_error = .SUCCESS;
+        return err;
+    }
     if (sock.rd_eof and sock.peek_data == null) return .SUCCESS;
+    if (flags.peek) {
+        const prefetch_err = prefetchTcp(sock);
+        if (prefetch_err != .SUCCESS and prefetch_err != .AGAIN) return prefetch_err;
+    }
     const should_block = !sock.nonblocking and !flags.dontwait;
     const want_all = flags.waitall;
 
@@ -2184,8 +2215,9 @@ fn tcpRead(
                 sock.rd_eof = true;
                 return .SUCCESS;
             }
-            @"[resource-drop]error"(std.mem.readInt(i32, ret[8..12], .little));
-            return if (out_read.* > 0) .SUCCESS else .IO;
+            const err = streamErrorToErrno(sock, std.mem.readInt(i32, ret[8..12], .little), .CONNRESET);
+            sock.pending_error = err;
+            return if (out_read.* > 0) .SUCCESS else err;
         }
         const ptr_addr = std.mem.readInt(usize, ret[4..8], .little);
         const len = std.mem.readInt(usize, ret[8..12], .little);
@@ -2215,7 +2247,8 @@ fn tcpRead(
 }
 
 fn prefetchTcp(sock: *SocketState) wasi.errno_t {
-    if (sock.peek_data != null or sock.rd_eof) return .SUCCESS;
+    if (sock.pending_error != .SUCCESS) return sock.pending_error;
+    if (sock.rd_eof) return .SUCCESS;
     var ret: [12]u8 align(4) = @splat(0);
     @"[method]input-stream.read"(sock.input, 65536, &ret);
     if (ret[0] != 0) {
@@ -2223,17 +2256,26 @@ fn prefetchTcp(sock: *SocketState) wasi.errno_t {
             sock.rd_eof = true;
             return .SUCCESS;
         }
-        @"[resource-drop]error"(std.mem.readInt(i32, ret[8..12], .little));
-        return .IO;
+        const err = streamErrorToErrno(sock, std.mem.readInt(i32, ret[8..12], .little), .CONNRESET);
+        sock.pending_error = err;
+        return err;
     }
     const ptr_addr = std.mem.readInt(usize, ret[4..8], .little);
     const len = std.mem.readInt(usize, ret[8..12], .little);
     defer if (len > 0) freeGuestSlice(@ptrFromInt(ptr_addr), len);
-    if (len > 0) {
-        const src: [*]const u8 = @ptrFromInt(ptr_addr);
+    if (len == 0) return .AGAIN;
+    const src: [*]const u8 = @ptrFromInt(ptr_addr);
+    if (sock.peek_data) |old| {
+        const unread = old[sock.peek_offset..];
+        const combined = std.heap.wasm_allocator.alloc(u8, unread.len + len) catch return .NOMEM;
+        @memcpy(combined[0..unread.len], unread);
+        @memcpy(combined[unread.len..], src[0..len]);
+        std.heap.wasm_allocator.free(old);
+        sock.peek_data = combined;
+    } else {
         sock.peek_data = std.heap.wasm_allocator.dupe(u8, src[0..len]) catch return .NOMEM;
-        sock.peek_offset = 0;
     }
+    sock.peek_offset = 0;
     return .SUCCESS;
 }
 
@@ -2276,7 +2318,21 @@ fn tcpWrite(
             out_written.* += chunk;
         }
     }
-    return .SUCCESS;
+    if (!should_block) return .SUCCESS;
+    var flush_ret: [12]u8 align(4) = @splat(0);
+    if (sock.sndtimeo_ns == 0) {
+        @"[method]output-stream.blocking-flush"(sock.output, &flush_ret);
+        return streamResultToErrno(sock, &flush_ret);
+    }
+    @"[method]output-stream.flush"(sock.output, &flush_ret);
+    const flush_err = streamResultToErrno(sock, &flush_ret);
+    if (flush_err != .SUCCESS) return flush_err;
+    const pollable = @"[method]output-stream.subscribe"(sock.output);
+    if (!waitOwnedPollable(pollable, sock.sndtimeo_ns)) return .AGAIN;
+    var check: [16]u8 align(8) = @splat(0);
+    @"[method]output-stream.check-write"(sock.output, &check);
+    if (check[0] == 0) return .SUCCESS;
+    return if (check[8] == 1) .PIPE else streamErrorToErrno(sock, std.mem.readInt(i32, check[12..16], .little), .PIPE);
 }
 
 const AbiIpv4SocketAddress = extern struct {
@@ -2368,6 +2424,7 @@ fn udpWrite(
     out_written.* = 0;
     const bind_err = bindUdpImplicit(sock);
     if (bind_err != .SUCCESS) return bind_err;
+    if (sock.udp_remote != null and destination != null) return .ISCONN;
     const remote = destination orelse sock.udp_remote;
     if (remote == null) return .DESTADDRREQ;
     const stream_err = ensureUdpStreams(sock, if (sock.udp_remote != null) sock.udp_remote else null);
@@ -2375,8 +2432,10 @@ fn udpWrite(
 
     var total: usize = 0;
     for (0..iovs_len) |i| total = std.math.add(usize, total, iovs[i].len) catch return .INVAL;
-    const data = std.heap.wasm_allocator.alloc(u8, total) catch return .NOMEM;
-    defer std.heap.wasm_allocator.free(data);
+    var empty_data: [1]u8 = .{0};
+    const allocated = if (total == 0) null else std.heap.wasm_allocator.alloc(u8, total) catch return .NOMEM;
+    defer if (allocated) |data| std.heap.wasm_allocator.free(data);
+    const data: []u8 = allocated orelse empty_data[0..0];
     var off: usize = 0;
     for (0..iovs_len) |i| {
         @memcpy(data[off..][0..iovs[i].len], iovs[i].base[0..iovs[i].len]);
@@ -2410,6 +2469,49 @@ fn udpWrite(
     }
 }
 
+fn deliverUdpDatagram(
+    data: []const u8,
+    source: IpSocketAddress,
+    iovs: [*]const wasi.iovec_t,
+    iovs_len: usize,
+    flags: SockMsgFlags,
+    out_read: *usize,
+    out_flags: *SockMsgFlags,
+    out_source: ?*IpSocketAddress,
+) void {
+    if (out_source) |addr| addr.* = source;
+    var copied: usize = 0;
+    for (0..iovs_len) |i| {
+        const take = @min(iovs[i].len, data.len - copied);
+        if (take == 0) break;
+        @memcpy(iovs[i].base[0..take], data[copied..][0..take]);
+        copied += take;
+    }
+    out_read.* = if (flags.trunc) data.len else copied;
+    out_flags.trunc = copied < data.len;
+}
+
+fn prefetchUdp(sock: *SocketState) wasi.errno_t {
+    if (sock.udp_peek_data != null) return .SUCCESS;
+    const stream_err = ensureUdpStreams(sock, sock.udp_remote);
+    if (stream_err != .SUCCESS) return stream_err;
+    var ret: [12]u8 align(4) = @splat(0);
+    udp.@"[method]incoming-datagram-stream.receive"(sock.udp_in, 1, &ret);
+    if (ret[0] != 0) return socketErrorToErrno(ret[4]);
+    const ptr_addr = std.mem.readInt(usize, ret[4..8], .little);
+    const len = std.mem.readInt(usize, ret[8..12], .little);
+    if (len == 0) return .AGAIN;
+    const datagrams: [*]AbiIncomingDatagram = @ptrFromInt(ptr_addr);
+    const datagram = &datagrams[0];
+    defer {
+        if (datagram.data.len > 0) freeGuestSlice(datagram.data.ptr, datagram.data.len);
+        freeGuestSlice(@ptrFromInt(ptr_addr), len * @sizeOf(AbiIncomingDatagram));
+    }
+    sock.udp_peek_data = std.heap.wasm_allocator.dupe(u8, datagram.data.ptr[0..datagram.data.len]) catch return .NOMEM;
+    sock.udp_peek_addr = fromAbiAddress(datagram.remote_address);
+    return .SUCCESS;
+}
+
 fn udpRead(
     sock: *SocketState,
     iovs: [*]const wasi.iovec_t,
@@ -2421,6 +2523,15 @@ fn udpRead(
 ) wasi.errno_t {
     out_read.* = 0;
     if (sock.state == .unbound) return .INVAL;
+    if (sock.udp_peek_data) |data| {
+        deliverUdpDatagram(data, sock.udp_peek_addr.?, iovs, iovs_len, flags, out_read, out_flags, out_source);
+        if (!flags.peek) {
+            std.heap.wasm_allocator.free(data);
+            sock.udp_peek_data = null;
+            sock.udp_peek_addr = null;
+        }
+        return .SUCCESS;
+    }
     const stream_err = ensureUdpStreams(sock, sock.udp_remote);
     if (stream_err != .SUCCESS) return stream_err;
     const should_block = !sock.nonblocking and !flags.dontwait;
@@ -2437,16 +2548,14 @@ fn udpRead(
                 if (datagram.data.len > 0) freeGuestSlice(datagram.data.ptr, datagram.data.len);
                 freeGuestSlice(@ptrFromInt(ptr_addr), len * @sizeOf(AbiIncomingDatagram));
             }
-            if (out_source) |source| source.* = fromAbiAddress(datagram.remote_address);
-            var copied: usize = 0;
-            for (0..iovs_len) |i| {
-                const take = @min(iovs[i].len, datagram.data.len - copied);
-                if (take == 0) break;
-                @memcpy(iovs[i].base[0..take], datagram.data.ptr[copied..][0..take]);
-                copied += take;
+            const source = fromAbiAddress(datagram.remote_address);
+            if (flags.peek) {
+                sock.udp_peek_data = std.heap.wasm_allocator.dupe(u8, datagram.data.ptr[0..datagram.data.len]) catch return .NOMEM;
+                sock.udp_peek_addr = source;
+                deliverUdpDatagram(sock.udp_peek_data.?, source, iovs, iovs_len, flags, out_read, out_flags, out_source);
+            } else {
+                deliverUdpDatagram(datagram.data.ptr[0..datagram.data.len], source, iovs, iovs_len, flags, out_read, out_flags, out_source);
             }
-            out_read.* = if (flags.trunc) datagram.data.len else copied;
-            out_flags.trunc = copied < datagram.data.len;
             return .SUCCESS;
         }
         if (ptr_addr != 0) freeGuestSlice(@ptrFromInt(ptr_addr), 0);
@@ -2526,6 +2635,9 @@ pub fn sockConnect(fd: wasi.fd_t, addr: IpSocketAddress) wasi.errno_t {
 pub fn sockDisconnect(fd: wasi.fd_t) wasi.errno_t {
     const sock = getSocket(fd) orelse return .BADF;
     if (sock.kind != .udp_socket) return .AFNOSUPPORT;
+    if (sock.udp_peek_data) |data| std.heap.wasm_allocator.free(data);
+    sock.udp_peek_data = null;
+    sock.udp_peek_addr = null;
     if (sock.udp_in >= 0) udp.@"[resource-drop]incoming-datagram-stream"(sock.udp_in);
     if (sock.udp_out >= 0) udp.@"[resource-drop]outgoing-datagram-stream"(sock.udp_out);
     sock.udp_in = -1;
@@ -2539,6 +2651,10 @@ pub fn sockListen(fd: wasi.fd_t, backlog: u64) wasi.errno_t {
     const sock = getSocket(fd) orelse return .BADF;
     if (sock.kind != .tcp_socket) return .OPNOTSUPP;
     if (sock.state == .listening) return .SUCCESS;
+    if (sock.state == .unbound) {
+        const bind_err = bindSocket(sock, .{ .family = sock.family });
+        if (bind_err != .SUCCESS) return bind_err;
+    }
     if (sock.state != .bound) return .DESTADDRREQ;
     var ret: [2]u8 = @splat(0);
     tcp.@"[method]tcp-socket.set-listen-backlog-size"(sock.handle, backlog, &ret);
@@ -2630,13 +2746,20 @@ pub fn sockRecvFrom(
 pub fn sockShutdown(fd: wasi.fd_t, how: wasi.sdflags_t) wasi.errno_t {
     const sock = getSocket(fd) orelse return .BADF;
     if (sock.kind == .udp_socket) return .OPNOTSUPP;
+    if (sock.state != .connected) return .NOTCONN;
     const shutdown_type: i32 = if (how.RD and how.WR) 2 else if (how.RD) 0 else if (how.WR) 1 else return .INVAL;
     var ret: [2]u8 = @splat(0);
     tcp.@"[method]tcp-socket.shutdown"(sock.handle, shutdown_type, &ret);
-    return socketResult2(&ret);
+    const err = socketResult2(&ret);
+    if (err == .SUCCESS) {
+        if (how.RD) sock.rd_eof = true;
+        if (how.WR) sock.wr_closed = true;
+    }
+    return err;
 }
 
 fn getSocketAddress(sock: *SocketState, remote: bool, out_addr: *IpSocketAddress) wasi.errno_t {
+    if (remote and sock.kind == .udp_socket and sock.udp_remote == null) return .NOTCONN;
     var ret: [36]u8 align(4) = @splat(0);
     if (sock.kind == .tcp_socket) {
         if (remote)
@@ -2786,22 +2909,46 @@ pub fn sockGetOptU64(fd: wasi.fd_t, opt: SockOpt, out_val: *u64) wasi.errno_t {
 fn setSocketOptResult(sock: *SocketState, opt: SockOpt, val: u64) wasi.errno_t {
     var ret: [2]u8 = @splat(0);
     switch (opt) {
-        .so_keepalive => tcp.@"[method]tcp-socket.set-keep-alive-enabled"(sock.handle, @intFromBool(val != 0), &ret),
-        .so_rcvbuf => if (sock.kind == .tcp_socket)
-            tcp.@"[method]tcp-socket.set-receive-buffer-size"(sock.handle, val, &ret)
-        else
-            udp.@"[method]udp-socket.set-receive-buffer-size"(sock.handle, val, &ret),
-        .so_sndbuf => if (sock.kind == .tcp_socket)
-            tcp.@"[method]tcp-socket.set-send-buffer-size"(sock.handle, val, &ret)
-        else
-            udp.@"[method]udp-socket.set-send-buffer-size"(sock.handle, val, &ret),
-        .tcp_keepidle_ns => tcp.@"[method]tcp-socket.set-keep-alive-idle-time"(sock.handle, val, &ret),
-        .tcp_keepintvl_ns => tcp.@"[method]tcp-socket.set-keep-alive-interval"(sock.handle, val, &ret),
-        .tcp_keepcnt => tcp.@"[method]tcp-socket.set-keep-alive-count"(sock.handle, @intCast(val), &ret),
-        .ip_hop_limit => if (sock.kind == .tcp_socket)
-            tcp.@"[method]tcp-socket.set-hop-limit"(sock.handle, @intCast(val), &ret)
-        else
-            udp.@"[method]udp-socket.set-unicast-hop-limit"(sock.handle, @intCast(val), &ret),
+        .so_keepalive => {
+            if (sock.kind != .tcp_socket) return .NOPROTOOPT;
+            tcp.@"[method]tcp-socket.set-keep-alive-enabled"(sock.handle, @intFromBool(val != 0), &ret);
+        },
+        .so_rcvbuf => {
+            if (val == 0) return .INVAL;
+            if (sock.kind == .tcp_socket)
+                tcp.@"[method]tcp-socket.set-receive-buffer-size"(sock.handle, val, &ret)
+            else
+                udp.@"[method]udp-socket.set-receive-buffer-size"(sock.handle, val, &ret);
+        },
+        .so_sndbuf => {
+            if (val == 0) return .INVAL;
+            if (sock.kind == .tcp_socket)
+                tcp.@"[method]tcp-socket.set-send-buffer-size"(sock.handle, val, &ret)
+            else
+                udp.@"[method]udp-socket.set-send-buffer-size"(sock.handle, val, &ret);
+        },
+        .tcp_keepidle_ns => {
+            if (sock.kind != .tcp_socket) return .NOPROTOOPT;
+            if (val == 0) return .INVAL;
+            tcp.@"[method]tcp-socket.set-keep-alive-idle-time"(sock.handle, val, &ret);
+        },
+        .tcp_keepintvl_ns => {
+            if (sock.kind != .tcp_socket) return .NOPROTOOPT;
+            if (val == 0) return .INVAL;
+            tcp.@"[method]tcp-socket.set-keep-alive-interval"(sock.handle, val, &ret);
+        },
+        .tcp_keepcnt => {
+            if (sock.kind != .tcp_socket) return .NOPROTOOPT;
+            if (val == 0 or val > std.math.maxInt(u32)) return .INVAL;
+            tcp.@"[method]tcp-socket.set-keep-alive-count"(sock.handle, @intCast(val), &ret);
+        },
+        .ip_hop_limit => {
+            if (val == 0 or val > 255) return .INVAL;
+            if (sock.kind == .tcp_socket)
+                tcp.@"[method]tcp-socket.set-hop-limit"(sock.handle, @intCast(val), &ret)
+            else
+                udp.@"[method]udp-socket.set-unicast-hop-limit"(sock.handle, @intCast(val), &ret);
+        },
         else => unreachable,
     }
     return socketResult2(&ret);
@@ -2835,7 +2982,8 @@ pub fn resolveAddressesFiltered(
 ) LookupError {
     out_count.* = 0;
     var ret: [8]u8 align(4) = @splat(0);
-    ip_name_lookup.@"resolve-addresses"(ensureNetwork(), name.ptr, name.len, &ret);
+    var empty_name: [1]u8 = .{0};
+    ip_name_lookup.@"resolve-addresses"(ensureNetwork(), if (name.len == 0) empty_name[0..].ptr else name.ptr, name.len, &ret);
     if (ret[0] != 0) return switch (ret[4]) {
         1 => .access_denied,
         3 => .invalid_argument,
@@ -2892,6 +3040,12 @@ pub fn isSocketFd(fd: wasi.fd_t) bool {
     return getSocket(fd) != null;
 }
 
+pub fn setSocketNetworkError(fd: wasi.fd_t, resolve: NetworkErrorFn) wasi.errno_t {
+    const sock = getSocket(fd) orelse return .BADF;
+    sock.network_error = resolve;
+    return .SUCCESS;
+}
+
 pub const FdPollErrorStatus = struct {
     valid: bool,
     has_err: bool,
@@ -2909,7 +3063,7 @@ pub fn fdPollErrorStatus(fd: wasi.fd_t) FdPollErrorStatus {
     return .{
         .valid = true,
         .has_err = sock.pending_error != .SUCCESS,
-        .has_hup = sock.state == .closed,
+        .has_hup = sock.state == .closed or (sock.rd_eof and sock.wr_closed),
     };
 }
 
@@ -2921,6 +3075,8 @@ const PollableResult = union(enum) {
 
 fn socketPollable(fd: wasi.fd_t, read: bool) PollableResult {
     const sock = getSocket(fd) orelse return .{ .err = .BADF };
+    if (read and (sock.pending_error != .SUCCESS or sock.rd_eof or sock.peek_data != null or sock.udp_peek_data != null))
+        return .immediate;
     if (sock.kind == .tcp_socket) return switch (sock.state) {
         .connecting, .listening => .{ .pollable = tcp.@"[method]tcp-socket.subscribe"(sock.handle) },
         .connected => .{ .pollable = if (read)
@@ -2936,6 +3092,16 @@ fn socketPollable(fd: wasi.fd_t, read: bool) PollableResult {
         udp.@"[method]incoming-datagram-stream.subscribe"(sock.udp_in)
     else
         udp.@"[method]outgoing-datagram-stream.subscribe"(sock.udp_out) };
+}
+
+fn socketStatusPollable(fd: wasi.fd_t) PollableResult {
+    const sock = getSocket(fd) orelse return .{ .err = .BADF };
+    if (sock.pending_error != .SUCCESS or sock.state == .closed or (sock.rd_eof and sock.wr_closed))
+        return .immediate;
+    return .{ .pollable = if (sock.kind == .tcp_socket)
+        tcp.@"[method]tcp-socket.subscribe"(sock.handle)
+    else
+        udp.@"[method]udp-socket.subscribe"(sock.handle) };
 }
 
 pub fn waitSocketPollables(
@@ -2980,7 +3146,7 @@ pub fn waitSocketPollables(
                 }
             }
             if (socket_events == 0) {
-                switch (socketPollable(fd.fd, true)) {
+                switch (socketStatusPollable(fd.fd)) {
                     .pollable => |handle| {
                         handles[count] = handle;
                         kinds[count] = 1;
@@ -3084,7 +3250,25 @@ pub fn poll_oneoff(
                     slot_count += 1;
                     continue;
                 };
-                if (sock.kind == .tcp_socket) {
+                if (sub.u.tag == .FD_READ and sock.pending_error != .SUCCESS) {
+                    slot.immediate = true;
+                    slot.err = sock.pending_error;
+                    has_immediate = true;
+                } else if (sub.u.tag == .FD_READ and
+                    (sock.rd_eof or sock.peek_data != null or sock.udp_peek_data != null))
+                {
+                    slot.immediate = true;
+                    has_immediate = true;
+                } else if (sub.u.tag == .FD_READ and sock.kind == .tcp_socket and sock.state == .connected) {
+                    const recv_err = prefetchTcp(sock);
+                    if (recv_err == .AGAIN) {
+                        slot.pollable = @"[method]input-stream.subscribe"(sock.input);
+                    } else {
+                        slot.immediate = true;
+                        slot.err = recv_err;
+                        has_immediate = true;
+                    }
+                } else if (sock.kind == .tcp_socket) {
                     switch (sock.state) {
                         .connecting, .listening => slot.pollable = tcp.@"[method]tcp-socket.subscribe"(sock.handle),
                         .connected => slot.pollable = if (sub.u.tag == .FD_READ)
@@ -3192,14 +3376,35 @@ pub fn poll_oneoff(
                     if (sock.state == .listening) {
                         nbytes = 1;
                     } else if (sock.state == .connected) {
-                        event_err = prefetchTcp(sock);
+                        const recv_err = prefetchTcp(sock);
+                        if (recv_err == .AGAIN) continue;
+                        if (recv_err != .SUCCESS) event_err = recv_err;
                         if (sock.peek_data) |data| nbytes = data.len - sock.peek_offset;
-                        if (sock.rd_eof) event_flags = wasi.EVENT_FD_READWRITE_HANGUP;
+                        if (sock.rd_eof and sock.wr_closed) event_flags = wasi.EVENT_FD_READWRITE_HANGUP;
                     }
                 } else if (sub.u.tag == .FD_WRITE) {
-                    nbytes = 4096;
+                    if (sock.kind == .tcp_socket and sock.state == .connected) {
+                        var check: [16]u8 align(8) = @splat(0);
+                        @"[method]output-stream.check-write"(sock.output, &check);
+                        if (check[0] != 0) {
+                            event_err = if (check[8] == 1)
+                                .PIPE
+                            else
+                                streamErrorToErrno(sock, std.mem.readInt(i32, check[12..16], .little), .PIPE);
+                            sock.pending_error = event_err;
+                        } else {
+                            nbytes = std.mem.readInt(u64, check[8..16], .little);
+                        }
+                    } else {
+                        nbytes = 4096;
+                    }
                 } else if (sock.kind == .udp_socket) {
-                    nbytes = 65535;
+                    const recv_err = prefetchUdp(sock);
+                    if (recv_err == .AGAIN) continue;
+                    if (recv_err != .SUCCESS)
+                        event_err = recv_err
+                    else
+                        nbytes = sock.udp_peek_data.?.len;
                 }
             }
         }

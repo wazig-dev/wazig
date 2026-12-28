@@ -839,10 +839,7 @@ fn recvWasi(socket: c_int, buffer: [*]u8, length: usize, flags_arg: c_int) callc
         setErrno(.OPNOTSUPP);
         return -1;
     }
-    // On Preview 2, the C constants differ from the flags of WASI.
-    var ri_flags: wasi.riflags_t = 0;
-    if ((flags_arg & MSG.PEEK) != 0) ri_flags |= wasi.SOCK.RECV_PEEK;
-    if ((flags_arg & MSG.WAITALL) != 0) ri_flags |= wasi.SOCK.RECV_WAITALL;
+    const ri_flags: wasi.riflags_t = @intCast(flags_arg);
 
     var iov = wasi.iovec_t{ .base = buffer, .len = length };
     var ro_datalen: usize = 0;
@@ -1763,14 +1760,24 @@ fn pselectWasi(
     wrs.__nfds = 0;
     if (builtin.os.tag == .wasip3) ers.__nfds = 0;
     for (0..wr_start) |i| {
-        const mask = if (builtin.os.tag == .wasip3) (POLLRDNORM | POLLHUP | POLLERR) else POLLRDNORM;
+        const mask = if (builtin.os.tag == .wasip3)
+            POLLRDNORM | POLLHUP | POLLERR
+        else if (builtin.os.tag == .wasip2 and socketOps(poll_fds[i].fd) != null)
+            POLLRDNORM | POLLHUP | POLLERR
+        else
+            POLLRDNORM;
         if (poll_fds[i].revents & mask != 0) {
             rds.__fds[rds.__nfds] = poll_fds[i].fd;
             rds.__nfds += 1;
         }
     }
     for (wr_start..poll_nfds) |i| {
-        const mask = if (builtin.os.tag == .wasip3) (POLLWRNORM | POLLHUP | POLLERR) else POLLWRNORM;
+        const mask = if (builtin.os.tag == .wasip3)
+            POLLWRNORM | POLLHUP | POLLERR
+        else if (builtin.os.tag == .wasip2 and socketOps(poll_fds[i].fd) != null)
+            POLLWRNORM | POLLHUP | POLLERR
+        else
+            POLLWRNORM;
         if (poll_fds[i].revents & mask != 0) {
             wrs.__fds[wrs.__nfds] = poll_fds[i].fd;
             wrs.__nfds += 1;

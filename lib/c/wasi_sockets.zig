@@ -8,6 +8,7 @@ const wasi = std.os.wasi;
 const net = if (builtin.os.tag == .wasip2) wasi.p2 else wasi.p3;
 const p2_socket_ops = if (builtin.os.tag == .wasip2) @import("wasi_p2_sockets.zig") else struct {
     fn install() void {}
+    fn configure(_: wasi.fd_t) void {}
 };
 
 comptime {
@@ -176,6 +177,17 @@ fn setErrno(e: wasi.errno_t) void {
     std.c._errno().* = @backingInt(e);
 }
 
+fn setFdErrno(fd: c_int, err: wasi.errno_t) void {
+    if (builtin.os.tag == .wasip2 and err == .BADF) {
+        var stat: wasi.fdstat_t = undefined;
+        if (wasi.fd_fdstat_get(fd, &stat) == .SUCCESS) {
+            setErrno(.NOTSOCK);
+            return;
+        }
+    }
+    setErrno(err);
+}
+
 fn parseSockaddr(addr_ptr: ?*const anyopaque, addrlen: u32) union(enum) {
     ok: net.IpSocketAddress,
     unspec,
@@ -296,7 +308,10 @@ fn socketWasi(domain: c_int, sock_type: c_int, protocol: c_int) callconv(.c) c_i
 
     var fd: wasi.fd_t = -1;
     switch (net.sockCreate(kind, family, nonblocking, &fd)) {
-        .SUCCESS => return fd,
+        .SUCCESS => {
+            p2_socket_ops.configure(fd);
+            return fd;
+        },
         else => |e| {
             setErrno(e);
             return -1;
@@ -313,14 +328,14 @@ fn bindWasi(sockfd: c_int, addr: ?*const anyopaque, addrlen: u32) callconv(.c) c
             return -1;
         },
         .err => |e| {
-            setErrno(e);
+            setFdErrno(sockfd, e);
             return -1;
         },
     };
     switch (net.sockBind(sockfd, ip_addr)) {
         .SUCCESS => return 0,
         else => |e| {
-            setErrno(e);
+            setFdErrno(sockfd, e);
             return -1;
         },
     }
@@ -333,20 +348,20 @@ fn connectWasi(sockfd: c_int, addr: ?*const anyopaque, addrlen: u32) callconv(.c
             switch (net.sockDisconnect(sockfd)) {
                 .SUCCESS => return 0,
                 else => |e| {
-                    setErrno(e);
+                    setFdErrno(sockfd, e);
                     return -1;
                 },
             }
         },
         .err => |e| {
-            setErrno(e);
+            setFdErrno(sockfd, e);
             return -1;
         },
         .ok => |ip_addr| {
             switch (net.sockConnect(sockfd, ip_addr)) {
                 .SUCCESS => return 0,
                 else => |e| {
-                    setErrno(e);
+                    setFdErrno(sockfd, e);
                     return -1;
                 },
             }
@@ -359,7 +374,7 @@ fn listenWasi(sockfd: c_int, backlog: c_int) callconv(.c) c_int {
     switch (net.sockListen(sockfd, bl)) {
         .SUCCESS => return 0,
         else => |e| {
-            setErrno(e);
+            setFdErrno(sockfd, e);
             return -1;
         },
     }
@@ -384,11 +399,12 @@ fn accept4Wasi(sockfd: c_int, addr: ?*anyopaque, addrlen: ?*u32, flags: c_int) c
     const need_addr = addr != null;
     switch (net.sockAcceptAddr(sockfd, fdflags, &new_fd, if (need_addr) &peer_addr else null)) {
         .SUCCESS => {
+            p2_socket_ops.configure(new_fd);
             if (need_addr) writeSockaddr(peer_addr, addr, addrlen);
             return new_fd;
         },
         else => |e| {
-            setErrno(e);
+            setFdErrno(sockfd, e);
             return -1;
         },
     }
@@ -419,7 +435,7 @@ fn sendtoWasi(
                 return -1;
             },
             .err => |e| {
-                setErrno(e);
+                setFdErrno(sockfd, e);
                 return -1;
             },
         }
@@ -430,7 +446,7 @@ fn sendtoWasi(
     switch (net.sockSendTo(sockfd, (&iov)[0..1], 1, mflags, dest, &nwritten)) {
         .SUCCESS => return @intCast(nwritten),
         else => |e| {
-            setErrno(e);
+            setFdErrno(sockfd, e);
             return -1;
         },
     }
@@ -471,7 +487,7 @@ fn sendmsgWasi(sockfd: c_int, msg_opt: ?*const Msghdr, flags: c_int) callconv(.c
                 return -1;
             },
             .err => |e| {
-                setErrno(e);
+                setFdErrno(sockfd, e);
                 return -1;
             },
         }
@@ -489,7 +505,7 @@ fn sendmsgWasi(sockfd: c_int, msg_opt: ?*const Msghdr, flags: c_int) callconv(.c
     switch (net.sockSendTo(sockfd, iovs, iovs_len, mflags, dest, &nwritten)) {
         .SUCCESS => return @intCast(nwritten),
         else => |e| {
-            setErrno(e);
+            setFdErrno(sockfd, e);
             return -1;
         },
     }
@@ -527,7 +543,7 @@ fn recvfromWasi(
             return @intCast(@min(nread, @as(usize, std.math.maxInt(isize))));
         },
         else => |e| {
-            setErrno(e);
+            setFdErrno(sockfd, e);
             return -1;
         },
     }
@@ -567,7 +583,7 @@ fn recvmsgWasi(sockfd: c_int, msg_opt: ?*Msghdr, flags: c_int) callconv(.c) isiz
             return @intCast(@min(nread, @as(usize, std.math.maxInt(isize))));
         },
         else => |e| {
-            setErrno(e);
+            setFdErrno(sockfd, e);
             return -1;
         },
     }
@@ -585,7 +601,7 @@ fn shutdownWasi(sockfd: c_int, how: c_int) callconv(.c) c_int {
     switch (net.sockShutdown(sockfd, sd)) {
         .SUCCESS => return 0,
         else => |e| {
-            setErrno(e);
+            setFdErrno(sockfd, e);
             return -1;
         },
     }
@@ -603,7 +619,7 @@ fn getsocknameWasi(sockfd: c_int, addr: ?*anyopaque, addrlen: ?*u32) callconv(.c
             return 0;
         },
         else => |e| {
-            setErrno(e);
+            setFdErrno(sockfd, e);
             return -1;
         },
     }
@@ -621,7 +637,7 @@ fn getpeernameWasi(sockfd: c_int, addr: ?*anyopaque, addrlen: ?*u32) callconv(.c
             return 0;
         },
         else => |e| {
-            setErrno(e);
+            setFdErrno(sockfd, e);
             return -1;
         },
     }
@@ -660,7 +676,7 @@ fn getsockoptWasi(sockfd: c_int, level: c_int, optname: c_int, optval: ?[*]u8, o
     switch (net.sockGetFamily(sockfd, &fam)) {
         .SUCCESS => {},
         else => |e| {
-            setErrno(e);
+            setFdErrno(sockfd, e);
             return -1;
         },
     }
@@ -687,7 +703,7 @@ fn getsockoptWasi(sockfd: c_int, level: c_int, optname: c_int, optval: ?[*]u8, o
         switch (net.sockGetOptU64(sockfd, opt, &ns)) {
             .SUCCESS => {},
             else => |e| {
-                setErrno(e);
+                setFdErrno(sockfd, e);
                 return -1;
             },
         }
@@ -764,7 +780,7 @@ fn getsockoptWasi(sockfd: c_int, level: c_int, optname: c_int, optval: ?[*]u8, o
     switch (net.sockGetOptU64(sockfd, opt, &raw)) {
         .SUCCESS => {},
         else => |e| {
-            setErrno(e);
+            setFdErrno(sockfd, e);
             return -1;
         },
     }
@@ -798,7 +814,7 @@ fn setsockoptWasi(sockfd: c_int, level: c_int, optname: c_int, optval: ?[*]const
         switch (net.sockSetOptU64(sockfd, opt, ns)) {
             .SUCCESS => return 0,
             else => |e| {
-                setErrno(e);
+                setFdErrno(sockfd, e);
                 return -1;
             },
         }
@@ -808,7 +824,7 @@ fn setsockoptWasi(sockfd: c_int, level: c_int, optname: c_int, optval: ?[*]const
     switch (net.sockGetFamily(sockfd, &fam)) {
         .SUCCESS => {},
         else => |e| {
-            setErrno(e);
+            setFdErrno(sockfd, e);
             return -1;
         },
     }
@@ -902,7 +918,7 @@ fn setsockoptWasi(sockfd: c_int, level: c_int, optname: c_int, optval: ?[*]const
     switch (net.sockSetOptU64(sockfd, opt, uval)) {
         .SUCCESS => return 0,
         else => |e| {
-            setErrno(e);
+            setFdErrno(sockfd, e);
             return -1;
         },
     }

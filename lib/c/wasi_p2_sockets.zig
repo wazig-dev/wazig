@@ -11,6 +11,7 @@ const POLLHUP: i16 = 0x2000;
 const POLLNVAL: i16 = 0x4000;
 const c_malloc = @extern(*const fn (usize) callconv(.c) ?[*]align(@alignOf(usize)) u8, .{ .name = "malloc" });
 const c_free = @extern(*const fn (?*anyopaque) callconv(.c) void, .{ .name = "free" });
+extern "wasi:sockets/network@0.2.6" fn @"network-error-code"(err: i32, ret_area: *anyopaque) void;
 pub var installed: ?*const p2.SocketOps = null;
 var ops_storage: p2.SocketOps = undefined;
 
@@ -28,6 +29,19 @@ pub fn install() void {
         .ioctl = &ioctl,
     };
     installed = &ops_storage;
+}
+
+pub fn configure(fd: wasi.fd_t) void {
+    _ = p2.setSocketNetworkError(fd, &networkError);
+}
+
+fn networkError(handle: i32, fallback: wasi.errno_t) callconv(.c) wasi.errno_t {
+    var ret: [2]u8 = @splat(0);
+    @"network-error-code"(handle, &ret);
+    p2.@"[resource-drop]error"(handle);
+    if (ret[0] == 0) return fallback;
+    const mapped = p2.socketErrorToErrno(ret[1]);
+    return if (mapped == .OPNOTSUPP and fallback == .CONNRESET) fallback else mapped;
 }
 
 fn isSocket(fd: wasi.fd_t) callconv(.c) bool {
@@ -122,9 +136,11 @@ fn pollSockets(fds: ?[*]p2.SocketPollFd, nfds: usize, timeout: c_int) c_int {
         if (event.@"error" == .BADF) {
             pollfd.revents |= POLLNVAL;
         } else if (event.@"error" == .PIPE) {
-            pollfd.revents |= POLLHUP;
+            pollfd.revents |= POLLHUP | POLLERR;
+            if (event.type == .FD_WRITE) pollfd.revents |= POLLWRNORM;
         } else if (event.@"error" != .SUCCESS) {
             pollfd.revents |= POLLERR;
+            if (event.type == .FD_WRITE) pollfd.revents |= POLLWRNORM;
         } else if (event.type == .FD_READ) {
             pollfd.revents |= POLLRDNORM;
             if (event.fd_readwrite.flags & wasi.EVENT_FD_READWRITE_HANGUP != 0)
@@ -138,7 +154,8 @@ fn pollSockets(fds: ?[*]p2.SocketPollFd, nfds: usize, timeout: c_int) c_int {
 
     var ready: c_int = 0;
     if (fds) |poll_fds| for (poll_fds[0..nfds]) |*pollfd| {
-        if (pollfd.revents & POLLHUP != 0) pollfd.revents &= ~POLLWRNORM;
+        if (pollfd.revents & POLLERR != 0 and pollfd.events & POLLWRNORM != 0)
+            pollfd.revents |= POLLWRNORM;
         ready += @intFromBool(pollfd.revents != 0);
     };
     return ready;
