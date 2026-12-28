@@ -1715,6 +1715,15 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         section_index += 1;
     }
 
+    // The optimizer is for the code of our own backend. LLVM has optimized its code already, and
+    // inlining more of it only makes the output larger. A compiler without LLVM uses our own
+    // backend for the C library and compiler-rt too.
+    const optimize = !build_options.have_llvm or (comp.zcu != null and !comp.config.use_llvm);
+    const is_program = !is_obj and !wasm.base.isStaticLib();
+    // Objects have 5 or 10 bytes for each number that depends on the link. Most need less, which
+    // makes programs smaller, and is possible because we do not write debug information.
+    const short_numbers = is_program and !optimize;
+
     // Code section.
     var has_too_many_locals = false;
     if (wasm.functions.count() != 0) {
@@ -1728,16 +1737,19 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 const code_start = try reserveSize(gpa, binary_bytes);
                 defer replaceSize(binary_bytes, code_start);
                 try emitCallCtorsFunction(wasm, binary_bytes);
+                if (short_numbers) shortenFunction(binary_bytes, code_start + max_size_encoding);
             },
             .__wasm_init_memory => {
                 const code_start = try reserveSize(gpa, binary_bytes);
                 defer replaceSize(binary_bytes, code_start);
                 try emitInitMemoryFunction(wasm, binary_bytes);
+                if (short_numbers) shortenFunction(binary_bytes, code_start + max_size_encoding);
             },
             .__wasm_init_tls => {
                 const code_start = try reserveSize(gpa, binary_bytes);
                 defer replaceSize(binary_bytes, code_start);
                 try emitInitTlsFunction(wasm, binary_bytes);
+                if (short_numbers) shortenFunction(binary_bytes, code_start + max_size_encoding);
             },
             .weak_function => {
                 try appendLeb128(gpa, binary_bytes, @as(u32, 3));
@@ -1754,6 +1766,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 if (params_len + localsLen(code) > Wasm.component.Optimizer.max_function_locals) {
                     has_too_many_locals = true;
                 }
+                const size_start = binary_bytes.items.len;
                 try appendLeb128(gpa, binary_bytes, code.len);
                 const code_start = binary_bytes.items.len;
                 const output_offset: u32 = @intCast(binary_bytes.items.len - section_offset);
@@ -1768,6 +1781,14 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                     );
                 } else {
                     applyRelocs(binary_bytes.items[code_start..], ptr.offset, ptr.relocations(wasm), wasm);
+                    if (short_numbers) {
+                        const new_len = shortenRelocs(binary_bytes.items[code_start..], ptr.offset, ptr.relocations(wasm), wasm);
+                        var w: std.Io.Writer = .fixed(binary_bytes.items[size_start..code_start]);
+                        w.writeUleb128(new_len) catch unreachable; // It is not longer than the old one.
+                        const new_start = size_start + w.end;
+                        @memmove(binary_bytes.items[new_start..][0..new_len], binary_bytes.items[code_start..][0..new_len]);
+                        binary_bytes.shrinkRetainingCapacity(new_start + new_len);
+                    }
                 }
             },
             .zcu_func => |i| {
@@ -2306,11 +2327,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         try emitNameSection(wasm, f.data_segment_groups.items, binary_bytes);
     }
 
-    // The optimizer is for the code of our own backend. LLVM has optimized its code already, and
-    // inlining more of it only makes the output larger. A compiler without LLVM uses our own
-    // backend for the C library and compiler-rt too.
-    const optimize = !build_options.have_llvm or (comp.zcu != null and !comp.config.use_llvm);
-    if (!is_obj and !wasm.base.isStaticLib() and (optimize or has_too_many_locals)) {
+    if (is_program and (optimize or has_too_many_locals)) {
         const Optimizer = Wasm.component.Optimizer;
         const result = if (optimize) Optimizer.optimize(gpa, binary_bytes.items, .{
             .custom_sections = .preserve,
@@ -2333,9 +2350,8 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             => |e| return diags.fail("failed to optimize core wasm module: {s}", .{@errorName(e)}),
         }
     }
-    if (!is_obj and !wasm.base.isStaticLib()) {
-        // This moves code, which is possible because we do not write debug information. It comes
-        // after the optimizer, whose passes were made for code that has the numbers of our backend.
+    if (is_program and optimize) {
+        // This comes last, because the optimizer decides by the size of the code. See `short_numbers`.
         const len = Wasm.component.binary.shorten.shortenNumbers(binary_bytes.items);
         binary_bytes.shrinkRetainingCapacity(len);
     }
@@ -3614,6 +3630,108 @@ fn applyRelocs(code: []u8, code_offset: u32, relocs: Wasm.ObjectRelocation.Itera
             .type_index_leb => reloc_leb_type(sliced_code, .fromTypeIndex(pointee.type_index, &wasm.flush_buffer)),
         }
     }
+}
+
+/// Removes the padding of the numbers that `applyRelocs` has written. Returns the new length.
+fn shortenRelocs(code: []u8, code_offset: u32, relocs: Wasm.ObjectRelocation.IterableSlice, wasm: *const Wasm) usize {
+    var read: usize = 0;
+    var write: usize = 0;
+    for (relocs.slice.tags(wasm), relocs.slice.offsets(wasm)) |tag, offset| {
+        if (offset >= relocs.end) break;
+        const start = offset - code_offset;
+        if (start < read) continue; // Two relocations for the same number, in a malformed object.
+        const len: usize, const signedness: std.lang.Signedness = switch (tag) {
+            .function_index_leb,
+            .function_import_index_leb,
+            .global_index_leb,
+            .global_import_index_leb,
+            .global_data_index_leb,
+            .global_data_import_index_leb,
+            .global_function_index_leb,
+            .global_function_import_index_leb,
+            .tag_index_leb,
+            .tag_import_index_leb,
+            .memory_addr_leb,
+            .memory_addr_import_leb,
+            .table_number_leb,
+            .table_import_number_leb,
+            => .{ 5, .unsigned },
+            .memory_addr_leb64,
+            .memory_addr_import_leb64,
+            => .{ 10, .unsigned },
+            .table_index_rel_sleb,
+            .table_index_sleb,
+            .table_import_index_rel_sleb,
+            .table_import_index_sleb,
+            .memory_addr_rel_sleb,
+            .memory_addr_sleb,
+            .memory_addr_tls_sleb,
+            .memory_addr_import_rel_sleb,
+            .memory_addr_import_sleb,
+            .memory_addr_import_tls_sleb,
+            => .{ 5, .signed },
+            .table_index_rel_sleb64,
+            .table_index_sleb64,
+            .table_import_index_rel_sleb64,
+            .table_import_index_sleb64,
+            .memory_addr_rel_sleb64,
+            .memory_addr_sleb64,
+            .memory_addr_tls_sleb64,
+            .memory_addr_import_rel_sleb64,
+            .memory_addr_import_sleb64,
+            .memory_addr_import_tls_sleb64,
+            => .{ 10, .signed },
+            .type_index_leb => .{
+                5,
+                // The byte before the type is the opcode, except for some instructions of the GC
+                // proposal, which LLVM does not have.
+                switch (code[start -| 1]) {
+                    0x11, 0x13 => .unsigned, // call_indirect, return_call_indirect
+                    // block, loop, if, try_table. Signed, because 0x40 is a block without a type.
+                    0x02, 0x03, 0x04, 0x1f => .signed,
+                    else => continue,
+                },
+            },
+            .function_index_i32,
+            .function_offset_i32,
+            .function_offset_i64,
+            .table_index_i32,
+            .table_index_i64,
+            .function_import_index_i32,
+            .function_import_offset_i32,
+            .function_import_offset_i64,
+            .table_import_index_i32,
+            .table_import_index_i64,
+            .global_index_i32,
+            .global_import_index_i32,
+            .global_data_index_i32,
+            .global_data_import_index_i32,
+            .global_function_index_i32,
+            .global_function_import_index_i32,
+            .memory_addr_i32,
+            .memory_addr_i64,
+            .memory_addr_locrel_i32,
+            .memory_addr_import_i32,
+            .memory_addr_import_i64,
+            .memory_addr_import_locrel_i32,
+            .section_offset_i32,
+            => continue,
+        };
+        const number_len = Wasm.component.leb128.removePadding(code[start..][0..len], signedness);
+        const copied = code[read .. start + number_len];
+        @memmove(code[write..][0..copied.len], copied);
+        write += copied.len;
+        read = start + len;
+    }
+    const rest = code[read..];
+    @memmove(code[write..][0..rest.len], rest);
+    return write + rest.len;
+}
+
+/// Like `shortenRelocs`, for a function without relocations.
+fn shortenFunction(binary_bytes: *ArrayList(u8), code_start: u32) void {
+    const len = Wasm.component.binary.shorten.shortenFunction(binary_bytes.items[code_start..]);
+    binary_bytes.shrinkRetainingCapacity(code_start + len);
 }
 
 fn gotGlobalIndex(wasm: *const Wasm, got: Wasm.GotGlobal) Wasm.GlobalIndex {

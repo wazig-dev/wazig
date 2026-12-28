@@ -85,7 +85,8 @@ fn readU32(bytes: []const u8, pos: *usize) ?u32 {
     return number.value;
 }
 
-fn shortenFunction(function: []u8) usize {
+/// `function` has the locals and the instructions. Returns the new length.
+pub fn shortenFunction(function: []u8) usize {
     const locals_end = skipLocals(function) orelse return function.len;
     var c: Copy = .{ .bytes = function };
     c.number(.unsigned);
