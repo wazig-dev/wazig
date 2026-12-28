@@ -2318,6 +2318,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         const result = if (optimize) Optimizer.optimize(gpa, binary_bytes.items, .{
             .custom_sections = .preserve,
             .optimize_mode = if (comp.root_mod.optimize_mode == .fast) .fast else .small,
+            .io = io,
         }) else Optimizer.compactLargeFunctions(gpa, binary_bytes.items);
         if (result) |opt_bytes| {
             defer gpa.free(opt_bytes);
