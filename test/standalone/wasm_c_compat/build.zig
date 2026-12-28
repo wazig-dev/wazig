@@ -69,6 +69,31 @@ const Context = struct {
         externref_table.command.addArg("-mreference-types");
         c.run(externref_table).expectStdOutEqual("table 3\n");
 
+        const externref_global = c.link(linker, &.{ "externref_global.c", "externref_global.s" });
+        externref_global.command.addArg("-mreference-types");
+        c.run(externref_global).expectStdOutEqual("null 1\n");
+
+        // The object uses table numbers, so the imported table can be the first one.
+        const two_tables = c.link(linker, &.{"two_tables.s"});
+        two_tables.command.addArgs(&.{ "-mreference-types", "-nostdlib", "-Wl,--import-symbols,--no-entry,--export=call" });
+        const other_table = c.b.addWriteFiles().add("other_table.wat", "(module (table (export \"other_table\") 1 funcref))");
+        const call = c.b.addSystemCommand(&.{ "wasmtime", "run", "--invoke", "call" });
+        call.addPrefixedFileArg("--preload=env=", other_table);
+        call.addFileArg(two_tables.output);
+        call.expectStdErrMatch(invoke_warning);
+        call.expectStdOutEqual("7\n");
+        c.run_step.dependOn(&call.step);
+
+        const wasm64 = c.b.addSystemCommand(&.{ c.b.graph.zig_exe, "cc", "-target", "wasm64-freestanding", "-c" });
+        wasm64.addFileArg(c.b.path("global.c"));
+        const wrong_architecture = c.link(linker, &.{"global_user.c"});
+        wrong_architecture.command.addFileArg(wasm64.addPrefixedOutputFileArg("-o", "global.o"));
+        wrong_architecture.command.expectStdErrMatch(switch (linker) {
+            .wazig => "a file for wasm64 cannot be linked for wasm32",
+            .lld => "must specify -mwasm64 to process wasm64 object files",
+        });
+        wrong_architecture.command.expectExitCode(1);
+
         // Only one of the files uses a feature that the target does not have.
         const simd = c.link(linker, &.{"simd_user.c"});
         const object = c.b.addSystemCommand(&.{
@@ -87,6 +112,9 @@ const Context = struct {
         library.command.addArgs(&.{ "-target", "wasm32-freestanding", "-Wl,--no-entry" });
         c.invoke(library.output, &.{ "add", "1", "2" }, invoke_warning).expectStdOutEqual("45\n");
         c.invoke(library.output, &.{"trap_in_destructor"}, "!__wasm_call_dtors").expectExitCode(134);
+        const only_constructors = c.link(linker, &.{"trap_in_constructor.c"});
+        only_constructors.command.addArgs(&.{ "-target", "wasm32-freestanding", "-Wl,--entry=__wasm_call_ctors" });
+        c.invoke(only_constructors.output, &.{"__wasm_call_ctors"}, "!the_constructor").expectExitCode(134);
 
         if (linker == .wazig) {
             const command = c.b.addSystemCommand(&.{

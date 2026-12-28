@@ -84,7 +84,11 @@ pub fn parse(wasm: *Wasm, bytes: []const u8, path: Path) !SharedLibrary {
                             _, pos = try Object.readByte(bytes, pos);
                             pos = try skipLimits(bytes, pos);
                         },
-                        .memory => pos = try skipLimits(bytes, pos),
+                        .memory => {
+                            const flags, _ = try Object.readByte(bytes, pos);
+                            try Object.checkAddressSize(wasm, path, @bitCast(flags));
+                            pos = try skipLimits(bytes, pos);
+                        },
                         .global => {
                             _, pos = try Object.readByte(bytes, pos);
                             _, pos = try Object.readByte(bytes, pos);
@@ -170,6 +174,10 @@ fn skipExpr(bytes: []const u8, start_pos: usize) !usize {
     var pos = start_pos;
     while (true) {
         const opcode, const next_pos = try Object.readByte(bytes, pos);
+        if (opcode == Object.ref_null) {
+            _, pos = try Object.readLeb(i32, bytes, next_pos);
+            continue;
+        }
         pos = switch (std.enums.fromInt(std.wasm.Opcode, opcode) orelse return error.InvalidInitOpcode) {
             .end => return next_pos,
             .i32_add, .i32_sub, .i32_mul, .i64_add, .i64_sub, .i64_mul => next_pos,

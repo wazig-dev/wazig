@@ -117,6 +117,9 @@ const Context = struct {
     fn addDependencies(c: Context, linker: Linker) void {
         const library_command = c.link(linker, &.{ "build-lib", "-dynamic", "--import-symbols" }, .{ .extension = "c" });
         library_command.addFileArg(c.b.path("library.c"));
+        // The linker has to read all of the module that it makes from these.
+        library_command.addArg("-mcpu=generic+reference_types");
+        library_command.addFileArg(c.b.path("reference.s"));
         const library = library_command.addPrefixedOutputFileArg("-femit-bin=", "library.so");
 
         const user = c.link(linker, &.{ "build-lib", "-dynamic" }, .{ .extension = "c" });

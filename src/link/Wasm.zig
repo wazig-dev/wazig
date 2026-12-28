@@ -1254,30 +1254,37 @@ pub const GlobalType4 = packed struct(u4) {
     }
 };
 
+/// Objects can have globals with types that `std.wasm.Valtype` lacks.
+pub const GlobalValtype = enum(u8) {
+    i32 = 0x7f,
+    i64 = 0x7e,
+    f32 = 0x7d,
+    f64 = 0x7c,
+    v128 = 0x7b,
+    funcref = 0x70,
+    externref = 0x6f,
+    exnref = 0x69,
+};
+
 pub const Valtype3 = enum(u3) {
     i32,
     i64,
     f32,
     f64,
     v128,
+    funcref,
+    externref,
+    exnref,
 
-    pub fn from(v: std.wasm.Valtype) Valtype3 {
+    pub fn from(v: GlobalValtype) Valtype3 {
         return switch (v) {
-            .i32 => .i32,
-            .i64 => .i64,
-            .f32 => .f32,
-            .f64 => .f64,
-            .v128 => .v128,
+            inline else => |tag| @field(Valtype3, @tagName(tag)),
         };
     }
 
-    pub fn to(v: Valtype3) std.wasm.Valtype {
+    pub fn to(v: Valtype3) GlobalValtype {
         return switch (v) {
-            .i32 => .i32,
-            .i64 => .i64,
-            .f32 => .f32,
-            .f64 => .f64,
-            .v128 => .v128,
+            inline else => |tag| @field(GlobalValtype, @tagName(tag)),
         };
     }
 };
@@ -2079,7 +2086,7 @@ pub const ObjectGlobal = extern struct {
     }
 
     pub const Type = struct {
-        valtype: std.wasm.Valtype,
+        valtype: GlobalValtype,
         mutable: bool,
     };
 
@@ -3914,7 +3921,7 @@ pub const GlobalImportId = enum(u32) {
     }
 
     pub fn globalType(id: GlobalImportId, wasm: *Wasm) ObjectGlobal.Type {
-        const ptr_valtype: std.wasm.Valtype = switch (wasm.pointerSize()) {
+        const ptr_valtype: GlobalValtype = switch (wasm.pointerSize()) {
             4 => .i32,
             8 => .i64,
             else => unreachable,

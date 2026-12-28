@@ -107,7 +107,7 @@ pub const FunctionImport = struct {
 pub const GlobalImport = struct {
     module_name: Wasm.String,
     name: Wasm.String,
-    valtype: std.wasm.Valtype,
+    valtype: Wasm.GlobalValtype,
     mutable: bool,
 };
 
@@ -433,6 +433,7 @@ pub fn parse(
     const functions_start: u32 = @intCast(wasm.object_functions.items.len);
     const tables_start: u32 = @intCast(wasm.object_tables.items.len);
     const memories_start: u32 = @intCast(wasm.object_memories.items.len);
+    const relocations_start = wasm.object_relocations.len;
     const globals_start: u32 = @intCast(wasm.object_globals.items.len);
     const tags_start: u32 = @intCast(wasm.object_tags.items.len);
     const init_funcs_start: u32 = @intCast(wasm.object_init_funcs.items.len);
@@ -971,10 +972,11 @@ pub fn parse(
                         },
                         .memory => {
                             // Like in `wasm-ld`, only the options decide the limits of the output.
-                            _, pos = try readLimits(bytes, pos);
+                            const limits, pos = try readLimits(bytes, pos);
+                            try checkAddressSize(wasm, path, limits.flags);
                         },
                         .global => {
-                            const valtype, pos = try readEnum(std.wasm.Valtype, bytes, pos);
+                            const valtype, pos = try readEnum(Wasm.GlobalValtype, bytes, pos);
                             const mutability, pos = try readByte(bytes, pos);
                             try ss.global_imports.append(gpa, .{
                                 .name = interned_name,
@@ -1042,6 +1044,7 @@ pub fn parse(
                 const memories_len, pos = try readCount(bytes, pos, section_end);
                 for (try wasm.object_memories.addManyAsSlice(gpa, memories_len)) |*memory| {
                     const limits, pos = try readLimits(bytes, pos);
+                    try checkAddressSize(wasm, path, limits.flags);
                     memory.* = .{
                         .name = .none,
                         .flags = .{
@@ -1061,7 +1064,7 @@ pub fn parse(
                 const section_start = pos;
                 const globals_len, pos = try readCount(bytes, pos, section_end);
                 for (try wasm.object_globals.addManyAsSlice(gpa, globals_len)) |*global| {
-                    const valtype, pos = try readEnum(std.wasm.Valtype, bytes, pos);
+                    const valtype, pos = try readEnum(Wasm.GlobalValtype, bytes, pos);
                     const mutability, pos = try readByte(bytes, pos);
                     const init_start = pos;
                     const expr, pos = try readInit(wasm, bytes, pos);
@@ -1198,6 +1201,13 @@ pub fn parse(
     const has_table_numbers = for (features.slice(wasm)) |feature| switch (feature.tag) {
         .@"reference-types", .@"call-indirect-overlong" => if (feature.prefix != .@"-") break true,
         else => {},
+    } else for (
+        // Assembly code does not have to list its features.
+        wasm.object_relocations.items(.tag)[relocations_start..],
+        wasm.object_relocations.items(.pointee)[relocations_start..],
+    ) |tag, pointee| {
+        if (tag == .table_import_number_leb and
+            pointee.symbol_name == wasm.preloaded_strings.__indirect_function_table) break true;
     } else false;
     const uses_first_table = !has_table_numbers and for (ss.table_imports.items) |table_import| {
         if (table_import.name == wasm.preloaded_strings.__indirect_function_table) break true;
@@ -2065,6 +2075,15 @@ pub fn readEnum(comptime T: type, bytes: []const u8, pos: usize) ReadError!struc
     return .{ std.enums.fromInt(T, int) orelse return error.MalformedObject, new_pos };
 }
 
+/// Modules that use the memory import or define it, with the size of its addresses.
+pub fn checkAddressSize(wasm: *const Wasm, path: Path, flags: std.wasm.Limits.Flags) error{AlreadyReported}!void {
+    if (flags.is_64 == (wasm.pointerSize() == 8)) return;
+    const comp = wasm.base.comp;
+    return comp.link_diags.failParse(path, "a file for {s} cannot be linked for {t}", .{
+        if (flags.is_64) "wasm64" else "wasm32", comp.getTarget().cpu.arch,
+    });
+}
+
 fn readLimits(bytes: []const u8, start_pos: usize) ReadError!struct { std.wasm.Limits, usize } {
     const flags_byte, const min_pos = try readByte(bytes, start_pos);
     const flags: std.wasm.Limits.Flags = @bitCast(flags_byte);
@@ -2116,8 +2135,16 @@ fn readInit(wasm: *Wasm, bytes: []const u8, pos: usize) !struct { Wasm.Expr, usi
     return .{ try wasm.addExpr(bytes[pos..end_pos]), end_pos };
 }
 
+/// `ref.null`, which `std.wasm.Opcode` lacks. Its operand is the type.
+pub const ref_null = 0xd0;
+
 pub fn exprEndPos(bytes: []const u8, pos: usize) (ReadError || error{InvalidInitOpcode})!usize {
     const opcode, const operand_pos = try readByte(bytes, pos);
+    if (opcode == ref_null) {
+        const heap_type, const end_pos = try readLeb(i32, bytes, operand_pos);
+        if (heap_type >= 0) return error.InvalidInitOpcode; // The index of a type, which can change.
+        return end_pos;
+    }
     const end_pos = switch (std.enums.fromInt(std.wasm.Opcode, opcode) orelse return error.InvalidInitOpcode) {
         .i32_const => (try readLeb(i32, bytes, operand_pos))[1],
         .i64_const => (try readLeb(i64, bytes, operand_pos))[1],

@@ -370,18 +370,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 const sym_part = mem.trim(u8, part_it.next() orelse continue, " \t");
                 const type_part = mem.trim(u8, part_it.next() orelse continue, " \t");
                 if (sym_part.len == 0 or type_part.len == 0) continue;
-                const valtype: Wasm.Valtype3 = if (mem.eql(u8, type_part, "i32"))
-                    .i32
-                else if (mem.eql(u8, type_part, "i64"))
-                    .i64
-                else if (mem.eql(u8, type_part, "f32"))
-                    .f32
-                else if (mem.eql(u8, type_part, "f64"))
-                    .f64
-                else if (mem.eql(u8, type_part, "v128"))
-                    .v128
-                else
-                    continue;
+                const valtype = std.meta.stringToEnum(Wasm.Valtype3, type_part) orelse continue;
                 const mut_part = if (part_it.next()) |p| mem.trim(u8, p, " \t") else "";
                 const mutable = !mem.eql(u8, mut_part, "immutable");
                 const sym_name = try wasm.internString(sym_part);
@@ -853,6 +842,12 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     }
 
     if (entry_name.unwrap()) |name| {
+        if (wasm.entry_resolution == .unresolved and !is_obj and name == wasm.preloaded_strings.__wasm_call_ctors) {
+            // A library that only has constructors to run.
+            try wasm.addFunction(.__wasm_call_ctors, &.{}, &.{});
+            try wasm.function_exports.put(gpa, name, Wasm.FunctionIndex.fromResolution(wasm, .__wasm_call_ctors).?);
+            wasm.entry_resolution = .__wasm_call_ctors;
+        }
         if (wasm.entry_resolution == .unresolved) {
             const is_optional = (target.os.tag == .wasip2 or target.os.tag == .wasip3) and
                 comp.config.wasi_exec_model == .reactor and name == wasm.preloaded_strings._initialize;
@@ -1617,7 +1612,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
 
             try binary_bytes.append(gpa, @backingInt(std.wasm.ExternalKind.global));
             const global_type = id.globalType(wasm);
-            try appendLeb128(gpa, binary_bytes, @backingInt(@as(std.wasm.Valtype, global_type.valtype)));
+            try binary_bytes.append(gpa, @backingInt(global_type.valtype));
             try binary_bytes.append(gpa, @intFromBool(global_type.mutable));
         }
         for (f.got_imports.keys()) |got| {
@@ -1732,12 +1727,15 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 .__tls_size => try appendGlobal(gpa, binary_bytes, 0, virtual_addrs.tls_size orelse 0, is64),
                 .asm_global => |i| {
                     const global_type = i.value(wasm).*;
-                    const valtype: std.wasm.Valtype = global_type.valtype.to();
+                    const valtype = global_type.valtype.to();
                     try binary_bytes.appendSlice(gpa, &.{
                         @backingInt(valtype),
                         @intFromBool(global_type.mutable),
                     });
                     switch (valtype) {
+                        .funcref, .externref, .exnref => try binary_bytes.appendSlice(gpa, &.{
+                            Object.ref_null, @backingInt(valtype), @backingInt(std.wasm.Opcode.end),
+                        }),
                         .v128 => {
                             try binary_bytes.appendSlice(gpa, &[_]u8{
                                 @backingInt(std.wasm.Opcode.simd_prefix),
@@ -1754,7 +1752,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                                 .i64 => .{ .i64_const = 0 },
                                 .f32 => .{ .f32_const = 0 },
                                 .f64 => .{ .f64_const = 0 },
-                                .v128 => unreachable,
+                                else => unreachable,
                             });
                         },
                     }
@@ -1805,7 +1803,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 .object_global => |i| {
                     const global = i.ptr(wasm);
                     try binary_bytes.appendSlice(gpa, &.{
-                        @backingInt(@as(std.wasm.Valtype, global.flags.global_type.valtype.to())),
+                        @backingInt(global.flags.global_type.valtype.to()),
                         @intFromBool(global.flags.global_type.mutable),
                     });
                     try emitExpr(wasm, binary_bytes, global.expr);
