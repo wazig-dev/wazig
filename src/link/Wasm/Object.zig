@@ -510,20 +510,20 @@ pub fn parse(
                                     if (symbol_index >= ss.symbol_table.items.len)
                                         return diags.failParse(path, "init_funcs before symbol table", .{});
                                     const sym = &ss.symbol_table.items[symbol_index];
-                                    if (sym.pointee != .function) {
-                                        return diags.failParse(path, "init_func symbol '{s}' not a function", .{
+                                    const function: Wasm.OptionalObjectFunctionIndex = switch (sym.pointee) {
+                                        .function => |i| @fromBackingInt(@backingInt(i)),
+                                        // Another object defines it.
+                                        .function_import => .none,
+                                        else => return diags.failParse(path, "init_func symbol '{s}' not a function", .{
                                             sym.name.slice(wasm) orelse "(unnamed)",
-                                        });
-                                    } else if (sym.flags.undefined) {
-                                        return diags.failParse(path, "init_func symbol '{s}' is an import", .{
-                                            sym.name.slice(wasm) orelse "(unnamed)",
-                                        });
-                                    }
+                                        }),
+                                    };
                                     func.* = .{
                                         .priority = priority,
-                                        .function_index = sym.pointee.function,
+                                        .function_index = function,
                                         .symbol_name = if (sym.flags.binding == .local) .none else sym.name,
                                     };
+                                    if (function == .none and func.symbol_name == .none) return error.MalformedObject;
                                 }
                             },
                             .comdat_info => {
@@ -539,7 +539,11 @@ pub fn parse(
                                         const index, pos = try readLeb(u32, bytes, pos);
                                         wasm.object_comdat_symbols.appendAssumeCapacity(.{
                                             .kind = kind,
-                                            .index = index,
+                                            .index = switch (kind) {
+                                                .function => try definedIndex(index, ss.func_imports.items.len, functions_start, wasm.object_functions.items.len),
+                                                .data => try definedIndex(index, 0, data_segment_start, wasm.object_data_segments.items.len),
+                                                else => index,
+                                            },
                                         });
                                     }
                                     comdat.* = .{
@@ -1255,11 +1259,11 @@ pub fn parse(
     }
 
     for (wasm.object_init_funcs.items[init_funcs_start..]) |init_func| {
-        const func = init_func.function_index.ptr(wasm);
-        const params = func.type_index.ptr(wasm).params.slice(wasm);
+        const function_index = init_func.function_index.unwrap() orelse continue; // `Flush` checks the others.
+        const params = function_index.ptr(wasm).type_index.ptr(wasm).params.slice(wasm);
         if (params.len == 0) continue;
         const name: Wasm.OptionalString = for (ss.symbol_table.items) |symbol| {
-            if (symbol.pointee == .function and symbol.pointee.function == init_func.function_index) break symbol.name;
+            if (symbol.pointee == .function and symbol.pointee.function == function_index) break symbol.name;
         } else .none;
         diags.addError("constructor function '{s}' has non-empty parameter list", .{
             name.slice(wasm) orelse "(unnamed)",
@@ -1378,6 +1382,16 @@ pub fn resolve(object_index: Wasm.ObjectIndex, wasm: *Wasm) link.Error!void {
         function.name = .none;
         function.flags = .{};
     }
+    const comdat_symbols = wasm.object_comdat_symbols.slice();
+    for (wasm.object_comdats.items[object.comdats.off..][0..object.comdats.len]) |comdat| {
+        const is_discarded = !wasm.ownsComdat(object_index, comdat.name);
+        const symbols = comdat_symbols.subslice(comdat.symbols.off, comdat.symbols.len);
+        for (symbols.items(.kind), symbols.items(.index)) |kind, index| switch (kind) {
+            .function => wasm.object_functions.items[index].flags.discarded = is_discarded,
+            .data => wasm.object_data_segments.items[index].flags.discarded = is_discarded,
+            else => {},
+        };
+    }
     for (ss.symbol_table.items) |symbol| {
         try resolveSymbol(wasm, ss, symbol, object.path, .fromObject(object_index, wasm));
         if (symbol.flags.undefined) if (symbol.name.unwrap()) |name| try wasm.linkMemberIfNeeded(name);
@@ -1388,7 +1402,7 @@ pub fn resolve(object_index: Wasm.ObjectIndex, wasm: *Wasm) link.Error!void {
     var exported_functions: std.AutoHashMapUnmanaged(Wasm.ObjectFunctionIndex, Wasm.OptionalString) = .empty;
     defer exported_functions.deinit(gpa);
     for (ss.exports.items) |exp| switch (exp.pointee) {
-        .function => |index| try exported_functions.put(gpa, index, .none),
+        .function => |index| if (!index.ptr(wasm).flags.discarded) try exported_functions.put(gpa, index, .none),
         else => {},
     };
     if (exported_functions.count() != 0) {
@@ -1412,6 +1426,7 @@ pub fn resolve(object_index: Wasm.ObjectIndex, wasm: *Wasm) link.Error!void {
         switch (exp.pointee) {
             .function => |index| {
                 const ptr = index.ptr(wasm);
+                if (ptr.flags.discarded) continue;
                 ptr.flags.exported = false;
                 try wasm.object_function_exports.append(gpa, .{
                     .name = exp.name,
@@ -1688,15 +1703,37 @@ fn resolveSymbol(
         .function => |index| {
             assert(!symbol.flags.undefined);
             const ptr = index.ptr(wasm);
+            const is_discarded = ptr.flags.discarded;
             if (ptr.name == .none or
                 (ptr.flags.binding == .weak and symbol.flags.binding != .weak))
             {
                 ptr.name = symbol.name;
                 ptr.flags = symbol.flags;
+                ptr.flags.discarded = is_discarded;
             }
             if (symbol.flags.binding == .local) return; // No participation in symbol resolution.
             const name = symbol.name.unwrap().?;
             const gop = try wasm.object_function_imports.getOrPut(gpa, name);
+            if (is_discarded) {
+                const flags = discardedSymbolFlags(symbol.flags);
+                if (!gop.found_existing or gop.value_ptr.resolution == .unresolved)
+                    try wasm.discarded_symbols.append(gpa, name);
+                if (!gop.found_existing) {
+                    gop.value_ptr.* = .{
+                        .flags = flags,
+                        .module_name = wasm.preloaded_strings.env.toOptional(),
+                        .name = name,
+                        .source_location = source_location,
+                        .resolution = .unresolved,
+                        .type = ptr.type_index,
+                    };
+                    return;
+                }
+                if (gop.value_ptr.type != ptr.type_index) wasm.any_function_type_mismatch = true;
+                if (gop.value_ptr.resolution == .unresolved)
+                    mergeUndefinedSymbolFlags(&gop.value_ptr.flags, flags, source_location, &gop.value_ptr.source_location);
+                return;
+            }
             if (gop.found_existing) {
                 if (gop.value_ptr.type != ptr.type_index) wasm.any_function_type_mismatch = true;
                 const new_resolution: Wasm.FunctionImport.Resolution = .fromObjectFunction(wasm, index);
@@ -1854,6 +1891,17 @@ fn resolveSymbol(
             ptr.flags = symbol.flags;
             if (symbol.flags.binding == .local) return; // No participation in symbol resolution.
             const gop = try wasm.object_data_imports.getOrPut(gpa, name);
+            if (ptr.segment.ptr(wasm).flags.discarded) {
+                const flags = discardedSymbolFlags(symbol.flags);
+                if (!gop.found_existing or gop.value_ptr.resolution == .unresolved)
+                    try wasm.discarded_symbols.append(gpa, name);
+                if (!gop.found_existing) {
+                    gop.value_ptr.* = .{ .flags = flags, .source_location = source_location, .resolution = .unresolved };
+                } else if (gop.value_ptr.resolution == .unresolved) {
+                    mergeUndefinedSymbolFlags(&gop.value_ptr.flags, flags, source_location, &gop.value_ptr.source_location);
+                }
+                return;
+            }
             if (gop.found_existing) {
                 if (gop.value_ptr.resolution == .unresolved or
                     isReplaced(wasm, gop.value_ptr.flags.binding, gop.value_ptr.source_location, name, ptr.flags.binding))
@@ -1958,6 +2006,11 @@ fn linkerDefinesGlobalMutability(wasm: *const Wasm, name: Wasm.String) bool {
     return name == wasm.preloaded_strings.__memory_base or
         name == wasm.preloaded_strings.__table_base or
         name == wasm.preloaded_strings.__stack_pointer;
+}
+
+/// The flags of the reference to a symbol whose definition is discarded.
+fn discardedSymbolFlags(flags: Wasm.SymbolFlags) Wasm.SymbolFlags {
+    return .{ .undefined = true, .visibility_hidden = flags.visibility_hidden };
 }
 
 fn mergeUndefinedSymbolFlags(

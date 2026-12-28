@@ -122,8 +122,11 @@ input_contents: std.ArrayList(Contents) = .empty,
 linked_objects: std.ArrayList(ObjectIndex) = .empty,
 /// The inputs that are LLVM bitcode.
 lto: Lto = .{},
-/// The first linked object that has each COMDAT group.
-comdat_objects: std.AutoHashMapUnmanaged(String, ObjectIndex) = .empty,
+/// The first linked file that has each COMDAT group. The output only has the copy of that file.
+comdat_owners: std.AutoHashMapUnmanaged(String, ComdatOwner) = .empty,
+/// Symbols whose definition was not used, because another file owns its COMDAT group. That file normally
+/// defines them too, but maybe later.
+discarded_symbols: std.ArrayList(String) = .empty,
 /// The first member that defines a symbol, as an index into `lazy_members`. Has the members that
 /// were not linked when it was their turn.
 lazy_symbols: std.StringHashMapUnmanaged(u32) = .empty,
@@ -1160,7 +1163,8 @@ pub const SymbolFlags = packed struct(u32) {
     padding1: u12 = 0,
     /// Zig-specific. Dead things are allowed to be garbage collected.
     alive: bool = false,
-    padding2: u1 = 0,
+    /// Zig-specific. Another file has the COMDAT group of the function too, and the output has its copy.
+    discarded: bool = false,
     /// Zig-specific.
     global_type: GlobalType4 = .zero,
     /// Zig-specific.
@@ -1199,7 +1203,7 @@ pub const SymbolFlags = packed struct(u32) {
     pub fn initZigSpecific(flags: *SymbolFlags, no_strip: bool) void {
         flags.no_strip = no_strip;
         flags.alive = false;
-        flags.padding2 = 0;
+        flags.discarded = false;
         flags.global_type = .zero;
         flags.limits_has_max = false;
         flags.limits_is_shared = false;
@@ -2522,8 +2526,10 @@ pub const ObjectDataSegment = extern struct {
         /// retained in the final output regardless of whether it is used by the
         /// program.
         retain: bool = false,
+        /// Another file has the COMDAT group of the segment too, and the output has its copy.
+        discarded: bool = false,
 
-        _: u21 = 0,
+        _: u20 = 0,
     };
 
     /// Index into `Wasm.object_data_segments`.
@@ -2537,7 +2543,8 @@ pub const ObjectDataSegment = extern struct {
 
     /// Whether `__start_x` and `__stop_x` include the segment.
     fn isInSection(ods: *const ObjectDataSegment, wasm: *const Wasm, name: String) bool {
-        return ods.name == name.toOptional() and !ods.flags.tls and ods.object_index.ptr(wasm).is_linked;
+        return ods.name == name.toOptional() and !ods.flags.tls and !ods.flags.discarded and
+            ods.object_index.ptr(wasm).is_linked;
     }
 
     pub fn relocations(ods: *const ObjectDataSegment, wasm: *const Wasm) ObjectRelocation.IterableSlice {
@@ -4328,7 +4335,8 @@ pub const Alignment = InternPool.Alignment;
 
 pub const InitFunc = extern struct {
     priority: u32,
-    function_index: ObjectFunctionIndex,
+    /// `none` if the object does not define the function.
+    function_index: OptionalObjectFunctionIndex,
     /// `none` for a local symbol, because other symbols can have the same name.
     symbol_name: OptionalString,
 
@@ -4337,16 +4345,34 @@ pub const InitFunc = extern struct {
         return lhs.priority < rhs.priority;
     }
 
-    /// The function that the symbol stands for, which can come from another object.
-    pub fn resolve(init_func: InitFunc, wasm: *const Wasm) ObjectFunctionIndex {
-        if (init_func.symbol_name.unwrap()) |name| {
-            if (wasm.object_function_imports.getPtr(name)) |import| switch (import.resolution.unpack(wasm)) {
-                .object_function => |i| return i,
-                else => {},
-            };
-        }
-        return init_func.function_index;
+    /// As with `wasm-ld`, a constructor that is not local runs once for each object that has it, although
+    /// the function itself is only there once.
+    pub fn isDiscarded(init_func: InitFunc, wasm: *const Wasm) bool {
+        if (init_func.symbol_name != .none) return false;
+        return init_func.function_index.unwrap().?.ptr(wasm).flags.discarded;
     }
+
+    /// The function that the symbol stands for, which can come from another object or from Zig code.
+    pub fn outputFunction(init_func: InitFunc, wasm: *const Wasm) OutputFunctionIndex {
+        if (init_func.symbol_name.unwrap()) |name| return .fromSymbolName(wasm, name);
+        return .fromObjectFunction(wasm, init_func.function_index.unwrap().?);
+    }
+
+    pub fn functionType(init_func: InitFunc, wasm: *Wasm) *FunctionType {
+        const f = &wasm.flush_buffer;
+        const name = init_func.symbol_name.unwrap() orelse
+            return init_func.function_index.unwrap().?.ptr(wasm).type_index.ptr(wasm);
+        const type_index = if (f.function_imports.get(f.merged_function_imports.get(name) orelse name)) |id|
+            id.functionType(wasm)
+        else
+            FunctionIndex.fromSymbolName(wasm, name).?.ptr(wasm).typeIndex(wasm);
+        return type_index.ptr(wasm);
+    }
+};
+
+const ComdatOwner = union(enum) {
+    object: ObjectIndex,
+    bitcode: Lto.File.Index,
 };
 
 pub const Comdat = struct {
@@ -4357,8 +4383,8 @@ pub const Comdat = struct {
 
     pub const Symbol = struct {
         kind: Comdat.Symbol.Type,
-        /// Index of the data segment/function/global/tag/table within a WASM module.
-        /// The object must not be an import.
+        /// For a function, an `ObjectFunctionIndex`. For data, an `ObjectDataSegment.Index`. Otherwise
+        /// an index in the object, which must not be an import.
         index: u32,
 
         pub const Slice = struct {
@@ -5000,6 +5026,16 @@ fn resolveSymbols(wasm: *Wasm) link.Error!void {
         if (!wasm.objectCallsConstructors()) try wasm.linkMemberUnlessDefined("__wasm_call_dtors");
     }
     for (wasm.lto.needed_later.keys()) |name| try wasm.linkMemberUnlessDefined(name.slice(wasm));
+    try wasm.linkMembersForDiscarded();
+}
+
+/// Looks in the static libraries for symbols that the owner of a COMDAT group did not define.
+pub fn linkMembersForDiscarded(wasm: *Wasm) link.Error!void {
+    var i: usize = 0;
+    while (i < wasm.discarded_symbols.items.len) : (i += 1) {
+        try wasm.linkMemberIfNeeded(wasm.discarded_symbols.items[i]);
+    }
+    wasm.discarded_symbols.clearRetainingCapacity();
 }
 
 const SymbolKind = enum {
@@ -5152,10 +5188,20 @@ fn linkObject(wasm: *Wasm, object: ObjectIndex) link.Error!void {
 fn resolveObject(wasm: *Wasm, object: ObjectIndex) link.Error!void {
     object.ptr(wasm).is_linked = true;
     const comdats = object.ptr(wasm).comdats;
-    for (wasm.object_comdats.items[comdats.off..][0..comdats.len]) |comdat| {
-        _ = try wasm.comdat_objects.getOrPutValue(wasm.base.comp.gpa, comdat.name, object);
-    }
+    if (!wasm.lto.isOutput(object)) for (wasm.object_comdats.items[comdats.off..][0..comdats.len]) |comdat| {
+        _ = try wasm.comdat_owners.getOrPutValue(wasm.base.comp.gpa, comdat.name, .{ .object = object });
+    };
     try Object.resolve(object, wasm);
+}
+
+/// Whether the output has the copy of the COMDAT group that is in the object.
+pub fn ownsComdat(wasm: *const Wasm, object: ObjectIndex, name: String) bool {
+    // LLVM only wrote the groups of bitcode files that own them.
+    if (wasm.lto.isOutput(object)) return true;
+    return switch (wasm.comdat_owners.get(name).?) {
+        .object => |owner| owner == object,
+        .bitcode => false,
+    };
 }
 
 fn linkZcu(wasm: *Wasm) link.Error!void {
@@ -5429,7 +5475,8 @@ pub fn deinit(wasm: *Wasm) void {
     wasm.input_contents.deinit(gpa);
     wasm.linked_objects.deinit(gpa);
     wasm.lto.deinit(gpa);
-    wasm.comdat_objects.deinit(gpa);
+    wasm.comdat_owners.deinit(gpa);
+    wasm.discarded_symbols.deinit(gpa);
     wasm.lazy_symbols.deinit(gpa);
     wasm.zcu_defined.deinit(gpa);
     wasm.zcu_undefined.deinit(gpa);
@@ -5903,7 +5950,8 @@ fn resetSymbols(wasm: *Wasm) void {
         "object_indirect_function_import_set",
         "object_indirect_function_set",
         "linked_objects",
-        "comdat_objects",
+        "comdat_owners",
+        "discarded_symbols",
         "lazy_symbols",
         "zcu_defined",
         "zcu_undefined",
@@ -6087,18 +6135,20 @@ fn markInputs(wasm: *Wasm) link.Error!void {
         if (is_obj) {
             // The loops above did this for all other symbols.
             for (object.linking.symbol_table.items) |symbol| if (symbol.flags.binding == .local) switch (symbol.pointee) {
-                .function => |i| try markFunction(wasm, i, false),
-                .data => |i| try markData(wasm, i),
+                .function => |i| if (!i.ptr(wasm).flags.discarded) try markFunction(wasm, i, false),
+                .data => |i| if (!i.ptr(wasm).segment.ptr(wasm).flags.discarded) try markData(wasm, i),
                 .global => |i| try markGlobal(wasm, i, false),
                 else => {},
             };
             continue;
         }
         for (object.functions.off..object.functions.off + object.functions.len) |i| {
-            try markFunction(wasm, @fromBackingInt(@intCast(i)), false);
+            const function: ObjectFunctionIndex = @fromBackingInt(@intCast(i));
+            if (!function.ptr(wasm).flags.discarded) try markFunction(wasm, function, false);
         }
         for (object.data_segments.off..object.data_segments.off + object.data_segments.len) |i| {
-            try markDataSegment(wasm, @fromBackingInt(@intCast(i)));
+            const segment: ObjectDataSegment.Index = @fromBackingInt(@intCast(i));
+            if (!segment.ptr(wasm).flags.discarded) try markDataSegment(wasm, segment);
         }
     }
 
@@ -6146,7 +6196,7 @@ fn markInputs(wasm: *Wasm) link.Error!void {
     // The next link decides which of these sections it needs.
     if (is_obj) for (wasm.object_data_segments.items, 0..) |segment, i| {
         const name = segment.name.slice(wasm) orelse continue;
-        if (!isCIdentifier(name) or !segment.object_index.ptr(wasm).is_linked) continue;
+        if (!isCIdentifier(name) or segment.flags.discarded or !segment.object_index.ptr(wasm).is_linked) continue;
         try markDataSegment(wasm, @fromBackingInt(@intCast(i)));
     };
 
@@ -6333,11 +6383,19 @@ fn markObject(wasm: *Wasm, i: ObjectIndex) link.Error!void {
     object.is_included = true;
 
     const init_funcs = wasm.object_init_funcs.items[object.init_funcs.off..][0..object.init_funcs.len];
-    for (init_funcs) |init_func| try markFunction(wasm, init_func.resolve(wasm), false);
+    for (init_funcs) |init_func| {
+        if (init_func.symbol_name.unwrap()) |name| {
+            const index: FunctionImport.Index = @fromBackingInt(@intCast(wasm.object_function_imports.getIndex(name).?));
+            try wasm.markFunctionImport(name, index.value(wasm), index);
+        } else if (!init_func.isDiscarded(wasm)) {
+            try markFunction(wasm, init_func.function_index.unwrap().?, false);
+        }
+    }
     const data_segments = object.data_segments;
     for (data_segments.off..data_segments.off + data_segments.len) |segment_index| {
         const segment: ObjectDataSegment.Index = @fromBackingInt(@intCast(segment_index));
-        if (segment.ptr(wasm).flags.retain) try markDataSegment(wasm, segment);
+        const flags = segment.ptr(wasm).flags;
+        if (flags.retain and !flags.discarded) try markDataSegment(wasm, segment);
     }
 }
 

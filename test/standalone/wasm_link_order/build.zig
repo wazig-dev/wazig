@@ -55,6 +55,40 @@ pub fn build(b: *std.Build) void {
         expectProgramOutput(b, run_step, whole_archive, program, "constructors 4\n");
     }
 
+    const groups = [_]std.Build.LazyPath{
+        compileGroup(b, "first", 1, &.{}),
+        compileGroup(b, "second", 2, &.{}),
+    };
+    for (std.enums.values(Linker)) |linker| for ([_][]const u8{ "--gc-sections", "--no-gc-sections" }) |option| {
+        const command = link(b, optimize, linker, b.fmt("COMDAT groups with {s}", .{option}));
+        command.addArg(option);
+        command.addFileArg(compile(b, optimize, "group_main.c"));
+        for (groups) |group| command.addFileArg(group);
+        const program = command.addPrefixedOutputFileArg("-femit-bin=", "program.wasm");
+        expectProgramOutput(b, run_step, command, program, "1 1 1, constructors 122\n");
+
+        const check = b.addSystemCommand(&.{ b.graph.zig_exe, "run" });
+        check.addFileArg(b.path("check_strings.zig"));
+        check.addArg("--");
+        check.addFileArg(program);
+        check.addArg("copy 1");
+        // LLD keeps the data of the second copy.
+        if (linker == .own or std.mem.eql(u8, option, "--gc-sections")) check.addArg("!copy 2");
+        run_step.dependOn(&check.step);
+    };
+
+    // The member with the second copy is linked while the first file is read. No member is needed for the
+    // symbol of the group, as the first file defines it later. LLD reports a duplicate symbol.
+    const nested = link(b, optimize, .own, "COMDAT groups in archives");
+    for ([_]std.Build.LazyPath{ compile(b, optimize, "group_unneeded.c"), groups[1] }) |member| {
+        const ar = b.addSystemCommand(&.{ b.graph.zig_exe, "ar", "rcs" });
+        nested.addFileArg(ar.addOutputFileArg("library.a"));
+        ar.addFileArg(member);
+    }
+    nested.addFileArg(compileGroup(b, "first", 1, &.{"-DNEEDS=second"}));
+    nested.addFileArg(compile(b, optimize, "group_main.c"));
+    expectOutput(b, run_step, nested, "1 1 1, constructors 212\n");
+
     for (std.enums.values(Linker)) |merge_linker| {
         const merge = zig(b, "build-obj", optimize, merge_linker);
         merge.addFileArg(compile(b, optimize, "main.c"));
@@ -203,6 +237,18 @@ fn compile(b: *std.Build, optimize: std.builtin.OptimizeMode, source: []const u8
     const command = zig(b, "build-obj", optimize, .own);
     command.addFileArg(b.path(source));
     return command.addPrefixedOutputFileArg("-femit-bin=", b.fmt("{s}.o", .{source}));
+}
+
+fn compileGroup(b: *std.Build, caller: []const u8, value: u8, options: []const []const u8) std.Build.LazyPath {
+    const command = b.addSystemCommand(&.{ b.graph.zig_exe, "cc", "-target", "wasm32-wasi", "-c" });
+    command.addArgs(&.{
+        b.fmt("-DCALLER={s}", .{caller}),
+        b.fmt("-DVALUE={d}", .{value}),
+        b.fmt("-DCOPY=\"copy {d}\"", .{value}),
+    });
+    command.addArgs(options);
+    command.addFileArg(b.path("group.S"));
+    return command.addPrefixedOutputFileArg("-o", b.fmt("{s}.o", .{caller}));
 }
 
 /// Adds the output file to the command, which must be complete apart from that, and runs the program.

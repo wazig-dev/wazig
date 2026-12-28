@@ -70,6 +70,20 @@ pub fn build(b: *std.Build) void {
             }, "3 3 0\n");
         }
 
+        for ([_][2]Kind{ .{ kind, .native }, .{ .native, kind }, .{ kind, kind } }) |kinds| {
+            // One member of a library needs another one with the same inline variable.
+            const inline_main = t.compile("inline_variable.cpp", kinds[0], &.{"-DMAIN"});
+            const inline_next = t.compile("inline_variable.cpp", kinds[1], &.{});
+            t.expect("inline variables", &.{ inline_main, inline_next }, "1 2\n");
+            t.expect("inline variables in archives", &.{ t.archive(inline_main), t.archive(inline_next) }, "1 2\n");
+            t.expect("inline variables in other archives", &.{ t.archive(inline_next), t.archive(inline_main) }, "1 2\n");
+
+            // The first COMDAT group is used, although its symbols are strong.
+            t.expect("groups", &.{
+                t.compile("main.c", kind, &.{}), t.defineGroup(kinds[0], 1), t.defineGroup(kinds[1], 2),
+            }, "1 1 0\n");
+        }
+
         const main = t.compile("main.c", kind, &.{});
         t.expectBitcode(main);
         const strong = t.define(.{ .kind = kind, .weak = false, .value = 4 });
@@ -185,14 +199,36 @@ const Test = struct {
     }
 
     fn compile(t: Test, source: []const u8, kind: Kind, options: []const []const u8) std.Build.LazyPath {
+        return t.compileFile(t.b.path(source), std.fs.path.stem(source), kind, options);
+    }
+
+    fn compileFile(
+        t: Test,
+        file: std.Build.LazyPath,
+        name: []const u8,
+        kind: Kind,
+        options: []const []const u8,
+    ) std.Build.LazyPath {
         const command = t.cc(&.{ "-c", switch (kind) {
             .native => "-fno-lto",
             .full => "-flto",
             .thin => "-flto=thin",
         } });
         command.addArgs(options);
-        command.addFileArg(t.b.path(source));
-        return command.addPrefixedOutputFileArg("-o", t.b.fmt("{s}-{t}.o", .{ std.fs.path.stem(source), kind }));
+        command.addFileArg(file);
+        return command.addPrefixedOutputFileArg("-o", t.b.fmt("{s}-{t}.o", .{ name, kind }));
+    }
+
+    fn defineGroup(t: Test, kind: Kind, value: u8) std.Build.LazyPath {
+        const source = t.b.addWriteFiles().add("group.ll", t.b.fmt(
+            \\$group = comdat any
+            \\@data = global i32 {d}, comdat($group)
+            \\define i32 @value() comdat($group) {{
+            \\  ret i32 {d}
+            \\}}
+            \\
+        , .{ value, value }));
+        return t.compileFile(source, "group", kind, &.{});
     }
 
     fn define(t: Test, definition: Definition) std.Build.LazyPath {

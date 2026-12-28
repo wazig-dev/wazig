@@ -156,14 +156,14 @@ fn alignment(section_name: []const u8) mem.Alignment {
     return .@"1";
 }
 
-/// If several objects have the same COMDAT group, the output only has the sections of the first one,
+/// If several files have the same COMDAT group, the output only has the sections of the first one,
 /// even if that has other sections.
 fn findDuplicates(cs: *const CustomSections, wasm: *const Wasm, object_index: Wasm.ObjectIndex) void {
     const object = object_index.ptr(wasm);
     const kinds = wasm.object_comdat_symbols.items(.kind);
     const indexes = wasm.object_comdat_symbols.items(.index);
     for (wasm.object_comdats.items[object.comdats.off..][0..object.comdats.len]) |comdat| {
-        if (wasm.comdat_objects.get(comdat.name).? == object_index) continue;
+        if (wasm.ownsComdat(object_index, comdat.name)) continue;
         const symbols = comdat.symbols;
         for (kinds[symbols.off..][0..symbols.len], indexes[symbols.off..][0..symbols.len]) |kind, index| {
             if (kind != .section) continue;

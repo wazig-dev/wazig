@@ -982,15 +982,12 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         const object = index.ptr(wasm);
         if (!object.is_included) continue;
         for (wasm.object_init_funcs.items[object.init_funcs.off..][0..object.init_funcs.len]) |init_func| {
-            var resolved = init_func;
-            resolved.function_index = init_func.resolve(wasm);
-            // The definition can come from another object.
-            const function = resolved.function_index.ptr(wasm);
-            if (function.type_index.ptr(wasm).params.slice(wasm).len != 0) return diags.fail(
+            if (init_func.isDiscarded(wasm)) continue;
+            if (init_func.functionType(wasm).params.slice(wasm).len != 0) return diags.fail(
                 "constructor function '{s}' has non-empty parameter list",
-                .{init_func.symbol_name.slice(wasm).?},
+                .{init_func.symbol_name.slice(wasm) orelse "(unnamed)"},
             );
-            f.sorted_init_funcs.appendAssumeCapacity(resolved);
+            f.sorted_init_funcs.appendAssumeCapacity(init_func);
         }
     }
     if (wasm.pic != .none and !wasm.objectCallsConstructors() and f.sorted_init_funcs.items.len > 0) {
@@ -2597,8 +2594,10 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
 
                 for (f.sorted_init_funcs.items) |init_func| {
                     try appendLeb128(gpa, binary_bytes, init_func.priority);
-                    const out_index: Wasm.OutputFunctionIndex = .fromObjectFunction(wasm, init_func.function_index);
-                    const symbol_index: u32 = symbol_table_offsets.function + @backingInt(out_index);
+                    const symbol_index = if (init_func.symbol_name.unwrap()) |name|
+                        functionSymbolTableIndex(wasm, symbol_table_offsets, name).?
+                    else
+                        symbol_table_offsets.function + @backingInt(init_func.outputFunction(wasm));
                     try appendLeb128(gpa, binary_bytes, symbol_index);
                 }
             }
@@ -4581,22 +4580,19 @@ fn reloc_leb_type(code: []u8, index: FuncTypeIndex) void {
     leb.writeUnsignedFixed(5, code[0..5], @backingInt(index));
 }
 
-fn emitCallCtorsFunction(wasm: *const Wasm, binary_bytes: *ArrayList(u8)) Allocator.Error!void {
+fn emitCallCtorsFunction(wasm: *Wasm, binary_bytes: *ArrayList(u8)) Allocator.Error!void {
     const gpa = wasm.base.comp.gpa;
 
     try binary_bytes.ensureUnusedCapacity(gpa, 5 + 1);
     appendReservedUleb32(binary_bytes, 0); // no locals
 
     for (wasm.flush_buffer.sorted_init_funcs.items) |init_func| {
-        const func = init_func.function_index.ptr(wasm);
-        const ty = func.type_index.ptr(wasm);
-        const n_returns = ty.returns.slice(wasm).len;
+        const n_returns = init_func.functionType(wasm).returns.slice(wasm).len;
 
         // Call function by its function index
         try binary_bytes.ensureUnusedCapacity(gpa, 1 + 5 + n_returns + 1);
-        const call_index: Wasm.OutputFunctionIndex = .fromObjectFunction(wasm, init_func.function_index);
         binary_bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.call));
-        appendReservedUleb32(binary_bytes, @backingInt(call_index));
+        appendReservedUleb32(binary_bytes, @backingInt(init_func.outputFunction(wasm)));
 
         // drop all returned values from the stack as __wasm_call_ctors has no return value
         binary_bytes.appendNTimesAssumeCapacity(@backingInt(std.wasm.Opcode.drop), n_returns);
