@@ -1291,6 +1291,11 @@ fn waitlistRemove(head: *?*WaitNode, node: *WaitNode) void {
     node.next = null;
 }
 
+/// For programs that only sleep, so that they do not need all of `poll_oneoff`.
+pub fn waitClock(clock_id: wasi.clockid_t, timeout_ns: u64, is_abstime: bool) void {
+    awaitAsyncCall(startClockWait(clock_id, timeout_ns, is_abstime));
+}
+
 fn startClockWait(clock_id: wasi.clockid_t, timeout_ns: u64, is_abstime: bool) i32 {
     if (is_abstime and clock_id == .MONOTONIC) {
         return @"wait-until"(timeout_ns);
@@ -2296,6 +2301,77 @@ pub const State = extern struct {
     /// For the next `poll_oneoff`, see `pollWaitables`.
     poll_waitables: ?[*]PollWaitable = null,
     poll_waitables_len: usize = 0,
+    stdin_peek: StdinPeek = .{},
+};
+
+/// A read from standard input that `poll` started. If the time is over before there is input, it
+/// stays in progress for the next `poll` or `fd_read`, so that no input gets lost.
+const StdinPeek = extern struct {
+    state: enum(u8) { none, pending, data, ended } = .none,
+    /// Whether the stream ended after `data`.
+    is_last: bool = false,
+    /// Held during every read, so that a thread that polls does not take input from one that reads.
+    lock: u32 = 0,
+    stream: i32 = 0,
+    future: i32 = 0,
+    start: usize = 0,
+    end: usize = 0,
+    buffer: [*]u8 = undefined,
+    /// Not null after the first `poll`, so that programs without `poll` do not need `read`.
+    read_fn: ?*const fn (*StdinPeek, []u8, *usize) ?wasi.errno_t = null,
+
+    var static_buffer: [1024]u8 = undefined;
+
+    /// Returns whether there is input, or the input is at its end. If not, `stream` is a waitable.
+    fn ready(peek: *StdinPeek) bool {
+        if (peek.state == .none) {
+            var pair: [2]i32 = .{ 0, 0 };
+            stdin_mod.@"read-via-stream"(&pair);
+            peek.stream = pair[0];
+            peek.future = pair[1];
+            peek.buffer = &static_buffer;
+            peek.read_fn = &read;
+            peek.state = .pending;
+            const rc: u32 = @truncate(stream_u8.@"read-async"(peek.stream, peek.buffer, static_buffer.len));
+            if (rc != BLOCKED) peek.finish(rc);
+        }
+        return peek.state != .pending;
+    }
+
+    fn finish(peek: *StdinPeek, rc: u32) void {
+        stream_u8.@"drop-readable"(peek.stream);
+        peek.start = 0;
+        peek.end = rc >> 4;
+        peek.is_last = rc & 0xf == 1;
+        peek.state = if (peek.end == 0 and peek.is_last) .ended else .data;
+        if (!peek.is_last) future_stdin.@"drop-readable"(peek.future);
+    }
+
+    /// Returns null if there is nothing from `poll`, then the caller has to read itself.
+    fn read(peek: *StdinPeek, buffer: []u8, nread: *usize) ?wasi.errno_t {
+        if (peek.state == .none) return null;
+        if (peek.state == .pending) peek.finish(streamU8CancelRead(peek.stream));
+        if (peek.state == .ended) {
+            peek.state = .none;
+            return awaitCliFuture(future_stdin, peek.future);
+        }
+        const input = peek.buffer[peek.start..peek.end];
+        const count = @min(input.len, buffer.len);
+        @memcpy(buffer[0..count], input[0..count]);
+        peek.start += count;
+        if (count == input.len) peek.state = if (peek.is_last) .ended else .none;
+        nread.* = count;
+        return if (count != 0) .SUCCESS else null;
+    }
+
+    fn event(peek: *const StdinPeek, userdata: wasi.userdata_t) wasi.event_t {
+        return .{
+            .userdata = userdata,
+            .@"error" = .SUCCESS,
+            .type = .FD_READ,
+            .fd_readwrite = .{ .nbytes = peek.end - peek.start, .flags = 0 },
+        };
+    }
 };
 
 pub var local_state: State = .{};
@@ -2995,6 +3071,13 @@ pub fn fd_read(
             const iov = iovs[i];
             if (iov.len == 0) continue;
 
+            const peek = &globalState().stdin_peek;
+            lockWord(&peek.lock);
+            defer unlockWord(&peek.lock);
+            if (peek.read_fn) |read| {
+                if (read(peek, iov.base[0..iov.len], nread)) |err| return err;
+            }
+
             var pair: [2]i32 = .{ 0, 0 };
             stdin_mod.@"read-via-stream"(&pair);
             const rx = pair[0];
@@ -3628,20 +3711,27 @@ fn pollOneoffNoSockets(
 
     var out_idx: usize = 0;
     var has_fd_ready = false;
+    var has_clock = false;
     var has_zero_clock = false;
+    var has_stdin = false;
 
     for (0..nsubscriptions) |i| {
         const sub = subs[i];
         switch (sub.u.tag) {
             .CLOCK => {
+                has_clock = true;
                 const cs = sub.u.u.clock;
                 if (clockRelativeTimeoutNs(cs.id, cs.timeout, (cs.flags & wasi.SUBSCRIPTION_CLOCK_ABSTIME) != 0) == 0) {
                     has_zero_clock = true;
                 }
             },
             .FD_READ, .FD_WRITE => {
+                if (isStdinRead(sub)) {
+                    has_stdin = true;
+                    continue;
+                }
                 const fd = if (sub.u.tag == .FD_READ) sub.u.u.fd_read.fd else sub.u.u.fd_write.fd;
-                const ev = evalNonSocketFdPoll(sub.userdata, sub.u.tag, fd);
+                const ev = evalNonSocketFdPoll(sub.userdata, sub.u.tag, fd) orelse continue;
                 events[out_idx] = ev;
                 out_idx += 1;
                 has_fd_ready = true;
@@ -3649,9 +3739,24 @@ fn pollOneoffNoSockets(
         }
     }
 
-    if (has_fd_ready or has_zero_clock) {
+    const peek = &globalState().stdin_peek;
+    const poll_now = has_fd_ready or has_zero_clock;
+    const has_stdin_lock = has_stdin and lockForPoll(&peek.lock, has_clock or poll_now);
+    defer if (has_stdin_lock) unlockWord(&peek.lock);
+    var stdin_ready = has_stdin_lock and peek.ready();
+    if (has_stdin_lock and !stdin_ready and poll_now) {
+        const polled = pollWaitableOnce(peek.stream);
+        if (polled.ready) peek.finish(polled.payload);
+        stdin_ready = polled.ready;
+    }
+
+    if (poll_now or stdin_ready) {
         for (0..nsubscriptions) |i| {
             const sub = subs[i];
+            if (stdin_ready and isStdinRead(sub)) {
+                events[out_idx] = peek.event(sub.userdata);
+                out_idx += 1;
+            }
             if (sub.u.tag == .CLOCK) {
                 const cs = sub.u.u.clock;
                 if (clockRelativeTimeoutNs(cs.id, cs.timeout, (cs.flags & wasi.SUBSCRIPTION_CLOCK_ABSTIME) != 0) == 0) {
@@ -3669,21 +3774,38 @@ fn pollOneoffNoSockets(
         return .SUCCESS;
     }
 
-    // Pure clock subscriptions: find the earliest deadline and wait once.
-    var best_idx: usize = 0;
+    // Find the earliest deadline and wait once.
+    var best_idx: ?usize = null;
     var best_ns: u64 = std.math.maxInt(u64);
     for (0..nsubscriptions) |i| {
+        if (subs[i].u.tag != .CLOCK) continue;
         const cs = subs[i].u.u.clock;
         const ns = clockRelativeTimeoutNs(cs.id, cs.timeout, (cs.flags & wasi.SUBSCRIPTION_CLOCK_ABSTIME) != 0);
-        if (ns < best_ns) {
+        if (best_idx == null or ns < best_ns) {
             best_ns = ns;
             best_idx = i;
         }
     }
-    const best_sub = subs[best_idx];
-    const best_cs = best_sub.u.u.clock;
-    const is_abstime = (best_cs.flags & wasi.SUBSCRIPTION_CLOCK_ABSTIME) != 0;
-    awaitAsyncCall(startClockWait(best_cs.id, best_cs.timeout, is_abstime));
+    if (has_stdin_lock) {
+        // 0 would wait without a limit, but a deadline can be over by now.
+        const waited = waitWaitableTimed(peek.stream, if (best_idx == null) 0 else @max(best_ns, 1), null);
+        if (waited.ready) {
+            peek.finish(waited.payload);
+            for (subs[0..nsubscriptions]) |sub| {
+                if (!isStdinRead(sub)) continue;
+                events[out_idx] = peek.event(sub.userdata);
+                out_idx += 1;
+            }
+            nevents.* = out_idx;
+            return .SUCCESS;
+        }
+    }
+    const best_sub = subs[best_idx orelse return pollNothing(subs, nsubscriptions, events, nevents)];
+    if (!has_stdin_lock) {
+        const best_cs = best_sub.u.u.clock;
+        const is_abstime = (best_cs.flags & wasi.SUBSCRIPTION_CLOCK_ABSTIME) != 0;
+        waitClock(best_cs.id, best_cs.timeout, is_abstime);
+    }
 
     events[0] = .{
         .userdata = best_sub.userdata,
@@ -3692,6 +3814,37 @@ fn pollOneoffNoSockets(
         .fd_readwrite = .{ .nbytes = 0, .flags = 0 },
     };
     nevents.* = 1;
+    return .SUCCESS;
+}
+
+fn isStdinRead(sub: wasi.subscription_t) bool {
+    return sub.u.tag == .FD_READ and sub.u.u.fd_read.fd == 0;
+}
+
+/// Without the lock, another thread reads or polls. It gets the input, so this poll can ignore standard
+/// input. But a poll without a limit might miss later input, so it has to wait for the lock.
+fn lockForPoll(word: *u32, has_limit: bool) bool {
+    if (has_limit) return tryLockWord(word);
+    lockWord(word);
+    return true;
+}
+
+/// Reports an error, because a poll without a clock would never end if no descriptor can become ready.
+fn pollNothing(
+    subs: [*]const wasi.subscription_t,
+    nsubscriptions: usize,
+    events: [*]wasi.event_t,
+    nevents: *usize,
+) wasi.errno_t {
+    for (subs[0..nsubscriptions], events) |sub, *event| {
+        event.* = .{
+            .userdata = sub.userdata,
+            .@"error" = .INVAL,
+            .type = sub.u.tag,
+            .fd_readwrite = .{ .nbytes = 0, .flags = 0 },
+        };
+    }
+    nevents.* = nsubscriptions;
     return .SUCCESS;
 }
 
@@ -3711,25 +3864,15 @@ fn clockRelativeTimeoutNs(clock_id: wasi.clockid_t, timeout: u64, is_abstime: bo
     return if (timeout <= now_ns) 0 else timeout - now_ns;
 }
 
-fn evalNonSocketFdPoll(userdata: wasi.userdata_t, tag: wasi.eventtype_t, fd: wasi.fd_t) wasi.event_t {
+/// Returns null if the descriptor can never become ready.
+fn evalNonSocketFdPoll(userdata: wasi.userdata_t, tag: wasi.eventtype_t, fd: wasi.fd_t) ?wasi.event_t {
     if (fd < 0) {
         return .{ .userdata = userdata, .@"error" = .BADF, .type = tag, .fd_readwrite = .{ .nbytes = 0, .flags = 0 } };
     }
-    if (fd == 0) {
-        return .{
-            .userdata = userdata,
-            .@"error" = if (tag == .FD_READ) .OPNOTSUPP else .BADF,
-            .type = tag,
-            .fd_readwrite = .{ .nbytes = 0, .flags = 0 },
-        };
-    }
-    if (fd == 1 or fd == 2) {
-        return .{
-            .userdata = userdata,
-            .@"error" = if (tag == .FD_WRITE) .SUCCESS else .BADF,
-            .type = tag,
-            .fd_readwrite = .{ .nbytes = if (tag == .FD_WRITE) 4096 else 0, .flags = 0 },
-        };
+    if (fd <= 2) {
+        // Reading from standard input is handled by the caller.
+        if (fd == 0 or tag == .FD_READ) return null;
+        return .{ .userdata = userdata, .@"error" = .SUCCESS, .type = tag, .fd_readwrite = .{ .nbytes = 4096, .flags = 0 } };
     }
     const entry = getFdEntry(fd) orelse {
         return .{ .userdata = userdata, .@"error" = .BADF, .type = tag, .fd_readwrite = .{ .nbytes = 0, .flags = 0 } };
@@ -5256,6 +5399,7 @@ const PollSlotKind = enum(u8) {
     tcp_connect_write,
     tcp_write_probe,
     udp_recv,
+    stdin,
     inactive,
 };
 
@@ -5461,10 +5605,14 @@ fn sockPollOneoff(
         }
     }
 
+    var has_clock = false;
     var has_zero_clock = false;
+    var has_stdin = false;
+    var has_ready_file = false;
     for (0..nsubscriptions) |i| {
         const sub = subs[i];
         if (sub.u.tag == .CLOCK) {
+            has_clock = true;
             const cs = sub.u.u.clock;
             if (clockRelativeTimeoutNs(cs.id, cs.timeout, (cs.flags & wasi.SUBSCRIPTION_CLOCK_ABSTIME) != 0) == 0) {
                 has_zero_clock = true;
@@ -5499,9 +5647,18 @@ fn sockPollOneoff(
                         num_wr_locked += 1;
                     }
                 }
+            } else if (isStdinRead(sub)) {
+                has_stdin = true;
+            } else if (evalNonSocketFdPoll(sub.userdata, sub.u.tag, fd) != null) {
+                has_ready_file = true;
             }
         }
     }
+
+    // If this may have to wait for standard input, do that before locking sockets. If not, lock it last.
+    const peek = &gs.stdin_peek;
+    const has_limit = has_clock or has_ready_file;
+    if (has_stdin and !has_limit) lockWord(&peek.lock);
 
     // Lock unique read-polled sockets, then write-polled TCP sockets, each in ascending
     // pointer order to avoid AB/BA deadlock. On 0ms polls, use tryLockWord so a
@@ -5558,6 +5715,9 @@ fn sockPollOneoff(
     }
     num_wr_locked = actual_wr_locked;
 
+    const has_stdin_lock = has_stdin and (!has_limit or tryLockWord(&peek.lock));
+    defer if (has_stdin_lock) unlockWord(&peek.lock);
+
     // Pre-probe each unique `.connecting` TCP socket ONCE before evaluating any slots,
     // so POLLIN|POLLOUT or duplicate subscriptions never drop a connect_subtask while
     // another slot still holds its handle, and claim conn_lock/conn_waiting ownership
@@ -5601,8 +5761,27 @@ fn sockPollOneoff(
                 }
             },
             .FD_READ => {
+                if (isStdinRead(sub)) {
+                    if (!has_stdin_lock) {
+                        slots[i].kind = .inactive;
+                    } else if (peek.ready()) {
+                        slots[i].kind = .immediate;
+                        slots[i].ready = true;
+                        slots[i].ev_nbytes = peek.end - peek.start;
+                        any_fd_ready = true;
+                    } else {
+                        // This stays in progress if it does not finish, so the slot does not own it.
+                        slots[i].kind = .stdin;
+                        slots[i].waitable = peek.stream;
+                        num_pending_fd += 1;
+                    }
+                    continue;
+                }
                 const sk = slots[i].sock orelse {
-                    const ev = evalNonSocketFdPoll(sub.userdata, .FD_READ, sub.u.u.fd_read.fd);
+                    const ev = evalNonSocketFdPoll(sub.userdata, .FD_READ, sub.u.u.fd_read.fd) orelse {
+                        slots[i].kind = .inactive;
+                        continue;
+                    };
                     slots[i].kind = .immediate;
                     slots[i].ready = true;
                     slots[i].ev_err = ev.@"error";
@@ -5815,7 +5994,10 @@ fn sockPollOneoff(
             },
             .FD_WRITE => {
                 const sk = slots[i].sock orelse {
-                    const ev = evalNonSocketFdPoll(sub.userdata, .FD_WRITE, sub.u.u.fd_write.fd);
+                    const ev = evalNonSocketFdPoll(sub.userdata, .FD_WRITE, sub.u.u.fd_write.fd) orelse {
+                        slots[i].kind = .inactive;
+                        continue;
+                    };
                     slots[i].kind = .immediate;
                     slots[i].ready = true;
                     slots[i].ev_err = ev.@"error";
@@ -5976,24 +6158,8 @@ fn sockPollOneoff(
     }
 
     // Check if there are only inactive sockets (e.g. unbound UDP or listening FD_WRITE) and no clocks.
-    var has_any_clock = false;
-    for (slots) |slot| {
-        if (slot.kind == .clock) has_any_clock = true;
-    }
-    if (num_pending_fd == 0 and !has_any_clock and extra.len == 0) {
-        var out_idx: usize = 0;
-        for (0..nsubscriptions) |i| {
-            events[out_idx] = .{
-                .userdata = subs[i].userdata,
-                .@"error" = .INVAL,
-                .type = subs[i].u.tag,
-                .fd_readwrite = .{ .nbytes = 0, .flags = 0 },
-            };
-            out_idx += 1;
-        }
-        nevents.* = out_idx;
-        return .SUCCESS;
-    }
+    if (num_pending_fd == 0 and !has_clock and extra.len == 0)
+        return pollNothing(subs, nsubscriptions, events, nevents);
 
     // Pass 2: Block on waitable_set combining socket waitables and clock deadlines.
     const ws = waitable_set.new();
@@ -6245,6 +6411,20 @@ fn dispatchPollWaitableEvent(slots: []PollSlot, ws: i32, ev: i32, payload: [2]i3
                     any_ready = true;
                 }
             },
+            .stdin => {
+                if (ev == @backingInt(EventCode.stream_read)) {
+                    const peek = &globalState().stdin_peek;
+                    if (!processed_owner) {
+                        waitable.join(handle, 0);
+                        peek.finish(code);
+                        processed_owner = true;
+                    }
+                    slot.ready = true;
+                    slot.ev_nbytes = peek.end - peek.start;
+                    slot.waitable = -1;
+                    any_ready = true;
+                }
+            },
             .tcp_connect_write, .tcp_connect_read => {
                 if (ev == @backingInt(EventCode.subtask)) {
                     const sk = slot.sock.?;
@@ -6452,7 +6632,7 @@ fn cancelUnfinishedPollWaitables(slots: []PollSlot) void {
                     }
                 }
             },
-            .tcp_connect_read, .tcp_connect_write, .immediate, .inactive => {},
+            .tcp_connect_read, .tcp_connect_write, .stdin, .immediate, .inactive => {},
         }
     }
 }

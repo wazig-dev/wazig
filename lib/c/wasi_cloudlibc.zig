@@ -974,6 +974,11 @@ fn clockNanosleepImpl(clock_id: wasi.clockid_t, flags_arg: c_int, rqtp: *const s
 
     const timeout = timespecToTimestampClamp(rqtp) orelse return @backingInt(E.INVAL);
 
+    if (builtin.os.tag == .wasip3) {
+        wasi.p3.waitClock(clock_id, timeout, flags_arg != 0);
+        return 0;
+    }
+
     var sub = std.mem.zeroes(wasi.subscription_t);
     sub.u.tag = .CLOCK;
     sub.u.u.clock.id = clock_id;

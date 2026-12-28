@@ -57,6 +57,8 @@ pub fn build(b: *std.Build) void {
     addArgumentsTests(b, optimize, link_step, run_step);
     addPollTests(b, optimize, .wasip2, files.getDirectory(), link_step, run_step);
     addSetjmpTests(b, optimize, link_step, run_step);
+    addPollTests(b, optimize, .wasip3, files.getDirectory(), link_step, run_step);
+    addPollReadTests(b, optimize, .wasip3, link_step, run_step);
     addErrnoTests(b, optimize, link_step, run_step);
     addMetadataTests(b, optimize, link_step, run_step);
 
@@ -145,6 +147,35 @@ fn addRunPreview3(
     }
     run.addArtifactArg(exe);
     return run;
+}
+
+fn addPollReadTests(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    os_tag: std.Target.Os.Tag,
+    link_step: *std.Build.Step,
+    run_step: *std.Build.Step,
+) void {
+    for ([_]bool{ false, true }) |use_socket| {
+        const exe = b.addExecutable(.{
+            .name = b.fmt("poll-read{s}-{t}", .{ if (use_socket) "-socket" else "", os_tag }),
+            .root_module = b.createModule(.{
+                .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = os_tag }),
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        });
+        exe.root_module.addCSourceFile(.{
+            .file = b.path("poll_read.c"),
+            .flags = if (use_socket) &.{"-DUSE_SOCKET"} else &.{},
+        });
+        link_step.dependOn(&exe.step);
+
+        const run = b.addSystemCommand(&([_][]const u8{ "sh", "-c", run_with_pipe, "sh" } ++ wasmtime_preview3));
+        run.addArtifactArg(exe);
+        run.expectStdOutEqual("ok\n");
+        run_step.dependOn(&run.step);
+    }
 }
 
 fn addErrnoTests(
