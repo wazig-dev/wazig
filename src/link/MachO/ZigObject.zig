@@ -366,7 +366,6 @@ pub fn claimUnresolved(self: *ZigObject, macho_file: *MachO) void {
 /// output. It does not require definitions of the symbols which it uses.
 pub fn removeUnusedUndefs(self: *ZigObject, macho_file: *MachO) !void {
     const zcu = macho_file.base.comp.zcu.?;
-    if (zcu.generation == 0) return;
     const gpa = zcu.gpa;
     const ip = &zcu.intern_pool;
 

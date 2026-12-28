@@ -1,15 +1,21 @@
-//! Finds the container types whose *layout* decides which bytes a comptime-known value lowers to.
+//! Finds the container types whose *layout* decides which bytes a comptime-known value lowers to, and
+//! the declarations whose type does.
 //!
 //! An interned value names struct fields and union fields by index, not by offset. So its index can
 //! stay the same while an incremental update changes its bytes: `&global.field` when a field before
-//! it grows, or a constant array of structs when the alignment of a field changes. Units which use
-//! such a value must declare dependencies on these layouts, because the value itself never compares
-//! as changed; and the linker must not reuse the bytes it emitted in an earlier update.
+//! it grows, or a constant array of structs when the alignment of a field changes. The same goes for
+//! `@as(*anyopaque, &global)` when the type of `global` gets or loses its runtime bits, because then
+//! its address is not a real one. Units which use such a value must declare dependencies on these
+//! layouts and types, because the value itself never compares as changed; and the linker must not reuse
+//! the bytes it emitted in an earlier update.
 
-/// Calls `visitor.container(ty)` for every struct, union and enum type found, possibly repeatedly, and
-/// `visitor.pointee(val)` for every anonymous constant which `val` points to. The visitor decides
-/// whether to visit that one too: constants can share the ones they point to, so a walk which does not
-/// remember them can take exponential time.
+/// Calls these for what it finds, possibly repeatedly:
+/// - `visitor.container(ty)` for every struct, union and enum type.
+/// - `visitor.nav(nav, child_ty)` for every declaration to which `val` has a pointer to `child_ty`. The
+///   type of a declaration can change, so the visitor has to visit that too.
+/// - `visitor.pointee(val)` for every anonymous constant which `val` points to. The visitor decides
+///   whether to visit that one too: constants can share the ones they point to, so a walk which does not
+///   remember them can take exponential time.
 /// Types nested in a container are not visited, because its layout already depends on theirs.
 /// `val` may be a type, in which case only the values in it matter: comptime-known fields of tuple
 /// types and sentinels.
@@ -81,7 +87,7 @@ pub fn visit(ip: *const InternPool, val: InternPool.Index, visitor: anytype) @Ty
         .ptr => |ptr| switch (ptr.base_addr) {
             .int, .comptime_alloc, .comptime_field => {},
             // A pointer to something with no runtime bits is a constant.
-            .nav => |nav| if (ip.getNav(nav).resolved) |r| try visitType(ip, r.type, visitor),
+            .nav => |nav| try visitor.nav(nav, ip.indexToKey(ptr.ty).ptr_type.child),
             .uav => |uav| {
                 try visitType(ip, ip.typeOf(uav.val), visitor);
                 try visitor.pointee(uav.val);
@@ -122,18 +128,21 @@ fn visitType(ip: *const InternPool, ty: InternPool.Index, visitor: anytype) @Typ
     }
 }
 
-/// The updates in which existing layouts changed, for the linker. It runs in parallel to the analysis,
-/// but uses a constant only after the layouts in it are up to date.
+/// The updates in which existing layouts and the types of declarations changed, for the linker. It runs
+/// in parallel to the analysis, but uses a constant only after the layouts and types in it are up to date.
 pub const Changes = struct {
     mutex: std.Io.Mutex,
     /// The last `Zcu.generation` in which the layout was analyzed again.
     generations: std.array_hash_map.Auto(InternPool.Index, u32),
+    /// The last `Zcu.generation` in which the type of the declaration changed.
+    nav_generations: std.array_hash_map.Auto(InternPool.Nav.Index, u32),
     latest: u32,
 
-    pub const empty: Changes = .{ .mutex = .init, .generations = .empty, .latest = 0 };
+    pub const empty: Changes = .{ .mutex = .init, .generations = .empty, .nav_generations = .empty, .latest = 0 };
 
     pub fn deinit(changes: *Changes, gpa: Allocator) void {
         changes.generations.deinit(gpa);
+        changes.nav_generations.deinit(gpa);
         changes.* = undefined;
     }
 
@@ -144,12 +153,20 @@ pub const Changes = struct {
         changes.latest = generation;
     }
 
+    pub fn addNav(changes: *Changes, gpa: Allocator, io: std.Io, nav: InternPool.Nav.Index, generation: u32) Allocator.Error!void {
+        changes.mutex.lockUncancelable(io);
+        defer changes.mutex.unlock(io);
+        try changes.nav_generations.put(gpa, nav, generation);
+        changes.latest = generation;
+    }
+
     /// Whether the bytes of `val`, or of a constant it points to, may have changed after they were
     /// generated in the update `generation`.
     pub fn affect(changes: *Changes, io: std.Io, ip: *const InternPool, val: InternPool.Index, generation: u32) bool {
         changes.mutex.lockUncancelable(io);
         defer changes.mutex.unlock(io);
-        if (changes.latest < generation or changes.generations.count() == 0) return false;
+        if (changes.latest < generation or
+            (changes.generations.count() == 0 and changes.nav_generations.count() == 0)) return false;
         var remaining_pointees: u32 = 1000;
         visit(ip, val, Find{
             .ip = ip,
@@ -170,6 +187,12 @@ pub const Changes = struct {
         pub fn container(find: Find, ty: InternPool.Index) Error!void {
             const changed = find.changes.generations.get(ty) orelse return;
             if (changed >= find.generation) return error.Found;
+        }
+        pub fn nav(find: Find, nav_index: InternPool.Nav.Index, _: InternPool.Index) Error!void {
+            if (find.changes.nav_generations.get(nav_index)) |changed| {
+                if (changed >= find.generation) return error.Found;
+            }
+            if (find.ip.getNav(nav_index).resolved) |r| try visitType(find.ip, r.type, find);
         }
         pub fn pointee(find: Find, val: InternPool.Index) Error!void {
             // Generating the constant again is better than visiting a huge or shared one for long.
@@ -259,69 +282,129 @@ pub fn isStale(gpa: Allocator, ip: *const InternPool, fresh: *Set, val: InternPo
 /// Remembers the results during one update, because large tables are used all over a program.
 pub const Cache = struct {
     generation: u32,
-    /// Has the start and length of a part of `containers`.
-    values: std.array_hash_map.Auto(InternPool.Index, Range),
+    values: std.array_hash_map.Auto(InternPool.Index, Deps),
+    /// See `getType`. Has parts of `containers`.
+    types: std.array_hash_map.Auto(InternPool.Index, Range),
     containers: std.ArrayList(InternPool.Index),
+    navs: std.ArrayList(InternPool.Nav.Index),
     /// See `isStale`.
     fresh: Set,
 
-    pub const empty: Cache = .{ .generation = 0, .values = .empty, .containers = .empty, .fresh = .empty };
+    pub const empty: Cache = .{ .generation = 0, .values = .empty, .types = .empty, .containers = .empty, .navs = .empty, .fresh = .empty };
 
     pub fn deinit(cache: *Cache, gpa: Allocator) void {
         cache.values.deinit(gpa);
+        cache.types.deinit(gpa);
         cache.containers.deinit(gpa);
+        cache.navs.deinit(gpa);
         cache.fresh.deinit(gpa);
         cache.* = undefined;
     }
 
     pub const Range = struct { start: u32, len: u32 };
 
-    /// Returns the containers which `visit` finds in `val` and in all constants it points to.
-    /// The result indexes `containers.items`, which grows when this is called again.
-    pub fn get(cache: *Cache, gpa: Allocator, ip: *const InternPool, generation: u32, val: InternPool.Index) Allocator.Error!Range {
+    pub const Deps = struct {
+        /// A part of `Cache.containers`.
+        containers: Range,
+        /// A part of `Cache.navs`.
+        navs: Range,
+    };
+
+    /// Returns the containers and the declarations which `visit` finds in `val` and in all constants it
+    /// points to. The containers in the types of these declarations are not included, see `getType`.
+    /// The result indexes `containers.items` and `navs.items`, which grow when this is called again.
+    pub fn get(cache: *Cache, gpa: Allocator, ip: *const InternPool, generation: u32, val: InternPool.Index) Allocator.Error!Deps {
         if (cache.generation != generation) {
             cache.values.clearRetainingCapacity();
+            cache.types.clearRetainingCapacity();
             cache.containers.clearRetainingCapacity();
+            cache.navs.clearRetainingCapacity();
             cache.fresh.clearRetainingCapacity();
             cache.generation = generation;
         }
         return cache.getInner(gpa, ip, val);
     }
 
-    fn getInner(cache: *Cache, gpa: Allocator, ip: *const InternPool, val: InternPool.Index) Allocator.Error!Range {
-        if (cache.values.get(val)) |range| return range;
+    /// Returns the containers which decide the size of `ty`, the type of a declaration that `get`
+    /// returned in the same update. The result indexes `containers.items`, too.
+    pub fn getType(cache: *Cache, gpa: Allocator, ip: *const InternPool, ty: InternPool.Index) Allocator.Error!Range {
+        if (cache.types.get(ty)) |range| return range;
+        var found: Set = .empty;
+        defer found.deinit(gpa);
+        try visitType(ip, ty, CollectType{ .gpa = gpa, .found = &found });
+        const range = try cache.addContainers(gpa, &found);
+        try cache.types.put(gpa, ty, range);
+        return range;
+    }
+
+    fn addContainers(cache: *Cache, gpa: Allocator, found: *const Set) Allocator.Error!Range {
+        try cache.containers.appendSlice(gpa, found.keys());
+        return .{
+            .start = @intCast(cache.containers.items.len - found.count()),
+            .len = @intCast(found.count()),
+        };
+    }
+
+    fn getInner(cache: *Cache, gpa: Allocator, ip: *const InternPool, val: InternPool.Index) Allocator.Error!Deps {
+        if (cache.values.get(val)) |deps| return deps;
 
         var found: Set = .empty;
         defer found.deinit(gpa);
-        const collect: Collect = .{ .cache = cache, .gpa = gpa, .ip = ip, .found = &found };
+        var found_navs: std.array_hash_map.Auto(InternPool.Nav.Index, void) = .empty;
+        defer found_navs.deinit(gpa);
+        const collect: Collect = .{ .cache = cache, .gpa = gpa, .ip = ip, .found = &found, .found_navs = &found_navs };
         try visit(ip, val, collect);
         // Values in its type can be used through `val` too.
         const ty = ip.typeOf(val);
         if (ty != .type_type) try visit(ip, ty, collect);
 
-        const range: Range = .{
-            .start = @intCast(cache.containers.items.len),
-            .len = @intCast(found.count()),
+        const deps: Deps = .{
+            .containers = try cache.addContainers(gpa, &found),
+            .navs = .{
+                .start = @intCast(cache.navs.items.len),
+                .len = @intCast(found_navs.count()),
+            },
         };
-        try cache.containers.appendSlice(gpa, found.keys());
-        try cache.values.put(gpa, val, range);
-        return range;
+        try cache.navs.appendSlice(gpa, found_navs.keys());
+        try cache.values.put(gpa, val, deps);
+        return deps;
     }
+
+    const CollectType = struct {
+        gpa: Allocator,
+        found: *Set,
+
+        pub const Error = Allocator.Error;
+        pub fn container(collect: CollectType, ty: InternPool.Index) Error!void {
+            try collect.found.put(collect.gpa, ty, {});
+        }
+    };
 
     const Collect = struct {
         cache: *Cache,
         gpa: Allocator,
         ip: *const InternPool,
         found: *Set,
+        found_navs: *std.array_hash_map.Auto(InternPool.Nav.Index, void),
 
         pub const Error = Allocator.Error;
         pub fn container(collect: Collect, ty: InternPool.Index) Error!void {
             try collect.found.put(collect.gpa, ty, {});
         }
+        pub fn nav(collect: Collect, nav_index: InternPool.Nav.Index, child_ty: InternPool.Index) Error!void {
+            const nav_ty = if (collect.ip.getNav(nav_index).resolved) |resolved| resolved.type else .none;
+            // Tables can have thousands of functions, so do not depend on them. If the type of a function
+            // changes, the type of a pointer to it usually changes too, and so the value.
+            if (nav_ty == child_ty and collect.ip.isFunctionType(child_ty)) return visitType(collect.ip, child_ty, collect);
+            try collect.found_navs.put(collect.gpa, nav_index, {});
+        }
         pub fn pointee(collect: Collect, val: InternPool.Index) Error!void {
-            const range = try collect.cache.getInner(collect.gpa, collect.ip, val);
-            for (collect.cache.containers.items[range.start..][0..range.len]) |ty| {
+            const deps = try collect.cache.getInner(collect.gpa, collect.ip, val);
+            for (collect.cache.containers.items[deps.containers.start..][0..deps.containers.len]) |ty| {
                 try collect.found.put(collect.gpa, ty, {});
+            }
+            for (collect.cache.navs.items[deps.navs.start..][0..deps.navs.len]) |nav_index| {
+                try collect.found_navs.put(collect.gpa, nav_index, {});
             }
         }
     };

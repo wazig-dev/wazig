@@ -1883,7 +1883,8 @@ const SymbolReloc = struct {
         assert(index.get(elf) == reloc);
 
         reloc.deleteOutputRel(elf);
-        if (reloc.type.dependsOnTlsSize(elf)) {
+        // In a relocatable, the type is undefined, and nothing here depends on the TLS size.
+        if (elf.ehdrType() != .REL and reloc.type.dependsOnTlsSize(elf)) {
             assert(elf.tls_size_symbol_relocs.swapRemove(index));
         }
 
@@ -10800,10 +10801,10 @@ pub fn flush(
     };
 }
 /// Whether the program requires a definition of `gsi`. In an incremental update, what used it may have
-/// changed, or may not be part of the program any more.
+/// changed, or may not be part of the program any more. Debug info can also use it without the program.
 fn isUnknownGlobalUsed(elf: *Elf, gsi: Symbol.Global.Index) std.mem.Allocator.Error!bool {
     const zcu = elf.base.comp.zcu orelse return true;
-    if (zcu.generation == 0 or gsi.ptr(elf).status.used_by_input) return true;
+    if (gsi.ptr(elf).status.used_by_input) return true;
 
     // Go from `gsi` to everything which refers to it, through constants, until something is reachable.
     const gpa = elf.base.comp.gpa;

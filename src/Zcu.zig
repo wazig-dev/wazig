@@ -3289,7 +3289,11 @@ pub fn markDependeeOutdated(
     const gpa = zcu.comp.gpa;
     deps_log.debug("outdated dependee: {f}", .{zcu.fmtDependee(dependee)});
     switch (dependee) {
-        .type_layout, .nav_ty => zcu.inline_context_generation = zcu.generation,
+        .type_layout => zcu.inline_context_generation = zcu.generation,
+        .nav_ty => |nav| {
+            zcu.inline_context_generation = zcu.generation;
+            try zcu.layout_changes.addNav(gpa, zcu.comp.io, nav, zcu.generation);
+        },
         else => {},
     }
     var it = zcu.intern_pool.dependencyIterator(dependee);

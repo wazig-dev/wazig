@@ -1,0 +1,89 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+fn print(comptime fmt: []const u8, args: anytype) void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print(fmt ++ "\n", args) catch {};
+}
+noinline fn load(ptr: *const volatile usize) usize {
+    return ptr.*;
+}
+const values = @import("values.zig");
+noinline fn address(ptr: *anyopaque) usize {
+    return @intFromPtr(ptr);
+}
+// These two do not refer to the global themselves.
+noinline fn throughStruct() usize {
+    return address(values.with_type.ptr);
+}
+noinline fn throughTable() usize {
+    return load(@ptrCast(values.table));
+}
+pub fn main() void {
+    print("{} {}", .{ throughStruct() == values.expected(), throughTable() == values.expected() });
+}
+#}
+
+#write values.zig {
+var global: [0]u8 = undefined;
+// These values do not change with the type of `global`, but its address does.
+pub const with_type: struct { ptr: *anyopaque, T: type } = .{ .ptr = &global, .T = u8 };
+pub const table: *const [1]*anyopaque = &[_]*anyopaque{&global};
+pub noinline fn expected() usize {
+    return @intFromPtr(&global);
+}
+#}
+#update {
+without runtime bits#}
+#check stdout {
+true true
+#}
+
+#write values.zig {
+var global: [1]u8 = undefined;
+// These values do not change with the type of `global`, but its address does.
+pub const with_type: struct { ptr: *anyopaque, T: type } = .{ .ptr = &global, .T = u8 };
+pub const table: *const [1]*anyopaque = &[_]*anyopaque{&global};
+pub noinline fn expected() usize {
+    return @intFromPtr(&global);
+}
+#}
+#update {
+with runtime bits#}
+#check stdout {
+true true
+#}
+
+#write values.zig {
+var global: [0]u8 = undefined;
+// These values do not change with the type of `global`, but its address does.
+pub const with_type: struct { ptr: *anyopaque, T: type } = .{ .ptr = &global, .T = u8 };
+pub const table: *const [1]*anyopaque = &[_]*anyopaque{&global};
+pub noinline fn expected() usize {
+    return @intFromPtr(&global);
+}
+#}
+#update {
+without runtime bits again#}
+#check stdout {
+true true
+#}
+
+#write values.zig {
+var global: [3]u8 = undefined;
+// These values do not change with the type of `global`, but its address does.
+pub const with_type: struct { ptr: *anyopaque, T: type } = .{ .ptr = &global, .T = u8 };
+pub const table: *const [1]*anyopaque = &[_]*anyopaque{&global};
+pub noinline fn expected() usize {
+    return @intFromPtr(&global);
+}
+#}
+#update {
+with runtime bits again#}
+#check stdout {
+true true
+#}

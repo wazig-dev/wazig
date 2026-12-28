@@ -1,0 +1,68 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+fn print(comptime fmt: []const u8, args: anytype) void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print(fmt ++ "\n", args) catch {};
+}
+const config = @import("config.zig");
+noinline fn load(ptr: *const volatile *anyopaque) *anyopaque {
+    return ptr.*;
+}
+const table: *const [1]*anyopaque = config.table;
+pub fn main() void {
+    // Its debug info has the constants which the comptime fields point to.
+    var info: config.Info = .{ .x = 1 };
+    _ = &info;
+    print("{}", .{load(&table[0]) == config.address()});
+}
+#}
+
+#write config.zig {
+var global: [0]u8 = undefined;
+pub const table = &[_]*anyopaque{&global};
+const other_table = &[_]*anyopaque{@constCast(&@as(u32, 1))};
+pub const Info = struct { comptime p: *const [1]*anyopaque = table, x: u8 };
+pub noinline fn address() *anyopaque {
+    return &global;
+}
+#}
+#update {
+no runtime bits#}
+#check stdout {
+true
+#}
+
+#write config.zig {
+var global: [0]u8 = undefined;
+pub const table = &[_]*anyopaque{&global};
+const other_table = &[_]*anyopaque{@constCast(&@as(u32, 1))};
+pub const Info = struct { comptime p: *const [1]*anyopaque = table, x: u16 };
+pub noinline fn address() *anyopaque {
+    return &global;
+}
+#}
+#update {
+only the debug info changes#}
+#check stdout {
+true
+#}
+
+#write config.zig {
+var global: [1]u8 = undefined;
+pub const table = &[_]*anyopaque{&global};
+const other_table = &[_]*anyopaque{@constCast(&@as(u32, 1))};
+pub const Info = struct { comptime p: *const [1]*anyopaque = other_table, x: u16 };
+pub noinline fn address() *anyopaque {
+    return &global;
+}
+#}
+#update {
+with runtime bits, and debug info without the table#}
+#check stdout {
+true
+#}

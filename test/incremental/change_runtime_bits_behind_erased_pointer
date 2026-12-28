@@ -1,0 +1,118 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+fn print(comptime fmt: []const u8, args: anytype) void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print(fmt ++ "\n", args) catch {};
+}
+const config = @import("config.zig");
+
+// The type of this declaration changes in the same update in which `address` first uses `p`.
+var late: if (config.enabled) config.S else u8 = undefined;
+var other: u8 = 0;
+fn Holder(comptime p: *anyopaque) type {
+    return struct {
+        noinline fn address() *anyopaque {
+            if (config.enabled) return p;
+            return &other;
+        }
+    };
+}
+const holder = Holder(&late);
+noinline fn lateAddress() *anyopaque {
+    return if (config.enabled) &late else &other;
+}
+
+// `copy` is analyzed while the value of `typed` is, but its type is already known.
+const typed: config.Array = blk: {
+    _ = copy;
+    break :blk @splat(0);
+};
+const erased: *const anyopaque = &typed;
+const copy: *const anyopaque = erased;
+noinline fn typedAddress() *const anyopaque {
+    return &typed;
+}
+
+// This pointer does not have the type of the function.
+const erased_function: *const anyopaque = &config.function;
+var function_slot: *const anyopaque = erased_function;
+noinline fn functionAddress() *const anyopaque {
+    return &config.function;
+}
+
+noinline fn load(ptr: *const volatile *const anyopaque) *const anyopaque {
+    return ptr.*;
+}
+pub fn main() void {
+    print("{} {} {}", .{
+        holder.address() == lateAddress(),
+        typedAddress() == load(&copy),
+        load(&function_slot) == functionAddress(),
+    });
+}
+#}
+
+#write config.zig {
+pub const enabled = false;
+pub const S = struct { x: u0 };
+pub const Array = [0]u8;
+pub inline fn function() void {}
+#}
+#update {
+no runtime bits#}
+#check stdout {
+true true true
+#}
+
+#write config.zig {
+pub const enabled = true;
+pub const S = struct { x: u0 };
+pub const Array = [0]u8;
+pub inline fn function() void {}
+#}
+#update {
+another type, which has no runtime bits either#}
+#check stdout {
+true true true
+#}
+
+#write config.zig {
+pub const enabled = true;
+pub const S = struct { x: u8 };
+pub const Array = [1]u8;
+pub fn function() void {}
+#}
+#update {
+with runtime bits#}
+#check stdout {
+true true true
+#}
+
+#write config.zig {
+pub const enabled = true;
+pub const S = struct { x: u0 };
+pub const Array = [0]u8;
+pub inline fn function() void {}
+#}
+#update {
+without runtime bits again#}
+#check stdout {
+true true true
+#}
+
+#write config.zig {
+pub const enabled = true;
+pub const S = struct { x: u16 };
+pub const Array = [3]u8;
+pub fn function() void {}
+#}
+#update {
+with runtime bits again#}
+#check stdout {
+true true true
+#}
