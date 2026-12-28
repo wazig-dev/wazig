@@ -248,21 +248,8 @@ const undefined_on_preview2 = [_][]const u8{
 
     "__wasilibc_random",
     "__wasip3_poll_waitables",
-    "bind",
-    "connect",
-    "freeaddrinfo",
-    "gai_strerror",
-    "getaddrinfo",
-    "getnameinfo",
-    "getpeername",
-    "getsockname",
-    "listen",
     "pthread_getname_np",
     "pthread_setname_np",
-    "recvfrom",
-    "sendto",
-    "setsockopt",
-    "socket",
     "thrd_yield",
 };
 

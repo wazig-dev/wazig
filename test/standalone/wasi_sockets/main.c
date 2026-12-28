@@ -208,6 +208,15 @@ static void test_tcp(void) {
     fds[0] = (struct pollfd){.fd = peer, .events = POLLIN};
     check(poll(fds, 1, 5000) == 1 && (fds[0].revents & POLLIN), "poll tcp data");
     char response[64] = {0};
+    // Reading them twice shows that `MSG_PEEK` leaves the data there.
+    for (int i = 0; i < 2; ++i) {
+        memset(response, 0, sizeof(response));
+        check(recv(peer, response, sizeof(response), MSG_PEEK) == sizeof(request), "peek tcp");
+        check(memcmp(request, response, sizeof(request)) == 0, "peeked contents");
+    }
+    errno = 0;
+    check(recv(peer, response, sizeof(response), 0x1000) == -1 && errno == EOPNOTSUPP, "unsupported recv flag");
+    memset(response, 0, sizeof(response));
     check(read(peer, response, sizeof(response)) == sizeof(request), "read tcp");
     check(memcmp(request, response, sizeof(request)) == 0, "tcp contents");
 

@@ -60,8 +60,9 @@ pub fn build(b: *std.Build) void {
     @import("headers.zig").addTests(b, link_step);
     run_step.dependOn(link_step);
 
+    // `wasi_sockets` tests the flags on Preview 2 and 3.
     const recv_flags = b.addExecutable(.{
-        .name = "recv-flags-wasi",
+        .name = "recv-flags",
         .root_module = b.createModule(.{
             .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi }),
             .optimize = optimize,

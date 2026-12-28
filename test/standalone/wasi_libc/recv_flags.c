@@ -1,4 +1,4 @@
-// The `MSG_` constants have other values on Preview 2 than the flags of the WASI function.
+// `recv` on Preview 1 passes the `MSG_` flags to the WASI function.
 #include <errno.h>
 #include <stdio.h>
 #include <sys/socket.h>
