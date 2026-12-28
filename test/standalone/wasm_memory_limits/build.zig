@@ -120,6 +120,25 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&validate_large_address_self_hosted.step);
     run_step.dependOn(&validate_large_address_lld.step);
 
+    for ([_][]const []const u8{ &.{ "imported_memory.c", "-fno-lld" }, &.{ "imported_memory.c", "-flld" }, &.{ "imported_memory.zig", "-fllvm" }, &.{ "imported_memory.zig", "-fno-llvm" } }) |source_and_option| {
+        for ([_][]const u8{ "generic", "mvp" }) |cpu| {
+            const command = b.addSystemCommand(&.{
+                b.graph.zig_exe, "build-exe",    "-target",         "wasm32-freestanding",      b.fmt("-O{t}", .{optimize}),
+                "-fno-entry",    "--export=sum", "--import-memory", b.fmt("-mcpu={s}", .{cpu}), source_and_option[1],
+            });
+            command.addFileArg(b.path(source_and_option[0]));
+            // Without bulk memory, the module must not need it.
+            const run_sum = b.addSystemCommand(&.{ "wasmtime", "run", "--invoke", "sum" });
+            if (std.mem.eql(u8, cpu, "mvp")) run_sum.addArgs(&.{ "-W", "bulk-memory=n" });
+            run_sum.addArg("--preload");
+            run_sum.addPrefixedFileArg("env=", b.path("used_memory.wat"));
+            run_sum.addFileArg(command.addPrefixedOutputFileArg("-femit-bin=", "imported-memory.wasm"));
+            run_sum.expectStdOutEqual("7\n");
+            run_sum.expectStdErrMatch("warning: using `--invoke`");
+            run_step.dependOn(&run_sum.step);
+        }
+    }
+
     // Only link by default, because running needs Wasmtime.
     const link_step = b.step("link", "Link the programs without running them");
     for (run_step.dependencies.items) |run_program| {

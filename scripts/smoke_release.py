@@ -308,11 +308,11 @@ class Smoke:
             raise RuntimeError(f"Exit status {result.returncode} from {cmd}:\n{result.stdout}")
         return result.stdout
 
-    def run_failing(self, cmd: list[str]) -> str:
+    def run_failing(self, cmd: list[str], cwd: Path | None = None) -> str:
         """Run cmd, which has to fail, and return its combined output."""
         log.info("$ %s", " ".join(cmd))
         result = subprocess.run(
-            cmd, cwd=self.work, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+            cmd, cwd=cwd or self.work, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
         )
         if result.returncode == 0:
             raise RuntimeError(f"Expected {cmd} to fail:\n{result.stdout}")
@@ -1087,6 +1087,51 @@ endforeach()
             "cannot use 'throw' with exceptions disabled",
         )
 
+    def wasm_linker_output(self) -> None:
+        """A failed build keeps the old output, and the output can replace an input."""
+        folder = self.work / "wasm-output"
+        folder.mkdir()
+        for name, text in (
+            ("main.c", "int one(void);\nint two(void);\nint main(void) { return one() + two() - 3; }\n"),
+            ("one.c", "int one(void) { return 1; }\n"),
+            ("two.c", "int two(void) { return 2; }\n"),
+            ("broken.c", "#error broken\n"),
+        ):
+            (folder / name).write_text(text, encoding="utf-8")
+        command = [*self.compiler, "cc", "--target=wasm32-wasip1"]
+        self.run([*command, "-c", "one.c", "two.c"], cwd=folder)
+        self.run([*command, "-r", "one.o", "two.o", "-o", "one.o"], cwd=folder)
+        program = folder / "main.wasm"
+        self.run([*command, "main.c", "one.o", "-o", program.name], cwd=folder)
+        old = program.read_bytes()
+        for source, error in (("broken.c", "broken"), ("main.c", "undefined function: one")):
+            self.expect(self.run_failing([*command, source, "-o", program.name], cwd=folder), error)
+            if program.read_bytes() != old:
+                raise RuntimeError(f"A failed build of {source} changed the program")
+            missing = folder / "missing.wasm"
+            self.run_failing([*command, source, "-o", missing.name], cwd=folder)
+            if missing.exists():
+                raise RuntimeError(f"A failed build of {source} wrote a program")
+        component = [*self.compiler, "build-exe", "-target", "wasm32-wasip2", "-lc", "main.c", "one.o", "-femit-bin=component.wasm"]
+        self.expect(self.run_failing([*component, "-fwasi-adapter=missing.wasm"], cwd=folder), "missing.wasm")
+        if (folder / "component.wasm").exists():
+            raise RuntimeError("A component that failed was written")
+        if os.name == "posix":
+            (folder / "component.wasm").touch(mode=0o644)
+            self.run(component, cwd=folder)
+            if not os.access(folder / "component.wasm", os.X_OK):
+                raise RuntimeError("The program is not executable")
+
+        # An object with a runtime library has two inputs, and LLD is only for those who ask for it.
+        for options, uses_lld in (([], False), (["-flld"], True)):
+            output = self.run(
+                [*self.compiler, "build-obj", "-target", "wasm32-freestanding", "-fcompiler-rt", "--verbose-link", *options]
+                + ["one.c", "-femit-bin=runtime.o"],
+                cwd=folder,
+            )
+            if ("wasm-ld " in output) != uses_lld or b"__udivti3" not in (folder / "runtime.o").read_bytes():
+                raise RuntimeError(f"Unexpected linker or object with {options}:\n{output}")
+
     def linker_library_state(self, wasmtime: str | None) -> None:
         (self.work / "whole.c").write_text(
             "extern int marker;\n__attribute__((constructor)) static void init(void) { marker = 42; }\n",
@@ -1393,6 +1438,7 @@ def main(argv: list[str] | None = None) -> None:
             smoke.cc_headers(wasmtime)
             smoke.cc_preprocess_several_files()
             smoke.cc_compile_several_files()
+            smoke.wasm_linker_output()
             smoke.linker_library_state(wasmtime)
             smoke.wasi_sdk_layout(wasmtime)
             smoke.wasip3_tls(wasmtime)

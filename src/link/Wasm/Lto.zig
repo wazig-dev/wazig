@@ -249,9 +249,7 @@ pub fn copyOnlyInput(lto: *const Lto, wasm: *Wasm) link.Error!bool {
         else => |e| return comp.link_diags.fail("failed to read '{f}': {t}", .{ file.path, e }),
     };
     defer comp.gpa.free(bytes);
-    var writer = wasm.base.file.?.writer(io, &.{});
-    writer.interface.writeAll(bytes) catch return comp.link_diags.fail("failed to write the output: {t}", .{writer.err.?});
-    writer.end() catch |err| return comp.link_diags.fail("failed to write the output: {t}", .{err});
+    try wasm.writeOutput(bytes);
     return true;
 }
 
@@ -521,7 +519,8 @@ fn runChild(lto: *const Lto, wasm: *Wasm, arena: Allocator, request: []const u8)
     };
     switch (result.term) {
         .exited => |code| if (code != 0) {
-            if (comp.clang_passthrough_mode) std.process.exit(code);
+            // Windows also reports a crash as an exit code.
+            if (comp.clang_passthrough_mode and code == 1) std.process.exit(code);
             if (code == 1 and reportErrors(diags, result.stderr)) return error.AlreadyReported;
             return diags.fail("LTO failed with code {d} and stderr:\n{s}{s}", .{
                 code, result.stderr, try lto.crashNote(wasm, arena),

@@ -1241,6 +1241,7 @@ fn buildOutputType(
         .cli_has_libc_headers = false,
         .cli_has_libcpp_headers = false,
         .cli_linker = null,
+        .runtime_objects_len = 0,
         .skip_link_inputs = false,
         .sysroot = null,
         .lib_dir_args = .empty, // populated from CLI arg parsing
@@ -3716,6 +3717,9 @@ fn buildOutputType(
     create_module.opts.emit_bin = emit_bin != .no;
     create_module.opts.any_c_source_files = create_module.c_source_files.items.len != 0;
 
+    if (zig_cc_explicitly_link_compiler_rt) want_compiler_rt = true;
+    create_module.runtime_objects_len = @as(usize, @intFromBool(want_compiler_rt orelse false)) +
+        @intFromBool(want_ubsan_rt orelse false);
     const main_mod = try createModule(gpa, arena, io, &create_module, 0, null, color, environ_map);
     for (create_module.modules.keys(), create_module.modules.values()) |key, cli_mod| {
         if (cli_mod.resolved == null)
@@ -4053,7 +4057,7 @@ fn buildOutputType(
         .mingw_unicode_entry_point = mingw_unicode_entry_point,
         .link_inputs = create_module.link_inputs.items,
         .windows_lib_names = create_module.windows_libs.keys(),
-        .want_compiler_rt = if (zig_cc_explicitly_link_compiler_rt) true else want_compiler_rt,
+        .want_compiler_rt = want_compiler_rt,
         .want_ubsan_rt = want_ubsan_rt,
         .hash_style = hash_style,
         .linker_scripts = linker_script_paths,
@@ -4453,6 +4457,8 @@ const CreateModule = struct {
     cli_has_libcpp_headers: bool,
     /// What zig cc got with `-fuse-ld=` or `--ld-path=`, if this links anything.
     cli_linker: ?CcLinker,
+    /// How many runtime libraries an object file gets as objects, if it has no Zig code.
+    runtime_objects_len: usize,
     /// Set if several C files are not linked, so that libraries do not have to exist.
     skip_link_inputs: bool,
     sysroot: ?[]const u8,
@@ -4827,7 +4833,8 @@ fn createModule(
         if (create_module.opts.output_mode == .Obj) {
             create_module.opts.joins_inputs = link.mustJoinInputs(
                 create_module.link_inputs.items,
-                create_module.c_source_files.items.len + @intFromBool(create_module.opts.have_zcu),
+                create_module.c_source_files.items.len +
+                    if (create_module.opts.have_zcu) 1 else create_module.runtime_objects_len,
             );
         }
 

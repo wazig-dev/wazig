@@ -667,6 +667,8 @@ pub const File = struct {
             .elf, .macho, .wasm => {
                 dev.checkAny(&.{ .coff_linker, .elf_linker, .macho_linker, .plan9_linker, .wasm_linker });
                 if (base.file != null) return;
+                // This linker opens the file when it writes it.
+                if (base.tag == .wasm and base.child_pid == null) return;
                 const emit = base.emit;
                 if (base.child_pid) |pid| {
                     if (builtin.os.tag == .windows) {

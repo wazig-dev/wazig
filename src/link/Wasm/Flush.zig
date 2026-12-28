@@ -1317,9 +1317,12 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 return error.AlreadyReported;
             };
         }
-        if (wasm.pic != .none) {
-            // The dynamic linker should provide zeroed memory, but `wasm-ld` doesn't rely on it.
-            const can_omit_zeros = !import_memory or target.cpu.hasAny(.wasm, &.{ .bulk_memory, .bulk_memory_opt });
+        // Imported memory can contain anything. The dynamic linker should provide zeroed memory, but
+        // `wasm-ld` doesn't rely on it.
+        const can_omit_zeros = !import_memory or for ([_]std.Target.wasm.Feature{ .bulk_memory, .bulk_memory_opt }) |feature| {
+            if (cpu_features.isEnabled(@backingInt(feature))) break true;
+        } else false;
+        if (!is_obj and (wasm.pic != .none or import_memory)) {
             f.zero_start = for (segment_ids, segment_vaddrs) |segment_id, segment_vaddr| {
                 if (can_omit_zeros and segment_id.category(wasm) == .zero) break segment_vaddr;
             } else memory_ptr;
@@ -1330,7 +1333,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 .first_segment = first_segment,
                 .end_addr = f.zero_start,
             });
-        } else if (is_obj or category != .zero) try f.data_segment_groups.append(gpa, .{
+        } else if (is_obj or category != .zero or !can_omit_zeros) try f.data_segment_groups.append(gpa, .{
             .first_segment = first_segment,
             .end_addr = memory_ptr,
         });
@@ -1365,7 +1368,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         for (f.data_segment_groups.items) |group| {
             if (group.first_segment.isPassive(wasm)) break :blk true;
         }
-        break :blk shared_memory and f.zero_start < f.zero_end;
+        break :blk (shared_memory or wasm.pic == .none) and f.zero_start < f.zero_end;
     };
 
     // Passive segments are used to avoid memory being reinitialized on each
@@ -1947,8 +1950,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         section_index += 1;
     }
 
-    // When the shared-memory option is enabled, we *must* emit the 'data count' section.
-    if (f.data_segment_groups.items.len > 0) {
+    if (f.needsDataCount(wasm)) {
         const header_offset = try reserveVecSectionHeader(gpa, binary_bytes);
         replaceVecSectionHeader(binary_bytes, header_offset, .data_count, @intCast(f.data_segment_groups.items.len));
         section_index += 1;
@@ -2703,7 +2705,6 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     };
 
     // Finally, write the entire binary into the file.
-    var file_writer = wasm.base.file.?.writer(io, &.{});
     if (wasm.base.isStaticLib()) {
         var builder: Wasm.Archive.Builder = .{};
         defer builder.deinit(gpa);
@@ -2718,8 +2719,13 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             defer gpa.free(name);
             try builder.append(gpa, name, binary_bytes.items);
         }
+        var file_writer = (try wasm.openOutput()).writer(io, &.{});
         builder.write(&file_writer.interface) catch |err| switch (err) {
             error.WriteFailed => return file_writer.err.?,
+        };
+        file_writer.end() catch |err| switch (err) {
+            error.WriteFailed => return file_writer.err.?,
+            else => |e| return e,
         };
     } else if (!is_obj and (target.os.tag == .wasip2 or target.os.tag == .wasip3)) {
         var wit_arena_allocator = std.heap.ArenaAllocator.init(gpa);
@@ -2758,18 +2764,10 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         };
         defer gpa.free(component_bytes);
 
-        file_writer.interface.writeAll(component_bytes) catch |err| switch (err) {
-            error.WriteFailed => return file_writer.err.?,
-        };
+        try wasm.writeOutput(component_bytes);
     } else {
-        file_writer.interface.writeAll(binary_bytes.items) catch |err| switch (err) {
-            error.WriteFailed => return file_writer.err.?,
-        };
+        try wasm.writeOutput(binary_bytes.items);
     }
-    file_writer.end() catch |err| switch (err) {
-        error.WriteFailed => return file_writer.err.?,
-        else => |e| return e,
-    };
 }
 
 const VirtualAddrs = struct {
@@ -3297,6 +3295,15 @@ test splitSegmentName {
         try std.testing.expectEqualStrings(".data", a);
         try std.testing.expectEqualStrings("", b);
     }
+}
+
+/// `memory.init` and `data.drop` need this section. Without bulk memory, it is not valid.
+fn needsDataCount(f: *const Flush, wasm: *const Wasm) bool {
+    const groups = f.data_segment_groups.items;
+    if (groups.len == 0) return false;
+    if (wasm.cpuFeatures().isEnabled(@backingInt(std.Target.wasm.Feature.bulk_memory))) return true;
+    for (groups) |group| if (group.first_segment.isPassive(wasm)) return true;
+    return false;
 }
 
 fn wantSegmentMerge(
@@ -4698,7 +4705,7 @@ fn emitApplyGlobalTlsRelocsFunction(f: *const Flush, wasm: *const Wasm, bytes: *
     try bytes.append(gpa, @backingInt(std.wasm.Opcode.end));
 }
 
-/// With shared memory, `__wasm_init_memory` does it.
+/// `__wasm_init_memory` does it if the memory is shared, or the module is not position-independent.
 fn startFillsZeros(f: *const Flush, wasm: *const Wasm) bool {
     return wasm.importsMemory() and !wasm.base.comp.config.shared_memory and f.zero_start < f.zero_end;
 }
@@ -5198,7 +5205,7 @@ fn emitInitMemoryFunction(wasm: *const Wasm, binary_bytes: *ArrayList(u8)) Alloc
         }
     }
     const f = &wasm.flush_buffer;
-    if (wasm.pic != .none and f.zero_start < f.zero_end) try f.emitFillZeros(wasm, binary_bytes);
+    if (f.zero_start < f.zero_end) try f.emitFillZeros(wasm, binary_bytes);
 
     if (virtual_addrs.init_memory_flag) |flag_address| {
         assert(shared_memory);

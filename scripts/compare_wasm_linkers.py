@@ -817,6 +817,20 @@ getg:
     "names.c": """
         __attribute__((export_name("weird name!"))) int w(void) { return 1; }
         __attribute__((import_module("m"), import_name("imp"))) int imp(int); int main(void) { return 0; }""",
+    "zeros.c": """
+        volatile int seven = 7, zeros[1000];
+        int sum(void) { int n = seven; for (int i = 0; i < 1000; i++) n |= zeros[i]; return n; }""",
+    # A memory that is not empty when the program starts.
+    "used_memory.wat": """
+(module
+  (memory (export "memory") 32)
+  (func $fill (local $address i32)
+    (loop $next
+      (i32.store (local.get $address) (i32.const -1))
+      (local.set $address (i32.add (local.get $address) (i32.const 4)))
+      (br_if $next (i32.lt_u (local.get $address) (i32.const 2097152)))))
+  (start $fill))
+""",
 }
 
 # name: (target, link options, [(source, compile options...), ...], how to run it)
@@ -828,6 +842,8 @@ MAIN = [("main.c",), ("f.c",)]
 CASES = {
     "two objects": (WASI, COMMAND, MAIN, ""),
     "--import-memory": (WASI, [*COMMAND, "--import-memory"], MAIN, None),
+    "--import-memory, memory in use": (FREE, ["-fno-entry", "--export=sum", "--import-memory"], [("zeros.c",)], "sum"),
+    "--import-memory -mcpu=mvp": (FREE, ["-fno-entry", "--export=sum", "--import-memory", "-mcpu=mvp"], [("zeros.c", "-mcpu=mvp")], "sum"),
     "--import-memory --export-memory": (WASI, [*COMMAND, "--import-memory", "--export-memory"], MAIN, None),
     "--global-base after the stack": (WASI, [*COMMAND, "--global-base=65536", "--stack", "65536"], MAIN, ""),
     "--global-base in the stack": (WASI, [*COMMAND, "--global-base=65536", "--stack", "131072"], MAIN, ""),
@@ -949,6 +965,10 @@ def check_cases(compiler, wanted, report):
             flags = ["-W", "exceptions=y"] if EXCEPTIONS in options else []
             if target == WASIP3:
                 flags = ["-W", "component-model-async=y,component-model-more-async-builtins=y", "-S", "p3=y"]
+            if "--import-memory" in options:
+                flags += ["--preload", f"env={folder / 'used_memory.wat'}"]
+            if "-mcpu=mvp" in options:
+                flags += ["-W", "bulk-memory=n"]
             invoke = ["--invoke", call] if call else []
             run = compiler.run(*flags, *invoke, output)
             # Leave out what differs in any case: addresses after a trap, and a warning about `--invoke`.

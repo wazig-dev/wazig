@@ -582,7 +582,8 @@ const Writer = struct {
     }
 
     fn writeDataCountSection(self: *Writer, module: *const Mod.Module) WriteError!void {
-        if (module.data_segments.items.len == 0) return;
+        // It needs bulk memory, so do not add it to a module that has none.
+        if (module.data_segments.items.len == 0 or !module.has_data_count) return;
         const ph = try self.beginSection(12); // data count section ID
         try self.writeU32Leb(@intCast(module.data_segments.items.len));
         self.endSection(ph);

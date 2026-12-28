@@ -87,14 +87,9 @@ Programs for Preview 2 and 3 can use sockets and DNS, if the runtime allows it. 
 
 ### Choosing the linker
 
-`wazig cc` and `wazig c++` link WebAssembly with LLD by default. To try wazig's own linker, pass `-fuse-ld=wazig`, for example with `LDFLAGS=-fuse-ld=wazig`, or for CMake 3.29 or later:
+wazig links WebAssembly with its own linker, unless you ask for LLD. For LLD, pass `-fuse-ld=lld` to `wazig cc` and `wazig c++`, for example with `LDFLAGS=-fuse-ld=lld`. For the other commands, such as `wazig build-exe`, the option is `-flld`. If a program only works with LLD, please [report it](https://github.com/wazig-dev/wazig/issues).
 
-```sh
-cmake -DCMAKE_LINKER_TYPE=WAZIG \
-  -DCMAKE_C_USING_LINKER_WAZIG=-fuse-ld=wazig -DCMAKE_CXX_USING_LINKER_WAZIG=-fuse-ld=wazig ...
-```
-
-`-fuse-ld=lld` asks for LLD. As in Clang, the last `-fuse-ld=` wins, `--ld-path=` wins over it, and neither has an effect with `-c`. Of a path, only the file name counts, because wazig never runs another linker. Unknown names are an error for WebAssembly, and a warning for other targets.
+`-fuse-ld=wazig` asks for wazig's own linker. As in Clang, the last `-fuse-ld=` wins, `--ld-path=` wins over it, and neither has an effect with `-c`. Of a path, only the file name counts, because wazig never runs another linker. Unknown names are an error for WebAssembly, and a warning for other targets.
 
 Both linkers support LTO for WebAssembly, with `-flto` and `-flto=thin`. wazig's own linker also links C and C++ programs with threads for Preview 3 that way, which LLD cannot.
 

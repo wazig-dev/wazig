@@ -464,9 +464,9 @@ pub fn resolve(options: Options) ResolveError!Config {
             break :b x;
         }
 
-        // `Lld` copies a single input. To join several, both linkers have to write a new object, so
-        // use ours, which is faster.
-        if (options.joins_inputs and target.ofmt == .wasm) break :b false;
+        // Use our own linker for WebAssembly. If an object file has a single input, there is nothing to
+        // link, and `Lld` copies it.
+        if (target.ofmt == .wasm) break :b options.output_mode == .Obj and !options.joins_inputs;
 
         // If the user didn't specify whether to use LLD but did specify to use the new linker,
         // assume no LLD.

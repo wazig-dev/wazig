@@ -412,8 +412,8 @@ pub const Module = struct {
     num_declared_types: u32 = 0,
 
     // Whether the binary form of this module carries a data count section.
-    // The writer emits one whenever there are data segments, so any module
-    // built in memory has one; only a binary can genuinely lack it, and only
+    // The writer emits one if there are data segments, so any module built
+    // in memory has one; only a binary can genuinely lack it, and only
     // the reader can see that, so the reader is what clears this. It used to
     // default to false, which meant the text parser -- which has no such
     // section to parse -- produced modules that appeared to be missing it,

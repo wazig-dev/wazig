@@ -5,6 +5,7 @@ pub fn build(b: *std.Build) void {
     const link_step = b.step("link", "Link C code with each linker");
     const run_step = b.step("run", "Run the executables");
     b.default_step = link_step;
+    run_step.dependOn(link_step);
 
     const optimize = b.standardOptimizeOption(.{});
     const level = switch (optimize) {
@@ -40,6 +41,34 @@ pub fn build(b: *std.Build) void {
 
     // Which linker was used.
     expectMessage(b, run_step, "wasm32-wasip1", &.{ "-v", "-fuse-ld=lld" }, 0, "wasm-ld ");
+    // LLD is only used if an option asks for it. It has another text for this error.
+    for ([_]bool{ false, true }) |lld| {
+        const message = if (lld) "symbol exported via --export not found: missing" else "manually specified export name 'missing' undefined";
+        for ([_][]const u8{ "-fno-lto", "-flto", "-flto=thin", "-fPIE", "-shared" }) |mode| {
+            const cc = b.addSystemCommand(&.{
+                b.graph.zig_exe, "cc", "-target", "wasm32-wasip1", mode, "-nostdlib", "-Wl,--no-entry,--export=missing",
+            });
+            if (lld) cc.addArg("-fuse-ld=lld");
+            cc.addFileArg(b.path("add.c"));
+            expectLinkError(link_step, cc, "-o", message);
+        }
+        for ([_][]const u8{ "add.c", "main.zig" }) |source| {
+            for ([_][]const []const u8{
+                &.{"build-exe"},
+                &.{ "build-exe", "-flto" },
+                &.{ "build-exe", "-fPIE" },
+                &.{ "build-lib", "-dynamic" },
+            }) |mode| {
+                const command = b.addSystemCommand(&.{b.graph.zig_exe});
+                command.addArgs(mode);
+                // `zig cc` calls this target `wasm32-wasip1`.
+                command.addArgs(&.{ "-target", "wasm32-wasi", "-fllvm", "-fno-entry", "--export=missing" });
+                if (lld) command.addArg("-flld");
+                command.addFileArg(b.path(source));
+                expectLinkError(link_step, command, "-femit-bin=", message);
+            }
+        }
+    }
     expectMessage(b, run_step, "x86_64-linux-musl", &.{ "-flto", "-fuse-ld=wazig" }, 1, "LTO requires LLD for elf files, so it cannot be used with -fuse-ld=wazig");
 
     // Clang does not accept unknown linkers for WebAssembly either, but only if it links.
@@ -120,6 +149,13 @@ fn addCc(b: *std.Build, target: []const u8, level: []const u8, options: []const 
     cc.addFileArg(b.path("main.c"));
     cc.addFileArg(b.path("add.c"));
     return cc;
+}
+
+fn expectLinkError(step: *std.Build.Step, command: *std.Build.Step.Run, output_option: []const u8, message: []const u8) void {
+    _ = command.addPrefixedOutputFileArg(output_option, "output.wasm");
+    command.expectExitCode(1);
+    command.expectStdErrMatch(message);
+    step.dependOn(&command.step);
 }
 
 fn expectMessage(

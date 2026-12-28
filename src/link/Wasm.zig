@@ -109,6 +109,8 @@ optimizer_cache: component.Optimizer.Cache = .{},
 shared_libraries: std.ArrayList(SharedLibrary) = .empty,
 /// Inputs that `prelink` has not parsed yet, in the order in which they arrived.
 pending_inputs: std.ArrayList(PendingInput) = .empty,
+/// The file that is at the path of the output, if there is one.
+old_output: ?Io.File.INode = null,
 /// Everything that can be linked, in link order.
 inputs: std.ArrayList(Input) = .empty,
 /// Members of static libraries, which are linked only if they define a symbol that is needed.
@@ -542,11 +544,9 @@ pub const Pic = enum {
     }
 };
 
-/// Whether the module writes its data to the memory only once, because the memory can already be in use.
+/// Whether the module writes its data to the memory only once, because each thread has an instance.
 fn hasPassiveData(wasm: *const Wasm) bool {
-    const config = &wasm.base.comp.config;
-    // A dynamic linker loads a module at an address that is not used yet, but each thread has an instance.
-    return config.shared_memory or (config.import_memory and wasm.pic == .none);
+    return wasm.base.comp.config.shared_memory;
 }
 
 pub fn importsMemory(wasm: *const Wasm) bool {
@@ -4581,22 +4581,68 @@ pub fn createEmpty(
         .named => |name| (try wasm.internString(name)).toOptional(),
     };
 
-    const io = comp.io;
-
-    wasm.base.file = try emit.root_dir.handle.createFile(io, emit.sub_path, .{
-        .truncate = true,
-        .read = true,
-        .permissions = if (Io.File.Permissions.has_executable_bit)
-            if (target.os.tag.isWasi() and output_mode == .Exe)
-                .executable_file
-            else
-                .default_file
-        else
-            .default_file,
-    });
     wasm.name = emit.sub_path;
+    if (comp.cache_use == .none) {
+        if (emit.root_dir.handle.statFile(comp.io, emit.sub_path, .{})) |stat| {
+            wasm.old_output = stat.inode;
+        } else |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => {}, // Usually, there is none. `openOutput` reports other problems.
+        }
+    }
 
     return wasm;
+}
+
+/// The linker calls this when it has the whole output, so that a failed build keeps the old file.
+pub fn openOutput(wasm: *Wasm) link.Error!Io.File {
+    if (wasm.base.file) |file| return file;
+    const comp = wasm.base.comp;
+    const emit = wasm.base.emit;
+    const is_program = comp.root_mod.resolved_target.result.os.tag.isWasi() and comp.config.output_mode == .Exe;
+    const file = emit.root_dir.handle.createFile(comp.io, emit.sub_path, .{
+        // The output can also be an input.
+        .truncate = false,
+        .read = true,
+        .permissions = if (Io.File.Permissions.has_executable_bit and is_program) .executable_file else .default_file,
+    }) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => |e| return comp.link_diags.fail("failed to open '{f}': {t}", .{ emit, e }),
+    };
+    wasm.base.file = file;
+    if (Io.File.Permissions.has_executable_bit and is_program) makeExecutable(file, comp.io) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => |e| return comp.link_diags.fail("failed to make '{f}' executable: {t}", .{ emit, e }),
+    };
+    return file;
+}
+
+/// A file that existed before keeps its permissions.
+fn makeExecutable(file: Io.File, io: Io) !void {
+    const stat = try file.stat(io);
+    const mode = stat.permissions.toMode();
+    if (stat.kind == .file and mode & 0o100 == 0) try file.setPermissions(io, .fromMode(mode | 0o100));
+}
+
+pub fn writeOutput(wasm: *Wasm, bytes: []const u8) link.Error!void {
+    const comp = wasm.base.comp;
+    var writer = (try wasm.openOutput()).writer(comp.io, &.{});
+    writer.interface.writeAll(bytes) catch return wasm.failWrite(writer.err.?);
+    writer.end() catch |err| return wasm.failWrite(switch (err) {
+        error.WriteFailed => writer.err.?,
+        else => |e| e,
+    });
+}
+
+fn failWrite(wasm: *Wasm, err: anyerror) link.Error {
+    if (err == error.Canceled) return error.Canceled;
+    return wasm.base.comp.link_diags.fail("failed to write '{f}': {t}", .{ wasm.base.emit, err });
+}
+
+/// Whether the output will replace this input. Windows cannot shorten a file that is mapped.
+fn isOldOutput(wasm: *const Wasm, file: Io.File) !bool {
+    const inode = wasm.old_output orelse return false;
+    return (try file.stat(wasm.base.comp.io)).inode == inode;
 }
 
 /// Reads the input, which `prelink` parses when it knows all of them.
@@ -4612,7 +4658,7 @@ fn addPendingInput(wasm: *Wasm, kind: @FieldType(PendingInput, "kind"), obj: lin
     // Much of the inputs is not used, such as the debug information if the output is stripped. In an
     // incremental build, others may change the files while we still need the old contents.
     const can_map = builtin.os.tag != .wasi and wasm.base.comp.cache_use != .incremental and
-        !wasm.base.isStaticLib() and size > 0;
+        !wasm.base.isStaticLib() and size > 0 and !try wasm.isOldOutput(obj.file);
     const map: ?Io.File.MemoryMap = if (can_map) Io.File.MemoryMap.create(io, obj.file, .{
         .len = size,
         .protection = .{ .read = true, .write = false },
