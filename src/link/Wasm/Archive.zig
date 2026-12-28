@@ -317,7 +317,7 @@ pub fn parseObject(
 
     const name_or_index = try header.nameOrIndex();
     const object_name = switch (name_or_index) {
-        .name => |name| name,
+        .name => |name| mem.trimEnd(u8, name, "/"),
         .index => |index| n: {
             if (archive.long_file_names.off > file_contents.len or
                 archive.long_file_names.len > file_contents.len - archive.long_file_names.off)

@@ -4060,6 +4060,7 @@ fn parseObject(wasm: *Wasm, obj: link.Input.Object) !void {
     if (n != file_contents.len) return error.UnexpectedEndOfFile;
 
     if (wasm.base.isStaticLib()) {
+        if (link.isLlvmBitcode(file_contents)) return Object.failBitcode(wasm, obj.path, null);
         try wasm.archive_builder.append(gpa, std.fs.path.basename(obj.path.sub_path), file_contents);
         obj.file.close(io);
         return;

@@ -168,21 +168,28 @@ pub const Diags = struct {
         return diags.msgs.items.len > 0 or diags.flags.anySet();
     }
 
-    pub fn lockAndParseLldStderr(diags: *Diags, prefix: []const u8, stderr: []const u8) void {
+    /// Returns false if `stderr` has no error of LLD, for example after a crash.
+    pub fn lockAndParseLldStderr(diags: *Diags, prefix: []const u8, stderr: []const u8) bool {
         const io = diags.io;
 
         diags.mutex.lockUncancelable(io);
         defer diags.mutex.unlock(io);
 
-        diags.parseLldStderr(prefix, stderr) catch diags.setAllocFailure();
+        return diags.parseLldStderr(prefix, stderr) catch |err| switch (err) {
+            error.OutOfMemory => {
+                diags.setAllocFailureLocked();
+                return true;
+            },
+        };
     }
 
     fn parseLldStderr(
         diags: *Diags,
         prefix: []const u8,
         stderr: []const u8,
-    ) Allocator.Error!void {
+    ) Allocator.Error!bool {
         const gpa = diags.gpa;
+        var any_errors = false;
 
         var context_lines: std.ArrayList([]const u8) = .empty;
         defer context_lines.deinit(gpa);
@@ -197,12 +204,14 @@ pub const Diags = struct {
                     err.context_lines = try context_lines.toOwnedSlice(gpa);
                 }
 
-                var split = mem.splitSequence(u8, line, "error: ");
-                _ = split.first();
+                const message = if (mem.cut(u8, line, "error: ")) |parts| message: {
+                    any_errors = true;
+                    break :message parts[1];
+                } else mem.trimStart(u8, line[prefix.len + ":".len ..], " ");
 
                 try diags.lld.ensureUnusedCapacity(gpa, 1);
 
-                const duped_msg = try std.fmt.allocPrint(gpa, "{s}: {s}", .{ prefix, split.rest() });
+                const duped_msg = try std.fmt.allocPrint(gpa, "{s}: {s}", .{ prefix, message });
 
                 current_err = diags.lld.addOneAssumeCapacity();
                 current_err.?.* = .{ .msg = duped_msg };
@@ -223,6 +232,7 @@ pub const Diags = struct {
         if (current_err) |err| {
             err.context_lines = try context_lines.toOwnedSlice(gpa);
         }
+        return any_errors;
     }
 
     pub fn fail(diags: *Diags, comptime format: []const u8, args: anytype) error{AlreadyReported} {
@@ -3063,6 +3073,11 @@ pub fn countObjectInputs(inputs: []const Input) usize {
         .res, .object, .archive => count += 1,
     };
     return count;
+}
+
+/// Whether a file is LLVM bitcode, which compilers write with LTO. Darwin has a wrapper around it.
+pub fn isLlvmBitcode(bytes: []const u8) bool {
+    return mem.startsWith(u8, bytes, "BC\xc0\xde") or mem.startsWith(u8, bytes, "\xde\xc0\x17\x0b");
 }
 
 /// Returns the first input of type object or archive.

@@ -92,6 +92,8 @@ cmake -DCMAKE_LINKER_TYPE=WAZIG \
 
 `-fuse-ld=lld` asks for LLD. As in Clang, the last `-fuse-ld=` wins, `--ld-path=` wins over it, and neither has an effect with `-c`. Of a path, only the file name counts, because wazig never runs another linker. Unknown names are an error for WebAssembly, and a warning for other targets.
 
+LTO needs LLD, so `-fuse-ld=wazig` can link neither with `-flto` nor objects that were compiled with it.
+
 ## `wazigb`
 
 `wazigb` uses only Zig's self-hosted backends. On Linux it is a static executable. It used to be called `wazigc`.

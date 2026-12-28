@@ -2218,8 +2218,9 @@ fn spawnLldExtra(
             if (cause) |note| {
                 return comp.link_diags.fail("wasm-ld failed with code {d} and stderr:\n{s}{s}", .{ code, result.stderr, note });
             }
-            comp.link_diags.lockAndParseLldStderr(argv[1], result.stderr);
-            return error.AlreadyReported;
+            if (code == 1 and comp.link_diags.lockAndParseLldStderr(argv[1], result.stderr))
+                return error.AlreadyReported;
+            return comp.link_diags.fail("{s} failed with code {d} and stderr:\n{s}", .{ argv[1], code, result.stderr });
         },
         .signal => |sig| {
             const cause: ?[]const u8 = if (options.diagnose_wasm_cxx_bitcode)
