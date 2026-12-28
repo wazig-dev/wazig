@@ -2938,6 +2938,46 @@ fn navSection(
         attributes,
     )).symbol(coff);
 }
+/// Makes a node for the NAV in the section which it needs, or deletes the relocations in the node that
+/// it has. In an incremental update, it can need another section or a larger alignment than before.
+fn placeNav(
+    coff: *Coff,
+    zcu: *Zcu,
+    nav_index: InternPool.Nav.Index,
+    nmi: Node.NavMapIndex,
+    alignment: Alignment,
+) !void {
+    const gpa = zcu.gpa;
+    const si = nmi.symbol(coff);
+    if (!coff.isImage() and si.get(coff).ni != .none) {
+        // TODO: in an object, the section and the offset are also part of the symbol table.
+        si.deleteLocationRelocs(coff);
+        return;
+    }
+    const sec_si = try coff.navSection(zcu, zcu.intern_pool.getNav(nav_index).resolved.?);
+    if (si.get(coff).ni.unwrap()) |ni| {
+        si.deleteLocationRelocs(coff);
+        if (ni.parent(&coff.mf) == sec_si.get(coff).ni) {
+            if (alignment.compare(.gt, ni.alignment(&coff.mf))) try ni.realign(gpa, &coff.mf, alignment);
+            return;
+        }
+        // The old node stays in the output, because nodes cannot be deleted yet.
+    }
+    try coff.nodes.ensureUnusedCapacity(gpa, 1);
+    if (!coff.isImage()) try coff.symbol_table.symbols.ensureUnusedCapacity(gpa, 1);
+    const new_ni = try sec_si.node(coff).addFloatingChild(gpa, &coff.mf, .{
+        .alignment = alignment,
+        .moved = true,
+    });
+    coff.nodes.appendAssumeCapacity(.{ .nav = nmi });
+    var sym = si.get(coff);
+    while (true) {
+        sym.ni = .wrap(new_ni);
+        sym.section_number = sec_si.get(coff).section_number;
+        if (sym.flags.extra_tag != .next_alias_si) break;
+        sym = sym.extra.next_alias_si.get(coff);
+    }
+}
 fn navMapIndex(coff: *Coff, zcu: *Zcu, nav_index: InternPool.Nav.Index) !Node.NavMapIndex {
     const gpa = zcu.gpa;
     try coff.symbols.ensureUnusedCapacity(gpa, 1);
@@ -3584,6 +3624,7 @@ fn objectSectionMapIndex(
     const object_section_gop = try coff.object_section_table.getOrPut(gpa, name);
     const osmi: Node.ObjectSectionMapIndex = @fromBackingInt(@intCast(object_section_gop.index));
     const sym = if (!object_section_gop.found_existing) sym: {
+        errdefer _ = coff.object_section_table.pop();
         const name_slice, const parent_name = blk: {
             var name_slice = name.toSlice(coff);
             const parent_name_slice = coff.objectSectionParentName(name_slice);
@@ -5505,22 +5546,7 @@ fn updateNavInner(coff: *Coff, pt: Zcu.PerThread, nav_index: InternPool.Nav.Inde
     const si = nmi.symbol(coff);
     log.debug("updateNav({f}) = {d}", .{ nav.fqn.fmt(ip), si });
     const ni = ni: {
-        switch (si.get(coff).ni) {
-            .none => {
-                const sec_si = try coff.navSection(zcu, nav.resolved.?);
-                try coff.nodes.ensureUnusedCapacity(gpa, 1);
-                if (!isImage(coff)) try coff.symbol_table.symbols.ensureUnusedCapacity(gpa, 1);
-                const ni = try sec_si.node(coff).addFloatingChild(gpa, &coff.mf, .{
-                    .alignment = .fromIp(zcu.navAlignment(nav_index)),
-                    .moved = true,
-                });
-                coff.nodes.appendAssumeCapacity(.{ .nav = nmi });
-                const sym = si.get(coff);
-                sym.ni = .wrap(ni);
-                sym.section_number = sec_si.get(coff).section_number;
-            },
-            else => si.deleteLocationRelocs(coff),
-        }
+        try coff.placeNav(zcu, nav_index, nmi, .fromIp(zcu.navAlignment(nav_index)));
         const sym = si.get(coff);
         assert(sym.loc_relocs == .none);
         sym.loc_relocs = @fromBackingInt(@intCast(coff.relocs.items.len));
@@ -5550,7 +5576,7 @@ fn updateNavInner(coff: *Coff, pt: Zcu.PerThread, nav_index: InternPool.Nav.Inde
     }
 
     if (nav.resolved.?.@"linksection".unwrap()) |_| {
-        try ni.resizeLeaf(gpa, &coff.mf, si.get(coff).extra.size);
+        try ni.resizeLeaf(gpa, &coff.mf, ni.alignment(&coff.mf).forward(si.get(coff).size(coff)));
     }
 
     // The NAV's node is done---now generate any UAVs or lazy code/data which the NAV needs.
@@ -5643,33 +5669,18 @@ fn updateFuncInner(
     const si = nmi.symbol(coff);
     log.debug("updateFunc({f}) = {d}", .{ nav.fqn.fmt(ip), si });
     const ni = ni: {
-        switch (si.get(coff).ni) {
-            .none => {
-                const sec_si = try coff.navSection(zcu, nav.resolved.?);
-                try coff.nodes.ensureUnusedCapacity(gpa, 1);
-                if (!isImage(coff)) try coff.symbol_table.symbols.ensureUnusedCapacity(gpa, 1);
-                const mod = zcu.navFileScope(func.owner_nav).mod.?;
-                const target = &mod.resolved_target.result;
-                const ni = try sec_si.node(coff).addFloatingChild(gpa, &coff.mf, .{
-                    .alignment = switch (nav.resolved.?.@"align") {
-                        .none => switch (mod.optimize_mode) {
-                            .debug,
-                            .safe,
-                            .fast,
-                            => .fromIp(target_util.defaultFunctionAlignment(target)),
-                            .small => .fromIp(target_util.minFunctionAlignment(target)),
-                        },
-                        else => |a| .fromIp(a.maxStrict(target_util.minFunctionAlignment(target))),
-                    },
-                    .moved = true,
-                });
-                coff.nodes.appendAssumeCapacity(.{ .nav = nmi });
-                const sym = si.get(coff);
-                sym.ni = .wrap(ni);
-                sym.section_number = sec_si.get(coff).section_number;
+        const mod = zcu.navFileScope(func.owner_nav).mod.?;
+        const target = &mod.resolved_target.result;
+        try coff.placeNav(zcu, func.owner_nav, nmi, switch (nav.resolved.?.@"align") {
+            .none => switch (mod.optimize_mode) {
+                .debug,
+                .safe,
+                .fast,
+                => .fromIp(target_util.defaultFunctionAlignment(target)),
+                .small => .fromIp(target_util.minFunctionAlignment(target)),
             },
-            else => si.deleteLocationRelocs(coff),
-        }
+            else => |a| .fromIp(a.maxStrict(target_util.minFunctionAlignment(target))),
+        });
         const sym = si.get(coff);
         assert(sym.loc_relocs == .none);
         sym.loc_relocs = @fromBackingInt(@intCast(coff.relocs.items.len));
