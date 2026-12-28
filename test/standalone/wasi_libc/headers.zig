@@ -378,7 +378,8 @@ fn listHeaders(b: *std.Build, os_tag: std.Target.Os.Tag) []const []const u8 {
     return headers.keys();
 }
 
-/// Links a program that uses the address of every function that the headers declare.
+/// Links a program with a call of every function that the headers declare. This fails if a function
+/// is missing, or if its type differs from its declaration.
 fn addDeclaredFunctionsTest(
     b: *std.Build,
     step: *std.Build.Step,
@@ -415,7 +416,7 @@ fn addDeclaredFunctionsTest(
         }),
     }));
     generate.addFileArg(translated.getOutput());
-    const source = generate.addOutputFileArg("declared_functions.c");
+    const source = generate.addOutputFileArg("declared_functions.cpp");
     generate.addArg("alloca"); // Clang does not allow to use its address.
     generate.addArgs(&undefined_in_wasi_libc);
     generate.addArgs(&undefined_in_wazig);
@@ -425,22 +426,20 @@ fn addDeclaredFunctionsTest(
         else => &undefined_on_preview3,
     });
 
-    // wazig's own linker also fails if the type of a function differs from its declaration,
-    // unless it is declared as `void f(void)`.
-    for ([_]bool{ true, false }) |use_lld| {
-        const exe = b.addExecutable(.{
-            .name = b.fmt("declared-functions-{s}-{s}", .{ name, if (use_lld) "lld" else "no-lld" }),
-            .root_module = b.createModule(.{
-                .target = b.resolveTargetQuery(query),
-                .optimize = .debug,
-                .link_libc = true,
-            }),
-            .use_lld = use_lld,
+    for ([_][]const u8{ "lld", "wazig" }) |linker| {
+        const command = b.addSystemCommand(&.{
+            b.graph.zig_exe,
+            "cc",
+            "-target",
+            query.zigTriple(b.graph.arena) catch @panic("OOM"),
+            b.fmt("-fuse-ld={s}", .{linker}),
+            // Another type is only a warning.
+            "-Wl,--fatal-warnings",
         });
-        exe.root_module.addCSourceFile(.{ .file = source });
-        exe.root_module.addIncludePath(files.getDirectory());
-        // Without this, the program is not linked.
-        _ = exe.getEmittedBin();
-        step.dependOn(&exe.step);
+        command.setName(b.fmt("link declared-functions-{s} with {s}", .{ name, linker }));
+        command.addPrefixedDirectoryArg("-I", files.getDirectory());
+        command.addFileArg(source);
+        _ = command.addPrefixedOutputFileArg("-o", "declared_functions.wasm");
+        step.dependOn(&command.step);
     }
 }

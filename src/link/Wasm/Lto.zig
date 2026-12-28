@@ -41,6 +41,8 @@ roots: std.array_hash_map.Auto(String, void) = .empty,
 linked: std.ArrayList(File.Index) = .empty,
 /// Where in `linked_objects` the objects belong. This decides when their constructors run.
 position: usize = 0,
+/// Whether the first file is linked before the code of the Zcu.
+precedes_zcu: bool = false,
 /// What LLVM wrote for `linked`.
 objects: []const Wasm.ObjectIndex = &.{},
 /// Symbols that only turned out to be needed after LLVM had compiled the bitcode.
@@ -353,7 +355,10 @@ pub fn linkFile(lto: *Lto, wasm: *Wasm, index: File.Index) link.Error!void {
     }
 
     // Members that the file needs come before it.
-    if (is_first) lto.position = wasm.linked_objects.items.len;
+    if (is_first) {
+        lto.position = wasm.linked_objects.items.len;
+        lto.precedes_zcu = !wasm.is_zcu_linked;
+    }
 }
 
 /// If something needs the symbol after LLVM compiled the bitcode, and only bitcode can provide it,

@@ -3271,6 +3271,16 @@ fn airRetLoad(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
     cg.verifyLocalPool();
 }
 
+fn ptrToNav(ip: *const InternPool, val: Value) ?InternPool.Nav.Index {
+    return switch (ip.indexToKey(val.toIntern())) {
+        .ptr => |ptr| switch (ptr.base_addr) {
+            .nav => |nav| if (ptr.byte_offset == 0) nav else null,
+            else => null,
+        },
+        else => null,
+    };
+}
+
 fn airCall(cg: *CodeGen, inst: Air.Inst.Index, modifier: std.lang.CallModifier) InnerError!void {
     const call = cg.air.unwrapCall(inst);
     const args = call.args;
@@ -3353,6 +3363,9 @@ fn airCall(cg: *CodeGen, inst: Air.Inst.Index, modifier: std.lang.CallModifier) 
 
     const callee: ?InternPool.Nav.Index = blk: {
         const func_val: Value = .fromInterned(call.callee.toInterned() orelse break :blk null);
+
+        // A direct call needs the type of the function. An indirect call checks it at run time.
+        if (ptrToNav(ip, func_val)) |nav| if (ip.getNav(nav).resolved.?.type != fn_ty.toIntern()) break :blk null;
 
         switch (ip.indexToKey(func_val.toIntern())) {
             inline .func, .@"extern" => |x| break :blk x.owner_nav,

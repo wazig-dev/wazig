@@ -51,6 +51,11 @@ is_root: bool,
 is_linked: bool = false,
 /// Whether the object comes before the Zcu in link order.
 precedes_zcu: bool = false,
+/// Index into `Wasm.linked_objects`.
+link_index: u32 = undefined,
+has_tls: bool,
+/// Objects for old CPUs refer to the function table by its index, without a relocation.
+uses_first_table: bool,
 /// The symbol table, which `resolve` reads in every update.
 linking: ScratchSpace,
 
@@ -194,6 +199,8 @@ pub const Symbol = struct {
     flags: Wasm.SymbolFlags,
     name: Wasm.OptionalString,
     pointee: Pointee,
+    /// Whether the object calls the function, and does not only use its address.
+    is_called: bool = false,
 
     /// https://github.com/WebAssembly/tool-conventions/blob/df8d737539eb8a8f446ba5eab9dc670c40dfb81e/Linking.md#symbol-table-subsection
     pub const Tag = enum(u8) {
@@ -231,6 +238,13 @@ pub const ScratchSpace = struct {
     symbol_table: std.ArrayList(Symbol) = .empty,
     segment_info: std.ArrayList(SegmentInfo) = .empty,
     exports: std.ArrayList(Export) = .empty,
+    /// Features that only newer compilers know.
+    unknown_features: std.ArrayList(UnknownFeature) = .empty,
+
+    pub const UnknownFeature = struct {
+        prefix: Wasm.Feature.Prefix,
+        name: Wasm.String,
+    };
 
     const Export = struct {
         name: Wasm.String,
@@ -299,6 +313,7 @@ pub const ScratchSpace = struct {
         ss.table_imports.deinit(gpa);
         ss.symbol_table.deinit(gpa);
         ss.segment_info.deinit(gpa);
+        ss.unknown_features.deinit(gpa);
         ss.* = undefined;
     }
 };
@@ -699,6 +714,7 @@ pub fn parse(
                             .table_index_rel_sleb,
                             .table_index_rel_sleb64,
                             => {
+                                if (tag == .function_index_leb) sym.is_called = true;
                                 wasm.object_relocations.appendAssumeCapacity(switch (sym.pointee) {
                                     .function => if (sym.flags.binding == .local) .{
                                         .tag = .fromType(tag),
@@ -834,7 +850,7 @@ pub fn parse(
                         .len = count,
                     };
                 } else if (std.mem.eql(u8, section_name, "target_features")) {
-                    opt_features, pos = try parseFeatures(wasm, bytes, pos, path);
+                    opt_features, pos = try parseFeatures(wasm, ss, bytes, pos, path);
                 } else if (std.mem.startsWith(u8, section_name, ".debug")) {
                     const debug_content = bytes[pos..section_end];
                     pos = section_end;
@@ -1104,59 +1120,7 @@ pub fn parse(
     }
     if (!saw_linking_section) return error.MissingLinkingSection;
 
-    const cpu = comp.root_mod.resolved_target.result.cpu;
-
-    if (has_tls and !wasm.hasCooperativeTls()) {
-        if (!cpu.has(.wasm, .atomics))
-            return diags.failParse(path, "object has TLS segment but target CPU feature atomics is disabled", .{});
-        if (!cpu.has(.wasm, .bulk_memory))
-            return diags.failParse(path, "object has TLS segment but target CPU feature bulk_memory is disabled", .{});
-    }
-
     const features: Wasm.Feature.Set = opt_features orelse .fromString(try wasm.internString(""));
-    for (features.slice(wasm)) |feat| {
-        log.debug("feature: {s}{s}", .{ @tagName(feat.prefix), @tagName(feat.tag) });
-        switch (feat.prefix) {
-            .invalid => unreachable,
-            .@"-" => switch (feat.tag) {
-                .@"shared-mem" => if (comp.config.shared_memory) {
-                    return diags.failParse(path, "object forbids shared-mem but compilation enables it", .{});
-                },
-                .memory64 => if (cpu.arch == .wasm64) {
-                    return diags.failParse(path, "object forbids memory64 but target architecture is wasm64", .{});
-                },
-                else => {
-                    const f = feat.tag.toCpuFeature().?;
-                    if (cpu.has(.wasm, f)) {
-                        return diags.failParse(
-                            path,
-                            "object forbids {s} but specified target features include {s}",
-                            .{ @tagName(feat.tag), @tagName(f) },
-                        );
-                    }
-                },
-            },
-            .@"+", .@"=" => switch (feat.tag) {
-                .@"shared-mem" => if (!comp.config.shared_memory) {
-                    return diags.failParse(path, "object requires shared-mem but compilation disables it", .{});
-                },
-                .memory64 => if (cpu.arch != .wasm64) {
-                    return diags.failParse(path, "object requires memory64 but target architecture is not wasm64", .{});
-                },
-                else => {
-                    const f = feat.tag.toCpuFeature().?;
-                    if (!cpu.has(.wasm, f)) {
-                        return diags.failParse(
-                            path,
-                            "object requires {s} but specified target features exclude {s}",
-                            .{ @tagName(feat.tag), @tagName(f) },
-                        );
-                    }
-                },
-            },
-        }
-    }
-
     // Apply function type information.
     if (ss.func_type_indexes.items.len != wasm.object_functions.items.len - functions_start)
         return error.MalformedObject;
@@ -1165,6 +1129,13 @@ pub fn parse(
     }
 
     // Check for indirect function table in case of an MVP object file.
+    const has_table_numbers = for (features.slice(wasm)) |feature| switch (feature.tag) {
+        .@"reference-types", .@"call-indirect-overlong" => if (feature.prefix != .@"-") break true,
+        else => {},
+    } else false;
+    const uses_first_table = !has_table_numbers and for (ss.table_imports.items) |table_import| {
+        if (table_import.name == wasm.preloaded_strings.__indirect_function_table) break true;
+    } else false;
     legacy_indirect_function_table: {
         // If there is a symbol for each import table, this is not a legacy object file.
         if (ss.table_imports.items.len == table_import_symbol_count) break :legacy_indirect_function_table;
@@ -1268,7 +1239,57 @@ pub fn parse(
         .data_section_index = data_section_index,
         .is_included = false,
         .is_root = is_root,
+        .has_tls = has_tls,
+        .uses_first_table = uses_first_table,
         .linking = linking,
+    };
+}
+
+/// `cpu_features` and `other_features` are those of the target and of all objects in the output.
+pub fn checkFeatures(
+    object: *const Object,
+    wasm: *const Wasm,
+    cpu_features: std.Target.Cpu.Feature.Set,
+    other_features: []const Wasm.String,
+) void {
+    const diags = &wasm.base.comp.link_diags;
+    if (object.has_tls and !wasm.hasCooperativeTls()) {
+        for ([_]std.Target.wasm.Feature{ .atomics, .bulk_memory }) |feature| {
+            if (cpu_features.isEnabled(@backingInt(feature))) continue;
+            diags.addParseError(object.path, "object has TLS segment but target CPU feature {t} is disabled", .{feature});
+            break;
+        }
+    }
+    for (object.features.slice(wasm)) |feature| {
+        const is_enabled, const is_option = switch (feature.tag) {
+            .@"shared-mem" => .{ wasm.base.comp.config.shared_memory, true },
+            .memory64 => .{ wasm.pointerSize() == 8, true },
+            else => .{ cpu_features.isEnabled(@backingInt(feature.tag.toCpuFeature().?)), false },
+        };
+        switch (feature.prefix) {
+            .invalid => unreachable,
+            .@"-" => if (is_enabled) {
+                const user = if (is_option) "the output" else "the target or another object";
+                diags.addParseError(object.path, "object forbids {t}, but {s} uses it", .{ feature.tag, user });
+            },
+            .@"+", .@"=" => if (!is_enabled) {
+                diags.addParseError(object.path, "object requires {t}, but the output does not use it", .{feature.tag});
+            },
+        }
+    }
+    for (object.linking.unknown_features.items) |feature| {
+        if (feature.prefix != .@"-" or std.mem.findScalar(Wasm.String, other_features, feature.name) == null) continue;
+        diags.addParseError(object.path, "object forbids {s}, but another object uses it", .{feature.name.slice(wasm)});
+    }
+}
+
+/// The type of the calls of the symbol, or null if the object has no calls that use its name.
+pub fn callType(object: *const Object, wasm: *const Wasm, symbol: Symbol) ?Wasm.FunctionType.Index {
+    if (!symbol.is_called or symbol.flags.binding == .local) return null;
+    return switch (symbol.pointee) {
+        .function => |index| index.ptr(wasm).type_index,
+        .function_import => |index| index.ptr(&object.linking).function_index.ptr(&object.linking).*,
+        else => unreachable,
     };
 }
 
@@ -1374,23 +1395,8 @@ fn resolveSymbol(
             const gop = try wasm.object_function_imports.getOrPut(gpa, name);
             const fn_ty_index = ptr.function_index.ptr(ss).*;
             if (gop.found_existing) {
-                if (gop.value_ptr.type != fn_ty_index) {
-                    const existing_ty = gop.value_ptr.type.ptr(wasm);
-                    const new_ty = fn_ty_index.ptr(wasm);
-                    if (gop.value_ptr.resolution == .unresolved and existing_ty.params.slice(wasm).len == 0 and existing_ty.returns.slice(wasm).len == 0) {
-                        gop.value_ptr.type = fn_ty_index;
-                    } else if (new_ty.params.slice(wasm).len == 0 and new_ty.returns.slice(wasm).len == 0) {
-                        // Ignore dummy () -> void signature from vtable/address-only reference.
-                    } else {
-                        var err = try diags.addErrorWithNotes(2);
-                        try err.addMsg("symbol '{s}' mismatching function signatures", .{name.slice(wasm)});
-                        gop.value_ptr.source_location.addNote(&err, "imported as {f} here", .{
-                            gop.value_ptr.type.fmt(wasm),
-                        });
-                        source_location.addNote(&err, "imported as {f} here", .{fn_ty_index.fmt(wasm)});
-                        return;
-                    }
-                }
+                const has_other_type = gop.value_ptr.type != fn_ty_index;
+                if (has_other_type) wasm.any_function_type_mismatch = true;
                 if (gop.value_ptr.resolution == .unresolved) {
                     if (gop.value_ptr.module_name != ptr.module_name.toOptional()) {
                         var err = try diags.addErrorWithNotes(2);
@@ -1411,6 +1417,8 @@ fn resolveSymbol(
                         return;
                     }
                     mergeUndefinedSymbolFlags(&gop.value_ptr.flags, symbol.flags, source_location, &gop.value_ptr.source_location);
+                    // LLVM uses `() -> void` if it does not know the type.
+                    if (has_other_type and gop.value_ptr.type.ptr(wasm).isEmpty(wasm)) gop.value_ptr.type = fn_ty_index;
                 }
             } else {
                 gop.value_ptr.* = .{
@@ -1618,21 +1626,7 @@ fn resolveSymbol(
             const name = symbol.name.unwrap().?;
             const gop = try wasm.object_function_imports.getOrPut(gpa, name);
             if (gop.found_existing) {
-                if (gop.value_ptr.type != ptr.type_index) {
-                    const existing_ty = gop.value_ptr.type.ptr(wasm);
-                    if (gop.value_ptr.resolution == .unresolved and existing_ty.params.slice(wasm).len == 0 and existing_ty.returns.slice(wasm).len == 0) {
-                        gop.value_ptr.type = ptr.type_index;
-                    } else {
-                        var err = try diags.addErrorWithNotes(2);
-                        try err.addMsg("function signature mismatch: {s}", .{name.slice(wasm)});
-                        gop.value_ptr.source_location.addNote(&err, "exported as {f} here", .{
-                            ptr.type_index.fmt(wasm),
-                        });
-                        const word = if (gop.value_ptr.resolution == .unresolved) "imported" else "exported";
-                        source_location.addNote(&err, "{s} as {f} here", .{ word, gop.value_ptr.type.fmt(wasm) });
-                        return;
-                    }
-                }
+                if (gop.value_ptr.type != ptr.type_index) wasm.any_function_type_mismatch = true;
                 const new_resolution: Wasm.FunctionImport.Resolution = .fromObjectFunction(wasm, index);
                 if (gop.value_ptr.resolution == new_resolution) {
                     if (symbol.flags.binding == .strong) gop.value_ptr.flags.binding = .strong;
@@ -1647,6 +1641,7 @@ fn resolveSymbol(
                     gop.value_ptr.source_location = source_location;
                     gop.value_ptr.module_name = host_name;
                     gop.value_ptr.resolution = .fromObjectFunction(wasm, index);
+                    gop.value_ptr.type = ptr.type_index;
                     gop.value_ptr.flags = symbol.flags;
                     return;
                 }
@@ -1656,8 +1651,8 @@ fn resolveSymbol(
                 }
                 var err = try diags.addErrorWithNotes(2);
                 try err.addMsg("symbol collision: {s}", .{name.slice(wasm)});
-                gop.value_ptr.source_location.addNote(&err, "exported as {f} here", .{ptr.type_index.fmt(wasm)});
-                source_location.addNote(&err, "exported as {f} here", .{gop.value_ptr.type.fmt(wasm)});
+                gop.value_ptr.source_location.addNote(&err, "exported as {f} here", .{gop.value_ptr.type.fmt(wasm)});
+                source_location.addNote(&err, "exported as {f} here", .{ptr.type_index.fmt(wasm)});
                 return;
             } else {
                 gop.value_ptr.* = .{
@@ -1674,7 +1669,7 @@ fn resolveSymbol(
             assert(!symbol.flags.undefined);
             const ptr = index.ptr(wasm);
             ptr.name = symbol.name;
-            ptr.flags = symbol.flags;
+            ptr.flags = symbol.flags.withTypeOf(ptr.flags);
             if (symbol.flags.binding == .local) return; // No participation in symbol resolution.
             const name = symbol.name.unwrap().?;
             const new_ty = ptr.type();
@@ -1705,7 +1700,7 @@ fn resolveSymbol(
                     gop.value_ptr.source_location = source_location;
                     gop.value_ptr.module_name = host_name;
                     gop.value_ptr.resolution = .fromObjectGlobal(wasm, index);
-                    gop.value_ptr.flags = symbol.flags;
+                    gop.value_ptr.flags = ptr.flags;
                     return;
                 }
                 if (ptr.flags.binding == .weak) {
@@ -1719,15 +1714,11 @@ fn resolveSymbol(
                 return;
             } else {
                 gop.value_ptr.* = .{
-                    .flags = symbol.flags,
+                    .flags = ptr.flags,
                     .module_name = .none,
                     .name = name,
                     .source_location = source_location,
                     .resolution = .fromObjectGlobal(wasm, index),
-                };
-                gop.value_ptr.flags.global_type = .{
-                    .valtype = .from(new_ty.valtype),
-                    .mutable = new_ty.mutable,
                 };
             }
         },
@@ -1781,7 +1772,7 @@ fn resolveSymbol(
             assert(!symbol.flags.undefined);
             const ptr = i.ptr(wasm);
             ptr.name = symbol.name;
-            ptr.flags = symbol.flags;
+            ptr.flags = symbol.flags.withTypeOf(ptr.flags);
         },
         .data => |index| {
             assert(!symbol.flags.undefined);
@@ -1835,6 +1826,7 @@ fn resolveSymbol(
 /// to be able to link.
 fn parseFeatures(
     wasm: *Wasm,
+    ss: *ScratchSpace,
     bytes: []const u8,
     start_pos: usize,
     path: Path,
@@ -1843,9 +1835,9 @@ fn parseFeatures(
     const diags = &wasm.base.comp.link_diags;
     const features_len, var pos = try readCount(bytes, start_pos, bytes.len);
     // This temporary allocation could be avoided by using the string_bytes buffer as a scratch space.
-    const feature_buffer = try gpa.alloc(Wasm.Feature, features_len);
-    defer gpa.free(feature_buffer);
-    for (feature_buffer) |*feature| {
+    var features: std.ArrayList(Wasm.Feature) = try .initCapacity(gpa, features_len);
+    defer features.deinit(gpa);
+    for (0..features_len) |_| {
         const prefix_byte, pos = try readByte(bytes, pos);
         const prefix: Wasm.Feature.Prefix = switch (prefix_byte) {
             '-' => .@"-",
@@ -1855,17 +1847,15 @@ fn parseFeatures(
         };
         const name, pos = try readName(bytes, pos);
         const tag = std.meta.stringToEnum(Wasm.Feature.Tag, name) orelse {
-            return diags.failParse(path, "unrecognized wasm feature in object: {s}", .{name});
+            try ss.unknown_features.append(gpa, .{ .prefix = prefix, .name = try wasm.internString(name) });
+            continue;
         };
-        feature.* = .{
-            .prefix = prefix,
-            .tag = tag,
-        };
+        features.appendAssumeCapacity(.{ .prefix = prefix, .tag = tag });
     }
-    std.mem.sortUnstable(Wasm.Feature, feature_buffer, {}, Wasm.Feature.lessThan);
+    std.mem.sortUnstable(Wasm.Feature, features.items, {}, Wasm.Feature.lessThan);
 
     return .{
-        .fromString(try wasm.internString(@ptrCast(feature_buffer))),
+        .fromString(try wasm.internString(@ptrCast(features.items))),
         pos,
     };
 }
@@ -1884,7 +1874,7 @@ fn mergeUndefinedSymbolFlags(
     new_source: Wasm.SourceLocation,
     existing_source: *Wasm.SourceLocation,
 ) void {
-    if (new.binding == .strong) {
+    if (new.binding == .strong and existing.binding != .strong) {
         existing.binding = .strong;
         existing_source.* = new_source;
     }

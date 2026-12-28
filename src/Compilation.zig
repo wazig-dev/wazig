@@ -3712,6 +3712,7 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
     }
     man.hash.add(opts.repro);
     man.hash.addOptional(opts.allow_shlib_undefined);
+    man.hash.add(opts.fatal_warnings);
     man.hash.add(opts.bind_global_refs_locally);
 
     const EntryTag = @typeInfo(link.File.OpenOptions.Entry).@"union".tag_type.?;

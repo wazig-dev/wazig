@@ -186,6 +186,7 @@ const Wasm = struct {
     export_symbol_names: []const []const u8,
     /// When true, will allow undefined symbols
     import_symbols: bool,
+    fatal_warnings: bool,
     wit_path: ?[]const u8,
     wit_world: ?[]const u8,
     component_types: []const []const u8,
@@ -221,6 +222,7 @@ const Wasm = struct {
             .error_limit = options.error_limit,
             .export_symbol_names = options.export_symbol_names,
             .import_symbols = options.import_symbols,
+            .fatal_warnings = options.fatal_warnings,
             .wit_path = options.wit_path,
             .wit_world = options.wit_world,
             .component_types = options.component_types,
@@ -1892,6 +1894,10 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
         try addCommonArgs(&argv, false);
 
         try argv.append("--error-limit=0");
+
+        if (wasm.fatal_warnings) {
+            try argv.append("--fatal-warnings");
+        }
 
         if (wasm_exception_handling) {
             // LTO codegen does not inherit Clang's exception settings from bitcode.

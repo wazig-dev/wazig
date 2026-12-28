@@ -270,7 +270,7 @@ pub fn lower(emit: *Emit) Error!void {
                 });
                 appendUlebRelocPlaceholder(code);
             } else {
-                appendOutputFunctionIndex(code, .fromIpNav(wasm, datas[inst].nav_index));
+                appendOutputFunctionIndex(code, wasm.flush_buffer.callTarget(wasm, datas[inst].nav_index));
             }
 
             inst += 1;
@@ -326,7 +326,8 @@ pub fn lower(emit: *Emit) Error!void {
                 code.appendAssumeCapacity(@backingInt(op));
                 writeUleb128(code, @backingInt(index));
             }
-            writeUleb128(code, @as(u32, 0)); // table index
+            const table_index = if (is_obj) null else wasm.functionTableIndex();
+            writeUleb128(code, if (table_index) |i| @backingInt(i) else 0);
 
             inst += 1;
             continue :loop tags[inst];
