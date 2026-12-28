@@ -434,19 +434,27 @@ class Smoke:
             if symbol not in (folder / "language.o").read_bytes():
                 raise RuntimeError(f"-x {language} reused the object of another language")
 
-        (folder / "name.c").write_text("int NAME;\n#ifdef OTHER\nint OTHER;\n#endif\n", encoding="utf-8")
+        (folder / "name.c").write_text("int NAME;\n#ifdef OTHER\nint OTHER;\nint THIRD;\n#endif\n", encoding="utf-8")
         (folder / "outer.rsp").write_text("@inner.rsp\n", encoding="utf-8")
         # Names in a configuration file are relative to its folder. The comment has no newline.
         (folder / "config").mkdir()
         (folder / "outer.cfg").write_text("@config/middle.cfg\n# end", encoding="utf-8")
-        (folder / "config" / "middle.cfg").write_text("@inner.cfg @<CFGDIR>other.cfg\n", encoding="utf-8")
+        (folder / "config" / "middle.cfg").write_text(
+            "@inner.cfg @<CFGDIR>other.cfg -Wp,@<CFGDIR>third.rsp\n", encoding="utf-8"
+        )
+        (folder / "named.rsp").write_text("--config-user-dir=config --config=named.cfg\n", encoding="utf-8")
         target = ["-target", "x86_64-linux-musl"]
         with_response = ["build-obj", *target, "-cflags", "@outer.rsp", "--", "name.c", "-femit-bin=name.o"]
-        with_config = ["cc", *target, "--config=./outer.cfg", "-c", "name.c", "-o", "name.o"]
+        with_name = ["build-obj", *target, "-cflags", "@named.rsp", "--", "name.c", "-femit-bin=name.o"]
+        cc = ["cc", *target, "-c", "name.c", "-o", "name.o"]
+        with_config = [*cc, "--config=./outer.cfg"]
         options = (
             ("inner.rsp", "NAME", with_response),
+            ("direct.rsp", "NAME", [*cc, "-Xclang=@direct.rsp"]),
             ("config/inner.cfg", "NAME", with_config),
             ("config/other.cfg", "OTHER", with_config),
+            ("config/third.rsp", "THIRD", with_config),
+            ("config/named.cfg", "NAME", with_name),
         )
         for path, macro, _ in options:
             (folder / path).write_text(f"-D{macro}=before\n", encoding="utf-8")

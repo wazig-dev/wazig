@@ -1337,45 +1337,215 @@ pub const cache_helpers = struct {
 
     /// Adds the response files and configuration files in options for Clang, and the files that they
     /// include. Clang does not add them to its list of dependencies.
-    pub fn addClangOptionFiles(man: *Cache.Manifest, arena: Allocator, argv: []const []const u8) Allocator.Error!void {
-        return addClangOptionFilesInner(man, arena, argv, null);
-    }
-
-    fn addClangOptionFilesInner(
+    pub fn addClangOptionFiles(
+        comp: *const Compilation,
         man: *Cache.Manifest,
         arena: Allocator,
-        argv: []const []const u8,
-        /// The folder of the configuration file that contains `argv`. Names in it are relative to it.
-        config_dir: ?[]const u8,
+        /// The parts of one command line.
+        argvs: []const []const []const u8,
     ) Allocator.Error!void {
-        const io = man.cache.io;
-        for (argv, 0..) |raw_arg, i| {
-            // This is the folder that names are relative to anyway. Clang adds a missing slash.
-            const arg = if (config_dir != null) try mem.replaceOwned(u8, arena, raw_arg, "<CFGDIR>", "./") else raw_arg;
-            const response_name = mem.cutPrefix(u8, arg, "@");
-            const name = response_name orelse mem.cutPrefix(u8, arg, "--config=") orelse
-                if (mem.eql(u8, arg, "--config") and i + 1 < argv.len) argv[i + 1] else continue;
-            const path = try fs.path.resolve(arena, &.{ config_dir orelse man.cache.cwd, name });
-            // Without such a file, `@name` is a normal argument, and `--config` is an error in Clang.
-            // Clang has to be the only one that reads a pipe, such as from `@<(command)`.
-            const stat = Io.Dir.cwd().statFile(io, path, .{}) catch continue;
-            if (stat.kind != .file) continue;
-            const input_count = man.input_paths.items.len;
-            _ = try man.addInputPath(.initCwd(path), .{});
-            // Files can include each other, which Clang reports.
-            if (man.input_paths.items.len == input_count) continue;
+        const cwd = man.cache.cwd;
+        var files: ClangOptionFiles = .{ .man = man, .arena = arena };
+        var command_line: std.ArrayList([]const u8) = .empty;
+        for (argvs) |argv| try files.expand(&command_line, argv, cwd, false);
 
-            const contents = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(16 * 1024 * 1024)) catch |err| switch (err) {
-                error.OutOfMemory => |e| return e,
-                else => continue,
-            };
-            var file_args_it: CxxResponseFile = try .initTakeOwnership(arena, contents);
-            var file_args: std.ArrayList([]const u8) = .empty;
-            while (file_args_it.next()) |file_arg| try file_args.append(arena, file_arg);
-            const in_config = config_dir != null or response_name == null;
-            try addClangOptionFilesInner(man, arena, file_args.items, if (in_config) fs.path.dirname(path) else null);
+        // Clang ignores these options in configuration files.
+        var user_dir: []const u8 = "";
+        var system_dir: []const u8 = "";
+        for (command_line.items) |arg| {
+            if (mem.cutPrefix(u8, arg, "--config-user-dir=")) |dir| user_dir = dir;
+            if (mem.cutPrefix(u8, arg, "--config-system-dir=")) |dir| system_dir = dir;
         }
+        if (mem.cutPrefix(u8, user_dir, "~")) |rest| if (rest.len == 0 or fs.path.isSep(rest[0])) {
+            const home = comp.environ_map.get(if (builtin.os.tag == .windows) "USERPROFILE" else "HOME");
+            if (home) |home_dir| user_dir = try mem.concat(arena, u8, &.{ home_dir, rest });
+        };
+        if (user_dir.len != 0) files.config_dirs[0] = try fs.path.resolve(arena, &.{ cwd, user_dir });
+        if (system_dir.len != 0) files.config_dirs[1] = try fs.path.resolve(arena, &.{ cwd, system_dir });
+        if (comp.self_exe_path) |path| files.config_dirs[2] = fs.path.dirname(path);
+
+        // Options in configuration files come before those of the command line.
+        var args: std.ArrayList([]const u8) = .empty;
+        for (command_line.items, 1..) |arg, next| {
+            const name = mem.cutPrefix(u8, arg, "--config=") orelse
+                if (mem.eql(u8, arg, "--config") and next < command_line.items.len) command_line.items[next] else continue;
+            const path = try files.findConfig(cwd, name) orelse continue;
+            _ = try files.expandFile(&args, path, cwd, true);
+        }
+        try args.appendSlice(arena, command_line.items);
+
+        // Clang's frontend reads the files in these options, after the driver changed the folder.
+        var frontend_dir = cwd;
+        var frontend_args: std.ArrayList([]const u8) = .empty;
+        for (args.items, 1..) |arg, next| {
+            if (mem.startsWith(u8, arg, "@")) {
+                // The driver did not find this file, but it may be in the other folder.
+                try frontend_args.append(arena, arg);
+            } else if (mem.cutPrefix(u8, arg, "-Xclang=")) |option| {
+                try frontend_args.append(arena, option);
+            } else if (mem.cutPrefix(u8, arg, "-Wp,")) |options| {
+                var it = mem.splitScalar(u8, options, ',');
+                while (it.next()) |option| try frontend_args.append(arena, option);
+            } else {
+                const dir = mem.cutPrefix(u8, arg, "-working-directory=") orelse
+                    if (mem.eql(u8, arg, "-working-directory") and next < args.items.len) args.items[next] else continue;
+                frontend_dir = try fs.path.resolve(arena, &.{ cwd, dir });
+            }
+        }
+        args.clearRetainingCapacity();
+        try files.expand(&args, frontend_args.items, frontend_dir, false);
     }
+
+    /// Finds and expands files like Clang and `llvm::cl::ExpansionContext`.
+    const ClangOptionFiles = struct {
+        man: *Cache.Manifest,
+        arena: Allocator,
+        /// Where Clang looks for `--config=name`, in this order.
+        config_dirs: [3]?[]const u8 = @splat(null),
+        /// The files that are being expanded.
+        stack: std.ArrayList(Io.File.INode) = .empty,
+
+        /// Appends `argv` to `out`, with the contents of files instead of their names.
+        fn expand(
+            files: *ClangOptionFiles,
+            out: *std.ArrayList([]const u8),
+            argv: []const []const u8,
+            /// Names of files are relative to this folder.
+            dir: []const u8,
+            /// Whether `argv` is from a configuration file in `dir`.
+            in_config: bool,
+        ) Allocator.Error!void {
+            const arena = files.arena;
+            for (argv) |raw_arg| {
+                const arg = if (in_config) try replaceConfigDir(arena, raw_arg, dir) else raw_arg;
+                const path = if (mem.cutPrefix(u8, arg, "@")) |name|
+                    try fs.path.resolve(arena, &.{ dir, name })
+                else if (in_config and mem.startsWith(u8, arg, "--config="))
+                    try files.findConfig(dir, arg["--config=".len..])
+                else
+                    null;
+                if (path == null or !try files.expandFile(out, path.?, dir, in_config)) try out.append(arena, arg);
+            }
+        }
+
+        /// Returns `false` if `path` is not a file, so that `@name` is a normal argument.
+        fn expandFile(
+            files: *ClangOptionFiles,
+            out: *std.ArrayList([]const u8),
+            path: []const u8,
+            dir: []const u8,
+            is_config: bool,
+        ) Allocator.Error!bool {
+            const arena = files.arena;
+            const io = files.man.cache.io;
+            const stat = files.statFile(path) orelse return false;
+            _ = try files.man.addInputPath(.initCwd(path), .{});
+            // Clang reports files that include each other.
+            if (mem.findScalar(Io.File.INode, files.stack.items, stat.inode) != null) return true;
+
+            const contents = Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited) catch |err| switch (err) {
+                error.OutOfMemory => |e| return e,
+                else => return true,
+            };
+            const args = try tokenize(arena, try toUtf8(arena, contents), is_config);
+
+            try files.stack.append(arena, stat.inode);
+            defer _ = files.stack.pop();
+            try files.expand(out, args, if (is_config) fs.path.dirname(path) orelse dir else dir, is_config);
+            return true;
+        }
+
+        fn findConfig(files: *ClangOptionFiles, dir: []const u8, name: []const u8) Allocator.Error!?[]const u8 {
+            if (fs.path.dirname(name) != null) return try fs.path.resolve(files.arena, &.{ dir, name });
+            for (files.config_dirs) |config_dir| {
+                const path = try fs.path.resolve(files.arena, &.{ config_dir orelse continue, name });
+                if (files.statFile(path) != null) return path;
+            }
+            return null;
+        }
+
+        /// Clang has to be the only one that reads a pipe, such as from `@<(command)`.
+        fn statFile(files: *ClangOptionFiles, path: []const u8) ?Io.File.Stat {
+            const stat = Io.Dir.cwd().statFile(files.man.cache.io, path, .{}) catch return null;
+            return if (stat.kind == .file) stat else null;
+        }
+
+        /// `llvm::cl::TokenizeGNUCommandLine`, or `llvm::cl::tokenizeConfigFile`, which also has
+        /// comments, and lines that continue after a backslash.
+        fn tokenize(arena: Allocator, source: []const u8, is_config: bool) Allocator.Error![]const []const u8 {
+            var args: std.ArrayList([]const u8) = .empty;
+            var arg: std.ArrayList(u8) = .empty;
+            var quote: ?u8 = null;
+            var at_line_start = true;
+            var i: usize = 0;
+            while (i < source.len) : (i += 1) {
+                const rest = source[i..];
+                const is_space = switch (rest[0]) {
+                    ' ', '\t', '\r', '\n' => true,
+                    else => false,
+                };
+                if (is_config and rest[0] == '#' and at_line_start) {
+                    i += mem.findScalar(u8, rest, '\n') orelse rest.len;
+                    continue;
+                }
+                at_line_start = is_space and (at_line_start or rest[0] == '\n');
+                if (rest[0] == '\\' and rest.len > 1) {
+                    if (is_config and mem.startsWith(u8, rest[1..], "\n")) {
+                        i += 1;
+                    } else if (is_config and mem.startsWith(u8, rest[1..], "\r\n")) {
+                        i += 2;
+                    } else {
+                        try arg.append(arena, rest[1]);
+                        i += 1;
+                    }
+                    continue;
+                }
+                if (is_config and rest[0] == '\n') quote = null;
+                if (quote) |end| {
+                    if (rest[0] == end) quote = null else try arg.append(arena, rest[0]);
+                } else switch (rest[0]) {
+                    '"', '\'' => quote = rest[0],
+                    ' ', '\t', '\r', '\n' => if (arg.items.len != 0) try args.append(arena, try arg.toOwnedSlice(arena)),
+                    else => |c| try arg.append(arena, c),
+                }
+            }
+            if (arg.items.len != 0) try args.append(arena, arg.items);
+            return args.items;
+        }
+
+        /// Clang adds a missing slash.
+        fn replaceConfigDir(arena: Allocator, arg: []const u8, dir: []const u8) Allocator.Error![]const u8 {
+            var it = mem.splitSequence(u8, arg, "<CFGDIR>");
+            var result: std.ArrayList(u8) = .empty;
+            try result.appendSlice(arena, it.first());
+            while (it.next()) |rest| {
+                try result.appendSlice(arena, dir);
+                if (rest.len != 0 and !fs.path.isSep(rest[0])) try result.append(arena, fs.path.sep);
+                try result.appendSlice(arena, rest);
+            }
+            return result.items;
+        }
+
+        /// Files can start with a byte order mark.
+        fn toUtf8(arena: Allocator, contents: []const u8) Allocator.Error![]const u8 {
+            if (mem.cutPrefix(u8, contents, "\xEF\xBB\xBF")) |rest| return rest;
+            const endian: std.builtin.Endian = if (mem.startsWith(u8, contents, "\xFF\xFE"))
+                .little
+            else if (mem.startsWith(u8, contents, "\xFE\xFF"))
+                .big
+            else
+                return contents;
+            const units = try arena.alloc(u16, contents.len / 2 - 1);
+            for (units, 1..) |*unit, i| {
+                unit.* = mem.nativeToLittle(u16, mem.readInt(u16, contents[2 * i ..][0..2], endian));
+            }
+            return std.unicode.utf16LeToUtf8Alloc(arena, units) catch |err| switch (err) {
+                error.OutOfMemory => |e| e,
+                else => contents,
+            };
+        }
+    };
+
     pub fn hashCSource(man: *Cache.Manifest, c_source: CSourceFile) Allocator.Error!void {
         _ = try man.addInputPath(.initCwd(c_source.src_path), .{});
         man.hash.addOptional(c_source.ext);
@@ -3631,15 +3801,16 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
     var arena_allocator: std.heap.ArenaAllocator = .init(comp.gpa);
     defer arena_allocator.deinit();
     const arena = arena_allocator.allocator();
-    try cache_helpers.addClangOptionFiles(man, arena, comp.global_cc_argv);
+    try cache_helpers.addClangOptionFiles(comp, man, arena, &.{comp.global_cc_argv});
 
     for (comp.c_objects.items) |c_object| {
         _ = try man.addInputPath(.initCwd(c_object.src.src_path), .{});
         man.hash.addOptional(c_object.src.ext);
         man.hash.addListOfBytes(c_object.src.extra_flags);
         _ = arena_allocator.reset(.retain_capacity);
-        try cache_helpers.addClangOptionFiles(man, arena, c_object.src.owner.cc_argv);
-        try cache_helpers.addClangOptionFiles(man, arena, c_object.src.extra_flags);
+        try cache_helpers.addClangOptionFiles(comp, man, arena, &.{
+            comp.global_cc_argv, c_object.src.owner.cc_argv, c_object.src.extra_flags,
+        });
     }
 
     for (comp.win32_resources.items) |win32_resource| {
@@ -5806,9 +5977,9 @@ fn updateCObject(
     defer arena_allocator.deinit();
     const arena = arena_allocator.allocator();
 
-    for ([_][]const []const u8{
+    try cache_helpers.addClangOptionFiles(comp, &man, arena, &.{
         comp.global_cc_argv, c_object.src.owner.cc_argv, c_object.src.extra_flags,
-    }) |argv| try cache_helpers.addClangOptionFiles(&man, arena, argv);
+    });
 
     const c_source_basename = fs.path.basename(c_object.src.src_path);
 
