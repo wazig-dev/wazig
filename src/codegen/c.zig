@@ -6406,16 +6406,26 @@ fn airAtomicRmw(f: *Function, inst: Air.Inst.Index) !CValue {
     const is_128 = repr_bits == 128;
     const repr_ty = if (is_float) pt.intType(.unsigned, repr_bits) catch unreachable else ty;
 
+    // The builtins wrap the result at the size of the C type.
+    const wrap_bits: ?u16 = switch (extra.op()) {
+        .Add, .Sub, .Nand => bits: {
+            if (!ty.isAbiInt(zcu)) break :bits null;
+            const bits = ty.intInfo(zcu).bits;
+            break :bits if (bits != repr_bits) bits else null;
+        },
+        .Xchg, .And, .Or, .Xor, .Max, .Min => null,
+    };
+
     const local = try f.allocLocal(inst, inst_ty);
     try w.print("zig_atomicrmw_{s}", .{toAtomicRmwSuffix(extra.op())});
-    if (is_float) try w.writeAll("_float") else if (is_128) try w.writeAll("_int128");
+    if (wrap_bits != null) try w.writeByte('w') else if (is_float) try w.writeAll("_float") else if (is_128) try w.writeAll("_int128");
     try w.writeByte('(');
     try f.writeCValue(w, local, .other);
     try w.writeAll(", (");
     const use_atomic = switch (extra.op()) {
         else => true,
         // These are missing from stdatomic.h, so no atomic types unless a fallback is used.
-        .Nand, .Min, .Max => is_float or is_128,
+        .Nand, .Min, .Max => is_float or is_128 or wrap_bits != null,
     };
     if (use_atomic) try w.writeAll("zig_atomic(");
     try f.renderType(w, ty);
@@ -6431,6 +6441,7 @@ fn airAtomicRmw(f: *Function, inst: Air.Inst.Index) !CValue {
     try f.dg.renderTypeForBuiltinFnName(w, ty);
     try w.writeAll(", ");
     try f.renderType(w, repr_ty);
+    if (wrap_bits) |bits| try w.print(", UINT8_C({d})", .{bits});
     try w.writeAll(");");
     try f.newline();
     try operand_mat.end(f, inst);

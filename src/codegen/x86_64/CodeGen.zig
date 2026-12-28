@@ -182138,6 +182138,18 @@ fn airBitCast(self: *CodeGen, inst: Air.Inst.Index) !void {
     return self.finishAir(inst, result, .{ ty_op.operand, .none, .none });
 }
 
+/// Like `truncateRegister` for the highest 64 bits of a value, but it can be used in a loop, because it
+/// doesn't spill or allocate anything.
+fn atomicWrap(self: *CodeGen, ty: Type, reg: Register) !void {
+    const int_info = ty.intInfo(self.pt.zcu);
+    const shift: MCValue = .{ .immediate = 64 - int_info.bits % 64 };
+    try self.genShiftBinOpMir(.{ ._l, .sh }, .usize, .{ .register = reg }, .u8, shift);
+    try self.genShiftBinOpMir(.{ ._r, switch (int_info.signedness) {
+        .signed => .sa,
+        .unsigned => .sh,
+    } }, .usize, .{ .register = reg }, .u8, shift);
+}
+
 fn atomicOp(
     self: *CodeGen,
     ptr_mcv: MCValue,
@@ -182150,6 +182162,8 @@ fn atomicOp(
 ) InnerError!MCValue {
     const pt = self.pt;
     const zcu = pt.zcu;
+    // Most of the instructions below change the flags. In a loop, it would be too late to spill them.
+    try self.spillEflagsIfOccupied();
     const ptr_lock = switch (ptr_mcv) {
         .register => |reg| self.register_manager.lockReg(reg),
         else => null,
@@ -182182,12 +182196,19 @@ fn atomicOp(
     };
     defer if (mem_lock) |lock| self.register_manager.unlockReg(lock);
 
+    // Whether the result can have other bits set than the ones of a type like `u5`.
+    const needs_wrap = val_ty.isAbiInt(zcu) and val_ty.intInfo(zcu).bits != val_abi_size * 8 and
+        switch (rmw_op orelse .Xchg) {
+            .Add, .Sub, .Nand => true,
+            .Xchg, .And, .Or, .Xor, .Min, .Max => false,
+        };
+
     const use_sse = rmw_op orelse .Xchg != .Xchg and val_ty.isRuntimeFloat();
     const strat: enum { lock, loop, libcall } = if (use_sse) .loop else switch (rmw_op orelse .Xchg) {
         .Xchg,
         .Add,
         .Sub,
-        => if (val_abi_size <= 8) .lock else if (val_abi_size <= 16) .loop else .libcall,
+        => if (val_abi_size <= 8 and !needs_wrap) .lock else if (val_abi_size <= 16) .loop else .libcall,
         .And,
         .Or,
         .Xor,
@@ -182368,6 +182389,7 @@ fn atomicOp(
                     }
                 },
             };
+            if (needs_wrap) try self.atomicWrap(val_ty, tmp_reg);
             try self.asmMemoryRegister(
                 .{ .@"lock _", .cmpxchg },
                 ptr_mem,
@@ -182403,11 +182425,12 @@ fn atomicOp(
             };
             const val_lo_mem = try val_mem_mcv.mem(self, .{ .size = .qword });
             const val_hi_mem = try val_mem_mcv.address().offset(8).deref().mem(self, .{ .size = .qword });
-            if (rmw_op != std.lang.AtomicRmwOp.Xchg) {
+            if (rmw_op orelse .Xchg != .Xchg) {
                 try self.asmRegisterRegister(.{ ._, .mov }, .rbx, .rax);
                 try self.asmRegisterRegister(.{ ._, .mov }, .rcx, .rdx);
             }
-            if (rmw_op) |op| switch (op) {
+            const op = rmw_op orelse .Xchg;
+            switch (op) {
                 .Xchg => {
                     try self.asmRegisterMemory(.{ ._, .mov }, .rbx, val_lo_mem);
                     try self.asmRegisterMemory(.{ ._, .mov }, .rcx, val_hi_mem);
@@ -182464,7 +182487,8 @@ fn atomicOp(
                     try self.asmCmovccRegisterMemory(cc, .rbx, val_lo_mem);
                     try self.asmCmovccRegisterMemory(cc, .rcx, val_hi_mem);
                 },
-            };
+            }
+            if (needs_wrap) try self.atomicWrap(val_ty, .rcx);
             try self.asmMemory(.{ .@"lock _16b", .cmpxchg }, ptr_mem);
             _ = try self.asmJccReloc(.ne, loop);
 
@@ -182542,9 +182566,15 @@ fn airAtomicStore(self: *CodeGen, inst: Air.Inst.Index, order: std.lang.AtomicOr
     const bin_op = self.air.instructions.items(.data)[@backingInt(inst)].bin_op;
 
     const ptr_ty = self.typeOf(bin_op.lhs);
-    const ptr_mcv = try self.resolveInst(bin_op.lhs);
-
     const val_ty = self.typeOf(bin_op.rhs);
+
+    // `cmpxchg16b` needs these registers.
+    const is_wide = val_ty.abiSize(self.pt.zcu) > 8;
+    if (is_wide) try self.spillRegisters(&.{ .rax, .rdx, .rbx, .rcx });
+    const regs_lock = if (is_wide) self.register_manager.lockRegsAssumeUnused(4, .{ .rax, .rdx, .rbx, .rcx }) else undefined;
+    defer if (is_wide) for (regs_lock) |lock| self.register_manager.unlockReg(lock);
+
+    const ptr_mcv = try self.resolveInst(bin_op.lhs);
     const val_mcv = try self.resolveInst(bin_op.rhs);
 
     const result = try self.atomicOp(ptr_mcv, val_mcv, ptr_ty, val_ty, true, null, order);

@@ -2822,6 +2822,17 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index, block_pred: ?Air.In
             assert(ptr_info.packed_offset.host_size == 0);
             const src_ty = isel.air.typeOf(bin_op.rhs, ip);
             const size = src_ty.abiSize(zcu);
+            if (isel.isAtomicInt128(src_ty)) {
+                const extra = atomicRmwExtra(bin_op.rhs, .Xchg, switch (air_tag) {
+                    .atomic_store_unordered => .unordered,
+                    .atomic_store_monotonic => .monotonic,
+                    .atomic_store_release => .release,
+                    .atomic_store_seq_cst => .seq_cst,
+                    else => unreachable,
+                });
+                try isel.atomicRmw128(bin_op.lhs, extra, null);
+                break :air_tag if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
+            }
             switch (size) {
                 1, 2, 4, 8 => {},
                 else => return isel.fail("bad atomic store size of {d} from {f}", .{ size, isel.fmtType(ptr_ty) }),
@@ -4098,6 +4109,19 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index, block_pred: ?Air.In
             if (ptr_info.packed_offset.host_size > 0) return isel.fail("packed atomic load", .{});
             const elem_ty: ZigType = .fromInterned(ptr_info.child);
             const elem_size = elem_ty.abiSize(zcu);
+            if (isel.isAtomicInt128(elem_ty)) {
+                // Not every CPU has a load of this size that is atomic, so also store the value again.
+                const dst = isel.live_values.fetchRemove(air.inst_index);
+                defer if (dst) |entry| entry.value.deref(isel);
+                const elem_info = elem_ty.intInfo(zcu);
+                const zero = try isel.pt.intValue(try isel.pt.intType(elem_info.signedness, elem_info.bits), 0);
+                try isel.atomicRmw128(
+                    atomic_load.ptr,
+                    atomicRmwExtra(.fromIntern(zero.toIntern()), .Or, atomic_load.order),
+                    if (dst) |entry| entry.value else null,
+                );
+                break :air_tag if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
+            }
             switch (elem_size) {
                 1, 2, 4, 8 => {},
                 else => |size| return isel.fail("bad atomic load size of {d} from {f}", .{ size, isel.fmtType(ptr_ty) }),
@@ -9653,6 +9677,12 @@ fn atomicCmpxchg128(isel: *Select, result_ty: ZigType, extra: Air.Cmpxchg, dst: 
     try expected_hi.finish(isel);
     try expected_lo.finish(isel);
     try ptr_mat.finish(isel);
+}
+
+/// For a load or store that is done with `atomicRmw128`, which has no unordered access.
+fn atomicRmwExtra(operand: Air.Inst.Ref, op: std.lang.AtomicRmwOp, order: std.lang.AtomicOrder) Air.AtomicRmw {
+    const rmw_order: std.lang.AtomicOrder = if (order == .unordered) .monotonic else order;
+    return .{ .operand = operand, .flags = @as(u32, @backingInt(op)) << 3 | @backingInt(rmw_order) };
 }
 
 /// 128-bit read-modify-write with an exclusive pair loop.

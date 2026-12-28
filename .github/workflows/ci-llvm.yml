@@ -172,4 +172,9 @@ jobs:
               "$zig" test "${flags[@]}" "${runner[@]}" --test-cmd-bin test/behavior.zig || failed=1
             done
           done
+          # Programs with threads use the feature `atomics`. It has other instructions for atomic operations.
+          for file in atomics packed-struct partial_loads; do
+            "$zig" test --zig-lib-dir lib -fno-llvm -target wasm32-wasi -mcpu=generic+atomics+bulk_memory \
+              --test-cmd wasmtime --test-cmd=-W --test-cmd=threads=y --test-cmd-bin "test/behavior/$file.zig" || failed=1
+          done
           exit "$failed"

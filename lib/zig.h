@@ -6331,6 +6331,35 @@ zig_float_builtins(128)
     res = zig_atomicrmw_expected; \
 } while (0)
 
+/* For integers that have fewer bits than ReprType. */
+#define  zig_atomicrmw_addw(res, obj, arg, order, Type, ReprType, bits) do { \
+    ReprType zig_atomicrmw_expected; \
+    ReprType zig_atomicrmw_desired; \
+    zig_atomic_load(zig_atomicrmw_expected, obj, zig_memory_order_relaxed, Type, ReprType); \
+    do { \
+        zig_atomicrmw_desired = zig_addw_##Type(zig_atomicrmw_expected, arg, bits); \
+    } while (!zig_cmpxchg_weak(obj, zig_atomicrmw_expected, zig_atomicrmw_desired, order, zig_memory_order_relaxed, Type, ReprType)); \
+    res = zig_atomicrmw_expected; \
+} while (0)
+#define  zig_atomicrmw_subw(res, obj, arg, order, Type, ReprType, bits) do { \
+    ReprType zig_atomicrmw_expected; \
+    ReprType zig_atomicrmw_desired; \
+    zig_atomic_load(zig_atomicrmw_expected, obj, zig_memory_order_relaxed, Type, ReprType); \
+    do { \
+        zig_atomicrmw_desired = zig_subw_##Type(zig_atomicrmw_expected, arg, bits); \
+    } while (!zig_cmpxchg_weak(obj, zig_atomicrmw_expected, zig_atomicrmw_desired, order, zig_memory_order_relaxed, Type, ReprType)); \
+    res = zig_atomicrmw_expected; \
+} while (0)
+#define zig_atomicrmw_nandw(res, obj, arg, order, Type, ReprType, bits) do { \
+    ReprType zig_atomicrmw_expected; \
+    ReprType zig_atomicrmw_desired; \
+    zig_atomic_load(zig_atomicrmw_expected, obj, zig_memory_order_relaxed, Type, ReprType); \
+    do { \
+        zig_atomicrmw_desired = zig_not_##Type(zig_and_##Type(zig_atomicrmw_expected, arg), bits); \
+    } while (!zig_cmpxchg_weak(obj, zig_atomicrmw_expected, zig_atomicrmw_desired, order, zig_memory_order_relaxed, Type, ReprType)); \
+    res = zig_atomicrmw_expected; \
+} while (0)
+
 #if (__STDC_VERSION__ >= 201112L && !defined(__STDC_NO_ATOMICS__)) || (zig_has_include(<stdatomic.h>) && !defined(zig_msvc))
 #define zig_c11_atomics
 #endif

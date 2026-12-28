@@ -12523,6 +12523,70 @@ inline fn useAtomicFeature(cg: *const CodeGen) bool {
     return cg.target.cpu.has(.wasm, .atomics);
 }
 
+/// The integer which the instructions of the 'atomics' feature use for a value of type `ty`.
+/// It has the lowest bits in it, and the instructions set the bits above the access to zero.
+fn atomicRawType(cg: *CodeGen, ty: Type) Type {
+    return if (ty.abiSize(cg.pt.zcu) == 8) .u64 else .u32;
+}
+
+fn atomicMemArg(cg: *CodeGen, ptr: WValue, ty: Type) Mir.MemArg {
+    return .{
+        .offset = ptr.memOffset(),
+        .alignment = ty.abiAlignment(cg.pt.zcu),
+    };
+}
+
+/// Leaves `value` on the stack as an integer for an instruction of the 'atomics' feature.
+/// The bits which don't fit into the memory access can be anything.
+fn emitAtomicOperand(cg: *CodeGen, ty: Type, value: WValue) InnerError!void {
+    try cg.emitWValue(value);
+    if (ty.isAnyFloat()) switch (FloatType.fromType(cg, ty)) {
+        .f16 => {},
+        .f32 => try cg.addTag(.i32_reinterpret_f32),
+        .f64 => try cg.addTag(.i64_reinterpret_f64),
+        .f80, .f128 => unreachable,
+    };
+}
+
+/// Changes the integer on the stack, which is from an instruction of the 'atomics' feature,
+/// into a value of type `ty`.
+fn atomicResult(cg: *CodeGen, ty: Type) InnerError!void {
+    if (ty.isAnyFloat()) return switch (FloatType.fromType(cg, ty)) {
+        .f16 => {},
+        .f32 => cg.addTag(.f32_reinterpret_i32),
+        .f64 => cg.addTag(.f64_reinterpret_i64),
+        .f80, .f128 => unreachable,
+    };
+    const int_ty: IntType = .fromType(cg, ty);
+    if (int_ty.is_signed or int_ty.bits != ty.abiSize(cg.pt.zcu) * 8) {
+        _ = try cg.intWrap(int_ty, .stack);
+    }
+}
+
+/// Leaves an integer for `atomicResult` on the stack.
+fn emitAtomicLoad(cg: *CodeGen, ptr: WValue, ty: Type) InnerError!void {
+    try cg.emitMemBase(ptr);
+    try cg.addAtomicMemArg(switch (ty.abiSize(cg.pt.zcu)) {
+        1 => .i32_atomic_load8_u,
+        2 => .i32_atomic_load16_u,
+        4 => .i32_atomic_load,
+        8 => .i64_atomic_load,
+        else => |size| return cg.fail("TODO: atomic load of types with abi size {d}", .{size}),
+    }, cg.atomicMemArg(ptr, ty));
+}
+
+/// Expects the address, the expected value and the new value on the stack.
+/// Leaves an integer for `atomicResult` on the stack.
+fn addAtomicCmpxchg(cg: *CodeGen, ptr: WValue, ty: Type) InnerError!void {
+    try cg.addAtomicMemArg(switch (ty.abiSize(cg.pt.zcu)) {
+        1 => .i32_atomic_rmw8_cmpxchg_u,
+        2 => .i32_atomic_rmw16_cmpxchg_u,
+        4 => .i32_atomic_rmw_cmpxchg,
+        8 => .i64_atomic_rmw_cmpxchg,
+        else => |size| return cg.fail("TODO: atomic compare and exchange of types with abi size {d}", .{size}),
+    }, cg.atomicMemArg(ptr, ty));
+}
+
 fn airCmpxchg(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
     const zcu = cg.pt.zcu;
     const ty_pl = cg.air.instructions.items(.data)[@backingInt(inst)].ty_pl;
@@ -12541,26 +12605,7 @@ fn airCmpxchg(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
     var cmp_result = try cg.allocLocal(Type.bool);
     defer cmp_result.free(cg);
 
-    var ptr_val = if (cg.useAtomicFeature()) val: {
-        const val_local = try cg.allocLocal(ty);
-        try cg.emitMemBase(ptr_operand);
-        try cg.emitWValue(expected_val);
-        try cg.emitWValue(new_val);
-        try cg.addAtomicMemArg(switch (ty.abiSize(zcu)) {
-            1 => .i32_atomic_rmw8_cmpxchg_u,
-            2 => .i32_atomic_rmw16_cmpxchg_u,
-            4 => .i32_atomic_rmw_cmpxchg,
-            8 => .i64_atomic_rmw_cmpxchg,
-            else => |size| return cg.fail("TODO: implement `@cmpxchg` for types with abi size '{d}'", .{size}),
-        }, .{
-            .offset = ptr_operand.memOffset(),
-            .alignment = ty.abiAlignment(zcu),
-        });
-        try cg.addLocal(.local_tee, val_local.local);
-        _ = try cg.intCmp(int_ty, .eq, .stack, expected_val);
-        try cg.addLocal(.local_set, cmp_result.local);
-        break :val val_local;
-    } else val: {
+    var ptr_val = if (!cg.useAtomicFeature()) val: {
         if (ty.abiSize(zcu) > 8) {
             return cg.fail("TODO: Implement `@cmpxchg` for types larger than abi size of 8 bytes", .{});
         }
@@ -12574,6 +12619,51 @@ fn airCmpxchg(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
         try cg.addTag(.select);
         try cg.store(.stack, .stack, ty, .{ .offset = ptr_operand.memOffset() });
 
+        break :val ptr_val;
+    } else if (int_ty.bits == ty.abiSize(zcu) * 8) val: {
+        const ptr_val = try cg.allocLocal(ty);
+        try cg.emitMemBase(ptr_operand);
+        try cg.emitAtomicOperand(ty, expected_val);
+        try cg.emitAtomicOperand(ty, new_val);
+        try cg.addAtomicCmpxchg(ptr_operand, ty);
+        try cg.atomicResult(ty);
+        try cg.addLocal(.local_tee, ptr_val.local);
+        _ = try cg.intCmp(int_ty, .eq, .stack, expected_val);
+        try cg.addLocal(.local_set, cmp_result.local);
+        break :val ptr_val;
+    } else val: {
+        // The bits in memory which are not part of the value can be anything, but the instruction
+        // compares them too. So first find out what they are.
+        const raw_ty = cg.atomicRawType(ty);
+        const raw_int_ty: IntType = .fromType(cg, raw_ty);
+        const ptr_val = try cg.allocLocal(ty);
+        try cg.emitAtomicLoad(ptr_operand, ty);
+        var expected_raw = try WValue.toLocal(.stack, cg, raw_ty);
+        defer expected_raw.free(cg);
+        var actual_raw = try cg.allocLocal(raw_ty);
+        defer actual_raw.free(cg);
+
+        try cg.startBlock(.block, .empty);
+        try cg.startBlock(.loop, .empty);
+        try cg.emitWValue(expected_raw);
+        try cg.atomicResult(ty);
+        try cg.addLocal(.local_tee, ptr_val.local);
+        _ = try cg.intCmp(int_ty, .eq, .stack, expected_val);
+        try cg.addLocal(.local_tee, cmp_result.local);
+        try cg.addTag(.i32_eqz);
+        try cg.addLabel(.br_if, 1);
+
+        try cg.emitMemBase(ptr_operand);
+        try cg.emitWValue(expected_raw);
+        try cg.emitAtomicOperand(ty, new_val);
+        try cg.addAtomicCmpxchg(ptr_operand, ty);
+        try cg.addLocal(.local_tee, actual_raw.local);
+        _ = try cg.intCmp(raw_int_ty, .neq, .stack, expected_raw);
+        try cg.emitWValue(actual_raw);
+        try cg.addLocal(.local_set, expected_raw.local);
+        try cg.addLabel(.br_if, 0);
+        try cg.endBlock();
+        try cg.endBlock();
         break :val ptr_val;
     };
 
@@ -12602,24 +12692,13 @@ fn airCmpxchg(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
 }
 
 fn airAtomicLoad(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
-    const zcu = cg.pt.zcu;
     const atomic_load = cg.air.instructions.items(.data)[@backingInt(inst)].atomic_load;
     const ptr = try cg.resolveInst(atomic_load.ptr);
     const ty = cg.typeOfIndex(inst);
 
     if (cg.useAtomicFeature()) {
-        const tag: std.wasm.AtomicsOpcode = switch (ty.abiSize(zcu)) {
-            1 => .i32_atomic_load8_u,
-            2 => .i32_atomic_load16_u,
-            4 => .i32_atomic_load,
-            8 => .i64_atomic_load,
-            else => |size| return cg.fail("TODO: @atomicLoad for types with abi size {d}", .{size}),
-        };
-        try cg.emitMemBase(ptr);
-        try cg.addAtomicMemArg(tag, .{
-            .offset = ptr.memOffset(),
-            .alignment = ty.abiAlignment(zcu),
-        });
+        try cg.emitAtomicLoad(ptr, ty);
+        try cg.atomicResult(ty);
     } else {
         _ = try cg.load(ptr, ty, .{});
     }
@@ -12627,8 +12706,85 @@ fn airAtomicLoad(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
     return cg.finishAir(inst, .stack, &.{atomic_load.ptr});
 }
 
+/// Returns the value which `@atomicRmw` stores. `old` and `operand` must not be on the stack.
+fn atomicRmwValue(cg: *CodeGen, op: std.lang.AtomicRmwOp, ty: Type, old: WValue, operand: WValue) InnerError!WValue {
+    if (op == .Xchg) return operand;
+    if (ty.isAnyFloat()) {
+        const float_ty: FloatType = .fromType(cg, ty);
+        return switch (op) {
+            .Add => cg.floatAdd(float_ty, old, operand),
+            .Sub => cg.floatSub(float_ty, old, operand),
+            .Max => cg.floatMax(float_ty, old, operand, false, false),
+            .Min => cg.floatMin(float_ty, old, operand, false, false),
+            .Xchg, .And, .Nand, .Or, .Xor => unreachable,
+        };
+    }
+    const int_ty: IntType = .fromType(cg, ty);
+    return switch (op) {
+        .Add => cg.intWrap(int_ty, try cg.intAdd(int_ty, old, operand)),
+        .Sub => cg.intWrap(int_ty, try cg.intSub(int_ty, old, operand)),
+        .And => cg.intAnd(int_ty, old, operand),
+        .Nand => cg.intNot(int_ty, try cg.intAnd(int_ty, old, operand)),
+        .Or => cg.intOr(int_ty, old, operand),
+        .Xor => cg.intXor(int_ty, old, operand),
+        .Max => cg.intMax(int_ty, old, operand),
+        .Min => cg.intMin(int_ty, old, operand),
+        .Xchg => unreachable,
+    };
+}
+
+/// Returns null if there is no instruction for the operation.
+fn atomicRmwOpcode(cg: *CodeGen, op: std.lang.AtomicRmwOp, ty: Type) ?std.wasm.AtomicsOpcode {
+    const abi_size = ty.abiSize(cg.pt.zcu);
+    switch (op) {
+        .Xchg => {},
+        .And, .Or, .Xor => {},
+        // The result would not be wrapped to the bits of a type like `u5`.
+        .Add, .Sub => if (ty.isAnyFloat() or IntType.fromType(cg, ty).bits != abi_size * 8) return null,
+        .Nand, .Max, .Min => return null,
+    }
+    return switch (abi_size) {
+        1 => switch (op) {
+            .Xchg => .i32_atomic_rmw8_xchg_u,
+            .Add => .i32_atomic_rmw8_add_u,
+            .Sub => .i32_atomic_rmw8_sub_u,
+            .And => .i32_atomic_rmw8_and_u,
+            .Or => .i32_atomic_rmw8_or_u,
+            .Xor => .i32_atomic_rmw8_xor_u,
+            .Nand, .Max, .Min => unreachable,
+        },
+        2 => switch (op) {
+            .Xchg => .i32_atomic_rmw16_xchg_u,
+            .Add => .i32_atomic_rmw16_add_u,
+            .Sub => .i32_atomic_rmw16_sub_u,
+            .And => .i32_atomic_rmw16_and_u,
+            .Or => .i32_atomic_rmw16_or_u,
+            .Xor => .i32_atomic_rmw16_xor_u,
+            .Nand, .Max, .Min => unreachable,
+        },
+        4 => switch (op) {
+            .Xchg => .i32_atomic_rmw_xchg,
+            .Add => .i32_atomic_rmw_add,
+            .Sub => .i32_atomic_rmw_sub,
+            .And => .i32_atomic_rmw_and,
+            .Or => .i32_atomic_rmw_or,
+            .Xor => .i32_atomic_rmw_xor,
+            .Nand, .Max, .Min => unreachable,
+        },
+        8 => switch (op) {
+            .Xchg => .i64_atomic_rmw_xchg,
+            .Add => .i64_atomic_rmw_add,
+            .Sub => .i64_atomic_rmw_sub,
+            .And => .i64_atomic_rmw_and,
+            .Or => .i64_atomic_rmw_or,
+            .Xor => .i64_atomic_rmw_xor,
+            .Nand, .Max, .Min => unreachable,
+        },
+        else => null,
+    };
+}
+
 fn airAtomicRmw(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
-    const zcu = cg.pt.zcu;
     const pl_op = cg.air.instructions.items(.data)[@backingInt(inst)].pl_op;
     const extra = cg.air.extraData(Air.AtomicRmw, pl_op.payload).data;
 
@@ -12637,198 +12793,51 @@ fn airAtomicRmw(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
     const ty = cg.typeOfIndex(inst);
     const op: std.lang.AtomicRmwOp = extra.op();
 
-    if (cg.useAtomicFeature()) {
-        const int_ty: IntType = .fromType(cg, ty);
-        switch (op) {
-            .Max,
-            .Min,
-            .Nand,
-            => {
-                const tmp = try cg.load(ptr, ty, .{});
-                const value = try tmp.toLocal(cg, ty);
-
-                // create a loop to cmpxchg the new value
-                try cg.startBlock(.loop, .empty);
-
-                try cg.emitMemBase(ptr);
-                try cg.emitWValue(value);
-                if (op == .Nand) {
-                    const and_res = try cg.intAnd(int_ty, value, operand);
-                    if (int_ty.bits <= 32) {
-                        try cg.addImm32(~@as(u32, 0));
-                    } else if (int_ty.bits <= 64) {
-                        try cg.addImm64(~@as(u64, 0));
-                    } else {
-                        return cg.fail("TODO: `@atomicRmw` with operator `Nand` for types larger than 64 bits", .{});
-                    }
-                    _ = try cg.intXor(int_ty, and_res, .stack);
-                } else {
-                    try cg.emitWValue(value);
-                    try cg.emitWValue(operand);
-                    _ = try cg.intCmp(int_ty, if (op == .Max) .gt else .lt, value, operand);
-                    try cg.addTag(.select);
-                }
-                try cg.addAtomicMemArg(
-                    switch (ty.abiSize(zcu)) {
-                        1 => .i32_atomic_rmw8_cmpxchg_u,
-                        2 => .i32_atomic_rmw16_cmpxchg_u,
-                        4 => .i32_atomic_rmw_cmpxchg,
-                        8 => .i64_atomic_rmw_cmpxchg,
-                        else => return cg.fail("TODO: implement `@atomicRmw` with operation `{s}` for types larger than 64 bits", .{@tagName(op)}),
-                    },
-                    .{
-                        .offset = ptr.memOffset(),
-                        .alignment = ty.abiAlignment(zcu),
-                    },
-                );
-                var select_res = try cg.allocLocal(ty);
-                defer select_res.free(cg);
-                try cg.addLocal(.local_tee, select_res.local);
-                _ = try cg.intCmp(int_ty, .neq, .stack, value); // leave on stack so we can use it for br_if
-
-                try cg.emitWValue(select_res);
-                try cg.addLocal(.local_set, value.local);
-
-                try cg.addLabel(.br_if, 0);
-                try cg.endBlock();
-                return cg.finishAir(inst, value, &.{ pl_op.operand, extra.operand });
-            },
-
-            // the other operations have their own instructions for Wasm.
-            else => {
-                try cg.emitMemBase(ptr);
-                try cg.emitWValue(operand);
-                const tag: std.wasm.AtomicsOpcode = switch (ty.abiSize(zcu)) {
-                    1 => switch (op) {
-                        .Xchg => .i32_atomic_rmw8_xchg_u,
-                        .Add => .i32_atomic_rmw8_add_u,
-                        .Sub => .i32_atomic_rmw8_sub_u,
-                        .And => .i32_atomic_rmw8_and_u,
-                        .Or => .i32_atomic_rmw8_or_u,
-                        .Xor => .i32_atomic_rmw8_xor_u,
-                        else => unreachable,
-                    },
-                    2 => switch (op) {
-                        .Xchg => .i32_atomic_rmw16_xchg_u,
-                        .Add => .i32_atomic_rmw16_add_u,
-                        .Sub => .i32_atomic_rmw16_sub_u,
-                        .And => .i32_atomic_rmw16_and_u,
-                        .Or => .i32_atomic_rmw16_or_u,
-                        .Xor => .i32_atomic_rmw16_xor_u,
-                        else => unreachable,
-                    },
-                    4 => switch (op) {
-                        .Xchg => .i32_atomic_rmw_xchg,
-                        .Add => .i32_atomic_rmw_add,
-                        .Sub => .i32_atomic_rmw_sub,
-                        .And => .i32_atomic_rmw_and,
-                        .Or => .i32_atomic_rmw_or,
-                        .Xor => .i32_atomic_rmw_xor,
-                        else => unreachable,
-                    },
-                    8 => switch (op) {
-                        .Xchg => .i64_atomic_rmw_xchg,
-                        .Add => .i64_atomic_rmw_add,
-                        .Sub => .i64_atomic_rmw_sub,
-                        .And => .i64_atomic_rmw_and,
-                        .Or => .i64_atomic_rmw_or,
-                        .Xor => .i64_atomic_rmw_xor,
-                        else => unreachable,
-                    },
-                    else => |size| return cg.fail("TODO: Implement `@atomicRmw` for types with abi size {d}", .{size}),
-                };
-                try cg.addAtomicMemArg(tag, .{
-                    .offset = ptr.memOffset(),
-                    .alignment = ty.abiAlignment(zcu),
-                });
-                return cg.finishAir(inst, .stack, &.{ pl_op.operand, extra.operand });
-            },
-        }
-    } else {
+    const result: WValue = if (!cg.useAtomicFeature()) result: {
         const loaded = try cg.load(ptr, ty, .{});
-        const result = try loaded.toLocal(cg, ty);
+        const old = try loaded.toLocal(cg, ty);
 
-        switch (op) {
-            .Xchg => {
-                try cg.store(ptr, operand, ty, .{});
-            },
-            .Add,
-            .Sub,
-            => {
-                if (ty.isAnyFloat()) {
-                    const float_ty: FloatType = .fromType(cg, ty);
-                    try cg.emitMemBase(ptr);
-                    _ = switch (op) {
-                        .Add => try cg.floatAdd(float_ty, result, operand),
-                        .Sub => try cg.floatSub(float_ty, result, operand),
-                        else => unreachable,
-                    };
-                    try cg.store(.stack, .stack, ty, .{ .offset = ptr.memOffset() });
-                } else {
-                    const int_ty: IntType = .fromType(cg, ty);
-                    try cg.emitMemBase(ptr);
-                    _ = switch (op) {
-                        .Add => try cg.intAdd(int_ty, result, operand),
-                        .Sub => try cg.intSub(int_ty, result, operand),
-                        else => unreachable,
-                    };
-                    _ = try cg.intWrap(int_ty, .stack);
-                    try cg.store(.stack, .stack, ty, .{ .offset = ptr.memOffset() });
-                }
-            },
-            .And,
-            .Or,
-            .Xor,
-            => {
-                const int_ty: IntType = .fromType(cg, ty);
-                try cg.emitMemBase(ptr);
-                _ = switch (op) {
-                    .And => try cg.intAnd(int_ty, result, operand),
-                    .Or => try cg.intOr(int_ty, result, operand),
-                    .Xor => try cg.intXor(int_ty, result, operand),
-                    else => unreachable,
-                };
-                try cg.store(.stack, .stack, ty, .{ .offset = ptr.memOffset() });
-            },
-            .Max,
-            .Min,
-            => {
-                if (ty.isAnyFloat()) {
-                    const float_ty: FloatType = .fromType(cg, ty);
-                    try cg.emitMemBase(ptr);
-                    try cg.emitWValue(result);
-                    try cg.emitWValue(operand);
-                    _ = try cg.floatCmp(float_ty, if (op == .Max) .gt else .lt, result, operand);
-                    try cg.addTag(.select);
-                    try cg.store(.stack, .stack, ty, .{ .offset = ptr.memOffset() });
-                } else {
-                    const int_ty: IntType = .fromType(cg, ty);
-                    try cg.emitMemBase(ptr);
-                    try cg.emitWValue(result);
-                    try cg.emitWValue(operand);
-                    _ = try cg.intCmp(int_ty, if (op == .Max) .gt else .lt, result, operand);
-                    try cg.addTag(.select);
-                    try cg.store(.stack, .stack, ty, .{ .offset = ptr.memOffset() });
-                }
-            },
-            .Nand => {
-                const int_ty: IntType = .fromType(cg, ty);
-                try cg.emitMemBase(ptr);
-                const and_res = try cg.intAnd(int_ty, result, operand);
-                if (int_ty.bits <= 32) {
-                    try cg.addImm32(~@as(u32, 0));
-                } else if (int_ty.bits <= 64) {
-                    try cg.addImm64(~@as(u64, 0));
-                } else {
-                    return cg.fail("TODO: `@atomicRmw` with operator `Nand` for types larger than 64 bits", .{});
-                }
-                _ = try cg.intXor(int_ty, and_res, .stack);
-                try cg.store(.stack, .stack, ty, .{ .offset = ptr.memOffset() });
-            },
-        }
+        try cg.emitMemBase(ptr);
+        const new = try cg.atomicRmwValue(op, ty, old, operand);
+        try cg.storeAfterMemBase(ptr, new, ty, 0);
+        break :result old;
+    } else if (cg.atomicRmwOpcode(op, ty)) |opcode| result: {
+        try cg.emitMemBase(ptr);
+        try cg.emitAtomicOperand(ty, operand);
+        try cg.addAtomicMemArg(opcode, cg.atomicMemArg(ptr, ty));
+        try cg.atomicResult(ty);
+        break :result .stack;
+    } else result: {
+        // Try to exchange the value until no other thread has changed it in the meantime.
+        const raw_ty = cg.atomicRawType(ty);
+        const raw_int_ty: IntType = .fromType(cg, raw_ty);
+        const old = try cg.allocLocal(ty);
+        try cg.emitAtomicLoad(ptr, ty);
+        var old_raw = try WValue.toLocal(.stack, cg, raw_ty);
+        defer old_raw.free(cg);
+        var actual_raw = try cg.allocLocal(raw_ty);
+        defer actual_raw.free(cg);
 
-        return cg.finishAir(inst, result, &.{ pl_op.operand, extra.operand });
-    }
+        try cg.startBlock(.loop, .empty);
+        try cg.emitWValue(old_raw);
+        try cg.atomicResult(ty);
+        try cg.addLocal(.local_set, old.local);
+
+        try cg.emitMemBase(ptr);
+        try cg.emitWValue(old_raw);
+        const new = try cg.atomicRmwValue(op, ty, old, operand);
+        try cg.emitAtomicOperand(ty, new);
+        try cg.addAtomicCmpxchg(ptr, ty);
+        try cg.addLocal(.local_tee, actual_raw.local);
+        _ = try cg.intCmp(raw_int_ty, .neq, .stack, old_raw);
+        try cg.emitWValue(actual_raw);
+        try cg.addLocal(.local_set, old_raw.local);
+        try cg.addLabel(.br_if, 0);
+        try cg.endBlock();
+        break :result old;
+    };
+
+    return cg.finishAir(inst, result, &.{ pl_op.operand, extra.operand });
 }
 
 fn airAtomicStore(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
@@ -12846,14 +12855,11 @@ fn airAtomicStore(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
             2 => .i32_atomic_store16,
             4 => .i32_atomic_store,
             8 => .i64_atomic_store,
-            else => |size| return cg.fail("TODO: @atomicLoad for types with abi size {d}", .{size}),
+            else => |size| return cg.fail("TODO: @atomicStore for types with abi size {d}", .{size}),
         };
         try cg.emitMemBase(ptr);
-        try cg.emitWValue(operand);
-        try cg.addAtomicMemArg(tag, .{
-            .offset = ptr.memOffset(),
-            .alignment = ty.abiAlignment(zcu),
-        });
+        try cg.emitAtomicOperand(ty, operand);
+        try cg.addAtomicMemArg(tag, cg.atomicMemArg(ptr, ty));
     } else {
         try cg.store(ptr, operand, ty, .{});
     }

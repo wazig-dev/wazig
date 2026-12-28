@@ -379,6 +379,132 @@ test "atomics with different types" {
     );
 }
 
+test "atomics with negative integers and with integers that do not fill their bytes" {
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+
+    try testAllAtomics(i8, -3, 5);
+    try testAllAtomics(i16, 5, -300);
+    try testAllAtomics(i32, -3, std.math.minInt(i32));
+    try testAllAtomics(i5, 15, 1);
+    try testAllAtomics(i5, -3, -16);
+    try testAllAtomics(u5, 31, 3);
+    try testAllAtomics(i12, -2048, -7);
+    try testAllAtomics(u12, 0xfff, 0x123);
+    try testAllAtomics(i24, -3, std.math.minInt(i24));
+    try testAllAtomics(u24, 0xfffffe, 0x123456);
+    if (@sizeOf(usize) >= 8) {
+        try testAllAtomics(i64, -3, std.math.minInt(i64));
+        try testAllAtomics(i40, -3, std.math.minInt(i40));
+        try testAllAtomics(u40, 0xff_ffff_fffe, 0x12_3456_789a);
+    }
+    if (supports_128_bit_atomics) {
+        try testAllAtomics(i100, -3, std.math.minInt(i100));
+        try testAllAtomics(u100, std.math.maxInt(u100), 0x123456789abcdef);
+    }
+}
+
+test "result of a comparison is used after an atomic operation" {
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+
+    const S = struct {
+        var x: u32 = 0;
+
+        noinline fn add(a: u32, b: u32) u32 {
+            const less = a < b;
+            const old = @atomicRmw(u32, &x, .Add, 1, .seq_cst);
+            return if (less) old else 0;
+        }
+        noinline fn bitOr(a: u32, b: u32) bool {
+            const less = a < b;
+            _ = @atomicRmw(u32, &x, .Or, 1, .seq_cst);
+            return less;
+        }
+        noinline fn max(a: u32, b: u32) u32 {
+            const less = a < b;
+            const old = @atomicRmw(u32, &x, .Max, 1000, .seq_cst);
+            return if (less) old else 0;
+        }
+    };
+    S.x = 77;
+    try expect(S.add(1, 2) == 77);
+    try expect(S.add(2, 1) == 0);
+    try expect(S.x == 79);
+    S.x = std.math.maxInt(u32);
+    try expect(S.add(1, 2) == std.math.maxInt(u32));
+    try expect(S.add(2, 1) == 0);
+    try expect(S.bitOr(1, 2));
+    try expect(!S.bitOr(2, 1));
+    S.x = 5;
+    try expect(S.max(1, 2) == 5);
+    try expect(S.max(2, 1) == 0);
+    try expect(S.x == 1000);
+}
+
+test "atomic store to a pointer which a function returns" {
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn get(p: anytype) @TypeOf(p) {
+            return p;
+        }
+    };
+    var x: u32 = 1;
+    @atomicStore(u32, S.get(&x), 2, .seq_cst);
+    try expect(x == 2);
+    if (supports_128_bit_atomics) {
+        var y: u128 = 1;
+        @atomicStore(u128, S.get(&y), 0x1234_00000000_00000000_00005678, .seq_cst);
+        try expect(y == 0x1234_00000000_00000000_00005678);
+    }
+}
+
+fn testAllAtomics(comptime T: type, a: T, b: T) !void {
+    const S = struct {
+        // Not inline, so that the function gets the value in a register.
+        noinline fn expectEqual(expected: T, actual: T) !void {
+            try expect(expected == actual);
+            try expect((expected < 0) == (actual < 0));
+        }
+    };
+
+    var x: T = a;
+    try S.expectEqual(a, @atomicLoad(T, &x, .seq_cst));
+    @atomicStore(T, &x, b, .seq_cst);
+    try S.expectEqual(b, x);
+    try S.expectEqual(b, @atomicLoad(T, &x, .seq_cst));
+
+    try expect(@cmpxchgStrong(T, &x, b, a, .seq_cst, .seq_cst) == null);
+    try S.expectEqual(a, x);
+    try S.expectEqual(a, @cmpxchgStrong(T, &x, b, a, .seq_cst, .seq_cst).?);
+    try S.expectEqual(a, x);
+
+    inline for (@typeInfo(std.lang.AtomicRmwOp).@"enum".field_names) |name| {
+        const op = @field(std.lang.AtomicRmwOp, name);
+        x = a;
+        try S.expectEqual(a, @atomicRmw(T, &x, op, b, .seq_cst));
+        try S.expectEqual(switch (op) {
+            .Xchg => b,
+            .Add => a +% b,
+            .Sub => a -% b,
+            .And => a & b,
+            .Nand => ~(a & b),
+            .Or => a | b,
+            .Xor => a ^ b,
+            .Max => @max(a, b),
+            .Min => @min(a, b),
+        }, x);
+    }
+}
+
 fn testAtomicsWithType(comptime T: type, a: T, b: T) !void {
     var x: T = b;
     @atomicStore(T, &x, a, .seq_cst);
