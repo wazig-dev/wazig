@@ -316,7 +316,7 @@ fn outputSymbol(
         },
         .global => |i| if (symbol.flags.binding == .local) {
             const index = Wasm.GlobalIndex.fromResolution(wasm, .fromObjectGlobal(wasm, i)) orelse return null;
-            return symbol_table.global + @backingInt(index);
+            return Flush.globalSymbolTableIndex(wasm, symbol_table, index);
         },
         .section => |section| {
             const segment = cs.segmentOfSection(wasm, section) orelse return null;
@@ -330,8 +330,11 @@ fn outputSymbol(
         .function, .function_import => Flush.functionSymbolTableIndex(wasm, symbol_table, name),
         .data, .data_import => symbol_table.data +
             @backingInt(Flush.DataSymbolIndex.fromSymbolNameOptional(wasm, name) orelse return null),
-        .global, .global_import => symbol_table.global +
-            @backingInt(Wasm.GlobalIndex.fromSymbolNameOptional(wasm, name) orelse return null),
+        .global, .global_import => Flush.globalSymbolTableIndex(
+            wasm,
+            symbol_table,
+            Wasm.GlobalIndex.fromSymbolNameOptional(wasm, name) orelse return null,
+        ),
         else => null,
     };
 }

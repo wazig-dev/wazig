@@ -90,6 +90,36 @@ pub fn build(b: *std.Build) void {
     expectOutput(b, run_step, nested, "1 1 1, constructors 212\n");
 
     for (std.enums.values(Linker)) |merge_linker| {
+        // The group stays one, so the next linker can still drop it.
+        const merge_groups = join(b, merge_linker);
+        merge_groups.addFileArg(groups[1]);
+        merge_groups.addFileArg(compile(b, optimize, "group_main.c"));
+        const merged_groups = merge_groups.addPrefixedOutputFileArg("-o", "groups.o");
+        for (std.enums.values(Linker)) |linker| {
+            const command = link(b, optimize, linker, b.fmt("COMDAT groups joined by {t}", .{merge_linker}));
+            command.addFileArg(groups[0]);
+            command.addFileArg(merged_groups);
+            expectOutput(b, run_step, command, "1 1 1, constructors 122\n");
+        }
+
+        // The result is a valid module with the right indexes and addresses, even without its relocations.
+        for ([_][]const u8{ "-fno-PIC", "-fPIC" }) |option| {
+            const indexes = join(b, merge_linker);
+            indexes.addArgs(&.{ option, "-fno-sanitize=undefined" });
+            for ([_][]const u8{ "join_first.c", "join_second.c", "indexes.c" }) |source| indexes.addFileArg(b.path(source));
+            const joined = indexes.addPrefixedOutputFileArg("-o", "indexes.o");
+            const validate = b.addSystemCommand(&.{ "wasmtime", "compile" });
+            validate.addFileArg(joined);
+            _ = validate.addPrefixedOutputFileArg("-o", "indexes.cwasm");
+            validate.setName(b.fmt("validate the object joined by {t} with {s}", .{ merge_linker, option }));
+            run_step.dependOn(&validate.step);
+            for (std.enums.values(Linker)) |linker| {
+                const command = link(b, optimize, linker, b.fmt("indexes joined by {t} with {s}", .{ merge_linker, option }));
+                command.addFileArg(joined);
+                expectOutput(b, run_step, command, "22\n");
+            }
+        }
+
         const merge = zig(b, "build-obj", optimize, merge_linker);
         merge.addFileArg(compile(b, optimize, "main.c"));
         merge.addFileArg(compile(b, optimize, "constructor.c"));

@@ -134,6 +134,14 @@ const FunctionSymbolIndex = enum(u32) {
         ));
         return fromOutputFunctionIndex(.fromSymbolName(wasm, name));
     }
+
+    fn outputFunction(i: FunctionSymbolIndex, wasm: *const Wasm) Wasm.OutputFunctionIndex {
+        const f = &wasm.flush_buffer;
+        const first_export = f.function_imports.entries.len + f.intrinsic_function_imports.entries.len +
+            wasm.functions.entries.len;
+        if (@backingInt(i) < first_export) return @fromBackingInt(@backingInt(i));
+        return .fromFunctionIndex(wasm, f.function_export_symbols.values()[@backingInt(i) - first_export].function_index);
+    }
 };
 
 /// Index into SYMTAB_DATA.
@@ -172,6 +180,17 @@ pub const DataSymbolIndex = enum(u32) {
         ));
         const resolution = wasm.dataResolutionByName(name) orelse return null;
         return fromOutputDataIndex(Wasm.OutputDataIndex.fromResolution(wasm, resolution) orelse return null);
+    }
+
+    /// Returns null if the symbol is undefined.
+    fn address(i: DataSymbolIndex, wasm: *const Wasm) ?u64 {
+        const f = &wasm.flush_buffer;
+        const datas = wasm.datas.keys();
+        const defined = std.math.sub(u32, @backingInt(i), @intCast(f.data_imports.entries.len)) catch return null;
+        return dataAddress(wasm, if (defined < datas.len)
+            datas[defined]
+        else
+            f.data_exports.values()[defined - datas.len].resolution);
     }
 };
 
@@ -246,11 +265,26 @@ const Relocation = struct {
         function: FunctionSymbolIndex,
         function_symbol: String,
         global: Wasm.GlobalIndex,
-        got_data: Wasm.OutputDataIndex,
-        got_function: Wasm.OutputFunctionIndex,
+        got_data: struct { symbol: DataSymbolIndex, import: Wasm.GlobalIndex },
+        got_function: struct { symbol: FunctionSymbolIndex, import: Wasm.GlobalIndex },
         tag: Wasm.TagIndex,
         table: Wasm.TableIndex,
     };
+
+    fn outputFunction(r: Relocation, wasm: *const Wasm) Wasm.OutputFunctionIndex {
+        const symbol: FunctionSymbolIndex = switch (r.pointee) {
+            .function => |symbol| symbol,
+            .function_symbol => |name| .fromSymbolName(wasm, name),
+            else => unreachable,
+        };
+        return symbol.outputFunction(wasm);
+    }
+
+    /// Returns null if the function is weak and undefined.
+    fn tableIndex(r: Relocation, wasm: *const Wasm) ?IndirectFunctionTableIndex {
+        const i = wasm.flush_buffer.indirect_function_table.getIndex(r.outputFunction(wasm)) orelse return null;
+        return @fromBackingInt(@intCast(i));
+    }
 };
 
 const DataSegmentGroup = struct {
@@ -762,6 +796,13 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     }
 
     if (wasm.pic != .none) try f.resolveDynamicSymbols(wasm);
+    if (is_obj) {
+        for (wasm.got_globals.keys()) |got| try f.got_imports.put(gpa, got, {});
+        if (comp.zcu != null and comp.root_mod.pic) for (wasm.zcu_externs.keys(), wasm.zcu_externs.values()) |nav_index, use| {
+            const got = wasm.externGot(nav_index).?;
+            if (got == .data_import or use.needs_address) try f.got_imports.put(gpa, got, {});
+        };
+    }
 
     if (!is_obj) {
         // `markInputs` made a global for the address of each of these variables.
@@ -1093,7 +1134,6 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         const name = wasm.preloaded_strings.__indirect_function_table;
         if (is_obj or wasm.import_table) {
             const gop = try wasm.object_table_imports.getOrPut(gpa, name);
-            const limits_min: u32 = if (is_obj) 1 else table_size;
             if (!gop.found_existing) {
                 gop.value_ptr.* = .{
                     .flags = .{
@@ -1104,11 +1144,11 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                     .name = name,
                     .source_location = .zig_object_nofile,
                     .resolution = .unresolved,
-                    .limits_min = limits_min,
+                    .limits_min = table_size,
                     .limits_max = 0,
                 };
-            } else if (!is_obj) {
-                gop.value_ptr.limits_min = limits_min;
+            } else {
+                gop.value_ptr.limits_min = table_size;
                 gop.value_ptr.limits_max = 0;
                 gop.value_ptr.flags.limits_has_max = false;
             }
@@ -1621,7 +1661,9 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             const module_name: []const u8, const name = switch (got) {
                 .data_import => |name| .{ "GOT.mem", name.slice(wasm) },
                 .function_import => |name| .{ "GOT.func", name.slice(wasm) },
-                else => unreachable,
+                .data => |i| .{ "GOT.mem", i.ptr(wasm).name.slice(wasm) },
+                .function => |i| .{ "GOT.func", i.ptr(wasm).name.slice(wasm).? },
+                .data_export => unreachable,
             };
             try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(module_name.len)));
             try binary_bytes.appendSlice(gpa, module_name);
@@ -1913,7 +1955,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     }
 
     // element section
-    if (!is_obj and f.indirect_function_table.entries.len > 0) {
+    if (f.indirect_function_table.entries.len > 0) {
         const header_offset = try reserveVecSectionHeader(gpa, binary_bytes);
 
         // indirect function table elements
@@ -2129,6 +2171,8 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             if (short_numbers and !optimize) shortenFunction(binary_bytes, code_start + max_size_encoding);
         }
 
+        if (is_obj) writeRelocValues(wasm, binary_bytes.items[section_offset..], 0, f.code_relocs.items);
+
         replaceVecSectionHeader(binary_bytes, header_offset, .code, @intCast(functions_len));
         code_section_index = section_index;
         section_index += 1;
@@ -2231,6 +2275,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
 
             const code_start = binary_bytes.items.len;
             const output_offset: u32 = @intCast(binary_bytes.items.len - section_offset);
+            const first_reloc = f.data_relocs.items.len;
             append: {
                 const code = switch (segment_id.unpack(wasm)) {
                     .__zig_error_names => {
@@ -2308,6 +2353,12 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 };
                 try binary_bytes.appendSlice(gpa, code.slice(wasm));
             }
+            if (is_obj) writeRelocValues(
+                wasm,
+                binary_bytes.items[section_offset..],
+                segment_vaddr -% output_offset,
+                f.data_relocs.items[first_reloc..],
+            );
             segment_offset += binary_bytes.items.len - code_start;
         }
         try binary_bytes.appendNTimes(gpa, 0, @intCast(group_end_addr - group_start_addr - segment_offset));
@@ -2503,7 +2554,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                         if (flags.explicit_name) try appendName(gpa, binary_bytes, name.slice(wasm));
                         symbol_count += 1;
                     }
-                    for (wasm.globals.keys(), f.global_imports.entries.len..) |resolution, global_index| {
+                    for (wasm.globals.keys(), f.globalImportsLen()..) |resolution, global_index| {
                         var buf: [32]u8 = undefined;
                         const name = resolution.name(wasm, &buf).?;
                         try binary_bytes.append(gpa, @backingInt(Object.Symbol.Tag.global));
@@ -2604,7 +2655,26 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
 
             // WASM_COMDAT_INFO
             {
-                // TODO
+                var groups = try collectComdats(wasm);
+                defer {
+                    for (groups.values()) |*symbols| symbols.deinit(gpa);
+                    groups.deinit(gpa);
+                }
+                if (groups.entries.len != 0) {
+                    const sub_offset = try reserveCustomSectionHeader(gpa, binary_bytes);
+                    defer replaceHeader(binary_bytes, sub_offset, @backingInt(Object.SubsectionType.comdat_info));
+
+                    try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(groups.entries.len)));
+                    for (groups.keys(), groups.values()) |name, symbols| {
+                        try appendName(gpa, binary_bytes, name.slice(wasm));
+                        try appendLeb128(gpa, binary_bytes, @as(u32, 0)); // flags
+                        try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(symbols.items.len)));
+                        for (symbols.items) |symbol| {
+                            try binary_bytes.append(gpa, @backingInt(symbol.kind));
+                            try appendLeb128(gpa, binary_bytes, symbol.index);
+                        }
+                    }
+                }
             }
         }
 
@@ -3588,9 +3658,9 @@ fn emitRelocSection(
             },
             .global_index_leb, .global_index_i32 => {
                 const symbol_index: u32 = switch (r.pointee) {
-                    .global => |global| symbol_table_offsets.global + @backingInt(global),
-                    .got_data => |data| symbol_table_offsets.data + @backingInt(data),
-                    .got_function => |function| symbol_table_offsets.function + @backingInt(function),
+                    .global => |global| globalSymbolTableIndex(wasm, symbol_table_offsets, global),
+                    .got_data => |got| symbol_table_offsets.data + @backingInt(got.symbol),
+                    .got_function => |got| symbol_table_offsets.function + @backingInt(got.symbol),
                     else => unreachable,
                 };
                 try appendLeb128(gpa, binary_bytes, symbol_index);
@@ -3625,6 +3695,127 @@ fn emitRelocSection(
             else => {},
         }
     }
+}
+
+/// The indexes of a relocatable output for each COMDAT group. A group has no custom sections, because
+/// the output has the sections of all objects as one.
+fn collectComdats(wasm: *const Wasm) Allocator.Error!std.array_hash_map.Auto(String, ArrayList(Wasm.Comdat.Symbol)) {
+    const gpa = wasm.base.comp.gpa;
+    var groups: std.array_hash_map.Auto(String, ArrayList(Wasm.Comdat.Symbol)) = .empty;
+    errdefer {
+        for (groups.values()) |*symbols| symbols.deinit(gpa);
+        groups.deinit(gpa);
+    }
+    const all_symbols = wasm.object_comdat_symbols.slice();
+    for (wasm.linked_objects.items) |object_index| {
+        const object = object_index.ptr(wasm);
+        if (!object.is_included) continue;
+        for (wasm.object_comdats.items[object.comdats.off..][0..object.comdats.len]) |comdat| {
+            if (!wasm.ownsComdat(object_index, comdat.name)) continue;
+            const symbols = all_symbols.subslice(comdat.symbols.off, comdat.symbols.len);
+            for (symbols.items(.kind), symbols.items(.index)) |kind, index| {
+                const output_index: u32 = switch (kind) {
+                    .function => @backingInt(Wasm.OutputFunctionIndex.fromResolution(
+                        wasm,
+                        .fromObjectFunction(wasm, @fromBackingInt(@intCast(index))),
+                    ) orelse continue),
+                    .data => @intCast(wasm.flush_buffer.data_segments.getIndex(
+                        .fromObjectDataSegment(wasm, @fromBackingInt(@intCast(index))),
+                    ) orelse continue),
+                    else => continue,
+                };
+                const gop = try groups.getOrPut(gpa, comdat.name);
+                if (!gop.found_existing) gop.value_ptr.* = .empty;
+                try gop.value_ptr.append(gpa, .{ .kind = kind, .index = output_index });
+            }
+        }
+    }
+    return groups;
+}
+
+/// Writes the values of relocations into the code or the data of a relocatable output. The next linker
+/// ignores them, but without them, the output is not a valid module, and other tools show wrong values.
+fn writeRelocValues(
+    wasm: *const Wasm,
+    section: []u8,
+    /// Add an offset in the section to get an address. Only for data.
+    section_addr: u64,
+    relocs: []const Relocation,
+) void {
+    for (relocs) |r| {
+        const code = section[r.offset..];
+        switch (r.tag) {
+            .type_index_leb => reloc_leb_type(code, r.pointee.type_index),
+            .function_index_leb => reloc_leb_function(code, r.outputFunction(wasm)),
+            .function_index_i32 => reloc_u32_function(code, r.outputFunction(wasm)),
+            .tag_index_leb => reloc_leb_tag(code, r.pointee.tag),
+            .table_number_leb => reloc_leb_table(code, r.pointee.table),
+            .global_index_leb, .global_index_i32 => {
+                const global = switch (r.pointee) {
+                    .global => |global| global,
+                    inline .got_data, .got_function => |got| got.import,
+                    else => unreachable,
+                };
+                if (r.tag == .global_index_leb) reloc_leb_global(code, global) else reloc_u32_global(code, global);
+            },
+            .table_index_sleb,
+            .table_index_i32,
+            .table_index_sleb64,
+            .table_index_i64,
+            .table_index_rel_sleb,
+            .table_index_rel_sleb64,
+            => {
+                const index = r.tableIndex(wasm);
+                const value: RelocAddr = .{ .addr = if (index) |i| switch (r.tag) {
+                    .table_index_rel_sleb, .table_index_rel_sleb64 => @backingInt(i), // like LLVM
+                    else => i.toAbi(wasm),
+                } else 0 };
+                switch (r.tag) {
+                    .table_index_sleb, .table_index_rel_sleb => reloc_sleb_addr(code, value),
+                    .table_index_sleb64, .table_index_rel_sleb64 => reloc_sleb64_addr(code, value),
+                    .table_index_i32 => reloc_u32_addr(code, value),
+                    .table_index_i64 => reloc_u64_addr(code, value),
+                    else => unreachable,
+                }
+            },
+            .memory_addr_leb,
+            .memory_addr_sleb,
+            .memory_addr_i32,
+            .memory_addr_rel_sleb,
+            .memory_addr_leb64,
+            .memory_addr_sleb64,
+            .memory_addr_i64,
+            .memory_addr_rel_sleb64,
+            .memory_addr_tls_sleb,
+            .memory_addr_locrel_i32,
+            .memory_addr_tls_sleb64,
+            => {
+                const symbol_addr = r.pointee.data.address(wasm);
+                const is_defined = symbol_addr != null;
+                const addr: RelocAddr = if (symbol_addr) |addr| .fromAddr(addr, r.addend) else .{ .addr = 0 };
+                switch (r.tag) {
+                    .memory_addr_leb => reloc_leb_addr(code, addr),
+                    .memory_addr_leb64 => reloc_leb64_addr(code, addr),
+                    .memory_addr_i32 => reloc_u32_addr(code, addr),
+                    .memory_addr_i64 => reloc_u64_addr(code, addr),
+                    .memory_addr_locrel_i32 => reloc_u32_addr(code, if (is_defined) addr.relativeTo(section_addr +% r.offset) else addr),
+                    .memory_addr_sleb, .memory_addr_rel_sleb, .memory_addr_tls_sleb => reloc_sleb_addr(code, addr),
+                    .memory_addr_sleb64, .memory_addr_rel_sleb64, .memory_addr_tls_sleb64 => reloc_sleb64_addr(code, addr),
+                    else => unreachable,
+                }
+            },
+            // Only custom sections have these. See `CustomSections`.
+            .function_offset_i32, .function_offset_i64, .section_offset_i32 => unreachable,
+        }
+    }
+}
+
+/// The imports of `GOT.mem` and `GOT.func` have no symbols.
+pub fn globalSymbolTableIndex(wasm: *const Wasm, offsets: SymbolTableOffsets, global: Wasm.GlobalIndex) u32 {
+    const f = &wasm.flush_buffer;
+    const index = @backingInt(global);
+    if (index < f.global_imports.entries.len) return offsets.global + index;
+    return offsets.global + index - @as(u32, @intCast(f.got_imports.entries.len));
 }
 
 /// Returns null if the output has no such symbol.
@@ -3898,7 +4089,10 @@ fn processZcuRelocs(
     ) |tag, pointee, offset, addend| {
         const output_pointee: Relocation.Pointee = switch (pointee) {
             .function_nav => |nav_index| if (tag == .global_index_leb)
-                .{ .got_function = .fromIpNav(wasm, nav_index) }
+                .{ .got_function = .{
+                    .symbol = .fromIpNav(wasm, nav_index),
+                    .import = gotGlobalIndex(wasm, wasm.externGot(nav_index).?),
+                } }
             else if (tag == .function_index_leb)
                 .{ .function = .fromOutputFunctionIndex(wasm.flush_buffer.callTarget(wasm, nav_index)) }
             else
@@ -3907,7 +4101,10 @@ fn processZcuRelocs(
             .tag_function => |ip_index| .{ .function = .fromTagIndexType(wasm, ip_index) },
             .data_uav => |ip_index| .{ .data = .fromUav(wasm, ip_index) },
             .data_nav => |nav_index| if (tag == .global_index_leb)
-                .{ .got_data = .fromNav(wasm, nav_index) }
+                .{ .got_data = .{
+                    .symbol = .fromNav(wasm, nav_index),
+                    .import = gotGlobalIndex(wasm, wasm.externGot(nav_index).?),
+                } }
             else
                 .{ .data = .fromNav(wasm, nav_index) },
             .data_resolution => |resolution| .{ .data = .fromResolution(wasm, resolution) },
@@ -4077,13 +4274,14 @@ fn processRelocs(
                     else
                         .global_index_leb,
                     .offset = rebased_offset,
-                    .pointee = if (is_obj) .{
-                        .got_data = switch (got) {
+                    .pointee = if (is_obj) .{ .got_data = .{
+                        .symbol = switch (got) {
                             .data => |data| .fromObjectData(wasm, data),
                             .data_import => |name| .fromSymbolName(wasm, name),
                             else => unreachable,
                         },
-                    } else .{
+                        .import = gotGlobalIndex(wasm, got),
+                    } } else .{
                         .global = Wasm.GlobalIndex.fromResolution(wasm, Wasm.GlobalImport.Resolution.pack(wasm, .{
                             .got_global = @fromBackingInt(@intCast(wasm.got_globals.getIndex(got).?)),
                         })).?,
@@ -4110,13 +4308,14 @@ fn processRelocs(
                     else
                         .global_index_leb,
                     .offset = rebased_offset,
-                    .pointee = if (is_obj) .{
-                        .got_function = switch (got) {
+                    .pointee = if (is_obj) .{ .got_function = .{
+                        .symbol = switch (got) {
                             .function => |function| .fromObjectFunction(wasm, function),
                             .function_import => |name| .fromSymbolName(wasm, name),
                             else => unreachable,
                         },
-                    } else .{
+                        .import = gotGlobalIndex(wasm, got),
+                    } } else .{
                         .global = Wasm.GlobalIndex.fromResolution(wasm, Wasm.GlobalImport.Resolution.pack(wasm, .{
                             .got_global = @fromBackingInt(@intCast(wasm.got_globals.getIndex(got).?)),
                         })).?,

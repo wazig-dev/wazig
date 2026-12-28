@@ -6273,15 +6273,17 @@ pub fn isDynamicSymbol(wasm: *const Wasm, got: GotGlobal) bool {
 /// The import that holds the address of an extern of Zig code, if there is one.
 pub fn navGotImport(wasm: *const Wasm, nav_index: InternPool.Nav.Index) ?GotGlobal {
     if (wasm.pic == .none) return null;
+    const got = wasm.externGot(nav_index) orelse return null;
+    return if (wasm.flush_buffer.got_imports.contains(got)) got else null;
+}
+
+/// Returns null if the nav is not an extern.
+pub fn externGot(wasm: *const Wasm, nav_index: InternPool.Nav.Index) ?GotGlobal {
     const ip = &wasm.base.comp.zcu.?.intern_pool;
     const nav = ip.getNav(nav_index);
     const ext = nav.getExtern(ip) orelse return null;
     const name = wasm.imports.get(ext.owner_nav) orelse return null;
-    const got: GotGlobal = if (ip.isFunctionType(nav.resolved.?.type))
-        .{ .function_import = name }
-    else
-        .{ .data_import = name };
-    return if (wasm.flush_buffer.got_imports.contains(got)) got else null;
+    return if (ip.isFunctionType(nav.resolved.?.type)) .{ .function_import = name } else .{ .data_import = name };
 }
 
 /// If so, the program runs constructors and destructors by itself. Otherwise the linker does it.
@@ -6841,10 +6843,10 @@ fn markDataPointer(wasm: *Wasm, got: GotGlobal) Allocator.Error!void {
 }
 
 fn markGotGlobal(wasm: *Wasm, got: GotGlobal) link.Error!void {
-    if (wasm.base.isRelocatable()) return;
     const gpa = wasm.base.comp.gpa;
     const gop = try wasm.got_globals.getOrPut(gpa, got);
-    if (gop.found_existing or wasm.isDynamicSymbol(got)) return;
+    // An object imports all of them.
+    if (gop.found_existing or wasm.base.isRelocatable() or wasm.isDynamicSymbol(got)) return;
     try wasm.globals.put(gpa, .pack(wasm, .{
         .got_global = @fromBackingInt(@intCast(gop.index)),
     }), {});
