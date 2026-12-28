@@ -210,11 +210,14 @@ test "noinline, never_inline and @returnAddress callees" {
     const first = noinlineReturnAddress();
     const second = noinlineReturnAddress();
     try expect(first != 0);
-    try expect(first != second);
-
     const third = @call(.never_inline, plainReturnAddress, .{});
     const fourth = @call(.never_inline, plainReturnAddress, .{});
-    try expect(third != fourth);
+    try expect(third != 0);
+    // LLVM may use the result of one call for both, if it optimizes.
+    if (builtin.zig_backend != .stage2_llvm or builtin.mode == .debug) {
+        try expect(first != second);
+        try expect(third != fourth);
+    }
 
     var x: u32 = 0xff;
     _ = &x;

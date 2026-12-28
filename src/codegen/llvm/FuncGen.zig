@@ -175,6 +175,46 @@ fn resolveValue(self: *FuncGen, val: Value) Allocator.Error!Builder.Constant {
     }
 }
 
+/// Converts a by-value argument or result from `Object.lowerAbiType`.
+fn fromAbiValue(fg: *FuncGen, val: Builder.Value, ty: Type) Allocator.Error!Builder.Value {
+    if (!isSingleElementVector(ty, fg.object.zcu) or !val.typeOfWip(&fg.wip).isVector(&fg.object.builder)) return val;
+    return fg.wip.extractElement(val, .@"0", "");
+}
+
+/// Converts a by-value argument or result to `Object.lowerAbiType`.
+fn toAbiValue(
+    fg: *FuncGen,
+    val: Builder.Value,
+    ty: Type,
+    cc: std.lang.CallingConvention,
+) Allocator.Error!Builder.Value {
+    const o = fg.object;
+    const abi_ty = try o.lowerAbiType(ty, cc);
+    if (val.typeOfWip(&fg.wip) == abi_ty) return val;
+    return fg.wip.insertElement(try o.builder.poisonValue(abi_ty), val, .@"0", "");
+}
+
+/// Returns an element of a by-value vector.
+fn extractVectorElem(
+    fg: *FuncGen,
+    vec_ty: Type,
+    vec: Builder.Value,
+    index: Builder.Value,
+    name: []const u8,
+) Allocator.Error!Builder.Value {
+    if (isSingleElementVector(vec_ty, fg.object.zcu)) return vec;
+    return fg.wip.extractElement(vec, index, name);
+}
+
+/// Returns a by-value vector as an LLVM vector, also if it has one element, for `shufflevector`.
+fn resolveVector(fg: *FuncGen, inst: Air.Inst.Ref) Allocator.Error!Builder.Value {
+    const o = fg.object;
+    const val = try fg.resolveInst(inst);
+    if (!isSingleElementVector(fg.typeOf(inst), o.zcu)) return val;
+    const vector_ty = try o.builder.vectorType(.normal, 1, val.typeOfWip(&fg.wip));
+    return fg.wip.insertElement(try o.builder.poisonValue(vector_ty), val, .@"0", "");
+}
+
 /// Populates `fg.ret_ptr`, `fg.err_ret_trace`, and `fg.args` based on the parameters of the
 /// function type, then generates the entire function body.
 ///
@@ -222,7 +262,7 @@ pub fn genMainBody(fg: *FuncGen) TodoError!void {
                     _ = try fg.wip.store(.normal, param, arg_ptr, alignment);
                     args.appendAssumeCapacity(arg_ptr);
                 } else {
-                    args.appendAssumeCapacity(param);
+                    args.appendAssumeCapacity(try fg.fromAbiValue(param, param_ty));
                 }
             },
             .byref, .byref_mut => {
@@ -827,7 +867,7 @@ fn buildCall(
                     const loaded = try fg.wip.load(.normal, llvm_arg_ty, arg_val, alignment, "");
                     try llvm_args.append(fg.gpa, loaded);
                 } else {
-                    try llvm_args.append(fg.gpa, arg_val);
+                    try llvm_args.append(fg.gpa, try fg.toAbiValue(arg_val, arg_ty, fn_info.cc));
                 }
             },
             .byref => {
@@ -837,6 +877,10 @@ fn buildCall(
                     const arg_ptr = try fg.buildZigAlloca(arg_ty, .none);
                     try fg.store(arg_ptr, .none, arg_val, arg_ty, .normal);
                     try llvm_args.append(fg.gpa, arg_ptr);
+                }
+                // The attributes below are only for parameters, not for variadic arguments.
+                if (it.zig_index > fn_info.param_types.len) {
+                    try o.addByRefParamAttrs(&attributes, @intCast(llvm_args.items.len - 1), it.byval_attr, arg_ty);
                 }
             },
             .byref_mut => {
@@ -1003,7 +1047,8 @@ fn buildCall(
     // We exit this `switch` if we have a pointer to the return value.
     const ret_val_ptr: Builder.Value = switch (ret_strat) {
         .void => return .none,
-        .by_val => return call,
+        // Only `ret` can follow a `musttail` call, and it needs the value of the C ABI anyway.
+        .by_val => return if (opts.modifier == .always_tail) call else fg.fromAbiValue(call, return_type),
 
         .sret => sret_alloc.?,
         .mem_cast => |llvm_ret_ty| ret_val_ptr: {
@@ -1085,7 +1130,7 @@ fn airRet(self: *FuncGen, inst: Air.Inst.Index, safety: bool) Allocator.Error!vo
             },
             .by_val => {
                 const loaded = try self.load(rp, .none, ret_ty, .normal);
-                _ = try self.wip.ret(loaded);
+                _ = try self.wip.ret(try self.toAbiValue(loaded, ret_ty, fn_info.cc));
             },
             .mem_cast => |llvm_abi_ret_ty| {
                 const loaded = try self.wip.load(.normal, llvm_abi_ret_ty, rp, ret_ty_align.toLlvm(), "");
@@ -1105,7 +1150,7 @@ fn airRet(self: *FuncGen, inst: Air.Inst.Index, safety: bool) Allocator.Error!vo
         .by_val => {
             assert(!isByRef(ret_ty, zcu));
             const operand = try self.resolveInst(un_op);
-            _ = try self.wip.ret(operand);
+            _ = try self.wip.ret(try self.toAbiValue(operand, ret_ty, fn_info.cc));
         },
         .mem_cast => |llvm_ret_ty| {
             const operand = try self.resolveInst(un_op);
@@ -1138,7 +1183,7 @@ fn airRetLoad(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!void {
         .by_val => {
             assert(self.ret_ptr == .none);
             const loaded = try self.load(ptr, .none, ret_ty, .normal);
-            _ = try self.wip.ret(loaded);
+            _ = try self.wip.ret(try self.toAbiValue(loaded, ret_ty, fn_info.cc));
         },
         .mem_cast => |llvm_abi_ret_ty| {
             assert(self.ret_ptr == .none);
@@ -1179,7 +1224,53 @@ fn airCVaArg(self: *FuncGen, inst: Air.Inst.Index) TodoError!Builder.Value {
         return result_ptr;
     }
 
+    if (isSingleElementVector(arg_ty, zcu)) return self.airCVaArgSingleElementVector(list, arg_ty);
+
     const llvm_arg_ty = try o.lowerType(arg_ty, .as_value);
+    return self.wip.vaArg(list, llvm_arg_ty, "");
+}
+
+/// LLVM can only read `<1 x T>` with `va_arg` on a few targets, so this reads another type that is
+/// passed in the same way.
+fn airCVaArgSingleElementVector(
+    self: *FuncGen,
+    list: Builder.Value,
+    arg_ty: Type,
+) TodoError!Builder.Value {
+    const o = self.object;
+    const zcu = o.zcu;
+    const target = zcu.getTarget();
+    const arg_size = arg_ty.abiSize(zcu);
+    const llvm_arg_ty = try o.lowerType(arg_ty, .as_value);
+
+    if (target.cpu.arch == .x86_64) switch (x86_64_abi.classifySystemV(arg_ty, zcu, target, .arg)[0]) {
+        // This is also the class of a vector with an integer.
+        .sse, .float => {
+            if (arg_size > 16) return self.todo("@cVaArg with the type '{f}'", .{arg_ty.fmt(zcu)});
+            const reg_ty: Builder.Type = if (arg_size > 8) .fp128 else .double;
+            const reg_ptr = try self.buildAlloca(reg_ty, .fromByteUnits(16));
+            const reg_val = try self.wip.vaArg(list, reg_ty, "");
+            _ = try self.wip.store(.normal, reg_val, reg_ptr, .fromByteUnits(16));
+            return self.load(reg_ptr, .@"16", arg_ty, .normal);
+        },
+        .memory => {
+            if (arg_size > 8) return self.todo("@cVaArg with the type '{f}'", .{arg_ty.fmt(zcu)});
+            // `overflow_arg_area` is after two 32-bit offsets.
+            const area_ptr = try self.ptraddConst(list, 8);
+            const area_align = Type.ptrAbiAlignment(target).toLlvm();
+            const arg_ptr = try self.wip.load(.normal, .ptr, area_ptr, area_align, "");
+            _ = try self.wip.store(.normal, try self.ptraddConst(arg_ptr, 8), area_ptr, area_align);
+            return self.load(arg_ptr, .@"8", arg_ty, .normal);
+        },
+        else => {},
+    };
+
+    if (arg_ty.childType(zcu).isRuntimeFloat() and arg_size <= 4) {
+        // For `float`, `va_arg` only skips 4 bytes, but the vector takes the slot of an integer.
+        const int_ty = try o.builder.intType(@intCast(arg_size * 8));
+        return self.wip.cast(.bitcast, try self.wip.vaArg(list, int_ty, ""), llvm_arg_ty, "");
+    }
+
     return self.wip.vaArg(list, llvm_arg_ty, "");
 }
 
@@ -2451,6 +2542,8 @@ fn airArrayToVector(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.
     // so the operand is already the result.
     if (isByRef(vector_ty, zcu)) return operand;
 
+    if (isSingleElementVector(vector_ty, zcu)) return fg.load(operand, .none, elem_ty, .normal);
+
     // LLVM lays `<n x T>` out as `n` consecutive `T`s, just like `[n]T`, so long as `T` is
     // accessed as the same type it is used as; then this is one load.
     if ((try o.lowerType(elem_ty, .memory_access)) == (try o.lowerType(elem_ty, .as_value)) and
@@ -2496,7 +2589,7 @@ fn airFloatFromInt(fg: *FuncGen, inst: Air.Inst.Index) TodoError!Builder.Value {
     const rt_int_ty = compilerRtPromoteInt(operand_scalar_info) orelse {
         return fg.todo("float_from_int on {d} bit integer", .{operand_scalar_info.bits});
     };
-    const vector_len = if (operand_ty.isVector(zcu)) operand_ty.vectorLen(zcu) else null;
+    const vector_len = elementCount(operand_ty, zcu);
     const rt_llvm_int_ty = try o.lowerType(rt_int_ty, .as_value);
     const extended = try fg.wip.conv(
         .fromStdLang(operand_scalar_info.signedness),
@@ -2564,7 +2657,7 @@ fn airIntFromFloat(
         .cc = target.cCallingConvention().?,
         .param_types = &.{operand_scalar_ty.toIntern()},
         .return_type = rt_int_ty.toIntern(),
-    }, &.{operand}, if (operand_ty.isVector(zcu)) operand_ty.vectorLen(zcu) else null);
+    }, &.{operand}, elementCount(operand_ty, zcu));
     return fg.wip.cast(.trunc, result, try o.lowerType(dest_ty, .as_value), "");
 }
 
@@ -2652,7 +2745,7 @@ fn airArrayElemVal(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder
     }
 
     // This branch can be reached for vectors, which are always by-value.
-    return self.wip.extractElement(array_llvm_val, rhs, "");
+    return self.extractVectorElem(array_ty, array_llvm_val, rhs, "");
 }
 
 fn airLegalizeVecElemVal(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Value {
@@ -2670,7 +2763,7 @@ fn airLegalizeVecElemVal(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Bui
         const elem_ptr = try fg.ptraddScaled(vec, index, elem_ty.abiSize(zcu));
         return fg.load(elem_ptr, elem_ty.abiAlignment(zcu), elem_ty, .normal);
     } else {
-        return fg.wip.extractElement(vec, index, "");
+        return fg.extractVectorElem(vec_ty, vec, index, "");
     }
 }
 fn airLegalizeVecStoreElem(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Value {
@@ -2692,12 +2785,10 @@ fn airLegalizeVecStoreElem(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!B
         const elem_ty = vec_ty.childType(zcu);
         const elem_ptr = try fg.ptraddScaled(vec_ptr, index, elem_ty.abiSize(zcu));
         try fg.store(elem_ptr, ptr_align.min(elem_ty.abiAlignment(zcu)), elem, elem_ty, .normal);
+    } else if (isSingleElementVector(vec_ty, zcu)) {
+        try fg.store(vec_ptr, ptr_align, elem, vec_ty, .normal);
     } else {
-        const old_vec: Builder.Value = if (vec_ty.vectorLen(zcu) == 1) old_vec: {
-            // Workaround for https://github.com/llvm/llvm-project/issues/235439
-            const o = fg.object;
-            break :old_vec try o.builder.poisonValue(try o.lowerType(vec_ty, .as_value));
-        } else try fg.load(vec_ptr, ptr_align, vec_ty, .normal);
+        const old_vec = try fg.load(vec_ptr, ptr_align, vec_ty, .normal);
         const new_vec = try fg.wip.insertElement(old_vec, elem, index, "");
         try fg.store(vec_ptr, ptr_align, new_vec, vec_ty, .normal);
     }
@@ -3810,17 +3901,14 @@ fn airSafeArithmetic(
 
     const overflow_bits = try fg.wip.extractValue(results, &.{1}, "");
     const overflow_bits_ty = overflow_bits.typeOfWip(&fg.wip);
-    const overflow_bit = switch (inst_ty.zigTypeTag(zcu)) {
-        .vector => try fg.wip.callIntrinsic(
-            .normal,
-            .none,
-            .@"vector.reduce.or",
-            &.{overflow_bits_ty},
-            &.{overflow_bits},
-            "",
-        ),
-        else => overflow_bits,
-    };
+    const overflow_bit = if (elementCount(inst_ty, zcu) != null) try fg.wip.callIntrinsic(
+        .normal,
+        .none,
+        .@"vector.reduce.or",
+        &.{overflow_bits_ty},
+        &.{overflow_bits},
+        "",
+    ) else overflow_bits;
 
     const fail_block = try fg.wip.block(1, "OverflowFail");
     const ok_block = try fg.wip.block(1, "OverflowOk");
@@ -4388,7 +4476,7 @@ fn buildFloatCmp(
         .cc = target.cCallingConvention().?,
         .param_types = &.{ scalar_ty.toIntern(), scalar_ty.toIntern() },
         .return_type = .i32_type,
-    }, &params, if (ty.isVector(zcu)) ty.vectorLen(zcu) else null);
+    }, &params, elementCount(ty, zcu));
     return fg.wip.icmp(switch (pred) {
         .eq => .eq,
         .neq => .ne,
@@ -4621,10 +4709,7 @@ fn buildFloatOp(
             return result_ptr;
         } else {
             const int_ty = try o.builder.intType(@intCast(float_bits));
-            const cast_ty = switch (ty.zigTypeTag(zcu)) {
-                .vector => try o.builder.vectorType(.normal, ty.vectorLen(zcu), int_ty),
-                else => int_ty,
-            };
+            const cast_ty = if (elementCount(ty, zcu)) |len| try o.builder.vectorType(.normal, len, int_ty) else int_ty;
             const sign_bit = @as(u128, 1) << @intCast(float_bits - 1);
             const bitwise_rhs = try o.builder.splatValue(cast_ty, try o.builder.intConst(int_ty, switch (op) {
                 else => unreachable,
@@ -4668,7 +4753,7 @@ fn buildFloatOp(
         .cc = target.cCallingConvention().?,
         .param_types = &@as([params_len]InternPool.Index, @splat(scalar_ty.toIntern())),
         .return_type = scalar_ty.toIntern(),
-    }, &params, if (ty.isVector(zcu)) ty.vectorLen(zcu) else null);
+    }, &params, elementCount(ty, zcu));
 }
 
 /// Creates a floating point cast operation by lowering to the specified softfloat routine.
@@ -4684,7 +4769,7 @@ fn buildFloatCastCall(
         .cc = zcu.getTarget().cCallingConvention().?,
         .param_types = &.{operand_ty.scalarType(zcu).toIntern()},
         .return_type = dest_ty.scalarType(zcu).toIntern(),
-    }, &.{operand}, if (operand_ty.isVector(zcu)) operand_ty.vectorLen(zcu) else null);
+    }, &.{operand}, elementCount(operand_ty, zcu));
 }
 
 fn airMulAdd(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Value {
@@ -4975,8 +5060,8 @@ fn airIntCast(fg: *FuncGen, inst: Air.Inst.Index, safety: bool) Allocator.Error!
         const operand_llvm_ty = try o.lowerType(operand_ty, .as_value);
         const operand_scalar_llvm_ty = try o.lowerType(operand_scalar, .as_value);
 
-        const is_vector = operand_ty.zigTypeTag(zcu) == .vector;
-        assert(is_vector == (dest_ty.zigTypeTag(zcu) == .vector));
+        const is_vector = elementCount(operand_ty, zcu) != null;
+        assert(operand_ty.isVector(zcu) == dest_ty.isVector(zcu));
 
         const panic_id: Zcu.SimplePanicId = if (dest_is_enum) .invalid_enum_value else .integer_out_of_bounds;
 
@@ -5135,10 +5220,8 @@ fn airBitCast(fg: *FuncGen, inst: Air.Inst.Index, safety: bool) Allocator.Error!
             if (dest_scalar_ty.floatBits(target) == scalar_bits) return operand;
         }
 
-        const len = if (operand_ty.toIntern() != operand_scalar_ty.toIntern())
-            operand_ty.vectorLen(zcu)
-        else
-            null;
+        const len = elementCount(operand_ty, zcu);
+
         const operand_scalar_size = operand_scalar_ty.abiSize(zcu);
         var result = if (len) |l|
             try o.builder.poisonValue(try o.builder.vectorType(.normal, l, try o.intType(scalar_bits, .as_value)))
@@ -5198,10 +5281,8 @@ fn airBitCast(fg: *FuncGen, inst: Air.Inst.Index, safety: bool) Allocator.Error!
         const dest_scalar_ty = dest_ty.scalarType(zcu);
         const scalar_bits = dest_scalar_ty.floatBits(zcu.getTarget());
 
-        const len = if (dest_ty.toIntern() != dest_scalar_ty.toIntern())
-            dest_ty.vectorLen(zcu)
-        else
-            null;
+        const len = elementCount(dest_ty, zcu);
+
         const operand_scalar_int_ty = try o.intType(scalar_bits, .as_value);
         const bitcasted_operand = try fg.wip.cast(.bitcast, operand, if (len) |l|
             try o.builder.vectorType(.normal, l, operand_scalar_int_ty)
@@ -5556,6 +5637,11 @@ fn airStore(fg: *FuncGen, inst: Air.Inst.Index, safety: bool) Allocator.Error!Bu
                 .child = elem_ty.toIntern(),
             });
 
+            if (isSingleElementVector(vec_ty, zcu)) {
+                try fg.store(ptr, ptr_alignment, elem, vec_ty, access_kind);
+                return .none;
+            }
+
             const loaded_vector = try fg.load(ptr, ptr_alignment, vec_ty, access_kind);
             const index_val = try o.builder.intValue(.i32, ptr_info.flags.vector_index);
             const modified_vector = try fg.wip.insertElement(loaded_vector, elem, index_val, "");
@@ -5642,7 +5728,7 @@ fn airLoad(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Value {
             });
             const vector_val = try fg.load(ptr, ptr_align, vec_ty, access_kind);
             const index_val = try o.builder.intValue(.i32, ptr_info.flags.vector_index);
-            return fg.wip.extractElement(vector_val, index_val, "");
+            return fg.extractVectorElem(vec_ty, vector_val, index_val, "");
         }
     }
 
@@ -6329,10 +6415,7 @@ fn airByteSwap(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Val
         // If not an even byte-multiple, we need zero-extend + shift-left 1 byte
         // The truncated result at the end will be the correct bswap
         const scalar_ty = try o.builder.intType(@intCast(bits + 8));
-        if (operand_ty.zigTypeTag(zcu) == .vector) {
-            const vec_len = operand_ty.vectorLen(zcu);
-            llvm_operand_ty = try o.builder.vectorType(.normal, vec_len, scalar_ty);
-        } else llvm_operand_ty = scalar_ty;
+        llvm_operand_ty = if (elementCount(operand_ty, zcu)) |len| try o.builder.vectorType(.normal, len, scalar_ty) else scalar_ty;
 
         const shift_amt =
             try o.builder.splatValue(llvm_operand_ty, try o.builder.intConst(scalar_ty, 8));
@@ -6438,6 +6521,7 @@ fn airSplat(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Value 
     switch (result_ty.zigTypeTag(zcu)) {
         .vector => {
             const scalar = try self.resolveInst(ty_op.operand);
+            if (isSingleElementVector(result_ty, zcu)) return scalar;
             return self.wip.splatVector(try o.lowerType(result_ty, .as_value), scalar, "");
         },
         .array => {
@@ -6489,10 +6573,19 @@ fn airShuffleOne(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Val
 
     const unwrapped = fg.air.unwrapShuffleOne(zcu, inst);
 
-    const operand = try fg.resolveInst(unwrapped.operand);
     const mask = unwrapped.mask;
     const operand_ty = fg.typeOf(unwrapped.operand);
-    const llvm_operand_ty = try o.lowerType(operand_ty, .as_value);
+    if (isSingleElementVector(unwrapped.result_ty, zcu)) return switch (mask[0].unwrap()) {
+        .elem => |idx| fg.extractVectorElem(
+            operand_ty,
+            try fg.resolveInst(unwrapped.operand),
+            try o.builder.intValue(.i32, idx),
+            "",
+        ),
+        .value => |val| (try o.lowerValue(val, .as_value)).toValue(),
+    };
+    const operand = try fg.resolveVector(unwrapped.operand);
+    const llvm_operand_ty = operand.typeOfWip(&fg.wip);
     const llvm_result_ty = try o.lowerType(unwrapped.result_ty, .as_value);
     const llvm_elem_ty = try o.lowerType(unwrapped.result_ty.childType(zcu), .as_value);
     const llvm_poison_elem = try o.builder.poisonConst(llvm_elem_ty);
@@ -6597,6 +6690,19 @@ fn airShuffleTwo(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Val
 
     const mask = unwrapped.mask;
     const llvm_elem_ty = try o.lowerType(unwrapped.result_ty.childType(zcu), .as_value);
+    if (isSingleElementVector(unwrapped.result_ty, zcu)) {
+        const operand, const idx = switch (mask[0].unwrap()) {
+            .a_elem => |idx| .{ unwrapped.operand_a, idx },
+            .b_elem => |idx| .{ unwrapped.operand_b, idx },
+            .undef => return o.builder.poisonValue(llvm_elem_ty),
+        };
+        return fg.extractVectorElem(
+            fg.typeOf(operand),
+            try fg.resolveInst(operand),
+            try o.builder.intValue(.i32, idx),
+            "",
+        );
+    }
     const llvm_mask_ty = try o.builder.vectorType(.normal, @intCast(mask.len), .i32);
     const llvm_poison_mask_elem = try o.builder.poisonConst(.i32);
 
@@ -6615,7 +6721,7 @@ fn airShuffleTwo(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Val
     defer gpa.free(llvm_elem_buf);
 
     const operand_a: Builder.Value = extend: {
-        const raw = try fg.resolveInst(unwrapped.operand_a);
+        const raw = try fg.resolveVector(unwrapped.operand_a);
         if (operand_a_len == operand_len) break :extend raw;
         // Extend with a `shufflevector`, with a mask `<0, 1, ..., n, poison, poison, ..., poison>`
         const mask_elems = llvm_elem_buf[0..operand_len];
@@ -6632,7 +6738,7 @@ fn airShuffleTwo(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Val
         );
     };
     const operand_b: Builder.Value = extend: {
-        const raw = try fg.resolveInst(unwrapped.operand_b);
+        const raw = try fg.resolveVector(unwrapped.operand_b);
         if (operand_b_len == operand_len) break :extend raw;
         // Extend with a `shufflevector`, with a mask `<0, 1, ..., n, poison, poison, ..., poison>`
         const mask_elems = llvm_elem_buf[0..operand_len];
@@ -6677,6 +6783,8 @@ fn airReduce(fg: *FuncGen, inst: Air.Inst.Index, fast: Builder.FastMathKind) All
     const operand = try fg.resolveInst(reduce.operand);
     const operand_ty = fg.typeOf(reduce.operand);
     const scalar_ty = fg.typeOfIndex(inst);
+
+    if (isSingleElementVector(operand_ty, zcu)) return operand;
 
     switch (reduce.operation) {
         .And, .Or, .Xor => return fg.wip.callIntrinsic(.normal, .none, switch (reduce.operation) {
@@ -6816,7 +6924,7 @@ fn airReduce(fg: *FuncGen, inst: Air.Inst.Index, fast: Builder.FastMathKind) All
         const rhs_elem = if (is_by_ref) rhs_elem: {
             const rhs_elem_ptr = try fg.ptraddConst(operand, index * scalar_ty.abiSize(zcu));
             break :rhs_elem try fg.load(rhs_elem_ptr, .none, scalar_ty, .normal);
-        } else try fg.wip.extractElement(operand, index_value, "reduce.rhs_elem");
+        } else try fg.extractVectorElem(operand_ty, operand, index_value, "reduce.rhs_elem");
         result = try fg.buildCall(.{}, llvm_fn.typeOf(&o.builder), llvm_fn.toValue(&o.builder), fn_info, fn_info.param_types, &.{ result, rhs_elem });
     }
     return result;
@@ -6842,6 +6950,8 @@ fn airAggregateInit(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.
                 try fg.store(elem_ptr, .none, llvm_elem, elem_ty, .normal);
             }
             return result_ptr;
+        } else if (isSingleElementVector(result_ty, zcu)) {
+            return fg.resolveInst(elements[0]);
         } else {
             const llvm_result_ty = try o.lowerType(result_ty, .as_value);
             var vector = try o.builder.poisonValue(llvm_result_ty);
@@ -7212,9 +7322,10 @@ fn load(
         const loaded = try fg.wip.load(access_kind, llvm_access_ty, ptr, llvm_ptr_align, "");
         // For packed structs, current Zig semantics don't really allow us to make the padding bits
         // well-defined. This should be solved once https://github.com/ziglang/zig/issues/24061 is
-        // implemented, but until then, do a normal trunc for packed types.
+        // implemented, but until then, do a normal trunc for packed types. The bits above the
+        // elements of a vector are not well-defined either.
         return fg.wip.cast(switch (load_ty.zigTypeTag(zcu)) {
-            .@"struct", .@"union" => .trunc,
+            .@"struct", .@"union", .vector => .trunc,
             else => switch (signedness) {
                 .unsigned => .@"trunc nuw",
                 .signed => .@"trunc nsw",
@@ -7227,7 +7338,8 @@ fn load(
 }
 
 /// The signedness of a by-val type that is stored as an integer with padding bits.
-fn paddedIntSignedness(ty: Type, zcu: *const Zcu) std.lang.Signedness {
+fn paddedIntSignedness(vector_or_scalar_ty: Type, zcu: *const Zcu) std.lang.Signedness {
+    const ty = vector_or_scalar_ty.scalarType(zcu);
     return switch (ty.zigTypeTag(zcu)) {
         .bool => .unsigned,
         // These are only by-val as an error. An error has padding bits with some values of `--error-limit`.
@@ -7506,6 +7618,7 @@ const ParamTypeIterator = struct {
 
     /// `airCall` uses this instead of `next` so that it can take into account variadic functions.
     fn nextCall(it: *ParamTypeIterator, arg_types: []const InternPool.Index) Allocator.Error!?Lowering {
+        it.byval_attr = null;
         if (it.zig_index >= it.param_types.len) {
             if (it.zig_index >= arg_types.len) {
                 return null;
@@ -7932,7 +8045,7 @@ const ParamTypeIterator = struct {
                 if (isByRef(ty, zcu)) break :single .multiple_llvm_types;
 
                 const reg_ty = it.types_buffer[0];
-                const llvm_ty = try o.lowerType(ty, .as_value);
+                const llvm_ty = try o.lowerAbiType(ty, it.cc);
                 break :single if (reg_ty == llvm_ty or (reg_ty == .i64 and llvm_ty.isPointer(&o.builder)))
                     .byval
                 else
@@ -8253,7 +8366,7 @@ fn fnReturnStrat_x86_64_sysv(o: *Object, ret_ty: Type) Allocator.Error!FnReturnS
     };
     if (types_len > 1) return .{ .mem_cast = try o.builder.structType(.normal, types_buffer[0..types_len]) };
     if (!isByRef(ret_ty, zcu)) {
-        const llvm_ty = try o.lowerType(ret_ty, .as_value);
+        const llvm_ty = try o.lowerAbiType(ret_ty, zcu.getTarget().cCallingConvention().?);
         if (types_buffer[0] == llvm_ty) return .by_val;
         if (types_buffer[0] == .i64 and llvm_ty.isPointer(&o.builder)) return .by_val;
         if (types_buffer[0] == .double and llvm_ty.isVector(&o.builder) and
@@ -8364,6 +8477,21 @@ fn isScalar(zcu: *Zcu, ty: Type) bool {
         .@"union" => ty.containerLayout(zcu) == .@"packed",
         else => false,
     };
+}
+
+/// Whether `ty` is a by-value vector with one element, which is lowered as that element.
+///
+/// LLVM generates wrong code for shifts, divisions and other operations on `<1 x T>`, if `T` is an
+/// integer that the CPU has no registers for. This is `<1 x i5>` for all CPUs, and `<1 x i8>` for
+/// some. So `<1 x T>` is only used where a vector is passed with the C ABI.
+pub fn isSingleElementVector(ty: Type, zcu: *const Zcu) bool {
+    return ty.isVector(zcu) and ty.vectorLen(zcu) == 1 and !isByRef(ty, zcu);
+}
+
+/// The number of elements for operations that are done for each one, or `null` if there is only one.
+fn elementCount(ty: Type, zcu: *const Zcu) ?u32 {
+    if (!ty.isVector(zcu) or ty.vectorLen(zcu) == 1) return null;
+    return ty.vectorLen(zcu);
 }
 
 /// This is the one source of truth for whether a type is passed around as an LLVM pointer,
@@ -8527,9 +8655,22 @@ fn appendConstraints(
         else => {},
     }
 
+    // LLVM ignores a register that the CPU does not have, such as `ymm1` without AVX. But the CPU can
+    // have a part of it, which the assembly clobbers too.
+    const prefix_len: usize, const llvm_prefix: []const u8 = switch (target.cpu.arch) {
+        .x86, .x86_64 => if (std.mem.startsWith(u8, zig_name, "zmm") and !target.cpu.has(.x86, .avx512f))
+            .{ 3, if (target.cpu.has(.x86, .avx)) "ymm" else "xmm" }
+        else if (std.mem.startsWith(u8, zig_name, "ymm") and !target.cpu.has(.x86, .avx))
+            .{ 3, "xmm" }
+        else
+            .{ 0, "" },
+        else => .{ 0, "" },
+    };
+
     try llvm_constraints.ensureUnusedCapacity(gpa, zig_name.len + 4);
     llvm_constraints.appendSliceAssumeCapacity("~{");
-    llvm_constraints.appendSliceAssumeCapacity(zig_name);
+    llvm_constraints.appendSliceAssumeCapacity(llvm_prefix);
+    llvm_constraints.appendSliceAssumeCapacity(zig_name[prefix_len..]);
     llvm_constraints.appendSliceAssumeCapacity("},");
     return 1;
 }

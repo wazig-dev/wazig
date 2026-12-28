@@ -60,10 +60,196 @@ fn testShifts(comptime T: type, comptime len: usize) !void {
 
 test "shift all elements by a constant" {
     inline for (.{ u8, i8, u16, i16, u32, i32, u64, i64, u24, i5 }) |T| {
-        // LLVM gives wrong results, and reports overflows that there are not.
-        if (builtin.zig_backend == .stage2_llvm and T == u24) continue; // TODO
         inline for (.{ 1, 2, 3, 4, 5, 8, 16, 32 }) |len| try testShifts(T, len);
     }
+}
+
+fn testSingleElement(comptime T: type) !void {
+    const V = @Vector(1, T);
+    const Amount = @Vector(1, std.math.Log2Int(T));
+    const S = struct {
+        noinline fn shr(v: V) V {
+            return v >> @as(Amount, @splat(1));
+        }
+        noinline fn shlShr(v: V) V {
+            return (v << @as(Amount, @splat(2))) >> @as(Amount, @splat(2));
+        }
+        noinline fn div(v: V) V {
+            return @divTrunc(v, @as(V, @splat(2)));
+        }
+        noinline fn rem(v: V) V {
+            return @rem(v, @as(V, @splat(3)));
+        }
+        noinline fn saturate(v: V) V {
+            return v +| @as(V, @splat(3));
+        }
+        noinline fn reverse(v: V) V {
+            return @bitReverse(v) >> @as(Amount, @splat(1));
+        }
+        noinline fn load(p: *const V) V {
+            return p.* >> @as(Amount, @splat(1));
+        }
+        /// The results have undefined bits above the integers in registers.
+        noinline fn add(a: V, b: V) V {
+            return a +% b;
+        }
+    };
+    for (0..8) |i| {
+        const x = value(T, i) +% value(T, i + 1);
+        const v = S.add(vector(T, 1, i), vector(T, 1, i + 1));
+        try expect(S.shr(v)[0] == x >> 1);
+        try expect(S.shlShr(v)[0] == (x << 2) >> 2);
+        try expect(S.div(v)[0] == @divTrunc(x, 2));
+        try expect(S.rem(v)[0] == @rem(x, 3));
+        try expect(S.saturate(v)[0] == x +| 3);
+        try expect(S.reverse(v)[0] == @bitReverse(x) >> 1);
+        try expect(S.load(&v)[0] == x >> 1);
+    }
+}
+
+test "vectors with one element" {
+    inline for (.{ i5, u5, i7, i8, u8, i9, u13, i16, u16, u24, i24, i31, u32, u33, i48, u63, i64 }) |T| try testSingleElement(T);
+}
+
+test "convert between vectors with one element, others and scalars" {
+    const S = struct {
+        noinline fn widen(v: @Vector(1, u5)) @Vector(4, u5) {
+            return @shuffle(u5, v, @as(@Vector(1, u5), .{9}), [4]i32{ 0, -1, 0, -1 });
+        }
+        noinline fn narrow(v: @Vector(4, u5), w: @Vector(4, u5)) @Vector(1, u5) {
+            return @shuffle(u5, v, w, [1]i32{-3});
+        }
+        noinline fn narrowKnown(v: @Vector(4, u5)) @Vector(1, u5) {
+            return @shuffle(u5, v, undefined, [1]i32{2});
+        }
+        noinline fn select(a: @Vector(1, i24), b: @Vector(1, i24)) @Vector(1, i24) {
+            return @select(i24, a < b, a, b);
+        }
+        noinline fn cast(v: @Vector(1, u8)) @Vector(1, i24) {
+            return -%@as(@Vector(1, i24), v);
+        }
+        noinline fn toFloat(v: @Vector(1, i24)) @Vector(1, f32) {
+            return @floatFromInt(v);
+        }
+        noinline fn overflows(v: @Vector(1, u5), w: @Vector(1, u5)) @Vector(1, u1) {
+            return @addWithOverflow(v, w)[1];
+        }
+        noinline fn reduce(v: @Vector(1, i24)) i24 {
+            return @reduce(.Max, v) +% @reduce(.Add, v);
+        }
+        noinline fn setElem(p: *@Vector(1, u5), i: usize, x: u5) void {
+            var array: [1]u5 = p.*;
+            array[i] = x;
+            p.* = array;
+            const elem = &p[0];
+            elem.* +%= 1;
+        }
+    };
+    const wide: [4]u5 = S.widen(.{3});
+    try expect(std.mem.eql(u5, &wide, &.{ 3, 9, 3, 9 }));
+    try expect(S.narrow(.{ 1, 2, 3, 4 }, .{ 5, 6, 7, 8 })[0] == 7);
+    try expect(S.narrowKnown(.{ 1, 2, 3, 4 })[0] == 3);
+    try expect(S.select(.{-5}, .{4})[0] == -5);
+    try expect(S.select(.{5}, .{-4})[0] == -4);
+    try expect(S.cast(.{200})[0] == -200);
+    try expect(S.toFloat(.{-7})[0] == -7.0);
+    try expect(S.overflows(.{31}, .{1})[0] == 1);
+    try expect(S.overflows(.{30}, .{1})[0] == 0);
+    try expect(S.reduce(.{-3}) == -6);
+    var v: @Vector(1, u5) = .{4};
+    S.setElem(&v, 0, 11);
+    try expect(v[0] == 12);
+}
+
+test "vectors with one element in memory" {
+    const S = struct {
+        fn check(comptime T: type) !void {
+            const Item = struct { before: u8, v: @Vector(1, T), after: u8 };
+            const Global = struct {
+                const constant: [2]Item = .{ .{ .before = 1, .v = .{value(T, 3)}, .after = 2 }, .{ .before = 3, .v = @splat(value(T, 4)), .after = 4 } };
+                var variable: [3]@Vector(1, T) = .{ .{value(T, 5)}, @splat(value(T, 6)), .{value(T, 7)} };
+            };
+            try checkItems(&Global.constant);
+            var copy = Global.constant;
+            try checkItems(&copy);
+            copy[0].v = copy[1].v;
+            try expect(copy[0].v[0] == value(T, 4) and copy[0].after == 2 and copy[1].before == 3);
+            const variable: *volatile [3]@Vector(1, T) = &Global.variable;
+            variable[1] = variable[2];
+            try expect(variable[0][0] == value(T, 5));
+            try expect(variable[1][0] == value(T, 7));
+            try expect(variable[2][0] == value(T, 7));
+        }
+        noinline fn checkItems(items: anytype) !void {
+            for (items, 3..) |*item, i| {
+                const T = @TypeOf(item.v[0]);
+                try expect(item.before == 2 * i - 5);
+                try expect(item.v[0] == value(T, i));
+                try expect(item.after == 2 * i - 4);
+            }
+        }
+    };
+    inline for (.{ u5, i5, u8, i24, u33, i65, u100, f32, f64 }) |T| try S.check(T);
+}
+
+test "variadic function with vectors with one element" {
+    if (builtin.zig_backend != .stage2_llvm) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSPARC()) return error.SkipZigTest; // https://github.com/ziglang/zig/issues/23718
+    if (builtin.cpu.arch == .s390x) return error.SkipZigTest; // https://github.com/ziglang/zig/issues/21350
+
+    const S = struct {
+        fn sum(count: c_int, ...) callconv(.c) i64 {
+            var ap = @cVaStart();
+            defer @cVaEnd(&ap);
+            var result: i64 = 0;
+            for (0..@intCast(count)) |_| {
+                result += @cVaArg(&ap, @Vector(1, i64))[0];
+                result += @cVaArg(&ap, c_int);
+                result += @trunc(@cVaArg(&ap, @Vector(1, f64))[0]);
+                result += @trunc(@cVaArg(&ap, @Vector(1, f32))[0]);
+                result += @trunc(@cVaArg(&ap, f64));
+                result += @cVaArg(&ap, @Vector(1, u32))[0];
+            }
+            return result;
+        }
+    };
+    const a: @Vector(1, i64) = .{0x1111_2222_3333_0000};
+    const b: @Vector(1, f64) = .{0x100};
+    const c: @Vector(1, f32) = .{0x1000};
+    const d: @Vector(1, u32) = .{0x8000_0000};
+    const result = S.sum(
+        2,
+        a,
+        @as(c_int, 1),
+        b,
+        c,
+        @as(f64, 0x10),
+        d,
+        a,
+        @as(c_int, 2),
+        b,
+        c,
+        @as(f64, 0x20),
+        d,
+    );
+    try expect(result == 0x2222_4444_6666_0000 + 0x1_0000_0000 + 0x2233);
+}
+
+test "tail call of a C function that returns a vector with one element" {
+    if (builtin.zig_backend != .stage2_llvm) return error.SkipZigTest;
+    if (builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+
+    const S = struct {
+        fn callee(v: @Vector(1, f64), w: @Vector(1, i64)) callconv(.c) @Vector(1, f64) {
+            return v + @as(@Vector(1, f64), @floatFromInt(w));
+        }
+        fn tail(v: @Vector(1, f64), w: @Vector(1, i64)) callconv(.c) @Vector(1, f64) {
+            return @call(.always_tail, callee, .{ v, w });
+        }
+    };
+    var tail: *const @TypeOf(S.tail) = &S.tail;
+    _ = &tail;
+    try expect(tail(.{1.5}, .{4})[0] == 5.5);
 }
 
 test "shift elements by different constants" {

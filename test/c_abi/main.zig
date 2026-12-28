@@ -18127,6 +18127,24 @@ test "win64 varargs" {
     );
 }
 
+const VariadicStruct = extern struct { a: u64, b: f64, c: u64 };
+extern fn c_variadic_struct(count: c_int, ...) void;
+
+test "struct in memory as variadic argument" {
+    if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest; // TODO
+    if (builtin.cpu.arch == .powerpc) return error.SkipZigTest; // TODO
+
+    c_variadic_struct(
+        2,
+        @as(c_int, 1),
+        VariadicStruct{ .a = 2, .b = 3, .c = 4 },
+        @as(f64, 5),
+        @as(c_int, 1),
+        VariadicStruct{ .a = 2, .b = 3, .c = 4 },
+        @as(f64, 5),
+    );
+}
+
 const preserve_none_cc: ?std.lang.CallingConvention = if (builtin.zig_backend != .stage2_llvm)
     null
 else switch (builtin.cpu.arch) {

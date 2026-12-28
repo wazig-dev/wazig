@@ -1,6 +1,7 @@
 #include <complex.h>
 #include <inttypes.h>
 #include <stdalign.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16851,4 +16852,23 @@ void c_win64_varargs_f64_u64_f64_u64(double a, uint64_t b, double c, uint64_t d)
     assert_or_panic(b == UINT64_C(0x4018000000000000));
     assert_or_panic(c == 7.0);
     assert_or_panic(d == UINT64_C(0x4020000000000000));
+}
+
+struct VariadicStruct {
+    uint64_t a;
+    double b;
+    uint64_t c;
+};
+void c_variadic_struct(int count, ...) {
+    va_list ap;
+    va_start(ap, count);
+    for (int i = 0; i < count; i++) {
+        assert_or_panic(va_arg(ap, int) == 1);
+        struct VariadicStruct s = va_arg(ap, struct VariadicStruct);
+        assert_or_panic(s.a == 2);
+        assert_or_panic(s.b == 3.0);
+        assert_or_panic(s.c == 4);
+        assert_or_panic(va_arg(ap, double) == 5.0);
+    }
+    va_end(ap);
 }

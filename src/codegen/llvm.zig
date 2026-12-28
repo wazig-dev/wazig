@@ -20,6 +20,7 @@ const Zcu = @import("../Zcu.zig");
 const aarch64_c_abi = @import("aarch64/abi.zig");
 const FuncGen = @import("llvm/FuncGen.zig");
 const isByRef = FuncGen.isByRef;
+const isSingleElementVector = FuncGen.isSingleElementVector;
 const fnReturnStrat = FuncGen.fnReturnStrat;
 const iterateParamTypes = FuncGen.iterateParamTypes;
 const ccAbiPromoteInt = FuncGen.ccAbiPromoteInt;
@@ -2641,6 +2642,14 @@ pub const Object = struct {
         return o.builder.structType(kind, fields);
     }
 
+    /// The type of a by-value parameter or result. The C ABI can pass a vector with one element in a
+    /// different register than the element.
+    pub fn lowerAbiType(o: *Object, ty: Type, cc: std.lang.CallingConvention) Allocator.Error!Builder.Type {
+        const llvm_ty = try o.lowerType(ty, .as_value);
+        if (cc == .auto or !isSingleElementVector(ty, o.zcu)) return llvm_ty;
+        return o.builder.vectorType(.normal, 1, llvm_ty);
+    }
+
     pub fn lowerType(o: *Object, t: Type, repr: TypeRepr) Allocator.Error!Builder.Type {
         const zcu = o.zcu;
         const target = zcu.getTarget();
@@ -2793,6 +2802,14 @@ pub const Object = struct {
                 .vector_type => |vector_type| if (isByRef(t, zcu)) {
                     const child_llvm_ty = try o.lowerType(.fromInterned(vector_type.child), repr);
                     return o.builder.arrayType(vector_type.len, child_llvm_ty);
+                } else if (isSingleElementVector(t, zcu)) {
+                    const child_ty: Type = .fromInterned(vector_type.child);
+                    const child_llvm_ty = try o.lowerType(child_ty, repr);
+                    if (repr != .in_memory) return child_llvm_ty;
+                    // For example, `@Vector(1, u257)` has 64 bytes, but `u257` has 48.
+                    const padding_len = t.abiSize(zcu) - child_ty.abiSize(zcu);
+                    if (padding_len == 0) return child_llvm_ty;
+                    return o.structType(&.{ child_llvm_ty, try o.builder.arrayType(padding_len, .i8) });
                 } else {
                     const child_llvm_ty = try o.lowerType(.fromInterned(vector_type.child), .as_value);
                     return o.builder.vectorType(.normal, vector_type.len, child_llvm_ty);
@@ -3114,7 +3131,10 @@ pub const Object = struct {
             .no_bits => continue,
             .byval => {
                 const param_ty = Type.fromInterned(fn_info.param_types[it.zig_index - 1]);
-                try llvm_params.append(o.gpa, try o.lowerType(param_ty, if (isByRef(param_ty, zcu)) .memory_access else .as_value));
+                try llvm_params.append(o.gpa, if (isByRef(param_ty, zcu))
+                    try o.lowerType(param_ty, .memory_access)
+                else
+                    try o.lowerAbiType(param_ty, fn_info.cc));
             },
             .byref, .byref_mut => {
                 try llvm_params.append(o.gpa, .ptr);
@@ -3151,7 +3171,7 @@ pub const Object = struct {
 
         const llvm_ret_ty: Builder.Type = switch (ret_strat) {
             .void, .sret => .void,
-            .by_val => try o.lowerType(.fromInterned(fn_info.return_type), .as_value),
+            .by_val => try o.lowerAbiType(.fromInterned(fn_info.return_type), fn_info.cc),
             .mem_cast => |llvm_ret_ty| llvm_ret_ty,
         };
         const llvm_fn_kind: Builder.Type.Function.Kind = switch (fn_info.is_var_args) {
@@ -3399,6 +3419,22 @@ pub const Object = struct {
                 },
                 .vector_type => |vector_type| {
                     const vector_ty = try o.lowerType(ty, repr);
+                    if (isSingleElementVector(ty, zcu)) {
+                        const elem = switch (aggregate.storage) {
+                            .bytes => |bytes| try o.builder.intConst(.i8, bytes.toSlice(1, ip)[0]),
+                            .elems => |elems| try o.lowerValue(elems[0], repr),
+                            .repeated_elem => |elem| try o.lowerValue(elem, repr),
+                        };
+                        const elem_ty = elem.typeOf(&o.builder);
+                        if (repr != .in_memory or elem_ty == vector_ty) return elem;
+                        const padding_len = ty.abiSize(zcu) - ty.childType(zcu).abiSize(zcu);
+                        if (padding_len == 0) return elem;
+                        const padding = try o.builder.undefConst(try o.builder.arrayType(padding_len, .i8));
+                        return o.builder.structConst(
+                            try o.structType(&.{ elem_ty, padding.typeOf(&o.builder) }),
+                            &.{ elem, padding },
+                        );
+                    }
                     const ExpectedContents = [Builder.expected_fields_len]Builder.Constant;
                     var bfa_buf: ExpectedContents = undefined;
                     var bfa: std.heap.BufferFirstAllocator = .init(@ptrCast(&bfa_buf), o.gpa);
