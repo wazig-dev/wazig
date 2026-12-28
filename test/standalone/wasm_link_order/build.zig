@@ -71,6 +71,22 @@ pub fn build(b: *std.Build) void {
     for (run_step.dependencies.items) |run_program| {
         for (run_program.dependencies.items) |link_program| link_step.dependOn(link_program);
     }
+
+    // The linkers sort data by name, so the names in runtime libraries must be the same in each build. If
+    // they depend on the thread that compiles the library, the number of threads makes a difference.
+    const compare = b.addSystemCommand(&.{ b.graph.zig_exe, "run" });
+    compare.addFileArg(b.path("compare.zig"));
+    compare.addArg("--");
+    for ([_][]const u8{ "-j2", "-j8" }) |threads| {
+        const library = zig(b, "build-lib", optimize, .lld);
+        library.addArgs(&.{ "-fcompiler-rt", "-fstrip", threads, "--global-cache-dir" });
+        _ = library.addOutputDirectoryArg("cache");
+        library.addFileArg(compile(b, optimize, "constructor.c"));
+        compare.addFileArg(library.addPrefixedOutputFileArg("-femit-bin=", "library.a"));
+    }
+    compare.setName("compare libraries that different threads compiled");
+    link_step.dependOn(&compare.step);
+
     run_step.dependOn(link_step);
     b.default_step = link_step;
 }

@@ -486,6 +486,8 @@ bool ZigLLVMWriteArchive(const char *archive_name, const char **file_names, size
             strcpy(*err_msg_out, msg.c_str());
             return true;
         }
+        // Like `ar`, store only the file name. The path contains a random name.
+        new_member->MemberName = sys::path::filename(new_member->MemberName);
         new_members.push_back(std::move(*new_member));
     }
     Error err = writeArchive(archive_name, new_members,

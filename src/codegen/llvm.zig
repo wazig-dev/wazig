@@ -3879,7 +3879,8 @@ pub const Object = struct {
         }
         errdefer assert(o.uav_map.remove(.{ .val = uav_val, .@"addrspace" = @"addrspace" }));
 
-        const llvm_name = try o.builder.strtabStringFmt("__anon_{d}", .{@backingInt(uav_val)});
+        // Not the index of the value, because that depends on the thread that runs the analysis.
+        const llvm_name = try o.builder.strtabStringFmt("__anon_{d}", .{o.uav_map.count() - 1});
         const llvm_variable = try o.builder.addVariable(llvm_name, .void, llvm_addrspace);
         gop.value_ptr.* = llvm_variable;
         try llvm_variable.setInitializer(try o.lowerValue(uav_val, .in_memory), &o.builder);
