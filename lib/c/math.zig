@@ -7,41 +7,33 @@ const expectApproxEqAbs = std.testing.expectApproxEqAbs;
 const expectApproxEqRel = std.testing.expectApproxEqRel;
 const symbol = @import("../c.zig").symbol;
 
-fn cpuHasFeature(comptime name: []const u8) bool {
-    for (builtin.cpu.arch.allFeaturesList()) |feature| {
-        const llvm_name = feature.llvm_name orelse continue;
-        if (std.mem.eql(u8, llvm_name, name)) return builtin.cpu.features.isEnabled(feature.index);
-    }
-    return false;
-}
-
 fn hasNativeFma(comptime T: type) bool {
     const bits = @typeInfo(T).float.bits;
     return switch (builtin.cpu.arch) {
         .aarch64, .aarch64_be => bits == 32 or bits == 64,
         .arm, .armeb, .thumb, .thumbeb => switch (bits) {
-            32 => cpuHasFeature("vfp4") or cpuHasFeature("vfp4d16") or
-                cpuHasFeature("vfp4d16sp") or cpuHasFeature("vfp4sp"),
-            64 => cpuHasFeature("vfp4") or cpuHasFeature("vfp4d16"),
+            32 => builtin.cpu.has(.arm, .vfp4) or builtin.cpu.has(.arm, .vfp4d16) or
+                builtin.cpu.has(.arm, .vfp4d16sp) or builtin.cpu.has(.arm, .vfp4sp),
+            64 => builtin.cpu.has(.arm, .vfp4) or builtin.cpu.has(.arm, .vfp4d16),
             else => false,
         },
         .loongarch32, .loongarch64 => switch (bits) {
-            32 => cpuHasFeature("f"),
-            64 => cpuHasFeature("d"),
+            32 => builtin.cpu.has(.loongarch, .f),
+            64 => builtin.cpu.has(.loongarch, .d),
             else => false,
         },
         .mips, .mipsel, .mips64, .mips64el => (bits == 32 or bits == 64) and
-            !cpuHasFeature("nomadd4") and
-            (cpuHasFeature("mips32r2") or cpuHasFeature("mips64r2")),
-        .powerpc, .powerpcle, .powerpc64, .powerpc64le => (bits == 32 or bits == 64) and cpuHasFeature("fpu"),
+            !builtin.cpu.has(.mips, .nomadd4) and
+            (builtin.cpu.has(.mips, .mips32r2) or builtin.cpu.has(.mips, .mips64r2)),
+        .powerpc, .powerpcle, .powerpc64, .powerpc64le => (bits == 32 or bits == 64) and builtin.cpu.has(.powerpc, .fpu),
         .riscv32, .riscv32be, .riscv64, .riscv64be => switch (bits) {
-            32 => cpuHasFeature("f"),
-            64 => cpuHasFeature("d"),
-            128 => cpuHasFeature("q"),
+            32 => builtin.cpu.has(.riscv, .f),
+            64 => builtin.cpu.has(.riscv, .d),
+            128 => builtin.cpu.has(.riscv, .q),
             else => false,
         },
         .x86, .x86_64 => (bits == 32 or bits == 64) and
-            (cpuHasFeature("fma") or cpuHasFeature("fma4")),
+            (builtin.cpu.has(.x86, .fma) or builtin.cpu.has(.x86, .fma4)),
         else => false,
     };
 }

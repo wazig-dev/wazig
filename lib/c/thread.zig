@@ -2403,8 +2403,8 @@ fn attr_init_fn(a: *anyopaque) callconv(.c) c_int {
     const __acquire_ptc_ext = @extern(*const fn () callconv(.c) void, .{ .name = "__acquire_ptc" });
     const __release_ptc_ext = @extern(*const fn () callconv(.c) void, .{ .name = "__release_ptc" });
     __acquire_ptc_ext();
-    a_s[0] = @as(*const usize, @ptrCast(@alignCast(&__default_stacksize))).*;
-    a_s[1] = @as(*const usize, @ptrCast(@alignCast(&__default_guardsize))).*;
+    a_s[0] = __default_stacksize;
+    a_s[1] = __default_guardsize;
     _ = a_i; // suppress unused
     __release_ptc_ext();
     return 0;
@@ -2905,10 +2905,8 @@ fn setattr_default_np_fn(attrp: *const anyopaque) callconv(.c) c_int {
         if (bytes[j] != 0) return eint(.INVAL);
     }
 
-    const stack_u: c_uint = @truncate(a_s[0]);
-    const guard_u: c_uint = @truncate(a_s[1]);
-    const stack = @min(stack_u, DEFAULT_STACK_MAX);
-    const guard = @min(guard_u, DEFAULT_GUARD_MAX);
+    const stack: c_uint = @intCast(@min(a_s[0], DEFAULT_STACK_MAX));
+    const guard: c_uint = @intCast(@min(a_s[1], DEFAULT_GUARD_MAX));
 
     const __inhibit_ptc_ext = @extern(*const fn () callconv(.c) void, .{ .name = "__inhibit_ptc" });
     const __release_ptc_ext = @extern(*const fn () callconv(.c) void, .{ .name = "__release_ptc" });

@@ -18,7 +18,7 @@ const CVaList = switch (builtin.cpu.arch) {
         .uefi, .windows => VaList,
         else => *VaList,
     },
-    .powerpc, .powerpcle, .s390x => *VaList,
+    .hexagon, .powerpc, .powerpcle, .s390x => *VaList,
     else => VaList,
 };
 

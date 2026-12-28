@@ -93,6 +93,9 @@
         .pkg_import = .{
             .path = "pkg_import",
         },
+        .musl_start = .{
+            .path = "musl_start",
+        },
         .glibc_compat = .{
             .path = "glibc_compat",
         },

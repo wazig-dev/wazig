@@ -19,6 +19,7 @@ on:
       - test/behavior.zig
       - test/behavior/**
       - test/incremental/**
+      - test/standalone/musl_start/**
       - test/standalone/wasi_libc/**
       - test/standalone/wasi_sockets/**
       - test/standalone/wasi_cxx_no_exceptions/**
@@ -113,6 +114,11 @@ jobs:
           done
 
       # LLVM compiles everything again in each update, so run only the tests that change types and variables.
+      - name: Run programs with musl
+        run: |
+          cd test/standalone/musl_start
+          ZIG_LIB_DIR="$GITHUB_WORKSPACE/lib" "$RUNNER_TEMP/stage3/bin/zig" build test
+
       - name: Run incremental tests with the LLVM backend
         run: |
           ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/stage3/bin/zig" build test-incremental \

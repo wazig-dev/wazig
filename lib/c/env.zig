@@ -385,20 +385,31 @@ fn static_init_tls(aux: [*]usize) callconv(.c) void {
 
     const mem: [*]u8 = blk: {
         if (__libc.tls_size > @sizeOf(@TypeOf(builtin_tls))) {
-            const r = linux.mmap(
-                null,
-                __libc.tls_size,
-                .{ .READ = true, .WRITE = true },
-                .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
-                -1,
-                0,
-            );
-            break :blk @ptrFromInt(r);
+            break :blk @ptrFromInt(mmap_tls(__libc.tls_size));
         }
         break :blk @ptrCast(&builtin_tls);
     };
 
     if (__init_tp_fn(__copy_tls_fn(mem)) < 0) a_crash();
+}
+
+/// `std` can have a stack protector, whose canary is in the thread-local storage. So until that exists,
+/// functions of `std` have to be inlined here. `std.os.linux.tls` does the same.
+inline fn mmap_tls(length: usize) usize {
+    const prot: linux.PROT = .{ .READ = true, .WRITE = true };
+    const flags: linux.MAP = .{ .TYPE = .PRIVATE, .ANONYMOUS = true };
+    const args = [_]usize{
+        0,
+        length,
+        @as(u32, @bitCast(prot)),
+        @as(u32, @bitCast(flags)),
+        @as(usize, @bitCast(@as(isize, -1))),
+        0,
+    };
+    // On s390x, `mmap` takes a pointer to its arguments.
+    if (builtin.cpu.arch == .s390x) return @call(.always_inline, linux.syscall1, .{ .mmap, @intFromPtr(&args) });
+    const number: linux.SYS = if (@hasField(linux.SYS, "mmap2")) .mmap2 else .mmap;
+    return @call(.always_inline, linux.syscall6, .{ number, args[0], args[1], args[2], args[3], args[4], args[5] });
 }
 
 fn __reset_tls_fn() callconv(.c) void {
