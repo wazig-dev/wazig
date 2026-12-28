@@ -1,0 +1,91 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const section = if (@import("builtin").object_format == .macho) "__DATA,__tbl" else ".tbl";
+
+const x: u32 linksection(section) = 5;
+fn address(ptr: *const u32) *u32 {
+    var result = ptr;
+    return @constCast(@as(*volatile *const u32, &result).*);
+}
+pub fn main() void {
+    const is_const = @typeInfo(@TypeOf(&x)).pointer.attrs.@"const";
+    if (!is_const) address(&x).* += 1;
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{d}\n", .{address(&x).*}) catch {};
+}
+#}
+#update
+#check stdout {
+5
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const section = if (@import("builtin").object_format == .macho) "__DATA,__tbl" else ".tbl";
+
+var x: u32 linksection(section) = 6;
+fn address(ptr: *const u32) *u32 {
+    var result = ptr;
+    return @constCast(@as(*volatile *const u32, &result).*);
+}
+pub fn main() void {
+    const is_const = @typeInfo(@TypeOf(&x)).pointer.attrs.@"const";
+    if (!is_const) address(&x).* += 1;
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{d}\n", .{address(&x).*}) catch {};
+}
+#}
+#update
+#check stdout {
+7
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const section = if (@import("builtin").object_format == .macho) "__DATA,__tbl" else ".tbl";
+
+const x: u32 linksection(section) = 7;
+fn address(ptr: *const u32) *u32 {
+    var result = ptr;
+    return @constCast(@as(*volatile *const u32, &result).*);
+}
+pub fn main() void {
+    const is_const = @typeInfo(@TypeOf(&x)).pointer.attrs.@"const";
+    if (!is_const) address(&x).* += 1;
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{d}\n", .{address(&x).*}) catch {};
+}
+#}
+#update
+#check stdout {
+7
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const section = if (@import("builtin").object_format == .macho) "__DATA,__tbl" else ".tbl";
+
+var x: u32 linksection(section) = 8;
+fn address(ptr: *const u32) *u32 {
+    var result = ptr;
+    return @constCast(@as(*volatile *const u32, &result).*);
+}
+pub fn main() void {
+    const is_const = @typeInfo(@TypeOf(&x)).pointer.attrs.@"const";
+    if (!is_const) address(&x).* += 1;
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{d}\n", .{address(&x).*}) catch {};
+}
+#}
+#update
+#check stdout {
+9
+#}

@@ -383,9 +383,9 @@ pub fn TlsDirectoryEntry(comptime magic: std.coff.OptionalHeader.Magic) type {
             callbacks_va: u32,
             size_of_zero_fill: u32,
             characteristics: packed struct(u32) {
-                _reserved_0: u19,
+                _reserved_0: u20,
                 alignment: SectionHeader.Flags.Align,
-                _reserved_1: u9,
+                _reserved_1: u8,
             },
         },
         .@"PE32+" => extern struct {
@@ -395,9 +395,9 @@ pub fn TlsDirectoryEntry(comptime magic: std.coff.OptionalHeader.Magic) type {
             callbacks_va: u64,
             size_of_zero_fill: u32,
             characteristics: packed struct(u32) {
-                _reserved_0: u19,
+                _reserved_0: u20,
                 alignment: SectionHeader.Flags.Align,
-                _reserved_1: u9,
+                _reserved_1: u8,
             },
         },
     };

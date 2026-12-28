@@ -838,22 +838,19 @@ pub const String = enum(u32) {
 
 pub const Section = struct {
     si: Symbol.Index,
+    /// Begins with an entry for the number of relocations. It is only a part of the table if this number
+    /// does not fit into the section header.
     relocation_table_ni: MappedFile.Node.Index.Optional,
+    num_relocations: u32,
 
-    pub const RelocationIndex = enum(u16) {
+    pub fn hasExtendedRelocations(section: *const Section) bool {
+        return section.num_relocations >= std.math.maxInt(u16);
+    }
+
+    pub const RelocationIndex = enum(u32) {
+        /// The entry for the number of relocations.
         none,
         _,
-
-        pub fn wrap(i: ?u16) RelocationIndex {
-            return @fromBackingInt(@intCast((i orelse return .none) + 1));
-        }
-
-        pub fn unwrap(sri: RelocationIndex) ?u16 {
-            return switch (sri) {
-                .none => null,
-                _ => @backingInt(sri) - 1,
-            };
-        }
 
         pub fn entry(
             sri: RelocationIndex,
@@ -862,7 +859,7 @@ pub const Section = struct {
         ) ?*align(2) std.coff.Relocation {
             if (sri == .none) return null;
             const table_slice = sn.section(coff).relocation_table_ni.unwrap().?.slice(&coff.mf);
-            return @ptrCast(@alignCast(&table_slice[@as(u32, sri.unwrap().?) * std.coff.Relocation.sizeOf()]));
+            return @ptrCast(@alignCast(&table_slice[@backingInt(sri) * std.coff.Relocation.sizeOf()]));
         }
     };
 };
@@ -1173,11 +1170,6 @@ pub const Reloc = extern struct {
     offset: u64,
     addend: i64,
     type: Reloc.Type,
-    sri: Section.RelocationIndex,
-    prev: Reloc.Index,
-    next: Reloc.Index,
-    loc: Symbol.Index,
-    target: Symbol.Index,
     flags: packed struct(u8) {
         /// Indicates the addend is not known and should be recovered from the location itself.
         /// COFF relocation tables don't encode the addend, only the location.
@@ -1188,6 +1180,11 @@ pub const Reloc = extern struct {
         free: bool,
         _: u6 = 0,
     },
+    sri: Section.RelocationIndex,
+    prev: Reloc.Index,
+    next: Reloc.Index,
+    loc: Symbol.Index,
+    target: Symbol.Index,
 
     pub const Type = extern union {
         AMD64: std.coff.IMAGE.REL.AMD64,
@@ -1519,7 +1516,7 @@ pub const Reloc = extern struct {
             const entry = reloc.sri.entry(coff, loc_sym.section_number).?;
 
             // On every supported architecture, a reloc type of 0 is .ABSOLUTE, and is a no-op
-            @memset(std.mem.asBytes(entry), 0);
+            @memset(std.mem.asBytes(entry)[0..std.coff.Relocation.sizeOf()], 0);
         }
 
         switch (reloc.prev) {
@@ -2949,11 +2946,6 @@ fn placeNav(
 ) !void {
     const gpa = zcu.gpa;
     const si = nmi.symbol(coff);
-    if (!coff.isImage() and si.get(coff).ni != .none) {
-        // TODO: in an object, the section and the offset are also part of the symbol table.
-        si.deleteLocationRelocs(coff);
-        return;
-    }
     const sec_si = try coff.navSection(zcu, zcu.intern_pool.getNav(nav_index).resolved.?);
     if (si.get(coff).ni.unwrap()) |ni| {
         si.deleteLocationRelocs(coff);
@@ -3355,8 +3347,16 @@ fn flushSymbolTableEntry(coff: *Coff, index: u32) !void {
         break :entry entry;
     };
 
-    // A weak external has no value, although `sym` has the section of its default definition.
-    coff.targetStore(&entry.value, if (entry.storage_class == .WEAK_EXTERNAL) 0 else switch (sym.section_number) {
+    // A weak external has no section and value, although `sym` has the section of its default definition.
+    const is_weak_external = entry.storage_class == .WEAK_EXTERNAL;
+
+    // An update can move a symbol to another section.
+    if (!is_weak_external) coff.targetStore(
+        &entry.section_number,
+        @fromBackingInt(@intCast(@backingInt(sym.section_number))),
+    );
+
+    coff.targetStore(&entry.value, if (is_weak_external) 0 else switch (sym.section_number) {
         .UNDEFINED => sym.size(coff),
         .ABSOLUTE,
         .DEBUG,
@@ -3453,6 +3453,7 @@ fn addSection(coff: *Coff, name: String, flags: std.coff.SectionHeader.Flags) !S
     coff.section_table.putAssumeCapacity(name, .{
         .si = si,
         .relocation_table_ni = .none,
+        .num_relocations = 0,
     });
     coff.nodes.appendAssumeCapacity(.{ .image_section = si });
     const section_table = coff.sectionTableSlice();
@@ -3721,6 +3722,25 @@ fn verifyParentSectionAttributes(
     // The section was intentionally merged by the user or builtin rule
     if (was_merged) return;
 
+    // The parent section was chosen for what was in the child section at first. An update can change that,
+    // but the child section can't move, so give the parent the permissions that the child needs now. This
+    // also accepts globals that need different ones in one section, which is an error in the first update.
+    if (coff.base.comp.zcu) |zcu| if (zcu.generation > 0) {
+        var needed_attrs = parent_attrs;
+        needed_attrs.read = child_attrs.read;
+        needed_attrs.write = child_attrs.write;
+        needed_attrs.execute = child_attrs.execute;
+        if (needed_attrs == child_attrs) {
+            const header = parent.header(coff);
+            var flags = coff.targetLoad(&header.flags);
+            flags.MEM_READ = flags.MEM_READ or child_attrs.read;
+            flags.MEM_WRITE = flags.MEM_WRITE or child_attrs.write;
+            flags.MEM_EXECUTE = flags.MEM_EXECUTE or child_attrs.execute;
+            coff.targetStore(&header.flags, flags);
+            return;
+        }
+    };
+
     const BackingT = @typeInfo(ObjectSectionAttributes).@"struct".backing_integer.?;
     const num_notes = @popCount(@as(BackingT, @bitCast(parent_attrs)) ^ @as(BackingT, @bitCast(child_attrs)));
     var err = try coff.base.comp.link_diags.addErrorWithNotes(num_notes);
@@ -3772,6 +3792,74 @@ pub fn addReloc(
         ),
         else => |e| return e,
     };
+}
+
+/// The alignment of a section of an input object.
+fn sectionAlignment(flags: std.coff.SectionHeader.Flags) Alignment {
+    if (flags.TYPE_NO_PAD) return .@"1";
+    // A section without this flag has the default alignment.
+    return .fromByteUnits(flags.ALIGN.toByteUnits() orelse 16);
+}
+
+/// The alignment which the content of an object section needs. The alignment of its node can be larger.
+fn contentAlignment(coff: *Coff, section_ni: MappedFile.Node.Index) Alignment {
+    const mf = &coff.mf;
+    _, const section_size = section_ni.location(mf).resolve(mf);
+    if (section_size == 0) return .@"1";
+    var child_oni = section_ni.first(mf);
+    if (child_oni == .none) return section_ni.alignment(mf);
+    var alignment: Alignment = .@"1";
+    while (child_oni.unwrap()) |child_ni| : (child_oni = child_ni.next(mf)) {
+        _, const child_size = child_ni.location(mf).resolve(mf);
+        if (child_size > 0) alignment = alignment.max(child_ni.alignment(mf));
+    }
+    return alignment;
+}
+
+/// The largest alignment that a section header or the TLS directory can have.
+const max_header_alignment = 8192;
+
+/// Writes the alignment of the sections of an object, so that a linker knows it.
+fn flushSectionAlignments(coff: *Coff) !void {
+    assert(!coff.isImage());
+    for (coff.object_section_table.values()) |si| {
+        const header = si.get(coff).section_number.header(coff);
+        var flags = coff.targetLoad(&header.flags);
+        const alignment = coff.contentAlignment(si.node(coff)).max(.fromByteUnits(flags.ALIGN.toByteUnits() orelse 1));
+        if (alignment.toByteUnits() > max_header_alignment) return coff.base.comp.link_diags.fail(
+            "alignment {d} in section '{s}' is too large for a COFF object",
+            .{ alignment.toByteUnits(), coff.getNode(si.node(coff)).object_section.name(coff).toSlice(coff) },
+        );
+        flags.ALIGN = .fromByteUnits(@intCast(alignment.toByteUnits()));
+        coff.targetStore(&header.flags, flags);
+    }
+}
+
+fn flushNumRelocations(coff: *Coff, sn: Symbol.SectionNumber) void {
+    const section = sn.section(coff);
+    const header = sn.header(coff);
+    const header_num: u16 = @intCast(@min(section.num_relocations, std.math.maxInt(u16)));
+    coff.targetStore(&header.number_of_relocations, header_num);
+    if (coff.symbolTableSectionAuxEntryPtr(sn.symbol(coff).sti(coff))) |aux_ptr|
+        coff.targetStore(&aux_ptr.number_of_relocations, header_num);
+
+    if (!section.hasExtendedRelocations()) return;
+    const table_ni = section.relocation_table_ni.unwrap().?;
+    const num_entry: *align(2) std.coff.Relocation = @ptrCast(@alignCast(table_ni.slice(&coff.mf)));
+    coff.targetStore(&num_entry.virtual_address, section.num_relocations + 1);
+
+    var flags = coff.targetLoad(&header.flags);
+    if (flags.LNK_NRELOC_OVFL) return;
+    flags.LNK_NRELOC_OVFL = true;
+    coff.targetStore(&header.flags, flags);
+    coff.flushRelocationTableMoved(sn);
+}
+
+fn flushRelocationTableMoved(coff: *Coff, sn: Symbol.SectionNumber) void {
+    const section = sn.section(coff);
+    const table_offset, _ = section.relocation_table_ni.unwrap().?.location(&coff.mf).resolve(&coff.mf);
+    const num_entry_size: u32 = if (section.hasExtendedRelocations()) 0 else std.coff.Relocation.sizeOf();
+    coff.targetStore(&sn.header(coff).pointer_to_relocations, @intCast(table_offset + num_entry_size));
 }
 
 fn ensureUnusedRelocCapacity(coff: *Coff, loc_si: Symbol.Index, len: usize) !void {
@@ -3834,14 +3922,8 @@ fn addRelocAssumeCapacity(
                 //       free reloc, then we can use the existing (cleared) .sri on the reloc
 
                 const section = loc_sn.section(coff);
-                const header = loc_sn.header(coff);
-                const old_num_relocations = coff.targetLoad(&header.number_of_relocations);
-                const new_num_relocations = old_num_relocations + 1;
-                const new_size = @as(u32, new_num_relocations) * std.coff.Relocation.sizeOf();
-
-                coff.targetStore(&header.number_of_relocations, new_num_relocations);
-                if (coff.symbolTableSectionAuxEntryPtr(loc_sn.symbol(coff).sti(coff))) |aux_ptr|
-                    coff.targetStore(&aux_ptr.number_of_relocations, new_num_relocations);
+                section.num_relocations += 1;
+                const new_size = (section.num_relocations + 1) * std.coff.Relocation.sizeOf();
 
                 if (section.relocation_table_ni.unwrap()) |relocation_table_ni| {
                     try relocation_table_ni.resizeLeaf(gpa, &coff.mf, new_size);
@@ -3855,8 +3937,10 @@ fn addRelocAssumeCapacity(
                     coff.nodes.appendAssumeCapacity(.{ .relocation_table = loc_sn });
                 }
 
+                coff.flushNumRelocations(loc_sn);
+
                 // TODO: These need to allocate from a free list, once deleting relocs from the table is supported
-                break :blk .wrap(old_num_relocations);
+                break :blk @fromBackingInt(@intCast(section.num_relocations));
             };
 
             const entry = sri.entry(coff, loc_sn).?;
@@ -4101,6 +4185,7 @@ fn loadObject(
 
     const PendingInputSection = struct {
         header: std.coff.SectionHeader,
+        num_relocations: u32,
         name: String,
         si: Symbol.Index,
         parent_si: Symbol.Index,
@@ -4127,6 +4212,7 @@ fn loadObject(
         for (sections, 0..) |*section, section_i| {
             section.* = .{
                 .header = try r.takeStruct(std.coff.SectionHeader, target_endian),
+                .num_relocations = undefined,
                 .name = undefined,
                 .si = .null,
                 .parent_si = .null,
@@ -4177,6 +4263,23 @@ fn loadObject(
                     section_i,
                     section_name_slice,
                 });
+        }
+
+        for (sections, 0..) |*section, section_i| {
+            section.num_relocations = section.header.number_of_relocations;
+            if (!section.header.flags.LNK_NRELOC_OVFL or section.num_relocations != std.math.maxInt(u16)) continue;
+
+            // The number did not fit into the header, so it is in the first relocation, which it includes.
+            try fr.seekTo(fl.offset + section.header.pointer_to_relocations);
+            const num_with_first = try r.peekInt(u32, target_endian);
+            if (num_with_first == 0 or section.header.pointer_to_relocations +
+                @as(u64, num_with_first) * std.coff.Relocation.sizeOf() > fl.size)
+                return diags.failParse(path, "bad number of relocations in section {d} `{s}`", .{
+                    section_i,
+                    section.name.toSlice(coff),
+                });
+            section.num_relocations = num_with_first - 1;
+            section.header.pointer_to_relocations += std.coff.Relocation.sizeOf();
         }
 
         break :sections sections;
@@ -4707,7 +4810,7 @@ fn loadObject(
 
     // Resolve pending associations, create parent sections
     var num_included_sections: u16 = 0;
-    var num_included_relocs: u32 = 0;
+    var num_included_relocs: u64 = coff.relocs.items.len;
     for (sections) |*section| {
         comdat: switch (section.comdat_result) {
             .pending_association => |root_assoc_sn| {
@@ -4737,24 +4840,26 @@ fn loadObject(
 
         num_included_sections += 1;
         num_included_symbols += section.num_symbols;
-        num_included_relocs += section.header.number_of_relocations;
+        num_included_relocs += section.num_relocations;
 
         section.parent_si = (try coff.objectSectionMapIndex(
             section.name,
-            .fromByteUnits(section.header.flags.ALIGN.toByteUnits() orelse 1),
+            sectionAlignment(section.header.flags),
             .fromFlags(section.header.flags),
         )).symbol(coff);
     }
 
     try coff.nodes.ensureUnusedCapacity(gpa, num_included_sections);
-    try coff.relocs.ensureUnusedCapacity(gpa, num_included_relocs);
+    if (num_included_relocs >= std.math.maxInt(u32))
+        return diags.failParse(path, "too many relocations", .{});
+    try coff.relocs.ensureTotalCapacity(gpa, @intCast(num_included_relocs));
     try coff.symbols.ensureUnusedCapacity(gpa, num_included_symbols + num_included_sections);
     try coff.input_sections.ensureUnusedCapacity(gpa, num_included_sections);
 
     for (sections) |*section| {
         if (section.parent_si == .null) continue;
 
-        const alignment: Alignment = .fromByteUnits(section.header.flags.ALIGN.toByteUnits() orelse 1);
+        const alignment = sectionAlignment(section.header.flags);
         const ni = try section.parent_si.node(coff).addFloatingChild(gpa, &coff.mf, .{
             .size = alignment.forward(section.header.size_of_raw_data),
             .alignment = alignment,
@@ -4966,10 +5071,10 @@ fn loadObject(
         assert(loc_sym.loc_relocs == .none);
         loc_sym.loc_relocs = @fromBackingInt(@intCast(coff.relocs.items.len));
 
-        if (section.header.number_of_relocations == 0) continue;
+        if (section.num_relocations == 0) continue;
 
         try fr.seekTo(fl.offset + section.header.pointer_to_relocations);
-        for (0..section.header.number_of_relocations) |reloc_i| {
+        for (0..section.num_relocations) |reloc_i| {
             var reloc: std.coff.Relocation = undefined;
             @memcpy(std.mem.asBytes(&reloc)[0..relocation_size], try r.take(relocation_size));
             if (target_endian != native_endian)
@@ -5804,8 +5909,9 @@ fn reportUndefs(coff: *Coff) !void {
         const target_sym = reloc.target.get(coff);
         switch (target_sym.ni) {
             .none => {
-                assert(target_sym.gmi != .none);
-                if (target_sym.section_number == .ABSOLUTE) continue;
+                // The target can be a function with an error, which only functions that nothing uses
+                // anymore refer to.
+                if (target_sym.gmi == .none or target_sym.section_number == .ABSOLUTE) continue;
                 (try undef_indices.addOne(gpa)).* = @intCast(reloc_i);
             },
             else => continue,
@@ -5969,17 +6075,30 @@ pub fn flush(
             ),
         };
     }
-    if (coff.isImage()) coff.alignObjectSections() catch |err| switch (err) {
-        else => |e| return e,
-        error.MappedFileIo => return comp.link_diags.fail(
-            "linker failed to align sections: {t}",
-            .{coff.mf.io_err.?},
-        ),
-    };
+    if (coff.isImage()) {
+        coff.alignObjectSections() catch |err| switch (err) {
+            else => |e| return e,
+            error.MappedFileIo => return comp.link_diags.fail(
+                "linker failed to align sections: {t}",
+                .{coff.mf.io_err.?},
+            ),
+        };
+        try coff.flushTlsAlignment();
+    }
     while (try coff.idle()) {}
 
     if (coff.isImage())
-        try coff.reportUndefs();
+        try coff.reportUndefs()
+    else
+        try coff.flushSectionAlignments();
+
+    if (!coff.isImage()) if (comp.zcu) |zcu| if (zcu.generation > 0) {
+        coff.updateSymbolTable() catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            else => |e| return comp.link_diags.fail("linker failed to update symbol table: {t}", .{e}),
+        };
+        while (try coff.idle()) {}
+    };
 
     if (comp.emit_implib) |raw_emit_path| {
         const implib_path = try comp.resolveEmitPathFlush(arena, .artifact, raw_emit_path);
@@ -5995,6 +6114,65 @@ pub fn flush(
     if (coff.options.enable_link_snapshots)
         coff.dumpStderr() catch |err|
             return comp.link_diags.fail("dumping link snapshot failed: {t}", .{err});
+}
+
+/// Windows aligns the thread-local variables of each thread to the alignment in the TLS directory.
+fn flushTlsAlignment(coff: *Coff) !void {
+    const tls_used_sym = (coff.getDefinedGlobal("_tls_used").unwrap() orelse return).get(coff);
+    const tls_si = coff.pseudo_section_table.get(.@".tls") orelse return;
+    var alignment: Alignment = .@"1";
+    var section_oni = tls_si.node(coff).first(&coff.mf);
+    while (section_oni.unwrap()) |section_ni| : (section_oni = section_ni.next(&coff.mf)) {
+        alignment = alignment.max(coff.contentAlignment(section_ni));
+    }
+
+    const directory_slice = tls_used_sym.ni.unwrap().?.slice(&coff.mf)[tls_used_sym.nodeOffset(coff)..];
+    switch (coff.targetLoad(&coff.optionalHeaderStandardPtr().magic)) {
+        _ => unreachable,
+        inline .PE32, .@"PE32+" => |magic| {
+            const Directory = std.coff.TlsDirectoryEntry(magic);
+            if (directory_slice.len < @sizeOf(Directory)) return;
+            const directory: *Directory = @ptrCast(@alignCast(directory_slice));
+            var characteristics = coff.targetLoad(&directory.characteristics);
+            alignment = alignment.max(.fromByteUnits(characteristics.alignment.toByteUnits() orelse 1));
+            if (alignment.toByteUnits() > max_header_alignment) return coff.base.comp.link_diags.fail(
+                "alignment {d} is too large for a thread-local variable",
+                .{alignment.toByteUnits()},
+            );
+            characteristics.alignment = .fromByteUnits(@intCast(alignment.toByteUnits()));
+            coff.targetStore(&directory.characteristics, characteristics);
+        },
+    }
+}
+
+/// In an update, symbols can change after their entries in the symbol table of an object were written.
+fn updateSymbolTable(coff: *Coff) !void {
+    for (coff.symbol_table.symbols.keys(), coff.symbol_table.symbols.values(), 0..) |si, *sti, index| {
+        const sym = si.get(coff);
+        const is_weak = sym.gmi != .none and sym.flags.weak_external_strat != .none;
+        if (coff.symbolTableEntryPtr(sti.*)) |entry| {
+            const was_weak = entry.storage_class == .WEAK_EXTERNAL;
+            if (is_weak and was_weak) {
+                const tag_index = sym.value.weak_alias_si.sti(coff).unwrap().?;
+                coff.targetStore(&coff.symbolTableWeakExternalAuxEntryPtr(sti.*).?.tag_index, tag_index);
+            } else if (is_weak != was_weak) {
+                // Only a weak symbol has an auxiliary entry, so this symbol needs a new entry. Entries can't
+                // be deleted, so turn the old one and its auxiliary entry into symbols which nothing uses.
+                entry.value = 0;
+                coff.targetStore(&entry.section_number, .ABSOLUTE);
+                entry.storage_class = .STATIC;
+                entry.number_of_aux_symbols = 0;
+                const old_index = sti.unwrap().?;
+                if (was_weak) coff.symbolTableEntryStoragePtr(old_index + 1).* = coff.symbolTableEntryStoragePtr(old_index).*;
+                sti.* = .none;
+            }
+        }
+        try coff.flushSymbolTableEntry(@intCast(index));
+        if (coff.isArchive() and sym.gmi != .none and sym.ni != .none) try coff.ensureMemberSymbol(
+            coff.getNode(Node.known.zcu_member).archive_member,
+            sym.gmi.name(coff),
+        );
+    }
 }
 
 /// Object sections such as `.rdata$a` and `.rdata$b` directly follow each other in their pseudo section,
@@ -6018,15 +6196,7 @@ fn alignObjectSections(coff: *Coff) !void {
         var section_oni = pseudo_si.node(coff).last(mf);
         while (section_oni.unwrap()) |section_ni| : (section_oni = section_ni.prev(mf)) {
             _, const size = section_ni.location(mf).resolve(mf);
-            if (size > 0) {
-                needed = needed.min(section_ni.alignment(mf));
-                var child_oni = section_ni.first(mf);
-                if (child_oni == .none) needed = needed.max(section_ni.alignment(mf));
-                while (child_oni.unwrap()) |child_ni| : (child_oni = child_ni.next(mf)) {
-                    _, const child_size = child_ni.location(mf).resolve(mf);
-                    if (child_size > 0) needed = needed.max(child_ni.alignment(mf));
-                }
-            }
+            if (size > 0) needed = needed.min(section_ni.alignment(mf)).max(coff.contentAlignment(section_ni));
             try needed_alignments.append(gpa, needed);
         }
 
@@ -6302,13 +6472,10 @@ fn genUav(
                 sym.section_number = sec_si.get(coff).section_number;
             },
             else => {
-                if (!outdated and Alignment.compare(
-                    si.get(coff).ni.unwrap().?.alignment(&coff.mf),
-                    .gte,
-                    .fromIp(uav_align),
-                )) {
-                    return;
-                }
+                const ni = si.node(coff);
+                const alignment: Alignment = .fromIp(uav_align);
+                if (alignment.compare(.gt, ni.alignment(&coff.mf))) try ni.realign(gpa, &coff.mf, alignment);
+                if (!outdated) return;
                 si.deleteLocationRelocs(coff);
             },
         }
@@ -7009,12 +7176,7 @@ fn flushMoved(coff: *Coff, ni: MappedFile.Node.Index) !void {
                 coff.symbol_table.pending_shrink = string_table_offset - (symbol_table_loc + symbol_table_size) > 0;
             }
         },
-        .relocation_table => |sn| {
-            coff.targetStore(
-                &sn.header(coff).pointer_to_relocations,
-                @intCast(ni.location(&coff.mf).resolve(&coff.mf)[0]),
-            );
-        },
+        .relocation_table => |sn| coff.flushRelocationTableMoved(sn),
         .relocation_table_entry => {},
         .archive_member_header => |mi| {
             const member = mi.get(coff);
@@ -7253,9 +7415,12 @@ fn flushResized(coff: *Coff, ni: MappedFile.Node.Index) !void {
             const section = &coff.sectionTableSlice()[section_index];
             coff.targetStore(&section.size_of_raw_data, @intCast(size));
             if (coff.isImage() and size > coff.targetLoad(&section.virtual_size)) {
+                // Reserve more, so that the sections after this one don't have to move each time. But
+                // Windows can't load a program that needs more than 2 GiB of address space.
+                const reserved_size = size + @min(size * 3, 64 * 1024 * 1024);
                 const virtual_size = std.mem.alignForward(
                     u32,
-                    @intCast(size * 4),
+                    @intCast(reserved_size),
                     coff.optionalHeaderField(.section_alignment),
                 );
                 coff.targetStore(&section.virtual_size, virtual_size);
@@ -7609,6 +7774,9 @@ fn updateExportInner(
             try coff.pendingSymbolTableEntry(exported_si);
             export_sym.flags.weak_external_strat = .alias;
             export_sym.setValue(.{ .weak_alias_si = exported_si });
+        } else if (!coff.isImage()) {
+            export_sym.flags.weak_external_strat = .none;
+            export_sym.setValue(.{ .none = {} });
         }
         try coff.addAlias(alias_syms, exported_si, export_si);
     }
