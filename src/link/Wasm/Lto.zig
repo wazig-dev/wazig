@@ -33,8 +33,6 @@ files: std.ArrayList(File) = .empty,
 stage: Stage = .bitcode,
 /// What symbol resolution found in the bitcode files.
 symbols: std.array_hash_map.Auto(String, Symbol) = .empty,
-/// The file whose copy of a comdat is used.
-comdats: std.array_hash_map.Auto(String, File.Index) = .empty,
 /// Symbols that must stay visible even if no input uses them, such as exports.
 roots: std.array_hash_map.Auto(String, void) = .empty,
 /// The bitcode files that are linked, in link order.
@@ -142,7 +140,6 @@ pub fn deinit(lto: *Lto, gpa: Allocator) void {
     }
     lto.files.deinit(gpa);
     lto.symbols.deinit(gpa);
-    lto.comdats.deinit(gpa);
     lto.roots.deinit(gpa);
     lto.linked.deinit(gpa);
     lto.needed_later.deinit(gpa);
@@ -263,7 +260,6 @@ pub fn startResolve(lto: *Lto) void {
     for (lto.files.items) |*file| file.is_linked = false;
     lto.stage = .bitcode;
     lto.symbols.clearRetainingCapacity();
-    lto.comdats.clearRetainingCapacity();
     lto.roots.clearRetainingCapacity();
     lto.linked.clearRetainingCapacity();
     lto.objects = &.{};
@@ -327,16 +323,24 @@ pub fn linkFile(lto: *Lto, wasm: *Wasm, index: File.Index) link.Error!void {
     try lto.linked.append(gpa, index);
     log.debug("link bitcode {f} {s}", .{ file.path, file.member_name orelse "" });
 
+    // Before the loop below, which can link other files with the same groups.
+    for (file.symbols) |symbol| if (symbol.comdat.unwrap()) |comdat| {
+        _ = try wasm.comdat_owners.getOrPutValue(gpa, comdat, .{ .bitcode = index });
+    };
+
     // `linkMemberIfNeeded` can link other files, but `files` does not grow.
     for (file.symbols) |file_symbol| {
         const name = file_symbol.name;
-        const undefined_ = file_symbol.flags.undefined or !try lto.useComdat(gpa, file_symbol.comdat, index);
+        const undefined_ = file_symbol.flags.undefined or !ownsComdat(wasm, index, file_symbol.comdat);
         const gop = try lto.symbols.getOrPut(gpa, name);
         if (!gop.found_existing) gop.value_ptr.* = .{ .definition = null, .needed = false, .prevails = false };
         if (undefined_) {
             if (file_symbol.flags.weak and file_symbol.flags.undefined) continue;
             gop.value_ptr.needed = true;
-            try wasm.linkMemberIfNeeded(name);
+            if (file_symbol.flags.undefined)
+                try wasm.linkMemberIfNeeded(name)
+            else
+                try wasm.discarded_symbols.append(gpa, name);
             continue;
         }
         const definition: Symbol.Definition = .{
@@ -379,11 +383,12 @@ pub fn needLater(lto: *Lto, gpa: Allocator, name: String, member: ?*const Wasm.L
     return true;
 }
 
-/// Whether the file has the copy of the comdat that is used.
-fn useComdat(lto: *Lto, gpa: Allocator, comdat: Wasm.OptionalString, index: File.Index) Allocator.Error!bool {
-    const gop = try lto.comdats.getOrPut(gpa, comdat.unwrap() orelse return true);
-    if (!gop.found_existing) gop.value_ptr.* = index;
-    return gop.value_ptr.* == index;
+/// Whether the output has the copy of the COMDAT group that is in the file.
+fn ownsComdat(wasm: *const Wasm, index: File.Index, comdat: Wasm.OptionalString) bool {
+    return switch (wasm.comdat_owners.get(comdat.unwrap() orelse return true).?) {
+        .object => false,
+        .bitcode => |owner| owner == index,
+    };
 }
 
 /// Compiles the bitcode that is linked, and replaces it with the objects. Returns false if symbol
@@ -404,6 +409,7 @@ pub fn compile(lto: *Lto, wasm: *Wasm) link.Error!bool {
             if (symbol.flags.undefined) if (symbol.name.unwrap()) |name| try wasm.linkMemberIfNeeded(name);
         }
     }
+    try wasm.linkMembersForDiscarded();
     return lto.needed_later.count() == needed_before;
 }
 
