@@ -39,6 +39,9 @@
         .wasm_cxx_weak = .{
             .path = "wasm_cxx_weak",
         },
+        .wasm_link_order = .{
+            .path = "wasm_link_order",
+        },
         .wasm_linker_tags = .{
             .path = "wasm_linker_tags",
         },

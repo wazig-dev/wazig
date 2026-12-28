@@ -275,8 +275,6 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         }
     }
 
-    // The previous update may have found the entry in Zig code that no longer exists.
-    if (wasm.entry_resolution.isNavOrUnresolved(wasm)) wasm.entry_resolution = .unresolved;
     const entry_name = if (wasm.entry_resolution == .unresolved) wasm.entry_name else .none;
 
     if (comp.zcu) |zcu| {
@@ -671,12 +669,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 id.flags(wasm).binding == .strong
             else
                 false;
-            if (has_export or has_strong_import) {
-                if (import.resolution != .unresolved and import.resolution.unpack(wasm) == .weak_function) {
-                    import.resolution = .unresolved;
-                }
-                continue;
-            }
+            if (has_export or has_strong_import) continue;
             if (import.resolution == .unresolved) {
                 const import_index: Wasm.FunctionImport.Index = @fromBackingInt(@intCast(i));
                 try wasm.markFunctionImport(name, import, import_index);
@@ -773,11 +766,9 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
 
     if (entry_name.unwrap()) |name| {
         if (wasm.entry_resolution == .unresolved) {
-            if ((target.os.tag == .wasip2 or target.os.tag == .wasip3) and comp.config.wasi_exec_model == .reactor and
-                name == wasm.preloaded_strings._initialize)
-            {
-                wasm.entry_name = .none;
-            } else {
+            const is_optional = (target.os.tag == .wasip2 or target.os.tag == .wasip3) and
+                comp.config.wasi_exec_model == .reactor and name == wasm.preloaded_strings._initialize;
+            if (!is_optional) {
                 var err = try diags.addErrorWithNotes(1);
                 try err.addMsg("entry symbol '{s}' missing", .{name.slice(wasm)});
                 err.addNote("'-fno-entry' suppresses this error", .{});
@@ -842,20 +833,26 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         const out_index = Wasm.OutputFunctionIndex.fromIpNavOptional(wasm, nav_index) orelse continue;
         f.indirect_function_table.putAssumeCapacity(out_index, {});
     }
-    for (wasm.object_indirect_function_import_set.keys()) |symbol_name|
+    for (wasm.object_indirect_function_import_set.keys()) |symbol_name| {
+        if (wasm.isUndefinedWeakFunction(symbol_name)) continue;
         f.indirect_function_table.putAssumeCapacity(.fromSymbolName(wasm, symbol_name), {});
+    }
     for (wasm.object_indirect_function_set.keys()) |object_function_index|
         f.indirect_function_table.putAssumeCapacity(.fromObjectFunction(wasm, object_function_index), {});
 
     try f.sorted_init_funcs.ensureUnusedCapacity(gpa, wasm.object_init_funcs.items.len);
-    for (wasm.object_init_funcs.items) |init_func| {
-        const func = init_func.function_index.ptr(wasm);
-        if (!func.object_index.ptr(wasm).is_included) continue;
-        f.sorted_init_funcs.appendAssumeCapacity(init_func);
+    for (wasm.objects.items) |*object| {
+        if (!object.is_included) continue;
+        for (wasm.object_init_funcs.items[object.init_funcs.off..][0..object.init_funcs.len]) |init_func| {
+            var resolved = init_func;
+            resolved.function_index = init_func.resolve(wasm);
+            f.sorted_init_funcs.appendAssumeCapacity(resolved);
+        }
     }
     if (f.sorted_init_funcs.items.len > 0) {
-        // Zig has no constructors so these are only for object file inputs.
-        mem.sortUnstable(Wasm.InitFunc, f.sorted_init_funcs.items, {}, Wasm.InitFunc.lessThan);
+        // Zig has no constructors so these are only for object file inputs. Those of the same
+        // priority run in link order.
+        mem.sort(Wasm.InitFunc, f.sorted_init_funcs.items, {}, Wasm.InitFunc.lessThan);
         if (!is_obj) try wasm.functions.put(gpa, .__wasm_call_ctors, {});
     }
 

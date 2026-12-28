@@ -30,16 +30,6 @@ start_function: Wasm.OptionalObjectFunctionIndex,
 features: Wasm.Feature.Set,
 /// Points into `Wasm.object_functions`
 functions: RelativeSlice,
-/// Points into `Wasm.object_function_imports`
-function_imports: RelativeSlice,
-/// Points into `Wasm.object_global_imports`
-global_imports: RelativeSlice,
-/// Points into `Wasm.object_tag_imports`
-tag_imports: RelativeSlice,
-/// Points into `Wasm.object_table_imports`
-table_imports: RelativeSlice,
-// Points into `Wasm.object_data_imports`
-data_imports: RelativeSlice,
 /// Points into Wasm object_custom_segments
 custom_segments: RelativeSlice,
 /// Points into Wasm object_init_funcs
@@ -52,7 +42,13 @@ code_section_index: ?Wasm.ObjectSectionIndex,
 global_section_index: ?Wasm.ObjectSectionIndex,
 /// Guaranteed to be non-null when data segments has nonzero length.
 data_section_index: ?Wasm.ObjectSectionIndex,
+/// Whether the output contains anything of this object.
 is_included: bool,
+/// Whether the constructors run even if nothing refers to the object, unlike those of a member of a
+/// static library.
+is_root: bool,
+/// The symbol table, which `resolve` reads in every update.
+linking: ScratchSpace,
 
 pub const RelativeSlice = struct {
     off: u32,
@@ -220,6 +216,7 @@ pub const Symbol = struct {
     };
 };
 
+/// What the symbol table of an object refers to, with indexes of the object. Kept for `resolve`.
 pub const ScratchSpace = struct {
     func_types: std.ArrayList(Wasm.FunctionType.Index) = .empty,
     func_type_indexes: std.ArrayList(FuncTypeIndex) = .empty,
@@ -300,18 +297,6 @@ pub const ScratchSpace = struct {
         ss.segment_info.deinit(gpa);
         ss.* = undefined;
     }
-
-    fn clear(ss: *ScratchSpace) void {
-        ss.exports.clearRetainingCapacity();
-        ss.func_types.clearRetainingCapacity();
-        ss.func_type_indexes.clearRetainingCapacity();
-        ss.func_imports.clearRetainingCapacity();
-        ss.global_imports.clearRetainingCapacity();
-        ss.tag_imports.clearRetainingCapacity();
-        ss.table_imports.clearRetainingCapacity();
-        ss.symbol_table.clearRetainingCapacity();
-        ss.segment_info.clearRetainingCapacity();
-    }
 };
 
 /// With LTO, compilers write LLVM bitcode instead of WebAssembly objects.
@@ -332,8 +317,6 @@ pub fn parse(
     bytes: []const u8,
     path: Path,
     archive_member_name: ?[]const u8,
-    host_name: Wasm.OptionalString,
-    ss: *ScratchSpace,
     must_link: bool,
     gc_sections: bool,
 ) anyerror!Object {
@@ -364,16 +347,13 @@ pub fn parse(
     const tags_start: u32 = @intCast(wasm.object_tags.items.len);
     const init_funcs_start: u32 = @intCast(wasm.object_init_funcs.items.len);
     const comdats_start: u32 = @intCast(wasm.object_comdats.items.len);
-    const function_imports_start: u32 = @intCast(wasm.object_function_imports.entries.len);
-    const global_imports_start: u32 = @intCast(wasm.object_global_imports.entries.len);
-    const tag_imports_start: u32 = @intCast(wasm.object_tag_imports.entries.len);
-    const table_imports_start: u32 = @intCast(wasm.object_table_imports.entries.len);
-    const data_imports_start: u32 = @intCast(wasm.object_data_imports.entries.len);
     const local_section_index_base = wasm.object_total_sections;
     const object_index: Wasm.ObjectIndex = @fromBackingInt(@intCast(wasm.objects.items.len));
     const source_location: Wasm.SourceLocation = .fromObject(object_index, wasm);
 
-    ss.clear();
+    var linking: ScratchSpace = .{};
+    errdefer linking.deinit(gpa);
+    const ss = &linking;
 
     var start_function: Wasm.OptionalObjectFunctionIndex = .none;
     var opt_features: ?Wasm.Feature.Set = null;
@@ -451,7 +431,7 @@ pub fn parse(
                                     func.* = .{
                                         .priority = priority,
                                         .function_index = sym.pointee.function,
-                                        .symbol_name = sym.name,
+                                        .symbol_name = if (sym.flags.binding == .local) .none else sym.name,
                                     };
                                 }
                             },
@@ -1254,469 +1234,85 @@ pub fn parse(
         });
     }
 
-    // Apply symbol table information.
-    for (ss.symbol_table.items) |symbol| switch (symbol.pointee) {
-        .function_import => |index| {
-            const ptr = index.ptr(ss);
-            const name = symbol.name.unwrap() orelse ptr.name;
-            if (symbol.flags.binding == .local) {
-                diags.addParseError(path, "local symbol '{s}' references import", .{name.slice(wasm)});
-                continue;
-            }
-            const gop = try wasm.object_function_imports.getOrPut(gpa, name);
-            const fn_ty_index = ptr.function_index.ptr(ss).*;
-            if (gop.found_existing) {
-                if (gop.value_ptr.type != fn_ty_index) {
-                    const existing_ty = gop.value_ptr.type.ptr(wasm);
-                    const new_ty = fn_ty_index.ptr(wasm);
-                    if (gop.value_ptr.resolution == .unresolved and existing_ty.params.slice(wasm).len == 0 and existing_ty.returns.slice(wasm).len == 0) {
-                        gop.value_ptr.type = fn_ty_index;
-                    } else if (new_ty.params.slice(wasm).len == 0 and new_ty.returns.slice(wasm).len == 0) {
-                        // Ignore dummy () -> void signature from vtable/address-only reference.
-                    } else {
-                        var err = try diags.addErrorWithNotes(2);
-                        try err.addMsg("symbol '{s}' mismatching function signatures", .{name.slice(wasm)});
-                        gop.value_ptr.source_location.addNote(&err, "imported as {f} here", .{
-                            gop.value_ptr.type.fmt(wasm),
-                        });
-                        source_location.addNote(&err, "imported as {f} here", .{fn_ty_index.fmt(wasm)});
-                        continue;
-                    }
-                }
-                if (gop.value_ptr.resolution == .unresolved) {
-                    if (gop.value_ptr.module_name != ptr.module_name.toOptional()) {
-                        var err = try diags.addErrorWithNotes(2);
-                        try err.addMsg("symbol '{s}' mismatching module names", .{name.slice(wasm)});
-                        if (gop.value_ptr.module_name.slice(wasm)) |module_name| {
-                            gop.value_ptr.source_location.addNote(&err, "module '{s}' here", .{module_name});
-                        } else {
-                            gop.value_ptr.source_location.addNote(&err, "no module here", .{});
-                        }
-                        source_location.addNote(&err, "module '{s}' here", .{ptr.module_name.slice(wasm)});
-                        continue;
-                    }
-                    if (gop.value_ptr.name != ptr.name) {
-                        var err = try diags.addErrorWithNotes(2);
-                        try err.addMsg("symbol '{s}' mismatching import names", .{name.slice(wasm)});
-                        gop.value_ptr.source_location.addNote(&err, "imported as '{s}' here", .{gop.value_ptr.name.slice(wasm)});
-                        source_location.addNote(&err, "imported as '{s}' here", .{ptr.name.slice(wasm)});
-                        continue;
-                    }
-                    mergeUndefinedSymbolFlags(&gop.value_ptr.flags, symbol.flags, source_location, &gop.value_ptr.source_location);
-                }
-            } else {
-                gop.value_ptr.* = .{
-                    .flags = symbol.flags,
-                    .module_name = ptr.module_name.toOptional(),
-                    .name = ptr.name,
-                    .source_location = source_location,
-                    .resolution = .unresolved,
-                    .type = fn_ty_index,
-                };
-            }
+    // Apply segment_info.
+    const data_segments = wasm.object_data_segments.items[data_segment_start..];
+    if (data_segments.len != ss.segment_info.items.len) {
+        return diags.failParse(path, "expected {d} segment_info entries; found {d}", .{
+            data_segments.len, ss.segment_info.items.len,
+        });
+    }
+    for (data_segments, ss.segment_info.items) |*data, info| {
+        data.name = info.name.toOptional();
+        data.flags = .{
+            .is_passive = data.flags.is_passive,
+            .strings = info.flags.strings,
+            .tls = info.flags.tls,
+            .retain = info.flags.retain,
+            .alignment = info.flags.alignment,
+        };
+    }
+
+    for (wasm.object_init_funcs.items[init_funcs_start..]) |init_func| {
+        const func = init_func.function_index.ptr(wasm);
+        const params = func.type_index.ptr(wasm).params.slice(wasm);
+        if (params.len != 0) diags.addError("constructor function '{s}' has non-empty parameter list", .{
+            func.name.slice(wasm) orelse "(unnamed)",
+        });
+    }
+
+    const functions_len: u32 = @intCast(wasm.object_functions.items.len - functions_start);
+    if (functions_len > 0 and code_section_index == null)
+        return diags.failParse(path, "code section missing ({d} functions)", .{functions_len});
+
+    // `resolve` does not need these.
+    ss.func_type_indexes.clearAndFree(gpa);
+    ss.segment_info.clearAndFree(gpa);
+
+    return .{
+        .version = version,
+        .path = path,
+        .archive_member_name = try wasm.internOptionalString(archive_member_name),
+        .start_function = start_function,
+        .features = features,
+        .functions = .{
+            .off = functions_start,
+            .len = functions_len,
         },
-        .global_import => |index| {
-            const ptr = index.ptr(ss);
-            const name = symbol.name.unwrap() orelse ptr.name;
-            if (symbol.flags.binding == .local) {
-                diags.addParseError(path, "local symbol '{s}' references import", .{name.slice(wasm)});
-                continue;
-            }
-            const gop = try wasm.object_global_imports.getOrPut(gpa, name);
-            if (gop.found_existing) {
-                const existing_ty = gop.value_ptr.type();
-                if (ptr.valtype != existing_ty.valtype) {
-                    var err = try diags.addErrorWithNotes(2);
-                    try err.addMsg("symbol '{s}' mismatching global types", .{name.slice(wasm)});
-                    gop.value_ptr.source_location.addNote(&err, "type {s} here", .{@tagName(existing_ty.valtype)});
-                    source_location.addNote(&err, "type {s} here", .{@tagName(ptr.valtype)});
-                    continue;
-                }
-                if (ptr.mutable != existing_ty.mutable and !linkerDefinesGlobalMutability(wasm, name)) {
-                    var err = try diags.addErrorWithNotes(2);
-                    try err.addMsg("symbol '{s}' mismatching global mutability", .{name.slice(wasm)});
-                    gop.value_ptr.source_location.addNote(&err, "{s} here", .{
-                        if (existing_ty.mutable) "mutable" else "not mutable",
-                    });
-                    source_location.addNote(&err, "{s} here", .{
-                        if (ptr.mutable) "mutable" else "not mutable",
-                    });
-                    continue;
-                }
-                if (gop.value_ptr.resolution == .unresolved) {
-                    if (gop.value_ptr.module_name != ptr.module_name.toOptional()) {
-                        var err = try diags.addErrorWithNotes(2);
-                        try err.addMsg("symbol '{s}' mismatching module names", .{name.slice(wasm)});
-                        if (gop.value_ptr.module_name.slice(wasm)) |module_name| {
-                            gop.value_ptr.source_location.addNote(&err, "module '{s}' here", .{module_name});
-                        } else {
-                            gop.value_ptr.source_location.addNote(&err, "no module here", .{});
-                        }
-                        source_location.addNote(&err, "module '{s}' here", .{ptr.module_name.slice(wasm)});
-                        continue;
-                    }
-                    if (gop.value_ptr.name != ptr.name) {
-                        var err = try diags.addErrorWithNotes(2);
-                        try err.addMsg("symbol '{s}' mismatching import names", .{name.slice(wasm)});
-                        gop.value_ptr.source_location.addNote(&err, "imported as '{s}' here", .{gop.value_ptr.name.slice(wasm)});
-                        source_location.addNote(&err, "imported as '{s}' here", .{ptr.name.slice(wasm)});
-                        continue;
-                    }
-                }
-            } else {
-                gop.value_ptr.* = .{
-                    .flags = symbol.flags,
-                    .module_name = ptr.module_name.toOptional(),
-                    .name = ptr.name,
-                    .source_location = source_location,
-                    .resolution = .unresolved,
-                };
-                gop.value_ptr.flags.global_type = .{
-                    .valtype = .from(ptr.valtype),
-                    .mutable = ptr.mutable,
-                };
-            }
+        .init_funcs = .{
+            .off = init_funcs_start,
+            .len = @intCast(wasm.object_init_funcs.items.len - init_funcs_start),
         },
-        .tag_import => |index| {
-            const ptr = index.ptr(ss);
-            const name = symbol.name.unwrap() orelse ptr.name;
-            if (symbol.flags.binding == .local) {
-                diags.addParseError(path, "local symbol '{s}' references import", .{name.slice(wasm)});
-                continue;
-            }
-            const type_index = ptr.type_index.ptr(ss).*;
-            const gop = try wasm.object_tag_imports.getOrPut(gpa, name);
-            if (gop.found_existing) {
-                if (gop.value_ptr.type != type_index) {
-                    var err = try diags.addErrorWithNotes(2);
-                    try err.addMsg("symbol '{s}' mismatching tag signatures", .{name.slice(wasm)});
-                    gop.value_ptr.source_location.addNote(&err, "tag has type {f} here", .{
-                        gop.value_ptr.type.fmt(wasm),
-                    });
-                    source_location.addNote(&err, "tag has type {f} here", .{type_index.fmt(wasm)});
-                    continue;
-                }
-                if (gop.value_ptr.resolution == .unresolved) {
-                    if (gop.value_ptr.module_name != ptr.module_name.toOptional()) {
-                        var err = try diags.addErrorWithNotes(2);
-                        try err.addMsg("symbol '{s}' mismatching module names", .{name.slice(wasm)});
-                        if (gop.value_ptr.module_name.slice(wasm)) |module_name| {
-                            gop.value_ptr.source_location.addNote(&err, "module '{s}' here", .{module_name});
-                        } else {
-                            gop.value_ptr.source_location.addNote(&err, "no module here", .{});
-                        }
-                        source_location.addNote(&err, "module '{s}' here", .{ptr.module_name.slice(wasm)});
-                        continue;
-                    }
-                    if (gop.value_ptr.name != ptr.name) {
-                        var err = try diags.addErrorWithNotes(2);
-                        try err.addMsg("symbol '{s}' mismatching import names", .{name.slice(wasm)});
-                        gop.value_ptr.source_location.addNote(&err, "imported as '{s}' here", .{gop.value_ptr.name.slice(wasm)});
-                        source_location.addNote(&err, "imported as '{s}' here", .{ptr.name.slice(wasm)});
-                        continue;
-                    }
-                }
-            } else {
-                gop.value_ptr.* = .{
-                    .flags = symbol.flags,
-                    .module_name = ptr.module_name.toOptional(),
-                    .name = ptr.name,
-                    .source_location = source_location,
-                    .resolution = .unresolved,
-                    .type = type_index,
-                };
-            }
+        .comdats = .{
+            .off = comdats_start,
+            .len = @intCast(wasm.object_comdats.items.len - comdats_start),
         },
-        .table_import => |index| {
-            const ptr = index.ptr(ss);
-            const name = symbol.name.unwrap() orelse ptr.name;
-            if (symbol.flags.binding == .local) {
-                diags.addParseError(path, "local symbol '{s}' references import", .{name.slice(wasm)});
-                continue;
-            }
-            const gop = try wasm.object_table_imports.getOrPut(gpa, name);
-            if (gop.found_existing) {
-                const existing_reftype = gop.value_ptr.flags.ref_type.to();
-                if (ptr.ref_type != existing_reftype) {
-                    var err = try diags.addErrorWithNotes(2);
-                    try err.addMsg("symbol '{s}' mismatching table reftypes", .{name.slice(wasm)});
-                    gop.value_ptr.source_location.addNote(&err, "{s} here", .{@tagName(existing_reftype)});
-                    source_location.addNote(&err, "{s} here", .{@tagName(ptr.ref_type)});
-                    continue;
-                }
-                if (gop.value_ptr.module_name != ptr.module_name) {
-                    var err = try diags.addErrorWithNotes(2);
-                    try err.addMsg("symbol '{s}' mismatching module names", .{name.slice(wasm)});
-                    gop.value_ptr.source_location.addNote(&err, "module '{s}' here", .{
-                        gop.value_ptr.module_name.slice(wasm),
-                    });
-                    source_location.addNote(&err, "module '{s}' here", .{ptr.module_name.slice(wasm)});
-                    continue;
-                }
-                if (gop.value_ptr.name != ptr.name) {
-                    var err = try diags.addErrorWithNotes(2);
-                    try err.addMsg("symbol '{s}' mismatching import names", .{name.slice(wasm)});
-                    gop.value_ptr.source_location.addNote(&err, "imported as '{s}' here", .{gop.value_ptr.name.slice(wasm)});
-                    source_location.addNote(&err, "imported as '{s}' here", .{ptr.name.slice(wasm)});
-                    continue;
-                }
-                if (symbol.flags.binding == .strong) gop.value_ptr.flags.binding = .strong;
-                if (!symbol.flags.visibility_hidden) gop.value_ptr.flags.visibility_hidden = false;
-                if (symbol.flags.no_strip) gop.value_ptr.flags.no_strip = true;
-            } else {
-                gop.value_ptr.* = .{
-                    .flags = symbol.flags,
-                    .module_name = ptr.module_name,
-                    .name = ptr.name,
-                    .source_location = source_location,
-                    .resolution = .unresolved,
-                    .limits_min = ptr.limits_min,
-                    .limits_max = ptr.limits_max,
-                };
-                gop.value_ptr.flags.limits_has_max = ptr.limits_has_max;
-                gop.value_ptr.flags.limits_is_shared = ptr.limits_is_shared;
-                gop.value_ptr.flags.ref_type = .from(ptr.ref_type);
-            }
+        .custom_segments = .{
+            .off = custom_segment_start,
+            .len = @intCast(wasm.object_custom_segments.entries.len - custom_segment_start),
         },
-        .data_import => {
-            const name = symbol.name.unwrap().?;
-            if (symbol.flags.binding == .local) {
-                diags.addParseError(path, "local symbol '{s}' references import", .{name.slice(wasm)});
-                continue;
-            }
-            const gop = try wasm.object_data_imports.getOrPut(gpa, name);
-            if (gop.found_existing) {
-                if (gop.value_ptr.resolution == .unresolved) {
-                    mergeUndefinedSymbolFlags(&gop.value_ptr.flags, symbol.flags, source_location, &gop.value_ptr.source_location);
-                }
-            } else {
-                gop.value_ptr.* = .{
-                    .flags = symbol.flags,
-                    .source_location = source_location,
-                    .resolution = .unresolved,
-                };
-            }
-        },
-        .function => |index| {
-            assert(!symbol.flags.undefined);
-            const ptr = index.ptr(wasm);
-            if (ptr.name == .none or
-                (ptr.flags.binding == .weak and symbol.flags.binding != .weak))
-            {
-                ptr.name = symbol.name;
-                ptr.flags = symbol.flags;
-            }
-            if (symbol.flags.binding == .local) continue; // No participation in symbol resolution.
-            const name = symbol.name.unwrap().?;
-            const gop = try wasm.object_function_imports.getOrPut(gpa, name);
-            if (gop.found_existing) {
-                if (gop.value_ptr.type != ptr.type_index) {
-                    const existing_ty = gop.value_ptr.type.ptr(wasm);
-                    if (gop.value_ptr.resolution == .unresolved and existing_ty.params.slice(wasm).len == 0 and existing_ty.returns.slice(wasm).len == 0) {
-                        gop.value_ptr.type = ptr.type_index;
-                    } else {
-                        var err = try diags.addErrorWithNotes(2);
-                        try err.addMsg("function signature mismatch: {s}", .{name.slice(wasm)});
-                        gop.value_ptr.source_location.addNote(&err, "exported as {f} here", .{
-                            ptr.type_index.fmt(wasm),
-                        });
-                        const word = if (gop.value_ptr.resolution == .unresolved) "imported" else "exported";
-                        source_location.addNote(&err, "{s} as {f} here", .{ word, gop.value_ptr.type.fmt(wasm) });
-                        continue;
-                    }
-                }
-                const new_resolution: Wasm.FunctionImport.Resolution = .fromObjectFunction(wasm, index);
-                if (gop.value_ptr.resolution == new_resolution) {
-                    if (symbol.flags.binding == .strong) gop.value_ptr.flags.binding = .strong;
-                    if (!symbol.flags.visibility_hidden) gop.value_ptr.flags.visibility_hidden = false;
-                    if (symbol.flags.exported) gop.value_ptr.flags.exported = true;
-                    if (symbol.flags.no_strip) gop.value_ptr.flags.no_strip = true;
-                    continue;
-                }
-                if (gop.value_ptr.resolution == .unresolved or
-                    (gop.value_ptr.flags.binding == .weak and symbol.flags.binding != .weak))
-                {
-                    gop.value_ptr.source_location = source_location;
-                    gop.value_ptr.module_name = host_name;
-                    gop.value_ptr.resolution = .fromObjectFunction(wasm, index);
-                    gop.value_ptr.flags = symbol.flags;
-                    continue;
-                }
-                if (symbol.flags.binding == .weak) {
-                    // Keep the existing one.
-                    continue;
-                }
-                var err = try diags.addErrorWithNotes(2);
-                try err.addMsg("symbol collision: {s}", .{name.slice(wasm)});
-                gop.value_ptr.source_location.addNote(&err, "exported as {f} here", .{ptr.type_index.fmt(wasm)});
-                source_location.addNote(&err, "exported as {f} here", .{gop.value_ptr.type.fmt(wasm)});
-                continue;
-            } else {
-                gop.value_ptr.* = .{
-                    .flags = symbol.flags,
-                    .module_name = host_name,
-                    .name = name,
-                    .source_location = source_location,
-                    .resolution = .fromObjectFunction(wasm, index),
-                    .type = ptr.type_index,
-                };
-            }
-        },
-        .global => |index| {
-            assert(!symbol.flags.undefined);
-            const ptr = index.ptr(wasm);
-            ptr.name = symbol.name;
-            ptr.flags = symbol.flags;
-            if (symbol.flags.binding == .local) continue; // No participation in symbol resolution.
-            const name = symbol.name.unwrap().?;
-            const new_ty = ptr.type();
-            const gop = try wasm.object_global_imports.getOrPut(gpa, name);
-            if (gop.found_existing) {
-                const existing_ty = gop.value_ptr.type();
-                if (new_ty.valtype != existing_ty.valtype) {
-                    var err = try diags.addErrorWithNotes(2);
-                    try err.addMsg("symbol '{s}' mismatching global types", .{name.slice(wasm)});
-                    gop.value_ptr.source_location.addNote(&err, "type {s} here", .{@tagName(existing_ty.valtype)});
-                    source_location.addNote(&err, "type {s} here", .{@tagName(new_ty.valtype)});
-                    continue;
-                }
-                if (new_ty.mutable != existing_ty.mutable) {
-                    var err = try diags.addErrorWithNotes(2);
-                    try err.addMsg("symbol '{s}' mismatching global mutability", .{name.slice(wasm)});
-                    gop.value_ptr.source_location.addNote(&err, "{s} here", .{
-                        if (existing_ty.mutable) "mutable" else "not mutable",
-                    });
-                    source_location.addNote(&err, "{s} here", .{
-                        if (new_ty.mutable) "mutable" else "not mutable",
-                    });
-                    continue;
-                }
-                if (gop.value_ptr.resolution == .unresolved or gop.value_ptr.flags.binding == .weak) {
-                    // Intentional: if they're both weak, take the last one.
-                    gop.value_ptr.source_location = source_location;
-                    gop.value_ptr.module_name = host_name;
-                    gop.value_ptr.resolution = .fromObjectGlobal(wasm, index);
-                    gop.value_ptr.flags = symbol.flags;
-                    continue;
-                }
-                if (ptr.flags.binding == .weak) {
-                    // Keep the existing one.
-                    continue;
-                }
-                var err = try diags.addErrorWithNotes(2);
-                try err.addMsg("symbol collision: {s}", .{name.slice(wasm)});
-                gop.value_ptr.source_location.addNote(&err, "exported as {s} here", .{@tagName(existing_ty.valtype)});
-                source_location.addNote(&err, "exported as {s} here", .{@tagName(new_ty.valtype)});
-                continue;
-            } else {
-                gop.value_ptr.* = .{
-                    .flags = symbol.flags,
-                    .module_name = .none,
-                    .name = name,
-                    .source_location = source_location,
-                    .resolution = .fromObjectGlobal(wasm, index),
-                };
-                gop.value_ptr.flags.global_type = .{
-                    .valtype = .from(new_ty.valtype),
-                    .mutable = new_ty.mutable,
-                };
-            }
-        },
-        .tag => |index| {
-            assert(!symbol.flags.undefined);
-            const ptr = index.ptr(wasm);
-            ptr.name = symbol.name;
-            ptr.flags = symbol.flags;
-            if (symbol.flags.binding == .local) continue;
-            const name = symbol.name.unwrap().?;
-            const gop = try wasm.object_tag_imports.getOrPut(gpa, name);
-            if (gop.found_existing) {
-                if (gop.value_ptr.type != ptr.type_index) {
-                    var err = try diags.addErrorWithNotes(2);
-                    try err.addMsg("symbol '{s}' mismatching tag signatures", .{name.slice(wasm)});
-                    gop.value_ptr.source_location.addNote(&err, "tag has type {f} here", .{
-                        gop.value_ptr.type.fmt(wasm),
-                    });
-                    source_location.addNote(&err, "tag has type {f} here", .{ptr.type_index.fmt(wasm)});
-                    continue;
-                }
-                if (gop.value_ptr.resolution == .unresolved or gop.value_ptr.flags.binding == .weak) {
-                    gop.value_ptr.source_location = source_location;
-                    gop.value_ptr.module_name = host_name;
-                    gop.value_ptr.resolution = .fromObjectTag(index);
-                    gop.value_ptr.flags = symbol.flags;
-                    continue;
-                }
-                if (ptr.flags.binding == .weak) continue;
-                var err = try diags.addErrorWithNotes(2);
-                try err.addMsg("symbol collision: {s}", .{name.slice(wasm)});
-                gop.value_ptr.source_location.addNote(&err, "tag has type {f} here", .{
-                    gop.value_ptr.type.fmt(wasm),
-                });
-                source_location.addNote(&err, "tag has type {f} here", .{ptr.type_index.fmt(wasm)});
-                continue;
-            } else {
-                gop.value_ptr.* = .{
-                    .flags = symbol.flags,
-                    .module_name = .none,
-                    .name = name,
-                    .source_location = source_location,
-                    .resolution = .fromObjectTag(index),
-                    .type = ptr.type_index,
-                };
-            }
-        },
-        .table => |i| {
-            assert(!symbol.flags.undefined);
-            const ptr = i.ptr(wasm);
-            ptr.name = symbol.name;
-            ptr.flags = symbol.flags;
-        },
-        .data => |index| {
-            assert(!symbol.flags.undefined);
-            const ptr = index.ptr(wasm);
-            const name = ptr.name;
-            assert(name.toOptional() == symbol.name);
-            ptr.flags = symbol.flags;
-            if (symbol.flags.binding == .local) continue; // No participation in symbol resolution.
-            const gop = try wasm.object_data_imports.getOrPut(gpa, name);
-            if (gop.found_existing) {
-                if (gop.value_ptr.resolution == .unresolved or
-                    (gop.value_ptr.flags.binding == .weak and ptr.flags.binding != .weak))
-                {
-                    gop.value_ptr.source_location = source_location;
-                    gop.value_ptr.resolution = .fromObjectDataIndex(wasm, index);
-                    gop.value_ptr.flags = symbol.flags;
-                    continue;
-                }
-                if (ptr.flags.binding == .weak) {
-                    // Keep the existing one.
-                    continue;
-                }
-                var err = try diags.addErrorWithNotes(2);
-                try err.addMsg("symbol collision: {s}", .{name.slice(wasm)});
-                gop.value_ptr.source_location.addNote(&err, "exported here", .{});
-                source_location.addNote(&err, "exported here", .{});
-                continue;
-            } else {
-                gop.value_ptr.* = .{
-                    .flags = symbol.flags,
-                    .source_location = source_location,
-                    .resolution = .fromObjectDataIndex(wasm, index),
-                };
-            }
-        },
-        .section => |i| {
-            // Name is provided by the section directly; symbol table does not have it.
-            //const ptr = i.ptr(wasm);
-            //ptr.flags = symbol.flags;
-            _ = i;
-            if (symbol.flags.undefined and symbol.flags.binding == .local) {
-                const name = symbol.name.slice(wasm) orelse "(unnamed)";
-                diags.addParseError(path, "local symbol '{s}' references import", .{name});
-            }
-        },
+        .code_section_index = code_section_index,
+        .global_section_index = global_section_index,
+        .data_section_index = data_section_index,
+        .is_included = false,
+        .is_root = must_link or archive_member_name == null,
+        .linking = linking,
     };
+}
+
+/// Adds the symbols of the object to the symbol table of the linker.
+pub fn resolve(object_index: Wasm.ObjectIndex, wasm: *Wasm) Allocator.Error!void {
+    const gpa = wasm.base.comp.gpa;
+    const object = object_index.ptr(wasm);
+    const ss = &object.linking;
+
+    // A function can have more than one symbol, so forget what the previous update chose.
+    for (wasm.object_functions.items[object.functions.off..][0..object.functions.len]) |*function| {
+        function.name = .none;
+        function.flags = .{};
+    }
+    for (ss.symbol_table.items) |symbol| {
+        try resolveSymbol(wasm, ss, symbol, object.path, .fromObject(object_index, wasm));
+    }
 
     // Export names are separate from linker symbol names. This maps exported functions to
     // the global symbol that marks them, if there is one.
@@ -1761,84 +1357,483 @@ pub fn parse(
             },
         }
     }
+}
 
-    // Apply segment_info.
-    const data_segments = wasm.object_data_segments.items[data_segment_start..];
-    if (data_segments.len != ss.segment_info.items.len) {
-        return diags.failParse(path, "expected {d} segment_info entries; found {d}", .{
-            data_segments.len, ss.segment_info.items.len,
-        });
+fn resolveSymbol(
+    wasm: *Wasm,
+    ss: *const ScratchSpace,
+    symbol: Symbol,
+    path: Path,
+    source_location: Wasm.SourceLocation,
+) Allocator.Error!void {
+    const gpa = wasm.base.comp.gpa;
+    const diags = &wasm.base.comp.link_diags;
+    const host_name = wasm.object_host_name;
+    switch (symbol.pointee) {
+        .function_import => |index| {
+            const ptr = index.ptr(ss);
+            const name = symbol.name.unwrap() orelse ptr.name;
+            if (symbol.flags.binding == .local) {
+                diags.addParseError(path, "local symbol '{s}' references import", .{name.slice(wasm)});
+                return;
+            }
+            const gop = try wasm.object_function_imports.getOrPut(gpa, name);
+            const fn_ty_index = ptr.function_index.ptr(ss).*;
+            if (gop.found_existing) {
+                if (gop.value_ptr.type != fn_ty_index) {
+                    const existing_ty = gop.value_ptr.type.ptr(wasm);
+                    const new_ty = fn_ty_index.ptr(wasm);
+                    if (gop.value_ptr.resolution == .unresolved and existing_ty.params.slice(wasm).len == 0 and existing_ty.returns.slice(wasm).len == 0) {
+                        gop.value_ptr.type = fn_ty_index;
+                    } else if (new_ty.params.slice(wasm).len == 0 and new_ty.returns.slice(wasm).len == 0) {
+                        // Ignore dummy () -> void signature from vtable/address-only reference.
+                    } else {
+                        var err = try diags.addErrorWithNotes(2);
+                        try err.addMsg("symbol '{s}' mismatching function signatures", .{name.slice(wasm)});
+                        gop.value_ptr.source_location.addNote(&err, "imported as {f} here", .{
+                            gop.value_ptr.type.fmt(wasm),
+                        });
+                        source_location.addNote(&err, "imported as {f} here", .{fn_ty_index.fmt(wasm)});
+                        return;
+                    }
+                }
+                if (gop.value_ptr.resolution == .unresolved) {
+                    if (gop.value_ptr.module_name != ptr.module_name.toOptional()) {
+                        var err = try diags.addErrorWithNotes(2);
+                        try err.addMsg("symbol '{s}' mismatching module names", .{name.slice(wasm)});
+                        if (gop.value_ptr.module_name.slice(wasm)) |module_name| {
+                            gop.value_ptr.source_location.addNote(&err, "module '{s}' here", .{module_name});
+                        } else {
+                            gop.value_ptr.source_location.addNote(&err, "no module here", .{});
+                        }
+                        source_location.addNote(&err, "module '{s}' here", .{ptr.module_name.slice(wasm)});
+                        return;
+                    }
+                    if (gop.value_ptr.name != ptr.name) {
+                        var err = try diags.addErrorWithNotes(2);
+                        try err.addMsg("symbol '{s}' mismatching import names", .{name.slice(wasm)});
+                        gop.value_ptr.source_location.addNote(&err, "imported as '{s}' here", .{gop.value_ptr.name.slice(wasm)});
+                        source_location.addNote(&err, "imported as '{s}' here", .{ptr.name.slice(wasm)});
+                        return;
+                    }
+                    mergeUndefinedSymbolFlags(&gop.value_ptr.flags, symbol.flags, source_location, &gop.value_ptr.source_location);
+                }
+            } else {
+                gop.value_ptr.* = .{
+                    .flags = symbol.flags,
+                    .module_name = ptr.module_name.toOptional(),
+                    .name = ptr.name,
+                    .source_location = source_location,
+                    .resolution = .unresolved,
+                    .type = fn_ty_index,
+                };
+            }
+        },
+        .global_import => |index| {
+            const ptr = index.ptr(ss);
+            const name = symbol.name.unwrap() orelse ptr.name;
+            if (symbol.flags.binding == .local) {
+                diags.addParseError(path, "local symbol '{s}' references import", .{name.slice(wasm)});
+                return;
+            }
+            const gop = try wasm.object_global_imports.getOrPut(gpa, name);
+            if (gop.found_existing) {
+                const existing_ty = gop.value_ptr.type();
+                if (ptr.valtype != existing_ty.valtype) {
+                    var err = try diags.addErrorWithNotes(2);
+                    try err.addMsg("symbol '{s}' mismatching global types", .{name.slice(wasm)});
+                    gop.value_ptr.source_location.addNote(&err, "type {s} here", .{@tagName(existing_ty.valtype)});
+                    source_location.addNote(&err, "type {s} here", .{@tagName(ptr.valtype)});
+                    return;
+                }
+                if (ptr.mutable != existing_ty.mutable and !linkerDefinesGlobalMutability(wasm, name)) {
+                    var err = try diags.addErrorWithNotes(2);
+                    try err.addMsg("symbol '{s}' mismatching global mutability", .{name.slice(wasm)});
+                    gop.value_ptr.source_location.addNote(&err, "{s} here", .{
+                        if (existing_ty.mutable) "mutable" else "not mutable",
+                    });
+                    source_location.addNote(&err, "{s} here", .{
+                        if (ptr.mutable) "mutable" else "not mutable",
+                    });
+                    return;
+                }
+                if (gop.value_ptr.resolution == .unresolved) {
+                    if (gop.value_ptr.module_name != ptr.module_name.toOptional()) {
+                        var err = try diags.addErrorWithNotes(2);
+                        try err.addMsg("symbol '{s}' mismatching module names", .{name.slice(wasm)});
+                        if (gop.value_ptr.module_name.slice(wasm)) |module_name| {
+                            gop.value_ptr.source_location.addNote(&err, "module '{s}' here", .{module_name});
+                        } else {
+                            gop.value_ptr.source_location.addNote(&err, "no module here", .{});
+                        }
+                        source_location.addNote(&err, "module '{s}' here", .{ptr.module_name.slice(wasm)});
+                        return;
+                    }
+                    if (gop.value_ptr.name != ptr.name) {
+                        var err = try diags.addErrorWithNotes(2);
+                        try err.addMsg("symbol '{s}' mismatching import names", .{name.slice(wasm)});
+                        gop.value_ptr.source_location.addNote(&err, "imported as '{s}' here", .{gop.value_ptr.name.slice(wasm)});
+                        source_location.addNote(&err, "imported as '{s}' here", .{ptr.name.slice(wasm)});
+                        return;
+                    }
+                }
+            } else {
+                gop.value_ptr.* = .{
+                    .flags = symbol.flags,
+                    .module_name = ptr.module_name.toOptional(),
+                    .name = ptr.name,
+                    .source_location = source_location,
+                    .resolution = .unresolved,
+                };
+                gop.value_ptr.flags.global_type = .{
+                    .valtype = .from(ptr.valtype),
+                    .mutable = ptr.mutable,
+                };
+            }
+        },
+        .tag_import => |index| {
+            const ptr = index.ptr(ss);
+            const name = symbol.name.unwrap() orelse ptr.name;
+            if (symbol.flags.binding == .local) {
+                diags.addParseError(path, "local symbol '{s}' references import", .{name.slice(wasm)});
+                return;
+            }
+            const type_index = ptr.type_index.ptr(ss).*;
+            const gop = try wasm.object_tag_imports.getOrPut(gpa, name);
+            if (gop.found_existing) {
+                if (gop.value_ptr.type != type_index) {
+                    var err = try diags.addErrorWithNotes(2);
+                    try err.addMsg("symbol '{s}' mismatching tag signatures", .{name.slice(wasm)});
+                    gop.value_ptr.source_location.addNote(&err, "tag has type {f} here", .{
+                        gop.value_ptr.type.fmt(wasm),
+                    });
+                    source_location.addNote(&err, "tag has type {f} here", .{type_index.fmt(wasm)});
+                    return;
+                }
+                if (gop.value_ptr.resolution == .unresolved) {
+                    if (gop.value_ptr.module_name != ptr.module_name.toOptional()) {
+                        var err = try diags.addErrorWithNotes(2);
+                        try err.addMsg("symbol '{s}' mismatching module names", .{name.slice(wasm)});
+                        if (gop.value_ptr.module_name.slice(wasm)) |module_name| {
+                            gop.value_ptr.source_location.addNote(&err, "module '{s}' here", .{module_name});
+                        } else {
+                            gop.value_ptr.source_location.addNote(&err, "no module here", .{});
+                        }
+                        source_location.addNote(&err, "module '{s}' here", .{ptr.module_name.slice(wasm)});
+                        return;
+                    }
+                    if (gop.value_ptr.name != ptr.name) {
+                        var err = try diags.addErrorWithNotes(2);
+                        try err.addMsg("symbol '{s}' mismatching import names", .{name.slice(wasm)});
+                        gop.value_ptr.source_location.addNote(&err, "imported as '{s}' here", .{gop.value_ptr.name.slice(wasm)});
+                        source_location.addNote(&err, "imported as '{s}' here", .{ptr.name.slice(wasm)});
+                        return;
+                    }
+                }
+            } else {
+                gop.value_ptr.* = .{
+                    .flags = symbol.flags,
+                    .module_name = ptr.module_name.toOptional(),
+                    .name = ptr.name,
+                    .source_location = source_location,
+                    .resolution = .unresolved,
+                    .type = type_index,
+                };
+            }
+        },
+        .table_import => |index| {
+            const ptr = index.ptr(ss);
+            const name = symbol.name.unwrap() orelse ptr.name;
+            if (symbol.flags.binding == .local) {
+                diags.addParseError(path, "local symbol '{s}' references import", .{name.slice(wasm)});
+                return;
+            }
+            const gop = try wasm.object_table_imports.getOrPut(gpa, name);
+            if (gop.found_existing) {
+                const existing_reftype = gop.value_ptr.flags.ref_type.to();
+                if (ptr.ref_type != existing_reftype) {
+                    var err = try diags.addErrorWithNotes(2);
+                    try err.addMsg("symbol '{s}' mismatching table reftypes", .{name.slice(wasm)});
+                    gop.value_ptr.source_location.addNote(&err, "{s} here", .{@tagName(existing_reftype)});
+                    source_location.addNote(&err, "{s} here", .{@tagName(ptr.ref_type)});
+                    return;
+                }
+                if (gop.value_ptr.module_name != ptr.module_name) {
+                    var err = try diags.addErrorWithNotes(2);
+                    try err.addMsg("symbol '{s}' mismatching module names", .{name.slice(wasm)});
+                    gop.value_ptr.source_location.addNote(&err, "module '{s}' here", .{
+                        gop.value_ptr.module_name.slice(wasm),
+                    });
+                    source_location.addNote(&err, "module '{s}' here", .{ptr.module_name.slice(wasm)});
+                    return;
+                }
+                if (gop.value_ptr.name != ptr.name) {
+                    var err = try diags.addErrorWithNotes(2);
+                    try err.addMsg("symbol '{s}' mismatching import names", .{name.slice(wasm)});
+                    gop.value_ptr.source_location.addNote(&err, "imported as '{s}' here", .{gop.value_ptr.name.slice(wasm)});
+                    source_location.addNote(&err, "imported as '{s}' here", .{ptr.name.slice(wasm)});
+                    return;
+                }
+                if (symbol.flags.binding == .strong) gop.value_ptr.flags.binding = .strong;
+                if (!symbol.flags.visibility_hidden) gop.value_ptr.flags.visibility_hidden = false;
+                if (symbol.flags.no_strip) gop.value_ptr.flags.no_strip = true;
+            } else {
+                gop.value_ptr.* = .{
+                    .flags = symbol.flags,
+                    .module_name = ptr.module_name,
+                    .name = ptr.name,
+                    .source_location = source_location,
+                    .resolution = .unresolved,
+                    .limits_min = ptr.limits_min,
+                    .limits_max = ptr.limits_max,
+                };
+                gop.value_ptr.flags.limits_has_max = ptr.limits_has_max;
+                gop.value_ptr.flags.limits_is_shared = ptr.limits_is_shared;
+                gop.value_ptr.flags.ref_type = .from(ptr.ref_type);
+            }
+        },
+        .data_import => {
+            const name = symbol.name.unwrap().?;
+            if (symbol.flags.binding == .local) {
+                diags.addParseError(path, "local symbol '{s}' references import", .{name.slice(wasm)});
+                return;
+            }
+            const gop = try wasm.object_data_imports.getOrPut(gpa, name);
+            if (gop.found_existing) {
+                if (gop.value_ptr.resolution == .unresolved) {
+                    mergeUndefinedSymbolFlags(&gop.value_ptr.flags, symbol.flags, source_location, &gop.value_ptr.source_location);
+                }
+            } else {
+                gop.value_ptr.* = .{
+                    .flags = symbol.flags,
+                    .source_location = source_location,
+                    .resolution = .unresolved,
+                };
+            }
+        },
+        .function => |index| {
+            assert(!symbol.flags.undefined);
+            const ptr = index.ptr(wasm);
+            if (ptr.name == .none or
+                (ptr.flags.binding == .weak and symbol.flags.binding != .weak))
+            {
+                ptr.name = symbol.name;
+                ptr.flags = symbol.flags;
+            }
+            if (symbol.flags.binding == .local) return; // No participation in symbol resolution.
+            const name = symbol.name.unwrap().?;
+            const gop = try wasm.object_function_imports.getOrPut(gpa, name);
+            if (gop.found_existing) {
+                if (gop.value_ptr.type != ptr.type_index) {
+                    const existing_ty = gop.value_ptr.type.ptr(wasm);
+                    if (gop.value_ptr.resolution == .unresolved and existing_ty.params.slice(wasm).len == 0 and existing_ty.returns.slice(wasm).len == 0) {
+                        gop.value_ptr.type = ptr.type_index;
+                    } else {
+                        var err = try diags.addErrorWithNotes(2);
+                        try err.addMsg("function signature mismatch: {s}", .{name.slice(wasm)});
+                        gop.value_ptr.source_location.addNote(&err, "exported as {f} here", .{
+                            ptr.type_index.fmt(wasm),
+                        });
+                        const word = if (gop.value_ptr.resolution == .unresolved) "imported" else "exported";
+                        source_location.addNote(&err, "{s} as {f} here", .{ word, gop.value_ptr.type.fmt(wasm) });
+                        return;
+                    }
+                }
+                const new_resolution: Wasm.FunctionImport.Resolution = .fromObjectFunction(wasm, index);
+                if (gop.value_ptr.resolution == new_resolution) {
+                    if (symbol.flags.binding == .strong) gop.value_ptr.flags.binding = .strong;
+                    if (!symbol.flags.visibility_hidden) gop.value_ptr.flags.visibility_hidden = false;
+                    if (symbol.flags.exported) gop.value_ptr.flags.exported = true;
+                    if (symbol.flags.no_strip) gop.value_ptr.flags.no_strip = true;
+                    return;
+                }
+                if (gop.value_ptr.resolution == .unresolved or
+                    (gop.value_ptr.flags.binding == .weak and symbol.flags.binding != .weak))
+                {
+                    gop.value_ptr.source_location = source_location;
+                    gop.value_ptr.module_name = host_name;
+                    gop.value_ptr.resolution = .fromObjectFunction(wasm, index);
+                    gop.value_ptr.flags = symbol.flags;
+                    return;
+                }
+                if (symbol.flags.binding == .weak) {
+                    // Keep the existing one.
+                    return;
+                }
+                var err = try diags.addErrorWithNotes(2);
+                try err.addMsg("symbol collision: {s}", .{name.slice(wasm)});
+                gop.value_ptr.source_location.addNote(&err, "exported as {f} here", .{ptr.type_index.fmt(wasm)});
+                source_location.addNote(&err, "exported as {f} here", .{gop.value_ptr.type.fmt(wasm)});
+                return;
+            } else {
+                gop.value_ptr.* = .{
+                    .flags = symbol.flags,
+                    .module_name = host_name,
+                    .name = name,
+                    .source_location = source_location,
+                    .resolution = .fromObjectFunction(wasm, index),
+                    .type = ptr.type_index,
+                };
+            }
+        },
+        .global => |index| {
+            assert(!symbol.flags.undefined);
+            const ptr = index.ptr(wasm);
+            ptr.name = symbol.name;
+            ptr.flags = symbol.flags;
+            if (symbol.flags.binding == .local) return; // No participation in symbol resolution.
+            const name = symbol.name.unwrap().?;
+            const new_ty = ptr.type();
+            const gop = try wasm.object_global_imports.getOrPut(gpa, name);
+            if (gop.found_existing) {
+                const existing_ty = gop.value_ptr.type();
+                if (new_ty.valtype != existing_ty.valtype) {
+                    var err = try diags.addErrorWithNotes(2);
+                    try err.addMsg("symbol '{s}' mismatching global types", .{name.slice(wasm)});
+                    gop.value_ptr.source_location.addNote(&err, "type {s} here", .{@tagName(existing_ty.valtype)});
+                    source_location.addNote(&err, "type {s} here", .{@tagName(new_ty.valtype)});
+                    return;
+                }
+                if (new_ty.mutable != existing_ty.mutable) {
+                    var err = try diags.addErrorWithNotes(2);
+                    try err.addMsg("symbol '{s}' mismatching global mutability", .{name.slice(wasm)});
+                    gop.value_ptr.source_location.addNote(&err, "{s} here", .{
+                        if (existing_ty.mutable) "mutable" else "not mutable",
+                    });
+                    source_location.addNote(&err, "{s} here", .{
+                        if (new_ty.mutable) "mutable" else "not mutable",
+                    });
+                    return;
+                }
+                if (gop.value_ptr.resolution == .unresolved or
+                    (gop.value_ptr.flags.binding == .weak and symbol.flags.binding != .weak))
+                {
+                    gop.value_ptr.source_location = source_location;
+                    gop.value_ptr.module_name = host_name;
+                    gop.value_ptr.resolution = .fromObjectGlobal(wasm, index);
+                    gop.value_ptr.flags = symbol.flags;
+                    return;
+                }
+                if (ptr.flags.binding == .weak) {
+                    // Keep the existing one.
+                    return;
+                }
+                var err = try diags.addErrorWithNotes(2);
+                try err.addMsg("symbol collision: {s}", .{name.slice(wasm)});
+                gop.value_ptr.source_location.addNote(&err, "exported as {s} here", .{@tagName(existing_ty.valtype)});
+                source_location.addNote(&err, "exported as {s} here", .{@tagName(new_ty.valtype)});
+                return;
+            } else {
+                gop.value_ptr.* = .{
+                    .flags = symbol.flags,
+                    .module_name = .none,
+                    .name = name,
+                    .source_location = source_location,
+                    .resolution = .fromObjectGlobal(wasm, index),
+                };
+                gop.value_ptr.flags.global_type = .{
+                    .valtype = .from(new_ty.valtype),
+                    .mutable = new_ty.mutable,
+                };
+            }
+        },
+        .tag => |index| {
+            assert(!symbol.flags.undefined);
+            const ptr = index.ptr(wasm);
+            ptr.name = symbol.name;
+            ptr.flags = symbol.flags;
+            if (symbol.flags.binding == .local) return;
+            const name = symbol.name.unwrap().?;
+            const gop = try wasm.object_tag_imports.getOrPut(gpa, name);
+            if (gop.found_existing) {
+                if (gop.value_ptr.type != ptr.type_index) {
+                    var err = try diags.addErrorWithNotes(2);
+                    try err.addMsg("symbol '{s}' mismatching tag signatures", .{name.slice(wasm)});
+                    gop.value_ptr.source_location.addNote(&err, "tag has type {f} here", .{
+                        gop.value_ptr.type.fmt(wasm),
+                    });
+                    source_location.addNote(&err, "tag has type {f} here", .{ptr.type_index.fmt(wasm)});
+                    return;
+                }
+                if (gop.value_ptr.resolution == .unresolved or
+                    (gop.value_ptr.flags.binding == .weak and symbol.flags.binding != .weak))
+                {
+                    gop.value_ptr.source_location = source_location;
+                    gop.value_ptr.module_name = host_name;
+                    gop.value_ptr.resolution = .fromObjectTag(index);
+                    gop.value_ptr.flags = symbol.flags;
+                    return;
+                }
+                if (ptr.flags.binding == .weak) return;
+                var err = try diags.addErrorWithNotes(2);
+                try err.addMsg("symbol collision: {s}", .{name.slice(wasm)});
+                gop.value_ptr.source_location.addNote(&err, "tag has type {f} here", .{
+                    gop.value_ptr.type.fmt(wasm),
+                });
+                source_location.addNote(&err, "tag has type {f} here", .{ptr.type_index.fmt(wasm)});
+                return;
+            } else {
+                gop.value_ptr.* = .{
+                    .flags = symbol.flags,
+                    .module_name = .none,
+                    .name = name,
+                    .source_location = source_location,
+                    .resolution = .fromObjectTag(index),
+                    .type = ptr.type_index,
+                };
+            }
+        },
+        .table => |i| {
+            assert(!symbol.flags.undefined);
+            const ptr = i.ptr(wasm);
+            ptr.name = symbol.name;
+            ptr.flags = symbol.flags;
+        },
+        .data => |index| {
+            assert(!symbol.flags.undefined);
+            const ptr = index.ptr(wasm);
+            const name = ptr.name;
+            assert(name.toOptional() == symbol.name);
+            ptr.flags = symbol.flags;
+            if (symbol.flags.binding == .local) return; // No participation in symbol resolution.
+            const gop = try wasm.object_data_imports.getOrPut(gpa, name);
+            if (gop.found_existing) {
+                if (gop.value_ptr.resolution == .unresolved or
+                    (gop.value_ptr.flags.binding == .weak and ptr.flags.binding != .weak))
+                {
+                    gop.value_ptr.source_location = source_location;
+                    gop.value_ptr.resolution = .fromObjectDataIndex(wasm, index);
+                    gop.value_ptr.flags = symbol.flags;
+                    return;
+                }
+                if (ptr.flags.binding == .weak) {
+                    // Keep the existing one.
+                    return;
+                }
+                var err = try diags.addErrorWithNotes(2);
+                try err.addMsg("symbol collision: {s}", .{name.slice(wasm)});
+                gop.value_ptr.source_location.addNote(&err, "exported here", .{});
+                source_location.addNote(&err, "exported here", .{});
+                return;
+            } else {
+                gop.value_ptr.* = .{
+                    .flags = symbol.flags,
+                    .source_location = source_location,
+                    .resolution = .fromObjectDataIndex(wasm, index),
+                };
+            }
+        },
+        .section => |i| {
+            // Name is provided by the section directly; symbol table does not have it.
+            //const ptr = i.ptr(wasm);
+            //ptr.flags = symbol.flags;
+            _ = i;
+            if (symbol.flags.undefined and symbol.flags.binding == .local) {
+                const name = symbol.name.slice(wasm) orelse "(unnamed)";
+                diags.addParseError(path, "local symbol '{s}' references import", .{name});
+            }
+        },
     }
-    for (data_segments, ss.segment_info.items) |*data, info| {
-        data.name = info.name.toOptional();
-        data.flags = .{
-            .is_passive = data.flags.is_passive,
-            .strings = info.flags.strings,
-            .tls = info.flags.tls,
-            .retain = info.flags.retain,
-            .alignment = info.flags.alignment,
-        };
-    }
-
-    for (wasm.object_init_funcs.items[init_funcs_start..]) |init_func| {
-        const func = init_func.function_index.ptr(wasm);
-        const params = func.type_index.ptr(wasm).params.slice(wasm);
-        if (params.len != 0) diags.addError("constructor function '{s}' has non-empty parameter list", .{
-            func.name.slice(wasm).?,
-        });
-    }
-
-    const functions_len: u32 = @intCast(wasm.object_functions.items.len - functions_start);
-    if (functions_len > 0 and code_section_index == null)
-        return diags.failParse(path, "code section missing ({d} functions)", .{functions_len});
-
-    return .{
-        .version = version,
-        .path = path,
-        .archive_member_name = try wasm.internOptionalString(archive_member_name),
-        .start_function = start_function,
-        .features = features,
-        .functions = .{
-            .off = functions_start,
-            .len = functions_len,
-        },
-        .function_imports = .{
-            .off = function_imports_start,
-            .len = @intCast(wasm.object_function_imports.entries.len - function_imports_start),
-        },
-        .global_imports = .{
-            .off = global_imports_start,
-            .len = @intCast(wasm.object_global_imports.entries.len - global_imports_start),
-        },
-        .tag_imports = .{
-            .off = tag_imports_start,
-            .len = @intCast(wasm.object_tag_imports.entries.len - tag_imports_start),
-        },
-        .table_imports = .{
-            .off = table_imports_start,
-            .len = @intCast(wasm.object_table_imports.entries.len - table_imports_start),
-        },
-        .data_imports = .{
-            .off = data_imports_start,
-            .len = @intCast(wasm.object_data_imports.entries.len - data_imports_start),
-        },
-        .init_funcs = .{
-            .off = init_funcs_start,
-            .len = @intCast(wasm.object_init_funcs.items.len - init_funcs_start),
-        },
-        .comdats = .{
-            .off = comdats_start,
-            .len = @intCast(wasm.object_comdats.items.len - comdats_start),
-        },
-        .custom_segments = .{
-            .off = custom_segment_start,
-            .len = @intCast(wasm.object_custom_segments.entries.len - custom_segment_start),
-        },
-        .code_section_index = code_section_index,
-        .global_section_index = global_section_index,
-        .data_section_index = data_section_index,
-        .is_included = must_link,
-    };
 }
 
 /// Based on the "features" custom section, parses it into a list of
@@ -2071,10 +2066,10 @@ test "relocations must fit in the range that contains them" {
 test "Object.parse bounds checking on empty and truncated inputs" {
     try std.testing.expectError(
         error.BadObjectMagic,
-        Object.parse(undefined, &.{}, undefined, null, .none, undefined, false, false),
+        Object.parse(undefined, &.{}, undefined, null, false, false),
     );
     try std.testing.expectError(
         error.BadObjectMagic,
-        Object.parse(undefined, "\x00asm", undefined, null, .none, undefined, false, false),
+        Object.parse(undefined, "\x00asm", undefined, null, false, false),
     );
 }
