@@ -18892,13 +18892,12 @@ const use_parking_futex = switch (native_os) {
 };
 const use_parking_sleep = switch (native_os) {
     // On Windows, we can implement sleep either with `NtDelayExecution` (which is how `SleepEx` in
-    // kernel32 works) or `NtWaitForAlertByThreadId` (thread parking). We're already using the
-    // latter for futex, so we may as well use it for sleeping too, to maximise code reuse. I'm
-    // also more confident that it will always correctly handle the cancelation race (so "unpark"
-    // before "park" causes "park" to return immediately): it *seems* like alertable sleeps paired
-    // with `NtAlertThread` do actually do this too, but there could be some caveat (e.g. it might
-    // fail under some specific condition), whereas `NtWaitForAlertByThreadId` must reliably trigger
-    // this behavior because `RtlWaitOnAddress` relies on it.
+    // kernel32 works) or `RtlWaitOnAddress` (see `park`). We're already using the latter for futex,
+    // so we may as well use it for sleeping too, to maximise code reuse. I'm also more confident
+    // that it will always correctly handle the cancelation race (so "unpark" before "park" causes
+    // "park" to return immediately): it *seems* like alertable sleeps paired with `NtAlertThread`
+    // do actually do this too, but there could be some caveat (e.g. it might fail under some
+    // specific condition).
     .windows => true,
 
     // These targets have `_lwp_park`, which is superior to POSIX nanosleep because it has a better
@@ -19127,7 +19126,7 @@ const parking_futex = struct {
             _ = bucket.num_waiters.fetchSub(num_removed, .monotonic);
         }
 
-        var unpark_buf: [128]UnparkTid = undefined;
+        var unpark_buf: [128]ParkTid = undefined;
         var unpark_len: usize = 0;
 
         // Finally, unpark the threads.
@@ -19392,10 +19391,16 @@ fn timeoutToWindowsInterval(timeout: Io.Timeout) ?windows.LARGE_INTEGER {
 
 /// The API on NetBSD and Illumos sucks and can unpark spuriously (well, it *can't*, but signals
 /// cause an indistinguishable unblock, and libpthread really likes to leave unparks pending).
-/// As such, on these targets only, we need to pass around a flag to track whether a thread is
+/// As such, on these targets, we need to pass around a flag to track whether a thread is
 /// "actually" being unparked.
+///
+/// On Windows, a thread is parked by waiting for this flag. We can't use the alert of the thread
+/// (`NtWaitForAlertByThreadId`) directly, because the locks in ntdll use it too, and they expect that
+/// nothing else does. When the thread waits for such a lock after a waker can see it, but before it is
+/// parked, that wait can take the alert of the waker. No code between these two points takes a lock,
+/// but the emulator for x86_64 programs on aarch64 does when it translates that code.
 const need_unpark_flag = switch (native_os) {
-    .netbsd, .illumos => true,
+    .windows, .netbsd, .illumos => true,
     else => false,
 };
 const UnparkFlag = if (need_unpark_flag) std.atomic.Value(bool) else void;
@@ -19404,14 +19409,9 @@ const unpark_flag_init: UnparkFlag = if (need_unpark_flag) .init(false);
 /// time, so the caller must not reference values on its stack.
 fn setUnparkFlag(f: *UnparkFlag) void {
     f.store(true, .release);
+    // `f` might already be dangling, but this only uses the address to find the thread.
+    if (is_windows) windows.ntdll.RtlWakeAddressSingle(f);
 }
-
-/// The type passed into `unpark` for the thread ID. You'd think this was just a `std.Thread.Id`,
-/// but it seems that someone at Microsoft forgot how big their TIDs are supposed to be.
-const UnparkTid = switch (native_os) {
-    .windows => usize,
-    else => ParkTid,
-};
 
 const ParkTid = switch (native_os) {
     .haiku => std.c.sem_id,
@@ -19449,27 +19449,26 @@ fn park(
     comptime assert(use_parking_futex or use_parking_sleep);
     switch (native_os) {
         .windows => {
-            const raw_timeout = timeoutToWindowsInterval(timeout);
-            // `RtlWaitOnAddress` passes the futex address in as the first argument to this call,
-            // but it's unclear what that actually does, especially since `NtAlertThreadByThreadId`
-            // does *not* accept the address so the kernel can't really be using it as a hint. An
-            // old Microsoft blog post discusses a more traditional futex-like mechanism in the
-            // kernel which definitely isn't how `RtlWaitOnAddress` works today:
-            //
-            // https://devblogs.microsoft.com/oldnewthing/20160826-00/?p=94185
-            //
-            // ...so it's possible this argument is simply a remnant which no longer does anything
-            // (perhaps the implementation changed during development but someone forgot to remove
-            // this parameter). However, to err on the side of caution, let's match the behavior of
-            // `RtlWaitOnAddress` and pass the pointer, in case the kernel ever does something
-            // stupid such as trying to dereference it.
-            switch (windows.ntdll.NtWaitForAlertByThreadId(
-                addr_hint,
-                if (raw_timeout) |*t| t else null,
-            )) {
-                .ALERTED => return,
-                .TIMEOUT => return error.Timeout,
-                else => unreachable,
+            // The wait can end spuriously, so we need a deadline to continue it.
+            const deadline: Io.Timeout = switch (timeout) {
+                .none, .deadline => timeout,
+                .duration => |d| .{ .deadline = .{
+                    .raw = nowWindows(d.clock).addDuration(.{ .nanoseconds = @max(d.raw.nanoseconds, 0) }),
+                    .clock = d.clock,
+                } },
+            };
+            while (!unpark_flag.swap(false, .acquire)) {
+                const raw_timeout = timeoutToWindowsInterval(deadline);
+                switch (windows.ntdll.RtlWaitOnAddress(
+                    unpark_flag,
+                    &false,
+                    @sizeOf(UnparkFlag),
+                    if (raw_timeout) |*t| t else null,
+                )) {
+                    .SUCCESS => {},
+                    .TIMEOUT => return error.Timeout,
+                    else => unreachable,
+                }
             }
         },
         .netbsd => {
@@ -19530,20 +19529,10 @@ fn park(
     }
 }
 /// `addr_hint` has no semantic effect, but may allow the OS to optimize this operation.
-fn unpark(tids: []const UnparkTid, addr_hint: ?*const anyopaque) void {
+fn unpark(tids: []const ParkTid, addr_hint: ?*const anyopaque) void {
     comptime assert(use_parking_futex or use_parking_sleep);
     switch (native_os) {
-        .windows => {
-            // TODO: this condition is currently disabled because mingw-w64 does not contain this
-            // symbol. Once it's added, enable this check to use the new bulk API where possible.
-            if (false and (builtin.os.version_range.windows.isAtLeast(.win11_dt) orelse false)) {
-                _ = windows.ntdll.NtAlertMultipleThreadByThreadId(tids.ptr, @intCast(tids.len), null, null);
-            } else {
-                for (tids) |tid| {
-                    _ = windows.ntdll.NtAlertThreadByThreadId(@intCast(tid));
-                }
-            }
-        },
+        .windows => {}, // `setUnparkFlag` has unparked the threads already.
         .netbsd => {
             switch (posix.errno(std.c._lwp_unpark_all(@ptrCast(tids.ptr), tids.len, addr_hint))) {
                 .SUCCESS => return,
