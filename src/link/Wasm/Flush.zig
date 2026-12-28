@@ -388,7 +388,8 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                             .protected => false,
                         },
                         .exported = explicit,
-                        .tls = ip.getNav(nav_export.nav_index).resolved.?.@"threadlocal",
+                        .tls = comp.config.any_non_single_threaded and
+                            ip.getNav(nav_export.nav_index).resolved.?.@"threadlocal",
                     },
                 });
                 _ = f.data_imports.swapRemove(nav_export.name);
@@ -814,6 +815,8 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             src_loc.addError(wasm, "undefined data: {s}", .{name.slice(wasm)});
         }
     }
+
+    if (!is_obj) try f.checkTlsAccesses(wasm, allow_undefined);
 
     var object_exports = try ObjectExports.init(gpa, wasm);
     defer object_exports.deinit(gpa);
@@ -2596,6 +2599,50 @@ fn exportedFunctionName(wasm: *const Wasm, func_idx: Wasm.FunctionIndex) ?[]cons
     return null;
 }
 
+/// Each thread has its own thread-local data, so with threads, an access to other data as
+/// thread-local would use a wrong address.
+fn checkTlsAccesses(f: *const Flush, wasm: *Wasm, allow_undefined: bool) !void {
+    for (wasm.tls_accesses.keys(), wasm.tls_accesses.values()) |name, object_index| {
+        try f.checkTlsAccess(wasm, name, .fromObject(object_index, wasm), allow_undefined);
+    }
+
+    const zcu = wasm.base.comp.zcu orelse return;
+    const ip = &zcu.intern_pool;
+    for (wasm.zcu_tls_accesses.keys()) |nav_index| {
+        const ext = ip.getNav(nav_index).getExtern(ip) orelse continue;
+        try f.checkTlsAccess(wasm, wasm.imports.get(ext.owner_nav).?, .zig_object_nofile, allow_undefined);
+    }
+}
+
+fn checkTlsAccess(
+    f: *const Flush,
+    wasm: *Wasm,
+    name: String,
+    access: Wasm.SourceLocation,
+    allow_undefined: bool,
+) !void {
+    const resolution = wasm.dataResolutionByName(name) orelse
+        Wasm.ObjectDataImport.Resolution.fromSyntheticName(wasm, name) orelse {
+        // Without `allow_undefined`, a strong one is reported with other undefined data.
+        if (allow_undefined or !f.data_imports.contains(name)) {
+            access.addError(wasm, "undefined thread-local data: {s}", .{name.slice(wasm)});
+        }
+        return;
+    };
+    const has_threads = wasm.base.comp.config.shared_memory or wasm.hasCooperativeTls();
+    if (!has_threads) return;
+    // The flag of the symbol can be wrong in objects of older versions.
+    if (!resolution.isSynthetic() and resolution.dataLoc(wasm).segment.isTls(wasm)) return;
+    const definition: Wasm.SourceLocation = switch (resolution.unpack(wasm)) {
+        .object => |i| .fromObject(i.ptr(wasm).segment.ptr(wasm).object_index, wasm),
+        else => if (resolution.isSynthetic()) .none else .zig_object_nofile,
+    };
+    var err = try wasm.base.comp.link_diags.addErrorWithNotes(2);
+    try err.addMsg("symbol '{s}' is accessed as thread-local, but it is not", .{name.slice(wasm)});
+    access.addNote(&err, "accessed here", .{});
+    definition.addNote(&err, "defined here", .{});
+}
+
 /// The functions and symbols of the selected entries in `Wasm.object_function_exports`.
 const ObjectExports = struct {
     functions: std.AutoHashMapUnmanaged(Wasm.FunctionIndex, void) = .empty,
@@ -3703,25 +3750,12 @@ const RelocAddr = struct {
     }
 
     fn fromObjectDataTls(wasm: *const Wasm, i: Wasm.ObjectData.Index, addend: i64) RelocAddr {
-        const flush = &wasm.flush_buffer;
-        const data_loc: Wasm.DataLoc = .fromObjectDataIndex(wasm, i);
-        return fromDataLocTls(flush, data_loc, addend);
+        return fromAddr(wasm.tlsOffset(dataAddress(wasm, .fromObjectDataIndex(wasm, i))), addend);
     }
 
+    /// `checkTlsAccesses` makes sure that the symbol is defined.
     fn fromSymbolNameTls(wasm: *const Wasm, name: String, addend: i64) RelocAddr {
-        const flush = &wasm.flush_buffer;
-        if (wasm.dataResolutionByName(name)) |resolution| {
-            return fromDataLocTls(flush, resolution.dataLoc(wasm), addend);
-        }
-        if (wasm.data_imports.get(name)) |id| {
-            return fromDataLocTls(flush, .fromDataImportId(wasm, id), addend);
-        }
-        unreachable;
-    }
-
-    fn fromDataLocTls(flush: *const Flush, data_loc: Wasm.DataLoc, addend: i64) RelocAddr {
-        const tls_start_addr = flush.data_segments.values()[0];
-        return fromAddr(flush.data_segments.get(data_loc.segment).? + data_loc.offset -% tls_start_addr, addend);
+        return fromAddr(wasm.tlsOffset(dataAddress(wasm, wasm.dataResolutionByName(name).?)), addend);
     }
 
     fn fromSymbolName(wasm: *const Wasm, name: String, addend: i64) RelocAddr {

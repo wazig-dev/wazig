@@ -49,6 +49,34 @@ pub fn add(b: *std.Build, optimize: std.builtin.OptimizeMode, run_step: *std.Bui
         &.{},
     );
     run_step.dependOn(&check(b, own_handle, null, "7\n").step);
+
+    // Thread-local access to a variable that is not thread-local. Without threads, it works.
+    const thread_local_data = compileObject(b, "thread_local_data.c", &.{tls_cpu});
+    const thread_local_access = compileObject(b, "thread_local_access.c", &.{tls_cpu});
+    const other_thread_local = compileObject(b, "thread_local_access.c", &.{ tls_cpu, "-DOTHER_TLS" });
+    for ([_]Case{
+        .{ .name = "lld", .inputs = &.{ thread_local_access, thread_local_data }, .args = &.{ "-flld", tls_cpu } },
+        .{ .name = "own", .inputs = &.{ thread_local_access, thread_local_data }, .args = &.{ "-fno-lld", tls_cpu } },
+        .{ .name = "own-tls", .inputs = &.{ other_thread_local, thread_local_data }, .args = &.{ "-fno-lld", tls_cpu } },
+    }) |case| {
+        const module = link(b, optimize, b.fmt("thread-local-{s}.wasm", .{case.name}), case.inputs, case.args, &.{});
+        run_step.dependOn(&check(b, module, null, "63\n").step);
+    }
+    for ([_]Case{
+        .{ .name = "c", .inputs = &.{ thread_local_access, thread_local_data }, .args = &.{} },
+        .{
+            .name = "zig",
+            .inputs = &.{ b.path("thread_local_access.zig"), thread_local_data },
+            .args = &.{ "-fno-llvm", "-fno-single-threaded" },
+        },
+    }) |case| {
+        const command = linkCommand(b, optimize, case.inputs, case.args);
+        command.addArgs(&.{ "-fno-lld", tls_cpu, "--shared-memory", "--max-memory=67108864" });
+        _ = command.addPrefixedOutputFileArg("-femit-bin=", b.fmt("thread-local-{s}.wasm", .{case.name}));
+        command.expectExitCode(1);
+        command.expectStdErrMatch("symbol 'counter' is accessed as thread-local, but it is not");
+        run_step.dependOn(&command.step);
+    }
 }
 
 fn compileObject(b: *std.Build, source: []const u8, args: []const []const u8) std.Build.LazyPath {
@@ -67,6 +95,17 @@ fn link(
     args: []const []const u8,
     exports: []const []const u8,
 ) std.Build.LazyPath {
+    const command = linkCommand(b, optimize, inputs, args);
+    for (exports) |symbol| command.addArg(b.fmt("--export={s}", .{symbol}));
+    return command.addPrefixedOutputFileArg("-femit-bin=", name);
+}
+
+fn linkCommand(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    inputs: []const std.Build.LazyPath,
+    args: []const []const u8,
+) *std.Build.Step.Run {
     const command = b.addSystemCommand(&.{
         b.graph.zig_exe,
         "build-exe",
@@ -78,8 +117,7 @@ fn link(
     });
     for (inputs) |input| command.addFileArg(input);
     command.addArgs(args);
-    for (exports) |symbol| command.addArg(b.fmt("--export={s}", .{symbol}));
-    return command.addPrefixedOutputFileArg("-femit-bin=", name);
+    return command;
 }
 
 /// Calls the function `check` of a module that can import from another one, `data`.
