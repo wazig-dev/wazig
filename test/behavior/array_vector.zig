@@ -113,11 +113,8 @@ fn testLengths(comptime T: type) !void {
         _ = std.os.linux.mprotect(memory.ptr + page, page, .{ .READ = true, .WRITE = true });
     };
     inline for (1..max_len + 1) |len| {
-        // With LLVM all but one of 24 elements of these types are wrong after the conversion.
-        if (builtin.zig_backend == .stage2_llvm and len == 24 and (T == u7 or T == u65)) continue; // TODO
-        // LLVM crashes when a function returns a vector of one u1 with AVX-512, or on aarch64 a vector of
-        // pointers with an even length that is not a power of two.
-        if (builtin.zig_backend == .stage2_llvm and len == 1 and T == u1) continue; // TODO
+        // LLVM crashes on aarch64 when a function returns a vector of pointers with an even length that is
+        // not a power of two.
         if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch == .aarch64 and (T == *u8 or T == ?*u8) and
             len % 2 == 0 and !comptime std.math.isPowerOfTwo(len)) continue; // TODO
         try Convert(T, len).check(memory[0..page]);

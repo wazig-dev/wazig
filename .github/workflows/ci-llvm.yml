@@ -144,6 +144,16 @@ jobs:
         run: |
           "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target x86_64-linux -mcpu=x86_64_v3 test/behavior.zig
 
+      # Without optimization, LLVM uses another instruction selector for aarch64 than for other CPUs.
+      - name: Run the behavior tests for vectors with the LLVM backend for aarch64
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -q -y -o Acquire::Retries=3 --no-install-recommends qemu-user-static
+          for file in vector_elementwise array_vector; do
+            "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target aarch64-linux \
+              --test-cmd qemu-aarch64-static --test-cmd-bin "test/behavior/$file.zig"
+          done
+
       # The two CPUs use different instructions, so each can fail tests that pass on the other.
       # Debug info changes how code is generated, so run the tests without it too.
       - name: Run the behavior tests with the self-hosted backend
