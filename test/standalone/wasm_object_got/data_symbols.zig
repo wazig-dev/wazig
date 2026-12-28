@@ -5,6 +5,7 @@ pub fn add(b: *std.Build, optimize: std.builtin.OptimizeMode, run_step: *std.Bui
     const export_data = compileObject(b, "export_data.c", &.{});
     const export_tls = compileObject(b, "export_tls.c", &.{tls_cpu});
     const synthetic_data = compileObject(b, "synthetic_data.c", &.{});
+    const dso_handle = compileObject(b, "dso_handle.c", &.{});
 
     const Case = struct { name: []const u8, inputs: []const std.Build.LazyPath, args: []const []const u8 };
 
@@ -37,6 +38,17 @@ pub fn add(b: *std.Build, optimize: std.builtin.OptimizeMode, run_step: *std.Bui
         const module = link(b, optimize, b.fmt("synthetic-data-{s}.wasm", .{case.name}), case.inputs, case.args, &.{});
         run_step.dependOn(&check(b, module, null, "0\n").step);
     }
+
+    // A definition in Zig code wins.
+    const own_handle = link(
+        b,
+        optimize,
+        "own-dso-handle.wasm",
+        &.{ b.path("dso_handle.zig"), dso_handle },
+        &.{ "-fno-lld", "-fno-llvm" },
+        &.{},
+    );
+    run_step.dependOn(&check(b, own_handle, null, "7\n").step);
 }
 
 fn compileObject(b: *std.Build, source: []const u8, args: []const []const u8) std.Build.LazyPath {

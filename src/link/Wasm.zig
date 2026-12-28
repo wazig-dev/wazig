@@ -719,6 +719,10 @@ pub const OutputDataIndex = enum(u32) {
 
 pub fn dataResolutionByName(wasm: *const Wasm, name: String) ?ObjectDataImport.Resolution {
     if (wasm.object_data_imports.getPtr(name)) |import| {
+        // Exports of Zig code are not known yet when the linker defines a symbol.
+        if (import.resolution.isSynthetic()) {
+            return if (wasm.flush_buffer.data_exports.get(name)) |symbol| symbol.resolution else import.resolution;
+        }
         if (import.flags.binding != .weak and import.resolution != .unresolved) return import.resolution;
     }
     if (wasm.flush_buffer.data_exports.get(name)) |symbol| {
@@ -2398,17 +2402,23 @@ pub const ObjectDataImport = extern struct {
         }
 
         /// The linker defines these symbols if something refers to them and nothing defines them.
+        const synthetic = [_]Resolution{
+            .__data_end,
+            .__dso_handle,
+            .__global_base,
+            .__heap_base,
+            .__heap_end,
+            .__stack_high,
+            .__stack_low,
+            .__wasm_first_page_end,
+        };
+
+        pub fn isSynthetic(r: Resolution) bool {
+            return mem.findScalar(Resolution, &synthetic, r) != null;
+        }
+
         pub fn fromSyntheticName(wasm: *const Wasm, name_string: String) ?Resolution {
-            inline for (.{
-                .__data_end,
-                .__dso_handle,
-                .__global_base,
-                .__heap_base,
-                .__heap_end,
-                .__stack_high,
-                .__stack_low,
-                .__wasm_first_page_end,
-            }) |tag| {
+            inline for (synthetic) |tag| {
                 if (name_string == @field(wasm.preloaded_strings, @tagName(tag))) return tag;
             }
             return null;
@@ -4651,8 +4661,7 @@ pub fn prelink(wasm: *Wasm, prog_node: std.Progress.Node) link.Error!void {
                 else => {
                     const gop = try wasm.object_data_imports.getOrPut(gpa, name);
                     if (!gop.found_existing) gop.value_ptr.* = .{
-                        // Weak, so that a definition in Zig code wins.
-                        .flags = .{ .binding = .weak, .undefined = true },
+                        .flags = .{ .undefined = true },
                         .source_location = .none,
                         .resolution = .unresolved,
                     };
@@ -5890,13 +5899,7 @@ pub fn navAddr(wasm: *const Wasm, nav_index: InternPool.Nav.Index) u64 {
                     }
                 }
                 switch (import.resolution.unpack(wasm)) {
-                    .unresolved => {},
-                    .object => |object_data_index| {
-                        const object_data = object_data_index.ptr(wasm);
-                        const ds_id: DataSegmentId = .fromObjectDataSegment(wasm, object_data.segment);
-                        const segment_base_addr = wasm.flush_buffer.data_segments.get(ds_id).?;
-                        return segment_base_addr + object_data.offset;
-                    },
+                    .unresolved,
                     .__data_end,
                     .__dso_handle,
                     .__global_base,
@@ -5905,7 +5908,13 @@ pub fn navAddr(wasm: *const Wasm, nav_index: InternPool.Nav.Index) u64 {
                     .__stack_high,
                     .__stack_low,
                     .__wasm_first_page_end,
-                    => return wasm.syntheticDataAddr(import.resolution).?,
+                    => {},
+                    .object => |object_data_index| {
+                        const object_data = object_data_index.ptr(wasm);
+                        const ds_id: DataSegmentId = .fromObjectDataSegment(wasm, object_data.segment);
+                        const segment_base_addr = wasm.flush_buffer.data_segments.get(ds_id).?;
+                        return segment_base_addr + object_data.offset;
+                    },
                     .uav_exe,
                     .nav_exe,
                     => {

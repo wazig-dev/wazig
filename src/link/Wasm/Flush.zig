@@ -2894,7 +2894,7 @@ fn registerZigDataExport(
     symbol: DataExportSymbol,
 ) Allocator.Error!bool {
     if (wasm.object_data_imports.getPtr(name)) |import| {
-        if (import.resolution != .unresolved) {
+        if (import.resolution != .unresolved and !import.resolution.isSynthetic()) {
             if (import.flags.binding != .weak or symbol.flags.binding == .weak) return false;
         }
     }
