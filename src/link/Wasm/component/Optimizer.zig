@@ -39,7 +39,10 @@ pub const Error = error{
 };
 
 const component_version: u32 = 0x0001_000d;
-const max_pass_rounds: usize = 8;
+/// More rounds take twice the time and three times the memory, and make code less than 1% smaller.
+const max_pass_rounds: usize = 2;
+/// Engines reject functions with more locals than this. Parameters count too.
+pub const max_function_locals = 50_000;
 
 /// Optimize a binary WebAssembly module and return the optimized binary bytes.
 pub fn optimize(allocator: std.mem.Allocator, wasm_bytes: []const u8, options: Options) Error![]u8 {
@@ -73,6 +76,38 @@ pub fn optimize(allocator: std.mem.Allocator, wasm_bytes: []const u8, options: O
     }
 
     return out_bytes;
+}
+
+/// Merges the locals of functions that have too many for engines, and changes nothing else.
+/// LLVM makes such functions without optimization, because it does not reuse locals then.
+pub fn compactLargeFunctions(allocator: std.mem.Allocator, wasm_bytes: []const u8) Error![]u8 {
+    var module = reader.readModule(allocator, wasm_bytes) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidInput,
+    };
+    defer module.deinit();
+
+    try preflightModule(&module);
+
+    const is_64 = moduleIsMemory64(&module);
+    for (module.funcs.items[module.num_func_imports..]) |*func| {
+        const params_len = if (getFuncSignature(&module, func)) |sig| sig.params.len else 0;
+        if (params_len + func.local_types.items.len <= max_function_locals) continue;
+
+        var arena_state: std.heap.ArenaAllocator = .init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var root_list = try parseFuncBody(arena, func);
+        if (try compactLocals(arena, &module, func, &root_list, is_64)) {
+            try replaceFuncBody(allocator, func, root_list.items);
+        }
+    }
+
+    return writer.writeModule(allocator, &module) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidOutput,
+    };
 }
 
 /// Optimize a parsed WebAssembly module in place.
@@ -812,6 +847,38 @@ fn moduleIsMemory64(module: *const Mod.Module) bool {
     return false;
 }
 
+/// Other threads can read and write shared memory at any time, and C code marks loads and stores
+/// for them with `volatile`, which WebAssembly does not have. So no load or store may be moved,
+/// merged, repeated or removed.
+fn moduleHasSharedMemory(module: *const Mod.Module) bool {
+    for (module.memories.items) |memory| {
+        if (memory.type.limits.is_shared) return true;
+    }
+    return false;
+}
+
+fn parseFuncBody(arena: std.mem.Allocator, func: *const Mod.Func) Error!InstrList {
+    var pos: usize = 0;
+    var root_list: InstrList = .empty;
+    const end_kind = try parseInstrBlock(arena, func.code_bytes, &pos, false, &root_list);
+    if (end_kind != .end or pos != func.code_bytes.len) return error.InvalidInput;
+    return root_list;
+}
+
+fn replaceFuncBody(allocator: std.mem.Allocator, func: *Mod.Func, list: []const Instr) Error!void {
+    var out_buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out_buf.deinit(allocator);
+    try encodeInstrList(allocator, list, &out_buf);
+    out_buf.append(allocator, 0x0b) catch return error.OutOfMemory;
+
+    const new_bytes = out_buf.toOwnedSlice(allocator) catch return error.OutOfMemory;
+    if (func.owns_code_bytes and func.code_bytes.len > 0) {
+        allocator.free(func.code_bytes);
+    }
+    func.code_bytes = new_bytes;
+    func.owns_code_bytes = true;
+}
+
 inline fn matchPtrConst(inst: Instr, is_64: bool) ?i64 {
     return if (is_64)
         (if (inst == .i64_const) inst.i64_const else null)
@@ -847,27 +914,28 @@ fn optimizeFuncBody(
     param_range_cache: *ParamRangeCache,
 ) Error!bool {
     const is_64 = moduleIsMemory64(module);
+    const shared_memory = moduleHasSharedMemory(module);
 
-    var pos: usize = 0;
-    var root_list: InstrList = .empty;
-    const end_kind = try parseInstrBlock(arena, func.code_bytes, &pos, false, &root_list);
-    if (end_kind != .end or pos != func.code_bytes.len) return error.InvalidInput;
+    var root_list = try parseFuncBody(arena, func);
 
     var had_offset_fold = false;
     var coalesced_once = false;
     for (0..max_pass_rounds) |_| {
         var changed = false;
-        if (eliminateLeafStackCopy(&root_list, is_64)) changed = true;
-        if (try forwardDeadStackCopyLoads(arena, &root_list, is_64)) changed = true;
-        if (try eliminateReadOnlyStackCopyCalls(allocator, arena, module, func, &root_list, is_64, ro_callee_cache, param_range_cache)) changed = true;
-        if (try forwardAndEliminateMemoryOps(allocator, arena, module, func, &root_list, is_64)) changed = true;
+        if (!shared_memory) {
+            if (eliminateLeafStackCopy(&root_list, is_64)) changed = true;
+            if (try forwardDeadStackCopyLoads(arena, &root_list, is_64)) changed = true;
+            if (try eliminateReadOnlyStackCopyCalls(allocator, arena, module, func, &root_list, is_64, ro_callee_cache, param_range_cache)) changed = true;
+            if (try forwardAndEliminateMemoryOps(allocator, arena, module, func, &root_list, is_64)) changed = true;
+        }
         if (try simplifyLocals(allocator, arena, module, func, &root_list, optimize_mode)) changed = true;
         if (try foldConstants(arena, &root_list, optimize_mode)) changed = true;
         if (try foldDerivedPtrOffsets(allocator, arena, module, func, &root_list, is_post_inline, is_64, &had_offset_fold)) {
             changed = true;
-            _ = try forwardDeadStackCopyLoads(arena, &root_list, is_64);
+            if (!shared_memory) _ = try forwardDeadStackCopyLoads(arena, &root_list, is_64);
         }
-        if (try scalarizeShadowStackSlots(arena, module, func, &root_list, is_post_inline, is_64, had_offset_fold)) changed = true;
+        if (!shared_memory and
+            try scalarizeShadowStackSlots(arena, module, func, &root_list, is_post_inline, is_64, had_offset_fold)) changed = true;
         if (try hoistLoopInvariantCode(arena, module, func, &root_list, optimize_mode, is_64)) changed = true;
         if (try simplifyControlFlow(arena, module, &root_list)) changed = true;
         if (eliminateDeadCode(&root_list)) changed = true;
@@ -876,7 +944,8 @@ fn optimizeFuncBody(
         } else {
             if (!coalesced_once) {
                 coalesced_once = true;
-                if (try coalesceConstantStores(arena, module, &root_list, is_post_inline, is_64, has_simd_cache)) continue;
+                if (!shared_memory and
+                    try coalesceConstantStores(arena, module, &root_list, is_post_inline, is_64, has_simd_cache)) continue;
             }
             break;
         }
@@ -889,7 +958,8 @@ fn optimizeFuncBody(
             var post_changed = false;
             if (try simplifyControlFlow(arena, module, &root_list)) post_changed = true;
             if (try foldConstants(arena, &root_list, optimize_mode)) post_changed = true;
-            if (try forwardAndEliminateMemoryOps(allocator, arena, module, func, &root_list, is_64)) post_changed = true;
+            if (!shared_memory and
+                try forwardAndEliminateMemoryOps(allocator, arena, module, func, &root_list, is_64)) post_changed = true;
             if (try simplifyLocals(allocator, arena, module, func, &root_list, optimize_mode)) post_changed = true;
             if (eliminateDeadCode(&root_list)) post_changed = true;
             if (!post_changed) break;
@@ -898,17 +968,7 @@ fn optimizeFuncBody(
 
     const compacted = compactLocals(arena, module, func, &root_list, is_64) catch return error.OutOfMemory;
 
-    var out_buf: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer out_buf.deinit(allocator);
-    try encodeInstrList(allocator, root_list.items, &out_buf);
-    out_buf.append(allocator, 0x0b) catch return error.OutOfMemory;
-
-    const new_bytes = out_buf.toOwnedSlice(allocator) catch return error.OutOfMemory;
-    if (func.owns_code_bytes and func.code_bytes.len > 0) {
-        allocator.free(func.code_bytes);
-    }
-    func.code_bytes = new_bytes;
-    func.owns_code_bytes = true;
+    try replaceFuncBody(allocator, func, root_list.items);
     return compacted;
 }
 
@@ -921,11 +981,9 @@ fn runPostRound0RoCopyElision(
     ro_callee_cache: []u8,
     param_range_cache: *ParamRangeCache,
 ) Error!bool {
+    if (moduleHasSharedMemory(module)) return false;
     const is_64 = moduleIsMemory64(module);
-    var pos: usize = 0;
-    var root_list: InstrList = .empty;
-    const end_kind = try parseInstrBlock(arena, func.code_bytes, &pos, false, &root_list);
-    if (end_kind != .end or pos != func.code_bytes.len) return error.InvalidInput;
+    var root_list = try parseFuncBody(arena, func);
 
     if (!try eliminateReadOnlyStackCopyCalls(allocator, arena, module, func, &root_list, is_64, ro_callee_cache, param_range_cache)) {
         return false;
@@ -941,17 +999,7 @@ fn runPostRound0RoCopyElision(
     }
     const compacted = compactLocals(arena, module, func, &root_list, is_64) catch return error.OutOfMemory;
 
-    var out_buf: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer out_buf.deinit(allocator);
-    try encodeInstrList(allocator, root_list.items, &out_buf);
-    out_buf.append(allocator, 0x0b) catch return error.OutOfMemory;
-
-    const new_bytes = out_buf.toOwnedSlice(allocator) catch return error.OutOfMemory;
-    if (func.owns_code_bytes and func.code_bytes.len > 0) {
-        allocator.free(func.code_bytes);
-    }
-    func.code_bytes = new_bytes;
-    func.owns_code_bytes = true;
+    try replaceFuncBody(allocator, func, root_list.items);
     return compacted;
 }
 
@@ -7427,6 +7475,8 @@ fn hoistLoopInvariantInBlock(
                 var effects: LoopSideEffects = .{};
                 try collectLoopLocalAndGlobalWrites(lp.body.items, arena, &effects);
                 try collectLoopMemoryEffects(lp.body.items, arena, &effects);
+                // Another thread can store to any address.
+                if (moduleHasSharedMemory(module)) effects.has_unknown_store = true;
 
                 // First: hoist top-level `<invariant_expr>; local.set X` in the unconditional loop entry prefix
                 // when `X` is assigned only once in the loop and not read earlier in the prefix.
@@ -20087,5 +20137,128 @@ test "Optimizer: defer/constant-exit tail merging, chained try jump-threading, u
             try testing.expect(hasMemCopy(opt_mod.funcs.items[fidx].code_bytes));
         }
         try testing.expect(hasMemCopy(opt_mod.funcs.items[13].code_bytes));
+    }
+}
+
+/// Appends the opcode of each load, store and copy, plus 256 for each loop that it is in.
+fn appendMemoryAccesses(
+    allocator: std.mem.Allocator,
+    list: []const Instr,
+    loop_depth: u16,
+    accesses: *std.ArrayListUnmanaged(u16),
+) std.mem.Allocator.Error!void {
+    for (list) |inst| switch (inst) {
+        .block => |b| try appendMemoryAccesses(allocator, b.body.items, loop_depth, accesses),
+        .loop => |lp| try appendMemoryAccesses(allocator, lp.body.items, loop_depth + 1, accesses),
+        .if_ => |i| {
+            try appendMemoryAccesses(allocator, i.then_body.items, loop_depth, accesses);
+            try appendMemoryAccesses(allocator, i.else_body.items, loop_depth, accesses);
+        },
+        .raw => |raw| switch (raw[0]) {
+            0x28...0x3e, 0xfc => try accesses.append(allocator, raw[0] + 256 * loop_depth),
+            else => {},
+        },
+        else => {},
+    };
+}
+
+test "Optimizer: loads and stores of shared memory stay as they are" {
+    // Calls `func 0` with a copy of what the parameter points to.
+    const call_with_copy = [_]u8{
+        0x23, 0x00, 0x22, 0x01, 0x41, 0xc0, 0x00, 0x6b, 0x22, 0x02, 0x24, 0x00, // sp_save = 1, fp = 2
+        0x20, 0x02, 0x20, 0x00, 0x41, 0x20, 0xfc, 0x0a, 0x00, 0x00, // memory.copy(fp, p, 32)
+        0x20, 0x02, 0x10, 0x00, 0x21, 0x03, // local 3 = call 0 (fp)
+        0x20, 0x03, 0x20, 0x01, 0x24, 0x00,
+        0x0f, 0x0b,
+    };
+    const cases = [_][]const u8{
+        // func 0: two loads from the parameter
+        &.{
+            0x02, 0x7f, 0x02, 0x40, 0x20, 0x00, 0x28, 0x02, 0x10, 0x0e, 0x01, 0x00, 0x00, 0x0b,
+            0x20, 0x00, 0x28, 0x02, 0x00, 0x0b, 0x0b,
+        },
+        // `while (*p == 0) {}`, for `hoistLoopInvariantCode`
+        &.{ 0x03, 0x40, 0x20, 0x00, 0x28, 0x02, 0x00, 0x45, 0x0d, 0x00, 0x0b, 0x41, 0x00, 0x0b },
+        // `*p + *p`, for `forwardAndEliminateMemoryOps`
+        &.{ 0x20, 0x00, 0x28, 0x02, 0x00, 0x20, 0x00, 0x28, 0x02, 0x00, 0x6a, 0x0b },
+        // `*p = 1; *p = 2`, for the same
+        &.{ 0x20, 0x00, 0x41, 0x01, 0x36, 0x02, 0x00, 0x20, 0x00, 0x41, 0x02, 0x36, 0x02, 0x00, 0x41, 0x00, 0x0b },
+        // `p[0] = 1; p[1] = 2`, for `coalesceConstantStores`
+        &.{ 0x20, 0x00, 0x41, 0x01, 0x36, 0x02, 0x00, 0x20, 0x00, 0x41, 0x02, 0x36, 0x02, 0x04, 0x41, 0x00, 0x0b },
+        // `copy = *p; copy.a + copy.a`, for `eliminateLeafStackCopy`
+        &.{
+            0x23, 0x00, 0x41, 0x10, 0x6b, 0x22, 0x01, 0x20, 0x00, 0x41, 0x10, 0xfc, 0x0a, 0x00, 0x00,
+            0x20, 0x01, 0x28, 0x02, 0x00, 0x20, 0x01, 0x28, 0x02, 0x00, 0x6a, 0x0b,
+        },
+        // The same in a function that changes the stack pointer, for `forwardDeadStackCopyLoads`
+        &.{
+            0x23, 0x00, 0x41, 0x20, 0x6b, 0x22, 0x01, 0x24, 0x00,
+            0x20, 0x01, 0x41, 0x10, 0x6a, 0x20, 0x00, 0x41, 0x10,
+            0xfc, 0x0a, 0x00, 0x00, 0x20, 0x01, 0x28, 0x02, 0x10,
+            0x20, 0x01, 0x28, 0x02, 0x10, 0x6a, 0x20, 0x01, 0x41,
+            0x20, 0x6a, 0x24, 0x00, 0x0f, 0x0b,
+        },
+        // `int x = 1; while (x) {}` with `x` on the stack, for `scalarizeShadowStackSlots`
+        &.{
+            0x23, 0x00, 0x41, 0x10, 0x6b, 0x22, 0x01, 0x24, 0x00, 0x20, 0x01, 0x41, 0x01, 0x36, 0x02, 0x08,
+            0x03, 0x40, 0x20, 0x01, 0x28, 0x02, 0x08, 0x0d, 0x00, 0x0b, 0x20, 0x01, 0x41, 0x10, 0x6a, 0x24,
+            0x00, 0x41, 0x00, 0x0b,
+        },
+        // `eliminateReadOnlyStackCopyCalls`
+        &call_with_copy,
+    };
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    for ([_]bool{ false, true }) |shared| {
+        var mod = Mod.Module.init(testing.allocator);
+        defer mod.deinit();
+        try mod.memories.append(testing.allocator, .{ .type = .{
+            .limits = .{ .initial = 1, .max = 1, .has_max = true, .is_shared = shared },
+        } });
+        try mod.globals.append(testing.allocator, .{
+            .type = .{ .val_type = .i32, .mutability = .mutable },
+            .init_expr_bytes = &.{ 0x41, 0x80, 0x80, 0x04 },
+        });
+        try mod.module_types.append(testing.allocator, .{ .func_type = .{
+            .params = try testing.allocator.dupe(types.ValType, &.{.i32}),
+            .results = try testing.allocator.dupe(types.ValType, &.{.i32}),
+        } });
+        try mod.type_meta.append(testing.allocator, .{});
+        for (cases, 0..) |code, i| {
+            var func: Mod.Func = .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = code };
+            try func.local_types.appendNTimes(testing.allocator, .i32, 3);
+            try mod.funcs.append(testing.allocator, func);
+            try mod.exports.append(testing.allocator, .{
+                .name = &.{'a' + @as(u8, @intCast(i))},
+                .kind = .func,
+                .var_ = .{ .index = @intCast(i) },
+            });
+        }
+
+        const wasm = try writer.writeModule(testing.allocator, &mod);
+        defer testing.allocator.free(wasm);
+        const optimized = try optimize(testing.allocator, wasm, .{ .optimize_mode = .fast });
+        defer testing.allocator.free(optimized);
+        var optimized_mod = try reader.readModule(testing.allocator, optimized);
+        defer optimized_mod.deinit();
+
+        for (mod.funcs.items[1..], optimized_mod.funcs.items[1..], 1..) |*before, *after, i| {
+            var expected: std.ArrayListUnmanaged(u16) = .empty;
+            try appendMemoryAccesses(arena, (try parseFuncBody(arena, before)).items, 0, &expected);
+            var actual: std.ArrayListUnmanaged(u16) = .empty;
+            try appendMemoryAccesses(arena, (try parseFuncBody(arena, after)).items, 0, &actual);
+
+            // Inlining adds the two loads of `func 0` to the last function.
+            if (i == cases.len - 1) try expected.appendSlice(arena, &.{ 0x28, 0x28 });
+            // Without shared memory, each function shows that its pass does something.
+            const unchanged = std.mem.eql(u16, expected.items, actual.items);
+            testing.expectEqual(shared, unchanged) catch |err| {
+                std.debug.print("function {d}, shared {}\n", .{ i, shared });
+                return err;
+            };
+        }
     }
 }

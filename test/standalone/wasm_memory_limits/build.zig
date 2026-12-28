@@ -72,10 +72,12 @@ pub fn build(b: *std.Build) void {
     global_base_overflow.expectStdErrMatch("stack end address");
     global_base_overflow.expectStdErrMatch("exceeds the 32-bit address space");
 
-    const large_address = compileLargeAddress(b, optimize, false);
-    const large_address_self_hosted = compileLargeAddress(b, optimize, true);
+    const large_address = compileLargeAddress(b, optimize, "large_address.c", &.{"-fno-lld"});
+    const large_address_self_hosted = compileLargeAddress(b, optimize, "large_address.zig", &.{ "-fno-lld", "-fno-llvm" });
+    const large_address_lld = compileLargeAddress(b, optimize, "large_address.c", &.{ "-flld", "-fstrip" });
     const validate_large_address = validate(b, large_address, "large-address.cwasm");
     const validate_large_address_self_hosted = validate(b, large_address_self_hosted, "large-address-self-hosted.cwasm");
+    const validate_large_address_lld = validate(b, large_address_lld, "large-address-lld.cwasm");
 
     const run = b.addRunArtifact(grow);
     const run_step = b.step("run", "Run memory limit tests");
@@ -88,6 +90,7 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&global_base_overflow.step);
     run_step.dependOn(&validate_large_address.step);
     run_step.dependOn(&validate_large_address_self_hosted.step);
+    run_step.dependOn(&validate_large_address_lld.step);
 
     // Only link by default, because running needs Wasmtime.
     const link_step = b.step("link", "Link the programs without running them");
@@ -100,7 +103,8 @@ pub fn build(b: *std.Build) void {
 fn compileLargeAddress(
     b: *std.Build,
     optimize: std.builtin.OptimizeMode,
-    self_hosted: bool,
+    source: []const u8,
+    options: []const []const u8,
 ) std.Build.LazyPath {
     const command = b.addSystemCommand(&.{
         b.graph.zig_exe,
@@ -109,21 +113,13 @@ fn compileLargeAddress(
         "wasm32-freestanding",
         "-O",
         @tagName(optimize),
-        "-fno-lld",
         "-fno-entry",
         "--export=check",
         "--global-base=2147483648",
     });
-    if (self_hosted) {
-        command.addArg("-fno-llvm");
-        command.addFileArg(b.path("large_address.zig"));
-    } else {
-        command.addFileArg(b.path("large_address.c"));
-    }
-    return command.addPrefixedOutputFileArg(
-        "-femit-bin=",
-        if (self_hosted) "large-address-self-hosted.wasm" else "large-address.wasm",
-    );
+    command.addArgs(options);
+    command.addFileArg(b.path(source));
+    return command.addPrefixedOutputFileArg("-femit-bin=", "large-address.wasm");
 }
 
 fn validate(b: *std.Build, input: std.Build.LazyPath, name: []const u8) *std.Build.Step.Run {

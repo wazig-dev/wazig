@@ -108,6 +108,23 @@ pub fn build(b: *std.Build) void {
         link_step.dependOn(&archive_exe.step);
         addRun(b, run_step, archive_exe, os_tag, main_output);
 
+        // The block that catches refers to its type by number. That number is signed, so in a
+        // stripped program, which has numbers without padding, 64 still needs two bytes.
+        for ([_]bool{ false, true }) |use_lld| {
+            const many_types = b.addExecutable(.{
+                .name = b.fmt("eh-{t}-many-types-{s}", .{ os_tag, if (use_lld) "lld" else "no-lld" }),
+                .root_module = createModule(b, target, optimize),
+                .use_lld = use_lld,
+            });
+            many_types.root_module.strip = true;
+            many_types.root_module.addCSourceFiles(.{
+                .files = &.{ "many_types.cpp", "many_types_main.cpp" },
+                .flags = &.{"-fwasm-exceptions"},
+            });
+            link_step.dependOn(&many_types.step);
+            addRun(b, run_step, many_types, os_tag, "caught 5\n");
+        }
+
         const bitcode = b.addObject(.{
             .name = b.fmt("eh-bitcode-{t}", .{os_tag}),
             .root_module = createModule(b, target, optimize),

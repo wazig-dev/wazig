@@ -1675,6 +1675,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     }
 
     // Code section.
+    var has_too_many_locals = false;
     if (wasm.functions.count() != 0) {
         const header_offset = try reserveVecSectionHeader(gpa, binary_bytes);
         const section_offset = binary_bytes.items.len - uleb128size(@intCast(wasm.functions.count()));
@@ -1708,6 +1709,10 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             .object_function => |i| {
                 const ptr = i.ptr(wasm);
                 const code = ptr.code.slice(wasm);
+                const params_len = ptr.type_index.ptr(wasm).params.slice(wasm).len;
+                if (params_len + localsLen(code) > Wasm.component.Optimizer.max_function_locals) {
+                    has_too_many_locals = true;
+                }
                 try appendLeb128(gpa, binary_bytes, code.len);
                 const code_start = binary_bytes.items.len;
                 const output_offset: u32 = @intCast(binary_bytes.items.len - section_offset);
@@ -2260,12 +2265,17 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         try emitNameSection(wasm, f.data_segment_groups.items, binary_bytes);
     }
 
-    if (!is_obj and !wasm.base.isStaticLib()) {
-        const opt_mode: Wasm.component.Optimizer.OptimizeMode = if (comp.root_mod.optimize_mode == .fast) .fast else .small;
-        if (Wasm.component.Optimizer.optimize(gpa, binary_bytes.items, .{
+    // The optimizer is for the code of our own backend. LLVM has optimized its code already, and
+    // inlining more of it only makes the output larger. A compiler without LLVM uses our own
+    // backend for the C library and compiler-rt too.
+    const optimize = !build_options.have_llvm or (comp.zcu != null and !comp.config.use_llvm);
+    if (!is_obj and !wasm.base.isStaticLib() and (optimize or has_too_many_locals)) {
+        const Optimizer = Wasm.component.Optimizer;
+        const result = if (optimize) Optimizer.optimize(gpa, binary_bytes.items, .{
             .custom_sections = .preserve,
-            .optimize_mode = opt_mode,
-        })) |opt_bytes| {
+            .optimize_mode = if (comp.root_mod.optimize_mode == .fast) .fast else .small,
+        }) else Optimizer.compactLargeFunctions(gpa, binary_bytes.items);
+        if (result) |opt_bytes| {
             defer gpa.free(opt_bytes);
             binary_bytes.clearRetainingCapacity();
             try binary_bytes.appendSlice(gpa, opt_bytes);
@@ -2280,6 +2290,12 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             error.InvalidOutput,
             => |e| return diags.fail("failed to optimize core wasm module: {s}", .{@errorName(e)}),
         }
+    }
+    if (!is_obj and !wasm.base.isStaticLib()) {
+        // This moves code, which is possible because we do not write debug information. It comes
+        // after the optimizer, whose passes were made for code that has the numbers of our backend.
+        const len = Wasm.component.binary.shorten.shortenNumbers(binary_bytes.items);
+        binary_bytes.shrinkRetainingCapacity(len);
     }
 
     if (comp.config.debug_format != .strip) {
@@ -3409,6 +3425,18 @@ fn memoryRelocationType(tag: Wasm.ObjectRelocation.Tag) Object.RelocationType {
         .memory_addr_tls_sleb64, .memory_addr_import_tls_sleb64 => .memory_addr_tls_sleb64,
         else => unreachable,
     };
+}
+
+/// The number of locals that the code of a function declares.
+fn localsLen(code: []const u8) u64 {
+    var r: std.Io.Reader = .fixed(code);
+    var total: u64 = 0;
+    const runs = r.takeLeb128(u32) catch return 0;
+    for (0..runs) |_| {
+        total += r.takeLeb128(u32) catch return total;
+        _ = r.takeByte() catch return total; // type
+    }
+    return total;
 }
 
 fn applyRelocs(code: []u8, code_offset: u32, relocs: Wasm.ObjectRelocation.IterableSlice, wasm: *const Wasm) void {

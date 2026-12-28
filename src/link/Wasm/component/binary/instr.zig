@@ -138,11 +138,13 @@ pub fn immediateShape(prefix: u8, code: u32) ?Imm {
             0x15...0x22 => .lane,
             0x54...0x5b => .mem_arg_lane,
             0x5c, 0x5d => .mem_arg,
-            else => .none,
+            0x0e...0x14, 0x23...0x53, 0x5e...0x114 => .none,
+            else => null,
         },
         0xfe => switch (code) {
+            0x00...0x02, 0x10...0x4e => .mem_arg,
             0x03 => .reserved_byte,
-            else => .mem_arg,
+            else => null,
         },
         0xfb => switch (code) {
             0x00, 0x01, 0x06, 0x07, 0x0b...0x0e, 0x10 => .index,

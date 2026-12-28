@@ -25,6 +25,7 @@ on:
       - test/standalone/wasm_cxx_thread_local/**
       - test/standalone/wasm_cxx_weak/**
       - test/standalone/wasm_linker_tags/**
+      - test/standalone/wasm_llvm_code/**
       - test/standalone/wasm_memory_limits/**
       - test/standalone/wasm_object_got/**
       - test/standalone/wasm_optimizer_large_locals/**
@@ -84,8 +85,8 @@ jobs:
           zig="$RUNNER_TEMP/stage3/bin/zig"
           for name in \
             wasi_libc wasm_cc_linker wasm_cxx_exceptions wasm_cxx_thread_local wasm_cxx_weak \
-            wasm_linker_tags wasm_memory_limits wasm_object_got wasm_optimizer_large_locals \
-            wasm_table_base
+            wasm_linker_tags wasm_llvm_code wasm_memory_limits wasm_object_got \
+            wasm_optimizer_large_locals wasm_table_base
           do
             test_dir="test/standalone/$name"
             for mode in Debug ReleaseFast; do
