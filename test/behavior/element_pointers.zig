@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const expectEqual = std.testing.expectEqual;
 
 const Table = struct {
@@ -125,4 +126,42 @@ test "element pointers from several places" {
     try expectEqual(2, d[2]);
     try expectEqual(comptime localArray(2, 5), localArray(2, 5));
     try expectEqual(comptime localArray(3, 3), localArray(3, 3));
+}
+
+var global: [64]u32 = undefined;
+
+noinline fn farFromGlobal(comptime offset: usize) [*]u8 {
+    return comptime @as([*]u8, @ptrCast(&global)) + offset;
+}
+
+noinline fn farFromConstant(comptime offset: usize) [*]const u8 {
+    const constant: [8]u32 = @splat(7);
+    return comptime @as([*]const u8, @ptrCast(&constant)) + offset;
+}
+
+test "comptime-known pointers far from a global" {
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest; // TODO: more than 4 GiB is out of range for `adrp`
+    if (builtin.zig_backend == .stage2_llvm) return error.SkipZigTest; // assumes that a pointer stays in its variable
+
+    const offsets = if (@bitSizeOf(usize) >= 64)
+        [_]usize{ 0, 8, (1 << 31) - 1, 1 << 31, (1 << 32) - 1, 1 << 32, 1 << 33 }
+    else if (builtin.cpu.arch == .wasm32)
+        [_]usize{ 0, 8, (1 << 31) - 1, 1 << 31 }
+    else
+        return error.SkipZigTest;
+
+    // In code, and in the initial value of a variable.
+    const table = struct {
+        var from_global: [offsets.len][*]u8 = pointers: {
+            var pointers: [offsets.len][*]u8 = undefined;
+            for (&pointers, offsets) |*pointer, offset| pointer.* = @as([*]u8, @ptrCast(&global)) + offset;
+            break :pointers pointers;
+        };
+    };
+    const base = @intFromPtr(&global);
+    inline for (offsets, 0..) |offset, i| {
+        try expectEqual(base + offset, @intFromPtr(farFromGlobal(offset)));
+        try expectEqual(@intFromPtr(farFromConstant(0)) + offset, @intFromPtr(farFromConstant(offset)));
+        try expectEqual(base + offset, @intFromPtr(table.from_global[i]));
+    }
 }

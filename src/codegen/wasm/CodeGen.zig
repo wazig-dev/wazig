@@ -342,11 +342,11 @@ const WValue = union(enum) {
     float64: f64,
     nav_ref: struct {
         nav_index: InternPool.Nav.Index,
-        offset: i32 = 0,
+        offset: u64 = 0,
     },
     uav_ref: struct {
         ip_index: InternPool.Index,
-        offset: i32 = 0,
+        offset: u64 = 0,
         orig_ptr_ty: InternPool.Index = .none,
     },
     /// Offset from the bottom of the virtual stack, with the offset
@@ -4265,8 +4265,7 @@ fn load(cg: *CodeGen, operand: WValue, ty: Type, memarg: MemArg) InnerError!WVal
     if (operand == .uav_ref and operand.uav_ref.orig_ptr_ty == .none and ty.zigTypeTag(zcu) != .vector) {
         const root_val: Value = .fromInterned(operand.uav_ref.ip_index);
         if (isByRef(root_val.typeOf(zcu), zcu, cg.target)) {
-            const signed_off = @as(i64, operand.uav_ref.offset) + @as(i64, @intCast(memarg.offset));
-            if (std.math.cast(u32, signed_off)) |target_off| {
+            if (std.math.cast(u32, operand.uav_ref.offset + memarg.offset)) |target_off| {
                 if (try cg.extractComptimeLeafWValue(root_val, target_off, ty)) |wval| {
                     try cg.emitWValue(wval);
                     return .stack;
@@ -7779,14 +7778,14 @@ fn lowerPtr(cg: *CodeGen, ptr_val: InternPool.Index, prev_offset: u64) InnerErro
     return switch (ptr.base_addr) {
         .nav => |nav| return if (ip.getNav(nav).getExtern(ip) != null or
             Type.fromInterned(ip.getNav(nav).resolved.?.type).isRuntimeFnOrHasRuntimeBits(zcu))
-            .{ .nav_ref = .{ .nav_index = nav, .offset = @intCast(offset) } }
+            .{ .nav_ref = .{ .nav_index = nav, .offset = offset } }
         else
             cg.usizeImm(zcu.navAlignment(nav).forward(@as(u64, switch (cg.ptr_size) {
                 .wasm32 => 0xaaaaaaaa,
                 .wasm64 => 0xaaaaaaaaaaaaaaaa,
             }))),
         .uav => |uav| return if (Type.fromInterned(ip.typeOf(uav.val)).isRuntimeFnOrHasRuntimeBits(zcu))
-            .{ .uav_ref = .{ .ip_index = uav.val, .offset = @intCast(offset), .orig_ptr_ty = uav.orig_ty } }
+            .{ .uav_ref = .{ .ip_index = uav.val, .offset = offset, .orig_ptr_ty = uav.orig_ty } }
         else
             cg.usizeImm(Type.fromInterned(uav.orig_ty).ptrAlignment(zcu).forward(@as(u64, switch (cg.ptr_size) {
                 .wasm32 => 0xaaaaaaaa,

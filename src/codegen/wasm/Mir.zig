@@ -824,12 +824,12 @@ pub const IndexPair = struct {
 
 pub const UavRefOff = struct {
     value: InternPool.Index,
-    offset: i32,
+    offset: u64,
 };
 
 pub const NavRefOff = struct {
     nav_index: InternPool.Nav.Index,
-    offset: i32,
+    offset: u64,
 };
 
 /// Maps a source line with wasm bytecode

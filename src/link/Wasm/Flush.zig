@@ -189,7 +189,7 @@ const Relocation = struct {
     tag: Object.RelocationType,
     offset: u32,
     pointee: Pointee,
-    addend: i32,
+    addend: i64,
 
     const Pointee = union(enum) {
         data: DataSymbolIndex,
@@ -1789,17 +1789,17 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     if (!is_obj) {
         for (wasm.uav_fixups.items) |uav_fixup| {
             const ds_id: Wasm.DataSegmentId = .pack(wasm, .{ .uav_exe = uav_fixup.uavs_exe_index });
-            const vaddr = f.data_segments.get(ds_id).? + uav_fixup.addend;
+            const vaddr = f.data_segments.get(ds_id).? +% uav_fixup.addend;
             if (!is64) {
-                mem.writeInt(u32, wasm.string_bytes.items[uav_fixup.offset..][0..4], @intCast(vaddr), .little);
+                mem.writeInt(u32, wasm.string_bytes.items[uav_fixup.offset..][0..4], @truncate(vaddr), .little);
             } else {
                 mem.writeInt(u64, wasm.string_bytes.items[uav_fixup.offset..][0..8], vaddr, .little);
             }
         }
         for (wasm.nav_fixups.items) |nav_fixup| {
-            const vaddr = wasm.navAddr(nav_fixup.nav_index) + nav_fixup.addend;
+            const vaddr = wasm.navAddr(nav_fixup.nav_index) +% nav_fixup.addend;
             if (!is64) {
-                mem.writeInt(u32, wasm.string_bytes.items[nav_fixup.offset..][0..4], @intCast(vaddr), .little);
+                mem.writeInt(u32, wasm.string_bytes.items[nav_fixup.offset..][0..4], @truncate(vaddr), .little);
             } else {
                 mem.writeInt(u64, wasm.string_bytes.items[nav_fixup.offset..][0..8], vaddr, .little);
             }
@@ -3584,17 +3584,17 @@ fn reloc_leb_tag(code: []u8, tag: Wasm.TagIndex) void {
 const RelocAddr = struct {
     addr: u64,
 
-    fn fromObjectData(wasm: *const Wasm, i: Wasm.ObjectData.Index, addend: i32) RelocAddr {
+    fn fromObjectData(wasm: *const Wasm, i: Wasm.ObjectData.Index, addend: i64) RelocAddr {
         return fromDataLoc(&wasm.flush_buffer, .fromObjectDataIndex(wasm, i), addend);
     }
 
-    fn fromObjectDataTls(wasm: *const Wasm, i: Wasm.ObjectData.Index, addend: i32) RelocAddr {
+    fn fromObjectDataTls(wasm: *const Wasm, i: Wasm.ObjectData.Index, addend: i64) RelocAddr {
         const flush = &wasm.flush_buffer;
         const data_loc: Wasm.DataLoc = .fromObjectDataIndex(wasm, i);
         return fromDataLocTls(flush, data_loc, addend);
     }
 
-    fn fromSymbolNameTls(wasm: *const Wasm, name: String, addend: i32) RelocAddr {
+    fn fromSymbolNameTls(wasm: *const Wasm, name: String, addend: i64) RelocAddr {
         const flush = &wasm.flush_buffer;
         if (wasm.object_data_imports.getPtr(name)) |import| {
             if (import.flags.binding != .weak and import.resolution != .unresolved) {
@@ -3615,22 +3615,22 @@ const RelocAddr = struct {
         unreachable;
     }
 
-    fn fromDataLocTls(flush: *const Flush, data_loc: Wasm.DataLoc, addend: i32) RelocAddr {
+    fn fromDataLocTls(flush: *const Flush, data_loc: Wasm.DataLoc, addend: i64) RelocAddr {
         const tls_start_addr = flush.data_segments.values()[0];
         return fromAddr(flush.data_segments.get(data_loc.segment).? + data_loc.offset -% tls_start_addr, addend);
     }
 
-    fn fromSymbolName(wasm: *const Wasm, name: String, addend: i32) RelocAddr {
+    fn fromSymbolName(wasm: *const Wasm, name: String, addend: i64) RelocAddr {
         return fromAddr(dataAddressByName(wasm, name) orelse unreachable, addend);
     }
 
-    fn fromDataLoc(flush: *const Flush, data_loc: Wasm.DataLoc, addend: i32) RelocAddr {
+    fn fromDataLoc(flush: *const Flush, data_loc: Wasm.DataLoc, addend: i64) RelocAddr {
         return fromAddr(flush.data_segments.get(data_loc.segment).? + data_loc.offset, addend);
     }
 
-    fn fromAddr(addr: u64, addend: i32) RelocAddr {
+    fn fromAddr(addr: u64, addend: i64) RelocAddr {
         // An addend can legitimately point before the start of the symbol.
-        return .{ .addr = addr +% @as(u64, @bitCast(@as(i64, addend))) };
+        return .{ .addr = addr +% @as(u64, @bitCast(addend)) };
     }
 };
 
@@ -3655,7 +3655,7 @@ fn reloc_sleb_addr(code: []u8, ra: RelocAddr) void {
 }
 
 fn reloc_sleb64_addr(code: []u8, ra: RelocAddr) void {
-    leb.writeSignedFixed(10, code[0..10], ra.addr);
+    leb.writeSignedFixed(10, code[0..10], @as(i64, @bitCast(ra.addr)));
 }
 
 fn reloc_leb_table(code: []u8, table: Wasm.TableIndex) void {

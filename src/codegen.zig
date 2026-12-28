@@ -783,7 +783,7 @@ fn lowerUavRef(
         .wasm => {
             const wasm = lf.cast(.wasm).?;
             assert(reloc_parent == .none);
-            try wasm.addUavReloc(w.end, uav.val, uav.orig_ty, @intCast(offset));
+            try wasm.addUavReloc(w.end, uav.val, uav.orig_ty, offset);
             try w.splatByteAll(0, ptr_width_bytes);
             return;
         },
@@ -840,7 +840,7 @@ fn lowerNavRef(
         .wasm => {
             const wasm = lf.cast(.wasm).?;
             assert(reloc_parent == .none);
-            try wasm.addNavReloc(w.end, nav_index, nav_ty, @intCast(offset));
+            try wasm.addNavReloc(w.end, nav_index, nav_ty, offset);
             try w.splatByteAll(0, ptr_width_bytes);
             return;
         },

@@ -2296,16 +2296,19 @@ fn buildOutputType(
                     .pie => create_module.opts.pie = true,
                     .no_pie => create_module.opts.pie = false,
                     .lto => {
-                        if (mem.eql(u8, it.only_arg, "flto") or
-                            mem.eql(u8, it.only_arg, "auto") or
-                            mem.eql(u8, it.only_arg, "full") or
-                            mem.eql(u8, it.only_arg, "jobserver"))
+                        // `-flto=auto` and `-flto=jobserver` are options of their own, so for those
+                        // `only_arg` is all of the option.
+                        const mode = mem.cutPrefix(u8, it.only_arg, "flto=") orelse it.only_arg;
+                        if (mem.eql(u8, mode, "flto") or
+                            mem.eql(u8, mode, "auto") or
+                            mem.eql(u8, mode, "full") or
+                            mem.eql(u8, mode, "jobserver"))
                         {
                             create_module.opts.lto = .full;
-                        } else if (mem.eql(u8, it.only_arg, "thin")) {
+                        } else if (mem.eql(u8, mode, "thin")) {
                             create_module.opts.lto = .thin;
                         } else {
-                            fatal("invalid -flto mode {q}; must be \"auto\", \"full\", \"thin\", or \"jobserver\"", .{it.only_arg});
+                            fatal("invalid -flto mode {q}; must be \"auto\", \"full\", \"thin\", or \"jobserver\"", .{mode});
                         }
                     },
                     .no_lto => create_module.opts.lto = .none,
@@ -4731,7 +4734,16 @@ fn createModule(
             error.LldIncompatibleObjectFormat => fatal("using LLD to link {s} files is unsupported", .{@tagName(target.ofmt)}),
             error.LldIncompatibleWithSelfHostedBackend => fatal("self-hosted backends do not support linking with LLD", .{}),
             error.LldIncompatibleWithWasip3Tls => fatal("LLD does not support cooperative TLS for multithreaded wasip3 C and C++; use -fno-lld", .{}),
-            error.LtoRequiresLld => fatal("LTO requires using LLD", .{}),
+            error.LtoRequiresLld => if (!build_options.have_llvm)
+                fatal("LTO requires LLVM, and this compiler was built without it", .{})
+            else if (!target_util.hasLldSupport(target.ofmt))
+                fatal("LTO requires LLD, which does not support {t} files", .{target.ofmt})
+            else if (create_module.opts.use_lld == false)
+                fatal("LTO requires LLD, so it cannot be used with {s}", .{
+                    if (create_module.cli_linker) |linker| linker.arg else "-fno-lld",
+                })
+            else
+                fatal("LTO requires LLD, which does not support C and C++ with threads on wasip3", .{}),
             error.SanitizeThreadRequiresLibCpp => fatal("thread sanitization is (for now) implemented in C++, so it requires linking libc++", .{}),
             error.LibCRequiresLibUnwind => fatal("libc of the specified target requires linking libunwind", .{}),
             error.LibCppRequiresLibUnwind => fatal("libc++ requires linking libunwind", .{}),

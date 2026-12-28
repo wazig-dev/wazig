@@ -344,6 +344,10 @@ class Smoke:
         self.run([*self.compiler, "build-exe", "hello.zig", f"-femit-bin={exe}"])
         self.expect(self.run([str(self.work / exe)]), "hello from zig")
         self.run([*self.compiler, "test", "hello.zig"])
+        if os.name == "nt":
+            # Wazig's own linkers map their output file, which Windows has to close to move it into the cache.
+            for target, linker in (("x86_64-windows", []), ("x86_64-linux", ["-fnew-linker", "--test-no-exec"])):
+                self.run([*self.compiler, "test", "hello.zig", "-fno-llvm", "-target", target, *linker])
 
         project = self.work / "project"
         project.mkdir()
