@@ -80,6 +80,7 @@ pub fn lower(emit: *Emit) Error!void {
         }
     }
 
+    const pic = isPic(wasm);
     const tags = mir.instructions.items(.tag);
     const datas = mir.instructions.items(.data);
     var inst: u32 = 0;
@@ -132,6 +133,17 @@ pub fn lower(emit: *Emit) Error!void {
             continue :loop tags[inst];
         },
         .func_ref => {
+            const nav_index = datas[inst].nav_index;
+            if (is_obj and pic and comp.zcu.?.intern_pool.getNav(nav_index).getExtern(&comp.zcu.?.intern_pool) != null) {
+                try gotRefObj(wasm, code, .{ .function_nav = nav_index }, 0, is_wasm32);
+                inst += 1;
+                continue :loop tags[inst];
+            }
+            if (wasm.navGotImport(nav_index)) |got| {
+                try gotRefExe(wasm, code, got, 0, is_wasm32);
+                inst += 1;
+                continue :loop tags[inst];
+            }
             try code.ensureUnusedCapacity(gpa, 11);
             const opcode: std.wasm.Opcode = if (is_wasm32) .i32_const else .i64_const;
             code.appendAssumeCapacity(@backingInt(opcode));
@@ -139,7 +151,9 @@ pub fn lower(emit: *Emit) Error!void {
                 try wasm.zcu_relocations.append(gpa, .{
                     .offset = @intCast(code.items.len),
                     .pointee = .{ .function_nav = datas[inst].nav_index },
-                    .tag = if (is_wasm32) .table_index_sleb else .table_index_sleb64,
+                    .tag = if (pic)
+                        if (is_wasm32) .table_index_rel_sleb else .table_index_rel_sleb64
+                    else if (is_wasm32) .table_index_sleb else .table_index_sleb64,
                     .addend = 0,
                 });
                 appendSlebRelocPlaceholder(code, is_wasm32);
@@ -154,6 +168,9 @@ pub fn lower(emit: *Emit) Error!void {
                 } else {
                     writeSleb128(code, @as(i64, table_index));
                 }
+            }
+            if (pic and !wasm.isNullFunctionNav(nav_index)) {
+                try addBase(wasm, code, wasm.preloaded_strings.__table_base, is_wasm32);
             }
             inst += 1;
             continue :loop tags[inst];
@@ -180,20 +197,18 @@ pub fn lower(emit: *Emit) Error!void {
                 try wasm.zcu_relocations.append(gpa, .{
                     .offset = @intCast(code.items.len),
                     .pointee = .{ .data_resolution = .__zig_error_name_table },
-                    .tag = if (is_wasm32) .memory_addr_sleb else .memory_addr_sleb64,
+                    .tag = addrRelocTag(wasm, is_wasm32),
                     .addend = 0,
                 });
                 appendSlebRelocPlaceholder(code, is_wasm32);
-
-                inst += 1;
-                continue :loop tags[inst];
             } else {
                 const addr = wasm.errorNameTableAddr();
                 writeAddrSleb128(code, addr, is_wasm32);
-
-                inst += 1;
-                continue :loop tags[inst];
             }
+            if (pic) try addBase(wasm, code, wasm.preloaded_strings.__memory_base, is_wasm32);
+
+            inst += 1;
+            continue :loop tags[inst];
         },
         .br_if, .br, .memory_grow, .memory_size, .cont_new, .@"suspend" => {
             try code.ensureUnusedCapacity(gpa, 11);
@@ -360,7 +375,7 @@ pub fn lower(emit: *Emit) Error!void {
                 try wasm.zcu_relocations.append(gpa, .{
                     .offset = @intCast(code.items.len),
                     .pointee = .{ .data_resolution = .__zig_tag_name_table },
-                    .tag = if (is_wasm32) .memory_addr_sleb else .memory_addr_sleb64,
+                    .tag = addrRelocTag(wasm, is_wasm32),
                     .addend = @intCast(wasm.tagIndexTableOffset(datas[inst].ip_index)),
                 });
                 appendSlebRelocPlaceholder(code, is_wasm32);
@@ -368,6 +383,7 @@ pub fn lower(emit: *Emit) Error!void {
                 const addr = wasm.tagIndexTableAddr(datas[inst].ip_index);
                 writeAddrSleb128(code, addr, is_wasm32);
             }
+            if (pic) try addBase(wasm, code, wasm.preloaded_strings.__memory_base, is_wasm32);
 
             inst += 1;
             continue :loop tags[inst];
@@ -1109,10 +1125,11 @@ fn uavRefObj(wasm: *Wasm, code: *ArrayList(u8), value: InternPool.Index, offset:
     try wasm.zcu_relocations.append(gpa, .{
         .offset = @intCast(code.items.len),
         .pointee = .{ .data_uav = value },
-        .tag = if (is_wasm32) .memory_addr_sleb else .memory_addr_sleb64,
+        .tag = addrRelocTag(wasm, is_wasm32),
         .addend = wasm.relocAddend(offset),
     });
     appendSlebRelocPlaceholder(code, is_wasm32);
+    if (isPic(wasm)) try addBase(wasm, code, wasm.preloaded_strings.__memory_base, is_wasm32);
 }
 
 fn uavRefExe(wasm: *Wasm, code: *ArrayList(u8), value: InternPool.Index, offset: u64, is_wasm32: bool) !void {
@@ -1125,6 +1142,73 @@ fn uavRefExe(wasm: *Wasm, code: *ArrayList(u8), value: InternPool.Index, offset:
 
     const addr = wasm.uavAddr(value);
     writeAddrSleb128(code, addr +% offset, is_wasm32);
+    if (isPic(wasm)) try addBase(wasm, code, wasm.preloaded_strings.__memory_base, is_wasm32);
+}
+
+/// Whether the code must not contain addresses that are only known at run time.
+fn isPic(wasm: *const Wasm) bool {
+    return if (wasm.base.isRelocatable()) wasm.base.comp.root_mod.pic else wasm.pic != .none;
+}
+
+fn addrRelocTag(wasm: *const Wasm, is_wasm32: bool) Wasm.Object.RelocationType {
+    if (isPic(wasm)) return if (is_wasm32) .memory_addr_rel_sleb else .memory_addr_rel_sleb64;
+    return if (is_wasm32) .memory_addr_sleb else .memory_addr_sleb64;
+}
+
+/// Adds `__memory_base` or `__table_base` to the value on the stack.
+fn addBase(wasm: *Wasm, code: *ArrayList(u8), base: Wasm.String, is_wasm32: bool) !void {
+    const gpa = wasm.base.comp.gpa;
+    try code.ensureUnusedCapacity(gpa, 7);
+    code.appendAssumeCapacity(@backingInt(std.wasm.Opcode.global_get));
+    if (wasm.base.isRelocatable()) {
+        try wasm.zcu_relocations.append(gpa, .{
+            .offset = @intCast(code.items.len),
+            .pointee = .{ .global_name = base },
+            .tag = .global_index_leb,
+            .addend = 0,
+        });
+        appendUlebRelocPlaceholder(code);
+    } else {
+        writeUleb128(code, @backingInt(Wasm.GlobalIndex.fromSymbolName(wasm, base)));
+    }
+    code.appendAssumeCapacity(@backingInt(@as(std.wasm.Opcode, if (is_wasm32) .i32_add else .i64_add)));
+}
+
+/// The address of an extern, which another module can define.
+fn gotRefObj(
+    wasm: *Wasm,
+    code: *ArrayList(u8),
+    pointee: Wasm.ZcuRelocation.Pointee,
+    offset: u64,
+    is_wasm32: bool,
+) !void {
+    const gpa = wasm.base.comp.gpa;
+    try code.ensureUnusedCapacity(gpa, 6);
+    code.appendAssumeCapacity(@backingInt(std.wasm.Opcode.global_get));
+    try wasm.zcu_relocations.append(gpa, .{
+        .offset = @intCast(code.items.len),
+        .pointee = pointee,
+        .tag = .global_index_leb,
+        .addend = 0,
+    });
+    appendUlebRelocPlaceholder(code);
+    try addOffset(gpa, code, offset, is_wasm32);
+}
+
+fn gotRefExe(wasm: *Wasm, code: *ArrayList(u8), got: Wasm.GotGlobal, offset: u64, is_wasm32: bool) !void {
+    const gpa = wasm.base.comp.gpa;
+    try code.ensureUnusedCapacity(gpa, 6);
+    code.appendAssumeCapacity(@backingInt(std.wasm.Opcode.global_get));
+    writeUleb128(code, @backingInt(Wasm.Flush.gotGlobalIndex(wasm, got)));
+    try addOffset(gpa, code, offset, is_wasm32);
+}
+
+fn addOffset(gpa: Allocator, code: *ArrayList(u8), offset: u64, is_wasm32: bool) !void {
+    if (offset == 0) return;
+    try code.ensureUnusedCapacity(gpa, 12);
+    code.appendAssumeCapacity(@backingInt(@as(std.wasm.Opcode, if (is_wasm32) .i32_const else .i64_const)));
+    writeAddrSleb128(code, offset, is_wasm32);
+    code.appendAssumeCapacity(@backingInt(@as(std.wasm.Opcode, if (is_wasm32) .i32_add else .i64_add)));
 }
 
 fn navRefOff(wasm: *Wasm, code: *ArrayList(u8), data: Mir.NavRefOff, is_wasm32: bool) !void {
@@ -1136,6 +1220,12 @@ fn navRefOff(wasm: *Wasm, code: *ArrayList(u8), data: Mir.NavRefOff, is_wasm32: 
     const nav_ty = ip.getNav(data.nav_index).resolved.?.type;
     assert(!ip.isFunctionType(nav_ty));
 
+    const pic = isPic(wasm);
+    if (is_obj and pic and ip.getNav(data.nav_index).getExtern(ip) != null) {
+        return gotRefObj(wasm, code, .{ .data_nav = data.nav_index }, data.offset, is_wasm32);
+    }
+    if (wasm.navGotImport(data.nav_index)) |got| return gotRefExe(wasm, code, got, data.offset, is_wasm32);
+
     try code.ensureUnusedCapacity(gpa, 11);
 
     const opcode: std.wasm.Opcode = if (is_wasm32) .i32_const else .i64_const;
@@ -1144,7 +1234,7 @@ fn navRefOff(wasm: *Wasm, code: *ArrayList(u8), data: Mir.NavRefOff, is_wasm32: 
         try wasm.zcu_relocations.append(gpa, .{
             .offset = @intCast(code.items.len),
             .pointee = .{ .data_nav = data.nav_index },
-            .tag = if (is_wasm32) .memory_addr_sleb else .memory_addr_sleb64,
+            .tag = addrRelocTag(wasm, is_wasm32),
             .addend = wasm.relocAddend(data.offset),
         });
         appendSlebRelocPlaceholder(code, is_wasm32);
@@ -1152,6 +1242,7 @@ fn navRefOff(wasm: *Wasm, code: *ArrayList(u8), data: Mir.NavRefOff, is_wasm32: 
         const addr = wasm.navAddr(data.nav_index);
         writeAddrSleb128(code, addr +% data.offset, is_wasm32);
     }
+    if (pic and !wasm.isNullDataNav(data.nav_index)) try addBase(wasm, code, wasm.preloaded_strings.__memory_base, is_wasm32);
 }
 
 fn tlsNavRef(wasm: *Wasm, code: *ArrayList(u8), nav_index: InternPool.Nav.Index, is_wasm32: bool) !void {

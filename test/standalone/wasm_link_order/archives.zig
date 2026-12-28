@@ -109,6 +109,20 @@ const cases = [_]Case{
         .expect = .{ .result = "7" },
     },
     .{
+        .name = "-rdynamic with variables that have the names of other exports",
+        .inputs = &.{"variables_like_exports"},
+        .link_options = &.{"-rdynamic"},
+        .linkers = &.{.own}, // LLD makes an invalid module.
+        .expect = .{ .result = "7" },
+    },
+    .{
+        .name = "--export of a variable that has the name of another export",
+        .inputs = &.{"variables_like_exports"},
+        .link_options = &.{"--export=memory"},
+        .linkers = &.{.own},
+        .expect = .{ .failure = "export name 'memory' is used by a global and by the memory" },
+    },
+    .{
         .name = "a merged object does not need what its unused functions need",
         .inputs = &.{"{needs_hook strong_hook needs_missing}"},
         .expect = .{ .result = "7" },
@@ -251,6 +265,11 @@ const sources = struct {
     ;
     pub const exported =
         \\__attribute__((export_name("the_export_name"))) int exported(void) { return 1; }
+    ;
+    pub const variables_like_exports =
+        \\__attribute__((visibility("default"))) int memory[2] = {3, 4}, other;
+        \\__attribute__((export_name("other"))) int function(void) { return other; }
+        \\__attribute__((export_name("run"))) int run(void) { return memory[0] + memory[1]; }
     ;
     pub const used =
         \\void in_used(void) {}

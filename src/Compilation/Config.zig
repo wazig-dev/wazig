@@ -318,7 +318,8 @@ pub fn resolve(options: Options) ResolveError!Config {
 
     const import_memory = options.import_memory orelse (options.output_mode == .Obj);
     const export_memory = b: {
-        if (link_mode == .dynamic) {
+        // A program shares its memory with the libraries that it needs.
+        if (link_mode == .dynamic and options.output_mode == .Lib) {
             if (options.export_memory == true) return error.ExportMemoryAndDynamicIncompatible;
             break :b false;
         }
@@ -645,6 +646,13 @@ pub fn resolve(options: Options) ResolveError!Config {
         .dll_export_fns = dll_export_fns,
         .rdynamic = rdynamic,
     };
+}
+
+/// Whether the output is a WebAssembly module that a dynamic linker loads. A component contains all
+/// of its code, so it is always linked statically.
+pub fn isWasmSharedLibrary(config: *const Config, target: *const std.Target) bool {
+    if (config.output_mode != .Lib or config.link_mode != .dynamic) return false;
+    return target.cpu.arch.isWasm() and target.os.tag != .wasip2 and target.os.tag != .wasip3;
 }
 
 const std = @import("std");

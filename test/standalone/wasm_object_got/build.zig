@@ -167,7 +167,7 @@ pub fn build(b: *std.Build) void {
     const weak = linkWeakGot(b, optimize, weak_got, weak_strong, weak_main);
     const run_weak = b.addSystemCommand(&.{ "wasmtime", "run" });
     run_weak.addFileArg(weak);
-    const tls_error = linkTlsGot(b, optimize, tls_got, tls_data);
+    const run_tls_got = runTlsGot(b, optimize, tls_got, tls_data);
     const weak_undefined_wasm = linkWeakUndefined(b, optimize, weak_undefined);
     const run_weak_data = invokeWeakUndefined(b, weak_undefined_wasm, "data_address", false);
     const run_weak_function = invokeWeakUndefined(b, weak_undefined_wasm, "function_address", false);
@@ -262,7 +262,7 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&run_missing.step);
     run_step.dependOn(&run_missing_pic.step);
     run_step.dependOn(&run_weak.step);
-    run_step.dependOn(&tls_error.step);
+    run_step.dependOn(&run_tls_got.step);
     run_step.dependOn(&run_weak_data.step);
     run_step.dependOn(&run_weak_function.step);
     run_step.dependOn(&run_weak_call.step);
@@ -1062,7 +1062,8 @@ fn compileTlsObject(b: *std.Build, source: std.Build.LazyPath, name: []const u8)
     return command.addOutputFileArg(name);
 }
 
-fn linkTlsGot(
+/// Each thread has its own global for the address of a thread-local variable.
+fn runTlsGot(
     b: *std.Build,
     optimize: std.builtin.OptimizeMode,
     got: std.Build.LazyPath,
@@ -1079,15 +1080,19 @@ fn linkTlsGot(
         "-fno-single-threaded",
         "-fno-lld",
         "-fno-entry",
-        "--export=tls_address",
+        "--shared-memory",
+        "--max-memory=67108864",
     });
     command.addFileArg(got);
     command.addFileArg(data);
     command.addArg("-lc");
-    _ = command.addPrefixedOutputFileArg("-femit-bin=", "tls-got.wasm");
-    command.expectExitCode(1);
-    command.expectStdErrMatch("thread-local symbol 'tls_value' cannot be referenced through a GOT global");
-    return command;
+    const program = command.addPrefixedOutputFileArg("-femit-bin=", "tls-got.wasm");
+
+    const run = b.addSystemCommand(&.{ "wasmtime", "run", "-Wthreads=y,shared-memory=y", "--invoke", "check" });
+    run.addFileArg(program);
+    run.expectStdErrMatch("warning: using `--invoke`");
+    run.expectStdOutEqual("7\n");
+    return run;
 }
 
 fn linkWeakGot(

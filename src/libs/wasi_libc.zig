@@ -19,6 +19,11 @@ pub fn execModelCrtFile(wasi_exec_model: std.lang.WasiExecModel) CrtFile {
     };
 }
 
+/// A shared library has no entry point.
+pub fn needsCrt1(config: *const Compilation.Config, target: *const std.Target) bool {
+    return !config.isWasmSharedLibrary(target);
+}
+
 pub fn execModelCrtFileFullName(wasi_exec_model: std.lang.WasiExecModel) []const u8 {
     return switch (execModelCrtFile(wasi_exec_model)) {
         .crt1_reactor_o => "crt1-reactor.o",

@@ -1997,7 +1997,7 @@ test namesOwnBackend {
     try std.testing.expect(try namesOwnBackend("\x01\x0cprocessed-by\x02\x05wazig\x011\x0dwazig-backend\x011"));
 }
 
-fn readByte(bytes: []const u8, pos: usize) ReadError!struct { u8, usize } {
+pub fn readByte(bytes: []const u8, pos: usize) ReadError!struct { u8, usize } {
     if (pos >= bytes.len) return error.MalformedObject;
     return .{ bytes[pos], pos + 1 };
 }
@@ -2020,7 +2020,7 @@ fn readAddend(tag: RelocationType, bytes: []const u8, pos: usize) ReadError!stru
     };
 }
 
-fn readLeb(comptime T: type, bytes: []const u8, pos: usize) ReadError!struct { T, usize } {
+pub fn readLeb(comptime T: type, bytes: []const u8, pos: usize) ReadError!struct { T, usize } {
     if (pos >= bytes.len) return error.MalformedObject;
     if (@bitSizeOf(T) >= 32) {
         // Almost all numbers have so few bytes that they fit, and objects have millions of them.
@@ -2041,7 +2041,7 @@ fn readLeb(comptime T: type, bytes: []const u8, pos: usize) ReadError!struct { T
 
 /// Reads the length of a vector whose elements must all end at or before `end`. Every element is
 /// at least one byte, which bounds how much memory a malformed length can make the caller allocate.
-fn readCount(bytes: []const u8, start_pos: usize, end: usize) ReadError!struct { u32, usize } {
+pub fn readCount(bytes: []const u8, start_pos: usize, end: usize) ReadError!struct { u32, usize } {
     const count, const pos = try readLeb(u32, bytes, start_pos);
     if (count > end -| pos) return error.MalformedObject;
     return .{ count, pos };
@@ -2053,13 +2053,13 @@ fn readBytes(bytes: []const u8, start_pos: usize) ReadError!struct { []const u8,
 }
 
 /// Interned strings are null-terminated, so they cannot contain a null byte.
-fn readName(bytes: []const u8, start_pos: usize) ReadError!struct { []const u8, usize } {
+pub fn readName(bytes: []const u8, start_pos: usize) ReadError!struct { []const u8, usize } {
     const name, const pos = try readBytes(bytes, start_pos);
     if (std.mem.findScalar(u8, name, 0) != null) return error.MalformedObject;
     return .{ name, pos };
 }
 
-fn readEnum(comptime T: type, bytes: []const u8, pos: usize) ReadError!struct { T, usize } {
+pub fn readEnum(comptime T: type, bytes: []const u8, pos: usize) ReadError!struct { T, usize } {
     const Tag = @typeInfo(T).@"enum".tag_type;
     const int, const new_pos = try readLeb(Tag, bytes, pos);
     return .{ std.enums.fromInt(T, int) orelse return error.MalformedObject, new_pos };

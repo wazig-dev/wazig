@@ -445,7 +445,7 @@ fn compileLinked(lto: *Lto, wasm: *Wasm) link.Error![]const Wasm.ObjectIndex {
     writeRequest(&request.writer, .{
         .inputs_len = @intCast(inputs.len),
         .opt_level = 2,
-        .reloc = if (wasm.base.isRelocatable()) .as_compiled else if (comp.config.pie) .pic else .static,
+        .reloc = if (wasm.base.isRelocatable()) .as_compiled else if (wasm.pic != .none) .pic else .static,
         .exceptions = target.cpu.has(.wasm, .exception_handling),
         .legacy_exceptions = @import("../Lld.zig").wasmUseLegacyEh(comp),
         .cpu_len = @intCast(cpu.len),
@@ -477,7 +477,6 @@ fn featureList(arena: Allocator, cpu: std.Target.Cpu) Allocator.Error![]const u8
 }
 
 fn symbolResolution(lto: *const Lto, wasm: *const Wasm, file: File.Index, file_symbol: FileSymbol) llvm.LtoResolution {
-    const comp = wasm.base.comp;
     const name = file_symbol.name;
     const regular = wasm.regularDefinition(name);
     const prevailing = !file_symbol.flags.undefined and prevailing: {
@@ -490,7 +489,7 @@ fn symbolResolution(lto: *const Lto, wasm: *const Wasm, file: File.Index, file_s
     return .{
         .prevailing = prevailing,
         .visible = wasm.base.isRelocatable() or lto.roots.contains(name) or wasm.isUsedByRegularCode(name) or
-            (prevailing and comp.config.rdynamic and !file_symbol.flags.hidden),
+            (prevailing and wasm.exportsDynamic() and !file_symbol.flags.hidden),
     };
 }
 

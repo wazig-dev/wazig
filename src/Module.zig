@@ -184,7 +184,9 @@ pub fn create(arena: Allocator, options: CreateOptions) !*Module {
                 return error.PieRequiresPic;
             break :b true;
         }
-        if (options.global.link_mode == .dynamic and target_util.requiresPicForDynamicLink(target)) {
+        if (options.global.isWasmSharedLibrary(target) or
+            (options.global.link_mode == .dynamic and target_util.requiresPicForDynamicLink(target)))
+        {
             if (options.inherited.pic == false)
                 return error.DynamicLinkingRequiresPic;
             break :b true;

@@ -74,7 +74,7 @@ pub fn buildStaticLib(comp: *Compilation, prog_node: std.Progress.Node) BuildErr
             // necessary so that libunwind can unwind through its own stack frames
             // The old 32-bit x86 variant of SEH doesn't use tables.
             .unwind_tables = unwind_tables,
-            .pic = if (target_util.supports_fpic(target)) true else null,
+            .pic = if (target_util.supports_fpic(target)) true else if (target.cpu.arch.isWasm()) comp.root_mod.pic else null,
             .optimize_mode = comp.compilerRtOptMode(),
             .code_model = comp.root_mod.code_model,
         },

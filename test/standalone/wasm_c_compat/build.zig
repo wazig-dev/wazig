@@ -134,6 +134,7 @@ const Context = struct {
                 .small => "-Os",
             },
         });
+        if (c.optimize == .small) command.addArg("-g"); // Without this, functions have no names.
         command.setName(c.b.fmt("link {s} with {t}", .{ sources[0], linker }));
         for (sources) |source| command.addFileArg(c.b.path(source));
         const output = command.addPrefixedOutputFileArg("-o", "program.wasm");

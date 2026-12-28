@@ -2999,8 +2999,14 @@ fn buildOutputType(
                     create_module.opts.import_memory = true;
                 } else if (mem.eql(u8, arg, "--export-memory")) {
                     create_module.opts.export_memory = true;
-                } else if (mem.eql(u8, arg, "--import-symbols")) {
+                } else if (mem.eql(u8, arg, "--import-symbols") or
+                    // The names that `wasm-ld` has for it.
+                    mem.eql(u8, arg, "--import-undefined") or
+                    mem.eql(u8, arg, "--allow-undefined"))
+                {
                     linker_import_symbols = true;
+                } else if (mem.eql(u8, arg, "--experimental-pic")) {
+                    // This only turns off a warning of `wasm-ld`.
                 } else if (mem.eql(u8, arg, "--import-table")) {
                     linker_import_table = true;
                 } else if (mem.eql(u8, arg, "--export-table")) {

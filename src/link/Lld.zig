@@ -2145,7 +2145,7 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
             (comp.config.output_mode == .Lib and comp.config.link_mode == .dynamic);
 
         if (comp.config.link_libc and is_exe_or_dyn_lib) {
-            if (target.os.tag.isWasi()) {
+            if (target.os.tag.isWasi() and wasi_libc.needsCrt1(&comp.config, target)) {
                 try argv.append(try comp.crtFileAsString(
                     arena,
                     wasi_libc.execModelCrtFileFullName(comp.config.wasi_exec_model),

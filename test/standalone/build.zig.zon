@@ -69,6 +69,9 @@
         .wasm_optimizer_large_locals = .{
             .path = "wasm_optimizer_large_locals",
         },
+        .wasm_shared = .{
+            .path = "wasm_shared",
+        },
         .wasm_table_base = .{
             .path = "wasm_table_base",
         },
