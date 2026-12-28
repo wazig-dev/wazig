@@ -42,9 +42,11 @@ pub fn buildStaticLib(comp: *Compilation, prog_node: std.Progress.Node) BuildErr
         .root_strip = comp.compilerRtStrip(),
         .link_libc = true,
         .any_unwind_tables = unwind_tables != .none,
-        // LLVM bitcode exposes libunwind's module-assembly exception tag as a
+        // For WebAssembly, LLVM bitcode exposes libunwind's module-assembly exception tag as a
         // function symbol, which conflicts with the tag produced by LTO.
-        .lto = if (is_wasm) .none else comp.config.lto,
+        // For Windows, `_Unwind_RaiseException` is C++ without exceptions, so LTO would conclude
+        // that `__cxa_throw` does not throw, and remove the handlers of the program.
+        .lto = if (is_wasm or target.os.tag == .windows) .none else comp.config.lto,
     }) catch |err| {
         comp.lockAndSetMiscFailure(
             .libunwind,

@@ -116,6 +116,18 @@ pub fn build(b: *std.Build) void {
     // For native targets, build systems ask for linkers that we do not have.
     expectMessage(b, run_step, "x86_64-linux-musl", &.{"-fuse-ld=mold"}, 0, "'-fuse-ld=mold' has no effect");
     expectMessage(b, run_step, "aarch64-macos", &.{"-fuse-ld=lld"}, 0, "'-fuse-ld=lld' has no effect");
+
+    // LLD needs symbols that only LLVM and LLD itself refer to, and weak ones of our libraries.
+    const windows = "x86_64-windows-gnu";
+    const windows_c = b.addSystemCommand(&.{ b.graph.zig_exe, "cc", "-target", windows, level, "-flto" });
+    windows_c.addFileArg(b.path("main.c"));
+    windows_c.addFileArg(b.path("add.c"));
+    _ = windows_c.addPrefixedOutputFileArg("-o", "main.exe");
+    run_step.dependOn(&windows_c.step);
+    const windows_zig = b.addSystemCommand(&.{ b.graph.zig_exe, "build-exe", "-target", windows, b.fmt("-O{t}", .{optimize}), "-flto" });
+    windows_zig.addFileArg(b.path("thread_local.zig"));
+    _ = windows_zig.addPrefixedOutputFileArg("-femit-bin=", "main.exe");
+    run_step.dependOn(&windows_zig.step);
 }
 
 fn addCc(b: *std.Build, target: []const u8, level: []const u8, options: []const []const u8) *std.Build.Step.Run {

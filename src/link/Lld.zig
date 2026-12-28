@@ -344,7 +344,7 @@ fn linkAsArchive(lld: *Lld, arena: Allocator) link.Error!void {
     };
 
     try object_files.ensureUnusedCapacity(arena, comp.c_objects.items.len +
-        comp.win32_resources.items.len + 2);
+        comp.win32_resources.items.len + 3);
 
     for (comp.c_objects.items) |c_object| {
         object_files.appendAssumeCapacity(try c_object.status.success.object_path.toStringZ(arena));
@@ -526,6 +526,15 @@ fn coffLink(lld: *Lld, arena: Allocator) !void {
         for (comp.force_undefined_symbols.keys()) |symbol| {
             try argv.append(try arena.print("-INCLUDE:{s}", .{symbol}));
         }
+
+        // LTO removes these definitions of the standard library, because only the code that LLVM
+        // generates later, and the linker, refer to them. `__xl_z` ends the list of TLS callbacks.
+        if (comp.config.lto != .none) if (comp.zcu) |zcu| {
+            const prefix = if (target.cpu.arch == .x86) "_" else "";
+            for ([_][]const u8{ "_tls_index", "_tls_used", "__xl_z" }) |symbol| {
+                if (try zcuExports(zcu, symbol)) try argv.append(try arena.print("-INCLUDE:{s}{s}", .{ prefix, symbol }));
+            }
+        };
 
         if (is_dyn_lib) {
             try argv.append("-DLL");
@@ -783,6 +792,20 @@ fn coffLink(lld: *Lld, arena: Allocator) !void {
         try spawnLld(comp, arena, argv.items);
     }
 }
+
+fn zcuExports(zcu: *Zcu, name: []const u8) Allocator.Error!bool {
+    const ip = &zcu.intern_pool;
+    for (zcu.single_exports.keys(), zcu.single_exports.values()) |exporter, index| {
+        if (index.ptr(zcu).opts.name.eqlSlice(name, ip) and try zcu.isReachable(exporter)) return true;
+    }
+    for (zcu.multi_exports.keys(), zcu.multi_exports.values()) |exporter, range| {
+        for (zcu.all_exports.items[range.index..][0..range.len]) |exp| {
+            if (exp.opts.name.eqlSlice(name, ip) and try zcu.isReachable(exporter)) return true;
+        }
+    }
+    return false;
+}
+
 fn findLib(arena: Allocator, io: Io, name: []const u8, lib_directories: []const Cache.Directory) !?[]const u8 {
     for (lib_directories) |lib_directory| {
         lib_directory.handle.access(io, name, .{}) catch |err| switch (err) {

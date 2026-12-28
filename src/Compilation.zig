@@ -1872,6 +1872,10 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             try options.root_mod.deps.putNoClobber(arena, "compiler_rt", compiler_rt_mod);
         }
 
+        // After LTO, LLD does not find the weak definitions of COFF bitcode, and our runtime libraries
+        // have many. So link them as objects.
+        const rt_without_lto = options.config.lto != .none and target.ofmt == .coff;
+
         // unlike compiler_rt, we always want to go through the `_ = @import("ubsan-rt")`
         // approach if possible, since the ubsan runtime uses quite a lot of the standard
         // library and this reduces unnecessary bloat.
@@ -1893,7 +1897,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                 // dllexported functions must use default or protected visibility. So we can't use
                 // the ZCU strategy in this case.
                 if (options.config.dll_export_fns) break :s .lib;
-                break :s .zcu;
+                if (!rt_without_lto or output_mode == .Obj) break :s .zcu;
             }
             if (need_llvm and !build_options.have_llvm) break :s .none; // impossible to build without llvm
             if (is_exe_or_dyn_lib) break :s .lib;
@@ -1940,7 +1944,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             if (!target_util.wantsZigC(target, options.config.link_mode)) break :s .none;
             // libzigc defines functions such as `__clone` and `setjmp` in global assembly, which the
             // self-hosted backends ignore.
-            if (have_zcu and use_llvm and !target.isWasiLibC()) break :s .zcu;
+            if (have_zcu and use_llvm and !target.isWasiLibC() and !rt_without_lto) break :s .zcu;
             break :s .lib;
         };
 
@@ -7741,7 +7745,8 @@ pub fn buildOutputFromZig(
         .any_unwind_tables = comp.root_mod.unwind_tables != .none,
         .any_error_tracing = false,
         .root_error_tracing = false,
-        .lto = if (options.allow_lto) comp.config.lto else .none,
+        // See `rt_without_lto`.
+        .lto = if (options.allow_lto and comp.root_mod.resolved_target.result.ofmt != .coff) comp.config.lto else .none,
     }) catch |err| {
         comp.lockAndSetMiscFailure(misc_task_tag, "sub-compilation of {t} failed: failed to resolve compilation config: {t}", .{ misc_task_tag, err });
         return error.AlreadyReported;
