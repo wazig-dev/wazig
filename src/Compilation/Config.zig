@@ -357,7 +357,7 @@ pub fn resolve(options: Options) ResolveError!Config {
             break :b true;
         }
 
-        if (options.lto != null and options.lto != .none and use_lib_llvm) {
+        if (options.lto != null and options.lto != .none and build_options.have_llvm) {
             // LTO works on LLVM bitcode.
             if (options.use_llvm == false) return error.LtoRequiresLlvmBackend;
             break :b true;
