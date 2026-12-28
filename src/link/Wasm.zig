@@ -420,7 +420,8 @@ pub const FunctionIndex = enum(u32) {
 
 pub const GlobalExport = extern struct {
     name: String,
-    global_index: GlobalIndex,
+    /// The index in the output depends on the number of imports, which is not known yet.
+    resolution: GlobalImport.Resolution,
 };
 
 pub const TagExport = extern struct {
@@ -560,7 +561,7 @@ pub fn exportSyntheticObjectGlobals(
             try wasm.globals.put(gpa, global_res, {});
             try wasm.appendGlobalExportUnique(gpa, .{
                 .name = name,
-                .global_index = GlobalIndex.fromResolution(wasm, global_res).?,
+                .resolution = global_res,
             });
             _ = missing_exports.swapRemove(name);
         }
@@ -569,14 +570,14 @@ pub fn exportSyntheticObjectGlobals(
         try wasm.globals.put(gpa, .__memory_base, {});
         try wasm.appendGlobalExportUnique(gpa, .{
             .name = wasm.preloaded_strings.__memory_base,
-            .global_index = GlobalIndex.fromResolution(wasm, .__memory_base).?,
+            .resolution = .__memory_base,
         });
     }
     if (missing_exports.swapRemove(wasm.preloaded_strings.__table_base)) {
         try wasm.globals.put(gpa, .__table_base, {});
         try wasm.appendGlobalExportUnique(gpa, .{
             .name = wasm.preloaded_strings.__table_base,
-            .global_index = GlobalIndex.fromResolution(wasm, .__table_base).?,
+            .resolution = .__table_base,
         });
     }
 }
@@ -1541,13 +1542,15 @@ pub const GlobalImport = extern struct {
         __tls_base,
         __tls_size,
         // Next, index into `object_globals`.
-        // Next, index into `got_globals`.
         // Next, index into `uavs_obj` or `uavs_exe` depending on whether emitting an object.
         // Next, index into `navs_obj` or `navs_exe` depending on whether emitting an object.
         // Next, index into `asm_globals`.
+        // Values starting at `first_got_global` index `got_globals`, which can still grow after the
+        // other values are in use.
         _,
 
         const first_object_global = @backingInt(Resolution.__tls_size) + 1;
+        const first_got_global: u32 = 1 << 31;
 
         pub const Unpacked = union(enum) {
             unresolved,
@@ -1581,15 +1584,14 @@ pub const GlobalImport = extern struct {
                 .__tls_size => .__tls_size,
                 _ => {
                     const i: u32 = @backingInt(r);
+                    if (i >= first_got_global) {
+                        return .{ .got_global = @fromBackingInt(@intCast(i - first_got_global)) };
+                    }
                     const object_global_index = i - first_object_global;
                     if (object_global_index < wasm.object_globals.items.len)
                         return .{ .object_global = @fromBackingInt(@intCast(object_global_index)) };
                     const is_obj = wasm.base.isRelocatable();
-                    const got_global_index = object_global_index - wasm.object_globals.items.len;
-                    if (got_global_index < wasm.got_globals.entries.len) {
-                        return .{ .got_global = @fromBackingInt(@intCast(got_global_index)) };
-                    }
-                    const uav_index = got_global_index - wasm.got_globals.entries.len;
+                    const uav_index = object_global_index - wasm.object_globals.items.len;
                     if (is_obj) {
                         if (uav_index < wasm.uavs_obj.entries.len) {
                             return .{ .uav_obj = @fromBackingInt(@intCast(uav_index)) };
@@ -1633,24 +1635,20 @@ pub const GlobalImport = extern struct {
                 .__tls_base => .__tls_base,
                 .__tls_size => .__tls_size,
                 .object_global => |i| @fromBackingInt(@intCast(first_object_global + @backingInt(i))),
-                .got_global => |i| @fromBackingInt(@intCast(
-                    first_object_global + wasm.object_globals.items.len + @backingInt(i),
-                )),
+                .got_global => |i| @fromBackingInt(@intCast(first_got_global + @backingInt(i))),
                 inline .uav_obj, .uav_exe => |i| @fromBackingInt(@intCast(
-                    first_object_global + wasm.object_globals.items.len +
-                        wasm.got_globals.entries.len + @backingInt(i),
+                    first_object_global + wasm.object_globals.items.len + @backingInt(i),
                 )),
                 .nav_obj => |i| @fromBackingInt(@intCast(
                     first_object_global + wasm.object_globals.items.len +
-                        wasm.got_globals.entries.len + wasm.uavs_obj.entries.len + @backingInt(i),
+                        wasm.uavs_obj.entries.len + @backingInt(i),
                 )),
                 .nav_exe => |i| @fromBackingInt(@intCast(
                     first_object_global + wasm.object_globals.items.len +
-                        wasm.got_globals.entries.len + wasm.uavs_exe.entries.len + @backingInt(i),
+                        wasm.uavs_exe.entries.len + @backingInt(i),
                 )),
                 .asm_global => |i| @fromBackingInt(@intCast(
                     first_object_global + wasm.object_globals.items.len +
-                        wasm.got_globals.entries.len +
                         (if (wasm.base.isRelocatable())
                             wasm.uavs_obj.entries.len + wasm.navs_obj.entries.len
                         else
@@ -4913,7 +4911,7 @@ fn markGlobal(wasm: *Wasm, i: ObjectGlobalIndex, override_export: bool) link.Err
 
     if (!is_obj and (override_export or global.flags.isExported(rdynamic))) try wasm.appendGlobalExportUnique(gpa, .{
         .name = global.name.unwrap().?,
-        .global_index = @fromBackingInt(@intCast(gop.index)),
+        .resolution = .fromObjectGlobal(wasm, i),
     });
 
     try wasm.markRelocations(global.relocations(wasm));
@@ -6314,15 +6312,15 @@ test "exportSyntheticObjectGlobals and appendGlobalExportUnique export __stack_p
     // Duplicate appendGlobalExportUnique calls must not create duplicate export entries.
     try wasm.appendGlobalExportUnique(gpa, .{
         .name = sp_name,
-        .global_index = GlobalIndex.fromResolution(&wasm, .__stack_pointer).?,
+        .resolution = .__stack_pointer,
     });
 
     try std.testing.expectEqual(@as(usize, 0), wasm.flush_buffer.missing_exports.entries.len);
     try std.testing.expectEqual(@as(usize, 2), wasm.global_exports.items.len);
     try std.testing.expectEqual(sp_name, wasm.global_exports.items[0].name);
-    try std.testing.expectEqual(GlobalIndex.stack_pointer, wasm.global_exports.items[0].global_index);
+    try std.testing.expectEqual(.__stack_pointer, wasm.global_exports.items[0].resolution);
     try std.testing.expectEqual(hb_name, wasm.global_exports.items[1].name);
-    try std.testing.expectEqual(@as(GlobalIndex, @fromBackingInt(1)), wasm.global_exports.items[1].global_index);
+    try std.testing.expectEqual(.__heap_base, wasm.global_exports.items[1].resolution);
 }
 
 test "shouldExportStackPointerForConfig" {

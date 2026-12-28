@@ -401,7 +401,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                         try wasm.globals.put(gpa, global_resolution, {});
                         try wasm.appendGlobalExportUnique(gpa, .{
                             .name = nav_export.name,
-                            .global_index = Wasm.GlobalIndex.fromResolution(wasm, global_resolution).?,
+                            .resolution = global_resolution,
                         });
                     } else {
                         try exportObjectDataAddress(wasm, nav_export.name);
@@ -440,7 +440,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                     try wasm.globals.put(gpa, global_resolution, {});
                     try wasm.appendGlobalExportUnique(gpa, .{
                         .name = uav_export.name,
-                        .global_index = Wasm.GlobalIndex.fromResolution(wasm, global_resolution).?,
+                        .resolution = global_resolution,
                     });
                 } else {
                     try exportObjectDataAddress(wasm, uav_export.name);
@@ -713,7 +713,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 try wasm.globals.put(gpa, .__stack_pointer, {});
                 try wasm.appendGlobalExportUnique(gpa, .{
                     .name = wasm.preloaded_strings.__stack_pointer,
-                    .global_index = Wasm.GlobalIndex.fromResolution(wasm, .__stack_pointer).?,
+                    .resolution = .__stack_pointer,
                 });
             }
         }
@@ -742,7 +742,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 try wasm.globals.put(gpa, global_res, {});
                 try wasm.appendGlobalExportUnique(gpa, .{
                     .name = exp_name,
-                    .global_index = Wasm.GlobalIndex.fromResolution(wasm, global_res).?,
+                    .resolution = global_res,
                 });
                 f.missing_exports.swapRemoveAt(exp_i);
                 continue;
@@ -1645,7 +1645,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(name.len)));
             try binary_bytes.appendSlice(gpa, name);
             try binary_bytes.append(gpa, @backingInt(std.wasm.ExternalKind.global));
-            try appendLeb128(gpa, binary_bytes, @backingInt(exp.global_index));
+            try appendLeb128(gpa, binary_bytes, @backingInt(Wasm.GlobalIndex.fromResolution(wasm, exp.resolution).?));
         }
         exports_len += wasm.global_exports.items.len;
 
@@ -2927,7 +2927,7 @@ fn exportObjectDataAddress(wasm: *Wasm, name: String) !void {
     });
     try wasm.appendGlobalExportUnique(gpa, .{
         .name = name,
-        .global_index = Wasm.GlobalIndex.fromResolution(wasm, resolution).?,
+        .resolution = resolution,
     });
 }
 

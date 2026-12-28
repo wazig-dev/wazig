@@ -23,6 +23,23 @@ pub fn add(b: *std.Build, optimize: std.builtin.OptimizeMode, run_step: *std.Bui
         const module = link(b, optimize, b.fmt("export-data-{s}.wasm", .{case.name}), case.inputs, case.args, variables);
         run_step.dependOn(&check(b, b.path("export_data.wat"), module, "78\n").step);
     }
+    // Only Zig code uses the first C object, which adds an import and a global for the address of `other`.
+    const export_got = link(
+        b,
+        optimize,
+        "export-got.wasm",
+        &.{
+            b.path("export_got.zig"),
+            compileObject(b, "export_got.c", &.{ "-Xclang", "-mrelocation-model", "-Xclang", "pic" }),
+            compileObject(b, "export_got_data.c", &.{}),
+        },
+        &.{ "-fno-lld", "-fno-llvm", "--import-symbols" },
+        &.{"variable"},
+    );
+    run_step.dependOn(&checkWithModules(b, b.path("export_got.wat"), &.{
+        .{ .name = "env", .path = b.path("export_got_env.wat") },
+        .{ .name = "data", .path = export_got },
+    }, "59\n").step);
     for ([_][]const u8{ "-flld", "-fno-lld" }) |linker| {
         const module = link(b, optimize, "export-tls.wasm", &.{export_tls}, &.{ linker, tls_cpu }, &.{ "first", "second" });
         run_step.dependOn(&check(b, b.path("export_tls.wat"), module, "1\n").step);
@@ -89,10 +106,21 @@ fn check(
     data: ?std.Build.LazyPath,
     expected: []const u8,
 ) *std.Build.Step.Run {
+    return checkWithModules(b, module, if (data) |path| &.{.{ .name = "data", .path = path }} else &.{}, expected);
+}
+
+const Module = struct { name: []const u8, path: std.Build.LazyPath };
+
+fn checkWithModules(
+    b: *std.Build,
+    module: std.Build.LazyPath,
+    modules: []const Module,
+    expected: []const u8,
+) *std.Build.Step.Run {
     const command = b.addSystemCommand(&.{ "wasmtime", "run", "--invoke", "check" });
-    if (data) |path| {
+    for (modules) |other| {
         command.addArg("--preload");
-        command.addPrefixedFileArg("data=", path);
+        command.addPrefixedFileArg(b.fmt("{s}=", .{other.name}), other.path);
     }
     command.addFileArg(module);
     command.expectStdOutEqual(expected);
