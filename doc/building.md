@@ -117,7 +117,7 @@ On macOS (`aarch64-macos` / `x86_64-macos`) or Windows (`x86_64-windows` with `-
 
 `lib/libc/include` has three folders for WASI, which are searched in this order:
 
-- `wazig-wasi`: 12 headers of wazig itself. Most of them extend the header of wasi-libc with `#include_next`.
+- `wazig-wasi`: 13 headers of wazig itself. Most of them extend the header of wasi-libc with `#include_next`.
 - `generic-wasi`: 201 headers of wasi-libc, for all WASI versions.
 - `generic-wasip2`: `netdb.h` of wasi-libc, which wasi-libc does not have for Preview 1.
 

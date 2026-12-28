@@ -985,8 +985,8 @@ fn pthread_self() callconv(.c) *Pthread {
     return current_thread_fn();
 }
 
-/// The variable that code compiled for Preview 2 accesses directly, see `__errno.h`. The main thread
-/// keeps its value here so that Preview 2 objects can be linked into a Preview 3 program.
+/// The variable that Preview 2 objects from other WASI toolchains access directly. The main thread
+/// keeps its value here so that they can be linked into a Preview 3 program.
 const errno_variable = @extern(*c_int, .{ .name = "errno" });
 
 fn __errno_location() callconv(.c) *c_int {
