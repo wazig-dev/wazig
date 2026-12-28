@@ -93,6 +93,14 @@ pub fn build(b: *std.Build) void {
         link.addFileArg(merge.addPrefixedOutputFileArg("-o", "merged.o"));
         _ = link.addPrefixedOutputFileArg("-o", "main");
         run_step.dependOn(&link.step);
+
+        // The runtime library is not another input.
+        const compile = b.addSystemCommand(&.{
+            b.graph.zig_exe, "cc", "-target", "x86_64-linux-musl", lto, "-rtlib=compiler-rt", "-c",
+        });
+        compile.addFileArg(b.path("add.c"));
+        const bitcode = b.addCheckFile(compile.addPrefixedOutputFileArg("-o", "add.o"), .{ .expected_matches = &.{"BC\xc0\xde"} });
+        run_step.dependOn(&bitcode.step);
     }
     const merge_bpf = b.addSystemCommand(&.{ b.graph.zig_exe, "cc", "-target", "bpfel-freestanding", "-O2", "-r" });
     merge_bpf.addFileArg(b.path("add.c"));
