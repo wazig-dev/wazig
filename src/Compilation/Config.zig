@@ -151,6 +151,7 @@ pub const ResolveError = error{
     TargetRequiresPie,
     SanitizeThreadRequiresPie,
     SanitizeThreadRequiresLlvmBackend,
+    LtoRequiresLlvmBackend,
     BackendLacksErrorTracing,
     LlvmLibraryUnavailable,
     LldUnavailable,
@@ -353,6 +354,12 @@ pub fn resolve(options: Options) ResolveError!Config {
         if (options.any_sanitize_thread) {
             // Thread sanitization instrumentation requires the LLVM backend.
             if (options.use_llvm == false) return error.SanitizeThreadRequiresLlvmBackend;
+            break :b true;
+        }
+
+        if (options.lto != null and options.lto != .none and use_lib_llvm) {
+            // LTO works on LLVM bitcode.
+            if (options.use_llvm == false) return error.LtoRequiresLlvmBackend;
             break :b true;
         }
 

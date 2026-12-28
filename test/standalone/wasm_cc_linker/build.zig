@@ -68,6 +68,19 @@ pub fn build(b: *std.Build) void {
         run_step.dependOn(&cc.step);
     }
 
+    // LTO needs the LLVM backend, also for targets where Debug builds use another one.
+    for ([_]?[]const u8{ null, "-fno-llvm" }) |option| {
+        const exe = b.addSystemCommand(&.{ b.graph.zig_exe, "build-exe", "-flto", "-target", "x86_64-linux-musl" });
+        if (option) |arg| {
+            exe.addArg(arg);
+            exe.expectStdErrMatch("LTO requires the LLVM backend, so it cannot be used with -fno-llvm");
+        }
+        exe.expectExitCode(if (option == null) 0 else 1);
+        exe.addFileArg(b.path("main.zig"));
+        _ = exe.addPrefixedOutputFileArg("-femit-bin=", "main");
+        run_step.dependOn(&exe.step);
+    }
+
     // For native targets, build systems ask for linkers that we do not have.
     expectMessage(b, run_step, "x86_64-linux-musl", &.{"-fuse-ld=mold"}, 0, "'-fuse-ld=mold' has no effect");
     expectMessage(b, run_step, "aarch64-macos", &.{"-fuse-ld=lld"}, 0, "'-fuse-ld=lld' has no effect");
