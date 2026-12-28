@@ -667,7 +667,7 @@ pub fn parse(
                             .memory_addr_locrel_i32,
                             .memory_addr_tls_sleb64,
                             => {
-                                const addend: i32, pos = try readLeb(i32, bytes, pos);
+                                const addend, pos = try readAddend(tag, bytes, pos);
                                 wasm.object_relocations.appendAssumeCapacity(switch (sym.pointee) {
                                     .data => |data| if (sym.flags.binding == .local) .{
                                         .tag = .fromType(tag),
@@ -690,7 +690,7 @@ pub fn parse(
                                 });
                             },
                             .function_offset_i32, .function_offset_i64 => {
-                                const addend: i32, pos = try readLeb(i32, bytes, pos);
+                                const addend, pos = try readAddend(tag, bytes, pos);
                                 wasm.object_relocations.appendAssumeCapacity(switch (sym.pointee) {
                                     .function => if (sym.flags.binding == .local) .{
                                         .tag = .fromType(tag),
@@ -1907,6 +1907,24 @@ fn mergeUndefinedSymbolFlags(
 fn readByte(bytes: []const u8, pos: usize) ReadError!struct { u8, usize } {
     if (pos >= bytes.len) return error.MalformedObject;
     return .{ bytes[pos], pos + 1 };
+}
+
+/// Reads the addend of a `memory_addr_*` or `function_offset_*` relocation, which is as wide as the
+/// address.
+fn readAddend(tag: RelocationType, bytes: []const u8, pos: usize) ReadError!struct { i64, usize } {
+    return switch (tag) {
+        .memory_addr_leb64,
+        .memory_addr_sleb64,
+        .memory_addr_i64,
+        .memory_addr_rel_sleb64,
+        .memory_addr_tls_sleb64,
+        .function_offset_i64,
+        => readLeb(i64, bytes, pos),
+        else => {
+            const addend, const end = try readLeb(i32, bytes, pos);
+            return .{ addend, end };
+        },
+    };
 }
 
 fn readLeb(comptime T: type, bytes: []const u8, pos: usize) ReadError!struct { T, usize } {

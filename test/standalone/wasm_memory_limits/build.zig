@@ -55,6 +55,33 @@ pub fn build(b: *std.Build) void {
     memory64.initial_memory = 6 * 1024 * 1024 * 1024;
     memory64.max_memory = std.math.maxInt(u64) - (std.wasm.page_size - 1);
 
+    const far_pointers_object = b.addObject(.{
+        .name = "far-pointers-object",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("far_pointers_object.zig"),
+            .target = wasm64_freestanding,
+            .optimize = optimize,
+        }),
+        .use_llvm = false,
+    });
+    const far_pointers = b.addExecutable(.{
+        .name = "far-pointers",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("far_pointers.zig"),
+            .target = wasm64_freestanding,
+            .optimize = optimize,
+        }),
+        .use_lld = false,
+    });
+    far_pointers.entry = .disabled;
+    far_pointers.rdynamic = true;
+    far_pointers.root_module.addObject(far_pointers_object);
+    far_pointers.root_module.addAssemblyFile(b.path("far_pointers_object.s"));
+    const run_far_pointers = b.addSystemCommand(&.{ "wasmtime", "run", "-W", "memory64=y", "--invoke", "check" });
+    run_far_pointers.addArtifactArg(far_pointers);
+    run_far_pointers.expectStdOutEqual("0\n");
+    run_far_pointers.expectStdErrMatch("warning: using `--invoke`");
+
     const too_large = invalidMemoryCommand(b, "--max-memory=4295032832");
     too_large.expectExitCode(1);
     too_large.expectStdErrMatch("maximum memory value 4295032832 exceeds maximum 4294967296");
@@ -82,6 +109,7 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&run.step);
     run_step.dependOn(&memory4g.step);
     run_step.dependOn(&memory64.step);
+    run_step.dependOn(&run_far_pointers.step);
     run_step.dependOn(&too_large.step);
     run_step.dependOn(&unaligned.step);
     run_step.dependOn(&stack_overflow.step);

@@ -363,14 +363,14 @@ pub const UavFixup = extern struct {
     uavs_exe_index: UavsExeIndex,
     /// Index into `string_bytes`.
     offset: u32,
-    addend: u32,
+    addend: u64,
 };
 
 pub const NavFixup = extern struct {
     nav_index: InternPool.Nav.Index,
     /// Index into `string_bytes`.
     offset: u32,
-    addend: u32,
+    addend: u64,
 };
 
 pub const FuncTableFixup = extern struct {
@@ -3477,7 +3477,7 @@ pub const ZcuRelocation = struct {
     tag: Object.RelocationType,
     offset: u32,
     pointee: Pointee,
-    addend: i32,
+    addend: i64,
 
     pub const Pointee = union(enum) {
         function_nav: InternPool.Nav.Index,
@@ -3508,7 +3508,7 @@ pub const ZcuRelocation = struct {
             return wasm.zcu_relocations.items(.pointee)[s.off..][0..s.len];
         }
 
-        pub fn addends(s: Slice, wasm: *const Wasm) []const i32 {
+        pub fn addends(s: Slice, wasm: *const Wasm) []const i64 {
             return wasm.zcu_relocations.items(.addend)[s.off..][0..s.len];
         }
     };
@@ -3521,7 +3521,7 @@ pub const ObjectRelocation = struct {
     offset: u32,
     pointee: Pointee,
     /// Populated only for `memory_addr_*`, `function_offset_i32` and `section_offset_i32`.
-    addend: i32,
+    addend: i64,
 
     pub const Tag = enum(u8) {
         // These use `Pointee.function`.
@@ -3696,7 +3696,7 @@ pub const ObjectRelocation = struct {
             return wasm.object_relocations.items(.pointee)[s.off..][0..s.len];
         }
 
-        pub fn addends(s: Slice, wasm: *const Wasm) []const i32 {
+        pub fn addends(s: Slice, wasm: *const Wasm) []const i64 {
             return wasm.object_relocations.items(.addend)[s.off..][0..s.len];
         }
     };
@@ -5501,12 +5501,22 @@ pub fn addRelocatableDataPayload(wasm: *Wasm, bytes: []const u8) Allocator.Error
     };
 }
 
+/// The addend of a relocation in an object file that points `offset` bytes past a symbol. For a
+/// 32-bit address it has 32 bits and a sign, so an offset of 2 GiB or more wraps around.
+pub fn relocAddend(wasm: *const Wasm, offset: u64) i64 {
+    return switch (wasm.pointerSize()) {
+        4 => @as(i32, @bitCast(@as(u32, @truncate(offset)))),
+        8 => @bitCast(offset),
+        else => unreachable,
+    };
+}
+
 pub fn addNavReloc(
     wasm: *Wasm,
     reloc_offset: usize,
     nav_index: InternPool.Nav.Index,
     nav_ty: Zcu.Type,
-    addend: u32,
+    addend: u64,
 ) !void {
     const comp = wasm.base.comp;
     const zcu = comp.zcu.?;
@@ -5547,7 +5557,7 @@ pub fn addNavReloc(
                     8 => .memory_addr_i64,
                     else => unreachable,
                 },
-                .addend = @intCast(addend),
+                .addend = wasm.relocAddend(addend),
             });
         } else {
             try wasm.nav_fixups.ensureUnusedCapacity(gpa, 1);
@@ -5565,7 +5575,7 @@ pub fn addUavReloc(
     reloc_offset: usize,
     uav_val: InternPool.Index,
     orig_ptr_ty: InternPool.Index,
-    addend: u32,
+    addend: u64,
 ) !void {
     const comp = wasm.base.comp;
     const zcu = comp.zcu.?;
@@ -5593,7 +5603,7 @@ pub fn addUavReloc(
                 8 => .memory_addr_i64,
                 else => unreachable,
             },
-            .addend = @intCast(addend),
+            .addend = wasm.relocAddend(addend),
         });
     } else {
         const gop = try wasm.uavs_exe.getOrPut(gpa, uav_val);

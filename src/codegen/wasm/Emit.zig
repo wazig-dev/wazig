@@ -1082,7 +1082,7 @@ fn encodeMemArg(code: *ArrayList(u8), mem_arg: Mir.MemArg) void {
     writeUleb128(code, mem_arg.offset);
 }
 
-fn uavRefObj(wasm: *Wasm, code: *ArrayList(u8), value: InternPool.Index, offset: i32, is_wasm32: bool) !void {
+fn uavRefObj(wasm: *Wasm, code: *ArrayList(u8), value: InternPool.Index, offset: u64, is_wasm32: bool) !void {
     const comp = wasm.base.comp;
     const gpa = comp.gpa;
     const opcode: std.wasm.Opcode = if (is_wasm32) .i32_const else .i64_const;
@@ -1094,12 +1094,12 @@ fn uavRefObj(wasm: *Wasm, code: *ArrayList(u8), value: InternPool.Index, offset:
         .offset = @intCast(code.items.len),
         .pointee = .{ .data_uav = value },
         .tag = if (is_wasm32) .memory_addr_sleb else .memory_addr_sleb64,
-        .addend = offset,
+        .addend = wasm.relocAddend(offset),
     });
     appendSlebRelocPlaceholder(code, is_wasm32);
 }
 
-fn uavRefExe(wasm: *Wasm, code: *ArrayList(u8), value: InternPool.Index, offset: i32, is_wasm32: bool) !void {
+fn uavRefExe(wasm: *Wasm, code: *ArrayList(u8), value: InternPool.Index, offset: u64, is_wasm32: bool) !void {
     const comp = wasm.base.comp;
     const gpa = comp.gpa;
     const opcode: std.wasm.Opcode = if (is_wasm32) .i32_const else .i64_const;
@@ -1108,7 +1108,7 @@ fn uavRefExe(wasm: *Wasm, code: *ArrayList(u8), value: InternPool.Index, offset:
     code.appendAssumeCapacity(@backingInt(opcode));
 
     const addr = wasm.uavAddr(value);
-    writeAddrSleb128(code, addr +% @as(u64, @bitCast(@as(i64, offset))), is_wasm32);
+    writeAddrSleb128(code, addr +% offset, is_wasm32);
 }
 
 fn navRefOff(wasm: *Wasm, code: *ArrayList(u8), data: Mir.NavRefOff, is_wasm32: bool) !void {
@@ -1129,12 +1129,12 @@ fn navRefOff(wasm: *Wasm, code: *ArrayList(u8), data: Mir.NavRefOff, is_wasm32: 
             .offset = @intCast(code.items.len),
             .pointee = .{ .data_nav = data.nav_index },
             .tag = if (is_wasm32) .memory_addr_sleb else .memory_addr_sleb64,
-            .addend = data.offset,
+            .addend = wasm.relocAddend(data.offset),
         });
         appendSlebRelocPlaceholder(code, is_wasm32);
     } else {
         const addr = wasm.navAddr(data.nav_index);
-        writeAddrSleb128(code, addr +% @as(u64, @bitCast(@as(i64, data.offset))), is_wasm32);
+        writeAddrSleb128(code, addr +% data.offset, is_wasm32);
     }
 }
 
