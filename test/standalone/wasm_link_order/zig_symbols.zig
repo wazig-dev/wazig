@@ -124,6 +124,16 @@ pub fn add(b: *std.Build, optimize: std.builtin.OptimizeMode, run_step: *std.Bui
         }
     };
 
+    for (std.enums.values(Backend)) |backend| {
+        // LLD makes an invalid module.
+        context.expectResult(context.link("a variable that has the name of another export", backend, .own,
+            \\export var memory: c_int = 7;
+            \\export fn run() c_int {
+            \\    return @as(*volatile c_int, &memory).*;
+            \\}
+        , &.{}), "7");
+    }
+
     const weak_extern =
         \\const Function = fn () callconv(.c) c_int;
         \\const maybe_f = @extern(?*const Function, .{ .name = "maybe_f", .linkage = .weak });

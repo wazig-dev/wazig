@@ -3091,20 +3091,16 @@ fn exportsTable(wasm: *const Wasm) bool {
     return has_table and (wasm.export_table or wasm.shouldExportTable());
 }
 
-/// Whether only `-rdynamic` asks for this export.
-fn isAutomaticDataExport(wasm: *const Wasm, exp: Wasm.GlobalExport) bool {
-    const got = switch (exp.resolution.unpack(wasm)) {
-        .got_global => |i| i.value(wasm),
-        else => return false,
-    };
-    const name = switch (got) {
-        .data_export => |name| name,
-        else => return false,
-    };
+/// Whether this exports a variable, and only `-rdynamic` asks for it.
+fn isAutomaticDataExport(wasm: *const Wasm, name: String) bool {
     if (wasm.missing_exports.contains(name)) return false; // `--export`
-    if (wasm.flush_buffer.data_exports.contains(name)) return false; // An `export` of Zig code.
-    const import = wasm.object_data_imports.get(name) orelse return false;
-    return !import.flags.exported;
+    const flags = if (wasm.flush_buffer.data_exports.get(name)) |symbol|
+        symbol.flags
+    else if (wasm.object_data_imports.get(name)) |import|
+        import.flags
+    else
+        return false;
+    return !flags.exported;
 }
 
 /// A module is invalid if two of its exports have the same name.
@@ -3125,7 +3121,7 @@ fn checkExportNames(
     while (i < wasm.global_exports.items.len) {
         const exp = wasm.global_exports.items[i];
         // Any C variable can be called `memory`.
-        if (users.contains(exp.name) and isAutomaticDataExport(wasm, exp)) {
+        if (users.contains(exp.name) and isAutomaticDataExport(wasm, exp.name)) {
             _ = wasm.global_exports.orderedRemove(i);
             continue;
         }
