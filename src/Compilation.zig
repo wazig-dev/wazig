@@ -84,6 +84,14 @@ ubsan_rt_strat: RtStrat,
 zigc_strat: RtStrat,
 /// Resolved into known paths, any GNU ld scripts already resolved.
 link_inputs: []const link.Input,
+/// What the files of `link_inputs` were like when the linker read them. Only for incremental builds.
+link_input_stats: []?Io.File.Stat,
+/// Whether the linker got its inputs, except for the object that LLVM makes of the Zcu. This happens
+/// in the first update.
+linker_has_inputs: bool = false,
+/// Set by `update` if an input of the linker changed and the linker cannot replace it. The update is
+/// not finished, and only a new `Compilation` can do it.
+restart_required: bool = false,
 /// Needed only for passing -F args to clang.
 framework_dirs: []const Cache.Directory,
 /// These are only for DLLs dependencies fulfilled by the `.def` files shipped
@@ -855,12 +863,15 @@ pub const CObject = struct {
     status: union(enum) {
         new,
         success: struct {
-            /// The outputted result. `sub_path` owned by gpa.
+            /// The outputted result. `sub_path` owned by `Compilation.arena`, because linkers keep it.
             object_path: Cache.Path,
             /// This is a file system lock on the cache hash manifest representing this
             /// object. It prevents other invocations of the Zig compiler from interfering
             /// with this object until released.
-            lock: Cache.Lock,
+            ///
+            /// An incremental build releases it at the end of each update, because another build may have
+            /// to update the object before the next one.
+            lock: ?Cache.Lock,
         },
         /// There will be a corresponding ErrorMsg in Compilation.failed_c_objects.
         failure,
@@ -869,6 +880,21 @@ pub const CObject = struct {
         /// Compilation.failed_c_objects. If there is not, the failure is out of memory.
         failure_retryable,
     },
+    /// The object that the linker has. In an incremental build, `status` can have a newer one.
+    linked_path: ?Cache.Path = null,
+    /// For `Compilation.file_system_inputs`: the files that the last success depended on.
+    file_system_inputs: std.ArrayList(u8) = .empty,
+
+    /// Whether the linker must read the object of this file again.
+    pub fn isChanged(self: *const CObject) bool {
+        return switch (self.status) {
+            .success => |success| {
+                const linked_path = self.linked_path orelse return true;
+                return !success.object_path.eql(linked_path);
+            },
+            .new, .failure, .failure_retryable => false,
+        };
+    }
 
     pub const Diag = struct {
         level: u32 = 0,
@@ -1141,24 +1167,34 @@ pub const CObject = struct {
     };
 
     /// Returns if there was failure.
-    pub fn clearStatus(self: *CObject, gpa: Allocator, io: Io) bool {
+    pub fn clearStatus(self: *CObject, io: Io) bool {
         switch (self.status) {
             .new => return false,
             .failure, .failure_retryable => {
                 self.status = .new;
                 return true;
             },
-            .success => |*success| {
-                gpa.free(success.object_path.sub_path);
-                success.lock.release(io);
+            .success => {
+                self.releaseLock(io);
                 self.status = .new;
                 return false;
             },
         }
     }
 
+    fn releaseLock(self: *CObject, io: Io) void {
+        switch (self.status) {
+            .success => |*success| {
+                if (success.lock) |*lock| lock.release(io);
+                success.lock = null;
+            },
+            .new, .failure, .failure_retryable => {},
+        }
+    }
+
     pub fn destroy(self: *CObject, gpa: Allocator, io: Io) void {
-        _ = self.clearStatus(gpa, io);
+        _ = self.clearStatus(io);
+        self.file_system_inputs.deinit(gpa);
         gpa.destroy(self);
     }
 };
@@ -2425,6 +2461,10 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .ubsan_rt_strat = ubsan_rt_strat,
             .zigc_strat = zigc_strat,
             .link_inputs = options.link_inputs,
+            .link_input_stats = if (options.config.incremental)
+                try arena.alloc(?Io.File.Stat, options.link_inputs.len)
+            else
+                &.{},
             .framework_dirs = options.framework_directories,
             .llvm_opt_bisect_limit = options.llvm_opt_bisect_limit,
             .skip_linker_dependencies = options.skip_linker_dependencies,
@@ -3037,7 +3077,7 @@ fn cleanupAfterUpdate(comp: *Compilation, tmp_dir_rand_int: u64, tmp_dir_needs_d
                 };
             }
         },
-        .incremental => return,
+        .incremental => for (comp.c_objects.items) |c_object| c_object.releaseLock(io),
         .whole => |whole| {
             if (whole.cache_manifest) |man| {
                 man.deinit();
@@ -3196,29 +3236,40 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
 
     // For compiling C objects, we rely on the cache hash system to avoid duplicating work.
     // Add a Job for each C object.
-    if (comp.bin_file != null and comp.bin_file.?.post_prelink) {
-        assert(comp.config.incremental);
-        // TODO: this indicates that we are using incremental compilation and this is not the first
-        // incremental update. The incremental linkers do not (currently?) support updating C inputs
-        // incrementally. The frontend needs to learn to trigger a full rebuild if a C link input
-        // changes. For now, to avoid crashing the linker in this case, don't kick off C object
-        // updates if we've done prelink already. https://codeberg.org/ziglang/zig/issues/32081
+    for (comp.c_objects.items) |c_object| {
+        try comp.appendFileSystemInput(try .fromUnresolved(arena, comp.dirs, &.{c_object.src.src_path}));
+    }
+    if (comp.bin_file == null or !comp.linker_has_inputs) {
+        try comp.queueCObjects();
     } else {
-        if (comp.bin_file) |lf| if (lf.cast(.wasm)) |wasm| wasm.forgetPendingCObjects();
-        try comp.c_object_work_queue.ensureUnusedCapacity(gpa, comp.c_objects.items.len);
-        for (comp.c_objects.items) |c_object| {
-            comp.c_object_work_queue.pushBackAssumeCapacity(c_object);
-            try comp.appendFileSystemInput(try .fromUnresolved(arena, comp.dirs, &.{c_object.src.src_path}));
+        // This is an incremental build, and not its first update.
+        assert(comp.config.incremental);
+        switch (comp.bin_file.?.inputUpdateMode()) {
+            .flush, .replace => try comp.queueCObjects(),
+            .flush_same_files, .restart => |mode| {
+                // This has to be known before anything else happens.
+                var group: Io.Group = .init;
+                defer group.cancel(io);
+                for (comp.c_objects.items) |c_object| {
+                    group.async(io, workerUpdateCObject, .{ comp, c_object, main_progress_node });
+                }
+                try group.await(io);
+                switch (try comp.checkLinkInputs(if (mode == .restart) .contents else .files)) {
+                    .changed => comp.restart_required = true,
+                    // The object that LLVM makes in each update is an input, too.
+                    .unchanged => comp.restart_required = comp.bin_file.?.post_prelink and
+                        comp.zcu != null and comp.zcu.?.llvm_object != null,
+                    .failed => {}, // This update reports it.
+                }
+                if (comp.restart_required) return;
+            },
         }
     }
 
-    for (comp.link_inputs) |input| {
-        const path = input.path();
-        try comp.appendFileSystemInput(try .fromUnresolved(arena, comp.dirs, &.{
-            path.root_dir.path orelse ".",
-            path.sub_path,
-        }));
-    }
+    for (comp.link_inputs) |input| try comp.appendLinkerFileSystemInput(input.path());
+    if (comp.bin_file) |lf| if (lf.cast(.wasm)) |wasm| {
+        for (wasm.thin_members.items) |member| try comp.appendLinkerFileSystemInput(member.path);
+    };
 
     // For compiling Win32 resources, we rely on the cache hash system to avoid duplicating work.
     // Add a Job for each Win32 resource file.
@@ -3515,6 +3566,68 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
     }
 }
 
+/// Like `appendFileSystemInput`, but for a path of the linker.
+pub fn appendLinkerFileSystemInput(comp: *Compilation, path: Cache.Path) Allocator.Error!void {
+    if (comp.file_system_inputs == null) return;
+    const resolved: Path = try .fromUnresolved(comp.gpa, comp.dirs, &.{
+        path.root_dir.path orelse ".",
+        path.sub_path,
+    });
+    defer resolved.deinit(comp.gpa);
+    try comp.appendFileSystemInput(resolved);
+}
+
+fn queueCObjects(comp: *Compilation) Allocator.Error!void {
+    try comp.c_object_work_queue.ensureUnusedCapacity(comp.gpa, comp.c_objects.items.len);
+    for (comp.c_objects.items) |c_object| comp.c_object_work_queue.pushBackAssumeCapacity(c_object);
+}
+
+/// Whether an input of the linker is not what the linker read, or not even the same file. Remembers
+/// what the inputs are like now, so if there is a change, the linker has to read them. Only for
+/// incremental builds, after the C objects are up to date.
+///
+/// `.failed` means that this update fails, and that a later one finds the changes.
+pub fn checkLinkInputs(
+    comp: *Compilation,
+    what: enum { contents, files },
+) Io.Cancelable!enum { unchanged, changed, failed } {
+    if (comp.failed_c_objects.count() > 0) return .failed;
+
+    var changed = false;
+    var missing = false;
+    for (comp.c_objects.items) |c_object| {
+        if (c_object.isChanged()) changed = true;
+    }
+    for (comp.link_inputs, comp.link_input_stats) |input, *remembered_stat| {
+        const path = input.path();
+        const stat = path.root_dir.handle.statFile(comp.io, path.sub_path, .{}) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => |e| {
+                comp.link_diags.addUpdateError("failed to check '{f}': {t}", .{ path, e });
+                remembered_stat.* = null;
+                missing = true;
+                continue;
+            },
+        };
+        defer remembered_stat.* = stat;
+        const old_stat = remembered_stat.* orelse {
+            changed = true;
+            continue;
+        };
+        switch (what) {
+            .files => if (stat.inode != old_stat.inode) {
+                changed = true;
+            },
+            .contents => if (link.isFileChanged(old_stat, stat)) {
+                changed = true;
+            },
+        }
+    }
+    // The missing file counts as changed when it is back.
+    if (missing) return .failed;
+    return if (changed) .changed else .unchanged;
+}
+
 /// Thread-safe. Assumes that `comp.mutex` is *not* already held by the caller.
 pub fn appendFileSystemInput(comp: *Compilation, path: Compilation.Path) Allocator.Error!void {
     const gpa = comp.gpa;
@@ -3660,8 +3773,8 @@ fn flush(comp: *Compilation, arena: Allocator) (Io.Cancelable || Allocator.Error
             };
 
             if (zcu_obj_path) |path| prelink: {
-                if (comp.bin_file.?.cast(.wasm)) |wasm| if (wasm.base.post_prelink) {
-                    wasm.replaceLlvmObject(path) catch |err| switch (err) {
+                if (comp.config.incremental) if (comp.bin_file.?.cast(.wasm)) |wasm| {
+                    wasm.updateInputs(path) catch |err| switch (err) {
                         error.Canceled, error.OutOfMemory => |e| return e,
                         error.AlreadyReported => return,
                     };
@@ -3685,6 +3798,12 @@ fn flush(comp: *Compilation, arena: Allocator) (Io.Cancelable || Allocator.Error
             defer comp.mutex.unlock(io);
             comp.time_report.?.stats.real_ns_link_flush = ns;
         };
+        if (comp.config.incremental and (comp.zcu == null or comp.zcu.?.llvm_object == null)) {
+            if (lf.cast(.wasm)) |wasm| wasm.updateInputs(null) catch |err| switch (err) {
+                error.Canceled, error.OutOfMemory => |e| return e,
+                error.AlreadyReported => return,
+            };
+        }
         // This is needed before reading the error flags.
         lf.flush(arena, tid, comp.link_prog_node) catch |err| switch (err) {
             error.Canceled, error.OutOfMemory => |e| return e,
@@ -5099,6 +5218,7 @@ fn dispatchPrelinkWork(comp: *Compilation, main_progress_node: std.Progress.Node
     prelink_group.await(io) catch |err| switch (err) {
         error.Canceled => unreachable, // see swapCancelProtection above
     };
+    if (comp.config.incremental) comp.linker_has_inputs = true;
     comp.link_queue.finishPrelinkQueue(comp) catch |err| switch (err) {
         error.Canceled => unreachable, // see swapCancelProtection above
     };
@@ -5638,8 +5758,24 @@ fn workerUpdateCObject(
             error.AlreadyReported => return,
         },
         error.Canceled => |e| return e,
-        error.AlreadyReported => return,
+        error.AlreadyReported => {},
     };
+    comp.appendCObjectInputs(c_object) catch |err| switch (err) {
+        error.OutOfMemory => comp.lockAndSetMiscFailure(.check_whole_cache, "out of memory", .{}),
+    };
+}
+
+/// After a failure, the update that fixes it can be a change to any file that the last success needed.
+fn appendCObjectInputs(comp: *Compilation, c_object: *const CObject) Allocator.Error!void {
+    const io = comp.io;
+    const inputs = c_object.file_system_inputs.items;
+    const fsi = comp.file_system_inputs orelse return;
+    if (inputs.len == 0) return;
+    comp.mutex.lockUncancelable(io);
+    defer comp.mutex.unlock(io);
+    try fsi.ensureUnusedCapacity(comp.gpa, inputs.len + 1);
+    if (fsi.items.len > 0) fsi.appendAssumeCapacity(0);
+    fsi.appendSliceAssumeCapacity(inputs);
 }
 
 fn workerUpdateWin32Resource(
@@ -5939,6 +6075,17 @@ fn updateCObject(
     c_object: *CObject,
     c_obj_prog_node: std.Progress.Node,
 ) (Allocator.Error || Io.Cancelable || error{AlreadyReported})!void {
+    const gpa = comp.gpa;
+    const io = comp.io;
+
+    if (c_object.clearStatus(io)) {
+        // There was previous failure.
+        comp.mutex.lockUncancelable(io);
+        defer comp.mutex.unlock(io);
+        // If the failure was OOM, there will not be an entry here.
+        if (comp.failed_c_objects.fetchSwapRemove(c_object)) |entry| entry.value.destroy(gpa);
+    }
+
     if (comp.config.c_frontend == .aro) {
         return comp.failCObj(c_object, "aro does not support compiling C objects yet", .{});
     }
@@ -5954,18 +6101,6 @@ fn updateCObject(
     defer tracy_trace.end();
 
     log.debug("updating C object: {s}", .{c_object.src.src_path});
-
-    const gpa = comp.gpa;
-    const io = comp.io;
-
-    if (c_object.clearStatus(gpa, io)) {
-        // There was previous failure.
-        comp.mutex.lockUncancelable(io);
-        defer comp.mutex.unlock(io);
-        // If the failure was OOM, there will not be an entry here, so we do
-        // not assert discard.
-        _ = comp.failed_c_objects.swapRemove(c_object);
-    }
 
     var man = comp.obtainCObjectCacheManifest(c_object.src.owner);
     defer man.deinit();
@@ -6419,17 +6554,37 @@ fn updateCObject(
 
     const o_basename = try std.fmt.allocPrint(arena, "{s}{s}", .{ o_basename_noext, o_ext });
 
+    if (comp.cache_use == .incremental and comp.file_system_inputs != null) {
+        try man.populateFileSystemInputs(&c_object.file_system_inputs);
+    }
+
+    const object_path: Cache.Path = path: {
+        const path: Cache.Path = .{
+            .root_dir = comp.dirs.local_cache,
+            .sub_path = try fs.path.join(arena, &.{ "o", &digest, o_basename }),
+        };
+        if (c_object.linked_path) |linked_path| if (path.eql(linked_path)) break :path linked_path;
+        comp.mutex.lockUncancelable(io); // protect comp.arena
+        defer comp.mutex.unlock(io);
+        break :path try path.clone(comp.arena);
+    };
+
     c_object.status = .{
         .success = .{
-            .object_path = .{
-                .root_dir = comp.dirs.local_cache,
-                .sub_path = try fs.path.join(gpa, &.{ "o", &digest, o_basename }),
-            },
+            .object_path = object_path,
             .lock = man.toOwnedLock(),
         },
     };
 
-    try comp.queuePrelinkTasks(&.{.{ .load_object = c_object.status.success.object_path }});
+    if (comp.linker_has_inputs) {
+        // `checkLinkInputs` finds out whether the linker has to read it again.
+        if (comp.bin_file) |lf| if (lf.inputUpdateMode() == .flush) {
+            c_object.linked_path = object_path;
+        };
+        return;
+    }
+    c_object.linked_path = object_path;
+    try comp.queuePrelinkTasks(&.{.{ .load_object = object_path }});
 }
 
 fn updateWin32Resource(comp: *Compilation, win32_resource: *Win32Resource, win32_resource_prog_node: std.Progress.Node) !void {

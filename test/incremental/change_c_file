@@ -1,0 +1,114 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-selfhosted-new-nopic
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+#skip aarch64-macos-incremental-selfhosted-old-pie
+
+#exe {
+value.c
+-Mroot=main.zig
+#}
+
+#write value.h {
+#define VALUE 1
+#}
+#write value.c {
+#include "value.h"
+
+int value(void) {
+    return VALUE;
+}
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn value() c_int;
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{value()});
+}
+#}
+#update
+#check stdout {
+1
+#}
+
+#write value.c {
+#include "value.h"
+
+int value(void) {
+    return 10 * VALUE;
+}
+#}
+#update {
+the C file changes#}
+#check stdout {
+10
+#}
+
+#write value.h {
+#define VALUE 2
+#}
+#update {
+the header changes#}
+#check stdout {
+20
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn value() c_int;
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("value {}\n", .{value()});
+}
+#}
+#update {
+only the Zig code changes#}
+#check stdout {
+value 20
+#}
+
+#write value.h {
+#define VALUE two
+#}
+#update {
+an error in the C code#}
+#check errors {
+value.c:4:17: error: use of undeclared identifier 'two'
+./value.h:1:15: note: expanded from macro 'VALUE'
+#}
+
+#write value.h {
+#define VALUE 2
+#}
+#update {
+the C code from before#}
+#check stdout {
+value 20
+#}
+
+#write value.h {
+#define VALUE 3
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn value() c_int;
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{value()});
+}
+#}
+#update {
+the C and the Zig code change#}
+#check stdout {
+30
+#}

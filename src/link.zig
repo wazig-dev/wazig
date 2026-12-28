@@ -268,6 +268,14 @@ pub const Diags = struct {
         }
     }
 
+    /// Like `addUpdateError`, but for all errors after the first `first_msg` ones.
+    pub fn markUpdateErrors(diags: *Diags, first_msg: usize) void {
+        const io = diags.io;
+        diags.mutex.lockUncancelable(io);
+        defer diags.mutex.unlock(io);
+        for (diags.msgs.items[first_msg..]) |*msg| msg.until_next_update = true;
+    }
+
     pub fn clearUpdateErrors(diags: *Diags) void {
         const io = diags.io;
         diags.mutex.lockUncancelable(io);
@@ -1415,6 +1423,26 @@ pub const File = struct {
         }
     }
 
+    /// How an incremental build links inputs that changed since the first update, such as object files.
+    pub fn inputUpdateMode(base: *const File) enum {
+        /// `flush` opens all inputs every time.
+        flush,
+        /// `flush` reads all inputs every time, but from the files that it opened first. If one of them
+        /// is not the current one, there has to be a new `Compilation`.
+        flush_same_files,
+        /// `Wasm.updateInputs` replaces them.
+        replace,
+        /// The linker cannot replace them, so there has to be a new `Compilation`.
+        restart,
+    } {
+        return switch (base.tag) {
+            .lld => .flush,
+            .macho => .flush_same_files,
+            .wasm => .replace,
+            else => .restart,
+        };
+    }
+
     /// Called when all linker inputs have been sent via `loadInput`. After
     /// this, `loadInput` will not be called anymore.
     pub fn prelink(base: *File) Error!void {
@@ -1642,6 +1670,14 @@ pub const ZcuTask = union(enum) {
     lost_tracking: InternPool.TrackedInst.Index,
 };
 
+/// For an input of the linker that must be read again if somebody wrote to it.
+pub fn isFileChanged(old: Io.File.Stat, new: Io.File.Stat) bool {
+    return old.inode != new.inode or
+        old.size != new.size or
+        old.mtime.nanoseconds != new.mtime.nanoseconds or
+        old.ctime.nanoseconds != new.ctime.nanoseconds;
+}
+
 pub fn doPrelinkTask(comp: *Compilation, task: PrelinkTask) void {
     const io = comp.io;
     const diags = &comp.link_diags;
@@ -1664,10 +1700,25 @@ pub fn doPrelinkTask(comp: *Compilation, task: PrelinkTask) void {
         comp.time_report.?.stats.cpu_ns_link += ns;
     };
 
+    const first_msg = diags.msgs.items.len;
+    defer if (base.cast(.wasm)) |wasm| if (diags.msgs.items.len > first_msg) {
+        // In an incremental build, `Wasm.updateInputs` tries again.
+        diags.markUpdateErrors(first_msg);
+        wasm.needs_inputs = true;
+    };
+
     switch (task) {
         .load_explicitly_provided => {
             const prog_node = comp.link_prog_node.start("Parse Inputs", comp.link_inputs.len);
             defer prog_node.end();
+
+            if (comp.config.incremental) for (comp.link_inputs, comp.link_input_stats) |input, *stat| {
+                _, const file = input.pathAndFile();
+                stat.* = file.stat(io) catch |err| stat: {
+                    if (err == error.Canceled) io.recancel();
+                    break :stat null;
+                };
+            };
             for (comp.link_inputs) |input| {
                 base.loadInput(input) catch |err| switch (err) {
                     error.AlreadyReported => return, // error reported via diags

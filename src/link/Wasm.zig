@@ -104,6 +104,8 @@ growable_table: bool,
 name: []const u8,
 /// List of relocatable files to be linked into the final binary.
 objects: std.ArrayList(Object) = .empty,
+/// The code of all functions of objects, their data, and the initial values of their globals.
+object_payloads: std.ArrayList(u8) = .empty,
 /// Index into `inputs` of the object that LLVM wrote for the Zcu.
 llvm_input: ?u32 = null,
 /// What was parsed before the first object that replaced another one.
@@ -116,6 +118,14 @@ shared_libraries: std.ArrayList(SharedLibrary) = .empty,
 pending_inputs: std.ArrayList(PendingInput) = .empty,
 /// The file that is at the path of the output, if there is one.
 old_output: ?Io.File.INode = null,
+/// Every input except for the object that LLVM makes of the Zcu. Only for incremental builds.
+input_files: std.ArrayList(InputFile) = .empty,
+/// Whether `updateInputs` has to read all inputs, because it did not succeed the last time.
+needs_inputs: bool = false,
+/// The members of thin archives, which are files. Only for incremental builds.
+thin_members: std.ArrayList(ThinMember) = .empty,
+/// For the paths in `thin_members`.
+thin_member_arena: std.heap.ArenaAllocator,
 /// Everything that can be linked, in link order.
 inputs: std.ArrayList(Input) = .empty,
 /// Members of static libraries, which are linked only if they define a symbol that is needed.
@@ -455,6 +465,18 @@ const PendingInput = struct {
     fn lessThan(_: void, a: PendingInput, b: PendingInput) bool {
         return a.rank < b.rank;
     }
+};
+
+const InputFile = struct {
+    kind: @FieldType(PendingInput, "kind"),
+    path: Path,
+    must_link: bool,
+};
+
+const ThinMember = struct {
+    path: Path,
+    /// `null` if the file was missing.
+    stat: ?Io.File.Stat,
 };
 
 const Input = union(enum) {
@@ -1808,7 +1830,7 @@ pub const ObjectFunction = extern struct {
     /// The object file whose code section contains this function.
     object_index: ObjectIndex,
 
-    pub const Code = DataPayload;
+    pub const Code = ObjectPayload;
 
     pub fn relocations(of: *const ObjectFunction, wasm: *const Wasm) ObjectRelocation.IterableSlice {
         const code_section_index = of.object_index.ptr(wasm).code_section_index.?;
@@ -2533,7 +2555,7 @@ pub const ObjectDataSegment = extern struct {
     /// `none` if segment info custom subsection is missing.
     name: OptionalString,
     flags: Flags,
-    payload: DataPayload,
+    payload: ObjectPayload,
     offset: u32,
     object_index: ObjectIndex,
 
@@ -3023,6 +3045,16 @@ pub const DataPayload = extern struct {
     }
 };
 
+/// Like `DataPayload`, but for the code and data of objects, which are in `object_payloads`.
+pub const ObjectPayload = extern struct {
+    off: DataPayload.Off,
+    len: u32,
+
+    pub fn slice(p: ObjectPayload, wasm: *const Wasm) []const u8 {
+        return wasm.object_payloads.items[p.off.unwrap().?..][0..p.len];
+    }
+};
+
 /// A reference to a local or exported global const.
 pub const DataSegmentId = enum(u32) {
     __zig_error_names,
@@ -3413,14 +3445,14 @@ pub const Producer = extern struct {
     version: String,
 };
 
-/// An index into string_bytes where a wasm expression is found.
+/// An index into `object_payloads` where a wasm expression is found.
 pub const Expr = enum(u32) {
     _,
 
     pub const end = @backingInt(std.wasm.Opcode.end);
 
     pub fn slice(index: Expr, wasm: *const Wasm) [:end]const u8 {
-        const start_slice = wasm.string_bytes.items[@backingInt(index)..];
+        const start_slice = wasm.object_payloads.items[@backingInt(index)..];
         const end_pos = Object.exprEndPos(start_slice, 0) catch |err| switch (err) {
             // Validated when the expression was added.
             error.InvalidInitOpcode, error.MalformedObject => unreachable,
@@ -4624,6 +4656,7 @@ pub fn createEmpty(
         .max_memory = options.max_memory,
 
         .entry_name = undefined,
+        .thin_member_arena = .init(comp.gpa),
         .dump_argv_list = .empty,
         .object_host_name = .none,
         .preloaded_strings = undefined,
@@ -5010,12 +5043,35 @@ fn parseArchive(wasm: *Wasm, input: PendingInput) !void {
 
 fn readThinMember(wasm: *Wasm, archive_path: Path, name: []const u8) ![]const u8 {
     const comp = wasm.base.comp;
+    const io = comp.io;
     var arena_allocator: std.heap.ArenaAllocator = .init(comp.gpa);
     defer arena_allocator.deinit();
     const path = try Archive.thinMemberPath(arena_allocator.allocator(), archive_path, name);
-    return path.root_dir.handle.readFileAlloc(comp.io, path.sub_path, comp.gpa, .unlimited);
+    if (comp.config.incremental) {
+        const stat: ?Io.File.Stat = path.root_dir.handle.statFile(io, path.sub_path, .{}) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => null, // reported below
+        };
+        try wasm.thin_members.append(comp.gpa, .{
+            .path = try path.clone(wasm.thin_member_arena.allocator()),
+            .stat = stat,
+        });
+        try comp.appendLinkerFileSystemInput(path);
+    }
+    return path.root_dir.handle.readFileAlloc(io, path.sub_path, comp.gpa, .unlimited);
 }
 
+fn thinMembersChanged(wasm: *Wasm) Io.Cancelable!bool {
+    for (wasm.thin_members.items) |member| {
+        const stat = member.path.root_dir.handle.statFile(wasm.base.comp.io, member.path.sub_path, .{}) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => return true, // reported when the archive is read
+        };
+        const old_stat = member.stat orelse return true;
+        if (link.isFileChanged(old_stat, stat)) return true;
+    }
+    return false;
+}
 fn failParseMember(wasm: *Wasm, archive_path: Path, name: []const u8, err: anyerror) error{ OutOfMemory, AlreadyReported } {
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
@@ -5467,6 +5523,7 @@ pub fn deinit(wasm: *Wasm) void {
     if (wasm.dwarf) |*dwarf| dwarf.deinit();
 
     wasm.object_function_imports.deinit(gpa);
+    wasm.object_payloads.deinit(gpa);
     wasm.object_functions.deinit(gpa);
     wasm.object_function_exports.deinit(gpa);
     wasm.weak_functions.deinit(gpa);
@@ -5497,6 +5554,9 @@ pub fn deinit(wasm: *Wasm) void {
     for (wasm.pending_inputs.items) |*input| input.contents.deinit(wasm.base.comp);
     wasm.optimizer_cache.deinit(gpa);
     wasm.pending_inputs.deinit(gpa);
+    wasm.input_files.deinit(gpa);
+    wasm.thin_members.deinit(gpa);
+    wasm.thin_member_arena.deinit();
     wasm.inputs.deinit(gpa);
     for (wasm.lazy_members.items) |*member| member.symbols.deinit(gpa);
     wasm.lazy_members.deinit(gpa);
@@ -5746,28 +5806,32 @@ pub fn updateExports(
 }
 
 pub fn loadInput(wasm: *Wasm, input: link.Input) !void {
-    switch (input) {
+    errdefer wasm.needs_inputs = true;
+    const comp = wasm.base.comp;
+    const kind: @FieldType(PendingInput, "kind"), const obj: link.Input.Object = switch (input) {
         .res => unreachable,
         .tbd => unreachable,
-        .dso => |dso| if (wasm.base.isStaticLib()) {
-            dso.file.close(wasm.base.comp.io);
-        } else {
-            try wasm.addPendingInput(.shared_library, .{
-                .path = dso.path,
-                .file = dso.file,
-                .must_link = false,
-                .hidden = false,
-            });
-        },
-        .object => |obj| try wasm.addPendingInput(.object, obj),
-        .archive => |obj| if (wasm.base.isStaticLib()) {
-            obj.file.close(wasm.base.comp.io); // ignore archives like LLVM
-        } else {
-            try wasm.addPendingInput(.archive, obj);
-        },
-    }
+        .dso => |dso| .{ .shared_library, .{
+            .path = dso.path,
+            .file = dso.file,
+            .must_link = false,
+            .hidden = false,
+        } },
+        .object => |obj| .{ .object, obj },
+        .archive => |obj| .{ .archive, obj },
+    };
+    if (wasm.base.isStaticLib()) switch (kind) {
+        .object => {},
+        // Ignore them like LLVM.
+        .archive, .shared_library => return obj.file.close(comp.io),
+    };
+    if (comp.config.incremental) try wasm.input_files.append(comp.gpa, .{
+        .kind = kind,
+        .path = obj.path,
+        .must_link = obj.must_link,
+    });
+    try wasm.addPendingInput(kind, obj);
 }
-
 /// The lengths of the lists that grow when an object is parsed.
 const Checkpoint = struct {
     lengths: [list_names.len]usize,
@@ -5778,6 +5842,7 @@ const Checkpoint = struct {
     const list_names = [_][]const u8{
         "string_bytes",
         "func_types",
+        "object_payloads",
         "objects",
         "object_functions",
         "object_globals",
@@ -5850,45 +5915,105 @@ const Checkpoint = struct {
     }
 };
 
-/// Takes the object that LLVM wrote in this update instead of that of the previous update.
-pub fn replaceLlvmObject(wasm: *Wasm, path: Path) link.Error!void {
+/// In an incremental build, takes the inputs that changed since the previous update, and the object
+/// that LLVM wrote in this update.
+pub fn updateInputs(wasm: *Wasm, llvm_object: ?Path) link.Error!void {
     const comp = wasm.base.comp;
+    const gpa = comp.gpa;
+    const diags = &comp.link_diags;
+
     // The next update tries again.
-    const first_msg = comp.link_diags.msgs.items.len;
-    defer for (comp.link_diags.msgs.items[first_msg..]) |*msg| {
-        msg.until_next_update = true;
+    const first_msg = diags.msgs.items.len;
+    defer diags.markUpdateErrors(first_msg);
+
+    if (try wasm.thinMembersChanged()) wasm.needs_inputs = true;
+    switch (try comp.checkLinkInputs(.contents)) {
+        .unchanged => {},
+        .changed => wasm.needs_inputs = true,
+        .failed => return error.AlreadyReported,
+    }
+    if (diags.hasErrors()) return error.AlreadyReported;
+
+    if (wasm.needs_inputs) {
+        // Something of an input is in many lists, so it is easier to read all of them.
+        wasm.forgetInputs();
+
+        var files: std.ArrayList(InputFile) = try .initCapacity(gpa, wasm.input_files.items.len + comp.c_objects.items.len);
+        defer files.deinit(gpa);
+        for (wasm.input_files.items) |file| {
+            const is_c_object = for (comp.c_objects.items) |c_object| {
+                const linked_path = c_object.linked_path orelse continue;
+                if (file.path.eql(linked_path)) break true;
+            } else false;
+            if (!is_c_object) files.appendAssumeCapacity(file);
+        }
+        for (comp.c_objects.items) |c_object| {
+            const path = c_object.status.success.object_path;
+            files.appendAssumeCapacity(.{ .kind = .object, .path = path, .must_link = false });
+            c_object.linked_path = path;
+        }
+        std.mem.swap(std.ArrayList(InputFile), &files, &wasm.input_files);
+        for (wasm.input_files.items) |file| try wasm.openPendingInput(file);
+    } else if (llvm_object != null and wasm.base.post_prelink) {
+        if (wasm.checkpoint) |*checkpoint| try checkpoint.restore(wasm) else wasm.checkpoint = .init(wasm);
+    } else if (wasm.base.post_prelink) return;
+
+    if (llvm_object) |path| try wasm.openPendingInput(.{ .kind = .object, .path = path, .must_link = false });
+    try wasm.prelink(comp.link_prog_node);
+    wasm.base.post_prelink = true;
+    wasm.needs_inputs = false;
+}
+
+fn openPendingInput(wasm: *Wasm, input_file: InputFile) link.Error!void {
+    const comp = wasm.base.comp;
+    const path = input_file.path;
+    const file = path.root_dir.handle.openFile(comp.io, path.sub_path, .{}) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => |e| return comp.link_diags.failParse(path, "failed to open {t}: {t}", .{ input_file.kind, e }),
     };
-    const object = link.openObject(comp.io, path, false, false) catch |err|
-        return comp.link_diags.failParse(path, "failed to open object: {t}", .{err});
-    wasm.addPendingInput(.object, object) catch |err| {
-        object.file.close(comp.io);
+    wasm.addPendingInput(input_file.kind, .{
+        .path = path,
+        .file = file,
+        .must_link = input_file.must_link,
+        .hidden = false,
+    }) catch |err| {
+        file.close(comp.io);
         switch (err) {
             error.OutOfMemory, error.Canceled => |e| return e,
-            else => |e| return comp.link_diags.failParse(path, "failed to read object: {t}", .{e}),
+            else => |e| return comp.link_diags.failParse(path, "failed to read {t}: {t}", .{ input_file.kind, e }),
         }
     };
-    if (wasm.checkpoint) |*checkpoint| try checkpoint.restore(wasm) else wasm.checkpoint = .init(wasm);
-    try wasm.prelink(comp.link_prog_node);
 }
 
-/// If the previous update failed before `prelink`, forgets the C objects of it, because this update
-/// adds them again.
-pub fn forgetPendingCObjects(wasm: *Wasm) void {
+/// Forgets everything that came from an input. Keeps strings and types, because the Zcu uses them, too.
+fn forgetInputs(wasm: *Wasm) void {
     const comp = wasm.base.comp;
-    for (comp.c_objects.items) |c_object| {
-        const path = switch (c_object.status) {
-            .success => |success| success.object_path,
-            else => continue,
-        };
-        for (wasm.pending_inputs.items, 0..) |*input, i| {
-            if (!input.path.eql(path)) continue;
-            input.contents.deinit(comp);
-            _ = wasm.pending_inputs.swapRemove(i);
-            break;
-        }
-    }
-}
+    const gpa = comp.gpa;
 
+    for (wasm.pending_inputs.items) |*input| input.contents.deinit(comp);
+    wasm.pending_inputs.clearRetainingCapacity();
+    wasm.thin_members.clearRetainingCapacity();
+    _ = wasm.thin_member_arena.reset(.retain_capacity);
+    for (wasm.objects.items) |*object| object.linking.deinit(gpa);
+    for (wasm.inputs.items) |*input| switch (input.*) {
+        .member => |*member| member.deinit(gpa),
+        else => {},
+    };
+    wasm.inputs.clearRetainingCapacity();
+    for (wasm.lazy_members.items) |*member| member.symbols.deinit(gpa);
+    wasm.lazy_members.clearRetainingCapacity();
+    for (wasm.shared_libraries.items) |*library| library.deinit(gpa);
+    wasm.shared_libraries.clearRetainingCapacity();
+    for (wasm.input_contents.items) |*contents| contents.deinit(comp);
+    wasm.lto.restore(gpa, 0, 0);
+    inline for (Checkpoint.list_names) |name| {
+        if (comptime mem.eql(u8, name, "string_bytes") or mem.eql(u8, name, "func_types")) continue;
+        @field(wasm, name).shrinkRetainingCapacity(0);
+    }
+    wasm.object_total_sections = 0;
+    wasm.llvm_input = null;
+    wasm.checkpoint = null;
+}
 pub fn prelink(wasm: *Wasm, prog_node: std.Progress.Node) link.Error!void {
     const tracy = trace(@src());
     defer tracy.end();
@@ -5897,6 +6022,12 @@ pub fn prelink(wasm: *Wasm, prog_node: std.Progress.Node) link.Error!void {
     defer sub_prog_node.end();
 
     const comp = wasm.base.comp;
+
+    // In an incremental build, `updateInputs` tries again.
+    errdefer wasm.needs_inputs = true;
+    const first_msg = comp.link_diags.msgs.items.len;
+    defer comp.link_diags.markUpdateErrors(first_msg);
+
     const first_library_rank = try wasm.sortPendingInputs();
     var needs_zcu = comp.zcu != null and comp.zcu.?.llvm_object == null;
     var failed = false;
@@ -7501,15 +7632,15 @@ pub fn addExpr(wasm: *Wasm, bytes: []const u8) Allocator.Error!Expr {
     // have null bytes in them however it may be interesting to explore since
     // it is likely for globals to share initialization values. Then again
     // there may not be very many globals in total.
-    try wasm.string_bytes.appendSlice(gpa, bytes);
-    return @fromBackingInt(@intCast(wasm.string_bytes.items.len - bytes.len));
+    try wasm.object_payloads.appendSlice(gpa, bytes);
+    return @fromBackingInt(@intCast(wasm.object_payloads.items.len - bytes.len));
 }
 
-pub fn addRelocatableDataPayload(wasm: *Wasm, bytes: []const u8) Allocator.Error!DataPayload {
+pub fn addObjectPayload(wasm: *Wasm, bytes: []const u8) Allocator.Error!ObjectPayload {
     const gpa = wasm.base.comp.gpa;
-    try wasm.string_bytes.appendSlice(gpa, bytes);
+    try wasm.object_payloads.appendSlice(gpa, bytes);
     return .{
-        .off = @fromBackingInt(@intCast(wasm.string_bytes.items.len - bytes.len)),
+        .off = @fromBackingInt(@intCast(wasm.object_payloads.items.len - bytes.len)),
         .len = @intCast(bytes.len),
     };
 }
@@ -8086,6 +8217,7 @@ test "exportSyntheticObjectGlobals and appendGlobalExportUnique export __stack_p
         .table_base = null,
         .name = "test.wasm",
         .object_host_name = .none,
+        .thin_member_arena = .init(gpa),
         .dump_argv_list = .empty,
         .preloaded_strings = preloaded,
     };

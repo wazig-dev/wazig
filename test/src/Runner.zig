@@ -948,6 +948,15 @@ fn handleCommand(
             const stderr = comp.mr.reader(1);
             while (try comp.receiveMessage()) |message| switch (message.tag) {
                 else => {}, // Ignore other messages,
+                .restart_required => {
+                    try comp.restart(update.src_dir);
+                    comp.client.serveBodylessMessage(.update) catch |err| switch (err) {
+                        error.WriteFailed => switch (comp.fw.err.?) {
+                            error.Canceled => |e| return e,
+                            else => |e| return runner.fail("unable to send message to compiler: {t}", .{e}),
+                        },
+                    };
+                },
                 .config => {
                     var body_r: std.Io.Reader = .fixed(message.body);
                     comp.config = body_r.takeStruct(std.zig.Server.Message.Config, .little) catch
@@ -1128,32 +1137,14 @@ fn spawnCompiler(
         .output_mode = output_mode,
     });
 
-    var name_buffer: [std.Progress.Node.max_name_len]u8 = undefined;
-    const comp_prog_node = runner.prog_node.start(std.mem.print(&name_buffer, "compile {s}", .{
-        out_name,
-    }) catch &name_buffer, 0);
-    errdefer comp_prog_node.end();
-
-    const child = std.process.spawn(runner.io, .{
-        .exe = .{ .file = runner.args.zig_exe orelse
-            return runner.fail("missing \"--zig=path/to/zig\" arg", .{}) },
-        .argv = argv.items,
-        .cwd = .{ .dir = src_dir },
-        .progress_node = comp_prog_node,
-        .stdin = .pipe,
-        .stdout = .pipe,
-        .stderr = .pipe,
-    }) catch |err| switch (err) {
-        error.Canceled, error.OutOfMemory => |e| return e,
-        else => |e| return runner.fail("unable to spawn compiler: {t}", .{e}),
-    };
     compiler.* = .{
         .runner = runner,
-        .prog_node = comp_prog_node,
+        .prog_node = .none,
         .allow_compiler_stderr = true,
         .output_mode = output_mode,
         .state = .idle,
-        .child = child,
+        .argv = try arena.dupe([]const u8, argv.items),
+        .child = undefined,
         .fw = undefined,
         .mr_buffer = undefined,
         .mr = undefined,
@@ -1162,12 +1153,8 @@ fn spawnCompiler(
         .out_name = out_name,
         .config = null,
     };
-    const comp = &compiler.*.?;
-    comp.fw = child.stdin.?.writerStreaming(runner.io, &.{});
-    comp.mr.init(gpa, runner.io, comp.mr_buffer.toStreams(), &.{
-        child.stdout.?, child.stderr.?,
-    });
-    comp.client = .{ .in = comp.mr.reader(0), .out = &comp.fw.interface };
+    errdefer compiler.* = null;
+    try compiler.*.?.spawn(src_dir);
 }
 const Compiler = struct {
     runner: *Runner,
@@ -1175,6 +1162,7 @@ const Compiler = struct {
     allow_compiler_stderr: bool,
     output_mode: std.lang.OutputMode,
     state: enum { idle, update },
+    argv: []const []const u8,
     child: std.process.Child,
     fw: std.Io.File.Writer,
     mr_buffer: std.Io.File.MultiReader.Buffer(2),
@@ -1213,6 +1201,45 @@ const Compiler = struct {
 
         const Pic = enum { nopic, pic, pie };
     };
+
+    fn spawn(comp: *Compiler, src_dir: std.Io.Dir) FailError!void {
+        const runner = comp.runner;
+        var name_buffer: [std.Progress.Node.max_name_len]u8 = undefined;
+        comp.prog_node = runner.prog_node.start(std.mem.print(&name_buffer, "compile {s}", .{
+            comp.out_name,
+        }) catch &name_buffer, 0);
+        errdefer comp.prog_node.end();
+        comp.child = std.process.spawn(runner.io, .{
+            .exe = .{ .file = runner.args.zig_exe orelse
+                return runner.fail("missing \"--zig=path/to/zig\" arg", .{}) },
+            .argv = comp.argv,
+            .cwd = .{ .dir = src_dir },
+            .progress_node = comp.prog_node,
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .pipe,
+        }) catch |err| switch (err) {
+            error.Canceled, error.OutOfMemory => |e| return e,
+            else => |e| return runner.fail("unable to spawn compiler: {t}", .{e}),
+        };
+        comp.fw = comp.child.stdin.?.writerStreaming(runner.io, &.{});
+        comp.mr.init(runner.gpa, runner.io, comp.mr_buffer.toStreams(), &.{
+            comp.child.stdout.?, comp.child.stderr.?,
+        });
+        comp.client = .{ .in = comp.mr.reader(0), .out = &comp.fw.interface };
+    }
+
+    /// The compiler exits when it cannot do an update.
+    fn restart(comp: *Compiler, src_dir: std.Io.Dir) FailError!void {
+        const runner = comp.runner;
+        _ = comp.child.wait(runner.io) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => |e| return runner.fail("unable to wait for compiler: {t}", .{e}),
+        };
+        comp.mr.deinit();
+        comp.prog_node.end();
+        try comp.spawn(src_dir);
+    }
 
     fn receiveMessage(comp: *Compiler) FailError!?struct {
         tag: std.zig.Server.Message.Tag,

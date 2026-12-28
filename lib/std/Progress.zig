@@ -95,6 +95,20 @@ pub const Ipc = packed struct(u32) {
     pub const Index = packed struct(u32) {
         slot: Slot,
         generation: Generation,
+
+        /// For an index from `Node.takeIpcIndex` which no node gets again, because the process ended.
+        pub fn release(index: Index) void {
+            const file = global_progress.ipc_files[index.slot];
+            const ipc = @atomicRmw(
+                Ipc,
+                &global_progress.ipc[index.slot],
+                .And,
+                .{ .locked = true, .valid = false, .generation = std.math.maxInt(Generation) },
+                .release,
+            );
+            assert(ipc.valid and ipc.generation == index.generation);
+            if (!ipc.locked) file.close(global_progress.io);
+        }
     };
 
     const Data = struct {
@@ -371,18 +385,7 @@ pub const Node = struct {
             _ = @atomicRmw(u32, &storageByIndex(parent_index).completed_count, .Add, 1, .monotonic);
             @atomicStore(Node.Parent, parent_ptr, .unused, .monotonic);
 
-            if (storageByIndex(index).getIpcIndex()) |ipc_index| {
-                const file = global_progress.ipc_files[ipc_index.slot];
-                const ipc = @atomicRmw(
-                    Ipc,
-                    &global_progress.ipc[ipc_index.slot],
-                    .And,
-                    .{ .locked = true, .valid = false, .generation = std.math.maxInt(Ipc.Generation) },
-                    .release,
-                );
-                assert(ipc.valid and ipc.generation == ipc_index.generation);
-                if (!ipc.locked) file.close(io);
-            }
+            if (storageByIndex(index).getIpcIndex()) |ipc_index| ipc_index.release();
 
             const freelist = &global_progress.node_freelist;
             var old_freelist = @atomicLoad(Freelist, freelist, .monotonic);

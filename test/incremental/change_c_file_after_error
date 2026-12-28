@@ -1,0 +1,92 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-selfhosted-new-nopic
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+#skip aarch64-macos-incremental-selfhosted-old-pie
+
+#exe {
+value.c
+-Mroot=main.zig
+#}
+
+#write value.c {
+int value(void) {
+    return one;
+}
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn value() c_int;
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{value()});
+}
+#}
+#update
+#check errors {
+value.c:2:12: error: use of undeclared identifier 'one'
+#}
+
+#write value.c {
+int value(void) {
+    return 1;
+}
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn value() c_int;
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{@compileError("not yet")});
+}
+#}
+#update {
+the C code is good, but not the Zig code#}
+#check errors {
+main.zig:8:42: error: not yet
+#}
+
+#write value.c {
+int value(void) {
+    return 2;
+}
+#}
+#update {
+the C code changes while the Zig code has an error#}
+#check errors {
+main.zig:8:42: error: not yet
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn value() c_int;
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{value()});
+}
+#}
+#update {
+everything is good#}
+#check stdout {
+2
+#}
+
+#write value.c {
+int value(void) {
+    return 3;
+}
+#}
+#update {
+the C code changes again#}
+#check stdout {
+3
+#}

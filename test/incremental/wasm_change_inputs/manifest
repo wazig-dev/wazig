@@ -1,0 +1,205 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip x86_64-linux-none-incremental-selfhosted-new-nopic
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip aarch64-macos-incremental-selfhosted-old-pie
+
+#write x.o a.o
+#write lib.a lib1.a
+#write t.o thin1.o
+#write thin.a thin.a
+#exe {
+-Mroot=main.zig
+x.o
+lib.a
+thin.a
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn value() c_int;
+extern fn member() c_int;
+extern fn thin_member() c_int;
+export fn add(x: c_int) c_int {
+    return x + 1;
+}
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {} {}\n", .{ value(), member(), thin_member() });
+}
+#}
+#update
+#check stdout {
+4 100 7
+#}
+
+#write x.o b.o
+#update {
+another object#}
+#check stdout {
+12 100 7
+#}
+
+#write lib.a lib2.a
+#update {
+another library#}
+#check stdout {
+12 200 7
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn value() c_int;
+extern fn member() c_int;
+extern fn thin_member() c_int;
+export fn add(x: c_int) c_int {
+    return x + 2;
+}
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {} {}\n", .{ value(), member(), thin_member() });
+}
+#}
+#update {
+only the Zig code changes#}
+#check stdout {
+15 200 7
+#}
+
+#write x.o a.o
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn value() c_int;
+extern fn member() c_int;
+extern fn thin_member() c_int;
+export fn add(x: c_int) c_int {
+    return x + 3;
+}
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {} {}\n", .{ value(), member(), thin_member() });
+}
+#}
+#update {
+the object and the Zig code change#}
+#check stdout {
+8 200 7
+#}
+
+#write t.o thin2.o
+#update {
+a member of a thin archive#}
+#check stdout {
+8 200 8
+#}
+
+#write x.o {
+This is not an object.
+#}
+#update {
+a file that is not an object#}
+#check errors {
+error: failed to parse object: BadObjectMagic
+    note: while parsing x.o
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn value() c_int;
+extern fn member() c_int;
+extern fn thin_member() c_int;
+export fn add(x: c_int) c_int {
+    return x + 1;
+}
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {} {}\n", .{ value(), member(), thin_member() });
+}
+#}
+#update {
+the object is still wrong#}
+#check errors {
+error: failed to parse object: BadObjectMagic
+    note: while parsing x.o
+#}
+
+#write x.o b.o
+#write lib.a lib1.a
+#update {
+a good object#}
+#check stdout {
+12 100 8
+#}
+
+#write x.o a.o
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn value() c_int;
+extern fn member() c_int;
+extern fn thin_member() c_int;
+export fn add(x: c_int) c_int {
+    return x + "1";
+}
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {} {}\n", .{ value(), member(), thin_member() });
+}
+#}
+#update {
+the object changes together with an error in the Zig code#}
+#check errors {
+main.zig:8:14: error: incompatible types: 'c_int' and '*const [1:0]u8'
+main.zig:8:12: note: type 'c_int' here
+main.zig:8:16: note: type '*const [1:0]u8' here
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn value() c_int;
+extern fn member() c_int;
+extern fn thin_member() c_int;
+export fn add(x: c_int) c_int {
+    return x + 1;
+}
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {} {}\n", .{ value(), member(), thin_member() });
+}
+#}
+#update {
+the Zig code is good again#}
+#check stdout {
+4 100 8
+#}
+
+#delete x.o
+#update {
+the object is missing#}
+#check errors {
+error: failed to check 'x.o': FileNotFound
+#}
+
+#write x.o b.o
+#update {
+the object is back#}
+#check stdout {
+12 100 8
+#}

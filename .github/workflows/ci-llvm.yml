@@ -131,7 +131,12 @@ jobs:
             -Dtest-filter=change_inferred \
             -Dtest-filter=export \
             -Dtest-filter=remove_strong_use \
-            -Dtest-filter=remove_use
+            -Dtest-filter=remove_use \
+            -Dtest-filter=change_c_file
+          ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/stage3/bin/zig" build test-incremental \
+            -Dversion-string="$VERSION" \
+            -Dtest-target-filter=x86_64-linux-none-incremental-selfhosted \
+            -Dtest-filter=change_linked_object
 
       - name: Run the incremental tests for WebAssembly
         run: |
