@@ -2248,15 +2248,13 @@ static inline zig_i128 zig_i128_truncate_i128(zig_i128 arg, uint8_t bits) {
 }
 
 static inline zig_u128 zig_u128_bitCast_u128(zig_u128 arg, uint8_t bits) {
-    (void)bits;
-    return arg;
+    return zig_u128_truncate_u128(arg, bits);
 }
 static inline zig_u128 zig_u128_bitCast_i128(zig_i128 arg, uint8_t bits) {
     return zig_u128_truncate_u128(zig_u128_intCast_i128(arg), bits);
 }
 static inline zig_i128 zig_i128_bitCast_i128(zig_i128 arg, uint8_t bits) {
-    (void)bits;
-    return arg;
+    return zig_i128_truncate_i128(arg, bits);
 }
 static inline zig_i128 zig_i128_bitCast_u128(zig_u128 arg, uint8_t bits) {
     return zig_i128_truncate_i128(zig_i128_intCast_u128(arg), bits);

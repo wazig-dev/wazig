@@ -1143,7 +1143,6 @@ test "packed struct equality" {
 }
 
 test "packed struct equality ignores padding bits" {
-
     const S = packed struct { b: bool };
     var s: S = undefined;
     s.b = true;
@@ -1154,7 +1153,6 @@ test "packed struct equality ignores padding bits" {
 test "equality of packed types of many sizes ignores padding bits" {
     if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_c) return error.SkipZigTest; // TODO optionals of types wider than 128 bits
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
@@ -1221,7 +1219,6 @@ test "equality of packed types of many sizes ignores padding bits" {
 }
 
 test "packed struct with signed field" {
-
     var s: packed struct {
         a: i2,
         b: u6,
@@ -1436,7 +1433,6 @@ fn expectBitsAboveIgnored(comptime T: type, comptime value: T) !void {
 }
 
 test "undefined bits above the fields are ignored" {
-    if (builtin.zig_backend == .stage2_c) return error.SkipZigTest; // https://github.com/wazig-dev/wazig/issues/169
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
@@ -1454,7 +1450,6 @@ test "undefined bits above the fields are ignored" {
 }
 
 test "switch with undefined bits above the fields" {
-    if (builtin.zig_backend == .stage2_c) return error.SkipZigTest; // https://github.com/wazig-dev/wazig/issues/169
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
@@ -1508,8 +1503,6 @@ test "switch with undefined bits above the fields" {
 }
 
 test "compare and exchange with undefined bits above the fields" {
-    if (builtin.zig_backend == .stage2_c) return error.SkipZigTest; // https://github.com/wazig-dev/wazig/issues/169
-    if (builtin.zig_backend == .stage2_x86_64) return error.SkipZigTest; // https://github.com/wazig-dev/wazig/issues/169
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
@@ -1527,4 +1520,84 @@ test "compare and exchange with undefined bits above the fields" {
     var p: P = .{ .a = 1 };
     try expect(P.compareAndSet(&p, &expected, 1));
     try expectEqual(P{ .a = 7 }, p);
+}
+
+test "cast to bool with undefined bits above the field" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const P = packed struct {
+        a: bool,
+
+        noinline fn cast(items: []const @This(), index: usize) bool {
+            return @bitCast(items[index]);
+        }
+        noinline fn field(items: []const @This(), index: usize) bool {
+            return items[index].a;
+        }
+    };
+    var items: [2]P = undefined;
+    for (std.mem.asBytes(&items), [2]u8{ 0xfe, 0xff }) |*byte, value| @as(*volatile u8, byte).* = value;
+    try expect(!P.cast(&items, 0));
+    try expect(P.cast(&items, 1));
+    try expect(!P.field(&items, 0));
+    try expect(P.field(&items, 1));
+}
+
+test "compare and exchange after storing each field" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_wasm and builtin.cpu.has(.wasm, .atomics)) return error.SkipZigTest; // https://github.com/wazig-dev/wazig/issues/191
+
+    const S = struct {
+        /// The bits above the fields keep what was in memory before.
+        noinline fn store(comptime T: type, ptr: *T, a: @FieldType(T, "a"), b: @FieldType(T, "b")) void {
+            for (std.mem.asBytes(ptr)) |*byte| @as(*volatile u8, byte).* = 0xff;
+            ptr.a = a;
+            ptr.b = b;
+        }
+        noinline fn exchange(comptime T: type, ptr: *T, expected: T, new: T) ?T {
+            return @cmpxchgStrong(T, ptr, expected, new, .seq_cst, .seq_cst);
+        }
+        /// Returns whether it ends.
+        noinline fn increment(comptime T: type, ptr: *T) bool {
+            var old: T = .{ .a = 0, .b = 0 };
+            for (0..1000) |_| {
+                var new = old;
+                new.a +%= 1;
+                old = @cmpxchgWeak(T, ptr, old, new, .seq_cst, .seq_cst) orelse return true;
+            }
+            return false;
+        }
+        fn doTheTest(comptime T: type) !void {
+            var x: T = undefined;
+            store(T, &x, 1, 1);
+            var expected: T = undefined;
+            store(T, &expected, 1, 1);
+            try expect(exchange(T, &x, .{ .a = 0, .b = 1 }, .{ .a = 0, .b = 0 }).? == T{ .a = 1, .b = 1 });
+            try expect(exchange(T, &x, .{ .a = 1, .b = 0 }, .{ .a = 0, .b = 0 }).? == T{ .a = 1, .b = 1 });
+            try expect(exchange(T, &x, expected, .{ .a = 0, .b = 1 }) == null);
+            try expect(x == T{ .a = 0, .b = 1 });
+
+            store(T, &x, 1, 1);
+            try expect(exchange(T, &x, .{ .a = 1, .b = 1 }, expected) == null);
+            try expect(x == expected);
+            try expect(increment(T, &x));
+            try expect(x.a == 2 and x.b == 1);
+        }
+    };
+    try S.doTheTest(packed struct(u5) { a: u3, b: u2 });
+    try S.doTheTest(packed struct(i5) { a: u3, b: i2 });
+    try S.doTheTest(packed struct(u12) { a: u6, b: u6 });
+    try S.doTheTest(packed struct(u20) { a: u15, b: u5 });
+    if (@bitSizeOf(usize) < 64) return;
+    try S.doTheTest(packed struct(u40) { a: u20, b: u20 });
+    if (comptime builtin.cpu.arch != .x86_64 or !builtin.cpu.has(.x86, .cx16)) return;
+    if (builtin.zig_backend == .stage2_c) return; // The C compiler may need libatomic.
+    try S.doTheTest(packed struct(u70) { a: u35, b: u35 });
+    try S.doTheTest(packed struct(i127) { a: u64, b: i63 });
 }

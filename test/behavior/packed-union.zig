@@ -254,7 +254,6 @@ test "equality with wide backing integer" {
 }
 
 test "undefined bits above the fields are ignored" {
-    if (builtin.zig_backend == .stage2_c) return error.SkipZigTest; // https://github.com/wazig-dev/wazig/issues/169
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;

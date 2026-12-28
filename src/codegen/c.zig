@@ -3763,6 +3763,57 @@ fn airBinOp(
     return local;
 }
 
+/// Whether the C integer for `ty` has bits above the fields of a packed struct or union. They can be
+/// undefined, unlike those of other integers.
+fn hasUndefinedBits(ty: Type, zcu: *const Zcu) bool {
+    return switch (ty.zigTypeTag(zcu)) {
+        .@"struct", .@"union" => ty.containerLayout(zcu) == .@"packed" and
+            ty.bitSize(zcu) != ty.abiSize(zcu) * 8,
+        else => false,
+    };
+}
+
+/// Returns `value` with the right bits above the fields of a packed struct or union. The caller has
+/// to pass the result to `f.freeCValue`.
+fn normalizeBitpack(f: *Function, inst: Air.Inst.Index, ty: Type, value: CValue) !CValue {
+    if (!hasUndefinedBits(ty, f.dg.pt.zcu)) return switch (value) {
+        // The caller must not free the local of an operand.
+        .new_local => |local| .{ .local = local },
+        else => value,
+    };
+    const local = try f.allocLocal(inst, ty);
+    try writeNormalizedBitpack(f, ty, local, value, null);
+    return local;
+}
+
+fn writeNormalizedBitpack(f: *Function, ty: Type, dest: CValue, value: CValue, member: ?[]const u8) !void {
+    const w = &f.code.writer;
+    const is_big = lowersToBigInt(ty, f.dg.pt.zcu);
+    if (!is_big) {
+        try f.writeCValue(w, dest, .other);
+        try w.writeAll(" = ");
+    }
+    try w.writeAll("zig_");
+    try f.dg.renderTypeForBuiltinFnName(w, ty);
+    try w.writeAll("_bitCast_");
+    try f.dg.renderTypeForBuiltinFnName(w, ty);
+    try w.writeByte('(');
+    if (is_big) {
+        try w.writeByte('&');
+        try f.writeCValue(w, dest, .other);
+        try w.writeAll(", &");
+    }
+    if (member) |name| {
+        try f.writeCValueMember(w, value, .{ .identifier = name });
+    } else switch (value) {
+        .constant => |val| if (is_big) try f.dg.renderValueAsLvalue(w, val) else try f.writeCValue(w, value, .other),
+        else => try f.writeCValue(w, value, .other),
+    }
+    try f.dg.renderBuiltinInfo(w, ty, .bits);
+    try w.writeAll(");");
+    try f.newline();
+}
+
 fn airCmpOp(
     f: *Function,
     inst: Air.Inst.Index,
@@ -3848,17 +3899,33 @@ fn airEquality(
             return airCmpBuiltinCall(f, inst, bin_op, operator, .operator, .none);
     }
 
-    const lhs = try f.resolveInst(bin_op.lhs);
-    const rhs = try f.resolveInst(bin_op.rhs);
-    try reap(f, inst, &.{ bin_op.lhs, bin_op.rhs });
-
-    if (lhs.eql(rhs)) {
+    const orig_lhs = try f.resolveInst(bin_op.lhs);
+    const orig_rhs = try f.resolveInst(bin_op.rhs);
+    if (orig_lhs.eql(orig_rhs)) {
+        try reap(f, inst, &.{ bin_op.lhs, bin_op.rhs });
         // Avoid emitting a tautological comparison.
         return .{ .constant = .makeBool(switch (operator) {
             .eq, .lte, .gte => true,
             .neq, .lt, .gt => false,
         }) };
     }
+
+    const lhs = try normalizeBitpack(f, inst, operand_ty, orig_lhs);
+    const rhs = try normalizeBitpack(f, inst, operand_ty, orig_rhs);
+    const payloads: ?[2]CValue = payloads: {
+        if (operand_ty.zigTypeTag(zcu) != .optional) break :payloads null;
+        const payload_ty = operand_ty.optionalChild(zcu);
+        if (!hasUndefinedBits(payload_ty, zcu)) break :payloads null;
+        var payloads: [2]CValue = undefined;
+        for (&payloads, [2]CValue{ lhs, rhs }) |*payload, optional| {
+            payload.* = try f.allocLocal(inst, payload_ty);
+            try writeNormalizedBitpack(f, payload_ty, payload.*, optional, "payload");
+        }
+        break :payloads payloads;
+    };
+    try reap(f, inst, &.{ bin_op.lhs, bin_op.rhs });
+    for ([2]CValue{ lhs, rhs }) |value| try f.freeCValue(inst, value);
+    if (payloads) |values| for (values) |value| try f.freeCValue(inst, value);
 
     const w = &f.code.writer;
     const local = try f.allocLocal(inst, .bool);
@@ -3903,11 +3970,14 @@ fn airEquality(
                     try f.dg.renderTypeForBuiltinFnName(w, payload_ty);
                     try w.writeByte('(');
                 }
-                if (is_big) try w.writeByte('&');
-                try f.writeCValueMember(w, lhs, .{ .identifier = "payload" });
-                try w.writeAll(if (use_builtin) ", " else compareOperatorC(operator));
-                if (is_big) try w.writeByte('&');
-                try f.writeCValueMember(w, rhs, .{ .identifier = "payload" });
+                for ([2]CValue{ lhs, rhs }, 0..) |optional, i| {
+                    if (i == 1) try w.writeAll(if (use_builtin) ", " else compareOperatorC(operator));
+                    if (is_big) try w.writeByte('&');
+                    if (payloads) |p|
+                        try f.writeCValue(w, p[i], .other)
+                    else
+                        try f.writeCValueMember(w, optional, .{ .identifier = "payload" });
+                }
                 if (use_builtin) {
                     try f.dg.renderBuiltinInfo(w, payload_ty, .none);
                     try w.print("){s}0", .{compareOperatorC(operator)});
@@ -4433,7 +4503,7 @@ fn airSwitchDispatch(f: *Function, inst: Air.Inst.Index) !void {
 
     // Runtime-known dispatch. This is also used for an undefined operand, and for addresses that only the linker knows.
     // Set the switch condition, and branch back.
-    const cond = try f.resolveInst(br.operand);
+    const cond = try normalizeBitpack(f, inst, f.typeOf(br.operand), try f.resolveInst(br.operand));
     const cond_local = f.loop_switch_conds.get(br.block_inst).?;
     try f.writeCValue(w, .{ .local = cond_local }, .other);
     try w.writeAll(" = ");
@@ -4585,12 +4655,13 @@ fn airBitCast(f: *Function, inst: Air.Inst.Index) Error!CValue {
     } else if (dest_scalar_ty.toIntern() == .bool_type) {
         // If the result is a boolean type, just check if the operand is non-zero.
         assert(operand_scalar_ty.isAbiInt(zcu));
+        const has_undefined_bits = hasUndefinedBits(operand_scalar_ty, zcu);
         try f.writeCValue(w, dest_local, .other);
         try v.elem(f, w);
-        try w.writeAll(" = ");
+        try w.writeAll(if (has_undefined_bits) " = (" else " = ");
         try f.writeCValue(w, operand, .other);
         try v.elem(f, w);
-        try w.writeAll(" != 0;");
+        try w.writeAll(if (has_undefined_bits) " & 1) != 0;" else " != 0;");
         try f.newline();
     } else {
         assert(operand_scalar_ty.isRuntimeFloat() or operand_scalar_ty.isAbiInt(zcu));
@@ -4729,9 +4800,10 @@ fn airSwitchBr(f: *Function, inst: Air.Inst.Index, is_dispatch_loop: bool) !void
     const zcu = pt.zcu;
     const gpa = f.dg.gpa;
     const switch_br = f.air.unwrapSwitch(inst);
-    const init_condition = try f.resolveInst(switch_br.operand);
-    try reap(f, inst, &.{switch_br.operand});
     const cond_ty = f.typeOf(switch_br.operand);
+    const init_condition = try normalizeBitpack(f, inst, cond_ty, try f.resolveInst(switch_br.operand));
+    try reap(f, inst, &.{switch_br.operand});
+    try f.freeCValue(inst, init_condition);
     const w = &f.code.writer;
 
     // For dispatches, we will create a local alloc to contain the condition value.
@@ -6225,14 +6297,16 @@ fn airCmpBuiltinCall(
 ) !CValue {
     const pt = f.dg.pt;
     const zcu = pt.zcu;
-    const lhs = try f.resolveInst(data.lhs);
-    const rhs = try f.resolveInst(data.rhs);
-    try reap(f, inst, &.{ data.lhs, data.rhs });
-
     const inst_ty = f.typeOfIndex(inst);
     const inst_scalar_ty = inst_ty.scalarType(zcu);
     const operand_ty = f.typeOf(data.lhs);
     const scalar_ty = operand_ty.scalarType(zcu);
+
+    const lhs = try normalizeBitpack(f, inst, operand_ty, try f.resolveInst(data.lhs));
+    const rhs = try normalizeBitpack(f, inst, operand_ty, try f.resolveInst(data.rhs));
+    try reap(f, inst, &.{ data.lhs, data.rhs });
+    try f.freeCValue(inst, lhs);
+    try f.freeCValue(inst, rhs);
 
     const ref_ret = lowersToBigInt(inst_scalar_ty, zcu);
     const ref_arg = lowersToBigInt(scalar_ty, zcu);
@@ -6294,10 +6368,10 @@ fn airCmpxchg(f: *Function, inst: Air.Inst.Index, flavor: [*:0]const u8) !CValue
     const extra = f.air.extraData(Air.Cmpxchg, ty_pl.payload).data;
     const inst_ty = f.typeOfIndex(inst);
     const ptr = try f.resolveInst(extra.ptr);
-    const expected_value = try f.resolveInst(extra.expected_value);
-    const new_value = try f.resolveInst(extra.new_value);
     const ptr_ty = f.typeOf(extra.ptr);
     const ty = ptr_ty.childType(zcu);
+    const expected_value = try normalizeBitpack(f, inst, ty, try f.resolveInst(extra.expected_value));
+    const new_value = try f.resolveInst(extra.new_value);
 
     const w = &f.code.writer;
     const new_value_mat = try Materialize.start(f, inst, ty, new_value);
@@ -6354,6 +6428,10 @@ fn airCmpxchg(f: *Function, inst: Air.Inst.Index, flavor: [*:0]const u8) !CValue
         try w.writeByte(';');
         try f.newline();
 
+        // Memory can have other undefined bits than the expected value. If only they are different, try
+        // again with those that it has.
+        const retry = hasUndefinedBits(ty, zcu);
+        if (retry) try w.writeAll("do ");
         try f.writeCValueMember(w, local, .{ .identifier = "is_null" });
         try w.print(" = zig_cmpxchg_{s}((zig_atomic(", .{flavor});
         try f.renderType(w, ty);
@@ -6374,9 +6452,31 @@ fn airCmpxchg(f: *Function, inst: Air.Inst.Index, flavor: [*:0]const u8) !CValue
         try w.writeAll(", ");
         try f.renderType(w, repr_ty);
         try w.writeAll(");");
+        if (retry) {
+            const is_128 = ty.abiSize(zcu) == 16;
+            try w.writeAll(" while (!");
+            try f.writeCValueMember(w, local, .{ .identifier = "is_null" });
+            try w.writeAll(" && ");
+            if (is_128) {
+                try w.writeAll("zig_cmp_");
+                try f.dg.renderTypeForBuiltinFnName(w, ty);
+                try w.writeByte('(');
+            }
+            try w.writeAll("zig_");
+            try f.dg.renderTypeForBuiltinFnName(w, ty);
+            try w.writeAll("_bitCast_");
+            try f.dg.renderTypeForBuiltinFnName(w, ty);
+            try w.writeByte('(');
+            try f.writeCValueMember(w, local, .{ .identifier = "payload" });
+            try f.dg.renderBuiltinInfo(w, ty, .bits);
+            try w.writeAll(if (is_128) "), " else ") == ");
+            try f.writeCValue(w, expected_value, .other);
+            try w.writeAll(if (is_128) ") == 0);" else ");");
+        }
         try f.newline();
     }
     try new_value_mat.end(f, inst);
+    try f.freeCValue(inst, expected_value);
 
     if (f.liveness.isUnused(inst)) {
         try freeLocal(f, inst, local.new_local, null);

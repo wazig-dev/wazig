@@ -750,3 +750,15 @@ test "@bitCast to vectors of f80 and f128" {
     try static.doTheTest();
     try comptime static.doTheTest();
 }
+
+test "@bitCast array of bool to vector" {
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const static = struct {
+        noinline fn toVector(array: [4]bool) @Vector(4, bool) {
+            return @bitCast(array);
+        }
+    };
+    const array: [4]bool = static.toVector(.{ true, false, true, true });
+    try expect(array[0] and !array[1] and array[2] and array[3]);
+}

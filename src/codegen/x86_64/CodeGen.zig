@@ -171711,6 +171711,11 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const extra = cg.air.extraData(Air.Cmpxchg, ty_pl.payload).data;
                 var ops = try cg.tempsFromOperands(inst, .{ extra.ptr, extra.expected_value, extra.new_value });
                 var res: [2]Temp = undefined;
+                const elem_ty = ty_pl.ty.childType(zcu);
+                const has_undefined_bits = switch (elem_ty.zigTypeTag(zcu)) {
+                    .@"struct", .@"union" => elem_ty.bitSize(zcu) != elem_ty.abiSize(zcu) * 8,
+                    else => false,
+                };
                 (if (ty_pl.ty.optionalReprIsPayload(zcu))
                     cg.select(res[0..1], &.{ty_pl.ty}, &ops, comptime &.{.{
                         .required_features = .{ .@"64bit", .cmov, null, null },
@@ -171739,6 +171744,168 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ ._, ._e, .cmov, .dst0q, .tmp0q, ._, ._ },
                         } },
                     }})
+                else if (has_undefined_bits)
+                    // The bits above the fields can be different in memory and in the expected value. If only
+                    // they are different, try again with those that memory has.
+                    cg.select(&res, &.{ ty_pl.ty.childType(zcu), .u1 }, &ops, comptime &.{ .{
+                        .required_features = .{ .@"64bit", null, null, null },
+                        .src_constraints = .{ .any, .{ .int = .byte }, .{ .int = .byte } },
+                        .patterns = &.{
+                            .{ .src = .{ .to_gpr, .{ .to_reg = .rax }, .to_gpr } },
+                        },
+                        .extra_temps = .{
+                            .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                            .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                        },
+                        .dst_temps = .{ .{ .ref = .src1 }, .{ .cc = .ne } },
+                        .clobbers = .{ .eflags = true },
+                        .each = .{ .once = &.{
+                            .{ ._, ._, .mov, .tmp0q, .src1q, ._, ._ },
+                            .{ .@"1:", .@"lock _", .cmpxchg, .lea(.src0b), .src2b, ._, ._ },
+                            .{ ._, ._e, .j, .@"0f", ._, ._, ._ },
+                            .{ ._, ._, .mov, .tmp1q, .src1q, ._, ._ },
+                            .{ ._, ._, .xor, .tmp1q, .tmp0q, ._, ._ },
+                            .{ ._, ._l, .sa, .tmp1b, .uia(8, .src1, .sub_bit_size), ._, ._ },
+                            .{ ._, ._z, .j, .@"1b", ._, ._, ._ },
+                        } },
+                    }, .{
+                        .required_features = .{ .@"64bit", null, null, null },
+                        .src_constraints = .{ .any, .{ .int = .word }, .{ .int = .word } },
+                        .patterns = &.{
+                            .{ .src = .{ .to_gpr, .{ .to_reg = .rax }, .to_gpr } },
+                        },
+                        .extra_temps = .{
+                            .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                            .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                        },
+                        .dst_temps = .{ .{ .ref = .src1 }, .{ .cc = .ne } },
+                        .clobbers = .{ .eflags = true },
+                        .each = .{ .once = &.{
+                            .{ ._, ._, .mov, .tmp0q, .src1q, ._, ._ },
+                            .{ .@"1:", .@"lock _", .cmpxchg, .lea(.src0w), .src2w, ._, ._ },
+                            .{ ._, ._e, .j, .@"0f", ._, ._, ._ },
+                            .{ ._, ._, .mov, .tmp1q, .src1q, ._, ._ },
+                            .{ ._, ._, .xor, .tmp1q, .tmp0q, ._, ._ },
+                            .{ ._, ._l, .sa, .tmp1w, .uia(16, .src1, .sub_bit_size), ._, ._ },
+                            .{ ._, ._z, .j, .@"1b", ._, ._, ._ },
+                        } },
+                    }, .{
+                        .required_features = .{ .@"64bit", null, null, null },
+                        .src_constraints = .{ .any, .{ .int = .dword }, .{ .int = .dword } },
+                        .patterns = &.{
+                            .{ .src = .{ .to_gpr, .{ .to_reg = .rax }, .to_gpr } },
+                        },
+                        .extra_temps = .{
+                            .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                            .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                        },
+                        .dst_temps = .{ .{ .ref = .src1 }, .{ .cc = .ne } },
+                        .clobbers = .{ .eflags = true },
+                        .each = .{ .once = &.{
+                            .{ ._, ._, .mov, .tmp0q, .src1q, ._, ._ },
+                            .{ .@"1:", .@"lock _", .cmpxchg, .lea(.src0d), .src2d, ._, ._ },
+                            .{ ._, ._e, .j, .@"0f", ._, ._, ._ },
+                            .{ ._, ._, .mov, .tmp1q, .src1q, ._, ._ },
+                            .{ ._, ._, .xor, .tmp1q, .tmp0q, ._, ._ },
+                            .{ ._, ._l, .sa, .tmp1d, .uia(32, .src1, .sub_bit_size), ._, ._ },
+                            .{ ._, ._z, .j, .@"1b", ._, ._, ._ },
+                        } },
+                    }, .{
+                        .required_features = .{ .@"64bit", null, null, null },
+                        .src_constraints = .{ .any, .{ .int = .qword }, .{ .int = .qword } },
+                        .patterns = &.{
+                            .{ .src = .{ .to_gpr, .{ .to_reg = .rax }, .to_gpr } },
+                        },
+                        .extra_temps = .{
+                            .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                            .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                        },
+                        .dst_temps = .{ .{ .ref = .src1 }, .{ .cc = .ne } },
+                        .clobbers = .{ .eflags = true },
+                        .each = .{ .once = &.{
+                            .{ ._, ._, .mov, .tmp0q, .src1q, ._, ._ },
+                            .{ .@"1:", .@"lock _", .cmpxchg, .lea(.src0q), .src2q, ._, ._ },
+                            .{ ._, ._e, .j, .@"0f", ._, ._, ._ },
+                            .{ ._, ._, .mov, .tmp1q, .src1q, ._, ._ },
+                            .{ ._, ._, .xor, .tmp1q, .tmp0q, ._, ._ },
+                            .{ ._, ._l, .sa, .tmp1q, .uia(64, .src1, .sub_bit_size), ._, ._ },
+                            .{ ._, ._z, .j, .@"1b", ._, ._, ._ },
+                        } },
+                    }, .{
+                        .required_features = .{ .@"64bit", .cx16, null, null },
+                        .src_constraints = .{ .any, .{ .int = .xword }, .{ .int = .xword } },
+                        .patterns = &.{.{
+                            .src = .{
+                                .to_gpr,
+                                .{ .to_reg_pair = .{ .rax, .rdx } },
+                                .{ .to_reg_pair = .{ .rbx, .rcx } },
+                            },
+                        }},
+                        .extra_temps = .{
+                            .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                            .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                            .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                            .{ .type = .usize, .kind = .{ .rc = .general_purpose } },
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                            .unused,
+                        },
+                        .dst_temps = .{ .{ .ref = .src1 }, .{ .cc = .ne } },
+                        .clobbers = .{ .eflags = true },
+                        .each = .{ .once = &.{
+                            .{ ._, ._, .mov, .tmp0q, .src1q0, ._, ._ },
+                            .{ ._, ._, .mov, .tmp1q, .src1q1, ._, ._ },
+                            .{ .@"1:", .@"lock _16b", .cmpxchg, .lea(.src0x), ._, ._, ._ },
+                            .{ ._, ._e, .j, .@"0f", ._, ._, ._ },
+                            .{ ._, ._, .mov, .tmp2q, .src1q1, ._, ._ },
+                            .{ ._, ._, .xor, .tmp2q, .tmp1q, ._, ._ },
+                            .{ ._, ._l, .sa, .tmp2q, .uia(128, .src1, .sub_bit_size), ._, ._ },
+                            .{ ._, ._, .mov, .tmp3q, .src1q0, ._, ._ },
+                            .{ ._, ._, .xor, .tmp3q, .tmp0q, ._, ._ },
+                            .{ ._, ._, .@"or", .tmp2q, .tmp3q, ._, ._ },
+                            .{ ._, ._z, .j, .@"1b", ._, ._, ._ },
+                        } },
+                    } })
                 else
                     cg.select(&res, &.{ ty_pl.ty.childType(zcu), .u1 }, &ops, comptime &.{ .{
                         .required_features = .{ .@"64bit", null, null, null },

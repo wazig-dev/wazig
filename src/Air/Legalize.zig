@@ -1311,6 +1311,12 @@ fn scalarizeBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index, form: Scalariz
                 .bit_cast_safe => .bit_cast, // safety check is not supposed to be elementwise
                 else => orig.tag,
             };
+            if (scalar_tag == .bit_cast and l.typeOf(operand).toIntern() == res_elem_ty.toIntern()) {
+                // Backends do not expect a cast without a change, such as from `[4]bool` to
+                // `@Vector(4, bool)`.
+                _ = loop.block.stealCapacity(1);
+                break :elem operand;
+            }
             break :elem loop.block.addTyOp(l, scalar_tag, res_elem_ty, operand).toRef();
         },
         .bin_op => elem: {

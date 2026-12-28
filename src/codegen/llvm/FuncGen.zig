@@ -5811,11 +5811,26 @@ fn airCmpxchg(
 
     self.maybeMarkAllowZeroAccess(ptr_ty.ptrInfo(zcu));
 
+    // The bits above the fields of a packed struct or union can be undefined in memory. If only they
+    // are different, try again with those that memory has.
+    const ignores_padding = llvm_abi_ty != .none and switch (operand_ty.zigTypeTag(zcu)) {
+        .@"struct", .@"union" => true,
+        else => false,
+    };
+    const entry_block = self.wip.cursor.block;
+    const loop_block = if (ignores_padding) try self.wip.block(2, "CmpxchgLoop") else undefined;
+    const done_block = if (ignores_padding) try self.wip.block(1, "CmpxchgDone") else undefined;
+    const compare_phi = if (ignores_padding) phi: {
+        _ = try self.wip.br(loop_block);
+        self.wip.cursor = .{ .block = loop_block };
+        break :phi try self.wip.phi(llvm_abi_ty, "");
+    } else undefined;
+
     const result = try self.wip.cmpxchg(
         kind,
         if (ptr_ty.isVolatilePtr(zcu)) .@"volatile" else .normal,
         ptr,
-        expected_value,
+        if (ignores_padding) compare_phi.toValue() else expected_value,
         new_value,
         self.sync_scope,
         toLlvmAtomicOrdering(extra.successOrder()),
@@ -5826,9 +5841,20 @@ fn airCmpxchg(
 
     const optional_ty = self.typeOfIndex(inst);
 
-    var payload = try self.wip.extractValue(result, &.{0}, "");
-    if (llvm_abi_ty != .none) payload = try self.wip.cast(.trunc, payload, llvm_operand_ty, "");
+    const actual_value = try self.wip.extractValue(result, &.{0}, "");
+    const payload = if (llvm_abi_ty != .none)
+        try self.wip.cast(.trunc, actual_value, llvm_operand_ty, "")
+    else
+        actual_value;
     const success_bit = try self.wip.extractValue(result, &.{1}, "");
+
+    if (ignores_padding) {
+        compare_phi.finish(&.{ expected_value, actual_value }, &.{ entry_block, loop_block }, &self.wip);
+        const same_fields = try self.wip.icmp(.eq, payload, try self.resolveInst(extra.expected_value), "");
+        const is_done = try self.wip.bin(.@"or", success_bit, try self.wip.not(same_fields, ""), "");
+        _ = try self.wip.brCond(is_done, done_block, loop_block, .none);
+        self.wip.cursor = .{ .block = done_block };
+    }
 
     if (optional_ty.optionalReprIsPayload(zcu)) {
         const zero = try o.builder.zeroInitValue(payload.typeOfWip(&self.wip));
