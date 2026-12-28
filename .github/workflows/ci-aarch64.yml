@@ -81,6 +81,12 @@ jobs:
           done
           exit "$failed"
 
+      - name: Build a program for Windows with wazig's own COFF linker
+        run: |
+          printf '%s\n' 'pub fn main() void {' '    @import("std").debug.print("hello\n", .{});' '}' > "$RUNNER_TEMP/hello.zig"
+          "$RUNNER_TEMP/stage3/bin/zig" build-exe --zig-lib-dir lib -target x86_64-windows \
+            "$RUNNER_TEMP/hello.zig" "-femit-bin=$RUNNER_TEMP/hello.exe"
+
       - name: Compile the behavior tests for aarch64-macos
         if: matrix.os == 'linux'
         run: |
