@@ -245,6 +245,19 @@ pub fn writeFixedU32Leb128(buf: *[5]u8, value: u32) void {
     buf[4] = @truncate(val & 0x7f);
 }
 
+/// Turns the number that fills all of `bytes` into its shortest form at the start of `bytes`, and
+/// returns the length of that.
+pub fn removePadding(bytes: []u8, signedness: std.lang.Signedness) usize {
+    var len = bytes.len;
+    while (len > 1) : (len -= 1) {
+        // The last group is padding if it only repeats the sign of the group before it.
+        const negative = signedness == .signed and bytes[len - 2] & 0x40 != 0;
+        if (bytes[len - 1] != @as(u8, if (negative) 0x7f else 0)) break;
+        bytes[len - 2] &= 0x7f;
+    }
+    return len;
+}
+
 // ---------------------------------------------------------------------------
 // Length queries
 // ---------------------------------------------------------------------------
@@ -521,6 +534,36 @@ test "writeFixedU32Leb128" {
 
     writeFixedU32Leb128(&buf, 0xffffffff);
     try testing.expectEqualSlices(u8, &.{ 0xff, 0xff, 0xff, 0xff, 0x0f }, &buf);
+}
+
+test "removePadding" {
+    const wide = std.leb.writeSignedFixed;
+    for ([_]i32{ 0, 1, 63, 64, 127, 128, 8191, 8192, 65536, std.math.maxInt(i32) }) |positive| {
+        for ([_]i32{ positive, -positive, -positive - 1 }) |value| {
+            var padded: [5]u8 = undefined;
+            var expected: [5]u8 = undefined;
+            wide(5, &padded, value);
+            const len = writeS32Leb128(&expected, value);
+            try testing.expectEqualSlices(u8, expected[0..len], padded[0..removePadding(&padded, .signed)]);
+
+            const unsigned: u32 = @bitCast(value);
+            std.leb.writeUnsignedFixed(5, &padded, unsigned);
+            const unsigned_len = writeU32Leb128(&expected, unsigned);
+            try testing.expectEqualSlices(u8, expected[0..unsigned_len], padded[0..removePadding(&padded, .unsigned)]);
+        }
+    }
+    for ([_]i64{ 0, -1, 64, -65, 1 << 31, 1 << 34, std.math.maxInt(i64), std.math.minInt(i64) }) |value| {
+        var padded: [10]u8 = undefined;
+        var expected: [10]u8 = undefined;
+        wide(10, &padded, value);
+        const len = writeS64Leb128(&expected, value);
+        try testing.expectEqualSlices(u8, expected[0..len], padded[0..removePadding(&padded, .signed)]);
+
+        const unsigned: u64 = @bitCast(value);
+        std.leb.writeUnsignedFixed(10, &padded, unsigned);
+        const unsigned_len = writeU64Leb128(&expected, unsigned);
+        try testing.expectEqualSlices(u8, expected[0..unsigned_len], padded[0..removePadding(&padded, .unsigned)]);
+    }
 }
 
 test "u32Leb128Length" {

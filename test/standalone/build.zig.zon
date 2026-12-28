@@ -45,6 +45,9 @@
         .wasm_linker_tags = .{
             .path = "wasm_linker_tags",
         },
+        .wasm_llvm_code = .{
+            .path = "wasm_llvm_code",
+        },
         .wasm_memory_limits = .{
             .path = "wasm_memory_limits",
         },

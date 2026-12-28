@@ -9,6 +9,10 @@ link_mode: std.lang.LinkMode,
 link_libc: bool,
 link_libcpp: bool,
 link_libunwind: bool,
+/// Whether C files find the headers of libc. They can without linking it, and the other way round.
+libc_headers: bool,
+/// Likewise for libc++.
+libcpp_headers: bool,
 /// True if and only if the c_source_files field will have nonzero length when
 /// calling Compilation.create.
 any_c_source_files: bool,
@@ -100,6 +104,10 @@ pub const Options = struct {
     link_libc: ?bool = null,
     link_libcpp: ?bool = null,
     link_libunwind: ?bool = null,
+    /// The default is whether libc is linked.
+    libc_headers: ?bool = null,
+    /// The default is whether libc++ is linked.
+    libcpp_headers: ?bool = null,
     use_llvm: ?bool = null,
     use_lib_llvm: ?bool = null,
     use_lld: ?bool = null,
@@ -151,6 +159,7 @@ pub const ResolveError = error{
     TargetRequiresPie,
     SanitizeThreadRequiresPie,
     SanitizeThreadRequiresLlvmBackend,
+    LtoRequiresLlvmBackend,
     BackendLacksErrorTracing,
     LlvmLibraryUnavailable,
     LldUnavailable,
@@ -353,6 +362,12 @@ pub fn resolve(options: Options) ResolveError!Config {
         if (options.any_sanitize_thread) {
             // Thread sanitization instrumentation requires the LLVM backend.
             if (options.use_llvm == false) return error.SanitizeThreadRequiresLlvmBackend;
+            break :b true;
+        }
+
+        if (options.lto != null and options.lto != .none and build_options.have_llvm) {
+            // LTO works on LLVM bitcode.
+            if (options.use_llvm == false) return error.LtoRequiresLlvmBackend;
             break :b true;
         }
 
@@ -594,6 +609,8 @@ pub fn resolve(options: Options) ResolveError!Config {
         .link_libc = link_libc,
         .link_libcpp = link_libcpp,
         .link_libunwind = link_libunwind,
+        .libc_headers = options.libc_headers orelse link_libc,
+        .libcpp_headers = options.libcpp_headers orelse link_libcpp,
         .any_unwind_tables = options.any_unwind_tables,
         .any_c_source_files = options.any_c_source_files,
         .any_non_single_threaded = options.any_non_single_threaded,

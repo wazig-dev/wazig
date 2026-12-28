@@ -275,7 +275,9 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         }
     }
 
-    const entry_name = if (wasm.entry_resolution.isNavOrUnresolved(wasm)) wasm.entry_name else .none;
+    // The previous update may have found the entry in Zig code that no longer exists.
+    if (wasm.entry_resolution.isNavOrUnresolved(wasm)) wasm.entry_resolution = .unresolved;
+    const entry_name = if (wasm.entry_resolution == .unresolved) wasm.entry_name else .none;
 
     if (comp.zcu) |zcu| {
         const ip: *const InternPool = &zcu.intern_pool; // No mutations allowed!
@@ -1562,22 +1564,37 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         section_index += 1;
     }
 
+    if (!is_obj) {
+        try checkExportNames(wasm, &function_exports);
+        if (diags.hasErrors()) return error.AlreadyReported;
+    }
+
     // Export section
     {
         const header_offset = try reserveVecSectionHeader(gpa, binary_bytes);
         var exports_len: usize = 0;
 
+        // The flags of a symbol already export it. `wasm-ld` keeps only one name per function from
+        // this section, and uses it for all symbols of the function. So an object needs the section
+        // only for functions that have another name too.
+        var named_functions: std.AutoHashMapUnmanaged(Wasm.FunctionIndex, void) = .empty;
+        defer named_functions.deinit(gpa);
+        for (function_exports.values()) |exp| {
+            if (!is_obj or !exp.is_symbol) try named_functions.put(gpa, exp.function_index, {});
+        }
+
         for (function_exports.keys(), function_exports.values()) |exp_name, exp| {
+            if (!named_functions.contains(exp.function_index)) continue;
             const name = exp_name.slice(wasm);
             try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(name.len)));
             try binary_bytes.appendSlice(gpa, name);
             try binary_bytes.append(gpa, @backingInt(std.wasm.ExternalKind.function));
             const func_index = Wasm.OutputFunctionIndex.fromFunctionIndex(wasm, exp.function_index);
             try appendLeb128(gpa, binary_bytes, @backingInt(func_index));
+            exports_len += 1;
         }
-        exports_len += function_exports.count();
 
-        if ((wasm.export_table or wasm.shouldExportTable()) and f.indirect_function_table.entries.len > 0) {
+        if (f.exportsTable(wasm)) {
             const name = "__indirect_function_table";
             const index: u32 = @intCast(
                 wasm.table_imports.getIndex(wasm.preloaded_strings.__indirect_function_table) orelse
@@ -1675,6 +1692,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     }
 
     // Code section.
+    var has_too_many_locals = false;
     if (wasm.functions.count() != 0) {
         const header_offset = try reserveVecSectionHeader(gpa, binary_bytes);
         const section_offset = binary_bytes.items.len - uleb128size(@intCast(wasm.functions.count()));
@@ -1708,6 +1726,10 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             .object_function => |i| {
                 const ptr = i.ptr(wasm);
                 const code = ptr.code.slice(wasm);
+                const params_len = ptr.type_index.ptr(wasm).params.slice(wasm).len;
+                if (params_len + localsLen(code) > Wasm.component.Optimizer.max_function_locals) {
+                    has_too_many_locals = true;
+                }
                 try appendLeb128(gpa, binary_bytes, code.len);
                 const code_start = binary_bytes.items.len;
                 const output_offset: u32 = @intCast(binary_bytes.items.len - section_offset);
@@ -2260,12 +2282,17 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         try emitNameSection(wasm, f.data_segment_groups.items, binary_bytes);
     }
 
-    if (!is_obj and !wasm.base.isStaticLib()) {
-        const opt_mode: Wasm.component.Optimizer.OptimizeMode = if (comp.root_mod.optimize_mode == .fast) .fast else .small;
-        if (Wasm.component.Optimizer.optimize(gpa, binary_bytes.items, .{
+    // The optimizer is for the code of our own backend. LLVM has optimized its code already, and
+    // inlining more of it only makes the output larger. A compiler without LLVM uses our own
+    // backend for the C library and compiler-rt too.
+    const optimize = !build_options.have_llvm or (comp.zcu != null and !comp.config.use_llvm);
+    if (!is_obj and !wasm.base.isStaticLib() and (optimize or has_too_many_locals)) {
+        const Optimizer = Wasm.component.Optimizer;
+        const result = if (optimize) Optimizer.optimize(gpa, binary_bytes.items, .{
             .custom_sections = .preserve,
-            .optimize_mode = opt_mode,
-        })) |opt_bytes| {
+            .optimize_mode = if (comp.root_mod.optimize_mode == .fast) .fast else .small,
+        }) else Optimizer.compactLargeFunctions(gpa, binary_bytes.items);
+        if (result) |opt_bytes| {
             defer gpa.free(opt_bytes);
             binary_bytes.clearRetainingCapacity();
             try binary_bytes.appendSlice(gpa, opt_bytes);
@@ -2280,6 +2307,12 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             error.InvalidOutput,
             => |e| return diags.fail("failed to optimize core wasm module: {s}", .{@errorName(e)}),
         }
+    }
+    if (!is_obj and !wasm.base.isStaticLib()) {
+        // This moves code, which is possible because we do not write debug information. It comes
+        // after the optimizer, whose passes were made for code that has the numbers of our backend.
+        const len = Wasm.component.binary.shorten.shortenNumbers(binary_bytes.items);
+        binary_bytes.shrinkRetainingCapacity(len);
     }
 
     if (comp.config.debug_format != .strip) {
@@ -2570,6 +2603,8 @@ const FunctionExport = struct {
     /// Exports that the linker adds by itself, such as those of `-rdynamic` for functions in
     /// static libraries, give way to those of an object.
     automatic: bool,
+    /// Whether the function has an exported symbol with this name.
+    is_symbol: bool,
 };
 
 fn isArchiveFunction(wasm: *const Wasm, function_index: Wasm.FunctionIndex) bool {
@@ -2596,6 +2631,7 @@ fn mergeFunctionExports(
         try exports.put(gpa, name, .{
             .function_index = function_index,
             .automatic = name == cabi_realloc or isArchiveFunction(wasm, function_index),
+            .is_symbol = true,
         });
     }
     for ([_]bool{ false, true }) |archive_members| {
@@ -2605,13 +2641,53 @@ fn mergeFunctionExports(
             const function_index = exp.functionIndex(wasm) orelse continue;
             const gop = try exports.getOrPut(gpa, exp.name);
             if (!gop.found_existing or gop.value_ptr.automatic) {
-                gop.value_ptr.* = .{ .function_index = function_index, .automatic = false };
+                gop.value_ptr.* = .{
+                    .function_index = function_index,
+                    .automatic = false,
+                    .is_symbol = exp.symbol_name == exp.name.toOptional(),
+                };
             } else if (gop.value_ptr.function_index != function_index and !archive_members) {
                 diags.addError("symbol collision: {s}", .{exp.name.slice(wasm)});
             }
         }
     }
     return exports;
+}
+
+fn exportsTable(f: *const Flush, wasm: *const Wasm) bool {
+    return (wasm.export_table or wasm.shouldExportTable()) and f.indirect_function_table.entries.len > 0;
+}
+
+/// A module is invalid if two of its exports have the same name.
+fn checkExportNames(
+    wasm: *Wasm,
+    function_exports: *const std.array_hash_map.Auto(String, FunctionExport),
+) Allocator.Error!void {
+    const comp = wasm.base.comp;
+    const gpa = comp.gpa;
+    var users: std.AutoHashMapUnmanaged(String, []const u8) = .empty;
+    defer users.deinit(gpa);
+
+    if (comp.config.export_memory) try users.put(gpa, wasm.preloaded_strings.memory, "the memory");
+    if (wasm.flush_buffer.exportsTable(wasm))
+        try users.put(gpa, wasm.preloaded_strings.__indirect_function_table, "the function table");
+    for (function_exports.keys()) |name| try addExportName(wasm, &users, name, "a function");
+    for (wasm.global_exports.items) |exp| try addExportName(wasm, &users, exp.name, "a global");
+    for (wasm.tag_exports.items) |exp| try addExportName(wasm, &users, exp.name, "a tag");
+}
+
+fn addExportName(
+    wasm: *Wasm,
+    users: *std.AutoHashMapUnmanaged(String, []const u8),
+    name: String,
+    user: []const u8,
+) Allocator.Error!void {
+    const gop = try users.getOrPut(wasm.base.comp.gpa, name);
+    if (gop.found_existing) wasm.base.comp.link_diags.addError(
+        "export name '{s}' is used by {s} and by {s}",
+        .{ name.slice(wasm), user, gop.value_ptr.* },
+    );
+    gop.value_ptr.* = user;
 }
 
 fn emitFeaturesSection(
@@ -3409,6 +3485,18 @@ fn memoryRelocationType(tag: Wasm.ObjectRelocation.Tag) Object.RelocationType {
         .memory_addr_tls_sleb64, .memory_addr_import_tls_sleb64 => .memory_addr_tls_sleb64,
         else => unreachable,
     };
+}
+
+/// The number of locals that the code of a function declares.
+fn localsLen(code: []const u8) u64 {
+    var r: std.Io.Reader = .fixed(code);
+    var total: u64 = 0;
+    const runs = r.takeLeb128(u32) catch return 0;
+    for (0..runs) |_| {
+        total += r.takeLeb128(u32) catch return total;
+        _ = r.takeByte() catch return total; // type
+    }
+    return total;
 }
 
 fn applyRelocs(code: []u8, code_offset: u32, relocs: Wasm.ObjectRelocation.IterableSlice, wasm: *const Wasm) void {

@@ -541,8 +541,8 @@ class Smoke:
             if value not in library:
                 raise RuntimeError(f"libvalue.dylib does not contain {value!r}")
 
-    def cc_wasi_nostdlib(self, wasmtime: str | None) -> None:
-        """-nostdlib and -nostdlib++ only matter for linking: -S, -E and -c still find the headers."""
+    def cc_headers(self, wasmtime: str | None) -> None:
+        """-nostdlib and -nostdlib++ only matter for linking, and -nostdinc only for the headers."""
         (self.work / "nostdlib.c").write_text(
             "#include <stdlib.h>\n#include <string.h>\n"
             "int parse(const char *text) { char copy[16]; strcpy(copy, text); return atoi(copy); }\n",
@@ -557,35 +557,78 @@ class Smoke:
             'comptime { if (@import("builtin").link_libc) @compileError("-nostdlib linked libc"); }\n',
             encoding="utf-8",
         )
-        for target in ("wasm32-wasip1", "wasm32-wasip2", "wasm32-wasip3"):
+        (self.work / "builtin-headers.c").write_text(
+            "#include <limits.h>\n#include <stddef.h>\n#include <stdint.h>\nsize_t size = INT_MAX;\n", encoding="utf-8"
+        )
+        # A program can bring its own libraries, which may not work together with other headers.
+        for path, text in (
+            ("own-libc/stdlib.h", "enum { own_libc = 1 };\n"),
+            ("own-libc/features.h", "#error for the own libc only\n"),
+            ("own-libcxx/cstddef", "#include <stddef.h>\n"),
+            (
+                "own-libcxx/vector",
+                "#include <cstddef>\n#include <stdlib.h>\nenum { own_libcxx = 1 };\n"
+                "#ifdef _LIBCPP_VERSION\n#error found libc++\n#endif\n",
+            ),
+        ):
+            (self.work / path).parent.mkdir(exist_ok=True)
+            (self.work / path).write_text(text, encoding="utf-8")
+        (self.work / "own-libc.c").write_text(
+            "#include <limits.h>\n#include <stdlib.h>\nint value = own_libc;\n", encoding="utf-8"
+        )
+        (self.work / "own-libcxx.cpp").write_text("#include <vector>\nint value = own_libcxx;\n", encoding="utf-8")
+
+        wasi_targets = ("wasm32-wasip1", "wasm32-wasip2", "wasm32-wasip3")
+        for target in (*wasi_targets, "x86_64-linux-musl", "aarch64-macos", "x86_64-windows-gnu"):
             objects = []
-            for source, compiler, option, hide_headers in (
-                ("nostdlib.c", ["cc"], "-nostdlib", "-nostdinc"),
-                ("nostdlib.cpp", ["c++", "-fno-exceptions"], "-nostdlib", "-nostdinc"),
-                ("nostdlib.cpp", ["c++", "-fno-exceptions"], "-nostdlib++", "-nostdinc++"),
+            for source, compiler, option, hidden in (
+                ("nostdlib.c", ["cc"], "-nostdlib", ("-nostdinc", "-nostdlibinc")),
+                ("nostdlib.cpp", ["c++", "-fno-exceptions"], "-nostdlib", ("-nostdinc", "-nostdlibinc", "-nostdinc++")),
+                ("nostdlib.cpp", ["c++", "-fno-exceptions"], "-nostdlib++", ("-nostdinc++",)),
             ):
-                command = [*self.compiler, *compiler, f"--target={target}", option, source]
-                for mode in ("-S", "-E", "-c"):
+                command = [*self.compiler, *compiler, f"--target={target}", source]
+                for mode in ("-S", "-E", "-c") if target in wasi_targets else ("-c",):
                     output = f"{source}{option}{mode}.o"
-                    self.run([*command, mode, "-o", output])
+                    self.run([*command, option, mode, "-o", output])
                 objects.append(output)
-                self.expect(self.run_failing([*command, "-c", hide_headers]), "file not found")
+                for hide_headers in hidden:
+                    for options in ([option, hide_headers], [hide_headers]):
+                        self.expect(self.run_failing([*command, "-c", *options]), "file not found")
+            command = [*self.compiler, "cc", f"--target={target}", "-c", "-o", "headers.o"]
+            self.run([*command, "-nostdinc", "builtin-headers.c"])
+            if target not in (*wasi_targets, "aarch64-macos"):  # libc is always linked for macOS.
+                self.run([*command, "-nostdlib", "-isystem", "own-libc", "own-libc.c"])
+            command[len(self.compiler)] = "c++"
+            self.run([*command, "-nostdinc++", "nostdlib.c"])
+            self.run([*command, "-nostdlib++", "-I", "own-libcxx", "own-libcxx.cpp"])
+
+            if target in ("aarch64-macos", "x86_64-windows-gnu"):
+                continue
             # The functions of the stack protector are in compiler_rt, which -nostdlib leaves out of a program.
-            for option, expected in (("-nostdlib", False), ("-nostdlib++", True)):
-                command = [*self.compiler, "cc", f"--target={target}", option, "-c", "nostdlib.c", "-o", "protector.o"]
+            for options, expected in (
+                (["-nostdlib"], False),
+                (["-nostdlib", "-fstack-protector"], True),
+                (["-nostdlib++"], True),
+            ):
+                command = [*self.compiler, "cc", f"--target={target}", *options, "-c", "nostdlib.c", "-o", "protector.o"]
                 self.run(command)
                 if (b"__stack_chk" in (self.work / "protector.o").read_bytes()) != expected:
-                    raise RuntimeError(f"Stack protector with {option} for {target}: expected {expected}")
+                    raise RuntimeError(f"Stack protector with {options} for {target}: expected {expected}")
             self.run([*self.compiler, "cc", f"--target={target}", "-c", "-nostdlib", "nostdlib.zig", "-o", "zig.o"])
 
-            for cxx_object in objects[1:]:
-                link = [*self.compiler, "c++", f"--target={target}", objects[0], cxx_object, "-o", "nostdlib.wasm"]
-                self.run(link)
+            link = [*self.compiler, "c++", f"--target={target}", "-fno-exceptions", "-o", "nostdlib.wasm"]
+            if target in wasi_targets:
+                for cxx_object in objects[1:]:
+                    self.run([*link, objects[0], cxx_object])
+                    self.run_wasm(wasmtime, target, "nostdlib.wasm", "nostdlib=42")
+                # -nostdinc hides the headers, but libc is still linked.
+                self.run([*link, "-nostdinc", *objects[:2], "builtin-headers.c"])
                 self.run_wasm(wasmtime, target, "nostdlib.wasm", "nostdlib=42")
-            self.expect(
-                self.run_failing([*link, "-nostdlib", "-Wl,--no-entry,--export=parse"]), "undefined symbol: atoi"
-            )
-            self.expect(self.run_failing([*link, "-nostdlib++"]), "undefined symbol: operator new")
+            # Compiling and linking with one command gives the same errors.
+            keep_parse = "-Wl,--no-entry,--export=parse" if target in wasi_targets else "-Wl,-e,parse"
+            for inputs in (objects[:2], ["nostdlib.c", "nostdlib.cpp"]):
+                self.expect(self.run_failing([*link, *inputs, "-nostdlib", keep_parse]), "undefined symbol: atoi")
+                self.expect(self.run_failing([*link, *inputs, "-nostdlib++"]), "undefined symbol: operator new")
 
     def wasi_sdk_cmake(self, layout: Path) -> None:
         """CMake stops at a check that has to run a program, unless the toolchain file has its exit code."""
@@ -1132,7 +1175,7 @@ def main(argv: list[str] | None = None) -> None:
         if args.flavor == "wazig":
             smoke.mixed_languages(wasmtime)
             smoke.cc_wasi_target_names()
-            smoke.cc_wasi_nostdlib(wasmtime)
+            smoke.cc_headers(wasmtime)
             smoke.linker_library_state(wasmtime)
             smoke.wasi_sdk_layout(wasmtime)
             smoke.wasip3_tls(wasmtime)

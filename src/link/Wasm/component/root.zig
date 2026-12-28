@@ -23,6 +23,7 @@ pub const Module = @import("Module.zig").Module;
 pub const binary = struct {
     pub const instr = @import("binary/instr.zig");
     pub const reader = @import("binary/reader.zig");
+    pub const shorten = @import("binary/shorten.zig");
     pub const writer = @import("binary/writer.zig");
 };
 
@@ -712,6 +713,7 @@ test {
     _ = Module;
     _ = binary.instr;
     _ = binary.reader;
+    _ = binary.shorten;
     _ = binary.writer;
     _ = types;
     _ = writer;

@@ -308,7 +308,10 @@ pub fn create(arena: Allocator, options: CreateOptions) !*Module {
         // TODO file issue about this
         if (!options.global.link_libc) {
             if (options.inherited.stack_protector) |x| {
-                if (x > 0) return error.StackProtectorUnavailableWithoutLibC;
+                // An object from C files can be linked with a libc later.
+                if (x > 0 and (options.global.have_zcu or options.global.output_mode != .Obj))
+                    return error.StackProtectorUnavailableWithoutLibC;
+                break :sp x;
             }
             break :sp 0;
         }

@@ -212,6 +212,8 @@ asm_globals: std.array_hash_map.Auto(String, GlobalType4) = .empty,
 nav_exports: std.array_hash_map.Auto(NavExport, Zcu.Export.Index) = .empty,
 uav_exports: std.array_hash_map.Auto(UavExport, Zcu.Export.Index) = .empty,
 imports: std.array_hash_map.Auto(InternPool.Nav.Index, String) = .empty,
+/// The subset of `imports` that the Zig code of the current update refers to. Populated by `flush`.
+zcu_externs: std.array_hash_map.Auto(InternPool.Nav.Index, void) = .empty,
 
 dwarf: ?Dwarf = null,
 
@@ -245,10 +247,8 @@ data_imports_len_prelink: u32 = 0,
 ///
 /// During the Zcu phase, entries are not deleted from this table
 /// because doing so would be irreversible when an export is deleted.
-/// However, entries are added during the Zcu phase when extern functions
-/// are passed to `updateNav`.
 ///
-/// `flush` gets a copy of this table, and then Zcu exports are applied to
+/// `flush` gets a copy of this table and adds the externs of the Zcu. Then Zcu exports are applied to
 /// remove elements from the table, and the remainder are either undefined
 /// symbol errors, or import section entries depending on the output mode.
 function_imports: std.array_hash_map.Auto(String, FunctionImportId) = .empty,
@@ -258,10 +258,8 @@ function_imports: std.array_hash_map.Auto(String, FunctionImportId) = .empty,
 ///
 /// During the Zcu phase, entries are not deleted from this table
 /// because doing so would be irreversible when an export is deleted.
-/// However, entries are added during the Zcu phase when extern functions
-/// are passed to `updateNav`.
 ///
-/// `flush` gets a copy of this table, and then Zcu exports are applied to
+/// `flush` gets a copy of this table and adds the externs of the Zcu. Then Zcu exports are applied to
 /// remove elements from the table, and the remainder are either undefined
 /// symbol errors, or symbol table entries depending on the output mode.
 data_imports: std.array_hash_map.Auto(String, DataImportId) = .empty,
@@ -633,6 +631,7 @@ pub const OutputFunctionIndex = enum(u32) {
         const ip = &zcu.intern_pool;
         return switch (ip.indexToKey(ip_index)) {
             .@"extern" => |ext| {
+                if (!wasm.zcu_externs.contains(ext.owner_nav)) return null;
                 const name = wasm.imports.get(ext.owner_nav) orelse return null;
                 return fromSymbolName(wasm, name);
             },
@@ -4129,6 +4128,7 @@ pub fn deinit(wasm: *Wasm) void {
     wasm.nav_exports.deinit(gpa);
     wasm.uav_exports.deinit(gpa);
     wasm.imports.deinit(gpa);
+    wasm.zcu_externs.deinit(gpa);
 
     wasm.flush_buffer.deinit(gpa);
 
@@ -4318,16 +4318,11 @@ pub fn updateNav(wasm: *Wasm, pt: Zcu.PerThread, nav_index: InternPool.Nav.Index
                 break :symbol_name try wasm.internString(qualified_name);
             } else name;
             try wasm.imports.ensureUnusedCapacity(gpa, 1);
-            try wasm.function_imports.ensureUnusedCapacity(gpa, 1);
-            try wasm.data_imports.ensureUnusedCapacity(gpa, 1);
-            const zcu_import = wasm.addZcuImportReserved(ext.owner_nav, symbol_name);
+            _ = wasm.addZcuImportReserved(ext.owner_nav, symbol_name);
             if (ip.isFunctionType(nav.resolved.?.type)) {
-                wasm.function_imports.putAssumeCapacity(symbol_name, .fromZcuImport(zcu_import, wasm));
                 // Ensure there is a corresponding function type table entry.
                 const fn_info = zcu.typeToFunc(.fromInterned(ext.ty)).?;
                 _ = try internFunctionType(wasm, fn_info.cc, fn_info.param_types.get(ip), .fromInterned(fn_info.return_type), fn_info.is_var_args, target);
-            } else {
-                wasm.data_imports.putAssumeCapacity(name, .fromZcuImport(zcu_import, wasm));
             }
             return;
         },
@@ -4379,6 +4374,10 @@ pub fn updateExports(
     const gpa = zcu.gpa;
     const ip = &zcu.intern_pool;
     const is_obj = wasm.base.isRelocatable();
+
+    // `export_indices` has every export of the Zig code, not only those that changed.
+    wasm.nav_exports.clearRetainingCapacity();
+    wasm.uav_exports.clearRetainingCapacity();
 
     for (export_indices) |export_idx| {
         const exp = export_idx.ptr(zcu);
@@ -5065,6 +5064,105 @@ fn markTable(wasm: *Wasm, i: ObjectTableIndex) link.Error!void {
     try wasm.tables.put(wasm.base.comp.gpa, .fromObjectTable(i), {});
 }
 
+/// Finds the externs that the Zig code of this update uses. `imports` never forgets one, and an
+/// extern has no `AnalUnit` that could tell whether something still refers to it. So follow the
+/// references from the code and from the exports.
+fn collectZcuExterns(wasm: *Wasm) Allocator.Error!void {
+    wasm.zcu_externs.clearRetainingCapacity();
+    const gpa = wasm.base.comp.gpa;
+    const zcu = wasm.base.comp.zcu orelse return;
+    const ip = &zcu.intern_pool;
+    if (wasm.base.isRelocatable()) {
+        for (wasm.imports.keys()) |nav_index| try wasm.zcu_externs.put(gpa, nav_index, {});
+        return;
+    }
+
+    var navs: std.array_hash_map.Auto(InternPool.Nav.Index, void) = .empty;
+    defer navs.deinit(gpa);
+    var uavs: std.array_hash_map.Auto(InternPool.Index, void) = .empty;
+    defer uavs.deinit(gpa);
+
+    const references = try zcu.resolveReferences();
+    for (wasm.zcu_funcs.keys(), wasm.zcu_funcs.values()) |func_index, zcu_func| {
+        if (!references.contains(.wrap(.{ .func = func_index }))) continue;
+        const func = zcu_func.function;
+        const insts = wasm.mir_instructions.slice().subslice(func.instructions_off, func.instructions_len);
+        const extra = wasm.mir_extra.items[func.extra_off..][0..func.extra_len];
+        for (insts.items(.tag), insts.items(.data)) |tag, data| switch (tag) {
+            .nav_ref, .tls_nav_ref, .func_ref, .call_nav, .return_call_nav => try navs.put(gpa, data.nav_index, {}),
+            .nav_ref_off => {
+                const field_index = std.meta.fieldIndex(Mir.NavRefOff, "nav_index").?;
+                try navs.put(gpa, @fromBackingInt(@intCast(extra[data.payload + field_index])), {});
+            },
+            .uav_ref => try uavs.put(gpa, data.ip_index, {}),
+            .uav_ref_off => {
+                const field_index = std.meta.fieldIndex(Mir.UavRefOff, "value").?;
+                try uavs.put(gpa, @fromBackingInt(extra[data.payload + field_index]), {});
+            },
+            else => {},
+        };
+    }
+    for (wasm.nav_exports.keys()) |exp| try navs.put(gpa, exp.nav_index, {});
+    for (wasm.uav_exports.keys()) |exp| try uavs.put(gpa, exp.uav_index, {});
+
+    var navs_i: usize = 0;
+    var uavs_i: usize = 0;
+    while (true) {
+        const code = if (navs_i < navs.count()) code: {
+            const nav_index = navs.keys()[navs_i];
+            navs_i += 1;
+            if (ip.getNav(nav_index).getExtern(ip)) |ext| {
+                try wasm.zcu_externs.put(gpa, ext.owner_nav, {});
+                continue;
+            }
+            // Functions and values without runtime bits have no data.
+            const data = wasm.navs_exe.get(nav_index) orelse continue;
+            break :code data.code;
+        } else if (uavs_i < uavs.count()) code: {
+            const uav = uavs.keys()[uavs_i];
+            uavs_i += 1;
+            const data = wasm.uavs_exe.get(uav) orelse continue;
+            break :code data.code;
+        } else break;
+
+        for (fixupsOf(NavFixup, wasm.nav_fixups.items, code)) |fixup|
+            try navs.put(gpa, fixup.nav_index, {});
+        for (fixupsOf(FuncTableFixup, wasm.func_table_fixups.items, code)) |fixup|
+            try navs.put(gpa, fixup.nav_index, {});
+        for (fixupsOf(UavFixup, wasm.uav_fixups.items, code)) |fixup|
+            try uavs.put(gpa, fixup.uavs_exe_index.key(wasm).*, {});
+    }
+}
+
+/// `all` is sorted by offset, because values are lowered to the end of `string_bytes`.
+fn fixupsOf(comptime Fixup: type, all: []const Fixup, code: DataPayload) []const Fixup {
+    const start = code.off.unwrap() orelse return &.{};
+    const S = struct {
+        fn order(offset: u32, fixup: Fixup) std.math.Order {
+            return std.math.order(offset, fixup.offset);
+        }
+    };
+    const first = std.sort.lowerBound(Fixup, all, start, S.order);
+    const len = std.sort.lowerBound(Fixup, all[first..], start + code.len, S.order);
+    return all[first..][0..len];
+}
+
+/// Adds the externs that the Zig code uses to the tables of `flush_buffer`.
+fn addZcuImports(wasm: *Wasm) Allocator.Error!void {
+    const gpa = wasm.base.comp.gpa;
+    const zcu = wasm.base.comp.zcu orelse return;
+    const ip = &zcu.intern_pool;
+    const f = &wasm.flush_buffer;
+    for (wasm.imports.keys(), wasm.imports.values(), 0..) |nav_index, name, i| {
+        if (!wasm.zcu_externs.contains(nav_index)) continue;
+        const zcu_import: ZcuImportIndex = @fromBackingInt(@intCast(i));
+        if (ip.isFunctionType(ip.getNav(nav_index).resolved.?.type)) {
+            try f.function_imports.put(gpa, name, .fromZcuImport(zcu_import, wasm));
+        } else {
+            try f.data_imports.put(gpa, name, .fromZcuImport(zcu_import, wasm));
+        }
+    }
+}
 pub fn flush(
     wasm: *Wasm,
     arena: Allocator,
@@ -5088,6 +5186,12 @@ pub fn flush(
 
     const sub_prog_node = prog_node.start("Wasm Flush", 0);
     defer sub_prog_node.end();
+
+    // The next update finds these errors again if they still exist.
+    const first_msg = diags.msgs.items.len;
+    defer for (diags.msgs.items[first_msg..]) |*msg| {
+        msg.until_next_update = true;
+    };
 
     const zcu_funcs_end_zcu: u32 = @intCast(wasm.zcu_funcs.entries.len);
     defer wasm.zcu_funcs.shrinkRetainingCapacity(zcu_funcs_end_zcu);
@@ -5117,6 +5221,8 @@ pub fn flush(
     try wasm.flush_buffer.global_imports.reinit(gpa, wasm.global_imports.keys(), wasm.global_imports.values());
     try wasm.flush_buffer.tag_imports.reinit(gpa, wasm.tag_imports.keys(), wasm.tag_imports.values());
     try wasm.flush_buffer.data_imports.reinit(gpa, wasm.data_imports.keys(), wasm.data_imports.values());
+    try wasm.collectZcuExterns();
+    try wasm.addZcuImports();
 
     return wasm.flush_buffer.finish(wasm) catch |err| switch (err) {
         error.OutOfMemory, error.AlreadyReported => |e| return e,
@@ -5692,6 +5798,8 @@ pub fn navAddr(wasm: *const Wasm, nav_index: InternPool.Nav.Index) u64 {
     const ip = &zcu.intern_pool;
     switch (ip.indexToKey(ip.getNav(nav_index).resolved.?.value)) {
         .@"extern" => |ext| if (wasm.getExistingString(ext.name.toSlice(ip))) |symbol_name| {
+            // Only data that nothing uses can refer to it.
+            if (!wasm.zcu_externs.contains(ext.owner_nav)) return 0;
             if (wasm.object_data_imports.getPtr(symbol_name)) |import| {
                 if (import.flags.binding == .weak) {
                     if (wasm.flush_buffer.data_exports.get(symbol_name)) |symbol| {

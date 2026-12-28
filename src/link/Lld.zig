@@ -2111,10 +2111,25 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
             .diagnose_wasm_cxx_bitcode = wasm_exception_handling,
         });
 
-        if (target.os.tag == .wasip2 or target.os.tag == .wasip3) {
-            const core_wasm_bytes = Io.Dir.cwd().readFileAlloc(io, full_out_path, gpa, .unlimited) catch |err|
+        // Without debug information, the code can move, and shorter numbers make it about 5%
+        // smaller. `wasm-ld --compress-relocations` does this too, but makes some modules invalid:
+        // it writes addresses from 2 GiB as positive numbers, and the types of blocks as unsigned ones.
+        const shorten_numbers = comp.config.debug_format == .strip;
+        const make_component = target.os.tag == .wasip2 or target.os.tag == .wasip3;
+        if (shorten_numbers or make_component) component: {
+            const linked_bytes = Io.Dir.cwd().readFileAlloc(io, full_out_path, gpa, .unlimited) catch |err|
                 return diags.fail("failed to read core wasm '{s}': {s}", .{ full_out_path, @errorName(err) });
-            defer gpa.free(core_wasm_bytes);
+            defer gpa.free(linked_bytes);
+            const core_wasm_bytes = if (shorten_numbers)
+                linked_bytes[0..wasm_component.binary.shorten.shortenNumbers(linked_bytes)]
+            else
+                linked_bytes;
+
+            if (!make_component) {
+                Io.Dir.cwd().writeFile(io, .{ .sub_path = full_out_path, .data = core_wasm_bytes }) catch |err|
+                    return diags.fail("failed to write '{s}': {t}", .{ full_out_path, err });
+                break :component;
+            }
 
             const custom_adapter_bytes = if (wasm.wasi_adapter_path) |adapter_path|
                 Io.Dir.cwd().readFileAlloc(io, adapter_path, gpa, .unlimited) catch |err|

@@ -1,0 +1,121 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip x86_64-linux-none-incremental-selfhosted-new-nopic
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip aarch64-macos-incremental-selfhosted-old-pie
+
+#write use.o use.o
+#exe {
+-Mroot=main.zig
+use.o
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn get_v() c_int;
+extern fn call_f() c_int;
+
+export var v: c_int = 5;
+export fn f() c_int {
+    return 1;
+}
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ get_v(), call_f() });
+}
+#}
+#update
+#check stdout {
+5 1
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn get_v() c_int;
+extern fn call_f() c_int;
+
+export var v: c_int = 6;
+export fn f() c_int {
+    return 2;
+}
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ get_v(), call_f() });
+}
+#}
+#update {
+change both#}
+#check stdout {
+6 2
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn get_v() c_int;
+extern fn call_f() c_int;
+
+export fn f() c_int {
+    return 2;
+}
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ get_v(), call_f() });
+}
+#}
+#update {
+remove the variable#}
+#check errors {
+error: use.o: undefined data: v
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn get_v() c_int;
+extern fn call_f() c_int;
+
+export var v: c_int = 7;
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ get_v(), call_f() });
+}
+#}
+#update {
+remove the function instead#}
+#check errors {
+error: use.o: undefined function: f
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn get_v() c_int;
+extern fn call_f() c_int;
+
+export var v: c_int = 8;
+export fn f() c_int {
+    return 3;
+}
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ get_v(), call_f() });
+}
+#}
+#update {
+add both again#}
+#check stdout {
+8 3
+#}
