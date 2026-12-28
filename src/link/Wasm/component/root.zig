@@ -128,8 +128,8 @@ pub const LinkComponentOptions = struct {
     /// When `linkComponent` fails with `error.MissingWorldExport`, set to the name of the
     /// function that the world exports and the core module does not. Allocated with `gpa`.
     missing_export: ?*[]const u8 = null,
-    /// When `linkComponent` fails with `error.InvalidWorldExport`, set to an actionable
-    /// explanation. Allocated with `gpa`.
+    /// When `linkComponent` fails with `error.InvalidWorldExport` or `error.UnsupportedImport`, set to
+    /// an actionable explanation. Allocated with `gpa`.
     component_error: ?*[]const u8 = null,
 };
 
@@ -819,6 +819,21 @@ pub fn linkComponent(
             error.EmbedMissingRequiredExport => {
                 const name = try findMissingExport(ar, working_core, core_iface) orelse return err;
                 return missingExport(gpa, opts, name);
+            },
+            error.MissingRequiredExport => {
+                var adapter_core = try adapter.core_imports.extract(gpa, adapter_bytes);
+                defer adapter_core.deinit();
+                for (core_iface.imports) |import| {
+                    if (import.kind != .func or !std.mem.eql(u8, import.module_name, "wasi_snapshot_preview1")) continue;
+                    if (exportsFunc(&adapter_core.interface, import.field_name)) continue;
+                    if (opts.component_error) |out| out.* = try std.fmt.allocPrint(
+                        gpa,
+                        "the program needs '{s}' of WASI Preview 1, but the adapter for WASI 0.2 does not have it",
+                        .{import.field_name},
+                    );
+                    return error.UnsupportedImport;
+                }
+                return err;
             },
             else => return err,
         };

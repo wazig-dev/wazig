@@ -2236,7 +2236,7 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
                     defer gpa.free(missing_export);
                     return diags.fail("the WIT world exports '{s}', but the program does not", .{missing_export});
                 },
-                error.InvalidWorldExport => {
+                error.InvalidWorldExport, error.UnsupportedImport => {
                     defer gpa.free(component_error);
                     return diags.fail("{s}", .{component_error});
                 },

@@ -26,6 +26,9 @@ pub fn build(b: *std.Build) void {
         &.{"-flto=auto"},
         &.{ "-flto", "-fuse-ld=wazig" },
         &.{ "-flto=thin", "-fuse-ld=lld" },
+        // This is not for the libraries that wazig adds.
+        &.{"-Wl,--no-gc-sections"},
+        &.{ "-flto", "-Wl,--no-gc-sections" },
     }) |options| {
         for ([_][]const u8{ "wasm32-wasip1", "wasm32-wasip2" }) |target| {
             const cc = addCc(b, target, level, options);
@@ -38,6 +41,21 @@ pub fn build(b: *std.Build) void {
             run_step.dependOn(&run.step);
         }
     }
+
+    const all_sections = addCc(b, "wasm32-wasip3", level, &.{"-Wl,--no-gc-sections"});
+    const run_all_sections = b.addSystemCommand(&.{
+        "wasmtime", "run", "-Wcomponent-model-async=y,component-model-more-async-builtins=y", "-Sp3=y",
+    });
+    run_all_sections.addFileArg(all_sections.addPrefixedOutputFileArg("-o", "main.wasm"));
+    run_all_sections.expectStdOutEqual("5\n");
+    run_step.dependOn(&run_all_sections.step);
+    for ([_][]const u8{ "-fuse-ld=wazig", "-fuse-ld=lld" }) |linker| {
+        const unsupported = b.addSystemCommand(&.{ b.graph.zig_exe, "cc", "-target", "wasm32-wasip2", linker });
+        unsupported.addFileArg(b.path("set_rights.c"));
+        expectLinkError(link_step, unsupported, "-o", "the program needs 'fd_fdstat_set_rights' of WASI Preview 1");
+    }
+    const undefined_option = addCc(b, "wasm32-wasip2", level, &.{ "-Wl,--no-gc-sections", "-Wl,-u,__wasi_fd_fdstat_set_rights" });
+    expectLinkError(link_step, undefined_option, "-o", "the program needs 'fd_fdstat_set_rights' of WASI Preview 1");
 
     // Which linker was used.
     expectMessage(b, run_step, "wasm32-wasip1", &.{ "-v", "-fuse-ld=lld" }, 0, "wasm-ld ");

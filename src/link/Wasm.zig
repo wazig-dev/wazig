@@ -447,6 +447,8 @@ const PendingInput = struct {
     contents: Contents,
     must_link: bool,
     rank: u32,
+    /// Whether it is one of `runtimeLibraries`.
+    is_runtime: bool,
     /// Whether LLVM wrote it for the Zcu.
     is_llvm: bool,
 
@@ -473,6 +475,7 @@ pub const LazyMember = struct {
     name: []const u8,
     contents: []const u8,
     kind: enum { object, bitcode },
+    is_runtime: bool = false,
     /// `Archive.Member.offset`
     offset: u64,
     /// The global symbols that the member defines.
@@ -4745,6 +4748,7 @@ fn addPendingInput(wasm: *Wasm, kind: @FieldType(PendingInput, "kind"), obj: lin
         .contents = .{ .bytes = contents, .map = map },
         .must_link = obj.must_link,
         .rank = undefined,
+        .is_runtime = undefined,
         .is_llvm = undefined,
     });
     obj.file.close(io);
@@ -4807,6 +4811,7 @@ fn sortPendingInputs(wasm: *Wasm) Allocator.Error!u32 {
             .object => 0,
             .archive, .shared_library => std.math.maxInt(u32),
         };
+        input.is_runtime = input.rank >= first_library_rank and input.rank < order.count();
         input.is_llvm = input.rank == llvm_rank;
     }
     mem.sort(PendingInput, wasm.pending_inputs.items, {}, PendingInput.lessThan);
@@ -4852,6 +4857,7 @@ fn parsePendingInput(wasm: *Wasm, input: PendingInput) !void {
         } else {
             try wasm.input_contents.ensureUnusedCapacity(gpa, 1);
             const object = try wasm.parseObject(input.path, null, contents, true);
+            object.ptr(wasm).is_runtime = input.is_runtime;
             if (object.ptr(wasm).custom_segments.len != 0) {
                 wasm.input_contents.appendAssumeCapacity(input_contents);
                 owns_contents = false;
@@ -4936,6 +4942,7 @@ fn parseArchive(wasm: *Wasm, input: PendingInput) !void {
                     .name = member.name,
                     .contents = contents,
                     .kind = .object,
+                    .is_runtime = input.is_runtime,
                     .offset = member.offset,
                     .symbols = symbols,
                 });
@@ -5385,6 +5392,7 @@ fn linkMember(wasm: *Wasm, index: u32) link.Error!void {
     const object = member.object orelse object: {
         const object = wasm.parseObject(member.archive_path, member.name, member.contents, false) catch |err|
             return wasm.failParseMember(member.archive_path, member.name, err);
+        object.ptr(wasm).is_runtime = member.is_runtime;
         wasm.lazy_members.items[index].object = object;
         break :object object;
     };
@@ -6030,6 +6038,17 @@ fn markExportIfDefined(wasm: *Wasm, name: []const u8) Allocator.Error!void {
     try wasm.markExport(interned);
 }
 
+/// Each of `runtimeLibraries` has only a few objects, for example one with most of the C library. So
+/// `--no-gc-sections` is not for them, or else each program would contain almost everything, and import
+/// functions of the host that not every host has.
+fn isOnlyForRuntime(wasm: *const Wasm, name: String, location: SourceLocation) bool {
+    const object = switch (location.unpack(wasm)) {
+        .object_index => |object| object.ptr(wasm),
+        else => return false,
+    };
+    return object.is_runtime and !wasm.base.comp.force_undefined_symbols.contains(name.slice(wasm));
+}
+
 /// Marks what the output needs, as far as the objects and the options decide it.
 fn markInputs(wasm: *Wasm) link.Error!void {
     const comp = wasm.base.comp;
@@ -6127,7 +6146,7 @@ fn markInputs(wasm: *Wasm) link.Error!void {
     // These loops do both recursive marking of alive symbols well as checking for undefined symbols.
     // At the end, output functions and globals will be populated.
     for (wasm.object_function_imports.keys(), wasm.object_function_imports.values(), 0..) |name, *import, i| {
-        if (import.flags.isIncluded(default_exports, is_obj, gc_sections)) {
+        if (import.flags.isIncluded(default_exports, is_obj, gc_sections or wasm.isOnlyForRuntime(name, import.source_location))) {
             try markFunctionImport(wasm, name, import, @fromBackingInt(@intCast(i)));
         }
     }
@@ -6136,25 +6155,25 @@ fn markInputs(wasm: *Wasm) link.Error!void {
         try markFunction(wasm, exp.function_index, false);
     }
     for (wasm.object_global_imports.keys(), wasm.object_global_imports.values(), 0..) |name, *import, i| {
-        if (import.flags.isIncluded(default_exports, is_obj, gc_sections)) {
+        if (import.flags.isIncluded(default_exports, is_obj, gc_sections or wasm.isOnlyForRuntime(name, import.source_location))) {
             try markGlobalImport(wasm, name, import, @fromBackingInt(@intCast(i)));
         }
     }
 
     for (wasm.object_tag_imports.keys(), wasm.object_tag_imports.values(), 0..) |name, *import, i| {
-        if (import.flags.isIncluded(default_exports, is_obj, gc_sections)) {
+        if (import.flags.isIncluded(default_exports, is_obj, gc_sections or wasm.isOnlyForRuntime(name, import.source_location))) {
             try markTagImport(wasm, name, import, @fromBackingInt(@intCast(i)));
         }
     }
 
     for (wasm.object_table_imports.keys(), wasm.object_table_imports.values(), 0..) |name, *import, i| {
-        if (import.flags.isIncluded(default_exports, is_obj, gc_sections)) {
+        if (import.flags.isIncluded(default_exports, is_obj, gc_sections or wasm.isOnlyForRuntime(name, import.source_location))) {
             try markTableImport(wasm, name, import, @fromBackingInt(@intCast(i)));
         }
     }
 
     for (wasm.object_data_imports.keys(), wasm.object_data_imports.values(), 0..) |name, *import, i| {
-        if (import.flags.isIncluded(default_exports, is_obj, gc_sections)) {
+        if (import.flags.isIncluded(default_exports, is_obj, gc_sections or wasm.isOnlyForRuntime(name, import.source_location))) {
             try markDataImport(wasm, name, import, @fromBackingInt(@intCast(i)));
             if (!is_obj and import.resolution != .unresolved and import.flags.isExported(default_exports)) {
                 const got: GotGlobal = .{ .data_export = name };
@@ -6172,7 +6191,7 @@ fn markInputs(wasm: *Wasm) link.Error!void {
     for (wasm.linked_objects.items) |index| {
         const object = index.ptr(wasm);
         if (object.is_root) try markObject(wasm, index);
-        if (gc_sections) continue;
+        if (gc_sections or object.is_runtime) continue;
         if (is_obj) {
             // The loops above did this for all other symbols.
             for (object.linking.symbol_table.items) |symbol| if (symbol.flags.binding == .local) switch (symbol.pointee) {

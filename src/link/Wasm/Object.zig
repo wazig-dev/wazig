@@ -53,6 +53,8 @@ data_section_index: ?Wasm.ObjectSectionIndex,
 is_included: bool,
 /// Whether the object is linked even if nothing refers to it, unlike a member of a static library.
 is_root: bool,
+/// Whether the object is from one of `Wasm.runtimeLibraries`.
+is_runtime: bool = false,
 /// Whether the object takes part in the current update.
 is_linked: bool = false,
 /// Whether the object comes before the Zcu in link order.
