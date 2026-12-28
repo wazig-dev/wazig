@@ -1967,6 +1967,10 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
             try argv.append(arg);
         }
 
+        for (comp.force_undefined_symbols.keys()) |symbol_name| {
+            try argv.append(try arena.print("--undefined={s}", .{symbol_name}));
+        }
+
         if (!exports_stack_pointer and
             link.File.Wasm.shouldExportStackPointerForConfig(
                 comp.config.output_mode,

@@ -86,8 +86,8 @@ pub fn build(b: *std.Build) void {
         "function:stat",
         "!function:exported_stat",
     });
-    const component_p2 = linkExportNameComponent(b, optimize, .wasip2);
-    const component_p3 = linkExportNameComponent(b, optimize, .wasip3);
+    const component_p2 = linkExportNameComponent(b, optimize, .wasip2, .own);
+    const component_p3 = linkExportNameComponent(b, optimize, .wasip3, .own);
     const run_component_p2 = invokeComponent(b, component_p2, .wasip2);
     const run_component_p3 = invokeComponent(b, component_p3, .wasip3);
     const rdynamic_direct = linkRdynamicExport(b, optimize, .direct);
@@ -96,6 +96,9 @@ pub fn build(b: *std.Build) void {
     const check_rdynamic_direct = checkExports(b, rdynamic_direct, &.{"function:go"});
     const check_rdynamic_object = checkExports(b, rdynamic_object, &.{"function:go"});
     const check_rdynamic_library = checkExports(b, rdynamic_library, &.{"function:go"});
+    // Like `wasm-ld`, `-rdynamic` does not link members that nothing needs.
+    const rdynamic_unneeded = linkRdynamicExport(b, optimize, .unneeded_library);
+    const check_rdynamic_unneeded = checkExports(b, rdynamic_unneeded, &.{"!function:go"});
     const run_rdynamic_direct = invokeI32(b, rdynamic_direct, "go", &.{}, "77\n");
     const run_rdynamic_object = invokeI32(b, rdynamic_object, "go", &.{}, "77\n");
     const run_rdynamic_library = invokeI32(b, rdynamic_library, "go", &.{}, "77\n");
@@ -305,6 +308,7 @@ pub fn build(b: *std.Build) void {
     link_step.dependOn(&check_rdynamic_direct.step);
     link_step.dependOn(&check_rdynamic_object.step);
     link_step.dependOn(&check_rdynamic_library.step);
+    link_step.dependOn(&check_rdynamic_unneeded.step);
     link_step.dependOn(&check_self_hosted_import.step);
     link_step.dependOn(&check_self_hosted_import_relocatable.step);
     link_step.dependOn(&check_self_hosted_import_lld.step);
@@ -326,6 +330,13 @@ pub fn build(b: *std.Build) void {
         run_custom_realloc.expectStdOutEqual("custom cabi_realloc\n");
         run_step.dependOn(&run_custom_realloc.step);
     }
+    // Nothing but the WIT world refers to the function in the library.
+    for ([_]ComponentLinker{ .own_library, .lld_library }) |linker| {
+        const component = linkExportNameComponent(b, optimize, .wasip2, linker);
+        const run_component = invokeComponent(b, component, .wasip2);
+        run_component.expectStdOutEqual("7\n");
+        run_step.dependOn(&run_component.step);
+    }
     object_exports.add(b, optimize, run_step, link_step);
     run_step.dependOn(link_step);
     data_symbols.add(b, optimize, run_step);
@@ -337,10 +348,13 @@ const ComponentLink = struct {
     output: std.Build.LazyPath,
 };
 
+const ComponentLinker = enum { own, own_library, lld_library };
+
 fn linkExportNameComponent(
     b: *std.Build,
     optimize: std.builtin.OptimizeMode,
     os_tag: std.Target.Os.Tag,
+    linker: ComponentLinker,
 ) ComponentLink {
     const command = b.addSystemCommand(&.{
         b.graph.zig_exe,
@@ -348,14 +362,21 @@ fn linkExportNameComponent(
         "-target",
         if (os_tag == .wasip2) "wasm32-wasip2" else "wasm32-wasip3",
         b.fmt("-O{s}", .{@tagName(optimize)}),
-        "-fno-lld",
+        if (linker == .lld_library) "-flld" else "-fno-lld",
         "-lc",
         "-mexec-model=reactor",
     });
     command.addPrefixedFileArg("-fwit-path=", b.path("component_export.wit"));
     command.addArg("-fwit-world=api");
     command.addFileArg(b.path("component_export.zig"));
-    command.addFileArg(b.path("component_export.c"));
+    if (linker == .own) {
+        command.addFileArg(b.path("component_export.c"));
+    } else {
+        const archive = b.addSystemCommand(&.{ b.graph.zig_exe, "ar", "rcs" });
+        const library = archive.addOutputFileArg("libexport.a");
+        archive.addFileArg(compileObject(b, b.path("component_export_library.c"), "component-export-library.o"));
+        command.addFileArg(library);
+    }
     const output = command.addPrefixedOutputFileArg(
         "-femit-bin=",
         if (os_tag == .wasip2) "component-export-p2.wasm" else "component-export-p3.wasm",
@@ -477,7 +498,7 @@ fn linkSelfHostedImport(
         b.fmt("-O{s}", .{@tagName(optimize)}),
         if (use_lld) "-flld" else "-fno-lld",
         "-fno-entry",
-        "-rdynamic",
+        "--export=use_host",
     });
     command.addFileArg(final_input);
     return command.addPrefixedOutputFileArg(
@@ -495,6 +516,7 @@ const RdynamicInput = enum {
     direct,
     object,
     library,
+    unneeded_library,
 };
 
 fn linkRdynamicExport(
@@ -505,7 +527,7 @@ fn linkRdynamicExport(
     const source = b.path("rdynamic_export.zig");
     const input = switch (input_kind) {
         .direct => source,
-        .object, .library => input: {
+        .object, .library, .unneeded_library => input: {
             const command = b.addSystemCommand(&.{
                 b.graph.zig_exe,
                 if (input_kind == .object) "build-obj" else "build-lib",
@@ -533,6 +555,7 @@ fn linkRdynamicExport(
         "-rdynamic",
     });
     if (input_kind == .direct) command.addArg("-fllvm");
+    if (input_kind == .library) command.addArg("--export=go");
     command.addFileArg(input);
     return command.addPrefixedOutputFileArg("-femit-bin=", b.fmt("rdynamic-{s}.wasm", .{@tagName(input_kind)}));
 }

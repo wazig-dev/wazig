@@ -13,7 +13,7 @@
 //! after another object is parsed, so it must not outlive a `flush`.
 
 const Wasm = @This();
-const Archive = @import("Wasm/Archive.zig");
+pub const Archive = @import("Wasm/Archive.zig");
 const Object = @import("Wasm/Object.zig");
 pub const Flush = @import("Wasm/Flush.zig");
 pub const component = @import("Wasm/component/root.zig");
@@ -95,6 +95,26 @@ objects: std.ArrayList(Object) = .empty,
 archive_builder: Archive.Builder = .{},
 /// Inputs that `prelink` has not parsed yet, in the order in which they arrived.
 pending_inputs: std.ArrayList(PendingInput) = .empty,
+/// Everything that can be linked, in link order.
+inputs: std.ArrayList(Input) = .empty,
+/// Members of static libraries, which are linked only if they define a symbol that is needed.
+lazy_members: std.ArrayList(LazyMember) = .empty,
+/// What `lazy_members` points to.
+lazy_member_contents: std.ArrayList([]const u8) = .empty,
+
+/// The objects that this update links, in the order in which `wasm-ld` would do it.
+linked_objects: std.ArrayList(ObjectIndex) = .empty,
+/// The first member that defines a symbol, as an index into `lazy_members`. Has the members that
+/// were not linked when it was their turn.
+lazy_symbols: std.StringHashMapUnmanaged(u32) = .empty,
+/// Whether the symbols of the Zcu are part of the symbol table yet.
+is_zcu_linked: bool = false,
+/// Symbols that the Zcu exports.
+zcu_defined: std.array_hash_map.Auto(String, void) = .empty,
+/// Symbols that the code of the Zcu needs.
+zcu_undefined: std.array_hash_map.Auto(String, void) = .empty,
+/// Functions that a component exports if something defines them.
+optional_exports: std.ArrayList(String) = .empty,
 
 func_types: std.array_hash_map.Auto(FunctionType, void) = .empty,
 /// Provides a mapping of both imports and provided functions to symbol name.
@@ -126,8 +146,6 @@ object_table_imports: std.array_hash_map.Auto(String, TableImport) = .empty,
 /// All parsed table sections for all objects.
 object_tables: std.ArrayList(Table) = .empty,
 
-/// All memory imports for all objects.
-object_memory_imports: std.array_hash_map.Auto(String, MemoryImport) = .empty,
 /// All parsed memory sections for all objects.
 object_memories: std.ArrayList(ObjectMemory) = .empty,
 
@@ -364,6 +382,27 @@ const PendingInput = struct {
     fn lessThan(_: void, a: PendingInput, b: PendingInput) bool {
         return a.rank < b.rank;
     }
+};
+
+const Input = union(enum) {
+    object: ObjectIndex,
+    /// The members of a static library that `lazy_members` has at these indexes.
+    lazy_members: struct { start: u32, end: u32 },
+    /// The code of the Zcu, unless LLVM makes an object of it.
+    zcu,
+};
+
+const LazyMember = struct {
+    archive_path: Path,
+    name: []const u8,
+    contents: []const u8,
+    kind: enum { object, bitcode },
+    /// `Archive.Member.offset`
+    offset: u64,
+    /// The global symbols that the member defines.
+    symbols: std.ArrayList([]const u8) = .empty,
+    /// Set when the member is parsed. That happens once, even if later updates link it again.
+    object: ?ObjectIndex = null,
 };
 
 /// Index into `objects`.
@@ -934,9 +973,7 @@ pub const SymbolFlags = packed struct(u32) {
     padding1: u12 = 0,
     /// Zig-specific. Dead things are allowed to be garbage collected.
     alive: bool = false,
-    /// Zig-specific. This symbol comes from an object that must be included in
-    /// the final link.
-    must_link: bool = false,
+    padding2: u1 = 0,
     /// Zig-specific.
     global_type: GlobalType4 = .zero,
     /// Zig-specific.
@@ -962,21 +999,21 @@ pub const SymbolFlags = packed struct(u32) {
         local = 2,
     };
 
-    pub fn initZigSpecific(flags: *SymbolFlags, must_link: bool, no_strip: bool) void {
+    pub fn initZigSpecific(flags: *SymbolFlags, no_strip: bool) void {
         flags.no_strip = no_strip;
         flags.alive = false;
-        flags.must_link = must_link;
+        flags.padding2 = 0;
         flags.global_type = .zero;
         flags.limits_has_max = false;
         flags.limits_is_shared = false;
         flags.ref_type = .funcref;
     }
 
-    pub fn isIncluded(flags: SymbolFlags, is_dynamic: bool, is_obj: bool) bool {
+    pub fn isIncluded(flags: SymbolFlags, is_dynamic: bool, is_obj: bool, gc_sections: bool) bool {
         return flags.exported or
             (!flags.undefined and is_dynamic and !flags.visibility_hidden) or
             (is_obj and flags.binding != .local) or
-            (flags.no_strip and flags.must_link);
+            ((flags.no_strip or !gc_sections) and !flags.undefined);
     }
 
     pub fn isExported(flags: SymbolFlags, is_dynamic: bool) bool {
@@ -1001,7 +1038,7 @@ pub const SymbolFlags = packed struct(u32) {
     /// Masks off the Zig-specific stuff.
     pub fn toAbiInteger(flags: SymbolFlags) u32 {
         var copy = flags;
-        copy.initZigSpecific(false, flags.no_strip);
+        copy.initZigSpecific(flags.no_strip);
         return @backingInt(copy);
     }
 };
@@ -4015,8 +4052,7 @@ pub fn createEmpty(
             // Garbage collection is so crucial to WebAssembly that we design
             // the linker around the assumption that it will be on in the vast
             // majority of cases, and therefore express "no garbage collection"
-            // in terms of setting the no_strip and must_link flags on all
-            // symbols.
+            // in terms of keeping all symbols.
             .gc_sections = options.gc_sections orelse !is_relocatable,
             .print_gc_sections = options.print_gc_sections,
             .stack_size = options.stack_size orelse switch (target.os.tag) {
@@ -4134,14 +4170,16 @@ pub fn runtimeLibraries(comp: *const Compilation) [7]?Path {
 }
 
 /// Inputs arrive as soon as they are compiled. Puts them into the order in which LLD gets them, so
-/// that the output does not depend on timing.
-fn sortPendingInputs(wasm: *Wasm) Allocator.Error!void {
+/// that the output does not depend on timing. Returns the rank of the first library that wazig adds.
+fn sortPendingInputs(wasm: *Wasm) Allocator.Error!u32 {
     const comp = wasm.base.comp;
     var arena_allocator: std.heap.ArenaAllocator = .init(comp.gpa);
     defer arena_allocator.deinit();
     const arena = arena_allocator.allocator();
 
+    // The index is the rank. The first entry stands for an unknown object.
     var order: std.array_hash_map.Custom(Path, void, Path.TableAdapter, true) = .empty;
+    try order.put(arena, .initCwd(""), {});
     if (comp.crt_files.get(wasi_libc.execModelCrtFileFullName(comp.config.wasi_exec_model))) |crt_file| {
         try order.put(arena, crt_file.full_object_path, {});
     }
@@ -4153,25 +4191,30 @@ fn sortPendingInputs(wasm: *Wasm) Allocator.Error!void {
     if (comp.zcu) |zcu| if (zcu.llvm_object) |llvm_object| {
         try order.put(arena, try comp.resolveEmitPathFlush(arena, .temp, llvm_object.out_bin_basename), {});
     };
+    const first_library_rank: u32 = @intCast(order.count());
     for (runtimeLibraries(comp)) |library| {
         if (library) |path| try order.put(arena, path, {});
     }
 
     for (wasm.pending_inputs.items) |*input| {
-        input.rank = if (order.getIndex(input.path)) |i| @intCast(i + 1) else switch (input.kind) {
+        input.rank = if (order.getIndex(input.path)) |i| @intCast(i) else switch (input.kind) {
             // Startup code of a libc that wazig does not build.
             .object => 0,
             .archive => std.math.maxInt(u32),
         };
     }
     mem.sort(PendingInput, wasm.pending_inputs.items, {}, PendingInput.lessThan);
+    return first_library_rank;
 }
 
+/// Takes ownership of `input.contents`.
 fn parsePendingInput(wasm: *Wasm, input: PendingInput) !void {
     log.debug("parse {t} {f}", .{ input.kind, input.path });
     const comp = wasm.base.comp;
     const gpa = comp.gpa;
-    const gc_sections = wasm.base.gc_sections;
+
+    var owns_contents = true;
+    defer if (owns_contents) gpa.free(input.contents);
 
     if (comp.verbose_link) {
         comp.mutex.lockUncancelable(comp.io); // protect comp.arena
@@ -4184,34 +4227,280 @@ fn parsePendingInput(wasm: *Wasm, input: PendingInput) !void {
             if (link.isLlvmBitcode(input.contents)) return Object.failBitcode(wasm, input.path, null);
             try wasm.archive_builder.append(gpa, std.fs.path.basename(input.path.sub_path), input.contents);
         } else {
-            try wasm.objects.ensureUnusedCapacity(gpa, 1);
-            wasm.objects.appendAssumeCapacity(
-                try Object.parse(wasm, input.contents, input.path, null, input.must_link, gc_sections),
-            );
+            const object = try wasm.parseObject(input.path, null, input.contents, true);
+            try wasm.inputs.append(gpa, .{ .object = object });
         },
         .archive => {
-            var archive = try Archive.parse(gpa, input.contents);
-            defer archive.deinit(gpa);
-
-            // In this case we must force link all embedded object files within the archive
-            // We loop over all symbols, and then group them by offset as the offset
-            // notates where the object file starts.
-            var offsets: std.array_hash_map.Auto(u32, void) = .empty;
-            defer offsets.deinit(gpa);
-            for (archive.toc.values()) |symbol_offsets| {
-                for (symbol_offsets.items) |sym_offset| {
-                    try offsets.put(gpa, sym_offset, {});
-                }
-            }
-
-            try wasm.objects.ensureUnusedCapacity(gpa, offsets.count());
-            for (offsets.keys()) |file_offset| {
-                wasm.objects.appendAssumeCapacity(
-                    try archive.parseObject(wasm, input.contents, file_offset, input.path, input.must_link, gc_sections),
-                );
-            }
+            try wasm.lazy_member_contents.append(gpa, input.contents);
+            owns_contents = false;
+            try wasm.parseArchive(input);
         },
     }
+}
+
+fn parseObject(
+    wasm: *Wasm,
+    path: Path,
+    archive_member_name: ?[]const u8,
+    contents: []const u8,
+    is_root: bool,
+) !ObjectIndex {
+    const gpa = wasm.base.comp.gpa;
+    var object = try Object.parse(wasm, contents, path, archive_member_name, is_root);
+    errdefer object.linking.deinit(gpa);
+    try wasm.objects.append(gpa, object);
+    return @fromBackingInt(@intCast(wasm.objects.items.len - 1));
+}
+
+/// Finds the members of a static library, and which symbols they define.
+fn parseArchive(wasm: *Wasm, input: PendingInput) !void {
+    const comp = wasm.base.comp;
+    const gpa = comp.gpa;
+
+    const start: u32 = @intCast(wasm.lazy_members.items.len);
+    var has_bitcode = false;
+
+    var it: Archive.Iterator = try .init(input.contents);
+    while (try it.next()) |member| {
+        const contents = if (it.is_thin) contents: {
+            const contents = wasm.readThinMember(input.path, member.name) catch |err| switch (err) {
+                error.OutOfMemory => |e| return e,
+                else => |e| return comp.link_diags.failParse(
+                    input.path,
+                    "failed to read '{s}', a member of a thin archive: {t}",
+                    .{ member.name, e },
+                ),
+            };
+            errdefer gpa.free(contents);
+            try wasm.lazy_member_contents.append(gpa, contents);
+            break :contents contents;
+        } else member.contents;
+
+        switch (Archive.Kind.of(contents)) {
+            .other => log.warn("{f}: member '{s}' is neither a WebAssembly object nor LLVM bitcode", .{
+                input.path, member.name,
+            }),
+            .object => if (input.must_link) {
+                const object = wasm.parseObject(input.path, member.name, contents, true) catch |err|
+                    return wasm.failParseMember(input.path, member.name, err);
+                try wasm.inputs.append(gpa, .{ .object = object });
+            } else {
+                var symbols: std.ArrayList([]const u8) = .empty;
+                errdefer symbols.deinit(gpa);
+                Archive.definedSymbols(gpa, contents, &symbols) catch |err| switch (err) {
+                    // A module that is linked already. `wasm-ld` ignores it, too.
+                    error.MissingLinkingSection => continue,
+                    else => |e| return wasm.failParseMember(input.path, member.name, e),
+                };
+                try wasm.lazy_members.append(gpa, .{
+                    .archive_path = input.path,
+                    .name = member.name,
+                    .contents = contents,
+                    .kind = .object,
+                    .offset = member.offset,
+                    .symbols = symbols,
+                });
+            },
+            .bitcode => {
+                if (input.must_link) return Object.failBitcode(wasm, input.path, member.name);
+                if (it.symbol_table.bytes.len == 0) return comp.link_diags.failParse(
+                    input.path,
+                    "'{s}' is LLVM bitcode, but the archive has no symbol table: run ranlib",
+                    .{member.name},
+                );
+                has_bitcode = true;
+                try wasm.lazy_members.append(gpa, .{
+                    .archive_path = input.path,
+                    .name = member.name,
+                    .contents = contents,
+                    .kind = .bitcode,
+                    .offset = member.offset,
+                });
+            },
+        }
+    }
+    if (has_bitcode) {
+        // Only LLVM can read the symbols of bitcode, but `ar` did that.
+        const S = struct {
+            fn order(offset: u64, member: LazyMember) std.math.Order {
+                return std.math.order(offset, member.offset);
+            }
+        };
+        const entries = try it.symbol_table.read(gpa);
+        defer gpa.free(entries);
+        const members = wasm.lazy_members.items[start..];
+        for (entries) |entry| {
+            const index = std.sort.binarySearch(LazyMember, members, entry.offset, S.order) orelse continue;
+            if (members[index].kind == .bitcode) try members[index].symbols.append(gpa, entry.name);
+        }
+    }
+
+    const end: u32 = @intCast(wasm.lazy_members.items.len);
+    if (start != end) try wasm.inputs.append(gpa, .{ .lazy_members = .{ .start = start, .end = end } });
+}
+
+fn readThinMember(wasm: *Wasm, archive_path: Path, name: []const u8) ![]const u8 {
+    const comp = wasm.base.comp;
+    var arena_allocator: std.heap.ArenaAllocator = .init(comp.gpa);
+    defer arena_allocator.deinit();
+    const path = try Archive.thinMemberPath(arena_allocator.allocator(), archive_path, name);
+    return path.root_dir.handle.readFileAlloc(comp.io, path.sub_path, comp.gpa, .unlimited);
+}
+
+fn failParseMember(wasm: *Wasm, archive_path: Path, name: []const u8, err: anyerror) error{ OutOfMemory, AlreadyReported } {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.AlreadyReported => error.AlreadyReported,
+        else => wasm.base.comp.link_diags.failParse(archive_path, "failed to parse archive member '{s}': {t}", .{ name, err }),
+    };
+}
+
+/// Builds the symbol table with the rules and in the order of `wasm-ld`: an input adds its symbols
+/// when it is its turn, and a member of a static library is linked as soon as something needs one of
+/// its symbols, but not for a weak reference. If nothing needs it yet, later inputs still can.
+fn resolveSymbols(wasm: *Wasm) link.Error!void {
+    const comp = wasm.base.comp;
+    for (wasm.inputs.items) |input| switch (input) {
+        .object => |object| try wasm.linkObject(object),
+        .lazy_members => |range| for (range.start..range.end) |i| try wasm.addLazyMember(@intCast(i)),
+        .zcu => try wasm.linkZcu(),
+    };
+
+    // These link a member also if there are only weak references.
+    for (comp.force_undefined_symbols.keys()) |name| try wasm.linkMemberUnlessDefined(name);
+    for (wasm.export_symbol_names) |name| try wasm.linkMemberUnlessDefined(name);
+    if (wasm.base.isRelocatable()) return;
+    for (wasm.optional_exports.items) |name| try wasm.linkMemberUnlessDefined(name.slice(wasm));
+    if (wasm.entry_name.unwrap()) |name| {
+        try wasm.linkMemberUnlessDefined(name.slice(wasm));
+        if (wasm.symbolState(name) != .defined and wasm.isComponentEntry(name)) {
+            try wasm.linkMemberUnlessDefined("_start");
+        }
+    }
+}
+
+/// For a component, `_start` can take the place of the entry.
+fn isComponentEntry(wasm: *const Wasm, name: String) bool {
+    return name == wasm.preloaded_strings.@"wasi:cli/run@0.2.6#run" or
+        name == wasm.preloaded_strings.@"wasi:cli/run@0.3.0#run";
+}
+
+fn linkObject(wasm: *Wasm, object: ObjectIndex) link.Error!void {
+    object.ptr(wasm).is_linked = true;
+    try Object.resolve(object, wasm);
+    // Members that the object needs come before it.
+    try wasm.linked_objects.append(wasm.base.comp.gpa, object);
+}
+
+fn linkZcu(wasm: *Wasm) link.Error!void {
+    const gpa = wasm.base.comp.gpa;
+    for (wasm.nav_exports.keys()) |exp| try wasm.zcu_defined.put(gpa, exp.name, {});
+    for (wasm.uav_exports.keys()) |exp| try wasm.zcu_defined.put(gpa, exp.name, {});
+    wasm.is_zcu_linked = true;
+    for (wasm.zcu_undefined.keys()) |name| try wasm.linkMemberIfNeeded(name);
+}
+
+const SymbolState = enum { absent, weak_undefined, undefined, defined };
+
+fn symbolState(wasm: *const Wasm, name: String) SymbolState {
+    if (wasm.is_zcu_linked and wasm.zcu_defined.contains(name)) return .defined;
+    var state: SymbolState = if (wasm.is_zcu_linked and wasm.zcu_undefined.contains(name)) .undefined else .absent;
+    if (wasm.object_function_imports.getPtr(name)) |import| {
+        if (import.resolution != .unresolved) return .defined;
+        if (state == .absent) state = if (import.flags.binding == .weak) .weak_undefined else .undefined;
+    }
+    if (wasm.object_data_imports.getPtr(name)) |import| {
+        if (import.resolution != .unresolved) return .defined;
+        if (state != .undefined) state = if (import.flags.binding == .weak) .weak_undefined else .undefined;
+    }
+    // For these, a weak reference is like any other.
+    inline for (.{ &wasm.object_global_imports, &wasm.object_tag_imports, &wasm.object_table_imports }) |imports| {
+        if (imports.getPtr(name)) |import| {
+            if (import.resolution != .unresolved) return .defined;
+            state = .undefined;
+        }
+    }
+    return state;
+}
+
+fn addLazyMember(wasm: *Wasm, index: u32) link.Error!void {
+    const gpa = wasm.base.comp.gpa;
+    for (wasm.lazy_members.items[index].symbols.items) |name| {
+        const state = if (wasm.getExistingString(name)) |string| wasm.symbolState(string) else .absent;
+        switch (state) {
+            .undefined => return wasm.linkMember(index),
+            .defined => {},
+            .absent, .weak_undefined => {
+                const gop = try wasm.lazy_symbols.getOrPut(gpa, name);
+                if (!gop.found_existing) gop.value_ptr.* = index;
+            },
+        }
+    }
+}
+
+/// Links the member that defines the symbol, if there is one and nothing else defines it.
+pub fn linkMemberIfNeeded(wasm: *Wasm, name: String) link.Error!void {
+    if (wasm.symbolState(name) != .undefined) return;
+    try wasm.linkMember(wasm.lazy_symbols.get(name.slice(wasm)) orelse return);
+}
+
+/// Like `linkMemberIfNeeded`, but even if there is no reference or only a weak one.
+fn linkMemberUnlessDefined(wasm: *Wasm, name: []const u8) link.Error!void {
+    const index = wasm.lazy_symbols.get(name) orelse return;
+    if (wasm.getExistingString(name)) |string| {
+        if (wasm.symbolState(string) == .defined) return;
+    }
+    try wasm.linkMember(index);
+}
+
+fn linkMember(wasm: *Wasm, index: u32) link.Error!void {
+    const member = wasm.lazy_members.items[index];
+    if (member.kind == .bitcode) return Object.failBitcode(wasm, member.archive_path, member.name);
+    const object = member.object orelse object: {
+        const object = wasm.parseObject(member.archive_path, member.name, member.contents, false) catch |err|
+            return wasm.failParseMember(member.archive_path, member.name, err);
+        wasm.lazy_members.items[index].object = object;
+        break :object object;
+    };
+    if (object.ptr(wasm).is_linked) return;
+    log.debug("link {f}({s})", .{ member.archive_path, member.name });
+    try wasm.linkObject(object);
+}
+
+pub fn componentExecModel(wasm: *const Wasm) std.builtin.WasiExecModel {
+    const config = &wasm.base.comp.config;
+    return if (config.output_mode == .Lib) .reactor else config.wasi_exec_model;
+}
+
+/// Finds the functions that are exported if something defines them: those that every component can
+/// have, and those that the WIT world exports.
+fn findOptionalExports(wasm: *Wasm) link.Error!void {
+    const comp = wasm.base.comp;
+    const gpa = comp.gpa;
+    const os_tag = comp.root_mod.resolved_target.result.os.tag;
+    if (wasm.base.isRelocatable() or (os_tag != .wasip2 and os_tag != .wasip3)) return;
+
+    const exec_model = wasm.componentExecModel();
+    try wasm.optional_exports.append(gpa, try wasm.internString("cabi_realloc"));
+    if (exec_model == .reactor) try wasm.optional_exports.append(gpa, wasm.preloaded_strings._initialize);
+    if (wasm.wit_path == null and wasm.wit_world == null and wasm.component_types.len == 0) return;
+
+    var arena_allocator: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_allocator.deinit();
+    const arena = arena_allocator.allocator();
+    const sources = try Flush.readWitSources(wasm, arena);
+    const names = component.worldExportSymbols(arena, .{
+        .exec_model = exec_model,
+        .wasi_version = if (os_tag == .wasip3) .p3 else .p2,
+        .wit_source = sources.wit_source,
+        .wit_world = wasm.wit_world,
+        .component_types = sources.component_types,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        else => |e| return comp.link_diags.fail("failed to read the WIT world: {t}", .{e}),
+    };
+    try wasm.optional_exports.ensureUnusedCapacity(gpa, names.len);
+    for (names) |name| wasm.optional_exports.appendAssumeCapacity(try wasm.internString(name));
 }
 
 pub fn deinit(wasm: *Wasm) void {
@@ -4246,7 +4535,6 @@ pub fn deinit(wasm: *Wasm) void {
     wasm.object_tags.deinit(gpa);
     wasm.object_table_imports.deinit(gpa);
     wasm.object_tables.deinit(gpa);
-    wasm.object_memory_imports.deinit(gpa);
     wasm.object_memories.deinit(gpa);
     wasm.object_relocations.deinit(gpa);
     wasm.object_data_imports.deinit(gpa);
@@ -4262,6 +4550,16 @@ pub fn deinit(wasm: *Wasm) void {
     wasm.archive_builder.deinit(gpa);
     for (wasm.pending_inputs.items) |input| gpa.free(input.contents);
     wasm.pending_inputs.deinit(gpa);
+    wasm.inputs.deinit(gpa);
+    for (wasm.lazy_members.items) |*member| member.symbols.deinit(gpa);
+    wasm.lazy_members.deinit(gpa);
+    for (wasm.lazy_member_contents.items) |contents| gpa.free(contents);
+    wasm.lazy_member_contents.deinit(gpa);
+    wasm.linked_objects.deinit(gpa);
+    wasm.lazy_symbols.deinit(gpa);
+    wasm.zcu_defined.deinit(gpa);
+    wasm.zcu_undefined.deinit(gpa);
+    wasm.optional_exports.deinit(gpa);
 
     wasm.func_types.deinit(gpa);
     wasm.function_exports.deinit(gpa);
@@ -4532,10 +4830,17 @@ pub fn prelink(wasm: *Wasm, prog_node: std.Progress.Node) link.Error!void {
     defer sub_prog_node.end();
 
     const comp = wasm.base.comp;
-    try wasm.sortPendingInputs();
+    const first_library_rank = try wasm.sortPendingInputs();
+    var needs_zcu = comp.zcu != null and comp.zcu.?.llvm_object == null;
     var failed = false;
-    for (wasm.pending_inputs.items) |*input| {
-        wasm.parsePendingInput(input.*) catch |err| switch (err) {
+    for (wasm.pending_inputs.items) |*pending_input| {
+        const input = pending_input.*;
+        pending_input.contents = &.{};
+        if (needs_zcu and input.rank >= first_library_rank) {
+            try wasm.inputs.append(comp.gpa, .zcu);
+            needs_zcu = false;
+        }
+        wasm.parsePendingInput(input) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             error.AlreadyReported => failed = true,
             else => |e| {
@@ -4543,10 +4848,9 @@ pub fn prelink(wasm: *Wasm, prog_node: std.Progress.Node) link.Error!void {
                 failed = true;
             },
         };
-        comp.gpa.free(input.contents);
-        input.contents = &.{};
         sub_prog_node.completeOne();
     }
+    if (needs_zcu) try wasm.inputs.append(comp.gpa, .zcu);
     wasm.pending_inputs.clearAndFree(comp.gpa);
     if (failed) return error.AlreadyReported;
 }
@@ -4580,8 +4884,17 @@ fn resetSymbols(wasm: *Wasm) void {
         "data_imports",
         "object_indirect_function_import_set",
         "object_indirect_function_set",
+        "linked_objects",
+        "lazy_symbols",
+        "zcu_defined",
+        "zcu_undefined",
+        "optional_exports",
     }) |field_name| @field(wasm, field_name).clearRetainingCapacity();
-    for (wasm.objects.items) |*object| object.is_included = false;
+    wasm.is_zcu_linked = false;
+    for (wasm.objects.items) |*object| {
+        object.is_linked = false;
+        object.is_included = false;
+    }
     for (wasm.object_data_segments.items) |*segment| segment.flags.alive = false;
     wasm.memories = .empty;
     wasm.entry_resolution = .unresolved;
@@ -4594,6 +4907,7 @@ fn markInputs(wasm: *Wasm) link.Error!void {
     const gpa = comp.gpa;
     const rdynamic = comp.config.rdynamic;
     const is_obj = wasm.base.isRelocatable();
+    const gc_sections = wasm.base.gc_sections;
 
     for (wasm.export_symbol_names) |exp_name| {
         const exp_name_interned = try wasm.internString(exp_name);
@@ -4628,9 +4942,7 @@ fn markInputs(wasm: *Wasm) link.Error!void {
                 import.flags.exported = true;
                 wasm.entry_resolution = import.resolution;
             }
-        } else if (entry_name == wasm.preloaded_strings.@"wasi:cli/run@0.2.6#run" or
-            entry_name == wasm.preloaded_strings.@"wasi:cli/run@0.3.0#run")
-        {
+        } else if (wasm.isComponentEntry(entry_name)) {
             if (wasm.object_function_imports.getPtr(wasm.preloaded_strings._start)) |import| {
                 if (import.resolution != .unresolved) {
                     import.flags.exported = true;
@@ -4640,14 +4952,13 @@ fn markInputs(wasm: *Wasm) link.Error!void {
         }
     }
 
-    const target = &comp.root_mod.resolved_target.result;
-    if (!is_obj and (target.os.tag == .wasip2 or target.os.tag == .wasip3)) {
-        const cabi_realloc_name = try wasm.internString("cabi_realloc");
-        if (wasm.object_function_imports.getPtr(cabi_realloc_name)) |import| {
-            if (import.resolution != .unresolved) {
-                import.flags.exported = true;
-            }
-        }
+    for (wasm.optional_exports.items) |name| {
+        const import = wasm.object_function_imports.getPtr(name) orelse continue;
+        if (import.resolution == .unresolved) continue;
+        // A function that has the name as its `export_name` wins.
+        for (wasm.object_function_exports.items) |exp| {
+            if (exp.name == name and exp.isSelected(wasm)) break;
+        } else import.flags.exported = true;
     }
 
     if (comp.zcu != null) {
@@ -4681,7 +4992,7 @@ fn markInputs(wasm: *Wasm) link.Error!void {
     // These loops do both recursive marking of alive symbols well as checking for undefined symbols.
     // At the end, output functions and globals will be populated.
     for (wasm.object_function_imports.keys(), wasm.object_function_imports.values(), 0..) |name, *import, i| {
-        if (import.flags.isIncluded(rdynamic, is_obj)) {
+        if (import.flags.isIncluded(rdynamic, is_obj, gc_sections)) {
             try markFunctionImport(wasm, name, import, @fromBackingInt(@intCast(i)));
         }
     }
@@ -4690,32 +5001,41 @@ fn markInputs(wasm: *Wasm) link.Error!void {
         try markFunction(wasm, exp.function_index, false);
     }
     for (wasm.object_global_imports.keys(), wasm.object_global_imports.values(), 0..) |name, *import, i| {
-        if (import.flags.isIncluded(rdynamic, is_obj)) {
+        if (import.flags.isIncluded(rdynamic, is_obj, gc_sections)) {
             try markGlobalImport(wasm, name, import, @fromBackingInt(@intCast(i)));
         }
     }
 
     for (wasm.object_tag_imports.keys(), wasm.object_tag_imports.values(), 0..) |name, *import, i| {
-        if (import.flags.isIncluded(rdynamic, is_obj)) {
+        if (import.flags.isIncluded(rdynamic, is_obj, gc_sections)) {
             try markTagImport(wasm, name, import, @fromBackingInt(@intCast(i)));
         }
     }
 
     for (wasm.object_table_imports.keys(), wasm.object_table_imports.values(), 0..) |name, *import, i| {
-        if (import.flags.isIncluded(rdynamic, is_obj)) {
+        if (import.flags.isIncluded(rdynamic, is_obj, gc_sections)) {
             try markTableImport(wasm, name, import, @fromBackingInt(@intCast(i)));
         }
     }
 
     for (wasm.object_data_imports.keys(), wasm.object_data_imports.values(), 0..) |name, *import, i| {
-        if (import.flags.isIncluded(rdynamic, is_obj)) {
+        if (import.flags.isIncluded(rdynamic, is_obj, gc_sections)) {
             try markDataImport(wasm, name, import, @fromBackingInt(@intCast(i)));
         }
     }
 
-    // Constructors run even if nothing refers to their object.
-    for (wasm.objects.items, 0..) |*object, i| {
-        if (object.is_root) try markObject(wasm, @fromBackingInt(@intCast(i)));
+    // Constructors run even if nothing refers to their object, unless it is a member of a static
+    // library.
+    for (wasm.linked_objects.items) |index| {
+        const object = index.ptr(wasm);
+        if (object.is_root) try markObject(wasm, index);
+        if (gc_sections or is_obj) continue;
+        for (object.functions.off..object.functions.off + object.functions.len) |i| {
+            try markFunction(wasm, @fromBackingInt(@intCast(i)), false);
+        }
+        for (object.data_segments.off..object.data_segments.off + object.data_segments.len) |i| {
+            try markDataSegment(wasm, @fromBackingInt(@intCast(i)));
+        }
     }
 
     if (!is_obj) {
@@ -4740,14 +5060,6 @@ fn markInputs(wasm: *Wasm) link.Error!void {
             try markDataImport(wasm, name, import, import_index);
             try markGotGlobal(wasm, wasm.exportedDataGlobal(name).?);
         }
-    }
-
-    // This is a wild ass guess at how to merge memories, haven't checked yet
-    // what the proper way to do this is.
-    for (wasm.object_memory_imports.values()) |*memory_import| {
-        wasm.memories.limits.min = @min(wasm.memories.limits.min, memory_import.limits_min);
-        wasm.memories.limits.max = @max(wasm.memories.limits.max, memory_import.limits_max);
-        wasm.memories.limits.flags.has_max = wasm.memories.limits.flags.has_max or memory_import.limits_has_max;
     }
 }
 
@@ -4817,7 +5129,7 @@ fn markFunction(wasm: *Wasm, i: ObjectFunctionIndex, override_export: bool) link
     const function = i.ptr(wasm);
     try markObject(wasm, function.object_index);
 
-    if (!is_obj and (override_export or function.flags.isExported(rdynamic))) {
+    if (!is_obj and (override_export or (function.flags.isExported(rdynamic) and wasm.isPrevailing(i)))) {
         const symbol_name = function.name.unwrap().?;
         if (!override_export and function.flags.visibility_hidden) {
             try wasm.hidden_function_exports.put(gpa, symbol_name, @fromBackingInt(@intCast(gop.index)));
@@ -4829,6 +5141,13 @@ fn markFunction(wasm: *Wasm, i: ObjectFunctionIndex, override_export: bool) link
     try wasm.markRelocations(function.relocations(wasm));
 }
 
+/// Whether the symbol of the function stands for it, and not for a definition in another object.
+fn isPrevailing(wasm: *const Wasm, i: ObjectFunctionIndex) bool {
+    const name = i.ptr(wasm).name.unwrap() orelse return false;
+    const import = wasm.object_function_imports.getPtr(name) orelse return false;
+    return import.resolution == FunctionImport.Resolution.fromObjectFunction(wasm, i);
+}
+
 fn markObject(wasm: *Wasm, i: ObjectIndex) link.Error!void {
     const object = i.ptr(wasm);
     if (object.is_included) return;
@@ -4836,6 +5155,11 @@ fn markObject(wasm: *Wasm, i: ObjectIndex) link.Error!void {
 
     const init_funcs = wasm.object_init_funcs.items[object.init_funcs.off..][0..object.init_funcs.len];
     for (init_funcs) |init_func| try markFunction(wasm, init_func.resolve(wasm), false);
+    const data_segments = object.data_segments;
+    for (data_segments.off..data_segments.off + data_segments.len) |segment_index| {
+        const segment: ObjectDataSegment.Index = @fromBackingInt(@intCast(segment_index));
+        if (segment.ptr(wasm).flags.retain) try markDataSegment(wasm, segment);
+    }
 }
 
 /// Recursively mark alive everything referenced by the global.
@@ -5190,18 +5514,14 @@ fn markTable(wasm: *Wasm, i: ObjectTableIndex) link.Error!void {
     try wasm.tables.put(wasm.base.comp.gpa, .fromObjectTable(i), {});
 }
 
-/// Finds the externs that the Zig code of this update uses. `imports` never forgets one, and an
-/// extern has no `AnalUnit` that could tell whether something still refers to it. So follow the
-/// references from the code and from the exports.
-fn collectZcuExterns(wasm: *Wasm) Allocator.Error!void {
+/// Finds the externs and the other undefined symbols that the Zig code of this update uses.
+/// `imports` never forgets an extern, and an extern has no `AnalUnit` that could tell whether
+/// something still refers to it. So follow the references from the code and from the exports.
+fn collectZcuReferences(wasm: *Wasm) Allocator.Error!void {
     wasm.zcu_externs.clearRetainingCapacity();
     const gpa = wasm.base.comp.gpa;
     const zcu = wasm.base.comp.zcu orelse return;
     const ip = &zcu.intern_pool;
-    if (wasm.base.isRelocatable()) {
-        for (wasm.imports.keys()) |nav_index| try wasm.zcu_externs.put(gpa, nav_index, {});
-        return;
-    }
 
     var navs: std.array_hash_map.Auto(InternPool.Nav.Index, void) = .empty;
     defer navs.deinit(gpa);
@@ -5220,6 +5540,8 @@ fn collectZcuExterns(wasm: *Wasm) Allocator.Error!void {
                 const field_index = std.meta.fieldIndex(Mir.NavRefOff, "nav_index").?;
                 try navs.put(gpa, @fromBackingInt(@intCast(extra[data.payload + field_index])), {});
             },
+            .call_intrinsic => try wasm.zcu_undefined.put(gpa, try wasm.internString(@tagName(data.intrinsic)), {}),
+            .global_get, .global_set => try wasm.zcu_undefined.put(gpa, try wasm.internString(data.str.toSlice(ip)), {}),
             .uav_ref => try uavs.put(gpa, data.ip_index, {}),
             .uav_ref_off => {
                 const field_index = std.meta.fieldIndex(Mir.UavRefOff, "value").?;
@@ -5227,6 +5549,14 @@ fn collectZcuExterns(wasm: *Wasm) Allocator.Error!void {
             },
             else => {},
         };
+    }
+    if (wasm.base.isRelocatable()) {
+        // The data has relocations instead of fixups.
+        for (wasm.imports.keys(), wasm.imports.values()) |nav_index, name| {
+            try wasm.zcu_externs.put(gpa, nav_index, {});
+            try wasm.zcu_undefined.put(gpa, name, {});
+        }
+        return;
     }
     for (wasm.nav_exports.keys()) |exp| try navs.put(gpa, exp.nav_index, {});
     for (wasm.uav_exports.keys()) |exp| try uavs.put(gpa, exp.uav_index, {});
@@ -5258,6 +5588,7 @@ fn collectZcuExterns(wasm: *Wasm) Allocator.Error!void {
         for (fixupsOf(UavFixup, wasm.uav_fixups.items, code)) |fixup|
             try uavs.put(gpa, fixup.uavs_exe_index.key(wasm).*, {});
     }
+    for (wasm.zcu_externs.keys()) |nav_index| try wasm.zcu_undefined.put(gpa, wasm.imports.get(nav_index).?, {});
 }
 
 /// `all` is sorted by offset, because values are lowered to the end of `string_bytes`.
@@ -5323,7 +5654,9 @@ pub fn flush(
     defer wasm.zcu_funcs.shrinkRetainingCapacity(zcu_funcs_end_zcu);
 
     wasm.resetSymbols();
-    for (0..wasm.objects.items.len) |i| try Object.resolve(@fromBackingInt(@intCast(i)), wasm);
+    try wasm.collectZcuReferences();
+    try wasm.findOptionalExports();
+    try wasm.resolveSymbols();
     if (diags.hasErrors()) return error.AlreadyReported;
     wasm.flush_buffer.clear();
     try wasm.markInputs();
@@ -5336,7 +5669,6 @@ pub fn flush(
     try wasm.flush_buffer.global_imports.reinit(gpa, wasm.global_imports.keys(), wasm.global_imports.values());
     try wasm.flush_buffer.tag_imports.reinit(gpa, wasm.tag_imports.keys(), wasm.tag_imports.values());
     try wasm.flush_buffer.data_imports.reinit(gpa, wasm.data_imports.keys(), wasm.data_imports.values());
-    try wasm.collectZcuExterns();
     try wasm.addZcuImports();
 
     return wasm.flush_buffer.finish(wasm) catch |err| switch (err) {

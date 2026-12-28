@@ -30,6 +30,8 @@ start_function: Wasm.OptionalObjectFunctionIndex,
 features: Wasm.Feature.Set,
 /// Points into `Wasm.object_functions`
 functions: RelativeSlice,
+/// Points into `Wasm.object_data_segments`
+data_segments: RelativeSlice,
 /// Points into Wasm object_custom_segments
 custom_segments: RelativeSlice,
 /// Points into Wasm object_init_funcs
@@ -44,9 +46,10 @@ global_section_index: ?Wasm.ObjectSectionIndex,
 data_section_index: ?Wasm.ObjectSectionIndex,
 /// Whether the output contains anything of this object.
 is_included: bool,
-/// Whether the constructors run even if nothing refers to the object, unlike those of a member of a
-/// static library.
+/// Whether the object is linked even if nothing refers to it, unlike a member of a static library.
 is_root: bool,
+/// Whether the object takes part in the current update.
+is_linked: bool = false,
 /// The symbol table, which `resolve` reads in every update.
 linking: ScratchSpace,
 
@@ -317,8 +320,7 @@ pub fn parse(
     bytes: []const u8,
     path: Path,
     archive_member_name: ?[]const u8,
-    must_link: bool,
-    gc_sections: bool,
+    is_root: bool,
 ) anyerror!Object {
     if (link.isLlvmBitcode(bytes)) return failBitcode(wasm, path, archive_member_name);
 
@@ -349,7 +351,6 @@ pub fn parse(
     const comdats_start: u32 = @intCast(wasm.object_comdats.items.len);
     const local_section_index_base = wasm.object_total_sections;
     const object_index: Wasm.ObjectIndex = @fromBackingInt(@intCast(wasm.objects.items.len));
-    const source_location: Wasm.SourceLocation = .fromObject(object_index, wasm);
 
     var linking: ScratchSpace = .{};
     errdefer linking.deinit(gpa);
@@ -470,7 +471,7 @@ pub fn parse(
                                         .name = .none,
                                         .pointee = undefined,
                                     };
-                                    symbol.flags.initZigSpecific(must_link, gc_sections);
+                                    symbol.flags.initZigSpecific(symbol.flags.no_strip);
 
                                     switch (tag) {
                                         .data => {
@@ -901,30 +902,8 @@ pub fn parse(
                             });
                         },
                         .memory => {
-                            const limits, pos = try readLimits(bytes, pos);
-                            const gop = try wasm.object_memory_imports.getOrPut(gpa, interned_name);
-                            if (gop.found_existing) {
-                                if (gop.value_ptr.module_name != interned_module_name) {
-                                    var err = try diags.addErrorWithNotes(2);
-                                    try err.addMsg("memory '{s}' mismatching module names", .{name});
-                                    gop.value_ptr.source_location.addNote(&err, "module '{s}' here", .{
-                                        gop.value_ptr.module_name.slice(wasm),
-                                    });
-                                    source_location.addNote(&err, "module '{s}' here", .{module_name});
-                                }
-                                // TODO error for mismatching flags
-                                gop.value_ptr.limits_min = @min(gop.value_ptr.limits_min, limits.min);
-                                gop.value_ptr.limits_max = @max(gop.value_ptr.limits_max, limits.max);
-                            } else {
-                                gop.value_ptr.* = .{
-                                    .module_name = interned_module_name,
-                                    .limits_min = limits.min,
-                                    .limits_max = limits.max,
-                                    .limits_has_max = limits.flags.has_max,
-                                    .limits_is_shared = limits.flags.is_shared,
-                                    .source_location = source_location,
-                                };
-                            }
+                            // Like in `wasm-ld`, only the options decide the limits of the output.
+                            _, pos = try readLimits(bytes, pos);
                         },
                         .global => {
                             const valtype, pos = try readEnum(std.wasm.Valtype, bytes, pos);
@@ -1255,8 +1234,12 @@ pub fn parse(
     for (wasm.object_init_funcs.items[init_funcs_start..]) |init_func| {
         const func = init_func.function_index.ptr(wasm);
         const params = func.type_index.ptr(wasm).params.slice(wasm);
-        if (params.len != 0) diags.addError("constructor function '{s}' has non-empty parameter list", .{
-            func.name.slice(wasm) orelse "(unnamed)",
+        if (params.len == 0) continue;
+        const name: Wasm.OptionalString = for (ss.symbol_table.items) |symbol| {
+            if (symbol.pointee == .function and symbol.pointee.function == init_func.function_index) break symbol.name;
+        } else .none;
+        diags.addError("constructor function '{s}' has non-empty parameter list", .{
+            name.slice(wasm) orelse "(unnamed)",
         });
     }
 
@@ -1278,6 +1261,10 @@ pub fn parse(
             .off = functions_start,
             .len = functions_len,
         },
+        .data_segments = .{
+            .off = data_segment_start,
+            .len = @intCast(data_segments.len),
+        },
         .init_funcs = .{
             .off = init_funcs_start,
             .len = @intCast(wasm.object_init_funcs.items.len - init_funcs_start),
@@ -1294,15 +1281,17 @@ pub fn parse(
         .global_section_index = global_section_index,
         .data_section_index = data_section_index,
         .is_included = false,
-        .is_root = must_link or archive_member_name == null,
+        .is_root = is_root,
         .linking = linking,
     };
 }
 
-/// Adds the symbols of the object to the symbol table of the linker.
-pub fn resolve(object_index: Wasm.ObjectIndex, wasm: *Wasm) Allocator.Error!void {
+/// Adds the symbols of the object to the symbol table of the linker, and links the members of
+/// static libraries that define symbols that the object needs.
+pub fn resolve(object_index: Wasm.ObjectIndex, wasm: *Wasm) link.Error!void {
     const gpa = wasm.base.comp.gpa;
-    const object = object_index.ptr(wasm);
+    // A copy, because `wasm.objects` can grow.
+    const object = object_index.ptr(wasm).*;
     const ss = &object.linking;
 
     // A function can have more than one symbol, so forget what the previous update chose.
@@ -1312,6 +1301,7 @@ pub fn resolve(object_index: Wasm.ObjectIndex, wasm: *Wasm) Allocator.Error!void
     }
     for (ss.symbol_table.items) |symbol| {
         try resolveSymbol(wasm, ss, symbol, object.path, .fromObject(object_index, wasm));
+        if (symbol.flags.undefined) if (symbol.name.unwrap()) |name| try wasm.linkMemberIfNeeded(name);
     }
 
     // Export names are separate from linker symbol names. This maps exported functions to

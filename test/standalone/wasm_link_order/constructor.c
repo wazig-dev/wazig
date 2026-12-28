@@ -1,6 +1,6 @@
 extern volatile int trace;
 
-// Nothing refers to this file.
-__attribute__((constructor)) void init_constructor(void) {
+// Nothing refers to this file, and archives do not have it in their symbol table.
+__attribute__((constructor)) static void init(void) {
     trace = trace * 10 + 4;
 }

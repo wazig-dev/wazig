@@ -2132,6 +2132,28 @@ pub const Input = union(enum) {
     }
 };
 
+/// A thin archive has only the paths of its members. The linker reports an archive that this cannot
+/// read.
+fn hashThinArchiveMembers(man: *Cache.Manifest, archive: Input.Object) Allocator.Error!void {
+    const Archive = File.Wasm.Archive;
+    var file_reader = archive.file.reader(man.cache.io, &.{});
+    var magic: [std.elf.ARMAG.len]u8 = undefined;
+    const magic_len = file_reader.interface.readSliceShort(&magic) catch return;
+    if (!Archive.isThin(magic[0..magic_len])) return;
+
+    var arena_allocator: std.heap.ArenaAllocator = .init(man.cache.gpa);
+    defer arena_allocator.deinit();
+    const arena = arena_allocator.allocator();
+    file_reader.seekTo(0) catch return;
+    const bytes = file_reader.interface.allocRemaining(arena, .unlimited) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        else => return,
+    };
+    var it = Archive.Iterator.init(bytes) catch return;
+    while (it.next() catch return) |member| {
+        _ = try man.addInputPath(try Archive.thinMemberPath(arena, archive.path, member.name), .{});
+    }
+}
 pub fn hashInputs(man: *Cache.Manifest, link_inputs: []const Input) !void {
     for (link_inputs) |link_input| {
         man.hash.add(@as(@typeInfo(Input).@"union".tag_type.?, link_input));
@@ -2143,6 +2165,7 @@ pub fn hashInputs(man: *Cache.Manifest, link_inputs: []const Input) !void {
                 });
                 man.hash.add(obj.must_link);
                 man.hash.add(obj.hidden);
+                if (link_input == .archive) try hashThinArchiveMembers(man, obj);
             },
             .res => |res| {
                 _ = try man.addInputPath(res.path, .{

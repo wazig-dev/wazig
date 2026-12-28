@@ -3894,8 +3894,6 @@ pub fn saveState(comp: *Compilation) !void {
             addBuf(&bufs, @ptrCast(wasm.object_table_imports.keys()));
             addBuf(&bufs, @ptrCast(wasm.object_table_imports.values()));
             addBuf(&bufs, @ptrCast(wasm.object_tables.items));
-            addBuf(&bufs, @ptrCast(wasm.object_memory_imports.keys()));
-            addBuf(&bufs, @ptrCast(wasm.object_memory_imports.values()));
             addBuf(&bufs, @ptrCast(wasm.object_memories.items));
             addBuf(&bufs, @ptrCast(wasm.object_relocations.items(.tag)));
             addBuf(&bufs, @ptrCast(wasm.object_relocations.items(.offset)));

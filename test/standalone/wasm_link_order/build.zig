@@ -1,12 +1,13 @@
 //! Links with wazig's own WebAssembly linker and with `wasm-ld`, which must agree.
 
 const std = @import("std");
+const archives = @import("archives.zig");
 
-const Linker = enum {
+pub const Linker = enum {
     own,
     lld,
 
-    fn flag(linker: Linker) []const u8 {
+    pub fn flag(linker: Linker) []const u8 {
         return switch (linker) {
             .own => "-fno-lld",
             .lld => "-flld",
@@ -66,9 +67,11 @@ pub fn build(b: *std.Build) void {
 
     // Only link by default, because running needs Wasmtime.
     const link_step = b.step("link", "Link the programs without running them");
+    archives.add(b, optimize, run_step, link_step);
     for (run_step.dependencies.items) |run_program| {
         for (run_program.dependencies.items) |link_program| link_step.dependOn(link_program);
     }
+    run_step.dependOn(link_step);
     b.default_step = link_step;
 }
 

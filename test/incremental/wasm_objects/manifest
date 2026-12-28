@@ -5,9 +5,11 @@
 #skip aarch64-macos-incremental-selfhosted-old-pie
 
 #write use.o use.o
+#write lib.a lib.a
 #exe {
 -Mroot=main.zig
 use.o
+lib.a
 #}
 
 #write main.zig {
@@ -139,4 +141,63 @@ pub fn main() !void {
 remove the variable and the call of the function that needs it#}
 #check stdout {
 4
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn extra() c_int;
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{extra()});
+}
+#}
+#update {
+need a member of the library#}
+#check stdout {
+100
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn extra() c_int;
+
+fn mine() callconv(.c) c_int {
+    return 9;
+}
+
+comptime {
+    @export(&mine, .{ .name = "extra" });
+}
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{extra()});
+}
+#}
+#update {
+define the function in Zig#}
+#check stdout {
+9
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn extra() c_int;
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{extra()});
+}
+#}
+#update {
+need the member again#}
+#check stdout {
+100
 #}

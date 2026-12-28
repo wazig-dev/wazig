@@ -4,6 +4,7 @@
 const Flush = @This();
 const Wasm = @import("../Wasm.zig");
 const Object = @import("Object.zig");
+const Compilation = @import("../../Compilation.zig");
 const Zcu = @import("../../Zcu.zig");
 const Alignment = Wasm.Alignment;
 const String = Wasm.String;
@@ -691,7 +692,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     }
 
     if (!is_obj) {
-        // `prelink` made a global for the address of each of these variables.
+        // `markInputs` made a global for the address of each of these variables.
         var data_i: usize = 0;
         while (data_i < f.missing_exports.entries.len) {
             const name = f.missing_exports.keys()[data_i];
@@ -855,7 +856,8 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         f.indirect_function_table.putAssumeCapacity(.fromObjectFunction(wasm, object_function_index), {});
 
     try f.sorted_init_funcs.ensureUnusedCapacity(gpa, wasm.object_init_funcs.items.len);
-    for (wasm.objects.items) |*object| {
+    for (wasm.linked_objects.items) |index| {
+        const object = index.ptr(wasm);
         if (!object.is_included) continue;
         for (wasm.object_init_funcs.items[object.init_funcs.off..][0..object.init_funcs.len]) |init_func| {
             var resolved = init_func;
@@ -2397,21 +2399,9 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             error.WriteFailed => return file_writer.err.?,
         };
     } else if (!is_obj and (target.os.tag == .wasip2 or target.os.tag == .wasip3)) {
-        const wit_source = if (wasm.wit_path) |wit_path|
-            readWitPathAlloc(io, gpa, wit_path) catch |err|
-                return diags.fail("failed to read WIT path '{s}': {s}", .{ wit_path, @errorName(err) })
-        else
-            null;
-        defer if (wit_source) |s| gpa.free(s);
-
         var wit_arena_allocator = std.heap.ArenaAllocator.init(gpa);
         defer wit_arena_allocator.deinit();
-        const wit_arena = wit_arena_allocator.allocator();
-        const component_types = try wit_arena.alloc([]const u8, wasm.component_types.len);
-        for (component_types, wasm.component_types) |*source, path| {
-            source.* = readWitPathAlloc(io, wit_arena, path) catch |err|
-                return diags.fail("failed to read WIT path '{s}': {s}", .{ path, @errorName(err) });
-        }
+        const wit_sources = try readWitSources(wasm, wit_arena_allocator.allocator());
 
         const custom_adapter_bytes = if (wasm.wasi_adapter_path) |adapter_path|
             std.Io.Dir.cwd().readFileAlloc(io, adapter_path, gpa, .unlimited) catch |err|
@@ -2420,19 +2410,14 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             null;
         defer if (custom_adapter_bytes) |b| gpa.free(b);
 
-        const exec_model: std.builtin.WasiExecModel = if (comp.config.output_mode == .Lib)
-            .reactor
-        else
-            comp.config.wasi_exec_model;
-
         var missing_export: []const u8 = undefined;
         var component_error: []const u8 = undefined;
         const component_bytes = Wasm.component.linkComponent(gpa, binary_bytes.items, .{
-            .exec_model = exec_model,
+            .exec_model = wasm.componentExecModel(),
             .wasi_version = if (target.os.tag == .wasip3) .p3 else .p2,
-            .wit_source = wit_source,
+            .wit_source = wit_sources.wit_source,
             .wit_world = wasm.wit_world,
-            .component_types = component_types,
+            .component_types = wit_sources.component_types,
             .custom_adapter_bytes = custom_adapter_bytes,
             .missing_export = &missing_export,
             .component_error = &component_error,
@@ -4219,6 +4204,29 @@ fn appendLeb128(gpa: Allocator, bytes: *ArrayList(u8), value: anytype) Allocator
     defer bytes.* = aw.toArrayList();
     return aw.writer.writeLeb128(value) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
+    };
+}
+
+const WitSources = struct {
+    wit_source: ?[]const u8,
+    component_types: []const []const u8,
+};
+
+/// Reads the files that decide which WIT world a component has.
+pub fn readWitSources(wasm: *const Wasm, arena: Allocator) error{ OutOfMemory, AlreadyReported }!WitSources {
+    const comp = wasm.base.comp;
+    const component_types = try arena.alloc([]const u8, wasm.component_types.len);
+    for (component_types, wasm.component_types) |*source, path| source.* = try readWitPath(comp, arena, path);
+    return .{
+        .wit_source = if (wasm.wit_path) |path| try readWitPath(comp, arena, path) else null,
+        .component_types = component_types,
+    };
+}
+
+fn readWitPath(comp: *Compilation, arena: Allocator, path: []const u8) error{ OutOfMemory, AlreadyReported }![]const u8 {
+    return readWitPathAlloc(comp.io, arena, path) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        else => |e| return comp.link_diags.fail("failed to read WIT path '{s}': {t}", .{ path, e }),
     };
 }
 
