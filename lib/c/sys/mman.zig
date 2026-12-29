@@ -5,6 +5,8 @@ const linux = std.os.linux;
 
 const symbol = @import("../../c.zig").symbol;
 const errno = @import("../../c.zig").errno;
+const syscallArg = @import("../../c.zig").syscallArg;
+const syscallCp = @import("../../c.zig").syscallCp;
 
 comptime {
     if (builtin.target.isMuslLibC()) {
@@ -61,7 +63,7 @@ fn mprotectLinux(addr: *anyopaque, len: usize, prot: c_int) callconv(.c) c_int {
 }
 
 fn msyncLinux(addr: *anyopaque, len: usize, flags: c_int) callconv(.c) c_int {
-    return errno(std.os.linux.msync(@ptrCast(addr), len, flags));
+    return errno(syscallCp(.msync, .{ @intFromPtr(addr), len, syscallArg(flags) }));
 }
 
 fn munlockLinux(addr: *const anyopaque, len: usize) callconv(.c) c_int {

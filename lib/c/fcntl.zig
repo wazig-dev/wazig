@@ -6,6 +6,8 @@ const off_t = linux.off_t;
 
 const symbol = @import("../c.zig").symbol;
 const errno = @import("../c.zig").errno;
+const syscallArg = @import("../c.zig").syscallArg;
+const syscallCp = @import("../c.zig").syscallCp;
 
 comptime {
     if (builtin.target.isMuslLibC()) {
@@ -137,6 +139,10 @@ fn fcntlLinux(fd: c_int, cmd: c_int, ...) callconv(.c) c_int {
         if (signed >= 0) _ = linux.fcntl(@intCast(signed), linux.F.SETFD, linux.FD_CLOEXEC);
         return errno(ret);
     }
+    if (cmd == linux.F.SETLKW) {
+        const number: linux.SYS = if (@hasField(linux.SYS, "fcntl64")) .fcntl64 else .fcntl;
+        return errno(syscallCp(number, .{ syscallArg(fd), syscallArg(cmd), a }));
+    }
     return errno(linux.fcntl(fd, cmd, a));
 }
 
@@ -145,7 +151,7 @@ fn openLinux(path: [*:0]const c_char, flags: c_int, mode: linux.mode_t) callconv
 }
 
 fn openatLinux(fd: c_int, path: [*:0]const c_char, flags: c_int, mode: linux.mode_t) callconv(.c) c_int {
-    return errno(linux.openat(fd, @ptrCast(path), @bitCast(@as(u32, @bitCast(flags)) | O_LARGEFILE), mode));
+    return errno(syscallCp(.openat, .{ syscallArg(fd), @intFromPtr(path), @as(u32, @bitCast(flags)) | O_LARGEFILE, mode }));
 }
 fn fallocateLinux(fd: c_int, mode: c_int, offset: off_t, len: off_t) callconv(.c) c_int {
     return errno(linux.fallocate(fd, @bitCast(mode), offset, len));

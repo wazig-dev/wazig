@@ -1828,6 +1828,8 @@ const long32_files = [_][]const u8{
     "musl/src/thread/thrd_sleep.c",
     "musl/src/time/gettimeofday.c",
     "musl/src/unistd/alarm.c",
+    "musl/src/unistd/pread.c",
+    "musl/src/unistd/pwrite.c",
     "musl/src/unistd/ualarm.c",
 };
 

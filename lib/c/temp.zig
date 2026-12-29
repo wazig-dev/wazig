@@ -4,6 +4,8 @@ const linux = std.os.linux;
 
 const symbol = @import("../c.zig").symbol;
 const errno = @import("../c.zig").errno;
+const syscallArg = @import("../c.zig").syscallArg;
+const syscallCp = @import("../c.zig").syscallCp;
 
 comptime {
     if (builtin.target.isMuslLibC()) {
@@ -77,7 +79,7 @@ fn __mkostemps(template: [*:0]u8, len_arg: c_int, flags_arg: c_int) callconv(.c)
     var retries: u32 = 100;
     while (retries > 0) : (retries -= 1) {
         _ = __randname(template + s.len - len - 6);
-        const rc = errno(linux.open(@ptrCast(template), oflags, 0o600));
+        const rc = errno(syscallCp(.openat, .{ syscallArg(@as(c_int, linux.AT.FDCWD)), @intFromPtr(template), @as(u32, @bitCast(oflags)), 0o600 }));
         if (rc >= 0) return rc;
         if (std.c._errno().* != @backingInt(linux.E.EXIST)) break;
     }

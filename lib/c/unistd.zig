@@ -10,6 +10,7 @@ const p2_sockets = if (builtin.os.tag == .wasip2) @import("wasi_p2_sockets.zig")
 const symbol = @import("../c.zig").symbol;
 const has_64_bit_long = @import("../c.zig").has_64_bit_long;
 const errno = @import("../c.zig").errno;
+const syscallCp = @import("../c.zig").syscallCp;
 const errnoSize = @import("../c.zig").errnoSize;
 
 inline fn socketOps(fd: c_int) ?*const p2.SocketOps {
@@ -62,13 +63,15 @@ comptime {
 
         symbol(&readLinux, "read");
         symbol(&readvLinux, "readv");
-        symbol(&preadLinux, "pread");
+        if (has_64_bit_long) symbol(&preadLinux, "pread");
         symbol(&preadvLinux, "preadv");
+        symbol(&preadv2Linux, "preadv2");
 
         symbol(&writeLinux, "write");
         symbol(&writevLinux, "writev");
-        symbol(&pwriteLinux, "pwrite");
+        if (has_64_bit_long) symbol(&pwriteLinux, "pwrite");
         symbol(&pwritevLinux, "pwritev");
+        symbol(&pwritev2Linux, "pwritev2");
         symbol(&lseekLinux, "lseek");
         if (has_64_bit_long) symbol(&alarmLinux, "alarm");
         symbol(&setsidLinux, "setsid");
@@ -245,11 +248,11 @@ fn symlinkatLinux(existing: [*:0]const c_char, fd: c_int, new: [*:0]const c_char
 }
 
 fn fdatasyncLinux(fd: c_int) callconv(.c) c_int {
-    return errno(linux.fdatasync(fd));
+    return errno(syscallCp(.fdatasync, .{syscallArg(fd)}));
 }
 
 fn fsyncLinux(fd: c_int) callconv(.c) c_int {
-    return errno(linux.fsync(fd));
+    return errno(syscallCp(.fsync, .{syscallArg(fd)}));
 }
 
 fn ftruncateLinux(fd: c_int, length: linux.off_t) callconv(.c) c_int {
@@ -339,35 +342,56 @@ fn lseekLinux(fd: c_int, offset: linux.off_t, whence: c_int) callconv(.c) linux.
 }
 
 fn readLinux(fd: c_int, buf: [*]u8, count: usize) callconv(.c) isize {
-    return errnoSize(linux.read(fd, buf, count));
+    return errnoSize(syscallCp(.read, .{ syscallArg(fd), @intFromPtr(buf), count }));
 }
 
 fn readvLinux(fd: c_int, iov: [*]const std.posix.iovec, count: c_int) callconv(.c) isize {
-    return errnoSize(linux.readv(fd, iov, @intCast(@as(c_uint, @bitCast(count)))));
+    return errnoSize(syscallCp(.readv, .{ syscallArg(fd), @intFromPtr(iov), syscallArg(count) }));
 }
 
 fn preadLinux(fd: c_int, buf: [*]u8, count: usize, offset: linux.off_t) callconv(.c) isize {
-    return errnoSize(linux.pread(fd, buf, count, offset));
+    return errnoSize(syscallCp(.pread64, .{ syscallArg(fd), @intFromPtr(buf), count, syscallArg(offset) }));
+}
+
+/// The syscalls for vectors have two arguments for the offset on all targets.
+fn offsetArgs(offset: linux.off_t) [2]linux.syscall_arg_t {
+    const bits: u64 = @bitCast(offset);
+    return .{ @truncate(bits), if (@sizeOf(linux.syscall_arg_t) < @sizeOf(u64)) @truncate(bits >> 32) else 0 };
 }
 
 fn preadvLinux(fd: c_int, iov: [*]const std.posix.iovec, count: c_int, offset: linux.off_t) callconv(.c) isize {
-    return errnoSize(linux.preadv(fd, iov, @intCast(@as(c_uint, @bitCast(count))), offset));
+    const low, const high = offsetArgs(offset);
+    return errnoSize(syscallCp(.preadv, .{ syscallArg(fd), @intFromPtr(iov), syscallArg(count), low, high }));
 }
 
 fn writeLinux(fd: c_int, buf: [*]const u8, count: usize) callconv(.c) isize {
-    return errnoSize(linux.write(fd, buf, count));
+    return errnoSize(syscallCp(.write, .{ syscallArg(fd), @intFromPtr(buf), count }));
 }
 
 fn writevLinux(fd: c_int, iov: [*]const std.posix.iovec_const, count: c_int) callconv(.c) isize {
-    return errnoSize(linux.writev(fd, iov, @intCast(@as(c_uint, @bitCast(count)))));
+    return errnoSize(syscallCp(.writev, .{ syscallArg(fd), @intFromPtr(iov), syscallArg(count) }));
 }
 
 fn pwriteLinux(fd: c_int, buf: [*]const u8, count: usize, offset: linux.off_t) callconv(.c) isize {
-    return errnoSize(linux.pwrite(fd, buf, count, offset));
+    return errnoSize(syscallCp(.pwrite64, .{ syscallArg(fd), @intFromPtr(buf), count, syscallArg(offset) }));
 }
 
 fn pwritevLinux(fd: c_int, iov: [*]const std.posix.iovec_const, count: c_int, offset: linux.off_t) callconv(.c) isize {
-    return errnoSize(linux.pwritev(fd, iov, @intCast(@as(c_uint, @bitCast(count))), offset));
+    const low, const high = offsetArgs(offset);
+    return errnoSize(syscallCp(.pwritev, .{ syscallArg(fd), @intFromPtr(iov), syscallArg(count), low, high }));
+}
+
+fn preadv2Linux(fd: c_int, iov: [*]const std.posix.iovec, count: c_int, offset: linux.off_t, flags: c_int) callconv(.c) isize {
+    // Without flags, this also works with kernels that don't have `preadv2`.
+    if (flags == 0) return if (offset == -1) readvLinux(fd, iov, count) else preadvLinux(fd, iov, count, offset);
+    const low, const high = offsetArgs(offset);
+    return errnoSize(syscallCp(.preadv2, .{ syscallArg(fd), @intFromPtr(iov), syscallArg(count), low, high, syscallArg(flags) }));
+}
+
+fn pwritev2Linux(fd: c_int, iov: [*]const std.posix.iovec_const, count: c_int, offset: linux.off_t, flags: c_int) callconv(.c) isize {
+    if (flags == 0) return if (offset == -1) writevLinux(fd, iov, count) else pwritevLinux(fd, iov, count, offset);
+    const low, const high = offsetArgs(offset);
+    return errnoSize(syscallCp(.pwritev2, .{ syscallArg(fd), @intFromPtr(iov), syscallArg(count), low, high, syscallArg(flags) }));
 }
 
 fn alarmLinux(seconds: c_uint) callconv(.c) c_uint {
@@ -688,7 +712,7 @@ test swab {
 }
 
 fn close(fd: std.c.fd_t) callconv(.c) c_int {
-    const signed: isize = @bitCast(linux.close(fd));
+    const signed: isize = @bitCast(syscallCp(.close, .{syscallArg(fd)}));
     if (signed < 0) {
         @branchHint(.unlikely);
         if (-signed == @backingInt(linux.E.INTR)) return 0;

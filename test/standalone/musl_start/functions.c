@@ -29,6 +29,7 @@
 #include <sys/timerfd.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include <syslog.h>
 #include <threads.h>
 #include <time.h>
 #include <unistd.h>
@@ -45,6 +46,16 @@ static int wait_for(pid_t pid) {
     int status;
     CHECK(pid > 0 && waitpid(pid, &status, 0) == pid);
     return status;
+}
+
+// A cancellation stays pending, so that needs a process of its own.
+static int fork_and_wait(void (*function)(void)) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        function();
+        _exit(42); // Cancellation of the last thread would be `exit(0)`.
+    }
+    return wait_for(pid);
 }
 
 // A terminal gets each line at once. This has to be the first test, because `stdout` finds that out only once.
@@ -223,6 +234,53 @@ static void test_times(void) {
     CHECK(shmctl(memory, IPC_RMID, NULL) == 0 && ok);
 }
 
+static int ends[2];
+
+static void *wait_in_read(void *argument) {
+    char byte;
+    read(ends[0], &byte, 1);
+    return NULL;
+}
+
+static void *wait_in_poll(void *argument) {
+    poll(NULL, 0, -1);
+    return NULL;
+}
+
+static void *wait_in_select(void *argument) {
+    select(0, NULL, NULL, NULL, NULL);
+    return NULL;
+}
+
+static void *wait_in_open(void *argument) {
+    open(argument, O_RDONLY);
+    return NULL;
+}
+
+// `pthread_cancel` ends a thread that waits in such a function.
+static void test_cancellation(void) {
+    char fifo[] = "/tmp/musl-functions-XXXXXX";
+    CHECK(pipe(ends) == 0 && mkdtemp(fifo) != NULL && rmdir(fifo) == 0 && mkfifo(fifo, 0600) == 0);
+    void *(*const waits[])(void *) = {wait_in_read, wait_in_poll, wait_in_select, wait_in_open};
+    for (size_t i = 0; i < sizeof(waits) / sizeof(waits[0]); i++) {
+        pthread_t thread;
+        void *result;
+        struct timespec end;
+        CHECK(pthread_create(&thread, NULL, waits[i], fifo) == 0);
+        usleep(10000);
+        CHECK(pthread_cancel(thread) == 0 && clock_gettime(CLOCK_REALTIME, &end) == 0);
+        end.tv_sec += 20;
+        CHECK(pthread_timedjoin_np(thread, &result, &end) == 0 && result == PTHREAD_CANCELED);
+    }
+    CHECK(unlink(fifo) == 0 && close(ends[0]) == 0 && close(ends[1]) == 0);
+
+    // The log needs its lock again, so this doesn't end the thread.
+    CHECK(pthread_cancel(pthread_self()) == 0);
+    openlog("test", LOG_NDELAY, LOG_USER);
+    closelog();
+    CHECK(pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL) == 0);
+}
+
 static int directories, files;
 
 static int visit(const char *path, const struct stat *info, int type, struct FTW *position) {
@@ -315,6 +373,7 @@ int main(void) {
     test_processes();
     test_times();
     test_files();
+    CHECK(fork_and_wait(test_cancellation) == 42 << 8);
     test_notification();
     return 0;
 }

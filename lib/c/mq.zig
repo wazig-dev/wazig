@@ -71,80 +71,74 @@ fn mq_receiveLinux(mqdes: c_int, msg: [*]u8, len: usize, prio: ?*c_uint) callcon
 fn mq_timedsendLinux(mqdes: c_int, msg: [*]const u8, len: usize, prio: c_uint, at: ?*const Timespec) callconv(.c) c_int {
     if (@hasField(linux.SYS, "mq_timedsend_time64")) {
         const kts: [2]i64 = if (at) |t| .{ t.sec, t.nsec } else .{ 0, 0 };
-        const ret = linux.syscall5(
-            .mq_timedsend_time64,
+        const ret = c.syscallCp(.mq_timedsend_time64, .{
             iarg(mqdes),
             @intFromPtr(msg),
             len,
             @as(usize, prio),
             if (at != null) @intFromPtr(&kts) else 0,
-        );
+        });
         if (@hasField(linux.SYS, "mq_timedsend") and linux.SYS.mq_timedsend != linux.SYS.mq_timedsend_time64) {
             if (@as(isize, @bitCast(ret)) == -@as(isize, @backingInt(linux.E.NOSYS))) {
                 const ts32: [2]c_long = if (at) |t| .{
                     @intCast(std.math.clamp(t.sec, std.math.minInt(c_long), std.math.maxInt(c_long))),
                     t.nsec,
                 } else .{ 0, 0 };
-                return c.errno(linux.syscall5(
-                    .mq_timedsend,
+                return c.errno(c.syscallCp(.mq_timedsend, .{
                     iarg(mqdes),
                     @intFromPtr(msg),
                     len,
                     @as(usize, prio),
                     if (at != null) @intFromPtr(&ts32) else 0,
-                ));
+                }));
             }
         }
         return c.errno(ret);
     } else {
-        return c.errno(linux.syscall5(
-            .mq_timedsend,
+        return c.errno(c.syscallCp(.mq_timedsend, .{
             iarg(mqdes),
             @intFromPtr(msg),
             len,
             @as(usize, prio),
             @intFromPtr(at),
-        ));
+        }));
     }
 }
 
 fn mq_timedreceiveLinux(mqdes: c_int, msg: [*]u8, len: usize, prio: ?*c_uint, at: ?*const Timespec) callconv(.c) isize {
     if (@hasField(linux.SYS, "mq_timedreceive_time64")) {
         const kts: [2]i64 = if (at) |t| .{ t.sec, t.nsec } else .{ 0, 0 };
-        var ret = linux.syscall5(
-            .mq_timedreceive_time64,
+        var ret = c.syscallCp(.mq_timedreceive_time64, .{
             iarg(mqdes),
             @intFromPtr(msg),
             len,
             @intFromPtr(prio),
             if (at != null) @intFromPtr(&kts) else 0,
-        );
+        });
         if (@hasField(linux.SYS, "mq_timedreceive") and linux.SYS.mq_timedreceive != linux.SYS.mq_timedreceive_time64) {
             if (@as(isize, @bitCast(ret)) == -@as(isize, @backingInt(linux.E.NOSYS))) {
                 const ts32: [2]c_long = if (at) |t| .{
                     @intCast(std.math.clamp(t.sec, std.math.minInt(c_long), std.math.maxInt(c_long))),
                     t.nsec,
                 } else .{ 0, 0 };
-                ret = linux.syscall5(
-                    .mq_timedreceive,
+                ret = c.syscallCp(.mq_timedreceive, .{
                     iarg(mqdes),
                     @intFromPtr(msg),
                     len,
                     @intFromPtr(prio),
                     if (at != null) @intFromPtr(&ts32) else 0,
-                );
+                });
             }
         }
         return c.errnoSize(ret);
     } else {
-        const ret = linux.syscall5(
-            .mq_timedreceive,
+        const ret = c.syscallCp(.mq_timedreceive, .{
             iarg(mqdes),
             @intFromPtr(msg),
             len,
             @intFromPtr(prio),
             @intFromPtr(at),
-        );
+        });
         return c.errnoSize(ret);
     }
 }

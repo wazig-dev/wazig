@@ -5,6 +5,8 @@ const symbol = @import("../c.zig").symbol;
 const time64 = @import("../c.zig").time64;
 const has_64_bit_long = @import("../c.zig").has_64_bit_long;
 const errno = @import("../c.zig").errno;
+const syscallArg = @import("../c.zig").syscallArg;
+const syscallCp = @import("../c.zig").syscallCp;
 const digits = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 var l64a_buf: [7]u8 = undefined;
 const NGROUPS_MAX = 32;
@@ -645,7 +647,7 @@ fn ptsname(fd: c_int) callconv(.c) ?[*:0]u8 {
 }
 
 fn posix_openptLinux(flags: c_int) callconv(.c) c_int {
-    const rc: isize = @bitCast(linux.open("/dev/ptmx", @bitCast(@as(u32, @bitCast(flags))), 0));
+    const rc: isize = @bitCast(syscallCp(.openat, .{ syscallArg(@as(c_int, linux.AT.FDCWD)), @intFromPtr("/dev/ptmx"), @as(u32, @bitCast(flags)), 0 }));
     if (rc < 0) {
         @branchHint(.unlikely);
         const e: u16 = @intCast(-rc);
@@ -723,6 +725,10 @@ fn openpty(
     const m = open("/dev/ptmx", O_RDWR | O_NOCTTY);
     if (m < 0) return -1;
 
+    var cs: c_int = undefined;
+    _ = pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cs);
+    defer _ = pthread_setcancelstate(cs, null);
+
     if (ioctl(m, @as(c_int, @bitCast(@as(c_uint, linux.T.IOCSPTLCK))), &n) != 0 or
         ioctl(m, @as(c_int, @bitCast(@as(c_uint, linux.T.IOCGPTN))), &n) != 0)
     {
@@ -758,6 +764,10 @@ fn forkpty(
     var p: [2]c_int = undefined;
 
     if (openpty(&m, &s, name, tio, ws) < 0) return -1;
+
+    var cs: c_int = undefined;
+    _ = pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cs);
+    defer _ = pthread_setcancelstate(cs, null);
 
     if (pipe2(&p, O_CLOEXEC) != 0) {
         _ = close(s);
@@ -819,6 +829,10 @@ fn fmtmsg(
     tag: ?[*:0]const u8,
 ) callconv(.c) c_int {
     var ret: c_int = 0;
+
+    var cs: c_int = undefined;
+    _ = pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cs);
+    defer _ = pthread_setcancelstate(cs, null);
 
     const errstring: [*:0]const u8 = switch (severity) {
         MM_HALT => "HALT: ",
@@ -1316,6 +1330,10 @@ fn setlogmask(maskpri: c_int) callconv(.c) c_int {
 }
 
 fn closelog() callconv(.c) void {
+    var cs: c_int = undefined;
+    _ = pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cs);
+    defer _ = pthread_setcancelstate(cs, null);
+
     __lock(&sl_lock);
     _ = close(log_fd);
     log_fd = -1;
@@ -1323,6 +1341,10 @@ fn closelog() callconv(.c) void {
 }
 
 fn openlog(ident: ?[*:0]const u8, opt: c_int, facility: c_int) callconv(.c) void {
+    var cs: c_int = undefined;
+    _ = pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cs);
+    defer _ = pthread_setcancelstate(cs, null);
+
     __lock(&sl_lock);
     if (ident) |id| {
         const n = strnlen(@ptrCast(id), log_ident.len - 1);
@@ -1339,6 +1361,10 @@ fn openlog(ident: ?[*:0]const u8, opt: c_int, facility: c_int) callconv(.c) void
 
 fn __vsyslog(priority: c_int, message: [*:0]const u8, ap: CVaList) callconv(.c) void {
     if (log_mask_val & LOG_MASK_FN.mask(priority & 7) == 0 or priority & ~@as(c_int, 0x3ff) != 0) return;
+    var cs: c_int = undefined;
+    _ = pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cs);
+    defer _ = pthread_setcancelstate(cs, null);
+
     __lock(&sl_lock);
     _vsyslog(priority, message, ap);
     __unlock(&sl_lock);

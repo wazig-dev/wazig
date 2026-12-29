@@ -6,6 +6,7 @@ const linux = std.os.linux;
 const symbol = @import("../c.zig").symbol;
 const has_64_bit_long = @import("../c.zig").has_64_bit_long;
 const errno = @import("../c.zig").errno;
+const syscallCp = @import("../c.zig").syscallCp;
 const syscallArg = @import("../c.zig").syscallArg;
 
 /// Like `errno` but for syscalls that return an `isize` (ssize_t).
@@ -185,10 +186,6 @@ comptime {
         symbol(&lremovexattrLinux, "lremovexattr");
         symbol(&fremovexattrLinux, "fremovexattr");
 
-        // preadv2 / pwritev2
-        symbol(&preadv2Linux, "preadv2");
-        symbol(&pwritev2Linux, "pwritev2");
-
         // clock_adjtime / adjtimex
         if (has_64_bit_long) {
             symbol(&clock_adjtimeLinux, "clock_adjtime");
@@ -296,7 +293,7 @@ fn epoll_ctlLinux(epfd: c_int, op: c_int, fd: c_int, ev: ?*linux.epoll_event) ca
 }
 
 fn epoll_pwaitLinux(epfd: c_int, events: [*]linux.epoll_event, maxevents: c_int, timeout: c_int, sigmask: ?*const linux.sigset_t) callconv(.c) c_int {
-    return errno(linux.epoll_pwait(epfd, events, @bitCast(maxevents), timeout, sigmask));
+    return errno(syscallCp(.epoll_pwait, .{ arg(epfd), @intFromPtr(events), arg(maxevents), arg(timeout), @intFromPtr(sigmask), linux.NSIG / 8 }));
 }
 
 fn epoll_waitLinux(epfd: c_int, events: [*]linux.epoll_event, maxevents: c_int, timeout: c_int) callconv(.c) c_int {
@@ -310,7 +307,7 @@ fn eventfdLinux(count: c_uint, flags: c_int) callconv(.c) c_int {
 }
 
 fn eventfd_readLinux(fd: c_int, value: *u64) callconv(.c) c_int {
-    const rc: isize = @bitCast(linux.read(fd, @as([*]u8, @ptrCast(value)), 8));
+    const rc: isize = @bitCast(syscallCp(.read, .{ arg(fd), @intFromPtr(value), 8 }));
     if (rc == 8) return 0;
     if (rc < 0) {
         std.c._errno().* = @intCast(-rc);
@@ -320,7 +317,7 @@ fn eventfd_readLinux(fd: c_int, value: *u64) callconv(.c) c_int {
 
 fn eventfd_writeLinux(fd: c_int, value: u64) callconv(.c) c_int {
     var buf = value;
-    const rc: isize = @bitCast(linux.write(fd, @as([*]const u8, @ptrCast(&buf)), 8));
+    const rc: isize = @bitCast(syscallCp(.write, .{ arg(fd), @intFromPtr(&buf), 8 }));
     if (rc == 8) return 0;
     if (rc < 0) {
         std.c._errno().* = @intCast(-rc);
@@ -348,7 +345,7 @@ fn getdentsLinux(fd: c_int, buf: *anyopaque, len: usize) callconv(.c) c_int {
 // ─── getrandom ──────────────────────────────────────────────────────────────
 
 fn getrandomLinux(buf: *anyopaque, buflen: usize, flags: c_uint) callconv(.c) isize {
-    return errnoSize(linux.getrandom(@ptrCast(buf), buflen, flags));
+    return errnoSize(syscallCp(.getrandom, .{ @intFromPtr(buf), buflen, flags }));
 }
 
 // ─── gettid ─────────────────────────────────────────────────────────────────
@@ -772,21 +769,6 @@ fn lremovexattrLinux(path: [*:0]const u8, name: [*:0]const u8) callconv(.c) c_in
 
 fn fremovexattrLinux(fd: c_int, name: [*:0]const u8) callconv(.c) c_int {
     return errno(linux.syscall2(.fremovexattr, arg(fd), arg(name)));
-}
-
-// ─── preadv2 / pwritev2 ────────────────────────────────────────────────────
-
-fn preadv2Linux(fd: c_int, iov: [*]const std.posix.iovec, count: c_int, ofs: i64, flags: c_int) callconv(.c) isize {
-    const len: usize = @as(c_uint, @bitCast(count));
-    if (flags != 0) return errnoSize(linux.preadv2(fd, iov, len, ofs, @bitCast(flags)));
-    // This also works with kernels that don't have `preadv2`.
-    return errnoSize(if (ofs == -1) linux.readv(fd, iov, len) else linux.preadv(fd, iov, len, ofs));
-}
-
-fn pwritev2Linux(fd: c_int, iov: [*]const std.posix.iovec_const, count: c_int, ofs: i64, flags: c_int) callconv(.c) isize {
-    const len: usize = @as(c_uint, @bitCast(count));
-    if (flags != 0) return errnoSize(linux.pwritev2(fd, iov, len, ofs, @bitCast(flags)));
-    return errnoSize(if (ofs == -1) linux.writev(fd, iov, len) else linux.pwritev(fd, iov, len, ofs));
 }
 
 // ─── clock_adjtime / adjtimex ───────────────────────────────────────────────

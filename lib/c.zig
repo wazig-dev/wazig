@@ -114,6 +114,17 @@ pub inline fn syscallArg(value: anytype) std.os.linux.syscall_arg_t {
     };
 }
 
+/// Like `linux.syscall6`, but also a cancellation point: `pthread_cancel` can end the thread before the
+/// syscall or while it waits. In musl's C files, this is `syscall_cp`.
+pub fn syscallCp(number: std.os.linux.SYS, args: anytype) usize {
+    const Arg = std.os.linux.syscall_arg_t;
+    var a: [6]Arg = @splat(0);
+    inline for (args, a[0..args.len]) |arg, *dest| dest.* = arg;
+    if (!builtin.link_libc) return std.os.linux.syscall6(number, a[0], a[1], a[2], a[3], a[4], a[5]);
+    const __syscall_cp = @extern(*const fn (Arg, Arg, Arg, Arg, Arg, Arg, Arg) callconv(.c) c_long, .{ .name = "__syscall_cp" });
+    return @bitCast(@as(isize, __syscall_cp(@backingInt(number), a[0], a[1], a[2], a[3], a[4], a[5])));
+}
+
 comptime {
     _ = @import("c/crypt.zig");
     _ = @import("c/ctype.zig");

@@ -4,6 +4,7 @@ const linux = std.os.linux;
 const symbol = @import("../c.zig").symbol;
 const has_64_bit_long = @import("../c.zig").has_64_bit_long;
 const errno = @import("../c.zig").errno;
+const syscallCp = @import("../c.zig").syscallCp;
 const syscallArg = @import("../c.zig").syscallArg;
 
 /// The command for the kernel. On MIPS, it uses its old structs without the bit `IPC_64`. The other
@@ -66,14 +67,13 @@ fn msggetLinux(key: c_int, flag: c_int) callconv(.c) c_int {
 }
 
 fn msgrcvLinux(q: c_int, m: *anyopaque, len: usize, typ: c_long, flag: c_int) callconv(.c) isize {
-    const rc: isize = @bitCast(linux.syscall5(
-        .msgrcv,
+    const rc: isize = @bitCast(syscallCp(.msgrcv, .{
         syscallArg(q),
         @intFromPtr(m),
         len,
         syscallArg(typ),
         syscallArg(flag),
-    ));
+    }));
     if (rc < 0) {
         @branchHint(.unlikely);
         std.c._errno().* = @intCast(-rc);
@@ -83,13 +83,12 @@ fn msgrcvLinux(q: c_int, m: *anyopaque, len: usize, typ: c_long, flag: c_int) ca
 }
 
 fn msgsndLinux(q: c_int, m: *const anyopaque, len: usize, flag: c_int) callconv(.c) c_int {
-    return errno(linux.syscall4(
-        .msgsnd,
+    return errno(syscallCp(.msgsnd, .{
         syscallArg(q),
         @intFromPtr(m),
         len,
         syscallArg(flag),
-    ));
+    }));
 }
 
 const IPC = struct {

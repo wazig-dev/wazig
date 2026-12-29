@@ -4,6 +4,8 @@ const linux = std.os.linux;
 
 const symbol = @import("../c.zig").symbol;
 const errno = @import("../c.zig").errno;
+const syscallArg = @import("../c.zig").syscallArg;
+const syscallCp = @import("../c.zig").syscallCp;
 
 const native_arch = builtin.cpu.arch;
 const is_mips = native_arch.isMIPS();
@@ -94,7 +96,7 @@ fn tcsetattrLinux(fd: c_int, act: c_int, tio: *const linux.termios) callconv(.c)
 }
 
 fn tcdrainLinux(fd: c_int) callconv(.c) c_int {
-    return errno(linux.ioctl(fd, T.CSBRK, 1));
+    return errno(syscallCp(.ioctl, .{ syscallArg(fd), T.CSBRK, 1 }));
 }
 
 fn tcflowLinux(fd: c_int, action: c_int) callconv(.c) c_int {
