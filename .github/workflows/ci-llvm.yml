@@ -80,6 +80,7 @@ jobs:
           python3 scripts/fetch_release_input.py --out-dir "$RUNNER_TEMP" --exclude-bin \
             "llvm-zig-${LLVM_VERSION}-x86_64-linux.tar.xz"
 
+      # For the baseline CPU, as in a release, because the other jobs can run on other CPUs.
       - name: Build the compiler
         run: |
           ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/zig-x86_64-linux-${ZIG_VERSION}/zig" build \
@@ -91,12 +92,14 @@ jobs:
             -Doptimize=ReleaseSafe \
             -Dstrip \
             -Dno-langref \
+            -Dcpu=baseline \
             -Dversion-string="$VERSION"
 
       # An artifact does not keep the permission to execute, but a tar file in it does.
       - name: Pack the compiler and its lib directory
         run: tar -C "$RUNNER_TEMP" --zstd -cf "$RUNNER_TEMP/stage3.tar.zst" stage3
 
+      # After a day, only running all jobs again works, not only the failed ones.
       - name: Upload the compiler for the other jobs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -145,13 +148,13 @@ jobs:
           # Compiling libc++ takes long, so the programs that need it are in the same group.
           - group: C++
             folders: >-
-              wasi_cxx_no_exceptions wasm_cc_linker wasm_cxx_exceptions wasm_cxx_thread_local
-              wasm_cxx_weak wasm_link_order
+              wasi_cxx_no_exceptions wasm_cxx_exceptions wasm_cxx_thread_local wasm_cxx_weak
+              wasm_link_order
           - group: C and Zig
             folders: >-
-              wasi_libc wasi_sockets wasm_c_compat wasm_custom_sections wasm_ld_options
-              wasm_linker_tags wasm_llvm_code wasm_lto wasm_memory_limits wasm_object_got
-              wasm_optimizer_large_locals wasm_shared wasm_table_base
+              wasi_libc wasi_sockets wasm_c_compat wasm_cc_linker wasm_custom_sections
+              wasm_ld_options wasm_linker_tags wasm_llvm_code wasm_lto wasm_memory_limits
+              wasm_object_got wasm_optimizer_large_locals wasm_shared wasm_table_base
     steps:
       - *checkout
 
