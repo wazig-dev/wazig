@@ -5096,7 +5096,14 @@ fn loadObject(
                     symbol.si = global_gop.value_ptr.si;
                     const sym = symbol.si.get(coff);
                     if (is_reference) {
-                        if (sym.flags.is_weak_reference) sym.flags.weak_external_strat = strat;
+                        // If one of the references asks for a search of the libraries, it counts for all.
+                        if (sym.flags.is_weak_reference and sym.flags.weak_external_strat != .library) {
+                            sym.flags.weak_external_strat = strat;
+                            if (strat == .library and sym.section_number == .ABSOLUTE) {
+                                sym.section_number = .UNDEFINED;
+                                try coff.weak_globals.append(gpa, sym.gmi);
+                            }
+                        }
                     } else if (!global_gop.found_existing or sym.ni == .none) {
                         if (alias.si == .null and alias_index > index) {
                             // Resolve this once we see alias
