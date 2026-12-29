@@ -2018,7 +2018,15 @@ pub const FieldPartIterator = struct {
                     skip_padding = !partition.split(isel, vi);
                 },
                 .simple_type => |simple_type| switch (simple_type) {
-                    .f16, .f32, .f64, .f128, .c_longdouble => return isel.fail("Value.FieldPartIterator.next({f})", .{isel.fmtType(ty)}),
+                    .f16, .f32, .f64, .f128, .c_longdouble => {
+                        // A part of the memory of the float is accessed on its own, or is in another
+                        // register than the rest.
+                        const stride = @as(u64, 1) << @intCast(@ctz(next_part_offset | next_part_size | size));
+                        const parts_len = @divExact(size, stride);
+                        assert(parts_len > 1);
+                        vi.setParts(isel, @intCast(parts_len));
+                        for (0..@intCast(parts_len)) |part_index| _ = vi.addPart(isel, stride * part_index, stride);
+                    },
                     .f80 => continue :type_key .{ .int_type = .{ .signedness = .unsigned, .bits = 80 } },
                     .usize,
                     .isize,

@@ -587,7 +587,6 @@ pub fn analyze(isel: *Select, air_body: []const Air.Inst.Index, outermost: bool)
                     const param_ty = isel.air.typeOf(arg, ip);
                     if (!call_info.isVarArg(arg_index)) {
                         if (try param_it.splitLanes(isel, isel.callInfoCc(call_info), param_ty)) |_| {
-                            isel.stack_size = @max(isel.stack_size, param_it.stackSize());
                             try isel.analyzeUse(arg);
                             continue;
                         }
@@ -600,25 +599,11 @@ pub fn analyze(isel: *Select, air_body: []const Air.Inst.Index, outermost: bool)
                     break :param_vi try param_it.param(isel, param_ty);
                 } orelse continue;
                 defer param_vi.deref(isel);
-                const passed_vi = switch (param_vi.parent(isel)) {
-                    .unallocated, .stack_slot => param_vi,
-                    .value, .constant, .stack_address => unreachable,
-                    .address => |address_vi| address_vi,
-                };
-                switch (passed_vi.parent(isel)) {
-                    .unallocated => {},
-                    .stack_slot => |stack_slot| {
-                        assert(stack_slot.base == .sp);
-                        isel.stack_size = @max(
-                            isel.stack_size,
-                            stack_slot.offset + @as(u24, @intCast(passed_vi.size(isel))),
-                        );
-                    },
-                    .value, .constant, .address, .stack_address => unreachable,
-                }
-
                 try isel.analyzeUse(arg);
+
             }
+            // With the padding, which the callee can overwrite: a tail call writes its own arguments there.
+            isel.stack_size = @max(isel.stack_size, param_it.stackSize());
 
             var ret_it: CallAbiIterator = .init;
             if (try ret_it.ret(isel, isel.callInfoCc(call_info), isel.air.typeOfIndex(air_inst_index, ip))) |ret_vi| {

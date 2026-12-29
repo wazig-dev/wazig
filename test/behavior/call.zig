@@ -1245,6 +1245,61 @@ test "return a struct argument on the stack that is also read as an integer" {
     try expect(bits == @as(u64, @bitCast([2]f32{ 9, 10 })));
     try expect(floats.a[0] == 9 and floats.a[1] == 10 and floats.b[0] == 11 and floats.b[1] == 12);
 }
+test "tail call with arguments on the stack keeps the variables of the caller" {
+    if (builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_c and builtin.os.tag == .windows) return error.SkipZigTest; // MSVC doesn't support always tail calls
+
+    const S = struct {
+        noinline fn add(p: *const u8, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, x: u8) callconv(.c) u8 {
+            return p.* + x;
+        }
+        noinline fn forward(p: *const u8, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, x: u8) callconv(.c) u8 {
+            var local: u8 = 100;
+            std.mem.doNotOptimizeAway(&local);
+            return @call(.always_tail, add, .{ p, a, b, c, d, e, f, g, x + 1 });
+        }
+        noinline fn call(x: u8) u8 {
+            var local: u8 = x;
+            std.mem.doNotOptimizeAway(&local);
+            return forward(&local, 1, 2, 3, 4, 5, 6, 7, 5);
+        }
+    };
+    try expect(S.call(50) == 56);
+}
+
+test "read a part of a float in a struct or union argument" {
+    const S = struct {
+        const Struct = extern struct { a: f64 };
+        const Union = extern union { a: f64, b: f64 };
+        const Unaligned = extern struct { a: u32, b: f64 align(4) };
+        noinline fn first(x: Struct, y: Union) callconv(.c) u64 {
+            return @bitCast([2]u32{ @as(*const u32, @ptrCast(&x)).*, @as(*const u32, @ptrCast(&y)).* });
+        }
+        noinline fn copy(
+            first_int: *u32,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            x: Unaligned,
+        ) callconv(.c) Unaligned {
+            first_int.* = @as(*const u32, @ptrCast(&x)).*;
+            return x;
+        }
+    };
+    const a: f64 = 1.1;
+    const b: f64 = 2.3;
+    const result: [2]u32 = @bitCast(S.first(.{ .a = a }, .{ .a = b }));
+    try expect(result[0] == @as([2]u32, @bitCast(a))[0]);
+    try expect(result[1] == @as([2]u32, @bitCast(b))[0]);
+
+    var int: u32 = undefined;
+    const copy = S.copy(&int, 1, 2, 3, 4, 5, 6, 7, .{ .a = 3, .b = 4.5 });
+    try expect(int == 3 and copy.a == 3 and copy.b == 4.5);
+}
 test "undefined bits above small C parameters and results are ignored" {
     if (builtin.zig_backend == .stage2_c) return error.SkipZigTest;
     // It calls functions with wider types than they have, which only works if AAPCS64 allows it.
