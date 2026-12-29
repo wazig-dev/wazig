@@ -78,6 +78,10 @@ const Context = struct {
         missing_import.expectStdErrMatch("unknown import: `program::__stack_pointer`");
         missing_import.expectExitCode(1);
 
+        // One import: of a global, or of a table.
+        c.expectText(c.link(&.{}, &.{"equal_imports.c"}), &.{"\x01\x03env\x06import\x03\x7f\x00"});
+        c.expectText(c.link(&.{ "-DTABLES", "-mreference-types" }, &.{"equal_imports.c"}), &.{"\x01\x03env\x06import\x01\x6f\x00\x00"});
+
         const heap = c.link(&.{"-Wl,--initial-heap=196608,--no-growable-memory"}, &.{"options.c"});
         c.expect(heap, &.{}, "pages", "5\n");
         c.expect(heap, &.{}, "cannot_grow", "1\n");

@@ -38,8 +38,8 @@ binary_bytes: ArrayList(u8) = .empty,
 missing_exports: std.array_hash_map.Auto(String, void) = .empty,
 function_imports: std.array_hash_map.Auto(String, Wasm.FunctionImportId) = .empty,
 intrinsic_function_imports: std.array_hash_map.Auto(String, Wasm.FunctionType.Index) = .empty,
-/// Symbols that are not in `function_imports`, because the symbol in the value is the same import.
-merged_function_imports: std.array_hash_map.Auto(String, String) = .empty,
+/// Symbols that are not in the table of their imports, because the symbol in the value is the same import.
+merged_imports: std.array_hash_map.Auto(String, String) = .empty,
 /// Function aliases emitted after function symbols.
 function_export_symbols: std.array_hash_map.Auto(String, FunctionExportSymbol) = .empty,
 global_imports: std.array_hash_map.Auto(String, Wasm.GlobalImportId) = .empty,
@@ -302,7 +302,7 @@ pub fn clear(f: *Flush) void {
     f.data_segment_groups.clearRetainingCapacity();
     f.binary_bytes.clearRetainingCapacity();
     f.intrinsic_function_imports.clearRetainingCapacity();
-    f.merged_function_imports.clearRetainingCapacity();
+    f.merged_imports.clearRetainingCapacity();
     f.function_export_symbols.clearRetainingCapacity();
     f.data_exports.clearRetainingCapacity();
     f.indirect_function_table.clearRetainingCapacity();
@@ -332,7 +332,7 @@ pub fn deinit(f: *Flush, gpa: Allocator) void {
     f.missing_exports.deinit(gpa);
     f.function_imports.deinit(gpa);
     f.intrinsic_function_imports.deinit(gpa);
-    f.merged_function_imports.deinit(gpa);
+    f.merged_imports.deinit(gpa);
     f.function_export_symbols.deinit(gpa);
     f.global_imports.deinit(gpa);
     f.tag_imports.deinit(gpa);
@@ -1030,7 +1030,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
 
     if (diags.hasErrors()) return error.AlreadyReported;
 
-    if (!is_obj) try f.mergeFunctionImports(wasm);
+    if (!is_obj) try f.mergeImports(wasm);
 
     if (is_obj) {
         var primary_names: std.StringHashMapUnmanaged(void) = .empty;
@@ -1178,9 +1178,14 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     // An indirect call and the options need the table even if it has no function.
     const uses_first_table = for (wasm.objects.items) |*object| {
         if (object.is_included and object.uses_first_table) break true;
-    } else false;
+    } else wasm.pic != .none and marked: {
+        // An object that was linked from one without relocations and one with them.
+        const import = wasm.object_table_imports.getPtr(wasm.preloaded_strings.__indirect_function_table);
+        break :marked if (import) |i| i.flags.no_strip else false;
+    };
     if (f.indirect_function_table.entries.len > 0 or has_indirect_call or
-        (!is_obj and (uses_first_table or wasm.import_table or wasm.export_table)))
+        (!is_obj and (uses_first_table or wasm.keeps_table or
+            wasm.table_imports.contains(wasm.preloaded_strings.__indirect_function_table))))
     {
         const table_size = std.math.add(
             u32,
@@ -4057,7 +4062,52 @@ fn chooseImportTypes(f: *Flush, wasm: *Wasm) !void {
     }
 }
 
-/// Different symbols can import the same function, but a component can't have an import twice.
+/// Different symbols can be the same import.
+fn mergeImports(f: *Flush, wasm: *Wasm) Allocator.Error!void {
+    // A component can't have an import twice.
+    try f.mergeFunctionImports(wasm);
+
+    const gpa = wasm.base.comp.gpa;
+    const env = wasm.preloaded_strings.env;
+    var globals: std.array_hash_map.Auto(struct { String, String, Wasm.ObjectGlobal.Type }, String) = .empty;
+    defer globals.deinit(gpa);
+    var i: usize = 0;
+    while (i < f.global_imports.entries.len) {
+        const symbol = f.global_imports.keys()[i];
+        const id = f.global_imports.values()[i];
+        const gop = try globals.getOrPut(gpa, .{ id.moduleName(wasm).unwrap() orelse env, id.importName(wasm), id.globalType(wasm) });
+        if (gop.found_existing) {
+            try f.merged_imports.put(gpa, symbol, gop.value_ptr.*);
+            f.global_imports.orderedRemoveAt(i);
+        } else {
+            gop.value_ptr.* = symbol;
+            i += 1;
+        }
+    }
+
+    var tables: std.array_hash_map.Auto(struct { String, String, std.wasm.RefType, u32, ?u32 }, String) = .empty;
+    defer tables.deinit(gpa);
+    i = 0;
+    while (i < wasm.table_imports.entries.len) {
+        const symbol = wasm.table_imports.keys()[i];
+        const import = wasm.table_imports.values()[i].value(wasm);
+        // Its size is not known yet.
+        if (symbol == wasm.preloaded_strings.__indirect_function_table) {
+            i += 1;
+            continue;
+        }
+        const max: ?u32 = if (import.flags.limits_has_max) import.limits_max else null;
+        const gop = try tables.getOrPut(gpa, .{ import.module_name, import.name, import.flags.ref_type.to(), import.limits_min, max });
+        if (gop.found_existing) {
+            try f.merged_imports.put(gpa, symbol, gop.value_ptr.*);
+            wasm.table_imports.orderedRemoveAt(i);
+        } else {
+            gop.value_ptr.* = symbol;
+            i += 1;
+        }
+    }
+}
+
 fn mergeFunctionImports(f: *Flush, wasm: *Wasm) Allocator.Error!void {
     const gpa = wasm.base.comp.gpa;
     const Import = struct { String, String, Wasm.FunctionType.Index };
@@ -4076,7 +4126,7 @@ fn mergeFunctionImports(f: *Flush, wasm: *Wasm) Allocator.Error!void {
         const module_name = id.moduleName(wasm).unwrap() orelse wasm.preloaded_strings.env;
         const gop = symbols.getOrPutAssumeCapacity(.{ module_name, id.importName(wasm), id.functionType(wasm) });
         if (gop.found_existing) {
-            try f.merged_function_imports.put(gpa, symbol, gop.value_ptr.*);
+            try f.merged_imports.put(gpa, symbol, gop.value_ptr.*);
             f.function_imports.orderedRemoveAt(i);
         } else {
             gop.value_ptr.* = symbol;
@@ -5366,7 +5416,7 @@ fn appendMemoryAddr(wasm: *const Wasm, bytes: *ArrayList(u8), vaddr: u64) Alloca
 /// See https://github.com/WebAssembly/tool-conventions/blob/main/DynamicLinking.md
 fn emitDylinkSection(f: *const Flush, wasm: *const Wasm, binary_bytes: *ArrayList(u8)) Allocator.Error!void {
     const gpa = wasm.base.comp.gpa;
-    const Subsection = enum(u8) { mem_info = 1, needed = 2, export_info = 3, import_info = 4 };
+    const Subsection = enum(u8) { mem_info = 1, needed = 2, export_info = 3, import_info = 4, runtime_path = 5 };
 
     const header_offset = try reserveCustomSectionHeader(gpa, binary_bytes);
     defer writeCustomSectionHeader(binary_bytes, header_offset);
@@ -5443,6 +5493,13 @@ fn emitDylinkSection(f: *const Flush, wasm: *const Wasm, binary_bytes: *ArrayLis
             try appendString(gpa, binary_bytes, import.name.slice(wasm));
             try appendLeb128(gpa, binary_bytes, import.flags.toAbiInteger());
         }
+    }
+
+    if (wasm.rpath_list.len > 0) {
+        const sub_offset = try reserveCustomSectionHeader(gpa, binary_bytes);
+        defer replaceHeader(binary_bytes, sub_offset, @backingInt(Subsection.runtime_path));
+        try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(wasm.rpath_list.len)));
+        for (wasm.rpath_list) |path| try appendString(gpa, binary_bytes, path);
     }
 }
 

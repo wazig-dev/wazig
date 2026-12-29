@@ -41,6 +41,7 @@ pub fn build(b: *std.Build) void {
         }
         test_context.addDependencies(linker);
         test_context.addThreadLocalExport(linker);
+        test_context.addSymbolic(linker);
     }
     test_context.addFunctionIndex();
     test_context.addAddress32();
@@ -183,6 +184,20 @@ const Context = struct {
         // One export with its name and its flags, and a memory that is not shared.
         const expected: []const []const u8 = &.{ "\x01\x05value\x80\x02", "\x03env\x06memory\x02\x00" };
         c.link_step.dependOn(&c.b.addCheckFile(module, .{ .expected_matches = expected }).step);
+    }
+
+    /// With `-Bsymbolic`, the library does not import the addresses of its own variables. This one also
+    /// needs no function table.
+    fn addSymbolic(c: Context, linker: Linker) void {
+        const command = c.link(linker, &.{ "build-lib", "-dynamic", "-Bsymbolic", "-rpath", "/libs" }, .{ .extension = "c" });
+        command.addFileArg(c.b.path("symbolic.c"));
+        const module = command.addPrefixedOutputFileArg("-femit-bin=", "symbolic.wasm");
+        // The part of `dylink.0` for `-rpath`.
+        c.link_step.dependOn(&c.b.addCheckFile(module, .{ .expected_matches = &.{"\x05\x07\x01\x05/libs"} }).step);
+        const run = c.b.addSystemCommand(&.{ "wasmtime", "run", "--invoke", "next" });
+        preload(run, "env", c.b.path("environment_small.wat"));
+        run.addFileArg(module);
+        c.expectOutput(run, command, "41\n");
     }
 
     /// The index of a function does not depend on where the module is loaded. `wasm-ld` does not support it.

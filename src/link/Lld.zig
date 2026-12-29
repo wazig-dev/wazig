@@ -192,6 +192,8 @@ const Wasm = struct {
     /// When true, will allow undefined symbols
     import_symbols: bool,
     fatal_warnings: bool,
+    rpath_list: []const []const u8,
+    bind_global_refs_locally: bool,
     options: link.WasmLdOptions,
     wit_path: ?[]const u8,
     wit_world: ?[]const u8,
@@ -236,6 +238,8 @@ const Wasm = struct {
             .export_symbol_names = options.export_symbol_names,
             .import_symbols = options.import_symbols,
             .fatal_warnings = options.fatal_warnings,
+            .rpath_list = options.rpath_list,
+            .bind_global_refs_locally = options.bind_global_refs_locally,
             .options = options.wasm_ld,
             .wit_path = options.wit_path,
             .wit_world = options.wit_world,
@@ -2190,10 +2194,12 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
 
         if (comp.config.output_mode == .Lib and comp.config.link_mode == .dynamic) {
             try argv.append("--shared");
+            if (wasm.bind_global_refs_locally) try argv.append("-Bsymbolic");
         }
         if (comp.config.pie) {
             try argv.append("--pie");
         }
+        for (wasm.rpath_list) |rpath| try argv.appendSlice(&.{ "-rpath", rpath });
 
         try argv.appendSlice(&.{ "-o", full_out_path });
 

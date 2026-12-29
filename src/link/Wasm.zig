@@ -96,6 +96,12 @@ component_types: []const []const u8 = &.{},
 wasi_adapter_path: ?[]const u8 = null,
 /// When true, will import the function table from the host environment.
 import_table: bool,
+/// Whether an option asks for the function table, so the output has it even if nothing uses it.
+keeps_table: bool = false,
+/// Whether a shared library uses its own definitions, even if another module defines the symbols, too.
+binds_locally: bool = false,
+/// Where a dynamic linker looks for shared libraries.
+rpath_list: []const []const u8 = &.{},
 /// Whether the output needs a dynamic linker, which chooses the addresses of its data and functions.
 pic: Pic = .none,
 /// When true, will export the function table to the host environment.
@@ -724,7 +730,7 @@ pub fn isUndefinedWeakFunction(wasm: *const Wasm, name: String) bool {
     if (wasm.flush_buffer.function_imports.get(name)) |id| {
         if (id.flags(wasm).binding == .strong) return false;
     }
-    if (wasm.flush_buffer.merged_function_imports.contains(name)) return false;
+    if (wasm.flush_buffer.merged_imports.contains(name)) return false;
     if (wasm.function_exports.contains(name) or wasm.hidden_function_exports.contains(name)) return false;
     const import = wasm.object_function_imports.getPtr(name) orelse return false;
     if (import.flags.binding != .weak) return false;
@@ -927,7 +933,7 @@ pub const OutputFunctionIndex = enum(u32) {
             wasm.flush_buffer.function_imports.entries.len + i,
         ));
         if (FunctionIndex.fromSymbolName(wasm, name)) |i| return fromFunctionIndex(wasm, i);
-        const other_name = wasm.flush_buffer.merged_function_imports.get(name) orelse return null;
+        const other_name = wasm.flush_buffer.merged_imports.get(name) orelse return null;
         return fromSymbolNameOptional(wasm, other_name);
     }
 };
@@ -1028,7 +1034,8 @@ pub const GlobalIndex = enum(u32) {
 
     /// Returns null if the output does not have the global.
     pub fn fromSymbolNameOptional(wasm: *const Wasm, name: String) ?GlobalIndex {
-        if (wasm.flush_buffer.global_imports.getIndex(name)) |i| return @fromBackingInt(@intCast(i));
+        const f = &wasm.flush_buffer;
+        if (f.global_imports.getIndex(f.merged_imports.get(name) orelse name)) |i| return @fromBackingInt(@intCast(i));
         if (name == wasm.preloaded_strings.__heap_base) return fromResolution(wasm, .__heap_base);
         if (name == wasm.preloaded_strings.__heap_end) return fromResolution(wasm, .__heap_end);
         if (name == wasm.preloaded_strings.__memory_base) return fromResolution(wasm, .__memory_base);
@@ -1055,7 +1062,7 @@ pub const TableIndex = enum(u32) {
     }
 
     pub fn fromSymbolName(wasm: *const Wasm, name: String) TableIndex {
-        if (wasm.table_imports.getIndex(name)) |idx| {
+        if (wasm.table_imports.getIndex(wasm.flush_buffer.merged_imports.get(name) orelse name)) |idx| {
             return @fromBackingInt(@intCast(idx));
         }
         const import = wasm.object_table_imports.getPtr(name).?;
@@ -4474,7 +4481,7 @@ pub const InitFunc = extern struct {
         const f = &wasm.flush_buffer;
         const name = init_func.symbol_name.unwrap() orelse
             return init_func.function_index.unwrap().?.ptr(wasm).type_index.ptr(wasm);
-        const type_index = if (f.function_imports.get(f.merged_function_imports.get(name) orelse name)) |id|
+        const type_index = if (f.function_imports.get(f.merged_imports.get(name) orelse name)) |id|
             id.functionType(wasm)
         else
             FunctionIndex.fromSymbolName(wasm, name).?.ptr(wasm).typeIndex(wasm);
@@ -4703,6 +4710,9 @@ pub fn createEmpty(
 
         .string_bytes = .empty,
         .import_table = options.import_table or Pic.init(comp) != .none,
+        .keeps_table = options.import_table or options.export_table,
+        .binds_locally = options.bind_global_refs_locally,
+        .rpath_list = options.rpath_list,
         .pic = .init(comp),
         .export_table = options.export_table,
         .growable_table = options.growable_table,
@@ -6725,7 +6735,7 @@ pub fn isDynamicSymbol(wasm: *const Wasm, got: GotGlobal) bool {
             }
         },
     };
-    return !flags.visibility_hidden and (!defined or wasm.pic == .shared_library);
+    return !flags.visibility_hidden and (!defined or (wasm.pic == .shared_library and !wasm.binds_locally));
 }
 
 /// The import that holds the address of an extern of Zig code, if there is one.
