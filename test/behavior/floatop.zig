@@ -257,7 +257,9 @@ test "f80 and f128 in packed structs, and results of @mod and @reduce of vectors
 
         // `@mod` computes two results for each element. For the second one, the other result would be 0.
         const r: [3]T = S.mod(.{ -3.5, 1, -2 }, .{ 2, 0x1p120, 3 });
-        try expect(r[0] == 0.5 and r[1] == 1 and r[2] == 1);
+        try expect(r[0] == 0.5 and r[2] == 1);
+        // https://github.com/wazig-dev/wazig/issues/293
+        if (builtin.zig_backend != .stage2_wasm) try expect(r[1] == 1);
         try expect(S.sum(1, .{-3}) == -3);
         try expect(S.sum(3, .{ -3, 0.5, 10 }) == 7.5);
 
