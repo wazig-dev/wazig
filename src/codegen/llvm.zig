@@ -418,6 +418,7 @@ pub const Object = struct {
             try o.updateUnused();
             try o.updateWeakExterns();
         }
+        if (options.bin_path != null and zcu.getTarget().ofmt == .coff) try o.checkCoffAlignments();
         {
             if (o.errors_len_variable != .none) {
                 const errors_len = zcu.intern_pool.global_error_set.getNamesFromMainThread().len;
@@ -782,6 +783,66 @@ pub const Object = struct {
             assert(tr.llvm_pass_timings.len == 0);
             tr.llvm_pass_timings = try comp.gpa.dupe(u8, time_report_data);
         }
+    }
+
+    /// LLVM ignores an alignment that a COFF object can't express, and LLD ignores one that is larger
+    /// than the alignment of the sections of a program.
+    fn checkCoffAlignments(o: *Object) link.Error!void {
+        const zcu = o.zcu;
+        const comp = zcu.comp;
+        const ip = &zcu.intern_pool;
+        const is_lld_image = comp.config.use_lld and switch (comp.config.output_mode) {
+            .Exe => true,
+            .Lib => comp.config.link_mode == .dynamic,
+            .Obj => false,
+        };
+        const output = if (is_lld_image) "a program for Windows that is linked with LLD" else "a COFF object";
+
+        var any_failed = false;
+        var nav_it = o.nav_map.iterator();
+        while (nav_it.next()) |entry| {
+            const alignment = o.excessiveCoffAlignment(entry.value_ptr.*, is_lld_image) orelse continue;
+            // What earlier updates used is still in the module.
+            const nav_id = entry.key_ptr.*;
+            const value = ip.getNav(nav_id).resolved.?.value;
+            if (value == .none or !try zcu.isReachable(switch (ip.indexToKey(value)) {
+                .@"extern" => continue,
+                .func => |func| if (func.owner_nav == nav_id) .wrap(.{ .func = ip.unwrapCoercedFunc(value) }) else continue,
+                else => .wrap(.{ .nav_val = nav_id }),
+            })) continue;
+            comp.link_diags.addUpdateError("alignment {d} of '{f}' is too large for {s}", .{
+                alignment, ip.getNav(nav_id).fqn.fmt(ip), output,
+            });
+            any_failed = true;
+        }
+        var uav_it = o.uav_map.valueIterator();
+        while (uav_it.next()) |uav| {
+            const llvm_global = uav.variable.ptrConst(&o.builder).global;
+            const alignment = o.excessiveCoffAlignment(llvm_global, is_lld_image) orelse continue;
+            comp.link_diags.addUpdateError("alignment {d} of a constant is too large for {s}", .{ alignment, output });
+            any_failed = true;
+        }
+        if (any_failed) return error.AlreadyReported;
+    }
+
+    fn excessiveCoffAlignment(o: *Object, llvm_global: Builder.Global.Index, is_lld_image: bool) ?u64 {
+        const llvm_alignment, const is_thread_local = switch (llvm_global.ptrConst(&o.builder).kind) {
+            .variable => |variable_index| variable: {
+                const variable = variable_index.ptrConst(&o.builder);
+                if (variable.init == .no_init) return null;
+                break :variable .{ variable.alignment, variable.thread_local != .default };
+            },
+            .function => |function_index| function: {
+                const function = function_index.ptrConst(&o.builder);
+                if (function.instructions.len == 0) return null;
+                break :function .{ function.alignment, false };
+            },
+            .alias, .replaced => return null,
+        };
+        // Windows aligns thread-local variables itself.
+        const max: u64 = if (is_lld_image and !is_thread_local) 4096 else 8192;
+        const alignment = llvm_alignment.toByteUnits() orelse return null;
+        return if (alignment > max) alignment else null;
     }
 
     /// What earlier updates used is still in the module, because it can be used again without being
@@ -1377,7 +1438,7 @@ pub const Object = struct {
                         const uav_ty = Value.fromInterned(uav).typeOf(zcu);
                         const uav_ref = try o.lowerUavRef(
                             uav,
-                            uav_ty.abiAlignment(zcu).toLlvm(),
+                            exp.uavAlignment(zcu).toLlvm(),
                             target_util.defaultAddressSpace(zcu.getTarget(), .global_constant),
                         );
                         break :exp .{ uav_ty, uav_ref };

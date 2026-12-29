@@ -2933,7 +2933,7 @@ fn navSection(
     )).symbol(coff);
 }
 /// Makes a node for the NAV in the section which it needs, or deletes the relocations in the node that
-/// it has. In an incremental update, it can need another section or a larger alignment than before.
+/// it has. In an incremental update, it can need another section or alignment than before.
 fn placeNav(
     coff: *Coff,
     zcu: *Zcu,
@@ -2946,8 +2946,11 @@ fn placeNav(
     const sec_si = try coff.navSection(zcu, zcu.intern_pool.getNav(nav_index).resolved.?);
     if (si.get(coff).ni.unwrap()) |ni| {
         si.deleteLocationRelocs(coff);
-        if (ni.parent(&coff.mf) == sec_si.get(coff).ni) {
-            if (alignment.compare(.gt, ni.alignment(&coff.mf))) try ni.realign(gpa, &coff.mf, alignment);
+        const old_alignment = ni.alignment(&coff.mf);
+        const was_excessive = old_alignment.toByteUnits() > coff.maxAlignment(sec_si.node(coff)) and
+            alignment.compare(.lt, old_alignment);
+        if (ni.parent(&coff.mf) == sec_si.get(coff).ni and !was_excessive) {
+            if (alignment.compare(.gt, old_alignment)) try ni.realign(gpa, &coff.mf, alignment);
             return;
         }
         // The old node stays in the output, because nodes cannot be deleted yet.
@@ -3822,11 +3825,9 @@ fn flushSectionAlignments(coff: *Coff) !void {
     for (coff.object_section_table.values()) |si| {
         const header = si.get(coff).section_number.header(coff);
         var flags = coff.targetLoad(&header.flags);
-        const alignment = coff.contentAlignment(si.node(coff)).max(.fromByteUnits(flags.ALIGN.toByteUnits() orelse 1));
-        if (alignment.toByteUnits() > max_header_alignment) return coff.base.comp.link_diags.fail(
-            "alignment {d} in section '{s}' is too large for a COFF object",
-            .{ alignment.toByteUnits(), coff.getNode(si.node(coff)).object_section.name(coff).toSlice(coff) },
-        );
+        const alignment = coff.contentAlignment(si.node(coff))
+            .min(.fromByteUnits(max_header_alignment)) // What is larger is not used any more, see `checkAlignments`.
+            .max(.fromByteUnits(flags.ALIGN.toByteUnits() orelse 1));
         flags.ALIGN = .fromByteUnits(@intCast(alignment.toByteUnits()));
         coff.targetStore(&header.flags, flags);
     }
@@ -6054,6 +6055,8 @@ pub fn flush(
     while (try coff.resolve()) {}
     while (try coff.idle()) {}
 
+    try coff.checkAlignments();
+
     // This has to occur after all other flushMoved / flushResized have resolved,
     // but it will also generate one more set of resizes and moves.
     if (coff.symbol_table.pending_shrink) {
@@ -6083,6 +6086,15 @@ pub fn flush(
         try coff.flushTlsAlignment();
     }
     while (try coff.idle()) {}
+    if (coff.isImage()) {
+        while (coff.alignImageSections() catch |err| switch (err) {
+            else => |e| return e,
+            error.MappedFileIo => return comp.link_diags.fail(
+                "linker failed to align sections: {t}",
+                .{coff.mf.io_err.?},
+            ),
+        }) while (try coff.idle()) {};
+    }
 
     if (coff.isImage())
         try coff.reportUndefs()
@@ -6122,6 +6134,8 @@ fn flushTlsAlignment(coff: *Coff) !void {
     while (section_oni.unwrap()) |section_ni| : (section_oni = section_ni.next(&coff.mf)) {
         alignment = alignment.max(coff.contentAlignment(section_ni));
     }
+    // What is larger is not used any more, see `checkAlignments`.
+    alignment = alignment.min(.fromByteUnits(max_header_alignment));
 
     const directory_slice = tls_used_sym.ni.unwrap().?.slice(&coff.mf)[tls_used_sym.nodeOffset(coff)..];
     switch (coff.targetLoad(&coff.optionalHeaderStandardPtr().magic)) {
@@ -6132,10 +6146,7 @@ fn flushTlsAlignment(coff: *Coff) !void {
             const directory: *Directory = @ptrCast(@alignCast(directory_slice));
             var characteristics = coff.targetLoad(&directory.characteristics);
             alignment = alignment.max(.fromByteUnits(characteristics.alignment.toByteUnits() orelse 1));
-            if (alignment.toByteUnits() > max_header_alignment) return coff.base.comp.link_diags.fail(
-                "alignment {d} is too large for a thread-local variable",
-                .{alignment.toByteUnits()},
-            );
+
             characteristics.alignment = .fromByteUnits(@intCast(alignment.toByteUnits()));
             coff.targetStore(&directory.characteristics, characteristics);
         },
@@ -6207,6 +6218,102 @@ fn alignObjectSections(coff: *Coff) !void {
             try prev_ni.growExact(gpa, mf, aligned_offset - prev_offset);
         }
     }
+}
+
+/// The largest alignment in memory: Windows loads a program at a multiple of this.
+const max_image_alignment = 64 * 1024;
+
+/// The largest alignment for something in an object section.
+fn maxAlignment(coff: *Coff, section_ni: MappedFile.Node.Index) u64 {
+    if (!coff.isImage()) return max_header_alignment;
+    const tls_si = coff.pseudo_section_table.get(.@".tls") orelse return max_image_alignment;
+    return if (section_ni.parent(&coff.mf) == tls_si.get(coff).ni) max_header_alignment else max_image_alignment;
+}
+
+/// Only declarations and constants can have an alignment that is too large, because an input object can't
+/// express it.
+fn checkAlignments(coff: *Coff) link.Error!void {
+    const comp = coff.base.comp;
+    const zcu = comp.zcu orelse return;
+    const ip = &zcu.intern_pool;
+    const output = if (coff.isImage()) "a program for Windows" else "a COFF object";
+    var any_failed = false;
+    for (coff.navs.keys(), coff.navs.values()) |nav_index, si| {
+        const ni = si.get(coff).ni.unwrap() orelse continue;
+        const alignment = ni.alignment(&coff.mf).toByteUnits();
+        if (alignment <= max_header_alignment) continue;
+        // An incremental update keeps what is not used any more.
+        const resolved = ip.getNav(nav_index).resolved orelse continue;
+        const max_alignment = coff.maxAlignment(ni.parent(&coff.mf).unwrap().?);
+        if (resolved.value == .none or alignment <= max_alignment) continue;
+        if (!try zcu.isReachable(switch (ip.indexToKey(resolved.value)) {
+            .@"extern" => continue,
+            .func => |func| if (func.owner_nav == nav_index) .wrap(.{ .func = ip.unwrapCoercedFunc(resolved.value) }) else continue,
+            else => .wrap(.{ .nav_val = nav_index }),
+        })) continue;
+        comp.link_diags.addUpdateError("alignment {d} of '{f}' is too large for {s}{s}", .{
+            alignment,
+            ip.getNav(nav_index).fqn.fmt(ip),
+            if (coff.isImage() and max_alignment == max_header_alignment) "a thread-local variable in " else "",
+            output,
+        });
+        any_failed = true;
+    }
+    for (coff.uavs.values()) |uav| {
+        const ni = uav.si.get(coff).ni.unwrap() orelse continue;
+        const alignment = ni.alignment(&coff.mf).toByteUnits();
+        if (alignment <= coff.maxAlignment(ni.parent(&coff.mf).unwrap().?)) continue;
+        comp.link_diags.addUpdateError("alignment {d} of a constant is too large for {s}", .{ alignment, output });
+        any_failed = true;
+    }
+    if (any_failed) return error.AlreadyReported;
+}
+/// The alignment that the content of a node needs, up to `max_image_alignment`. The alignment of the
+/// node itself can be larger or smaller.
+fn deepContentAlignment(coff: *Coff, ni: MappedFile.Node.Index) Alignment {
+    const mf = &coff.mf;
+    _, const size = ni.location(mf).resolve(mf);
+    if (size == 0) return .@"1";
+    var child_oni = ni.first(mf);
+    // What is larger is not used any more, see `checkAlignments`.
+    if (child_oni == .none) return ni.alignment(mf).min(.fromByteUnits(max_image_alignment));
+    var alignment: Alignment = .@"1";
+    while (child_oni.unwrap()) |child_ni| : (child_oni = child_ni.next(mf))
+        alignment = alignment.max(coff.deepContentAlignment(child_ni));
+    return alignment;
+}
+
+/// The sections of an image are aligned to `section_alignment` in memory, but their content can need more.
+/// There must be no gap between two sections, so the one before such a section gets larger. Returns
+/// whether something moved.
+fn alignImageSections(coff: *Coff) !bool {
+    const mf = &coff.mf;
+    const section_alignment = coff.optionalHeaderField(.section_alignment);
+    var any_moved = false;
+    for (coff.section_table.values(), 0..) |*section, section_index| {
+        const sym = section.si.get(coff);
+        const section_ni = sym.ni.unwrap().?;
+        const needed = coff.deepContentAlignment(section_ni);
+        if (needed.toByteUnits() <= section_alignment) continue;
+
+        var child_oni = section_ni.first(mf);
+        while (child_oni.unwrap()) |child_ni| : (child_oni = child_ni.next(mf)) {
+            const child_needed = coff.deepContentAlignment(child_ni);
+            if (child_needed.compare(.lte, child_ni.alignment(mf))) continue;
+            try child_ni.realign(coff.base.comp.gpa, mf, child_needed);
+            any_moved = true;
+        }
+        const old_rva = coff.section_table.values()[section_index].si.get(coff).rva;
+        const rva: u32 = @intCast(needed.forward(old_rva));
+        if (rva == old_rva) continue;
+        if (section_index > 0) {
+            const prev_size = &coff.sectionTableSlice()[section_index - 1].virtual_size;
+            coff.targetStore(prev_size, coff.targetLoad(prev_size) + (rva - old_rva));
+        }
+        try coff.virtualSlide(section_index, rva);
+        any_moved = true;
+    }
+    return any_moved;
 }
 
 /// Runs a single "resolution" task.
@@ -7734,7 +7841,7 @@ fn updateExportInner(
         .uav => |uav| @fromBackingInt(@intCast(@backingInt(try coff.uavSymbol(
             pt,
             uav,
-            Type.fromInterned(ip.typeOf(uav)).abiAlignment(zcu),
+            exp.uavAlignment(zcu),
         )))),
     };
     switch (exp.exported) {

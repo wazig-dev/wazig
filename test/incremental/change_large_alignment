@@ -1,0 +1,204 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip x86_64-linux-none-incremental-selfhosted-new-nopic
+#skip aarch64-macos-incremental-selfhosted-old-pie
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+#skip wasm32-wasi-none-incremental-llvm-old-nopic
+
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+var odd: [3]u8 = .{ 1, 2, 3 };
+var a: u32 align(4) = 1;
+const c: u32 align(4) = 2;
+var z: [100]u8 align(8) = undefined;
+var section: u32 align(4) linksection(".mine") = 3;
+
+noinline fn offset(ptr: anytype) usize {
+    return @intFromPtr(ptr) % @typeInfo(@TypeOf(ptr)).pointer.attrs.@"align".?;
+}
+pub fn main() void {
+    odd[0] += 1;
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{d} {d} {d} {d}\n", .{ offset(&a), offset(&c), offset(&z), offset(&section) }) catch {};
+}
+#}
+#update
+#check stdout {
+0 0 0 0
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+var odd: [3]u8 = .{ 1, 2, 3 };
+var a: u32 align(16384) = 1;
+const c: u32 align(4) = 2;
+var z: [100]u8 align(8) = undefined;
+var section: u32 align(4) linksection(".mine") = 3;
+
+noinline fn offset(ptr: anytype) usize {
+    return @intFromPtr(ptr) % @typeInfo(@TypeOf(ptr)).pointer.attrs.@"align".?;
+}
+pub fn main() void {
+    odd[0] += 1;
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{d} {d} {d} {d}\n", .{ offset(&a), offset(&c), offset(&z), offset(&section) }) catch {};
+}
+#}
+#update
+#check stdout {
+0 0 0 0
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+var odd: [3]u8 = .{ 1, 2, 3 };
+var a: u32 align(16384) = 1;
+const c: u32 align(32768) = 2;
+var z: [100]u8 align(65536) = undefined;
+var section: u32 align(8192) linksection(".mine") = 3;
+
+noinline fn offset(ptr: anytype) usize {
+    return @intFromPtr(ptr) % @typeInfo(@TypeOf(ptr)).pointer.attrs.@"align".?;
+}
+pub fn main() void {
+    odd[0] += 1;
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{d} {d} {d} {d}\n", .{ offset(&a), offset(&c), offset(&z), offset(&section) }) catch {};
+}
+#}
+#update
+#check stdout {
+0 0 0 0
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+var odd: [3]u8 = .{ 1, 2, 3 };
+var a: u32 align(4) = 1;
+const c: u32 align(65536) = 2;
+var z: [100]u8 align(64) = undefined;
+var section: u32 align(65536) linksection(".mine") = 3;
+
+noinline fn offset(ptr: anytype) usize {
+    return @intFromPtr(ptr) % @typeInfo(@TypeOf(ptr)).pointer.attrs.@"align".?;
+}
+pub fn main() void {
+    odd[0] += 1;
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{d} {d} {d} {d}\n", .{ offset(&a), offset(&c), offset(&z), offset(&section) }) catch {};
+}
+#}
+#update
+#check stdout {
+0 0 0 0
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+var odd: [3]u8 = .{ 1, 2, 3 };
+var a: u32 align(131072) = 1;
+const c: u32 align(4) = 2;
+var z: [100]u8 align(8) = undefined;
+var section: u32 align(4) linksection(".mine") = 3;
+
+noinline fn offset(ptr: anytype) usize {
+    return @intFromPtr(ptr) % @typeInfo(@TypeOf(ptr)).pointer.attrs.@"align".?;
+}
+pub fn main() void {
+    odd[0] += 1;
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{d} {d} {d} {d}\n", .{ offset(&a), offset(&c), offset(&z), offset(&section) }) catch {};
+}
+#}
+#update
+#check errors {
+error: alignment 131072 of 'main.a' is too large for a program for Windows
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+var odd: [3]u8 = .{ 1, 2, 3 };
+var a: u32 align(4) = 1;
+const c: u32 align(4) = 2;
+var z: [100]u8 align(8) = undefined;
+var section: u32 align(4) linksection(".mine") = 3;
+
+noinline fn offset(ptr: anytype) usize {
+    return @intFromPtr(ptr) % @typeInfo(@TypeOf(ptr)).pointer.attrs.@"align".?;
+}
+pub fn main() void {
+    odd[0] += 1;
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{d} {d} {d} {d}\n", .{ offset(&a), offset(&c), offset(&z), offset(&section) }) catch {};
+}
+#}
+#update
+#check stdout {
+0 0 0 0
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+var odd: [3]u8 = .{ 1, 2, 3 };
+var a: u32 align(4) = 1;
+threadlocal var t: u32 align(16384) = 4;
+const c: u32 align(4) = 2;
+var z: [100]u8 align(8) = undefined;
+var section: u32 align(4) linksection(".mine") = 3;
+
+noinline fn offset(ptr: anytype) usize {
+    return @intFromPtr(ptr) % @typeInfo(@TypeOf(ptr)).pointer.attrs.@"align".?;
+}
+pub fn main() void {
+    odd[0] += 1;
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{d} {d} {d} {d}\n", .{ offset(&a), offset(&c), offset(&z), offset(&section) + offset(&t) }) catch {};
+}
+#}
+#update
+#check errors {
+error: alignment 16384 of 'main.t' is too large for a thread-local variable in a program for Windows
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+var odd: [3]u8 = .{ 1, 2, 3 };
+var a: u32 align(4) = 1;
+threadlocal var t: u32 align(64) = 4;
+const c: u32 align(4) = 2;
+var z: [100]u8 align(8) = undefined;
+var section: u32 align(4) linksection(".mine") = 3;
+
+noinline fn offset(ptr: anytype) usize {
+    return @intFromPtr(ptr) % @typeInfo(@TypeOf(ptr)).pointer.attrs.@"align".?;
+}
+pub fn main() void {
+    odd[0] += 1;
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{d} {d} {d} {d}\n", .{ offset(&a), offset(&c), offset(&z), offset(&section) + offset(&t) }) catch {};
+}
+#}
+#update
+#check stdout {
+0 0 0 0
+#}

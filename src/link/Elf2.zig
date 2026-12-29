@@ -12849,6 +12849,8 @@ fn updateExportsInner(elf: *Elf, pt: Zcu.PerThread, export_indices: []const Zcu.
             .hidden => .HIDDEN,
             .protected => .PROTECTED,
         };
+        if (@"export".exported == .uav)
+            _ = try elf.uavMapIndex(@"export".exported.uav, @"export".uavAlignment(zcu));
         const gop = try definitions.getOrPut(gpa, @"export".opts.name);
         if (!gop.found_existing) {
             gop.value_ptr.* = .{

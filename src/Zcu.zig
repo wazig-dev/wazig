@@ -796,6 +796,17 @@ pub const Export = struct {
     opts: Options,
     src: LazySrcLoc,
     exported: Exported,
+    /// The explicit alignment of an exported UAV, because its value does not have one.
+    uav_align: Alignment = .none,
+
+    /// Asserts that a UAV is exported.
+    pub fn uavAlignment(exp: *const Export, zcu: *const Zcu) Alignment {
+        const abi_align = Value.fromInterned(exp.exported.uav).typeOf(zcu).abiAlignment(zcu);
+        return switch (exp.uav_align) {
+            .none => abi_align,
+            else => |a| a.maxStrict(abi_align),
+        };
+    }
 
     pub const Options = struct {
         name: InternPool.NullTerminatedString,

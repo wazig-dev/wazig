@@ -5682,6 +5682,10 @@ fn zirExport(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void
         .opts = options,
         .src = src,
         .exported = target,
+        .uav_align = switch (ptr_info.base_addr) {
+            .uav => |uav| Type.fromInterned(uav.orig_ty).ptrInfo(zcu).flags.alignment,
+            else => .none,
+        },
     });
 }
 

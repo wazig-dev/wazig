@@ -2697,6 +2697,8 @@ pub fn genExports(dg: *DeclGen, w: *Writer, exported: Zcu.Exported, export_indic
             exported.getValue(zcu).typeOf(zcu),
             .{ .identifier = extern_name },
             .{ .@"const" = is_const },
+            // Another declaration can use the same constant with a larger alignment. Then the definition
+            // has that one, and both must be the same. But it is allowed to leave this one out.
             exported.getAlign(zcu),
         );
         if (is_mangled and is_export) {

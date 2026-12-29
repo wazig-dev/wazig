@@ -86,3 +86,25 @@ test "exporting a function with a section" {
     try expect(@intFromPtr(&S.function) >= @intFromPtr(&S.__start_exported_functions));
     try expect(@intFromPtr(&S.function) < @intFromPtr(&S.__stop_exported_functions));
 }
+
+test "exporting constants without a declaration keeps their alignment" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        const names = [_][]const u8{ "exported_aligned_0", "exported_aligned_1", "exported_aligned_2", "exported_aligned_3" };
+        comptime {
+            for (names, 0..) |name, i| {
+                const constant: u32 align(128) = 1000 + i;
+                const pointer: *const u32 = &constant;
+                if (i % 2 == 0) @export(&constant, .{ .name = name }) else @export(pointer, .{ .name = name });
+            }
+        }
+    };
+    inline for (S.names, 0..) |name, i| {
+        var exported = @extern(*const u32, .{ .name = name });
+        _ = &exported;
+        try expect(exported.* == 1000 + i);
+        try expect(@intFromPtr(exported) % 128 == 0);
+    }
+}

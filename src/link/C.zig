@@ -64,7 +64,11 @@ types: std.ArrayList(RenderedType),
 bigint_types: std.array_hash_map.Auto(codegen.CType.BigInt, void),
 
 exported_navs: std.array_hash_map.Auto(InternPool.Nav.Index, String),
-exported_uavs: std.array_hash_map.Auto(InternPool.Index, String),
+exported_uavs: std.array_hash_map.Auto(InternPool.Index, struct {
+    code: String,
+    /// `.none` for the ABI alignment.
+    alignment: Alignment,
+}),
 /// The names of all current exports, with the export that defines each of them.
 export_names: std.array_hash_map.Auto(InternPool.NullTerminatedString, Zcu.Export.Index),
 
@@ -805,9 +809,8 @@ pub fn flush(c: *C, arena: Allocator, tid: Zcu.PerThread.Id, prog_node: std.Prog
     for (c.exported_navs.keys()) |nav| assert(need_navs.contains(nav));
     // ...but we *do* need to add exported UAVs to the set.
     try need_uavs.ensureUnusedCapacity(gpa, c.exported_uavs.count());
-    for (c.exported_uavs.keys()) |uav| {
-        const gop = need_uavs.getOrPutAssumeCapacity(uav);
-        if (!gop.found_existing) gop.value_ptr.* = .none;
+    for (c.exported_uavs.keys(), c.exported_uavs.values()) |uav, exported| {
+        need_uavs.putAssumeCapacityNoClobber(uav, exported.alignment);
     }
 
     // For every referenced NAV, some UAVs, C types, and lazy functions may be referenced.
@@ -1046,8 +1049,8 @@ pub fn flush(c: *C, arena: Allocator, tid: Zcu.PerThread.Id, prog_node: std.Prog
     f.appendBufAssumeCapacity(asm_aw.written());
 
     // UAV export block
-    for (c.exported_uavs.values()) |code| {
-        f.appendBufAssumeCapacity(code.get(c));
+    for (c.exported_uavs.values()) |exported| {
+        f.appendBufAssumeCapacity(exported.code.get(c));
     }
 
     // NAV export block
@@ -1275,7 +1278,15 @@ pub fn updateExports(
         };
         switch (exported) {
             .nav => |nav| try c.exported_navs.put(gpa, nav, code),
-            .uav => |uav| try c.exported_uavs.put(gpa, uav, code),
+            .uav => |uav| {
+                const abi_align = Value.fromInterned(uav).typeOf(zcu).abiAlignment(zcu);
+                var uav_align = abi_align;
+                for (exports_of_this.items) |exp_index| uav_align = uav_align.maxStrict(exp_index.ptr(zcu).uavAlignment(zcu));
+                try c.exported_uavs.put(gpa, uav, .{
+                    .code = code,
+                    .alignment = if (uav_align == abi_align) .none else uav_align,
+                });
+            },
         }
     }
 

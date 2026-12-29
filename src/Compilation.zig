@@ -3769,7 +3769,7 @@ fn flush(comp: *Compilation, arena: Allocator) (Io.Cancelable || Allocator.Error
                 .lto = comp.config.lto,
             }) catch |err| switch (err) {
                 error.Canceled, error.OutOfMemory => |e| return e,
-                error.AlreadyReported => {},
+                error.AlreadyReported => return, // there is no object to link
             };
 
             if (zcu_obj_path) |path| prelink: {

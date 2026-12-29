@@ -5870,6 +5870,10 @@ pub fn updateExports(
             },
             .uav => |uav_index| {
                 // Lower the UAV, as the export may be the only reference.
+                if (exp.uav_align != .none) {
+                    const gop = try wasm.overaligned_uavs.getOrPut(gpa, uav_index);
+                    gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.maxStrict(exp.uavAlignment(zcu)) else exp.uavAlignment(zcu);
+                }
                 const zds: ZcuDataStarts = .init(wasm);
                 _ = try wasm.refUav(uav_index);
                 try zds.finish(wasm, pt);

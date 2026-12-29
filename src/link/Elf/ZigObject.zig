@@ -1898,6 +1898,12 @@ pub fn updateExports(
         metadata.exports.clearRetainingCapacity();
     }
 
+    // A larger alignment gives a constant a new symbol, so do this first.
+    for (export_indices) |export_index| {
+        const exp = export_index.ptr(zcu);
+        if (exp.exported == .uav) _ = try self.uavSymbol(elf_file, pt, exp.exported.uav, exp.uavAlignment(zcu));
+    }
+
     for (export_indices) |export_index| {
         const exp = export_index.ptr(zcu);
         const exp_name = exp.opts.name.toSlice(&zcu.intern_pool);
@@ -1916,10 +1922,7 @@ pub fn updateExports(
                 _ = try self.getOrCreateMetadataForNav(zcu, nav);
                 break :blk self.navs.getPtr(nav).?;
             },
-            .uav => |uav| self.uavs.getPtr(uav) orelse blk: {
-                _ = try self.uavSymbol(elf_file, pt, uav, .none);
-                break :blk self.uavs.getPtr(uav).?;
-            },
+            .uav => |uav| self.uavs.getPtr(uav).?,
         };
         const sym_index = metadata.symbol_index;
         const esym_index = self.symbol(sym_index).esym_index;
