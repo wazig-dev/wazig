@@ -764,3 +764,117 @@ test "high byte registers next to memory operands in extended registers (x86_64)
     try expectEqual(0x12, S.swapBytes(0, 0, 0, 0, 0, &bytes));
     try expectEqual([2]u8{ 0x34, 0x34 }, bytes);
 }
+
+test "functions with the calling convention of Windows keep xmm6 to xmm15 (x86_64)" {
+    if (builtin.target.cpu.arch != .x86_64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_c) return error.SkipZigTest;
+
+    const S = struct {
+        const win64: std.lang.CallingConvention = .{ .x86_64_win = .{} };
+        const V = @Vector(2, u64);
+
+        fn clobbers() callconv(win64) void {
+            asm volatile (
+                \\ xorps %%xmm6, %%xmm6
+                \\ xorps %%xmm7, %%xmm7
+                \\ xorps %%xmm8, %%xmm8
+                \\ xorps %%xmm9, %%xmm9
+                \\ xorps %%xmm10, %%xmm10
+                \\ xorps %%xmm11, %%xmm11
+                \\ xorps %%xmm12, %%xmm12
+                \\ xorps %%xmm13, %%xmm13
+                \\ xorps %%xmm14, %%xmm14
+                \\ xorps %%xmm15, %%xmm15
+                ::: .{
+                  .xmm6 = true,
+                  .xmm7 = true,
+                  .xmm8 = true,
+                  .xmm9 = true,
+                  .xmm10 = true,
+                  .xmm11 = true,
+                  .xmm12 = true,
+                  .xmm13 = true,
+                  .xmm14 = true,
+                  .xmm15 = true,
+                });
+        }
+        fn callsZig() callconv(win64) void {
+            result = floats(1, 2, 3, 4, 5, 6, 7, 8);
+        }
+        fn callsWindows() callconv(win64) void {
+            @call(.never_inline, clobbers, .{});
+            result = 9;
+        }
+        noinline fn floats(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, h: f64) f64 {
+            return a + b + c + d + e + f + g + h;
+        }
+        var result: f64 = 0;
+
+        fn check(function: *const fn () callconv(win64) void) !void {
+            var in: [10]V = undefined;
+            for (&in, 6..) |*v, i| v.* = .{ 0x1111 * i, ~(0x1111 * i) };
+            var x6: V = undefined;
+            var x7: V = undefined;
+            var x8: V = undefined;
+            var x9: V = undefined;
+            var x10: V = undefined;
+            var x11: V = undefined;
+            var x12: V = undefined;
+            var x13: V = undefined;
+            var x14: V = undefined;
+            var x15: V = undefined;
+            asm volatile (
+                \\ movq %%rsp, %%rbx
+                \\ leaq -160(%%rsp), %%rsp
+                \\ andq $-16, %%rsp
+                \\ callq *%%r12
+                \\ movq %%rbx, %%rsp
+                : [x6] "={xmm6}" (x6),
+                  [x7] "={xmm7}" (x7),
+                  [x8] "={xmm8}" (x8),
+                  [x9] "={xmm9}" (x9),
+                  [x10] "={xmm10}" (x10),
+                  [x11] "={xmm11}" (x11),
+                  [x12] "={xmm12}" (x12),
+                  [x13] "={xmm13}" (x13),
+                  [x14] "={xmm14}" (x14),
+                  [x15] "={xmm15}" (x15),
+                : [function] "{r12}" (function),
+                  [i6] "{xmm6}" (in[0]),
+                  [i7] "{xmm7}" (in[1]),
+                  [i8] "{xmm8}" (in[2]),
+                  [i9] "{xmm9}" (in[3]),
+                  [i10] "{xmm10}" (in[4]),
+                  [i11] "{xmm11}" (in[5]),
+                  [i12] "{xmm12}" (in[6]),
+                  [i13] "{xmm13}" (in[7]),
+                  [i14] "{xmm14}" (in[8]),
+                  [i15] "{xmm15}" (in[9]),
+                : .{
+                  .rax = true,
+                  .rbx = true,
+                  .rcx = true,
+                  .rdx = true,
+                  .r8 = true,
+                  .r9 = true,
+                  .r10 = true,
+                  .r11 = true,
+                  .xmm0 = true,
+                  .xmm1 = true,
+                  .xmm2 = true,
+                  .xmm3 = true,
+                  .xmm4 = true,
+                  .xmm5 = true,
+                  .memory = true,
+                  .cc = true,
+                });
+            for (in, [10]V{ x6, x7, x8, x9, x10, x11, x12, x13, x14, x15 }) |expected, actual|
+                try expectEqual(@as([2]u64, expected), @as([2]u64, actual));
+        }
+    };
+    try S.check(&S.clobbers);
+    try S.check(&S.callsZig);
+    try expectEqual(36, S.result);
+    try S.check(&S.callsWindows);
+    try expectEqual(9, S.result);
+}

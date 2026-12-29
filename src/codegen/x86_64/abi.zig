@@ -502,6 +502,9 @@ pub const Win64 = struct {
     /// Note that .rsp and .rbp also belong to this set, however, we never expect to use them
     /// for anything else but stack offset tracking therefore we exclude them from this set.
     pub const callee_preserved_regs = [_]Register{ .rbx, .rsi, .rdi, .r12, .r13, .r14, .r15 };
+    /// The callee also preserves these, but only their lower 16 bytes. They are in
+    /// `caller_preserved_regs` too, because they can hold more than that.
+    pub const callee_preserved_sse_regs = sse_avx_regs[6..];
     /// These registers need to be preserved (saved on the stack) and restored by the caller before
     /// the caller relinquishes control to a subroutine via call instruction (or similar).
     /// In other words, these registers are free to use by the callee.
@@ -521,6 +524,13 @@ pub fn getCalleePreservedRegs(cc: std.lang.CallingConvention.Tag) []const Regist
         .x86_64_sysv => &SysV.callee_preserved_regs,
         .x86_64_win => &Win64.callee_preserved_regs,
         else => unreachable,
+    };
+}
+
+pub fn getCalleePreservedSseRegs(cc: std.lang.CallingConvention.Tag) []const Register {
+    return switch (cc) {
+        .x86_64_win => Win64.callee_preserved_sse_regs,
+        else => &.{},
     };
 }
 

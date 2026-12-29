@@ -2228,6 +2228,9 @@ fn gen(
         const backpatch_frame_align_extra = try self.asmPlaceholder();
         const backpatch_stack_alloc = try self.asmPlaceholder();
         const backpatch_stack_alloc_extra = try self.asmPlaceholder();
+        const callee_preserved_sse_regs = abi.getCalleePreservedSseRegs(fn_info.cc);
+        const backpatch_save_sse_regs: Mir.Inst.Index = @intCast(self.mir_instructions.len);
+        for (callee_preserved_sse_regs) |_| _ = try self.asmPlaceholder();
 
         switch (self.ret_mcv.long) {
             .none, .unreach => {},
@@ -2306,11 +2309,14 @@ fn gen(
                     .column = func.rbrace_column,
                 } },
             });
+            const backpatch_restore_sse_regs: Mir.Inst.Index = @intCast(self.mir_instructions.len);
+            for (callee_preserved_sse_regs) |_| _ = try self.asmPlaceholder();
             const backpatch_stack_dealloc = try self.asmPlaceholder();
             const backpatch_pop_callee_preserved_regs = try self.asmPlaceholder();
             try self.asmRegister(.{ ._, .pop }, .rbp);
             try self.asmPseudoRegisterImmediate(.pseudo_cfi_def_cfa_ri_s, .rsp, .s(8));
             try self.asmOpOnly(.{ ._, .ret });
+            try self.saveSseRegs(callee_preserved_sse_regs, backpatch_save_sse_regs, backpatch_restore_sse_regs);
             break :epilogue .{
                 .backpatch_stack_dealloc = backpatch_stack_dealloc,
                 .backpatch_pop_callee_preserved_regs = backpatch_pop_callee_preserved_regs,
@@ -2425,6 +2431,42 @@ fn gen(
             });
         }
     } else try self.genMainBody(zir, func_zir_inst, func.comptime_args, air_arg_count);
+}
+
+/// Replaces the placeholders from `save_inst` and `restore_inst` on for the registers that the function uses.
+fn saveSseRegs(cg: *CodeGen, regs: []const Register, save_inst: Mir.Inst.Index, restore_inst: Mir.Inst.Index) !void {
+    if (!cg.hasFeature(.sse)) return;
+    var size: u31 = 0;
+    for (regs) |reg| if (cg.register_manager.isRegAllocated(reg)) {
+        size += 16;
+    };
+    if (size == 0) return;
+
+    // `allocFrameIndex` can return a slot that was used for something else in the function.
+    const frame_index: FrameIndex = @fromBackingInt(@intCast(cg.frame_allocs.len));
+    try cg.frame_allocs.append(cg.gpa, .init(.{ .size = size, .alignment = .@"16" }));
+    const stack_frame_align = &cg.frame_allocs.items(.abi_align)[@backingInt(FrameIndex.stack_frame)];
+    stack_frame_align.* = stack_frame_align.max(.@"16");
+
+    const fixes: Mir.Inst.Fixes = if (cg.hasFeature(.avx)) .v_ps else ._ps;
+    var disp: i32 = 0;
+    for (regs, 0..) |reg, reg_index| {
+        if (!cg.register_manager.isRegAllocated(reg)) continue;
+        for ([_]Mir.Inst.Index{ save_inst, restore_inst }, [_]Mir.Inst.Ops{ .mr, .rm }) |first_inst, ops|
+            cg.mir_instructions.set(first_inst + reg_index, .{
+                .tag = .mova,
+                .ops = ops,
+                .data = .{ .rx = .{
+                    .fixes = fixes,
+                    .r1 = reg.to128(),
+                    .payload = try cg.addExtra(Mir.Memory.encode(.{
+                        .base = .{ .frame = frame_index },
+                        .mod = .{ .rm = .{ .size = .xword, .disp = disp } },
+                    })),
+                } },
+            });
+        disp += 16;
+    }
 }
 
 fn genMainBody(
@@ -175498,9 +175540,17 @@ pub fn spillCallerPreservedRegs(
 ) !void {
     switch (cc) {
         inline .auto, .x86_64_sysv, .x86_64_win => |tag| inline for (comptime abi.getCallerPreservedRegs(tag)) |reg|
-            if (reg != ignore_reg and !isRegInSet(ignore_set, reg)) try self.register_manager.getKnownReg(reg, null),
+            if (reg != ignore_reg and !isRegInSet(ignore_set, reg) and !self.isPreservedAndFree(tag, reg))
+                try self.register_manager.getKnownReg(reg, null),
         else => unreachable,
     }
+}
+
+/// Whether a call leaves `reg` as it was for the caller of this function, and this function has no
+/// value in it that could be larger than what the call preserves. `getReg` would make this function save it.
+fn isPreservedAndFree(self: *CodeGen, comptime cc: std.lang.CallingConvention.Tag, comptime reg: Register) bool {
+    const is_preserved = comptime std.mem.findScalar(Register, abi.getCalleePreservedSseRegs(cc), reg) != null;
+    return is_preserved and self.register_manager.isKnownRegFree(reg);
 }
 
 pub fn spillRegisters(self: *CodeGen, comptime registers: []const Register) !void {
@@ -195374,7 +195424,7 @@ fn select(
                     inline .x86_64_sysv, .x86_64_win, .auto => |_, tag| inline for (comptime abi.getCallerPreservedRegs(tag)) |reg| skip: {
                         if (reg == err_ret_trace_reg) break :skip;
                         const tracked_index = RegisterManager.indexOfKnownRegIntoTracked(reg) orelse break :skip;
-                        try cg.register_manager.getRegIndex(tracked_index, null);
+                        if (!cg.isPreservedAndFree(tag, reg)) try cg.register_manager.getRegIndex(tracked_index, null);
                         assert(cg.register_manager.lockRegIndexAssumeUnused(tracked_index).tracked_index == tracked_index);
                     },
                 }
