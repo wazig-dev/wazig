@@ -110,7 +110,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                         if (emit.bin_file.cast(.coff) != null) if (ip.getNav(nav).getExtern(ip)) |@"extern"| {
                             // It can be null, which is too far away for an address relative to the code. So
                             // load it from a constant, like an address in the import table.
-                            if (@"extern".linkage == .weak and !@"extern".is_dll_import) break :target .{ .symbol = .{
+                            if (@"extern".linkage == .weak and !@"extern".is_dll_import and !@"extern".is_threadlocal) break :target .{ .symbol = .{
                                 .symbol = try emit.weakExternPointer(nav),
                                 .is_extern = true,
                                 .is_dll_import = true,

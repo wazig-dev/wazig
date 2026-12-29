@@ -97,11 +97,14 @@ pub fn build(b: *std.Build) void {
         // Windows only sets up thread-local variables of a DLL that has an import table. Without safety
         // checks, these DLLs don't import anything.
         const counter = addCounter(b, target, "thread_local.zig", use_llvm, use_lld);
-        for ([_]*std.Build.Step.Compile{ counter, addCounter(b, target, "constant.zig", use_llvm, use_lld) }, 0..) |dll, i| {
+        const counter_in_c = addCounter(b, target, "counter.zig", use_llvm, use_lld);
+        counter_in_c.root_module.addCSourceFile(.{ .file = b.path("counter.c") });
+        const constant = addCounter(b, target, "constant.zig", use_llvm, use_lld);
+        for ([_]*std.Build.Step.Compile{ counter, counter_in_c, constant }) |dll| {
             const run_dump = b.addRunArtifact(dump);
             run_dump.addArg("imports");
             run_dump.addFileArg(dll.getEmittedBin());
-            run_dump.expectStdOutEqual(if (i == 0) "import table: yes\n" else "import table: no\n");
+            run_dump.expectStdOutEqual(if (dll == constant) "import table: no\n" else "import table: yes\n");
             test_step.dependOn(&run_dump.step);
         }
 
@@ -115,19 +118,9 @@ pub fn build(b: *std.Build) void {
             .use_llvm = use_llvm,
             .use_lld = use_lld,
         });
-        for ([_][]const u8{ "first", "second" }) |name| {
-            const static = b.addLibrary(.{
-                .name = name,
-                .linkage = .static,
-                .root_module = b.createModule(.{ .target = target, .optimize = optimize }),
-                .use_lld = true,
-            });
-            static.root_module.addCSourceFile(.{
-                .file = b.path("library.c"),
-                .flags = &.{ "-ffunction-sections", b.fmt("-DNAME={s}", .{name}) },
-            });
-            externs.root_module.linkLibrary(static);
-        }
+        for ([_][]const u8{ "-DNAME=first", "-DNAME=second" }) |define| externs.root_module.linkLibrary(
+            addLibrary(b, target, optimize, "library.c", &.{ "-ffunction-sections", define }),
+        );
         externs.root_module.addObjectFile(counter.getEmittedBin());
         _ = externs.getEmittedBin();
         test_step.dependOn(&externs.step);
@@ -138,6 +131,19 @@ pub fn build(b: *std.Build) void {
             \\thread-local 4 5
             \\
         );
+
+        // The library also has the definition that replaces the weak one.
+        const entry = b.addExecutable(.{
+            .name = b.fmt("entry_{t}", .{linker}),
+            .root_module = b.createModule(.{ .target = target, .optimize = optimize }),
+            .use_llvm = use_llvm,
+            .use_lld = use_lld,
+        });
+        entry.entry = .{ .symbol_name = "start" };
+        entry.root_module.addCSourceFile(.{ .file = b.path("entry.c") });
+        entry.root_module.linkLibrary(addLibrary(b, target, optimize, "entry.c", &.{"-DSTART"}));
+        _ = entry.getEmittedBin();
+        test_step.dependOn(&entry.step);
 
         if (use_lld) continue;
         const direct = b.addExecutable(.{
@@ -198,6 +204,23 @@ pub fn build(b: *std.Build) void {
         invalid.expectStdErrMatch(case[1]);
         test_step.dependOn(&invalid.step);
     }
+}
+
+fn addLibrary(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    path: []const u8,
+    flags: []const []const u8,
+) *std.Build.Step.Compile {
+    const library = b.addLibrary(.{
+        .name = "library",
+        .linkage = .static,
+        .root_module = b.createModule(.{ .target = target, .optimize = optimize }),
+        .use_lld = true,
+    });
+    library.root_module.addCSourceFile(.{ .file = b.path(path), .flags = flags });
+    return library;
 }
 
 fn addCounter(
