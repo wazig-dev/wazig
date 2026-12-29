@@ -169,6 +169,22 @@ test "@floatFromInt > 128 bits" {
     try testFloatFromInt(i200, -1 << 100, f128, -1 << 100);
 }
 
+test "conversions between 128-bit integers and floats" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+
+    inline for (.{ f16, f32, f64, f80, f128 }) |F| {
+        // Except for `f16`, both halves of the integer have bits that are set.
+        const int = if (F == f16) 1025 else (1 << 76) + (1 << 53);
+        try testFloatFromInt(u128, int, F, int);
+        try testFloatFromInt(i128, -int, F, -int);
+        try testIntFromFloat(F, int, u128, int);
+        try testIntFromFloat(F, -int, i128, -int);
+    }
+}
+
 test "@floatFromInt(f80)" {
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO

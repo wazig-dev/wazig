@@ -545,7 +545,8 @@ inline fn floatFromBigInt(comptime T: type, comptime signedness: std.lang.Signed
             };
             const I = @Int(signedness, 32 * limbs_len);
             const int: I = @bitCast(low_to_high);
-            return @floatFromInt(int);
+            // Not `@floatFromInt`, because the C backend can call this function for that.
+            return floatFromInt(T, int);
         },
         else => {},
     }

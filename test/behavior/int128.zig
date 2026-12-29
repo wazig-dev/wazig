@@ -63,6 +63,21 @@ test "int128" {
     try expect(a == b);
 }
 
+test "division of int128" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+
+    var a: i128 = -0x123456789abcdef0123456789abcdef;
+    var b: i128 = 0x10000000000000003;
+    _ = .{ &a, &b };
+    try expect(@divTrunc(a, b) == -0x123456789abcdee);
+    try expect(@divFloor(a, b) == -0x123456789abcdef);
+    try expect(@rem(a, b) == -0xfdb97530eca86425);
+    try expect(@mod(a, b) == 0x2468acf13579bde);
+}
+
 test "truncate int128" {
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO

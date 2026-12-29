@@ -2355,33 +2355,52 @@ static inline zig_i128 zig_sub_i128(zig_i128 lhs, zig_i128 rhs) {
     return res;
 }
 
-static zig_i128 zig_mul_i128(zig_i128 lhs, zig_i128 rhs) {
-    zig_extern zig_i128 __multi3(zig_i128 lhs, zig_i128 rhs);
-    return __multi3(lhs, rhs);
-}
+/* Without `__int128`, C can't call functions of compiler_rt such as `__multi3` that take or return a 128-bit
+   integer. On some targets, these pass it in registers, but C passes the struct above in memory. Only use
+   functions that take a pointer to it. */
 
 static zig_u128 zig_mul_u128(zig_u128 lhs, zig_u128 rhs) {
-    return zig_u128_bitCast_i128(zig_mul_i128(zig_i128_bitCast_u128(lhs, UINT8_C(128)), zig_i128_bitCast_u128(rhs, UINT8_C(128))), UINT8_C(128));
+    uint64_t lhs_lo = lhs.lo & UINT32_MAX, lhs_hi = lhs.lo >> 32;
+    uint64_t rhs_lo = rhs.lo & UINT32_MAX, rhs_hi = rhs.lo >> 32;
+    uint64_t lo = lhs_lo * rhs_lo;
+    uint64_t mid1 = lhs_hi * rhs_lo + (lo >> 32);
+    uint64_t mid2 = lhs_lo * rhs_hi + (mid1 & UINT32_MAX);
+    return (zig_u128){
+        .hi = lhs.hi * rhs.lo + lhs.lo * rhs.hi + lhs_hi * rhs_hi + (mid1 >> 32) + (mid2 >> 32),
+        .lo = mid2 << 32 | (lo & UINT32_MAX),
+    };
+}
+
+static zig_i128 zig_mul_i128(zig_i128 lhs, zig_i128 rhs) {
+    return zig_i128_bitCast_u128(zig_mul_u128(zig_u128_bitCast_i128(lhs, UINT8_C(128)), zig_u128_bitCast_i128(rhs, UINT8_C(128))), UINT8_C(128));
 }
 
 static zig_u128 zig_divTrunc_u128(zig_u128 lhs, zig_u128 rhs) {
-    zig_extern zig_u128 __udivti3(zig_u128 lhs, zig_u128 rhs);
-    return __udivti3(lhs, rhs);
+    zig_extern void __udivti3_ptr(zig_u128 *res, const zig_u128 *lhs, const zig_u128 *rhs);
+    zig_u128 res;
+    __udivti3_ptr(&res, &lhs, &rhs);
+    return res;
 }
 
 static zig_i128 zig_divTrunc_i128(zig_i128 lhs, zig_i128 rhs) {
-    zig_extern zig_i128 __divti3(zig_i128 lhs, zig_i128 rhs);
-    return __divti3(lhs, rhs);
+    zig_extern void __divti3_ptr(zig_i128 *res, const zig_i128 *lhs, const zig_i128 *rhs);
+    zig_i128 res;
+    __divti3_ptr(&res, &lhs, &rhs);
+    return res;
 }
 
 static zig_u128 zig_rem_u128(zig_u128 lhs, zig_u128 rhs) {
-    zig_extern zig_u128 __umodti3(zig_u128 lhs, zig_u128 rhs);
-    return __umodti3(lhs, rhs);
+    zig_extern void __umodti3_ptr(zig_u128 *res, const zig_u128 *lhs, const zig_u128 *rhs);
+    zig_u128 res;
+    __umodti3_ptr(&res, &lhs, &rhs);
+    return res;
 }
 
 static zig_i128 zig_rem_i128(zig_i128 lhs, zig_i128 rhs) {
-    zig_extern zig_i128 __modti3(zig_i128 lhs, zig_i128 rhs);
-    return __modti3(lhs, rhs);
+    zig_extern void __modti3_ptr(zig_i128 *res, const zig_i128 *lhs, const zig_i128 *rhs);
+    zig_i128 res;
+    __modti3_ptr(&res, &lhs, &rhs);
+    return res;
 }
 
 #endif /* zig_has_int128 */
@@ -2609,14 +2628,12 @@ static inline bool zig_mulo_u128(zig_u128 *res, zig_u128 lhs, zig_u128 rhs, uint
 }
 
 static inline bool zig_mulo_i128(zig_i128 *res, zig_i128 lhs, zig_i128 rhs, uint8_t bits) {
-    zig_extern zig_i128 __muloti4(zig_i128 lhs, zig_i128 rhs, int *overflow);
-    int overflow_int;
-    zig_i128 full_res = __muloti4(lhs, rhs, &overflow_int);
-    bool overflow = overflow_int != 0 ||
-        zig_cmp_i128(full_res, zig_minInt_i(128, bits)) < INT32_C(0) ||
-        zig_cmp_i128(full_res, zig_maxInt_i(128, bits)) > INT32_C(0);
-    *res = zig_i128_truncate_i128(full_res, bits);
-    return overflow;
+    bool is_neg = (lhs.hi < INT64_C(0)) != (rhs.hi < INT64_C(0));
+    zig_u128 max_abs = zig_add_u128(zig_u128_bitCast_i128(zig_maxInt_i(128, bits), UINT8_C(128)), zig_make_u128(UINT64_C(0), is_neg));
+    zig_u128 abs_res;
+    bool overflow = zig_mulo_u128(&abs_res, zig_abs_i128(lhs), zig_abs_i128(rhs), UINT8_C(128));
+    *res = zig_mulw_i128(lhs, rhs, bits);
+    return overflow || zig_cmp_u128(abs_res, max_abs) > INT32_C(0);
 }
 
 #endif /* zig_has_int128 */
@@ -6118,17 +6135,45 @@ zig_float_negate_builtin(128, UINT64_C(1) << 63)
         return lhs operator rhs; \
     }
 
-#define zig_float_builtins(w) \
-    zig_common_float_builtins(w) \
+#if zig_has_int128
+#define zig_int128_from_float_builtins(w) \
+    zig_convert_float(int128, zig_i128, fix,        f##w, zig_f##w, ) \
+    zig_convert_float(int128, zig_u128, fixuns,     f##w, zig_f##w, )
+#define zig_float_from_int128_builtins(w) \
     zig_convert_float(f##w,   zig_f##w, float,    int128, zig_i128, ) \
     zig_convert_float(f##w,   zig_f##w, floatun,  int128, zig_u128, )
+#else /* zig_has_int128 */
+/* See `zig_mul_u128` for why this does not call functions such as `__fixdfti`. */
+#define zig_int128_from_float_builtin(w, Type, operation) \
+    static inline Type zig_expand_concat(zig_expand_concat(zig_##operation, \
+        zig_compiler_rt_abbrev_zig_f##w), ti)(zig_f##w arg) { \
+        Type res; \
+        zig_expand_concat(zig_expand_concat(zig_##operation, \
+            zig_compiler_rt_abbrev_zig_f##w), ei)(&res, arg, UINT16_C(128)); \
+        return res; \
+    }
+#define zig_float_from_int128_builtin(w, Type, operation) \
+    static inline zig_f##w zig_expand_concat(zig_##operation##ti, \
+        zig_compiler_rt_abbrev_zig_f##w)(Type arg) { \
+        return zig_expand_concat(zig_##operation##ei, \
+            zig_compiler_rt_abbrev_zig_f##w)(&arg, UINT16_C(128)); \
+    }
+#define zig_int128_from_float_builtins(w) \
+    zig_int128_from_float_builtin(w, zig_i128, fix) \
+    zig_int128_from_float_builtin(w, zig_u128, fixuns)
+#define zig_float_from_int128_builtins(w) \
+    zig_float_from_int128_builtin(w, zig_i128, float) \
+    zig_float_from_int128_builtin(w, zig_u128, floatun)
+#endif /* zig_has_int128 */
+
+#define zig_float_builtins(w) \
+    zig_common_float_builtins(w) \
+    zig_float_from_int128_builtins(w)
 #define zig_common_float_builtins(w) \
     zig_convert_float(always,  int32_t, fix,        f##w, zig_f##w, ) \
     zig_convert_float(always,  int64_t, fix,        f##w, zig_f##w, ) \
-    zig_convert_float(int128, zig_i128, fix,        f##w, zig_f##w, ) \
     zig_convert_float(always, uint32_t, fixuns,     f##w, zig_f##w, ) \
     zig_convert_float(always, uint64_t, fixuns,     f##w, zig_f##w, ) \
-    zig_convert_float(int128, zig_u128, fixuns,     f##w, zig_f##w, ) \
     zig_convert_float(f##w,   zig_f##w, float,    always,  int32_t, ) \
     zig_convert_float(f##w,   zig_f##w, float,    always,  int64_t, ) \
     zig_convert_float(f##w,   zig_f##w, floatun,  always, uint32_t, ) \
@@ -6163,6 +6208,8 @@ zig_float_negate_builtin(128, UINT64_C(1) << 63)
             zig_compiler_rt_abbrev_zig_f##w)(const uint8_t *arg, uintptr_t bits); \
         return zig_expand_concat(__floatunei, zig_compiler_rt_abbrev_zig_f##w)(res, bits); \
     } \
+\
+    zig_int128_from_float_builtins(w) \
 \
     zig_expand_concat(zig_float_less_builtin_,    zig_has_f##w)(f##w, cmp) \
     zig_expand_concat(zig_float_less_builtin_,    zig_has_f##w)(f##w, ne) \
@@ -6217,17 +6264,7 @@ zig_float_builtins(16)
 zig_float_builtins(32)
 zig_float_builtins(64)
 zig_float_builtins(80)
-#if defined(zig_x86_32)
-zig_common_float_builtins(128)
-static inline zig_f128 zig_floattitf(zig_i128 arg) {
-    extern zig_f128 __floattitf(zig_f128 arg);
-    return __floattitf(zig_f128_bitCast_i128(arg));
-}
-static inline zig_f128 zig_floatuntitf(zig_u128 arg) {
-    extern zig_f128 __floatuntitf(zig_f128 arg);
-    return __floatuntitf(zig_f128_bitCast_u128(arg));
-}
-#elif defined(zig_x86_64) && defined(zig_windows)
+#if zig_has_int128 && defined(zig_x86_64) && defined(zig_windows)
 zig_common_float_builtins(128)
 static inline zig_f128 zig_floattitf(zig_i128 arg) {
     extern zig_f128 __floattitf(zig_i128 arg);

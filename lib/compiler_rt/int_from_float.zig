@@ -586,7 +586,8 @@ inline fn bigIntFromFloat(comptime signedness: std.lang.Signedness, result: []u3
         0 => return,
         inline 1...4 => |limbs_len| {
             const I = @Int(signedness, 32 * limbs_len);
-            const low_to_high: [limbs_len]u32 = @bitCast(@as(I, @intFromFloat(a)));
+            // Not `@intFromFloat`, because the C backend can call this function for that.
+            const low_to_high: [limbs_len]u32 = @bitCast(intFromFloat(I, a));
             result[0..limbs_len].* = switch (endian) {
                 .little => low_to_high,
                 .big => switch (limbs_len) {

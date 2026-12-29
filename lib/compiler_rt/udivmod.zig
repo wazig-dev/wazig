@@ -13,6 +13,12 @@ comptime {
     symbol(&__udivti3, "__udivti3");
     symbol(&__divti3, "__divti3");
     symbol(&__udivmodti4, "__udivmodti4");
+
+    // For the C backend, if C has no 128-bit integers. A C struct is not always passed like an `i128`.
+    symbol(&__umodti3_ptr, "__umodti3_ptr");
+    symbol(&__modti3_ptr, "__modti3_ptr");
+    symbol(&__udivti3_ptr, "__udivti3_ptr");
+    symbol(&__divti3_ptr, "__divti3_ptr");
 }
 
 pub fn __udivmodti4(a: u128, b: u128, maybe_rem: ?*u128) callconv(.c) u128 {
@@ -59,6 +65,22 @@ pub fn __umodti3(a: u128, b: u128) callconv(.c) u128 {
     var r: u128 = undefined;
     _ = udivmod(u128, a, b, &r);
     return r;
+}
+
+fn __divti3_ptr(res: *i128, a: *const i128, b: *const i128) callconv(.c) void {
+    res.* = div(a.*, b.*);
+}
+
+fn __udivti3_ptr(res: *u128, a: *const u128, b: *const u128) callconv(.c) void {
+    res.* = udivmod(u128, a.*, b.*, null);
+}
+
+fn __modti3_ptr(res: *i128, a: *const i128, b: *const i128) callconv(.c) void {
+    res.* = mod(a.*, b.*);
+}
+
+fn __umodti3_ptr(res: *u128, a: *const u128, b: *const u128) callconv(.c) void {
+    _ = udivmod(u128, a.*, b.*, res);
 }
 
 // Let _u1 and _u0 be the high and low limbs of U respectively.

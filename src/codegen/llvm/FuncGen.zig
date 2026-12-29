@@ -8932,10 +8932,13 @@ fn lowerResultMember(o: *Object, ty: Type) Allocator.Error!Builder.Type {
     return o.lowerType(ty, .as_value);
 }
 
+/// Whether C passes the type like a struct. The type for an `f80` or `f128` that C does not have is a struct,
+/// see `softF80Layout` and `softF128Layout`.
 fn isAggregate(ty: Type, zcu: *const Zcu) bool {
     return switch (ty.zigTypeTag(zcu)) {
         .@"struct", .@"union" => ty.containerLayout(zcu) != .@"packed",
         .array => true,
+        .float => isByRef(ty, zcu),
         else => false,
     };
 }
