@@ -67,17 +67,23 @@ fn printLibrary(image: Image, w: *std.Io.Writer) !void {
     const relocations = directories[@backingInt(coff.IMAGE.DIRECTORY_ENTRY.BASERELOC)];
     if (relocations.size == 0) return error.NoBaseRelocations;
     const blocks = image.loaded(relocations.virtual_address)[0..relocations.size];
+    var relocations_len: usize = 0;
     var block: usize = 0;
-    while (block < blocks.len) : (block += int(u32, blocks, block + 4)) {
+    while (block < blocks.len) {
+        const block_end = block + int(u32, blocks, block + 4);
+        if (block_end < block + 8 or block_end % 4 != 0) return error.InvalidBaseRelocation;
+        defer block = block_end;
         var entry = block + 8;
-        while (entry < block + int(u32, blocks, block + 4)) : (entry += 2) {
+        while (entry < block_end) : (entry += 2) {
             const relocation: coff.BaseRelocation = @bitCast(int(u16, blocks, entry));
             if (relocation.type == .ABSOLUTE) continue;
             if (relocation.type != .DIR64) return error.InvalidBaseRelocation;
             const address = int(u64, image.loaded(int(u32, blocks, block) + relocation.offset), 0);
             if (address < image_base or address - image_base >= size_of_image) return error.InvalidBaseRelocation;
+            relocations_len += 1;
         }
     }
+    if (relocations_len == 0) return error.NoBaseRelocations;
     try w.writeAll("\nbase relocations: valid\n");
 
     const exceptions = directories[@backingInt(coff.IMAGE.DIRECTORY_ENTRY.EXCEPTION)];

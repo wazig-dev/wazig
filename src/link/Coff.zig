@@ -6412,7 +6412,7 @@ fn flushExceptionTable(coff: *Coff) !void {
         while (input_oni.unwrap()) |input_ni| : (input_oni = input_ni.next(mf)) {
             const isi = switch (coff.getNode(input_ni)) {
                 .input_section => |isi| isi,
-                else => continue,
+                else => return, // Zig code makes its own table.
             };
             // The last update sorted the entries, so they are not where their relocations are any more.
             try isi.symbol(coff).applyLocationRelocs(coff);
@@ -7172,13 +7172,7 @@ fn flushGlobal(coff: *Coff, gmi: Node.GlobalMapIndex) !bool {
         // which are not in the implib.
         if (sym.flags.type != .unknown) {
             switch (gmi.libName(coff)) {
-                .explicit => |lib_name| break :import .{
-                    .lib_name = lib_name,
-                    .name = name.toOptional(),
-                    .ordinal_hint = 0,
-                    .kind = if (sym.flags.type == .code and !is_imp) .thunk else .iat_ptr,
-                },
-                .fallback => |lib_name| {
+                .explicit, .fallback => |lib_name| {
                     if (sym.flags.type == .data and !is_imp) return coff.failDataImport(name, lib_name);
                     const imported_name = if (imp_match) imported_name: {
                         try coff.ensureUnusedStringCapacity(name_len);
@@ -8346,6 +8340,8 @@ fn addExport(coff: *Coff, name: []const u8, export_si: Symbol.Index) Error!void 
                 .I386 => .{ .I386 = .DIR32NB },
             },
         );
+        // An input can export a symbol that has its address already.
+        try gop.value_ptr.export_address_table_ri.get(coff).apply(coff);
     } else if (gop.value_ptr.export_address_table_ri.get(coff).target != export_si) {
         return coff.base.comp.link_diags.fail("different symbols are exported as '{s}'", .{name});
     }
