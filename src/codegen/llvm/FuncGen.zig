@@ -3110,7 +3110,6 @@ fn airAggFieldVal(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.
         // case we shouldn't be seeing this instruction to begin with. Therefore we must be dealing
         // with a `packed struct` or `packed union`.
         assert(struct_ty.containerLayout(zcu) == .@"packed");
-        assert(!isByRef(field_ty, zcu));
         const field_int_val: Builder.Value = switch (struct_ty.zigTypeTag(zcu)) {
             .@"struct" => field_int_val: {
                 const llvm_field_int_ty = try o.builder.intType(@intCast(field_ty.bitSize(zcu)));
@@ -3133,6 +3132,7 @@ fn airAggFieldVal(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.
                 return field_int_val;
             },
             .float => {
+                if (isByRef(field_ty, zcu)) return self.softFloatFromBits(field_int_val, field_ty);
                 // bitcast int->float
                 return self.wip.cast(.bitcast, field_int_val, try o.lowerType(field_ty, .as_value), "");
             },
@@ -4469,7 +4469,9 @@ fn airMod(self: *FuncGen, inst: Air.Inst.Index, fast: Builder.FastMathKind) Allo
             break :zero try o.lowerConstRef(zero, inst_ty.abiAlignment(zcu).toLlvm());
         } else try o.builder.zeroInitConst(try o.lowerType(inst_ty, .as_value));
         const ltz = try self.buildFloatCmp(fast, .lt, inst_ty, .{ lhs, zero.toValue() });
-        return self.wip.select(fast, ltz, c, a, "");
+        if (!isByRef(inst_ty, zcu)) return self.wip.select(fast, ltz, c, a, "");
+        if (elementCount(inst_ty, zcu) != null) return self.selectByRef(ltz, c, a, inst_ty);
+        return self.wip.select(.normal, ltz, c, a, "");
     }
     if (scalar_ty.isSignedInt(zcu)) {
         const ExpectedContents = [std.math.big.int.calcTwosCompLimbCount(256)]std.math.big.Limb;
@@ -5441,7 +5443,7 @@ fn airBitCast(fg: *FuncGen, inst: Air.Inst.Index, safety: bool) Allocator.Error!
     const ty_op = fg.air.instructions.items(.data)[@backingInt(inst)].ty_op;
     const operand_ty = fg.typeOf(ty_op.operand);
     const dest_ty = fg.typeOfIndex(inst);
-    const operand = try fg.resolveInst(ty_op.operand);
+    var operand = try fg.resolveInst(ty_op.operand);
 
     // We have the following `Air.Legalize` features enabled:
     //
@@ -5458,136 +5460,15 @@ fn airBitCast(fg: *FuncGen, inst: Air.Inst.Index, safety: bool) Allocator.Error!
     // * bool/int/float/`@Vector(n, A)` <-> bool/int/float/`@Vector(m, B)`
 
     if (isByRef(operand_ty, zcu)) {
-        const operand_scalar_ty = operand_ty.scalarType(zcu);
-        const target = zcu.getTarget();
-        const scalar_bits = operand_scalar_ty.floatBits(target);
         if (isByRef(dest_ty, zcu)) {
-            const dest_scalar_ty = dest_ty.scalarType(zcu);
+            const target = zcu.getTarget();
             // Converting between equivalent floats with the same repr.
-            if (dest_scalar_ty.floatBits(target) == scalar_bits) return operand;
+            if (dest_ty.scalarType(zcu).floatBits(target) == operand_ty.scalarType(zcu).floatBits(target)) return operand;
         }
-
-        const len = elementCount(operand_ty, zcu);
-
-        const operand_scalar_size = operand_scalar_ty.abiSize(zcu);
-        var result = if (len) |l|
-            try o.builder.poisonValue(try o.builder.vectorType(.normal, l, try o.intType(scalar_bits, .as_value)))
-        else
-            undefined;
-        for (0..len orelse 1) |index| {
-            const result_elem = result_elem: switch (scalar_bits) {
-                else => unreachable,
-                80 => {
-                    const f80_layout = o.softF80Layout(.{}) catch unreachable;
-                    const mantissa = try fg.load(
-                        try fg.ptraddConst(operand, operand_scalar_size * index + f80_layout.mantissa_offset),
-                        f80_layout.alignment.offset(f80_layout.mantissa_offset),
-                        .u64,
-                        .normal,
-                    );
-                    const exponent = try fg.load(
-                        try fg.ptraddConst(operand, operand_scalar_size * index + f80_layout.exponent_offset),
-                        f80_layout.alignment.offset(f80_layout.exponent_offset),
-                        .u16,
-                        .normal,
-                    );
-                    const casted_mantissa = try fg.wip.cast(.zext, mantissa, .i80, "bitCast.casted_mantissa");
-                    const casted_exponent = try fg.wip.cast(.zext, exponent, .i80, "bitCast.casted_exponent");
-                    const shifted_exponent = try fg.wip.bin(.@"shl nuw", casted_exponent, try o.builder.intValue(.i80, 64), "bitCast.shifted_exponent");
-                    break :result_elem try fg.wip.bin(.@"or", casted_mantissa, shifted_exponent, "bitCast.result_elem");
-                },
-                128 => {
-                    const f128_layout = o.softF128Layout(.{}) catch unreachable;
-                    const lo = try fg.load(
-                        try fg.ptraddConst(operand, operand_scalar_size * index + f128_layout.lo_offset),
-                        f128_layout.alignment.offset(f128_layout.lo_offset),
-                        .u64,
-                        .normal,
-                    );
-                    const hi = try fg.load(
-                        try fg.ptraddConst(operand, operand_scalar_size * index + f128_layout.hi_offset),
-                        f128_layout.alignment.offset(f128_layout.hi_offset),
-                        .u64,
-                        .normal,
-                    );
-                    const casted_lo = try fg.wip.cast(.zext, lo, .i128, "bitCast.casted_lo");
-                    const casted_hi = try fg.wip.cast(.zext, hi, .i128, "bitCast.casted_hi");
-                    const shifted_hi = try fg.wip.bin(.@"shl nuw", casted_hi, try o.builder.intValue(.i128, 64), "bitCast.shifted_hi");
-                    break :result_elem try fg.wip.bin(.@"or", casted_lo, shifted_hi, "bitCast.result_elem");
-                },
-            };
-            result = if (len) |_|
-                try fg.wip.insertElement(result, result_elem, try o.builder.intValue(.i32, index), "elementwise.result")
-            else
-                result_elem;
-        }
-        return fg.wip.cast(.bitcast, result, try o.lowerType(dest_ty, .as_value), "");
+        operand = try fg.bitsFromSoftFloat(operand, operand_ty);
     }
 
-    if (isByRef(dest_ty, zcu)) {
-        const dest_scalar_ty = dest_ty.scalarType(zcu);
-        const scalar_bits = dest_scalar_ty.floatBits(zcu.getTarget());
-
-        const len = elementCount(dest_ty, zcu);
-
-        const operand_scalar_int_ty = try o.intType(scalar_bits, .as_value);
-        const bitcasted_operand = try fg.wip.cast(.bitcast, operand, if (len) |l|
-            try o.builder.vectorType(.normal, l, operand_scalar_int_ty)
-        else
-            operand_scalar_int_ty, "");
-        const dest_scalar_size = dest_scalar_ty.abiSize(zcu);
-        const result_ptr = try fg.buildZigAlloca(dest_ty, .none);
-        for (0..len orelse 1) |index| {
-            const operand_elem = if (len) |_|
-                try fg.wip.extractElement(bitcasted_operand, try o.builder.intValue(.i32, index), "elementwise.operand_elem")
-            else
-                bitcasted_operand;
-            switch (scalar_bits) {
-                else => unreachable,
-                80 => {
-                    const f80_layout = o.softF80Layout(.{}) catch unreachable;
-                    const mantissa = try fg.wip.cast(.trunc, operand_elem, .i64, "bitCast.mantissa");
-                    const shifted_exponent = try fg.wip.bin(.lshr, operand_elem, try o.builder.intValue(.i80, 64), "bitCast.shifted_exponent");
-                    const exponent = try fg.wip.cast(.@"trunc nuw", shifted_exponent, .i16, "bitCast.exponent");
-                    try fg.store(
-                        try fg.ptraddConst(result_ptr, dest_scalar_size * index + f80_layout.mantissa_offset),
-                        f80_layout.alignment.offset(f80_layout.mantissa_offset),
-                        mantissa,
-                        .u64,
-                        .normal,
-                    );
-                    try fg.store(
-                        try fg.ptraddConst(result_ptr, dest_scalar_size * index + f80_layout.exponent_offset),
-                        f80_layout.alignment.offset(f80_layout.exponent_offset),
-                        exponent,
-                        .u16,
-                        .normal,
-                    );
-                },
-                128 => {
-                    const f128_layout = o.softF128Layout(.{}) catch unreachable;
-                    const lo = try fg.wip.cast(.trunc, operand_elem, .i64, "bitCast.lo");
-                    const shifted_hi = try fg.wip.bin(.lshr, operand_elem, try o.builder.intValue(.i128, 64), "bitCast.shifted_hi");
-                    const hi = try fg.wip.cast(.@"trunc nuw", shifted_hi, .i64, "bitCast.hi");
-                    try fg.store(
-                        try fg.ptraddConst(result_ptr, dest_scalar_size * index + f128_layout.lo_offset),
-                        f128_layout.alignment.offset(f128_layout.lo_offset),
-                        lo,
-                        .u64,
-                        .normal,
-                    );
-                    try fg.store(
-                        try fg.ptraddConst(result_ptr, dest_scalar_size * index + f128_layout.hi_offset),
-                        f128_layout.alignment.offset(f128_layout.hi_offset),
-                        hi,
-                        .u64,
-                        .normal,
-                    );
-                },
-            }
-        }
-        return result_ptr;
-    }
+    if (isByRef(dest_ty, zcu)) return fg.softFloatFromBits(operand, dest_ty);
 
     const llvm_dest_ty = try o.lowerType(dest_ty, .as_value);
     const result = try fg.wip.cast(.bitcast, operand, llvm_dest_ty, "");
@@ -5610,6 +5491,139 @@ fn airBitCast(fg: *FuncGen, inst: Air.Inst.Index, safety: bool) Allocator.Error!
         fg.wip.cursor = .{ .block = ok_block };
     }
     return result;
+}
+
+/// Returns the bits of an `f80` or `f128` that is by-ref, or of a vector of them, as integers.
+fn bitsFromSoftFloat(fg: *FuncGen, operand: Builder.Value, operand_ty: Type) Allocator.Error!Builder.Value {
+    const o = fg.object;
+    const zcu = o.zcu;
+    assert(isByRef(operand_ty, zcu));
+    const operand_scalar_ty = operand_ty.scalarType(zcu);
+    const scalar_bits = operand_scalar_ty.floatBits(zcu.getTarget());
+    const len = elementCount(operand_ty, zcu);
+
+    const operand_scalar_size = operand_scalar_ty.abiSize(zcu);
+    var result = if (len) |l|
+        try o.builder.poisonValue(try o.builder.vectorType(.normal, l, try o.intType(scalar_bits, .as_value)))
+    else
+        undefined;
+    for (0..len orelse 1) |index| {
+        const result_elem = result_elem: switch (scalar_bits) {
+            else => unreachable,
+            80 => {
+                const f80_layout = o.softF80Layout(.{}) catch unreachable;
+                const mantissa = try fg.load(
+                    try fg.ptraddConst(operand, operand_scalar_size * index + f80_layout.mantissa_offset),
+                    f80_layout.alignment.offset(f80_layout.mantissa_offset),
+                    .u64,
+                    .normal,
+                );
+                const exponent = try fg.load(
+                    try fg.ptraddConst(operand, operand_scalar_size * index + f80_layout.exponent_offset),
+                    f80_layout.alignment.offset(f80_layout.exponent_offset),
+                    .u16,
+                    .normal,
+                );
+                const casted_mantissa = try fg.wip.cast(.zext, mantissa, .i80, "bitCast.casted_mantissa");
+                const casted_exponent = try fg.wip.cast(.zext, exponent, .i80, "bitCast.casted_exponent");
+                const shifted_exponent = try fg.wip.bin(.@"shl nuw", casted_exponent, try o.builder.intValue(.i80, 64), "bitCast.shifted_exponent");
+                break :result_elem try fg.wip.bin(.@"or", casted_mantissa, shifted_exponent, "bitCast.result_elem");
+            },
+            128 => {
+                const f128_layout = o.softF128Layout(.{}) catch unreachable;
+                const lo = try fg.load(
+                    try fg.ptraddConst(operand, operand_scalar_size * index + f128_layout.lo_offset),
+                    f128_layout.alignment.offset(f128_layout.lo_offset),
+                    .u64,
+                    .normal,
+                );
+                const hi = try fg.load(
+                    try fg.ptraddConst(operand, operand_scalar_size * index + f128_layout.hi_offset),
+                    f128_layout.alignment.offset(f128_layout.hi_offset),
+                    .u64,
+                    .normal,
+                );
+                const casted_lo = try fg.wip.cast(.zext, lo, .i128, "bitCast.casted_lo");
+                const casted_hi = try fg.wip.cast(.zext, hi, .i128, "bitCast.casted_hi");
+                const shifted_hi = try fg.wip.bin(.@"shl nuw", casted_hi, try o.builder.intValue(.i128, 64), "bitCast.shifted_hi");
+                break :result_elem try fg.wip.bin(.@"or", casted_lo, shifted_hi, "bitCast.result_elem");
+            },
+        };
+        result = if (len) |_|
+            try fg.wip.insertElement(result, result_elem, try o.builder.intValue(.i32, index), "elementwise.result")
+        else
+            result_elem;
+    }
+    return result;
+}
+
+/// The opposite of `bitsFromSoftFloat`. `operand` can have any type with the size of all bits.
+fn softFloatFromBits(fg: *FuncGen, operand: Builder.Value, dest_ty: Type) Allocator.Error!Builder.Value {
+    const o = fg.object;
+    const zcu = o.zcu;
+    assert(isByRef(dest_ty, zcu));
+    const dest_scalar_ty = dest_ty.scalarType(zcu);
+    const scalar_bits = dest_scalar_ty.floatBits(zcu.getTarget());
+
+    const len = elementCount(dest_ty, zcu);
+
+    const operand_scalar_int_ty = try o.intType(scalar_bits, .as_value);
+    const bitcasted_operand = try fg.wip.cast(.bitcast, operand, if (len) |l|
+        try o.builder.vectorType(.normal, l, operand_scalar_int_ty)
+    else
+        operand_scalar_int_ty, "");
+    const dest_scalar_size = dest_scalar_ty.abiSize(zcu);
+    const result_ptr = try fg.buildZigAlloca(dest_ty, .none);
+    for (0..len orelse 1) |index| {
+        const operand_elem = if (len) |_|
+            try fg.wip.extractElement(bitcasted_operand, try o.builder.intValue(.i32, index), "elementwise.operand_elem")
+        else
+            bitcasted_operand;
+        switch (scalar_bits) {
+            else => unreachable,
+            80 => {
+                const f80_layout = o.softF80Layout(.{}) catch unreachable;
+                const mantissa = try fg.wip.cast(.trunc, operand_elem, .i64, "bitCast.mantissa");
+                const shifted_exponent = try fg.wip.bin(.lshr, operand_elem, try o.builder.intValue(.i80, 64), "bitCast.shifted_exponent");
+                const exponent = try fg.wip.cast(.@"trunc nuw", shifted_exponent, .i16, "bitCast.exponent");
+                try fg.store(
+                    try fg.ptraddConst(result_ptr, dest_scalar_size * index + f80_layout.mantissa_offset),
+                    f80_layout.alignment.offset(f80_layout.mantissa_offset),
+                    mantissa,
+                    .u64,
+                    .normal,
+                );
+                try fg.store(
+                    try fg.ptraddConst(result_ptr, dest_scalar_size * index + f80_layout.exponent_offset),
+                    f80_layout.alignment.offset(f80_layout.exponent_offset),
+                    exponent,
+                    .u16,
+                    .normal,
+                );
+            },
+            128 => {
+                const f128_layout = o.softF128Layout(.{}) catch unreachable;
+                const lo = try fg.wip.cast(.trunc, operand_elem, .i64, "bitCast.lo");
+                const shifted_hi = try fg.wip.bin(.lshr, operand_elem, try o.builder.intValue(.i128, 64), "bitCast.shifted_hi");
+                const hi = try fg.wip.cast(.@"trunc nuw", shifted_hi, .i64, "bitCast.hi");
+                try fg.store(
+                    try fg.ptraddConst(result_ptr, dest_scalar_size * index + f128_layout.lo_offset),
+                    f128_layout.alignment.offset(f128_layout.lo_offset),
+                    lo,
+                    .u64,
+                    .normal,
+                );
+                try fg.store(
+                    try fg.ptraddConst(result_ptr, dest_scalar_size * index + f128_layout.hi_offset),
+                    f128_layout.alignment.offset(f128_layout.hi_offset),
+                    hi,
+                    .u64,
+                    .normal,
+                );
+            },
+        }
+    }
+    return result_ptr;
 }
 
 fn airNopCast(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Value {
@@ -5914,6 +5928,8 @@ fn airStore(fg: *FuncGen, inst: Air.Inst.Index, safety: bool) Allocator.Error!Bu
         const new_val_bits_type = try o.builder.intType(@intCast(elem_bits));
         const new_val_bits = if (elem_ty.isPtrAtRuntime(zcu))
             try fg.wip.cast(.ptrtoint, elem, new_val_bits_type, "")
+        else if (isByRef(elem_ty, zcu))
+            try fg.bitsFromSoftFloat(elem, elem_ty)
         else
             try fg.wip.cast(.bitcast, elem, new_val_bits_type, "");
 
@@ -5994,63 +6010,8 @@ fn airLoad(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Value {
     const shifted_value = try fg.wip.bin(.lshr, backing_int_val, shift_amt, "");
 
     if (isByRef(elem_ty, zcu)) {
-        const result_ptr = try fg.buildZigAlloca(elem_ty, .none);
-        switch (elem_ty.floatBits(zcu.getTarget())) {
-            else => unreachable,
-            80 => {
-                const f80_layout = o.softF80Layout(.{}) catch unreachable;
-                const mantissa = try fg.wip.cast(.trunc, shifted_value, .i64, "load.mantissa");
-                const shifted_exponent = try fg.wip.bin(
-                    .lshr,
-                    backing_int_val,
-                    try o.builder.intValue(llvm_backing_int_ty, ptr_info.packed_offset.bit_offset + 64),
-                    "load.shifted_exponent",
-                );
-                const exponent = try fg.wip.cast(.trunc, shifted_exponent, .i16, "load.exponent");
-
-                try fg.store(
-                    try fg.ptraddConst(result_ptr, f80_layout.mantissa_offset),
-                    f80_layout.alignment.offset(f80_layout.mantissa_offset),
-                    mantissa,
-                    .u64,
-                    .normal,
-                );
-                try fg.store(
-                    try fg.ptraddConst(result_ptr, f80_layout.exponent_offset),
-                    f80_layout.alignment.offset(f80_layout.exponent_offset),
-                    exponent,
-                    .u16,
-                    .normal,
-                );
-            },
-            128 => {
-                const f128_layout = o.softF128Layout(.{}) catch unreachable;
-                const lo = try fg.wip.cast(.trunc, shifted_value, .i64, "load.lo");
-                const shifted_hi = try fg.wip.bin(
-                    .lshr,
-                    backing_int_val,
-                    try o.builder.intValue(llvm_backing_int_ty, ptr_info.packed_offset.bit_offset + 64),
-                    "load.shifted_hi",
-                );
-                const hi = try fg.wip.cast(.trunc, shifted_hi, .i64, "load.hi");
-
-                try fg.store(
-                    try fg.ptraddConst(result_ptr, f128_layout.lo_offset),
-                    f128_layout.alignment.offset(f128_layout.lo_offset),
-                    lo,
-                    .u64,
-                    .normal,
-                );
-                try fg.store(
-                    try fg.ptraddConst(result_ptr, f128_layout.hi_offset),
-                    f128_layout.alignment.offset(f128_layout.hi_offset),
-                    hi,
-                    .u64,
-                    .normal,
-                );
-            },
-        }
-        return result_ptr;
+        const bits = try fg.wip.cast(.trunc, shifted_value, try o.builder.intType(@intCast(elem_bits)), "");
+        return fg.softFloatFromBits(bits, elem_ty);
     }
 
     const elem_llvm_ty = try o.lowerType(elem_ty, .as_value);
@@ -6835,30 +6796,34 @@ fn airSelect(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Value
     const a = try self.resolveInst(extra.lhs);
     const b = try self.resolveInst(extra.rhs);
 
-    const o = self.object;
-    const zcu = o.zcu;
     const result_ty = self.typeOfIndex(inst);
-    if (isByRef(result_ty, zcu)) {
-        const elem_ty = result_ty.childType(zcu);
-        const elem_align = elem_ty.abiAlignment(zcu).toLlvm();
-        // Not a `select` of the pointers, because an element of `pred` can be undefined. Bytes, because
-        // only the padding can be undefined.
-        const llvm_elem_ty = try o.builder.vectorType(.normal, @intCast(elem_ty.abiSize(zcu)), .i8);
-        const result_ptr = try self.buildZigAlloca(result_ty, .none);
-        for (0..result_ty.vectorLen(zcu)) |i| {
-            const elem = try self.wip.select(
-                .normal,
-                try self.extractVectorElem(self.typeOf(pl_op.operand), pred, try o.builder.intValue(.i32, i), ""),
-                try self.wip.load(.normal, llvm_elem_ty, try self.vectorElemPtr(a, result_ty, i), elem_align, ""),
-                try self.wip.load(.normal, llvm_elem_ty, try self.vectorElemPtr(b, result_ty, i), elem_align, ""),
-                "",
-            );
-            _ = try self.wip.store(.normal, elem, try self.vectorElemPtr(result_ptr, result_ty, i), elem_align);
-        }
-        return result_ptr;
-    }
+    if (isByRef(result_ty, self.object.zcu)) return self.selectByRef(pred, a, b, result_ty);
 
     return self.wip.select(.normal, pred, a, b, "");
+}
+
+/// Selects the elements of vectors that are by-ref.
+fn selectByRef(self: *FuncGen, pred: Builder.Value, a: Builder.Value, b: Builder.Value, vector_ty: Type) Allocator.Error!Builder.Value {
+    const o = self.object;
+    const zcu = o.zcu;
+    const elem_ty = vector_ty.childType(zcu);
+    const elem_align = elem_ty.abiAlignment(zcu).toLlvm();
+    // Not a `select` of the pointers, because an element of `pred` can be undefined. Bytes, because
+    // only the padding can be undefined.
+    const llvm_elem_ty = try o.builder.vectorType(.normal, @intCast(elem_ty.abiSize(zcu)), .i8);
+    const result_ptr = try self.buildZigAlloca(vector_ty, .none);
+    const len = vector_ty.vectorLen(zcu);
+    for (0..len) |i| {
+        const elem = try self.wip.select(
+            .normal,
+            if (len == 1) pred else try self.wip.extractElement(pred, try o.builder.intValue(.i32, i), ""),
+            try self.wip.load(.normal, llvm_elem_ty, try self.vectorElemPtr(a, vector_ty, i), elem_align, ""),
+            try self.wip.load(.normal, llvm_elem_ty, try self.vectorElemPtr(b, vector_ty, i), elem_align, ""),
+            "",
+        );
+        _ = try self.wip.store(.normal, elem, try self.vectorElemPtr(result_ptr, vector_ty, i), elem_align);
+    }
+    return result_ptr;
 }
 
 /// Returns a pointer to an element of a vector that is by-ref, because LLVM does not support its
@@ -7133,7 +7098,7 @@ fn airReduce(fg: *FuncGen, inst: Air.Inst.Index, fast: Builder.FastMathKind) All
     const operand_ty = fg.typeOf(reduce.operand);
     const scalar_ty = fg.typeOfIndex(inst);
 
-    if (isSingleElementVector(operand_ty, zcu)) return operand;
+    if (operand_ty.vectorLen(zcu) == 1) return operand;
 
     switch (reduce.operation) {
         .And, .Or, .Xor => return fg.wip.callIntrinsic(.normal, .none, switch (reduce.operation) {
@@ -7241,7 +7206,7 @@ fn airReduce(fg: *FuncGen, inst: Air.Inst.Index, fast: Builder.FastMathKind) All
     };
     const iterations = operand_ty.vectorLen(zcu);
     const is_by_ref = isByRef(operand_ty, zcu);
-    if (iterations > 1 and is_by_ref) {
+    if (is_by_ref) {
         const init_ref = try o.lowerConstRef(init, scalar_ty.abiAlignment(zcu).toLlvm());
 
         const entry_block = fg.wip.cursor.block;
@@ -7270,10 +7235,7 @@ fn airReduce(fg: *FuncGen, inst: Air.Inst.Index, fast: Builder.FastMathKind) All
     var result = init.toValue();
     for (0..iterations) |index| {
         const index_value = try o.builder.intValue(.i32, index);
-        const rhs_elem = if (is_by_ref) rhs_elem: {
-            const rhs_elem_ptr = try fg.ptraddConst(operand, index * scalar_ty.abiSize(zcu));
-            break :rhs_elem try fg.load(rhs_elem_ptr, .none, scalar_ty, .normal);
-        } else try fg.extractVectorElem(operand_ty, operand, index_value, "reduce.rhs_elem");
+        const rhs_elem = try fg.wip.extractElement(operand, index_value, "reduce.rhs_elem");
         result = try fg.buildCall(.{}, llvm_fn.typeOf(&o.builder), llvm_fn.toValue(&o.builder), fn_info, fn_info.param_types, &.{ result, rhs_elem });
     }
     return result;
@@ -7328,6 +7290,8 @@ fn airAggregateInit(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.
                     const small_int_ty = try o.builder.intType(ty_bit_size);
                     const small_int_val = if (Type.fromInterned(field_ty).isPtrAtRuntime(zcu))
                         try fg.wip.cast(.ptrtoint, non_int_val, small_int_ty, "")
+                    else if (isByRef(.fromInterned(field_ty), zcu))
+                        try fg.bitsFromSoftFloat(non_int_val, .fromInterned(field_ty))
                     else
                         try fg.wip.cast(.bitcast, non_int_val, small_int_ty, "");
                     const shift_rhs = try o.builder.intValue(int_ty, running_bits);
@@ -8808,6 +8772,8 @@ fn fnReturnStratForAbi(o: *Object, cc: std.lang.CallingConvention, is_var_args: 
     const zcu = o.zcu;
     ret_ty.assertHasLayout(zcu);
     if (!ret_ty.hasRuntimeBits(zcu)) return .void;
+    // C has no such vectors, so any way to return them is right.
+    if (ret_ty.isVector(zcu) and isByRef(ret_ty, zcu)) return .sret;
     return switch (cc) {
         .@"inline" => unreachable,
         .auto => {

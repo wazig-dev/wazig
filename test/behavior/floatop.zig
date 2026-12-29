@@ -212,6 +212,63 @@ test "@mod keeps the sign of zero" {
     }
 }
 
+// The LLVM backend stores these types as a struct if LLVM or C does not have them on the target.
+test "f80 and f128 in packed structs, and results of @mod and @reduce of vectors" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    inline for (.{ f80, f128 }) |T| {
+        const S = struct {
+            const Packed = packed struct { flag: bool, x: T, n: u7 };
+            const Union = packed union { x: T, bits: @Int(.unsigned, @bitSizeOf(T)) };
+
+            noinline fn init(x: T, n: u7) Packed {
+                return .{ .flag = true, .x = x, .n = n };
+            }
+            noinline fn get(p: Packed) T {
+                return p.x;
+            }
+            noinline fn set(p: *Packed, x: T) void {
+                p.x = x;
+            }
+            noinline fn getUnion(u: Union) T {
+                return u.x;
+            }
+            noinline fn mod(a: @Vector(3, T), b: @Vector(3, T)) @Vector(3, T) {
+                return @mod(a, b);
+            }
+            noinline fn sum(comptime len: usize, a: @Vector(len, T)) T {
+                return @reduce(.Add, a);
+            }
+            fn returned(a: @Vector(1, T)) callconv(.c) @Vector(1, T) {
+                return a;
+            }
+        };
+
+        var p = S.init(1.5, 77);
+        try expect(p.flag and p.n == 77 and S.get(p) == 1.5);
+        S.set(&p, -2.25);
+        try expect(p.flag and p.n == 77 and S.get(p) == -2.25 and p.x == -2.25);
+        // https://github.com/wazig-dev/wazig/issues/308
+        if (T == f128 or builtin.cpu.arch.endian() == .little) {
+            try expect(S.getUnion(.{ .bits = @bitCast(@as(T, -7.5)) }) == -7.5);
+        }
+
+        // `@mod` computes two results for each element. For the second one, the other result would be 0.
+        const r: [3]T = S.mod(.{ -3.5, 1, -2 }, .{ 2, 0x1p120, 3 });
+        try expect(r[0] == 0.5 and r[1] == 1 and r[2] == 1);
+        try expect(S.sum(1, .{-3}) == -3);
+        try expect(S.sum(3, .{ -3, 0.5, 10 }) == 7.5);
+
+        if (builtin.zig_backend == .stage2_llvm) {
+            var v: @Vector(1, T) = .{2.5};
+            _ = &v;
+            try expect(S.returned(v)[0] == 2.5);
+        }
+    }
+}
+
 test "f128 conversions with integers wider than 128 bits" {
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
