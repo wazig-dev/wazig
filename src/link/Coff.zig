@@ -5097,9 +5097,9 @@ fn loadObject(
                     const sym = symbol.si.get(coff);
                     if (is_reference) {
                         // If one of the references asks for a search of the libraries, it counts for all.
-                        if (sym.flags.is_weak_reference and sym.flags.weak_external_strat != .library) {
-                            sym.flags.weak_external_strat = strat;
-                            if (strat == .library and sym.section_number == .ABSOLUTE) {
+                        if (strat == .library and sym.flags.is_weak_reference) {
+                            sym.flags.weak_external_strat = .library;
+                            if (sym.section_number == .ABSOLUTE) {
                                 sym.section_number = .UNDEFINED;
                                 try coff.weak_globals.append(gpa, sym.gmi);
                             }
@@ -7192,11 +7192,7 @@ fn flushGlobal(coff: *Coff, gmi: Node.GlobalMapIndex, stage: enum { all, weak })
                     .{name.toSlice(coff)},
                 ),
             },
-            else => if (sym.flags.is_weak_reference) switch (sym.flags.weak_external_strat) {
-                .library => .all,
-                .no_library => if (gmi.libName(coff) == .any) .none else .imports,
-                .none, .alias, .anti_dependency => .imports,
-            } else .all,
+            else => if (sym.flags.is_weak_reference and sym.flags.weak_external_strat != .library) .imports else .all,
         };
 
         const opt_indices_lists: []const ?InputArchive.SearchList = if (search_libs != .none) &.{
