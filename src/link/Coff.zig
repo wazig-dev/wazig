@@ -6402,6 +6402,8 @@ fn flushExceptionTable(coff: *Coff) !void {
     const gpa = comp.gpa;
     const mf = &coff.mf;
     const table_si = coff.pseudo_section_table.get(.@".pdata") orelse return;
+    const directory = coff.dataDirectoryPtr(.EXCEPTION);
+    directory.* = .{ .virtual_address = 0, .size = 0 };
     // The addresses of the start, the end, and the unwind information of a function.
     const Entry = [3]u32;
     var entries: std.ArrayList(Entry) = .empty;
@@ -6441,7 +6443,6 @@ fn flushExceptionTable(coff: *Coff) !void {
     var w: Io.Writer = .fixed(table_slice);
     for (entries.items) |*entry| w.writeSliceEndian(u32, entry, coff.targetEndian()) catch unreachable;
     @memset(table_slice[w.end..], 0);
-    const directory = coff.dataDirectoryPtr(.EXCEPTION);
     coff.targetStore(&directory.virtual_address, table_si.get(coff).rva);
     coff.targetStore(&directory.size, @intCast(w.end));
 }
@@ -7172,9 +7173,10 @@ fn flushGlobal(coff: *Coff, gmi: Node.GlobalMapIndex) !bool {
         // which are not in the implib.
         if (sym.flags.type != .unknown) {
             switch (gmi.libName(coff)) {
-                .explicit, .fallback => |lib_name| {
+                inline .explicit, .fallback => |lib_name, tag| {
                     if (sym.flags.type == .data and !is_imp) return coff.failDataImport(name, lib_name);
-                    const imported_name = if (imp_match) imported_name: {
+                    // LLVM adds the prefix to the name of the declaration.
+                    const imported_name = if (tag == .fallback and imp_match) imported_name: {
                         try coff.ensureUnusedStringCapacity(name_len);
                         break :imported_name coff.getOrPutStringAssumeCapacity(name.toSlice(coff)[imp_prefix.len..]);
                     } else name;
