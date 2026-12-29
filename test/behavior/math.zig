@@ -1654,6 +1654,30 @@ fn testClz(comptime T: type, a: T, expected: u16) !void {
     try expect(@clz(a) == expected);
 }
 
+test "@clz and @popCount of negative integers with unusual widths" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn clz(comptime T: type, x: T) u32 {
+            return @clz(x);
+        }
+        noinline fn popCount(comptime T: type, x: T) u32 {
+            return @popCount(x);
+        }
+    };
+    inline for (.{ i2, i7, i15, i31, i33, i63, i65, i129 }) |T| {
+        try expect(S.clz(T, -1) == 0);
+        try expect(S.clz(T, std.math.minInt(T)) == 0);
+        try expect(S.clz(T, 1) == @bitSizeOf(T) - 1);
+        try expect(S.popCount(T, -1) == @bitSizeOf(T));
+        try expect(S.popCount(T, -2) == @bitSizeOf(T) - 1);
+        try expect(S.popCount(T, std.math.minInt(T)) == 1);
+    }
+}
+
 test "@clz > 128 bits" {
     if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
 
@@ -1949,6 +1973,33 @@ test "@divFloor > 128 bits" {
 
 fn testDivCeil(comptime T: type, numerator: T, denominator: T, expected: T) !void {
     try expect(@divCeil(numerator, denominator) == expected);
+}
+
+test "division of integers with more than 128 bits, with a quotient that rounds to -1, 0 or across a limb" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn floor(comptime T: type, a: T, b: T) T {
+            return @divFloor(a, b);
+        }
+        noinline fn ceil(comptime T: type, a: T, b: T) T {
+            return @divCeil(a, b);
+        }
+    };
+    inline for (.{ i129, i200, i256 }) |T| {
+        const big: T = std.math.maxInt(T);
+        try expect(S.floor(T, -1, big) == -1);
+        try expect(S.floor(T, 1, -big) == -1);
+        try expect(S.floor(T, 1, big) == 0);
+        try expect(S.floor(T, -(1 << 127) - 1, 2) == -(1 << 126) - 1);
+        try expect(S.ceil(T, -1, big) == 0);
+        try expect(S.ceil(T, 1, big) == 1);
+        try expect(S.ceil(T, -big, big - 1) == -1);
+        try expect(S.ceil(T, -big, -2) == big / 2 + 1);
+    }
 }
 
 test "@divCeil > 128 bits" {
@@ -2270,6 +2321,24 @@ fn frem(comptime T: type) !void {
 
 fn fremOne(comptime T: type, a: T, b: T, c: T, epsilon: T) !void {
     try expect(@abs(@rem(a, b) - c) < epsilon);
+}
+
+test "float modulo division with a quotient that is not exact" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn mod(comptime T: type, a: T, b: T) T {
+            return @mod(a, b);
+        }
+    };
+    try expect(S.mod(f32, 67108864, 3) == 1);
+    try expect(S.mod(f32, -67108864, 3) == 2);
+    try expect(S.mod(f32, std.math.floatMax(f32), 0.5) == 0);
+    try expect(S.mod(f64, 0x1p60, 7) == 1);
+    try expect(S.mod(f64, -0x1p60, 7) == 6);
 }
 
 test "float modulo division using @mod" {

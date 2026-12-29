@@ -49,7 +49,7 @@ header: String,
 navs: std.array_hash_map.Auto(InternPool.Nav.Index, RenderedDecl),
 /// All UAVs which may be referenced are in this map. The UAV alignment is not included in the
 /// rendered C code stored here, because we don't know the alignment a UAV needs until `flush`.
-uavs: std.array_hash_map.Auto(InternPool.Index, RenderedDecl),
+uavs: std.array_hash_map.Auto(InternPool.Index, RenderedUav),
 /// Contains all types which are needed by some other rendered code. Does not contain any constants
 /// other than types.
 type_pool: link.ConstPool,
@@ -65,6 +65,8 @@ bigint_types: std.array_hash_map.Auto(codegen.CType.BigInt, void),
 
 exported_navs: std.array_hash_map.Auto(InternPool.Nav.Index, String),
 exported_uavs: std.array_hash_map.Auto(InternPool.Index, String),
+/// The names of all current exports, with the export that defines each of them.
+export_names: std.array_hash_map.Auto(InternPool.NullTerminatedString, Zcu.Export.Index),
 
 /// A reference into `string_bytes`.
 const String = extern struct {
@@ -169,6 +171,14 @@ const RenderedDecl = struct {
         rd.need_never_tail_funcs.clearRetainingCapacity();
         rd.need_never_inline_funcs.clearRetainingCapacity();
     }
+};
+
+const RenderedUav = struct {
+    decl: RenderedDecl,
+    /// The last `Zcu.generation` in which `decl` was rendered, or checked to be up to date.
+    generation: u32,
+    /// Rendering failed. The error was only reported for that update, so `flush` reports it again.
+    failed: bool,
 };
 
 const RenderedType = struct {
@@ -447,6 +457,7 @@ pub fn createEmpty(
         .bigint_types = .empty,
         .exported_navs = .empty,
         .exported_uavs = .empty,
+        .export_names = .empty,
     };
     return c;
 }
@@ -455,7 +466,7 @@ pub fn deinit(c: *C) void {
     const gpa = c.base.comp.gpa;
 
     for (c.navs.values()) |*r| r.deinit(gpa);
-    for (c.uavs.values()) |*r| r.deinit(gpa);
+    for (c.uavs.values()) |*r| r.decl.deinit(gpa);
 
     c.string_bytes.deinit(gpa);
     c.type_dependencies.deinit(gpa);
@@ -467,6 +478,7 @@ pub fn deinit(c: *C) void {
     c.bigint_types.deinit(gpa);
     c.exported_navs.deinit(gpa);
     c.exported_uavs.deinit(gpa);
+    c.export_names.deinit(gpa);
 }
 
 pub fn prelink(c: *C, prog_node: std.Progress.Node) !void {
@@ -521,17 +533,7 @@ pub fn updateFunc(
         .need_never_inline_funcs = mir.c.need_never_inline_funcs.move(),
     };
 
-    const old_uavs_len = c.uavs.count();
-    try c.uavs.ensureUnusedCapacity(gpa, rendered_decl.need_uavs.count());
-    for (rendered_decl.need_uavs.keys()) |val| {
-        const gop = c.uavs.getOrPutAssumeCapacity(val);
-        if (gop.found_existing) {
-            assert(gop.index < old_uavs_len);
-        } else {
-            assert(gop.index >= old_uavs_len);
-        }
-    }
-    try c.updateNewUavs(pt, old_uavs_len);
+    try c.updateUavs(pt, rendered_decl.need_uavs.keys());
 
     try c.type_pool.flushPending(pt, .{ .c = c });
 }
@@ -626,17 +628,7 @@ pub fn updateNav(c: *C, pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) link
         rendered_decl.ctype_deps = try c.addCTypeDependencies(pt, &dg.ctype_deps);
     }
 
-    const old_uavs_len = c.uavs.count();
-    try c.uavs.ensureUnusedCapacity(gpa, rendered_decl.need_uavs.count());
-    for (rendered_decl.need_uavs.keys()) |val| {
-        const gop = c.uavs.getOrPutAssumeCapacity(val);
-        if (gop.found_existing) {
-            assert(gop.index < old_uavs_len);
-        } else {
-            assert(gop.index >= old_uavs_len);
-        }
-    }
-    try c.updateNewUavs(pt, old_uavs_len);
+    try c.updateUavs(pt, rendered_decl.need_uavs.keys());
 
     try c.type_pool.flushPending(pt, .{ .c = c });
 }
@@ -688,9 +680,8 @@ fn updateUav(
             .@"threadlocal" = false,
             .init_val = val,
         }) catch |err| switch (err) {
-            error.AlreadyReported => return,
             error.WriteFailed => return error.OutOfMemory,
-            error.Canceled, error.OutOfMemory => |e| return e,
+            error.AlreadyReported, error.Canceled, error.OutOfMemory => |e| return e,
         };
         break :fwd_decl .{
             .start = @intCast(start),
@@ -708,9 +699,8 @@ fn updateUav(
             .@"threadlocal" = false,
             .init_val = val,
         }) catch |err| switch (err) {
-            error.AlreadyReported => return,
             error.WriteFailed => return error.OutOfMemory,
-            error.Canceled, error.OutOfMemory => |e| return e,
+            error.AlreadyReported, error.Canceled, error.OutOfMemory => |e| return e,
         };
         break :code .{
             .start = @intCast(start),
@@ -853,7 +843,12 @@ pub fn flush(c: *C, arena: Allocator, tid: Zcu.PerThread.Id, prog_node: std.Prog
         var index: usize = 0;
         while (need_uavs.count() > index) : (index += 1) {
             const val = need_uavs.keys()[index];
-            const rendered = c.uavs.getPtr(val).?;
+            const uav = c.uavs.getPtr(val).?;
+            if (uav.failed) {
+                diags.addUpdateError("the C backend does not support the value of a constant", .{});
+                return error.AlreadyReported;
+            }
+            const rendered = &uav.decl;
             try mergeNeededCTypes(
                 c,
                 &need_types,
@@ -1050,19 +1045,6 @@ pub fn flush(c: *C, arena: Allocator, tid: Zcu.PerThread.Id, prog_node: std.Prog
     };
     f.appendBufAssumeCapacity(asm_aw.written());
 
-    var export_names: std.AutoHashMapUnmanaged(InternPool.NullTerminatedString, void) = .empty;
-    defer export_names.deinit(gpa);
-    try export_names.ensureTotalCapacity(gpa, @intCast(zcu.single_exports.count()));
-    for (zcu.single_exports.values()) |export_index| {
-        export_names.putAssumeCapacity(export_index.ptr(zcu).opts.name, {});
-    }
-    for (zcu.multi_exports.values()) |info| {
-        try export_names.ensureUnusedCapacity(gpa, info.len);
-        for (zcu.all_exports.items[info.index..][0..info.len]) |@"export"| {
-            export_names.putAssumeCapacity(@"export".opts.name, {});
-        }
-    }
-
     // UAV export block
     for (c.exported_uavs.values()) |code| {
         f.appendBufAssumeCapacity(code.get(c));
@@ -1076,7 +1058,7 @@ pub fn flush(c: *C, arena: Allocator, tid: Zcu.PerThread.Id, prog_node: std.Prog
     // UAV forward declarations
     for (need_uavs.keys()) |val| {
         if (c.exported_uavs.contains(val)) continue; // the export was the declaration
-        const fwd_decl = c.uavs.getPtr(val).?.fwd_decl;
+        const fwd_decl = c.uavs.getPtr(val).?.decl.fwd_decl;
         f.appendBufAssumeCapacity(fwd_decl.get(c));
     }
 
@@ -1084,7 +1066,7 @@ pub fn flush(c: *C, arena: Allocator, tid: Zcu.PerThread.Id, prog_node: std.Prog
     for (need_navs.keys()) |nav| {
         if (c.exported_navs.contains(nav)) continue; // the export was the declaration
         switch (ip.indexToKey(ip.getNav(nav).resolved.?.value)) {
-            .@"extern" => |e| if (export_names.contains(e.name)) continue,
+            .@"extern" => |e| if (c.export_names.contains(e.name)) continue,
             else => {},
         }
         const fwd_decl = c.navs.getPtr(nav).?.fwd_decl;
@@ -1161,7 +1143,7 @@ pub fn flush(c: *C, arena: Allocator, tid: Zcu.PerThread.Id, prog_node: std.Prog
 
     // UAV definitions
     for (need_uavs.keys(), need_uavs.values()) |val, overalign| {
-        const code = c.uavs.getPtr(val).?.code;
+        const code = c.uavs.getPtr(val).?.decl.code;
         if (code.len == 0) continue;
         if (!c.exported_uavs.contains(val)) {
             f.appendBufAssumeCapacity("static ");
@@ -1230,7 +1212,7 @@ pub fn updateExports(
     c: *C,
     pt: Zcu.PerThread,
     export_indices: []const Zcu.Export.Index,
-) Allocator.Error!void {
+) link.Error!void {
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
 
@@ -1243,7 +1225,17 @@ pub fn updateExports(
     var by_exported: std.array_hash_map.Auto(Zcu.Exported, std.ArrayList(Zcu.Export.Index)) = .empty;
     try by_exported.ensureUnusedCapacity(arena.allocator(), export_indices.len);
 
+    // C allows only one definition for a name, so if there are more exports, keep the strong one.
+    c.export_names.clearRetainingCapacity();
+    try c.export_names.ensureUnusedCapacity(gpa, export_indices.len);
     for (export_indices) |exp_index| {
+        const opts = exp_index.ptr(zcu).opts;
+        const gop = c.export_names.getOrPutAssumeCapacity(opts.name);
+        if (!gop.found_existing or opts.linkage == .strong) gop.value_ptr.* = exp_index;
+    }
+
+    for (export_indices) |exp_index| {
+        if (c.export_names.get(exp_index.ptr(zcu).opts.name).? != exp_index) continue;
         const exported = exp_index.ptr(zcu).exported;
         const gop = by_exported.getOrPutAssumeCapacity(exported);
         if (!gop.found_existing) {
@@ -1286,6 +1278,10 @@ pub fn updateExports(
             .uav => |uav| try c.exported_uavs.put(gpa, uav, code),
         }
     }
+
+    // Nothing else has to use an exported UAV, so it might not be rendered yet.
+    try c.updateUavs(pt, c.exported_uavs.keys());
+    try c.type_pool.flushPending(pt, .{ .c = c });
 }
 
 fn mergeNeededCTypes(
@@ -1400,27 +1396,37 @@ fn addCTypeDependencies(
     };
 }
 
-fn updateNewUavs(c: *C, pt: Zcu.PerThread, old_uavs_len: usize) link.Error!void {
-    const gpa = pt.zcu.comp.gpa;
-    var index = old_uavs_len;
-    while (index < c.uavs.count()) : (index += 1) {
-        // `new_uavs` is UAVs discovered while lowering *this* UAV.
-        const new_uavs: []const InternPool.Index = new: {
-            c.uavs.lockPointers();
-            defer c.uavs.unlockPointers();
-            const val: Value = .fromInterned(c.uavs.keys()[index]);
-            const rendered_decl = &c.uavs.values()[index];
-            rendered_decl.* = .init;
-            try c.updateUav(pt, val, rendered_decl);
-            break :new rendered_decl.need_uavs.keys();
-        };
-        try c.uavs.ensureUnusedCapacity(gpa, new_uavs.len);
-        for (new_uavs) |val| {
-            const gop = c.uavs.getOrPutAssumeCapacity(val);
-            if (!gop.found_existing) {
-                assert(gop.index > index);
-            }
+/// Renders the constants `needed` and all others they use, unless they are in `c.uavs` already. In an
+/// update, a constant with the same index can have other contents, because its layout has changed.
+fn updateUavs(c: *C, pt: Zcu.PerThread, needed: []const InternPool.Index) link.Error!void {
+    const zcu = pt.zcu;
+    const comp = zcu.comp;
+    const gpa = comp.gpa;
+
+    var pending: std.ArrayList(InternPool.Index) = .empty;
+    defer pending.deinit(gpa);
+    try pending.appendSlice(gpa, needed);
+
+    while (pending.pop()) |val| {
+        const gop = try c.uavs.getOrPut(gpa, val);
+        if (gop.found_existing) {
+            const generation = gop.value_ptr.generation;
+            gop.value_ptr.generation = zcu.generation;
+            if (generation == zcu.generation) continue;
+            if (!gop.value_ptr.failed and
+                !zcu.layout_changes.affect(comp.io, &zcu.intern_pool, val, generation)) continue;
+            gop.value_ptr.decl.deinit(gpa);
         }
+        gop.value_ptr.* = .{ .decl = .init, .generation = zcu.generation, .failed = false };
+
+        c.uavs.lockPointers();
+        defer c.uavs.unlockPointers();
+        const rendered_decl = &gop.value_ptr.decl;
+        c.updateUav(pt, .fromInterned(val), rendered_decl) catch |err| switch (err) {
+            error.AlreadyReported => gop.value_ptr.failed = true,
+            else => |e| return e,
+        };
+        try pending.appendSlice(gpa, rendered_decl.need_uavs.keys());
     }
 }
 

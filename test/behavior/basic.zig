@@ -1248,6 +1248,7 @@ test "integer compare > 128 bits" {
 
 test "reference to inferred local variable works as expected" {
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_c) return error.SkipZigTest; // C compilers can choose any result for a comparison with undefined
 
     const Crasher = struct {
         lets_crash: u64 = 0,

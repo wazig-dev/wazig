@@ -1069,7 +1069,6 @@ test "tag name with large enum values" {
 }
 
 test "@tagName with exotic integer enum types" {
-    if (builtin.zig_backend == .stage2_c) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
 
     const S = struct {

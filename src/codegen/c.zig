@@ -735,7 +735,12 @@ pub const DeclGen = struct {
 
     fn fail(dg: *DeclGen, comptime format: []const u8, args: anytype) Error {
         @branchHint(.cold);
-        return dg.pt.zcu.codegenFail(dg.owner_nav.unwrap().?, format, args);
+        const zcu = dg.pt.zcu;
+        const owner_nav = dg.owner_nav.unwrap() orelse {
+            zcu.comp.link_diags.addUpdateError(format, args);
+            return error.AlreadyReported;
+        };
+        return zcu.codegenFail(owner_nav, format, args);
     }
 
     fn renderUav(
@@ -1781,6 +1786,9 @@ pub const DeclGen = struct {
             if (func_analysis.branch_hint == .cold)
                 try w.writeAll("zig_cold ");
 
+            if (fn_info.is_noinline)
+                try w.writeAll("zig_noinline ");
+
             if (kind == .definition and (func_analysis.disable_intrinsics or dg.mod.no_builtin))
                 try w.writeAll("zig_no_builtin ");
         }
@@ -2197,14 +2205,7 @@ pub fn genTagNameFn(
     const ip = &zcu.intern_pool;
     const loaded_enum = ip.loadEnumType(enum_ty.toIntern());
     assert(loaded_enum.field_names.len > 0);
-    switch (CType.classifyInt(enum_ty, zcu)) {
-        .void => unreachable,
-        .small => |int| switch (int) {
-            else => {},
-            .zig_u128, .zig_i128 => @panic("TODO CBE: tagName for 128-bit enums"),
-        },
-        .big => @panic("TODO CBE: tagName for bigint enums"),
-    }
+    const class = CType.classifyInt(enum_ty, zcu);
 
     if (!zcu.comp.config.root_strip) try w.print("/* @tagName({f}) */\n", .{
         loaded_enum.fqn.fmt(ip),
@@ -2221,16 +2222,44 @@ pub fn genTagNameFn(
         });
     }
 
-    try w.writeAll(" switch (tag) {\n");
+    const target = zcu.getTarget();
+    const int_info = enum_ty.intInfo(zcu);
+    const is_wide = switch (class) {
+        .void => unreachable,
+        .small => |int_cty| int_cty == .zig_u128 or int_cty == .zig_i128,
+        .big => true,
+    };
+    // The cases of a C `switch` have to be integer constants, which wide integers are not.
+    try w.writeAll(if (is_wide) " {\n" else " switch (tag) {\n");
     const field_values = loaded_enum.field_values.get(ip);
     for (loaded_enum.field_names.get(ip), 0..) |field_name, field_index| {
-        const field_int: i65 = int: {
-            if (field_values.len == 0) break :int field_index;
-            const field_val: Value = .fromInterned(field_values[field_index]);
-            break :int field_val.getUnsignedInt(zcu) orelse field_val.toSignedInt(zcu);
-        };
-        try w.print("  case {d}: return ({s}){{name{d},{d}}};\n", .{
-            field_int,
+        var space: Value.BigIntSpace = undefined;
+        const field_int = if (field_values.len == 0)
+            std.math.big.int.Mutable.init(&space.limbs, field_index).toConst()
+        else
+            Value.fromInterned(field_values[field_index]).toBigInt(&space, zcu);
+        switch (class) {
+            .void => unreachable,
+            .small => |int_cty| if (is_wide) try w.print("  if (zig_cmp_{c}128(tag, {f}) == 0)", .{
+                @as(u8, if (int_cty == .zig_u128) 'u' else 'i'),
+                std.fmt.Alt(FormatInt128, FormatInt128.format){ .data = .{
+                    .target = target,
+                    .int_cty = int_cty,
+                    .val = field_int,
+                    .is_global = false,
+                    .base = 10,
+                    .case = .lower,
+                } },
+            }) else try w.print("  case {f}:", .{field_int}),
+            .big => |big| {
+                try w.print("  static {s} const value{d} = ", .{ enum_type_name, field_index });
+                try writeBigIntLimbs(w, target, big, field_int, true, 10, .lower);
+                try w.print(";\n  if (zig_cmp_big(&tag, &value{d}, {}, {d}) == 0)", .{
+                    field_index, int_info.signedness == .signed, int_info.bits,
+                });
+            },
+        }
+        try w.print(" return ({s}){{name{d},{d}}};\n", .{
             slice_const_u8_sentinel_0_type_name,
             field_index,
             field_name.toSlice(ip).len,
@@ -2796,15 +2825,15 @@ fn genBodyInner(f: *Function, body: []const Air.Inst.Index) Error!void {
 
             // TODO use a different strategy for add, sub, mul, div
             // that communicates to the optimizer that wrapping is UB.
-            .add => try airBinOp(f, inst, "+", "add", .none),
-            .sub => try airBinOp(f, inst, "-", "sub", .none),
-            .mul => try airBinOp(f, inst, "*", "mul", .none),
+            .add, .add_optimized => try airBinOp(f, inst, "+", "add", .none),
+            .sub, .sub_optimized => try airBinOp(f, inst, "-", "sub", .none),
+            .mul, .mul_optimized => try airBinOp(f, inst, "*", "mul", .none),
 
-            .neg => try airUnBuiltinCall(f, inst, air_datas[@intFromEnum(inst)].un_op, "neg", .none),
-            .div_float => try airBinBuiltinCall(f, inst, "div", .big_temp_bits),
+            .neg, .neg_optimized => try airUnBuiltinCall(f, inst, air_datas[@intFromEnum(inst)].un_op, "neg", .none),
+            .div_float, .div_float_optimized => try airBinBuiltinCall(f, inst, "div", .big_temp_bits),
 
-            .div_trunc, .div_exact => try airBinOp(f, inst, "/", "divTrunc", .big_temp_bits),
-            .rem => blk: {
+            .div_trunc, .div_exact, .div_trunc_optimized, .div_exact_optimized => try airBinOp(f, inst, "/", "divTrunc", .big_temp_bits),
+            .rem, .rem_optimized => blk: {
                 const bin_op = air_datas[@intFromEnum(inst)].bin_op;
                 const lhs_scalar_ty = f.typeOf(bin_op.lhs).scalarType(zcu);
                 // For binary operations @TypeOf(lhs)==@TypeOf(rhs),
@@ -2814,10 +2843,10 @@ fn genBodyInner(f: *Function, body: []const Air.Inst.Index) Error!void {
                 else
                     try airBinBuiltinCall(f, inst, "fmod", .none);
             },
-            .div_floor => try airBinBuiltinCall(f, inst, "divFloor", .big_temp_bits),
-            .div_ceil  => try airBinBuiltinCall(f, inst, "divCeil", .big_temp_bits),
-            .mod       => try airBinBuiltinCall(f, inst, "mod", .big_temp_bits),
-            .abs       => try airUnBuiltinCall(f, inst, air_datas[@intFromEnum(inst)].ty_op.operand, "abs", .none),
+            .div_floor, .div_floor_optimized => try airBinBuiltinCall(f, inst, "divFloor", .big_temp_bits),
+            .div_ceil, .div_ceil_optimized => try airBinBuiltinCall(f, inst, "divCeil", .big_temp_bits),
+            .mod, .mod_optimized => try airBinBuiltinCall(f, inst, "mod", .big_temp_bits),
+            .abs => try airUnBuiltinCall(f, inst, air_datas[@intFromEnum(inst)].ty_op.operand, "abs", .none),
 
             .add_wrap => try airBinBuiltinCall(f, inst, "addw", .bits),
             .sub_wrap => try airBinBuiltinCall(f, inst, "subw", .bits),
@@ -2854,15 +2883,15 @@ fn genBodyInner(f: *Function, body: []const Air.Inst.Index) Error!void {
 
             .slice => try airSlice(f, inst),
 
-            .cmp_gt  => try airCmpOp(f, inst, air_datas[@intFromEnum(inst)].bin_op, .gt),
-            .cmp_gte => try airCmpOp(f, inst, air_datas[@intFromEnum(inst)].bin_op, .gte),
-            .cmp_lt  => try airCmpOp(f, inst, air_datas[@intFromEnum(inst)].bin_op, .lt),
-            .cmp_lte => try airCmpOp(f, inst, air_datas[@intFromEnum(inst)].bin_op, .lte),
+            .cmp_gt, .cmp_gt_optimized => try airCmpOp(f, inst, air_datas[@intFromEnum(inst)].bin_op, .gt),
+            .cmp_gte, .cmp_gte_optimized => try airCmpOp(f, inst, air_datas[@intFromEnum(inst)].bin_op, .gte),
+            .cmp_lt, .cmp_lt_optimized => try airCmpOp(f, inst, air_datas[@intFromEnum(inst)].bin_op, .lt),
+            .cmp_lte, .cmp_lte_optimized => try airCmpOp(f, inst, air_datas[@intFromEnum(inst)].bin_op, .lte),
 
-            .cmp_eq  => try airEquality(f, inst, .eq),
-            .cmp_neq => try airEquality(f, inst, .neq),
+            .cmp_eq, .cmp_eq_optimized => try airEquality(f, inst, .eq),
+            .cmp_neq, .cmp_neq_optimized => try airEquality(f, inst, .neq),
 
-            .cmp_vector => blk: {
+            .cmp_vector, .cmp_vector_optimized => blk: {
                 const ty_pl = air_datas[@intFromEnum(inst)].ty_pl;
                 const extra = f.air.extraData(Air.VectorCmp, ty_pl.payload).data;
                 break :blk try airCmpOp(f, inst, extra, extra.compareOperator());
@@ -2932,7 +2961,7 @@ fn genBodyInner(f: *Function, body: []const Air.Inst.Index) Error!void {
             .select           => try airSelect(f, inst),
             .shuffle_one      => try airShuffleOne(f, inst),
             .shuffle_two      => try airShuffleTwo(f, inst),
-            .reduce           => try airReduce(f, inst),
+            .reduce, .reduce_optimized => try airReduce(f, inst),
             .aggregate_init   => try airAggregateInit(f, inst),
             .union_init       => try airUnionInit(f, inst),
             .prefetch         => try airPrefetch(f, inst),
@@ -2949,6 +2978,7 @@ fn genBodyInner(f: *Function, body: []const Air.Inst.Index) Error!void {
 
             .float_from_int,
             .int_from_float,
+            .int_from_float_optimized,
             .fptrunc,
             .fpext,
             => try airFloatCast(f, inst),
@@ -2991,28 +3021,6 @@ fn genBodyInner(f: *Function, body: []const Air.Inst.Index) Error!void {
 
             .wasm_memory_size => try airWasmMemorySize(f, inst),
             .wasm_memory_grow => try airWasmMemoryGrow(f, inst),
-
-            .add_optimized,
-            .sub_optimized,
-            .mul_optimized,
-            .div_float_optimized,
-            .div_trunc_optimized,
-            .div_floor_optimized,
-            .div_ceil_optimized,
-            .div_exact_optimized,
-            .rem_optimized,
-            .mod_optimized,
-            .neg_optimized,
-            .cmp_lt_optimized,
-            .cmp_lte_optimized,
-            .cmp_eq_optimized,
-            .cmp_gte_optimized,
-            .cmp_gt_optimized,
-            .cmp_neq_optimized,
-            .cmp_vector_optimized,
-            .reduce_optimized,
-            .int_from_float_optimized,
-            => return f.fail("TODO implement optimized float mode", .{}),
 
             .add_safe,
             .sub_safe,
@@ -5318,6 +5326,13 @@ fn airAsm(f: *Function, inst: Air.Inst.Index) !CValue {
                     break :name "icc";
                 } else if (target.cpu.arch.isRISCV() and mem.eql(u8, field_name, "fp")) name: {
                     break :name "s0";
+                } else if (target.cpu.arch.isX86() and
+                (mem.startsWith(u8, field_name, "ymm") or mem.startsWith(u8, field_name, "zmm"))) name: {
+                    // C compilers ignore the larger registers if the CPU does not have them.
+                    const c_name = (&c_name_buf)[0..field_name.len];
+                    @memcpy(c_name, field_name);
+                    c_name[0] = 'x';
+                    break :name c_name;
                 } else field_name;
 
             try w.print(" {f}", .{fmtStringLiteral(name, null)});
@@ -7731,35 +7746,46 @@ fn formatIntLiteral(data: FormatIntLiteralContext, w: *Writer) Writer.Error!void
                 try w.print("({f})", .{data.cty.fmtTypeName(zcu)});
             }
 
-            try w.writeAll("{{");
-
-            var limb_buf: [std.math.big.int.calcTwosCompLimbCount(65535)]std.math.big.Limb = undefined;
-            for (0..big.limbs_len) |limb_index| {
-                if (limb_index != 0) try w.writeAll(", ");
-                const limb_bit_offset: u16 = switch (target.cpu.arch.endian()) {
-                    .little => @intCast(limb_index * big.limb_size.bits()),
-                    .big => @intCast((big.limbs_len - limb_index - 1) * big.limb_size.bits()),
-                };
-                var limb_bigint: std.math.big.int.Mutable = .{
-                    .limbs = &limb_buf,
-                    .len = undefined,
-                    .positive = undefined,
-                };
-                limb_bigint.shiftRight(val_bigint, limb_bit_offset);
-                limb_bigint.truncate(limb_bigint.toConst(), .unsigned, big.limb_size.bits());
-                try FormatInt128.format(.{
-                    .target = zcu.getTarget(),
-                    .int_cty = big.limb_size.unsigned(),
-                    .val = limb_bigint.toConst(),
-                    .is_global = data.loc == .static_initializer,
-                    .base = data.base,
-                    .case = data.case,
-                }, w);
-            }
-
-            try w.writeAll("}}");
+            try writeBigIntLimbs(w, target, big, val_bigint, data.loc == .static_initializer, data.base, data.case);
         },
     }
+}
+fn writeBigIntLimbs(
+    w: *Writer,
+    target: *const std.Target,
+    big: CType.BigInt,
+    val: std.math.big.int.Const,
+    is_global: bool,
+    base: u8,
+    case: std.fmt.Case,
+) Writer.Error!void {
+    try w.writeAll("{{");
+
+    var limb_buf: [std.math.big.int.calcTwosCompLimbCount(65535)]std.math.big.Limb = undefined;
+    for (0..big.limbs_len) |limb_index| {
+        if (limb_index != 0) try w.writeAll(", ");
+        const limb_bit_offset: u16 = switch (target.cpu.arch.endian()) {
+            .little => @intCast(limb_index * big.limb_size.bits()),
+            .big => @intCast((big.limbs_len - limb_index - 1) * big.limb_size.bits()),
+        };
+        var limb_bigint: std.math.big.int.Mutable = .{
+            .limbs = &limb_buf,
+            .len = undefined,
+            .positive = undefined,
+        };
+        limb_bigint.shiftRight(val, limb_bit_offset);
+        limb_bigint.truncate(limb_bigint.toConst(), .unsigned, big.limb_size.bits());
+        try FormatInt128.format(.{
+            .target = target,
+            .int_cty = big.limb_size.unsigned(),
+            .val = limb_bigint.toConst(),
+            .is_global = is_global,
+            .base = base,
+            .case = case,
+        }, w);
+    }
+
+    try w.writeAll("}}");
 }
 const FormatInt128 = struct {
     target: *const std.Target,

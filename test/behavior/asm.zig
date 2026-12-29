@@ -561,7 +561,8 @@ test "clobbered registers are not used for class operands (x86_64)" {
     try expectEqual(778, S.tied(777));
     try expectEqual(778, S.oneLeft(777));
     try expectEqual(3.0, S.sse(1.5));
-    try expectEqual(777, S.named(777));
+    // C does not allow clobbers of registers which operands use.
+    if (builtin.zig_backend != .stage2_c) try expectEqual(777, S.named(777));
 }
 
 test "class operands next to operands in named registers (x86_64)" {
