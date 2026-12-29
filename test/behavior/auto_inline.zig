@@ -1822,3 +1822,18 @@ test "small callees in a function with the C calling convention" {
     try expectEqual(@as(u32, 5), f(rt(u32, 5)));
     try expectEqual(@as(u32, 2), f(rt(u32, 0)));
 }
+
+fn divideIfPossible(comptime T: type, a: T, b: T) error{DivisionByZero}!T {
+    if (b == 0) return error.DivisionByZero;
+    return @divTrunc(a, b) + @rem(a, b);
+}
+
+test "divisor that is a constant zero after inlining" {
+    try skipLimitedBackends();
+
+    inline for (.{ u8, u32, u64, i32 }) |T| {
+        try expectError(error.DivisionByZero, divideIfPossible(T, rt(T, 5), 0));
+        try expectEqual(@as(T, 6), try divideIfPossible(T, rt(T, 9), 4) + 3);
+        try expectEqual(@as(T, 9), try divideIfPossible(T, rt(T, 9), 1));
+    }
+}

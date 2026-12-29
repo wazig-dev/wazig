@@ -2273,11 +2273,6 @@ pub fn initBuiltins(coff: *Coff) !void {
     }
 
     if (coff.isImage() and target.isMinGW() and comp.config.link_libc) {
-        try coff.symbols.ensureUnusedCapacity(gpa, 8);
-        try coff.globals.ensureUnusedCapacity(gpa, 2);
-        try coff.nodes.ensureUnusedCapacity(gpa, 8);
-        try coff.section_merges.ensureUnusedCapacity(gpa, 2);
-
         const lists: []const struct { global: []const u8, start: String, end: String } = &.{
             .{ .global = "__CTOR_LIST__", .start = .@".ctors", .end = .@".ctors$ZZZ" },
             .{ .global = "__DTOR_LIST__", .start = .@".dtors", .end = .@".dtors$ZZZ" },
@@ -2306,8 +2301,10 @@ pub fn initBuiltins(coff: *Coff) !void {
             // Additional nodes are used here, instead of just adding the sentinel
             // directly to the section data, since once input sections are added
             // as children, they would overwrite that data.
-            const start_sym = start_osmi.symbol(coff).get(coff);
             const list_len_si = try coff.globalSymbol(.{ .name = list.global, .type = .data });
+            try coff.symbols.ensureUnusedCapacity(gpa, 1);
+            try coff.nodes.ensureUnusedCapacity(gpa, 2);
+            const start_sym = start_osmi.symbol(coff).get(coff);
             const list_len_sym = list_len_si.get(coff);
             list_len_sym.setExtra(.{ .size = addr_info.size });
             list_len_sym.ni = .wrap(try start_sym.ni.unwrap().?.addHeaderChildAfter(gpa, &coff.mf, .none, .{
@@ -2327,8 +2324,8 @@ pub fn initBuiltins(coff: *Coff) !void {
                 },
             }
 
-            const end_sym = end_osmi.symbol(coff).get(coff);
             const list_end_si = coff.addSymbolAssumeCapacity();
+            const end_sym = end_osmi.symbol(coff).get(coff);
             const list_end_sym = list_end_si.get(coff);
             list_end_sym.setExtra(.{ .size = addr_info.size });
             list_end_sym.ni = .wrap(try end_sym.ni.unwrap().?.addHeaderChildAfter(gpa, &coff.mf, .none, .{

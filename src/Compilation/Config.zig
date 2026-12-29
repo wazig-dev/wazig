@@ -422,9 +422,13 @@ pub fn resolve(options: Options) ResolveError!Config {
             return error.EmittingBinaryRequiresLlvmLibrary;
         }
 
-        if (backend == .other) {
+        switch (backend) {
             // There is no compiler backend available for this target.
-            return error.ZigLacksTargetSupport;
+            .other => return error.ZigLacksTargetSupport,
+            // There is none for functions, but COFF objects can have only data.
+            .stage2_arm, .stage2_powerpc, .stage2_x86 => if (target.ofmt != .coff or options.output_mode == .Exe or is_dyn_lib)
+                return error.ZigLacksTargetSupport,
+            else => {},
         }
     }
 

@@ -4718,6 +4718,11 @@ fn runCodegenInner(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air) e
     tracy_trace.addText(fqn.toSlice(ip));
     tracy_trace.addTextFmt("func_ip_index={d}", .{func_index});
 
+    if (!codegen.hasFunctionBackend(pt, nav)) {
+        if (comp.bin_file == null) return error.NoLinkFile;
+        return zcu.codegenFail(nav, "compiler backend unavailable for the target of this function", .{});
+    }
+
     Air.Verify.run(pt, func_index, air);
 
     if (codegen.wantsForwarding(pt, nav)) {

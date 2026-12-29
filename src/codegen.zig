@@ -98,6 +98,18 @@ pub fn wantsLiveness(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) bool {
     };
 }
 
+/// Whether functions in the module of `nav_index` can be compiled. All functions need the backend of the
+/// root module, because the linker gets only its MIR.
+pub fn hasFunctionBackend(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) bool {
+    const zcu = pt.zcu;
+    const target = &zcu.navFileScope(nav_index).mod.?.resolved_target.result;
+    const backend = target_util.zigBackend(target, zcu.comp.config.use_llvm);
+    return switch (backend) {
+        .other, .stage2_arm, .stage2_powerpc, .stage2_x86 => false,
+        else => backend == target_util.zigBackend(zcu.getTarget(), zcu.comp.config.use_llvm),
+    };
+}
+
 /// Whether the backend wants `Air.Forward` to replace locals with their values. Backends that lower to an
 /// optimizing compiler do this better on their own.
 pub fn wantsForwarding(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) bool {
