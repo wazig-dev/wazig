@@ -3847,6 +3847,10 @@ fn flush(comp: *Compilation, arena: Allocator) (Io.Cancelable || Allocator.Error
                 };
                 // Tell the linker backend about the ZCU object emitted by LLVM.
                 link.doPrelinkTask(comp, .{ .load_object = path });
+                if (comp.bin_file.?.cast(.coff)) |coff| coff.loadExternLibs(llvm_object) catch |err| switch (err) {
+                    error.Canceled, error.OutOfMemory => |e| return e,
+                    error.AlreadyReported => return,
+                };
                 // `link.Queue` has not called `prelink` because it knew we would want to send that
                 // final link input. It is *our* responsibility to call `prelink` now we're done.
                 comp.bin_file.?.prelink() catch |err| switch (err) {
@@ -6718,10 +6722,10 @@ fn updateWin32Resource(comp: *Compilation, win32_resource: *Win32Resource, win32
             var o_dir = try comp.dirs.local_cache.handle.createDirPathOpen(io, o_sub_path, .{});
             defer o_dir.close(io);
 
-            const in_rc_path = try comp.dirs.local_cache.join(comp.gpa, &.{
+            const in_rc_path = try comp.dirs.local_cache.join(arena, &.{
                 o_sub_path, rc_basename,
             });
-            const out_res_path = try comp.dirs.local_cache.join(comp.gpa, &.{
+            const out_res_path = try comp.dirs.local_cache.join(arena, &.{
                 o_sub_path, res_basename,
             });
 

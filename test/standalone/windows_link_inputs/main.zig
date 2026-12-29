@@ -2,13 +2,15 @@ const std = @import("std");
 const windows = std.os.windows;
 
 extern fn add(a: i32, b: i32) i32;
+extern fn remainder(a: *const u128, b: *const u128) u64;
 
 pub fn main() !void {
     const answer = @extern(*const i32, .{ .name = "answer", .is_dll_import = true });
     var threaded: std.Io.Threaded = .init_single_threaded;
     var buffer: [256]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(threaded.io(), &buffer);
-    try stdout.interface.print("{d} {d}", .{ add(40, 2), answer.* });
+    const zero = @extern(*const i32, .{ .name = "zero", .is_dll_import = true });
+    try stdout.interface.print("{d} {d} {d} {d}", .{ add(40, 2), answer.*, remainder(&((1 << 100) + 2), &(1 << 90)), zero.* });
 
     const rcdata: [*:0]align(1) const u16 = @ptrFromInt(10);
     for ([_][2][*:0]align(1) const u16{

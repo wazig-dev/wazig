@@ -5078,6 +5078,7 @@ fn createModule(
             error.NewLinkerIncompatibleObjectFormat => fatal("no new linker available for '{t}' files", .{target.ofmt}),
             error.NewLinkerIncompatibleWithSelfHostedBackend => fatal("the new linker for '{t}' files does not support self-hosted backends yet", .{target.ofmt}),
             error.IncrementalMachOWithLlvm => fatal("incremental compilation for macho targets does not support the LLVM backend", .{}),
+            error.IncrementalCoffWithLlvmRequiresLld => fatal("incremental compilation for Windows with the LLVM backend requires LLD", .{}),
             error.IncrementalAarch64MachODynamicLibrary => fatal("incremental compilation for aarch64 Mach-O dynamic libraries is not supported", .{}),
         };
 

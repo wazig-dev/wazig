@@ -1,4 +1,5 @@
-//! Prints the resources of a Windows program, and what it imports from one DLL.
+//! Prints the resources of a Windows program, and what it imports from one DLL. Or prints what a DLL exports,
+//! and checks its tables of base relocations and exceptions.
 
 const std = @import("std");
 const coff = std.coff;
@@ -48,16 +49,66 @@ fn printTable(image: Image, resources: []const u8, offset: u32, prefix: []const 
     }
 }
 
+fn printLibrary(image: Image, w: *std.Io.Writer) !void {
+    const directories = image.file.getDataDirectories();
+    const exports = image.loaded(directories[@backingInt(coff.IMAGE.DIRECTORY_ENTRY.EXPORT)].virtual_address);
+    const names = image.loaded(int(u32, exports, 32));
+    try w.writeAll("exports:");
+    for (0..int(u32, exports, 24)) |i| {
+        const name = image.string(int(u32, names, 4 * i));
+        // The standard library exports the others.
+        for ([_][]const u8{ "add", "answer", "remainder", "zero" }) |known| {
+            if (std.mem.eql(u8, name, known)) try w.print(" {s}", .{name});
+        }
+    }
+
+    const image_base = image.file.getImageBase();
+    const size_of_image = image.file.getOptionalHeader64().size_of_image;
+    const relocations = directories[@backingInt(coff.IMAGE.DIRECTORY_ENTRY.BASERELOC)];
+    if (relocations.size == 0) return error.NoBaseRelocations;
+    const blocks = image.loaded(relocations.virtual_address)[0..relocations.size];
+    var block: usize = 0;
+    while (block < blocks.len) : (block += int(u32, blocks, block + 4)) {
+        var entry = block + 8;
+        while (entry < block + int(u32, blocks, block + 4)) : (entry += 2) {
+            const relocation: coff.BaseRelocation = @bitCast(int(u16, blocks, entry));
+            if (relocation.type == .ABSOLUTE) continue;
+            if (relocation.type != .DIR64) return error.InvalidBaseRelocation;
+            const address = int(u64, image.loaded(int(u32, blocks, block) + relocation.offset), 0);
+            if (address < image_base or address - image_base >= size_of_image) return error.InvalidBaseRelocation;
+        }
+    }
+    try w.writeAll("\nbase relocations: valid\n");
+
+    const exceptions = directories[@backingInt(coff.IMAGE.DIRECTORY_ENTRY.EXCEPTION)];
+    if (exceptions.size == 0) return error.NoExceptionTable;
+    const functions = image.loaded(exceptions.virtual_address)[0..exceptions.size];
+    var end: u32 = 0;
+    var function: usize = 0;
+    while (function < functions.len) : (function += 12) {
+        if (int(u32, functions, function) < end) return error.InvalidExceptionTable;
+        end = int(u32, functions, function + 4);
+        const version = image.loaded(int(u32, functions, function + 8))[0] & 7;
+        if (version != 1) return error.InvalidExceptionTable;
+    }
+    try w.writeAll("exception table: valid\n");
+}
+
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    const data = try std.Io.Dir.cwd().readFileAlloc(init.io, args[1], arena, .unlimited);
+    const data = try std.Io.Dir.cwd().readFileAlloc(init.io, args[2], arena, .unlimited);
     const image: Image = .{ .data = data, .file = try .init(data, false) };
     const directories = image.file.getDataDirectories();
 
     var buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(init.io, &buffer);
     const w = &stdout.interface;
+
+    if (std.mem.eql(u8, args[1], "library")) {
+        try printLibrary(image, w);
+        return w.flush();
+    }
 
     const resources = directories[@backingInt(coff.IMAGE.DIRECTORY_ENTRY.RESOURCE)];
     const section = image.file.getSectionByName(".rsrc");
@@ -72,7 +123,7 @@ pub fn main(init: std.process.Init) !void {
     const imports = image.loaded(directories[@backingInt(coff.IMAGE.DIRECTORY_ENTRY.IMPORT)].virtual_address);
     var entry: usize = 0;
     while (int(u32, imports, entry + 12) != 0) : (entry += 20) {
-        if (!std.mem.eql(u8, image.string(int(u32, imports, entry + 12)), args[2])) continue;
+        if (!std.mem.eql(u8, image.string(int(u32, imports, entry + 12)), args[3])) continue;
         const lookup = image.loaded(int(u32, imports, entry));
         var i: usize = 0;
         while (int(u64, lookup, i) != 0) : (i += 8) try names.append(arena, image.string(@intCast(int(u64, lookup, i) + 2)));
@@ -82,6 +133,6 @@ pub fn main(init: std.process.Init) !void {
             return std.mem.lessThan(u8, a, b);
         }
     }.lessThan);
-    for (names.items) |name| try w.print("{s}: {s}\n", .{ args[2], name });
+    for (names.items) |name| try w.print("{s}: {s}\n", .{ args[3], name });
     try w.flush();
 }

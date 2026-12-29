@@ -171,6 +171,7 @@ pub const ResolveError = error{
     NewLinkerIncompatibleObjectFormat,
     NewLinkerIncompatibleWithSelfHostedBackend,
     IncrementalMachOWithLlvm,
+    IncrementalCoffWithLlvmRequiresLld,
     IncrementalAarch64MachODynamicLibrary,
 };
 
@@ -489,6 +490,10 @@ pub fn resolve(options: Options) ResolveError!Config {
         // so that the llvm backend defaults to lld and the self-hosted backends do not.
         break :b use_llvm;
     };
+
+    // Our own linker cannot take a new object file from LLVM on every update.
+    if (options.emit_bin and options.incremental and use_llvm and !use_lld and target.ofmt == .coff)
+        return error.IncrementalCoffWithLlvmRequiresLld;
 
     switch (options.output_mode) {
         .Exe => if (options.any_dyn_libs) {

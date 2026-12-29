@@ -1,9 +1,9 @@
-//! Links Windows resources and a DLL without its import library. `dump.zig` shows what is in the program,
-//! and on Windows it also runs.
+//! Links Windows resources and a DLL without its import library. `dump.zig` shows what is in the program
+//! and in the DLL, and on Windows the program also runs.
 
 const std = @import("std");
 
-const Linker = enum { own, lld };
+const Linker = enum { own, own_llvm, lld };
 
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
@@ -21,7 +21,7 @@ pub fn build(b: *std.Build) void {
     const third = compile_third.addOutputFileArg("third.res");
 
     for (std.enums.values(Linker)) |linker| {
-        // Our own linker cannot link Zig code from LLVM for Windows yet.
+        const use_llvm = linker != .own;
         const use_lld = linker == .lld;
         const library = b.addLibrary(.{
             .name = "numbers",
@@ -31,9 +31,19 @@ pub fn build(b: *std.Build) void {
                 .target = target,
                 .optimize = optimize,
             }),
-            .use_llvm = use_lld,
+            .use_llvm = use_llvm,
             .use_lld = use_lld,
         });
+        const run_dump_library = b.addRunArtifact(dump);
+        run_dump_library.addArg("library");
+        run_dump_library.addFileArg(library.getEmittedBin());
+        run_dump_library.expectStdOutEqual(
+            \\exports: add answer remainder zero
+            \\base relocations: valid
+            \\exception table: valid
+            \\
+        );
+        test_step.dependOn(&run_dump_library.step);
 
         for ([_]bool{ true, false }) |with_resources| {
             const exe = b.addExecutable(.{
@@ -44,7 +54,7 @@ pub fn build(b: *std.Build) void {
                     .optimize = optimize,
                 }),
                 .win32_manifest = if (with_resources) b.path("app.manifest") else null,
-                .use_llvm = use_lld,
+                .use_llvm = use_llvm,
                 .use_lld = use_lld,
             });
             if (with_resources) {
@@ -55,6 +65,7 @@ pub fn build(b: *std.Build) void {
             exe.root_module.addObjectFile(library.getEmittedBin());
 
             const run_dump = b.addRunArtifact(dump);
+            run_dump.addArg("program");
             run_dump.addArtifactArg(exe);
             run_dump.addArg("numbers.dll");
             run_dump.expectStdOutEqual(if (with_resources)
@@ -65,10 +76,14 @@ pub fn build(b: *std.Build) void {
                 \\24 1 1033: <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"/>
                 \\numbers.dll: add
                 \\numbers.dll: answer
+                \\numbers.dll: remainder
+                \\numbers.dll: zero
                 \\
             else
                 \\numbers.dll: add
                 \\numbers.dll: answer
+                \\numbers.dll: remainder
+                \\numbers.dll: zero
                 \\
             );
             test_step.dependOn(&run_dump.step);
@@ -79,9 +94,26 @@ pub fn build(b: *std.Build) void {
             _ = files.addCopyFile(library.getEmittedBin(), "numbers.dll");
             const run = std.Build.Step.Run.create(b, b.fmt("run {t}", .{linker}));
             run.addFileArg(files.addCopyFile(exe.getEmittedBin(), "main.exe"));
-            run.expectStdOutEqual(if (with_resources) "42 7 typed foo second third\n" else "42 7\n");
+            run.expectStdOutEqual(if (with_resources) "42 7 2 0 typed foo second third\n" else "42 7 2 0\n");
             test_step.dependOn(&run.step);
         }
+
+        if (use_lld) continue;
+        const direct = b.addExecutable(.{
+            .name = "direct",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("direct.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+            .use_llvm = use_llvm,
+            .use_lld = false,
+        });
+        direct.root_module.addObjectFile(library.getEmittedBin());
+        _ = direct.getEmittedBin();
+        direct.expect_errors = .{ .contains = "error: 'answer' is a variable in numbers.dll, so its declaration needs " ++
+            "`is_dll_import` or `__declspec(dllimport)`" };
+        test_step.dependOn(&direct.step);
     }
 
     // `windres` makes objects like this one.
@@ -90,12 +122,13 @@ pub fn build(b: *std.Build) void {
     });
     compile_object.addFileArg(b.path("first.rc"));
     const object = compile_object.addOutputFileArg("first.obj");
-    for ([_][]const []const u8{ &.{ "-fno-llvm", "-fno-lld" }, &.{ "-fllvm", "-flld" } }) |options| {
+    for ([_][]const []const u8{ &.{ "-fno-llvm", "-fno-lld" }, &.{ "-fllvm", "-fno-lld" }, &.{ "-fllvm", "-flld" } }) |options| {
         const link = b.addSystemCommand(&.{ b.graph.zig_exe, "build-exe", "-target", "x86_64-windows" });
         link.addArgs(options);
         link.addFileArg(b.path("empty.zig"));
         link.addFileArg(object);
         const run_dump = b.addRunArtifact(dump);
+        run_dump.addArg("program");
         run_dump.addFileArg(link.addPrefixedOutputFileArg("-femit-bin=", "object.exe"));
         run_dump.addArg("numbers.dll");
         run_dump.expectStdOutEqual("10 \"FOO\" 1033: foo\n");

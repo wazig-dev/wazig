@@ -12,6 +12,7 @@ const Crc32 = std.hash.crc.@"CRC-32/JAMCRC";
 const codegen = @import("../codegen.zig");
 const Compilation = @import("../Compilation.zig");
 const InternPool = @import("../InternPool.zig");
+const LlvmObject = @import("../codegen/llvm.zig").Object;
 const link = @import("../link.zig");
 const MappedFile = link.MappedFile;
 const target_util = @import("../target.zig");
@@ -701,9 +702,9 @@ pub const ExportTable = struct {
     pending_sort: bool = false,
 
     pub const Entry = struct {
-        si: Symbol.Index,
         name_index: u32,
         name_len: u32,
+        /// Its target is the exported symbol.
         export_address_table_ri: Reloc.Index,
     };
 
@@ -796,6 +797,8 @@ pub const String = enum(u32) {
     @".tls" = 89,
     @".thunks" = 94,
     @".rsrc" = 102,
+    @".pdata" = 108,
+    @".reloc" = 115,
     _,
 
     pub const Optional = enum(u32) {
@@ -814,6 +817,8 @@ pub const String = enum(u32) {
         @".tls" = @backingInt(String.@".tls"),
         @".thunks" = @backingInt(String.@".thunks"),
         @".rsrc" = @backingInt(String.@".rsrc"),
+        @".pdata" = @backingInt(String.@".pdata"),
+        @".reloc" = @backingInt(String.@".reloc"),
         none = std.math.maxInt(u32),
         _,
 
@@ -1586,6 +1591,11 @@ fn create(
     if (target.cpu.arch.endian() != comptime targetEndian(undefined))
         return error.UnsupportedCOFFArchitecture;
     const machine = target.toCoffMachine();
+    if (comp.config.output_mode == .Exe or (comp.config.output_mode == .Lib and comp.config.link_mode == .dynamic)) {
+        // The names in objects and import libraries for x86 are decorated, and imports need other thunks.
+        if (machine != .AMD64) return error.UnsupportedCOFFArchitecture;
+        if (target.os.tag == .uefi) return error.UnsupportedCOFFSubsystem;
+    }
     const timestamp: u32 = 0;
     const major_subsystem_version = options.major_subsystem_version orelse 6;
     const minor_subsystem_version = options.minor_subsystem_version orelse 0;
@@ -1733,9 +1743,12 @@ pub fn deinit(coff: *Coff) void {
     const gpa = coff.base.comp.gpa;
     coff.mf.deinit(gpa);
     coff.nodes.deinit(gpa);
+    for (coff.members.items) |*member| member.first_linker_indices.deinit(gpa);
+    coff.members.deinit(gpa);
     coff.pending_members.deinit(gpa);
     coff.lib_string_table.deinit(gpa);
     coff.long_names_table.entries.deinit(gpa);
+    for (coff.import_table.entries.values()) |*entry| entry.import_address_table_symbols.deinit(gpa);
     coff.import_table.entries.deinit(gpa);
     coff.import_table.iat_symbol_indices.deinit(gpa);
     coff.export_table.entries.deinit(gpa);
@@ -1749,6 +1762,7 @@ pub fn deinit(coff: *Coff) void {
     for (coff.pending_default_libs.items) |l| gpa.free(l.path);
     coff.pending_default_libs.deinit(gpa);
     coff.alternate_names.deinit(gpa);
+    for (coff.input_objects.items) |input| if (input.member_name) |name| gpa.free(name);
     coff.input_objects.deinit(gpa);
     coff.input_symbols.deinit(gpa);
     coff.input_sections.deinit(gpa);
@@ -1757,6 +1771,7 @@ pub fn deinit(coff: *Coff) void {
     coff.section_table.deinit(gpa);
     coff.pseudo_section_table.deinit(gpa);
     coff.object_section_table.deinit(gpa);
+    coff.section_merges.deinit(gpa);
     coff.symbols.deinit(gpa);
     coff.exported_symbols.deinit(gpa);
     coff.globals.deinit(gpa);
@@ -1959,7 +1974,8 @@ fn initHeaders(
             .number_of_symbols = 0,
             .size_of_optional_header = optional_header_size + data_directories_size,
             .flags = .{
-                .RELOCS_STRIPPED = is_image,
+                // `flushBaseRelocations` writes them for a DLL.
+                .RELOCS_STRIPPED = is_image and comp.config.output_mode == .Exe,
                 .EXECUTABLE_IMAGE = is_image,
                 .DEBUG_STRIPPED = true,
                 .@"32BIT_MACHINE" = magic == .PE32,
@@ -2805,6 +2821,8 @@ const ExternLibName = union(enum) {
     lib_c,
     // Symbol must be supplied by a specific input
     explicit: String,
+    // Symbol can be supplied from anywhere, and if there is none, it is imported from this DLL
+    fallback: String,
 };
 
 const FmtExternLibName = struct { coff: *Coff, lib_name: ExternLibName };
@@ -2817,7 +2835,7 @@ fn formatExternLibName(data: FmtExternLibName, w: *Io.Writer) Io.Writer.Error!vo
     try w.writeAll(switch (data.lib_name) {
         .any => "*",
         .lib_c => "c",
-        .explicit => |str| str.toSlice(data.coff),
+        .explicit, .fallback => |str| str.toSlice(data.coff),
     });
 }
 
@@ -4026,6 +4044,11 @@ pub fn loadInput(coff: *Coff, input: link.Input) link.Error!void {
     const io = comp.io;
 
     const path = input.path();
+    if (coff.isObj()) return comp.link_diags.failParse(
+        path,
+        "this linker cannot add an input to an object file for Windows; use `-flld`",
+        .{},
+    );
     const gop = try coff.inputs.getOrPut(comp.gpa, path);
     if (gop.found_existing) return;
     errdefer _ = coff.inputs.swapRemove(path);
@@ -4085,6 +4108,53 @@ fn inputSectionHeaderNameSlice(
 
         break :name std.mem.sliceTo(string_table[name_offset..], 0);
     } else std.mem.sliceTo(&header.name, 0);
+}
+
+/// The arguments in a `.drectve` section. Like on a command line, quotes can be anywhere in an argument.
+const DirectiveIterator = struct {
+    bytes: []u8,
+    index: usize = 0,
+
+    fn next(it: *DirectiveIterator) error{MissingQuote}!?[]const u8 {
+        const separators = " \t\r\n\x00";
+        while (true) {
+            it.index = std.mem.findNonePos(u8, it.bytes, it.index, separators) orelse return null;
+            const start = it.index;
+            var end = start;
+            var is_quoted = false;
+            while (it.index < it.bytes.len) : (it.index += 1) {
+                const byte = it.bytes[it.index];
+                if (byte == '"') {
+                    is_quoted = !is_quoted;
+                    continue;
+                }
+                if (!is_quoted and std.mem.findScalar(u8, separators, byte) != null) break;
+                it.bytes[end] = byte;
+                end += 1;
+            }
+            if (is_quoted) return error.MissingQuote;
+            if (end > start) return it.bytes[start..end];
+        }
+    }
+};
+
+/// Exports what an `/EXPORT` argument in the `.drectve` section of an input object names.
+fn addInputExport(coff: *Coff, path: std.Build.Cache.Path, arg: []const u8, value: []const u8) Error!void {
+    const diags = &coff.base.comp.link_diags;
+    var parts = std.mem.splitScalar(u8, value, ',');
+    const names = parts.first();
+    while (parts.next()) |attribute| {
+        // The section of the symbol already shows that it is a variable.
+        if (std.ascii.eqlIgnoreCase(attribute, "data")) continue;
+        return diags.failParse(path, "unsupported attribute '{s}' of .drectve argument: `{s}`", .{ attribute, arg });
+    }
+    const name, const symbol_name = if (std.mem.findScalar(u8, names, '=')) |index|
+        .{ names[0..index], names[index + 1 ..] }
+    else
+        .{ names, names };
+    if (name.len == 0 or symbol_name.len == 0)
+        return diags.failParse(path, "malformed .drectve argument: `{s}`", .{arg});
+    try coff.addExport(name, try coff.globalSymbol(.{ .name = symbol_name }));
 }
 
 fn loadObject(
@@ -4573,22 +4643,28 @@ fn loadObject(
         if (section.header.flags.LNK_INFO) {
             if (std.mem.eql(u8, &section.header.name, ".drectve")) {
                 try fr.seekTo(fl.offset + section.header.pointer_to_raw_data);
-                // TODO: Don't really want an additional buffer here, but want to limit to size_of_raw_data
-                var buf: [128]u8 = undefined;
-                var section_r = r.limited(.limited(section.header.size_of_raw_data), &buf);
-                while (section_r.interface.takeDelimiter(' ') catch |err| switch (err) {
-                    error.StreamTooLong => return diags.failParse(path, "unexpectedly long .drectve argument", .{}),
-                    else => |e| return e,
+                const directives = try gpa.alloc(u8, section.header.size_of_raw_data);
+                defer gpa.free(directives);
+                try r.readSliceAll(directives);
+                var it: DirectiveIterator = .{ .bytes = directives };
+                while (it.next() catch |err| switch (err) {
+                    error.MissingQuote => return diags.failParse(path, "missing quote in .drectve section", .{}),
                 }) |arg| {
-                    // Microsoft tools emit 3 space characters into this section even with /Zl
-                    if (arg.len == 0) continue;
+                    // LLVM writes the options for MinGW with a hyphen.
+                    const option = if (arg[0] == '/' or arg[0] == '-') arg[1..] else return diags.failParse(
+                        path,
+                        "unexpected argument in .drectve section: `{s}`",
+                        .{arg},
+                    );
 
-                    if (std.ascii.startsWithIgnoreCase(arg, "-exclude-symbols:")) {
+                    if (std.ascii.startsWithIgnoreCase(option, "exclude-symbols:")) {
                         // TODO: When implementing mingw auto-exports (if at all?), track this to not export this symbol
-                    } else if (std.ascii.startsWithIgnoreCase(arg, "/include:")) {
-                        _ = try coff.globalSymbol(.{ .name = arg["/include:".len..] });
-                    } else if (std.ascii.startsWithIgnoreCase(arg, "/alternatename:")) {
-                        var split = std.mem.splitScalar(u8, arg["/alternatename:".len..], '=');
+                    } else if (std.ascii.startsWithIgnoreCase(option, "export:")) {
+                        try coff.addInputExport(path, arg, option["export:".len..]);
+                    } else if (std.ascii.startsWithIgnoreCase(option, "include:")) {
+                        _ = try coff.globalSymbol(.{ .name = option["include:".len..] });
+                    } else if (std.ascii.startsWithIgnoreCase(option, "alternatename:")) {
+                        var split = std.mem.splitScalar(u8, option["alternatename:".len..], '=');
                         const orig = split.first();
                         const alt = split.next() orelse
                             return diags.failParse(path, "malformed .drectve argument: '{s}'", .{arg});
@@ -4606,10 +4682,10 @@ fn loadObject(
                                 "conflicting /alternatename .drectve arguments: first seen as {s}={s}, now seen as {s}={s}",
                                 .{ orig, gop.value_ptr.toSlice(coff), orig, alt },
                             );
-                    } else if (std.ascii.startsWithIgnoreCase(arg, "/guardsym:")) {
+                    } else if (std.ascii.startsWithIgnoreCase(option, "guardsym:")) {
                         // TODO: https://learn.microsoft.com/en-us/windows/win32/secbp/pe-metadata
-                    } else if (std.ascii.startsWithIgnoreCase(arg, "/merge:")) merge: {
-                        var split = std.mem.splitScalar(u8, arg["/merge:".len..], '=');
+                    } else if (std.ascii.startsWithIgnoreCase(option, "merge:")) merge: {
+                        var split = std.mem.splitScalar(u8, option["merge:".len..], '=');
                         const from = split.first();
                         const to = split.next() orelse
                             return diags.failParse(path, "malformed .drectve argument: '{s}'", .{arg});
@@ -4650,26 +4726,18 @@ fn loadObject(
                                 "conflicting /merge .drectve arguments: first seen as {s}={s}, now seen as {s}={s}",
                                 .{ from, gop.value_ptr.toSlice(coff), from, to },
                             );
-                    } else if (std.ascii.startsWithIgnoreCase(arg, "/disallowlib:")) {
-                        const lib_name = arg["/disallowlib:".len..];
+                    } else if (std.ascii.startsWithIgnoreCase(option, "disallowlib:")) {
+                        const lib_name = option["disallowlib:".len..];
                         // TODO: Track these and issue error in prelink if any match
                         _ = lib_name;
-                    } else if (std.ascii.startsWithIgnoreCase(arg, "/defaultlib:")) {
-                        const lib_path = arg["/defaultlib:".len..];
-                        const trim = std.mem.trim(u8, lib_path, "\"");
-                        if (lib_path.len == trim.len or lib_path.len - 2 == trim.len) {
-                            if (!comp.config.link_libc or comp.libc_installation == null)
-                                return diags.failParse(path, "encountered /DEFAULTLIB .drectve argument when libc was not available: {s}", .{arg});
+                    } else if (std.ascii.startsWithIgnoreCase(option, "defaultlib:")) {
+                        if (!comp.config.link_libc or comp.libc_installation == null)
+                            return diags.failParse(path, "encountered /DEFAULTLIB .drectve argument when libc was not available: {s}", .{arg});
 
-                            (try coff.pending_default_libs.addOne(gpa)).* = .{
-                                .path = try gpa.dupe(u8, lib_path),
-                                .ioi = ioi,
-                            };
-                        } else return diags.failParse(
-                            path,
-                            "malformed /DEFAULTLIB .drectve argument: `{s}`",
-                            .{arg},
-                        );
+                        (try coff.pending_default_libs.addOne(gpa)).* = .{
+                            .path = try gpa.dupe(u8, option["defaultlib:".len..]),
+                            .ioi = ioi,
+                        };
                     } else return diags.failParse(path, "unsupported argument in .drectve section: `{s}`", .{arg});
                 }
             }
@@ -4834,17 +4902,12 @@ fn loadObject(
             .pending => unreachable,
         }
 
-        // Until we support sorting .pdata, we shouldn't merge these in, the result would be invalid
-        const section_name = section.name.toSlice(coff);
-        if (std.mem.startsWith(u8, section_name, ".pdata"))
-            continue;
-
         num_included_sections += 1;
         num_included_symbols += section.num_symbols;
         num_included_relocs += section.num_relocations;
 
         var attributes: ObjectSectionAttributes = .fromFlags(section.header.flags);
-        if (coff.isImage() and std.mem.eql(u8, coff.objectSectionParentName(section_name), ".rsrc")) {
+        if (coff.isImage() and std.mem.eql(u8, coff.objectSectionParentName(section.name.toSlice(coff)), ".rsrc")) {
             // Windows looks for resources in a section of their own. They are never writable, whatever the
             // tool that made the object says.
             attributes = .{ .read = true, .initialized = true };
@@ -5004,6 +5067,11 @@ fn loadObject(
                 const sym = symbol.si.get(coff);
                 sym.rva = value;
                 sym.section_number = .ABSOLUTE;
+                if (symbol.weak_external_psi.unwrap()) |weak_external_i| {
+                    const weak_sym = pending_symbols.values()[weak_external_i].si.get(coff);
+                    weak_sym.setValue(.{ .weak_alias_si = symbol.si });
+                    weak_sym.flags.weak_external_strat = pending_symbols.values()[weak_external_i + 1].value.weak_external_aux;
+                }
                 continue;
             },
             .DEBUG => continue,
@@ -5603,6 +5671,57 @@ fn loadDll(coff: *Coff, path: std.Build.Cache.Path, fr: *Io.File.Reader) LoadInp
     }
 }
 
+/// An object from LLVM does not say which DLLs its extern declarations are in. And semantic analysis found
+/// some of these DLLs after their import libraries could be loaded with the other inputs.
+pub fn loadExternLibs(coff: *Coff, llvm_object: LlvmObject.Ptr) link.Error!void {
+    if (!coff.isImage()) return;
+    const comp = coff.base.comp;
+    const gpa = comp.gpa;
+    const target = &comp.root_mod.resolved_target.result;
+
+    for (comp.windows_libs.keys()) |lib_name| {
+        const path = try coff.findImportLib(lib_name) orelse continue;
+        if (!coff.inputs.contains(path)) link.doPrelinkTask(comp, .{ .load_archive = .{ .path = path, .must_link = false } });
+    }
+
+    const ip = &comp.zcu.?.intern_pool;
+    var it = llvm_object.nav_map.keyIterator();
+    while (it.next()) |nav_index| {
+        const nav = ip.getNav(nav_index.*);
+        const @"extern" = nav.getExtern(ip) orelse continue;
+        const lib_name = @"extern".lib_name.toSlice(ip) orelse continue;
+        if (std.zig.target.isLibCLibName(target, lib_name)) continue;
+
+        const imp_name = try gpa.print(imp_prefix ++ "{s}", .{@"extern".name.toSlice(ip)});
+        defer gpa.free(imp_name);
+        for ([_][]const u8{ imp_name[imp_prefix.len..], imp_name }) |name| {
+            const global = coff.globals.getPtr(coff.getString(name).unwrap() orelse continue) orelse continue;
+            const sym = global.si.get(coff);
+            if (sym.ni != .none or global.lib_name != .any) continue;
+            global.lib_name = .{ .fallback = try coff.getOrPutString(lib_name) };
+            sym.flags.type = if (ip.isFunctionType(nav.resolved.?.type)) .code else .data;
+        }
+    }
+}
+
+/// Looks in the same places as `Lld`.
+fn findImportLib(coff: *Coff, lib_name: []const u8) link.Error!?Path {
+    const comp = coff.base.comp;
+    const arena = comp.arena;
+    const basename = try arena.print("{s}.lib", .{lib_name});
+    if (comp.crt_files.get(basename)) |crt_file| return crt_file.full_object_path;
+    const basenames = [_][]const u8{ basename, try arena.print("lib{s}.dll.a", .{lib_name}) };
+    const is_gnu = comp.root_mod.resolved_target.result.abi.isGnu();
+    for (basenames[0..if (is_gnu) 2 else 1]) |name| for (coff.options.lib_directories) |dir| {
+        dir.handle.access(comp.io, name, .{}) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => continue,
+        };
+        return .{ .root_dir = dir, .sub_path = name };
+    };
+    return null;
+}
+
 pub fn prelink(coff: *Coff, prog_node: std.Progress.Node) link.Error!void {
     const sub_prog_node = prog_node.start("COFF Prelink", 0);
     defer sub_prog_node.end();
@@ -5675,7 +5794,8 @@ pub fn prelink(coff: *Coff, prog_node: std.Progress.Node) link.Error!void {
     }
 
     coff.inputs_complete = true;
-    if (comp.zcu == null)
+    // `updateExports` is only called for a `Zcu` without LLVM. The object from LLVM is an input like others.
+    if (comp.zcu == null or comp.zcu.?.llvm_object != null)
         coff.exports_complete = true;
 }
 
@@ -5913,9 +6033,11 @@ fn flushImplib(
         const name_table_slice = coff.export_table.name_table_ni.slice(&coff.mf);
         for (coff.export_table.entries.values(), 0..) |entry, ord| {
             const name = name_table_slice[entry.name_index..][0..entry.name_len];
-            const section_number = entry.si.get(coff).section_number;
+            const section_number = entry.export_address_table_ri.get(coff).target.get(coff).section_number;
+            if (!section_number.hasIndex())
+                return comp.link_diags.fail("export '{s}' has no address in the output", .{name});
             const import_type: std.coff.ImportType = switch (section_number.symbol(coff)) {
-                .data, .rdata => .DATA,
+                .bss, .data, .rdata => .DATA,
                 .text => .CODE,
                 else => return comp.link_diags.fail(
                     "unsupported section for export '{s}': {s}",
@@ -5955,6 +6077,7 @@ fn reportUndefs(coff: *Coff) !void {
     const max_notes = 4;
 
     var undef_indices: std.ArrayList(u32) = .empty;
+    defer undef_indices.deinit(gpa);
     for (coff.relocs.items, 0..) |reloc, reloc_i| {
         if (reloc.flags.free) continue;
         const target_sym = reloc.target.get(coff);
@@ -6057,6 +6180,7 @@ fn reportUndefs(coff: *Coff) !void {
                             });
                         }
                     },
+                    .export_address_table => err.addNote("referenced by the export table", .{}),
                     .import_thunk => |gmi| err.addNote("referenced by import thunk for '{s}'", .{
                         gmi.name(coff).toSlice(coff),
                     }),
@@ -6149,10 +6273,17 @@ pub fn flush(
         }) while (try coff.idle()) {};
     }
 
-    if (coff.isImage())
-        try coff.reportUndefs()
-    else
-        try coff.flushSectionAlignments();
+    if (coff.isImage()) {
+        try coff.reportUndefs();
+        coff.flushBaseRelocations() catch |err| switch (err) {
+            else => |e| return e,
+            error.MappedFileIo => return comp.link_diags.fail(
+                "linker failed to write base relocations: {t}",
+                .{coff.mf.io_err.?},
+            ),
+        };
+        try coff.flushExceptionTable();
+    } else try coff.flushSectionAlignments();
 
     if (!coff.isImage()) if (comp.zcu) |zcu| if (zcu.generation > 0) {
         coff.updateSymbolTable() catch |err| switch (err) {
@@ -6176,6 +6307,143 @@ pub fn flush(
     if (coff.options.enable_link_snapshots)
         coff.dumpStderr() catch |err|
             return comp.link_diags.fail("dumping link snapshot failed: {t}", .{err});
+}
+
+/// Windows needs these to load a DLL at another address than its image base.
+fn flushBaseRelocations(coff: *Coff) !void {
+    if (coff.isExe()) return;
+    const gpa = coff.base.comp.gpa;
+    var table: std.ArrayList(u8) = .empty;
+    defer table.deinit(gpa);
+    const ni = while (true) {
+        // The sections can move when this one is added or gets larger.
+        while (try coff.idle()) {}
+        try coff.writeBaseRelocations(&table);
+        const section = coff.section_table.get(.@".reloc") orelse {
+            if (table.items.len == 0) return;
+            _ = try coff.addSection(.@".reloc", .{
+                .CNT_INITIALIZED_DATA = true,
+                .MEM_DISCARDABLE = true,
+                .MEM_READ = true,
+            });
+            continue;
+        };
+        const ni = section.si.node(coff);
+        _, const size = ni.location(&coff.mf).resolve(&coff.mf);
+        if (table.items.len <= size) break ni;
+        try ni.resizeLeaf(gpa, &coff.mf, ni.alignment(&coff.mf).forward(table.items.len));
+    };
+    const slice = ni.slice(&coff.mf);
+    @memcpy(slice[0..table.items.len], table.items);
+    @memset(slice[table.items.len..], 0);
+    const directory = coff.dataDirectoryPtr(.BASERELOC);
+    coff.targetStore(&directory.virtual_address, coff.section_table.get(.@".reloc").?.si.get(coff).rva);
+    coff.targetStore(&directory.size, @intCast(table.items.len));
+}
+
+fn writeBaseRelocations(coff: *Coff, table: *std.ArrayList(u8)) !void {
+    const gpa = coff.base.comp.gpa;
+    const machine = coff.targetLoad(&coff.headerPtr().machine);
+    const Location = struct {
+        rva: u32,
+        type: std.coff.BaseRelocationType,
+
+        fn lessThan(_: void, lhs: @This(), rhs: @This()) bool {
+            return lhs.rva < rhs.rva;
+        }
+    };
+    var locations: std.ArrayList(Location) = .empty;
+    defer locations.deinit(gpa);
+    for (coff.relocs.items) |*reloc| {
+        if (reloc.flags.free) continue;
+        const @"type": std.coff.BaseRelocationType = switch (machine) {
+            else => |tag| @panic(@tagName(tag)),
+            .AMD64 => switch (reloc.type.AMD64) {
+                .ADDR64 => .DIR64,
+                .ADDR32 => .HIGHLOW,
+                else => continue,
+            },
+            .I386 => switch (reloc.type.I386) {
+                .DIR32 => .HIGHLOW,
+                else => continue,
+            },
+        };
+        const loc_sym = reloc.loc.get(coff);
+        // An absolute symbol does not move.
+        if (loc_sym.ni == .none or reloc.target.get(coff).ni == .none) continue;
+        try locations.append(gpa, .{ .rva = @intCast(loc_sym.rva + reloc.offset), .type = @"type" });
+    }
+    std.mem.sortUnstable(Location, locations.items, {}, Location.lessThan);
+
+    const page_size = 4096;
+    table.clearRetainingCapacity();
+    var index: usize = 0;
+    while (index < locations.items.len) {
+        const page_rva = std.mem.alignBackward(u32, locations.items[index].rva, page_size);
+        const block_start = table.items.len;
+        try table.appendNTimes(gpa, 0, @sizeOf(std.coff.BaseRelocationDirectoryEntry));
+        while (index < locations.items.len) : (index += 1) {
+            const location = locations.items[index];
+            if (location.rva - page_rva >= page_size) break;
+            const entry: std.coff.BaseRelocation = .{ .offset = @intCast(location.rva - page_rva), .type = location.type };
+            std.mem.writeInt(u16, try table.addManyAsArray(gpa, 2), @bitCast(entry), coff.targetEndian());
+        }
+        // Each block starts at a multiple of 4.
+        if (table.items.len % 4 != 0) try table.appendNTimes(gpa, 0, 2);
+        const block = table.items[block_start..];
+        std.mem.writeInt(u32, block[0..4], page_rva, coff.targetEndian());
+        std.mem.writeInt(u32, block[4..8], @intCast(block.len), coff.targetEndian());
+    }
+}
+
+/// Windows does a binary search in this table to unwind the stack, so it has to be sorted by address.
+fn flushExceptionTable(coff: *Coff) !void {
+    const comp = coff.base.comp;
+    const gpa = comp.gpa;
+    const mf = &coff.mf;
+    const table_si = coff.pseudo_section_table.get(.@".pdata") orelse return;
+    // The addresses of the start, the end, and the unwind information of a function.
+    const Entry = [3]u32;
+    var entries: std.ArrayList(Entry) = .empty;
+    defer entries.deinit(gpa);
+    var section_oni = table_si.node(coff).first(mf);
+    while (section_oni.unwrap()) |section_ni| : (section_oni = section_ni.next(mf)) {
+        var input_oni = section_ni.first(mf);
+        while (input_oni.unwrap()) |input_ni| : (input_oni = input_ni.next(mf)) {
+            const isi = switch (coff.getNode(input_ni)) {
+                .input_section => |isi| isi,
+                else => continue,
+            };
+            // The last update sorted the entries, so they are not where their relocations are any more.
+            try isi.symbol(coff).applyLocationRelocs(coff);
+            const bytes = input_ni.sliceConst(mf)[0..@intCast(isi.fileLocation(coff).size)];
+            if (bytes.len % @sizeOf(Entry) != 0) return comp.link_diags.failParse(
+                isi.input(coff).path(coff),
+                "invalid size of .pdata section",
+                .{},
+            );
+            for (try entries.addManyAsSlice(gpa, bytes.len / @sizeOf(Entry)), 0..) |*entry, i| {
+                for (entry, 0..) |*rva, j| rva.* = std.mem.readInt(
+                    u32,
+                    bytes[i * @sizeOf(Entry) + j * @sizeOf(u32) ..][0..@sizeOf(u32)],
+                    coff.targetEndian(),
+                );
+            }
+        }
+    }
+    std.mem.sortUnstable(Entry, entries.items, {}, struct {
+        fn lessThan(_: void, lhs: Entry, rhs: Entry) bool {
+            return lhs[0] < rhs[0];
+        }
+    }.lessThan);
+
+    const table_slice = table_si.node(coff).slice(mf);
+    var w: Io.Writer = .fixed(table_slice);
+    for (entries.items) |*entry| w.writeSliceEndian(u32, entry, coff.targetEndian()) catch unreachable;
+    @memset(table_slice[w.end..], 0);
+    const directory = coff.dataDirectoryPtr(.EXCEPTION);
+    coff.targetStore(&directory.virtual_address, table_si.get(coff).rva);
+    coff.targetStore(&directory.size, @intCast(w.end));
 }
 
 /// Windows aligns the thread-local variables of each thread to the alignment in the TLS directory.
@@ -6703,6 +6971,15 @@ fn aliasGlobal(coff: *Coff, gmi: Node.GlobalMapIndex, alias_si: Symbol.Index) !v
     try alias_si.applyTargetRelocs(coff, prev_target_relocs);
 }
 
+/// Code that does not know that a variable is in a DLL would use the address in the import table as if it
+/// was the variable.
+fn failDataImport(coff: *Coff, name: String, lib_name: String) link.Error {
+    return coff.base.comp.link_diags.fail(
+        "'{s}' is a variable in {s}.dll, so its declaration needs `is_dll_import` or `__declspec(dllimport)`",
+        .{ name.toSlice(coff), lib_name.toSlice(coff) },
+    );
+}
+
 fn flushGlobal(coff: *Coff, gmi: Node.GlobalMapIndex) !bool {
     const comp = coff.base.comp;
     const gpa = comp.gpa;
@@ -6791,7 +7068,7 @@ fn flushGlobal(coff: *Coff, gmi: Node.GlobalMapIndex) !bool {
                 const archive_sym = &coff.input_archive_symbols.items[@backingInt(iter)];
                 const member = &coff.input_archive_members.items[@backingInt(archive_sym.iami)];
                 const lib_name_matches = match: switch (gmi.libName(coff)) {
-                    .any => true,
+                    .any, .fallback => true,
                     .lib_c => {
                         // TODO: Need a flag to indicate if this member is from a libc archive
                         const is_libc_archive = true;
@@ -6814,6 +7091,7 @@ fn flushGlobal(coff: *Coff, gmi: Node.GlobalMapIndex) !bool {
                             return false;
                         },
                         .import => |import| {
+                            if (import.type == .DATA and !is_imp) return coff.failDataImport(name, import.lib_name);
                             const imp_name: String.Optional = name: switch (import.name_type) {
                                 .NAME,
                                 .NAME_NOPREFIX,
@@ -6898,9 +7176,22 @@ fn flushGlobal(coff: *Coff, gmi: Node.GlobalMapIndex) !bool {
                     .lib_name = lib_name,
                     .name = name.toOptional(),
                     .ordinal_hint = 0,
-                    .kind = if (sym.flags.type == .code) .thunk else .iat_ptr,
+                    .kind = if (sym.flags.type == .code and !is_imp) .thunk else .iat_ptr,
                 },
-                else => {},
+                .fallback => |lib_name| {
+                    if (sym.flags.type == .data and !is_imp) return coff.failDataImport(name, lib_name);
+                    const imported_name = if (imp_match) imported_name: {
+                        try coff.ensureUnusedStringCapacity(name_len);
+                        break :imported_name coff.getOrPutStringAssumeCapacity(name.toSlice(coff)[imp_prefix.len..]);
+                    } else name;
+                    break :import .{
+                        .lib_name = lib_name,
+                        .name = imported_name.toOptional(),
+                        .ordinal_hint = 0,
+                        .kind = if (is_imp) .iat_ptr else .thunk,
+                    };
+                },
+                .any, .lib_c => {},
             }
         }
 
@@ -7123,23 +7414,39 @@ fn flushSpecialSymbol(coff: *Coff, pending: SpecialSymbol) !SpecialSymbol {
 
     return next: switch (pending) {
         .entry => {
-            // TODO: Use explicitly specified entry if set, add err if not found
-            const entries: []const struct { ?[]const u8, []const u8 } = if (coff.isExe())
-                if (comp.config.link_libc) switch (coff.optionalHeaderField(.subsystem)) {
-                    .WINDOWS_CUI => &.{
-                        .{ "main", "mainCRTStartup" },
-                        .{ "wmain", "wmainCRTStartup" },
-                    },
-                    .WINDOWS_GUI => &.{
-                        .{ "WinMain", "WinMainCRTStartup" },
-                        .{ "wWinMain", "wWinMainCRTStartup" },
-                    },
-                    else => unreachable,
-                } else &.{
-                    .{ "wWinMainCRTStartup", "wWinMainCRTStartup" },
-                }
-            else
-                &.{.{ null, if (target.abi.isGnu()) "DllMainCRTStartup" else "_DllMainCRTStartup" }};
+            const Entry = struct { ?[]const u8, []const u8 };
+            const named_entry: [1]Entry = .{.{ null, switch (coff.options.entry) {
+                .named => |name| name,
+                .default, .enabled, .disabled => "",
+            } }};
+            const entries: []const Entry = switch (coff.options.entry) {
+                .disabled => &.{},
+                .named => &named_entry,
+                .default, .enabled => if (coff.isExe())
+                    if (comp.config.link_libc) switch (coff.optionalHeaderField(.subsystem)) {
+                        // MinGW uses the same names with `-municode`.
+                        .WINDOWS_CUI => if (target.abi.isGnu()) &.{
+                            .{ null, "mainCRTStartup" },
+                        } else &.{
+                            .{ "main", "mainCRTStartup" },
+                            .{ "wmain", "wmainCRTStartup" },
+                            .{ null, "mainCRTStartup" },
+                        },
+                        .WINDOWS_GUI => if (target.abi.isGnu()) &.{
+                            .{ null, "WinMainCRTStartup" },
+                        } else &.{
+                            .{ "WinMain", "WinMainCRTStartup" },
+                            .{ "wWinMain", "wWinMainCRTStartup" },
+                            .{ null, "WinMainCRTStartup" },
+                        },
+                        else => unreachable,
+                    } else &.{
+                        .{ "WinMainCRTStartup", "WinMainCRTStartup" },
+                        .{ null, "wWinMainCRTStartup" },
+                    }
+                else
+                    &.{.{ null, if (target.abi.isGnu()) "DllMainCRTStartup" else "_DllMainCRTStartup" }},
+            };
 
             const entry_si = for (entries) |entry| {
                 if (entry[0]) |required_name|
@@ -7913,7 +8220,6 @@ fn updateExportInner(
     while (try coff.resolve()) {}
     while (try coff.idle()) {}
 
-    const machine = coff.targetLoad(&coff.headerPtr().machine);
     const exported_ni = exported_si.node(coff);
 
     const @"export" = export_index.ptr(zcu);
@@ -7944,6 +8250,15 @@ fn updateExportInner(
 
     if (!coff.isImage()) return;
 
+    try coff.addExport(name, export_si);
+}
+
+/// Adds a symbol to the export table of an image.
+fn addExport(coff: *Coff, name: []const u8, export_si: Symbol.Index) Error!void {
+    assert(coff.isImage());
+    const gpa = coff.base.comp.gpa;
+    const machine = coff.targetLoad(&coff.headerPtr().machine);
+
     const entries_ctx = ExportTable.Adapter{ .coff = coff };
     const gop = try coff.export_table.entries.getOrPutAdapted(
         gpa,
@@ -7966,7 +8281,8 @@ fn updateExportInner(
         try coff.export_table.name_table_ni.resizeLeaf(gpa, &coff.mf, new_name_table_size);
 
         const name_table_slice = coff.export_table.name_table_ni.slice(&coff.mf);
-        @memcpy(name_table_slice[name_index..][0 .. name.len + 1], name[0 .. name.len + 1]);
+        @memcpy(name_table_slice[name_index..][0..name.len], name);
+        name_table_slice[name_index + name.len] = 0;
 
         // If the new name sorts after the current tail of the sorted list, we don't need to re-sort
         {
@@ -8014,7 +8330,6 @@ fn updateExportInner(
         );
 
         gop.value_ptr.* = .{
-            .si = export_si,
             .name_index = @intCast(name_index),
             .name_len = @intCast(name.len),
             .export_address_table_ri = @fromBackingInt(@intCast(coff.relocs.items.len)),
@@ -8031,10 +8346,8 @@ fn updateExportInner(
                 .I386 => .{ .I386 = .DIR32NB },
             },
         );
-    } else {
-        gop.value_ptr.si = export_si;
-        const reloc = gop.value_ptr.*.export_address_table_ri.get(coff);
-        reloc.target = export_si;
+    } else if (gop.value_ptr.export_address_table_ri.get(coff).target != export_si) {
+        return coff.base.comp.link_diags.fail("different symbols are exported as '{s}'", .{name});
     }
 }
 
@@ -8152,7 +8465,7 @@ fn globalNameEscape(data: FmtGlobalName, w: *std.Io.Writer) std.Io.Writer.Error!
     if (data.gmi == .none) return;
     try w.writeAll(data.gmi.name(data.coff).toSlice(data.coff));
     switch (data.gmi.libName(data.coff)) {
-        .explicit => |lib_name| try w.print(" ({s}.dll)", .{lib_name.toSlice(data.coff)}),
+        .explicit, .fallback => |lib_name| try w.print(" ({s}.dll)", .{lib_name.toSlice(data.coff)}),
         else => {},
     }
 }
