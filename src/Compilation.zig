@@ -118,6 +118,8 @@ win32_resources: if (dev.env.supports(.win32_resource)) std.ArrayList(*Win32Reso
     pub const empty: @This() = .{ .items = .{} };
     pub fn deinit(_: @This(), _: Allocator) void {}
 } = .empty,
+/// Set if wazig's own linker links resources. See `joinWin32Resources`.
+joined_win32_resources: ?*Win32Resource = null,
 
 link_diags: link.Diags,
 link_queue: link.Queue = .empty,
@@ -1204,11 +1206,13 @@ pub const Win32Resource = struct {
     src: union(enum) {
         rc: RcSourceFile,
         manifest: []const u8,
+        /// See `joinWin32Resources`.
+        joined,
     },
     status: union(enum) {
         new,
         success: struct {
-            /// The outputted result. Owned by gpa.
+            /// The outputted result, which is an object for `joined`. Owned by gpa.
             res_path: []u8,
             /// This is a file system lock on the cache hash manifest representing this
             /// object. It prevents other invocations of the Zig compiler from interfering
@@ -1222,6 +1226,30 @@ pub const Win32Resource = struct {
         /// Compilation.failed_win32_resources. If there is not, the failure is out of memory.
         failure_retryable,
     },
+    /// Only for incremental builds with `joinWin32Resources`: the `res_path` that the linker has.
+    linked_path: ?[]const u8 = null,
+
+    fn isChanged(self: *const Win32Resource) bool {
+        return switch (self.status) {
+            .success => |success| !mem.eql(u8, success.res_path, self.linked_path orelse return true),
+            .new, .failure, .failure_retryable => false,
+        };
+    }
+
+    fn addSourceLocation(self: *const Win32Resource, bundle: *ErrorBundle.Wip) Allocator.Error!ErrorBundle.SourceLocationIndex {
+        return bundle.addSourceLocation(.{
+            .src_path = try bundle.addString(switch (self.src) {
+                .rc => |rc_src| rc_src.src_path,
+                .manifest => |manifest_src| manifest_src,
+                .joined => return .none, // The message has the resource.
+            }),
+            .line = 0,
+            .column = 0,
+            .span_start = 0,
+            .span_main = 0,
+            .span_end = 0,
+        });
+    }
 
     /// Returns true if there was failure.
     pub fn clearStatus(self: *Win32Resource, gpa: Allocator, io: Io) bool {
@@ -2748,6 +2776,21 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             comp.win32_resources.appendAssumeCapacity(win32_resource);
         }
     }
+    const is_image = switch (options.config.output_mode) {
+        .Exe => true,
+        .Lib => options.config.link_mode == .dynamic,
+        .Obj => false,
+    };
+    if (target.ofmt == .coff and is_image and !options.config.use_lld) {
+        const has_res_input = for (options.link_inputs) |input| {
+            if (input == .res) break true;
+        } else false;
+        if (win32_resource_count > 0 or has_res_input) {
+            dev.check(.win32_resource);
+            comp.joined_win32_resources = try gpa.create(Win32Resource);
+            comp.joined_win32_resources.?.* = .{ .status = .new, .src = .joined };
+        }
+    }
 
     if (comp.emit_bin != null) {
         if (!comp.skip_linker_dependencies) {
@@ -2990,6 +3033,7 @@ pub fn destroy(comp: *Compilation) void {
         win32_resource.destroy(gpa, io);
     }
     comp.win32_resources.deinit(gpa);
+    if (comp.joined_win32_resources) |win32_resource| win32_resource.destroy(gpa, io);
 
     for (comp.failed_win32_resources.values()) |*value| {
         value.deinit(gpa);
@@ -3239,6 +3283,7 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
     for (comp.c_objects.items) |c_object| {
         try comp.appendFileSystemInput(try .fromUnresolved(arena, comp.dirs, &.{c_object.src.src_path}));
     }
+    var win32_resources_done = false;
     if (comp.bin_file == null or !comp.linker_has_inputs) {
         try comp.queueCObjects();
     } else {
@@ -3252,6 +3297,12 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
                 defer group.cancel(io);
                 for (comp.c_objects.items) |c_object| {
                     group.async(io, workerUpdateCObject, .{ comp, c_object, main_progress_node });
+                }
+                if (comp.joined_win32_resources != null) {
+                    win32_resources_done = true;
+                    for (comp.win32_resources.items) |win32_resource| {
+                        group.async(io, workerUpdateWin32Resource, .{ comp, win32_resource, main_progress_node });
+                    }
                 }
                 try group.await(io);
                 switch (try comp.checkLinkInputs(if (mode == .restart) .contents else .files)) {
@@ -3275,12 +3326,13 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
     // Add a Job for each Win32 resource file.
     try comp.win32_resource_work_queue.ensureUnusedCapacity(gpa, comp.win32_resources.items.len);
     for (comp.win32_resources.items) |win32_resource| {
-        comp.win32_resource_work_queue.pushBackAssumeCapacity(win32_resource);
+        if (!win32_resources_done) comp.win32_resource_work_queue.pushBackAssumeCapacity(win32_resource);
         switch (win32_resource.src) {
             .rc => |f| {
                 try comp.appendFileSystemInput(try .fromUnresolved(arena, comp.dirs, &.{f.src_path}));
             },
             .manifest => {},
+            .joined => unreachable,
         }
     }
 
@@ -3595,6 +3647,19 @@ pub fn checkLinkInputs(
 
     var changed = false;
     var missing = false;
+    if (comp.joined_win32_resources) |joined| {
+        for (comp.win32_resources.items) |win32_resource| switch (win32_resource.status) {
+            .success => if (win32_resource.isChanged()) {
+                changed = true;
+            },
+            .new, .failure, .failure_retryable => return .failed,
+        };
+        // Joining them again needs a new `Compilation`, too.
+        switch (joined.status) {
+            .new, .success => {},
+            .failure, .failure_retryable => changed = true,
+        }
+    }
     for (comp.c_objects.items) |c_object| {
         if (c_object.isChanged()) changed = true;
     }
@@ -3945,6 +4010,7 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
             .manifest => |manifest_path| {
                 _ = try man.addInputPath(.initCwd(manifest_path), .{});
             },
+            .joined => unreachable,
         }
     }
 
@@ -5218,6 +5284,14 @@ fn dispatchPrelinkWork(comp: *Compilation, main_progress_node: std.Progress.Node
     prelink_group.await(io) catch |err| switch (err) {
         error.Canceled => unreachable, // see swapCancelProtection above
     };
+    if (!comp.linker_has_inputs) if (comp.joined_win32_resources) |win32_resource| {
+        comp.joinWin32Resources(win32_resource, main_progress_node) catch |err| switch (err) {
+            error.AlreadyReported => {},
+            else => comp.reportRetryableWin32ResourceError(win32_resource, err) catch |oom| switch (oom) {
+                error.OutOfMemory => {}, // As in `workerUpdateWin32Resource`.
+            },
+        };
+    };
     if (comp.config.incremental) comp.linker_has_inputs = true;
     comp.link_queue.finishPrelinkQueue(comp) catch |err| switch (err) {
         error.Canceled => unreachable, // see swapCancelProtection above
@@ -6050,17 +6124,7 @@ fn reportRetryableWin32ResourceError(
     errdefer bundle.deinit();
     try bundle.addRootErrorMessage(.{
         .msg = try bundle.printString("{s}", .{@errorName(err)}),
-        .src_loc = try bundle.addSourceLocation(.{
-            .src_path = try bundle.addString(switch (win32_resource.src) {
-                .rc => |rc_src| rc_src.src_path,
-                .manifest => |manifest_src| manifest_src,
-            }),
-            .line = 0,
-            .column = 0,
-            .span_start = 0,
-            .span_main = 0,
-            .span_end = 0,
-        }),
+        .src_loc = try win32_resource.addSourceLocation(&bundle),
     });
     const finished_bundle = try bundle.toOwnedBundle("");
     {
@@ -6601,6 +6665,7 @@ fn updateWin32Resource(comp: *Compilation, win32_resource: *Win32Resource, win32
     const src_path = switch (win32_resource.src) {
         .rc => |rc_src| rc_src.src_path,
         .manifest => |src_path| src_path,
+        .joined => unreachable,
     };
     const src_basename = fs.path.basename(src_path);
 
@@ -6845,6 +6910,119 @@ fn updateWin32Resource(comp: *Compilation, win32_resource: *Win32Resource, win32
             }),
             .lock = man.toOwnedLock(),
         },
+    };
+}
+
+/// The resources of a program are one tree. LLD makes it of all `.res` files, but wazig's own linker
+/// gets an object that already has the tree.
+fn joinWin32Resources(comp: *Compilation, win32_resource: *Win32Resource, prog_node: std.Progress.Node) !void {
+    dev.check(.win32_resource);
+    const gpa = comp.gpa;
+    const io = comp.io;
+
+    if (comp.bin_file == null) return;
+    if (win32_resource.clearStatus(gpa, io)) {
+        comp.mutex.lockUncancelable(io);
+        defer comp.mutex.unlock(io);
+        // If the failure was OOM, there will not be an entry here.
+        if (comp.failed_win32_resources.fetchSwapRemove(win32_resource)) |kv| {
+            var bundle = kv.value;
+            bundle.deinit(gpa);
+        }
+    }
+
+    var arena_allocator = std.heap.ArenaAllocator.init(gpa);
+    defer arena_allocator.deinit();
+    const arena = arena_allocator.allocator();
+
+    var paths: std.ArrayList(Cache.Path) = .empty;
+    for (comp.link_inputs) |input| switch (input) {
+        .res => |res| try paths.append(arena, res.path),
+        else => {},
+    };
+    for (comp.win32_resources.items) |other| switch (other.status) {
+        .success => |success| try paths.append(arena, .initCwd(success.res_path)),
+        .new => unreachable,
+        .failure, .failure_retryable => return, // The error is already known.
+    };
+
+    const self_exe_path = comp.self_exe_path orelse
+        return comp.failWin32Resource(win32_resource, "unable to find self exe path", .{});
+    const child_prog_node = prog_node.start("resources", 0);
+    defer child_prog_node.end();
+
+    var man = comp.cache_parent.obtain();
+    defer man.deinit();
+    man.hash.addBytes("joinWin32Resources");
+    man.hash.add(comp.getTarget().cpu.arch);
+    for (paths.items) |path| _ = try man.addInputPath(path, .{});
+    var diagnostic: Cache.Manifest.CheckDiagnostic = undefined;
+    const status = man.check(&diagnostic, child_prog_node) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        error.CacheCheckFailed => return comp.failWin32Resource(win32_resource, "checking cache failed: {f}", .{
+            diagnostic.fmt(&man),
+        }),
+    };
+    const digest = if (status == .hit) man.hitDigestHex() else miss: {
+        if (!std.process.can_spawn) return comp.failWin32Resource(
+            win32_resource,
+            "linking resources needs a child process, which {t} does not support",
+            .{builtin.os.tag},
+        );
+        const digest = man.missDigestHex();
+        const o_sub_path = try fs.path.join(arena, &.{ "o", &digest });
+        var o_dir = try comp.dirs.local_cache.handle.createDirPathOpen(io, o_sub_path, .{});
+        defer o_dir.close(io);
+
+        // Each file begins with an empty resource, which is skipped, so they only have to be aligned.
+        var res: std.ArrayList(u8) = .empty;
+        for (paths.items) |path| {
+            const contents = path.root_dir.handle.readFileAlloc(io, path.sub_path, arena, .unlimited) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => |e| return e,
+                else => |e| return comp.failWin32Resource(win32_resource, "failed to read '{f}': {t}", .{ path, e }),
+            };
+            const signature = [_]u8{ 0, 0, 0, 0, 0x20, 0, 0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0 };
+            if (!mem.startsWith(u8, contents, &signature))
+                return comp.failWin32Resource(win32_resource, "'{f}' is not a compiled resource file", .{path});
+            try res.appendSlice(arena, contents);
+            try res.appendNTimes(arena, 0, mem.alignForward(usize, res.items.len, 4) - res.items.len);
+        }
+        try o_dir.writeFile(io, .{ .sub_path = "resources.res", .data = res.items });
+
+        try spawnZigRc(comp, win32_resource, arena, &.{
+            self_exe_path,
+            "rc",
+            "--zig-integration",
+            "/:input-format",
+            "res",
+            "/:output-format",
+            "coff",
+            "/:target",
+            @tagName(comp.getTarget().cpu.arch),
+            "--",
+            try comp.dirs.local_cache.join(arena, &.{ o_sub_path, "resources.res" }),
+            try comp.dirs.local_cache.join(arena, &.{ o_sub_path, "resources.obj" }),
+        }, child_prog_node);
+        break :miss digest;
+    };
+    if (man.have_exclusive_lock) {
+        man.finalize() catch |err| log.warn("failed to write cache manifest of resources: {t}", .{err});
+    }
+
+    win32_resource.status = .{ .success = .{
+        .res_path = try fs.path.join(gpa, &.{ "o", &digest, "resources.obj" }),
+        .lock = man.toOwnedLock(),
+    } };
+    // The linker keeps the path.
+    try comp.queuePrelinkTasks(&.{.{ .load_object = .{
+        .root_dir = comp.dirs.local_cache,
+        .sub_path = win32_resource.status.success.res_path,
+    } }});
+
+    if (comp.config.incremental) for (comp.win32_resources.items) |other| {
+        comp.mutex.lockUncancelable(io); // protect comp.arena
+        defer comp.mutex.unlock(io);
+        other.linked_path = try comp.arena.dupe(u8, other.status.success.res_path);
     };
 }
 
@@ -7739,17 +7917,7 @@ fn failWin32Resource(comp: *Compilation, win32_resource: *Win32Resource, comptim
     errdefer bundle.deinit();
     try bundle.addRootErrorMessage(.{
         .msg = try bundle.printString(format, args),
-        .src_loc = try bundle.addSourceLocation(.{
-            .src_path = try bundle.addString(switch (win32_resource.src) {
-                .rc => |rc_src| rc_src.src_path,
-                .manifest => |manifest_src| manifest_src,
-            }),
-            .line = 0,
-            .column = 0,
-            .span_start = 0,
-            .span_main = 0,
-            .span_end = 0,
-        }),
+        .src_loc = try win32_resource.addSourceLocation(&bundle),
     });
     const finished_bundle = try bundle.toOwnedBundle("");
     return comp.failWin32ResourceWithOwnedBundle(win32_resource, finished_bundle);

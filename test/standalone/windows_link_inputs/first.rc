@@ -1,0 +1,2 @@
+LANGUAGE 9, 1
+FOO RCDATA { "foo" }

@@ -20,6 +20,7 @@ const Value = @import("../Value.zig");
 const Zcu = @import("../Zcu.zig");
 const ModuleDefinition = @import("../libs/mingw/def.zig").ModuleDefinition;
 const implib = @import("../libs/mingw/implib.zig");
+const Dll = @import("Coff/Dll.zig");
 const Path = std.Build.Cache.Path;
 const Alignment = MappedFile.Alignment;
 
@@ -794,6 +795,7 @@ pub const String = enum(u32) {
     @".fptable" = 80,
     @".tls" = 89,
     @".thunks" = 94,
+    @".rsrc" = 102,
     _,
 
     pub const Optional = enum(u32) {
@@ -811,6 +813,7 @@ pub const String = enum(u32) {
         @".fptable" = @backingInt(String.@".fptable"),
         @".tls" = @backingInt(String.@".tls"),
         @".thunks" = @backingInt(String.@".thunks"),
+        @".rsrc" = @backingInt(String.@".rsrc"),
         none = std.math.maxInt(u32),
         _,
 
@@ -3580,7 +3583,10 @@ fn pseudoSectionMapIndex(
 
         try coff.nodes.ensureUnusedCapacity(gpa, 1);
         try coff.symbols.ensureUnusedCapacity(gpa, 1);
-        const ni = try parent.node(coff).addFloatingChild(gpa, &coff.mf, .{ .alignment = alignment });
+        const ni = try parent.node(coff).addFloatingChild(gpa, &coff.mf, .{
+            .alignment = alignment,
+            .moved = name == .@".rsrc",
+        });
         const si = coff.addSymbolAssumeCapacity();
         pseudo_section_gop.value_ptr.* = si;
         const sym = si.get(coff);
@@ -4041,11 +4047,8 @@ pub fn loadInput(coff: *Coff, input: link.Input) link.Error!void {
             coff.loadArchive(archive.path, &fr) catch |err|
                 return coff.failLoadInput(err, &fr, archive.path);
         },
-        .res => |res| {
-            var fr = res.file.reader(io, &buf);
-            coff.loadRes(res.path, &fr) catch |err|
-                return coff.failLoadInput(err, &fr, res.path);
-        },
+        // `Compilation` makes one object of all resources.
+        .res => {},
         .dso => |dso| {
             var fr = dso.file.reader(io, &buf);
             coff.loadDll(dso.path, &fr) catch |err|
@@ -4842,10 +4845,17 @@ fn loadObject(
         num_included_symbols += section.num_symbols;
         num_included_relocs += section.num_relocations;
 
+        var attributes: ObjectSectionAttributes = .fromFlags(section.header.flags);
+        if (coff.isImage() and std.mem.eql(u8, coff.objectSectionParentName(section_name), ".rsrc")) {
+            // Windows looks for resources in a section of their own. They are never writable, whatever the
+            // tool that made the object says.
+            attributes = .{ .read = true, .initialized = true };
+            if (!coff.section_table.contains(.@".rsrc")) _ = try coff.addSection(.@".rsrc", attributes.asFlags());
+        }
         section.parent_si = (try coff.objectSectionMapIndex(
             section.name,
             sectionAlignment(section.header.flags),
-            .fromFlags(section.header.flags),
+            attributes,
         )).symbol(coff);
     }
 
@@ -5372,18 +5382,6 @@ fn loadArchive(coff: *Coff, path: std.Build.Cache.Path, fr: *Io.File.Reader) Loa
                     }) |n| n else return diags.failParse(path, "unterminated string found in second linker member", .{});
 
                     const string = coff.getOrPutStringAssumeCapacity(name);
-                    const iamsi: InputArchive.Member.Symbol.Index = @fromBackingInt(@intCast(coff.input_archive_symbols.items.len));
-                    const symbol_gop = coff.input_archive_symbol_indices.getOrPutAssumeCapacity(string);
-                    if (!symbol_gop.found_existing) {
-                        symbol_gop.value_ptr.* = .{
-                            .first = iamsi,
-                            .last = iamsi,
-                        };
-                    } else {
-                        coff.input_archive_symbols.items[@backingInt(symbol_gop.value_ptr.last)].next = iamsi;
-                        symbol_gop.value_ptr.last = iamsi;
-                    }
-
                     const iami = members.items[symbol_member_indices.items[symbol_i]].iami orelse iami: {
                         const iami: InputArchive.Member.Index = @fromBackingInt(@intCast(coff.input_archive_members.items.len));
                         const member_offset = members.items[symbol_member_indices.items[symbol_i]].offset;
@@ -5405,12 +5403,9 @@ fn loadArchive(coff: *Coff, path: std.Build.Cache.Path, fr: *Io.File.Reader) Loa
                         break :iami iami;
                     };
 
-                    log.debug("loadArchiveMemberSymbol({s}) = ({d}, {d}, {d})", .{ name, iai, iami, iamsi });
+                    log.debug("loadArchiveMemberSymbol({s}) = ({d}, {d})", .{ name, iai, iami });
 
-                    coff.input_archive_symbols.addOneAssumeCapacity().* = .{
-                        .iami = iami,
-                        .next = iamsi,
-                    };
+                    coff.addInputArchiveSymbolAssumeCapacity(string, iami);
                 }
 
                 if (symbol_i != num_symbols)
@@ -5526,30 +5521,88 @@ fn loadArchive(coff: *Coff, path: std.Build.Cache.Path, fr: *Io.File.Reader) Loa
     }
 }
 
-fn loadRes(coff: *Coff, path: std.Build.Cache.Path, fr: *Io.File.Reader) LoadInputError!void {
-    const comp = coff.base.comp;
-    const gpa = comp.gpa;
-    const diags = &comp.link_diags;
-    const r = &fr.interface;
-
-    log.debug("loadRes({f})", .{path.fmtEscapeString()});
-
-    _ = gpa;
-    _ = diags;
-    _ = r;
+fn addInputArchiveSymbolAssumeCapacity(coff: *Coff, name: String, iami: InputArchive.Member.Index) void {
+    const iamsi: InputArchive.Member.Symbol.Index = @fromBackingInt(@intCast(coff.input_archive_symbols.items.len));
+    const symbol_gop = coff.input_archive_symbol_indices.getOrPutAssumeCapacity(name);
+    if (!symbol_gop.found_existing) {
+        symbol_gop.value_ptr.* = .{
+            .first = iamsi,
+            .last = iamsi,
+        };
+    } else {
+        coff.input_archive_symbols.items[@backingInt(symbol_gop.value_ptr.last)].next = iamsi;
+        symbol_gop.value_ptr.last = iamsi;
+    }
+    coff.input_archive_symbols.addOneAssumeCapacity().* = .{
+        .iami = iami,
+        .next = iamsi,
+    };
 }
 
+/// A program can use what a DLL exports without an import library, as with LLD and GNU ld.
 fn loadDll(coff: *Coff, path: std.Build.Cache.Path, fr: *Io.File.Reader) LoadInputError!void {
     const comp = coff.base.comp;
     const gpa = comp.gpa;
     const diags = &comp.link_diags;
-    const r = &fr.interface;
 
     log.debug("loadDll({f})", .{path.fmtEscapeString()});
 
-    _ = gpa;
-    _ = diags;
-    _ = r;
+    const data = try gpa.alloc(u8, std.math.cast(usize, try fr.getSize()) orelse
+        return diags.failParse(path, "file is too large", .{}));
+    defer gpa.free(data);
+    try fr.interface.readSliceAll(data);
+
+    const dll = Dll.init(data) catch return diags.failParse(path, "not a valid DLL", .{});
+    const expected_machine = comp.root_mod.resolved_target.result.toCoffMachine();
+    if (dll.machine != expected_machine) return diags.failParse(path, "machine mismatch: expected {t}, found {t}", .{
+        expected_machine, dll.machine,
+    });
+
+    const exports_len = dll.exportsLen() catch return diags.failParse(path, "invalid export table", .{});
+    if (exports_len == 0) return;
+    const exports = try gpa.alloc(Dll.Export, exports_len);
+    defer gpa.free(exports);
+    var names_len: usize = 0;
+    for (exports, 0..) |*@"export", i| {
+        @"export".* = dll.getExport(@intCast(i)) catch return diags.failParse(path, "invalid export {d}", .{i});
+        names_len += 2 * @"export".name.len + imp_prefix.len;
+    }
+    const ext = ".dll";
+    const dll_name = dll.name() catch return diags.failParse(path, "invalid name in export table", .{});
+    if (!std.ascii.endsWithIgnoreCase(dll_name, ext))
+        return diags.failParse(path, "unexpected extension in export table: '{s}'", .{dll_name});
+
+    try coff.ensureManyUnusedStringCapacity(2 * exports_len + 1, @intCast(names_len + dll_name.len));
+    try coff.input_archives.ensureUnusedCapacity(gpa, 1);
+    try coff.input_archive_members.ensureUnusedCapacity(gpa, exports.len);
+    try coff.input_archive_symbols.ensureUnusedCapacity(gpa, 2 * exports.len);
+    try coff.input_archive_symbol_indices.ensureUnusedCapacity(gpa, 2 * exports.len);
+
+    const iai: InputArchive.Index = @fromBackingInt(@intCast(coff.input_archives.items.len));
+    coff.input_archives.appendAssumeCapacity(.{ .path = path });
+    const lib_name = coff.getOrPutStringAssumeCapacity(dll_name[0 .. dll_name.len - ext.len]);
+    var imp_name: std.ArrayList(u8) = .empty;
+    defer imp_name.deinit(gpa);
+    for (exports) |@"export"| {
+        imp_name.clearRetainingCapacity();
+        try imp_name.print(gpa, imp_prefix ++ "{s}", .{@"export".name});
+        const name = coff.getOrPutStringAssumeCapacity(@"export".name);
+        const iami: InputArchive.Member.Index = @fromBackingInt(@intCast(coff.input_archive_members.items.len));
+        coff.input_archive_members.appendAssumeCapacity(.{
+            .iai = iai,
+            .name = name,
+            .content = .{ .import = .{
+                .symbol_name = name,
+                .lib_name = lib_name,
+                .import_ordinal_hint = @"export".hint,
+                .type = @"export".type,
+                .name_type = .NAME,
+            } },
+            .flags = .{ .is_loaded = false },
+        });
+        coff.addInputArchiveSymbolAssumeCapacity(name, iami);
+        coff.addInputArchiveSymbolAssumeCapacity(coff.getOrPutStringAssumeCapacity(imp_name.items), iami);
+    }
 }
 
 pub fn prelink(coff: *Coff, prog_node: std.Progress.Node) link.Error!void {
@@ -7324,8 +7377,12 @@ fn flushMoved(coff: *Coff, ni: MappedFile.Node.Index) !void {
                 );
             }
         },
-        inline .pseudo_section,
-        .object_section,
+        .pseudo_section => |psmi| {
+            try psmi.symbol(coff).flushMoved(coff);
+            if (coff.isImage() and psmi.name(coff) == .@".rsrc")
+                coff.targetStore(&coff.dataDirectoryPtr(.RESOURCE).virtual_address, psmi.symbol(coff).get(coff).rva);
+        },
+        inline .object_section,
         .import_thunk,
         .nav,
         .uav,
@@ -7454,12 +7511,11 @@ fn flushResized(coff: *Coff, ni: MappedFile.Node.Index) !void {
         inline .pseudo_section,
         .object_section,
         => |smi, tag| {
-            if (tag == .pseudo_section and smi.name(coff) == .@".edata") {
-                coff.targetStore(
-                    &coff.dataDirectoryPtr(.EXPORT).size,
-                    @intCast(size),
-                );
-            }
+            if (tag == .pseudo_section and coff.isImage()) switch (smi.name(coff)) {
+                .@".edata" => coff.targetStore(&coff.dataDirectoryPtr(.EXPORT).size, @intCast(size)),
+                .@".rsrc" => coff.targetStore(&coff.dataDirectoryPtr(.RESOURCE).size, @intCast(size)),
+                else => {},
+            };
 
             var sym = smi.symbol(coff).get(coff);
             while (sym.flags.extra_tag == .next_alias_si)

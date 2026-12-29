@@ -1,0 +1,86 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-selfhosted-new-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip aarch64-macos-incremental-selfhosted-old-pie
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+#skip wasm32-wasi-none-incremental-llvm-old-nopic
+
+#exe {
+app.rc
+other.rc
+-Mroot=main.zig
+#}
+
+#write app.rc {
+1 RCDATA { "one" }
+#}
+#write other.rc {
+2 RCDATA { "two" }
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+pub fn main() !void {
+    var buffer: [64]u8 = undefined;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &buffer);
+    for (1..3) |id| {
+        const info = FindResourceW(null, id, 10) orelse return error.FindResource;
+        const data = LoadResource(null, info) orelse return error.LoadResource;
+        const bytes = LockResource(data) orelse return error.LockResource;
+        try stdout.interface.print("{s}\n", .{bytes[0..SizeofResource(null, info)]});
+    }
+    try stdout.interface.flush();
+}
+
+const Resource = *opaque {};
+
+extern "kernel32" fn FindResourceW(?*anyopaque, name: usize, @"type": usize) callconv(.winapi) ?Resource;
+extern "kernel32" fn LoadResource(?*anyopaque, Resource) callconv(.winapi) ?Resource;
+extern "kernel32" fn LockResource(Resource) callconv(.winapi) ?[*]const u8;
+extern "kernel32" fn SizeofResource(?*anyopaque, Resource) callconv(.winapi) u32;
+#}
+#update
+#check stdout {
+one
+two
+#}
+
+#write app.rc {
+1 RCDATA { "changed" }
+#}
+#update {
+another resource#}
+#check stdout {
+changed
+two
+#}
+
+#write app.rc {
+1 RCDATA { "changed"
+#}
+#update {
+a syntax error#}
+#check errors {
+app.rc:1:21: error: unfinished raw data block at '<eof>', expected closing '}' or 'END'
+#}
+
+#write app.rc {
+1 RCDATA { "changed" }
+#}
+#update {
+the same resource as before the error#}
+#check stdout {
+changed
+two
+#}
+
+#write other.rc {
+2 RCDATA { "three" }
+#}
+#update {
+the other file changes#}
+#check stdout {
+changed
+three
+#}

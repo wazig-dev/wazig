@@ -1,0 +1,127 @@
+//! Links Windows resources and a DLL without its import library. `dump.zig` shows what is in the program,
+//! and on Windows it also runs.
+
+const std = @import("std");
+
+const Linker = enum { own, lld };
+
+pub fn build(b: *std.Build) void {
+    const optimize = b.standardOptimizeOption(.{});
+    const test_step = b.step("test", "Test it");
+    b.default_step = test_step;
+
+    const target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu });
+    const dump = b.addExecutable(.{
+        .name = "dump",
+        .root_module = b.createModule(.{ .root_source_file = b.path("dump.zig"), .target = b.graph.host }),
+    });
+
+    const compile_third = b.addSystemCommand(&.{ b.graph.zig_exe, "rc", "/:auto-includes", "none", "--" });
+    compile_third.addFileArg(b.path("third.rc"));
+    const third = compile_third.addOutputFileArg("third.res");
+
+    for (std.enums.values(Linker)) |linker| {
+        // Our own linker cannot link Zig code from LLVM for Windows yet.
+        const use_lld = linker == .lld;
+        const library = b.addLibrary(.{
+            .name = "numbers",
+            .linkage = .dynamic,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("numbers.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+            .use_llvm = use_lld,
+            .use_lld = use_lld,
+        });
+
+        for ([_]bool{ true, false }) |with_resources| {
+            const exe = b.addExecutable(.{
+                .name = b.fmt("{t}", .{linker}),
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("main.zig"),
+                    .target = target,
+                    .optimize = optimize,
+                }),
+                .win32_manifest = if (with_resources) b.path("app.manifest") else null,
+                .use_llvm = use_lld,
+                .use_lld = use_lld,
+            });
+            if (with_resources) {
+                exe.root_module.addWin32ResourceFile(.{ .file = b.path("first.rc") });
+                exe.root_module.addWin32ResourceFile(.{ .file = b.path("second.rc") });
+                exe.root_module.addObjectFile(third);
+            }
+            exe.root_module.addObjectFile(library.getEmittedBin());
+
+            const run_dump = b.addRunArtifact(dump);
+            run_dump.addArtifactArg(exe);
+            run_dump.addArg("numbers.dll");
+            run_dump.expectStdOutEqual(if (with_resources)
+                \\"MYTYPE" "FOO" 1033: typed
+                \\10 "FOO" 1033: foo
+                \\10 2 1033: second
+                \\10 3 1033: third
+                \\24 1 1033: <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"/>
+                \\numbers.dll: add
+                \\numbers.dll: answer
+                \\
+            else
+                \\numbers.dll: add
+                \\numbers.dll: answer
+                \\
+            );
+            test_step.dependOn(&run_dump.step);
+
+            const host = &b.graph.host.result;
+            if (host.os.tag != .windows or host.cpu.arch != .x86_64) continue;
+            const files = b.addWriteFiles();
+            _ = files.addCopyFile(library.getEmittedBin(), "numbers.dll");
+            const run = std.Build.Step.Run.create(b, b.fmt("run {t}", .{linker}));
+            run.addFileArg(files.addCopyFile(exe.getEmittedBin(), "main.exe"));
+            run.expectStdOutEqual(if (with_resources) "42 7 typed foo second third\n" else "42 7\n");
+            test_step.dependOn(&run.step);
+        }
+    }
+
+    // `windres` makes objects like this one.
+    const compile_object = b.addSystemCommand(&.{
+        b.graph.zig_exe, "rc", "/:auto-includes", "none", "/:output-format", "coff", "/:target", "x86_64", "--",
+    });
+    compile_object.addFileArg(b.path("first.rc"));
+    const object = compile_object.addOutputFileArg("first.obj");
+    for ([_][]const []const u8{ &.{ "-fno-llvm", "-fno-lld" }, &.{ "-fllvm", "-flld" } }) |options| {
+        const link = b.addSystemCommand(&.{ b.graph.zig_exe, "build-exe", "-target", "x86_64-windows" });
+        link.addArgs(options);
+        link.addFileArg(b.path("empty.zig"));
+        link.addFileArg(object);
+        const run_dump = b.addRunArtifact(dump);
+        run_dump.addFileArg(link.addPrefixedOutputFileArg("-femit-bin=", "object.exe"));
+        run_dump.addArg("numbers.dll");
+        run_dump.expectStdOutEqual("10 \"FOO\" 1033: foo\n");
+        test_step.dependOn(&run_dump.step);
+    }
+
+    const duplicate = b.addSystemCommand(&.{
+        b.graph.zig_exe, "build-exe", "-target", "x86_64-windows", "-fno-llvm", "-fno-lld",
+    });
+    duplicate.addFileArg(b.path("empty.zig"));
+    duplicate.addFileArg(b.path("first.rc"));
+    duplicate.addFileArg(b.addWriteFiles().addCopyFile(b.path("first.rc"), "again.rc"));
+    _ = duplicate.addPrefixedOutputFileArg("-femit-bin=", "duplicate.exe");
+    duplicate.expectExitCode(1);
+    duplicate.expectStdErrMatch("duplicate resource [id: FOO, type: RCDATA");
+    test_step.dependOn(&duplicate.step);
+
+    for ([_][2][]const u8{ .{ "text.dll", "not a valid DLL" }, .{ "text.res", "is not a compiled resource file" } }) |case| {
+        const invalid = b.addSystemCommand(&.{
+            b.graph.zig_exe, "build-exe", "-target", "x86_64-windows", "-fno-llvm", "-fno-lld",
+        });
+        invalid.addFileArg(b.path("empty.zig"));
+        invalid.addFileArg(b.addWriteFiles().add(case[0], "This is only text."));
+        _ = invalid.addPrefixedOutputFileArg("-femit-bin=", "invalid.exe");
+        invalid.expectExitCode(1);
+        invalid.expectStdErrMatch(case[1]);
+        test_step.dependOn(&invalid.step);
+    }
+}

@@ -1,0 +1,3 @@
+LANGUAGE 9, 1
+2 RCDATA { "second" }
+FOO MYTYPE { "typed" }

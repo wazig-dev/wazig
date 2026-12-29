@@ -168,6 +168,9 @@
         .windows_resources = .{
             .path = "windows_resources",
         },
+        .windows_link_inputs = .{
+            .path = "windows_link_inputs",
+        },
         .windows_entry_points = .{
             .path = "windows_entry_points",
         },

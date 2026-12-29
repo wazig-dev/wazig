@@ -39,6 +39,7 @@ on:
       - test/standalone/wasm_optimizer_large_locals/**
       - test/standalone/wasm_shared/**
       - test/standalone/wasm_table_base/**
+      - test/standalone/windows_link_inputs/**
   pull_request:
     paths: *paths
 
@@ -120,6 +121,19 @@ jobs:
         run: |
           cd test/standalone/musl_start
           ZIG_LIB_DIR="$GITHUB_WORKSPACE/lib" "$RUNNER_TEMP/stage3/bin/zig" build test
+
+      - name: Link Windows resources and DLLs with both linkers
+        run: |
+          for name in windows_link_inputs windows_resources; do
+            (
+              cd "test/standalone/$name"
+              ZIG_LIB_DIR="$GITHUB_WORKSPACE/lib" "$RUNNER_TEMP/stage3/bin/zig" build test
+            )
+          done
+          ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/stage3/bin/zig" build test-incremental \
+            -Dversion-string="$VERSION" \
+            -Dtest-target-filter=x86_64-windows-none-incremental-selfhosted \
+            -Dtest-filter=change_windows_resource
 
       # LLVM compiles everything again in each update, so run only the tests of what is different for it.
       - name: Run incremental tests with the LLVM backend
