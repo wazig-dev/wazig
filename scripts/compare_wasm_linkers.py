@@ -912,9 +912,7 @@ FAILING = {
 }
 
 # Differences that do not matter: patterns for both results, and the reason.
-ACCEPTED = {
-    "--global-base in the stack": ("error", "exit code 0: f=42", "ours puts the stack after the data"),
-}
+ACCEPTED: dict[str, tuple[str, str, str]] = {}
 
 
 def check_cases(compiler, wanted, report):

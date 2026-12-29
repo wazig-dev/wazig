@@ -53,6 +53,31 @@ const Context = struct {
         const exported = c.link(&.{"-Wl,--export-memory=linear"}, &.{"options.c"});
         c.expect(c.b.path("memory_user.wat"), &.{.{ "program", exported }}, "size", "2\n");
 
+        const base = c.link(&.{"-Wl,--global-base=131072,--export-all"}, &.{"options.c"});
+        c.expect(base, &.{}, "pages", "3\n");
+        c.expect(c.b.path("all_user.wat"), &.{.{ "program", base }}, "stack", "65536\n");
+        c.expectLinkError(&.{"-Wl,--global-base=2048"}, "options.c", "--stack-first");
+        c.expectLinkError(&.{"-Wl,-z,stack-size=65537"}, "options.c", "16-byte aligned");
+        // Without `--stack-first`, the stack comes after the data.
+        const stack_last = c.b.addSystemCommand(&.{
+            c.b.graph.zig_exe, "build-exe",  "-target",      "wasm32-freestanding", if (c.linker == .lld) "-flld" else "-fno-lld",
+            "-fno-entry",      "--export=get", "--global-base=1024",
+        });
+        stack_last.addFileArg(c.b.path("options.c"));
+        c.link_step.dependOn(&stack_last.step);
+        c.expect(stack_last.addPrefixedOutputFileArg("-femit-bin=", "program.wasm"), &.{}, "get", "5\n");
+
+        _ = c.link(&.{}, &.{"mutable_global.c"});
+        // A CPU without mutable globals.
+        c.expectLinkError(&.{"-mcpu=mvp"}, "mutable_global.c", "mutable global");
+        c.expectLinkError(&.{ "-mcpu=mvp", "-Wl,--export=__stack_pointer" }, "options.c", "mutable global");
+        const unchecked = c.link(&.{ "-mcpu=mvp", "-Wl,--export=__stack_pointer,--export=__heap_base,--no-check-features" }, &.{"options.c"});
+        c.expect(c.b.path("all_user.wat"), &.{.{ "program", unchecked }}, "stack", "65536\n");
+        const without_stack_pointer = c.link(&.{ "-mcpu=mvp", "-Wl,--export-all" }, &.{"options.c"});
+        const missing_import = c.invoke(c.b.path("all_user.wat"), &.{.{ "program", without_stack_pointer }}, "stack");
+        missing_import.expectStdErrMatch("unknown import: `program::__stack_pointer`");
+        missing_import.expectExitCode(1);
+
         const heap = c.link(&.{"-Wl,--initial-heap=196608,--no-growable-memory"}, &.{"options.c"});
         c.expect(heap, &.{}, "pages", "5\n");
         c.expect(heap, &.{}, "cannot_grow", "1\n");
@@ -240,6 +265,13 @@ const Context = struct {
     fn output(c: Context, command: *std.Build.Step.Run) std.Build.LazyPath {
         c.link_step.dependOn(&command.step);
         return command.addPrefixedOutputFileArg("-o", "program.wasm");
+    }
+
+    fn expectLinkError(c: Context, options: []const []const u8, source: []const u8, message: []const u8) void {
+        const command = c.linkCommand(options, &.{source});
+        command.expectStdErrMatch(message);
+        command.expectExitCode(1);
+        _ = c.output(command);
     }
 
     fn link(c: Context, options: []const []const u8, sources: []const []const u8) std.Build.LazyPath {

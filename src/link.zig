@@ -462,6 +462,8 @@ pub const WasmLdOptions = struct {
     memory_export_name: []const u8 = "memory",
     initial_heap: ?u64 = null,
     no_growable_memory: bool = false,
+    /// Put the stack before the data also with `--global-base`. Otherwise it is the default anyway.
+    stack_first: bool = false,
     /// Whether the host may define any function.
     import_undefined: bool = false,
     /// Symbols that the host may define.
@@ -502,6 +504,7 @@ pub const WasmLdOptions = struct {
         hash.addBytes(options.memory_export_name);
         hash.addOptional(options.initial_heap);
         hash.add(options.no_growable_memory);
+        hash.add(options.stack_first);
         hash.add(options.import_undefined);
         hash.addListOfBytes(options.allow_undefined);
         hash.add(options.unresolved_symbols);

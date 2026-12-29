@@ -814,7 +814,18 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         };
     }
 
+    // Everything is marked now, so this has the features of all objects in the output.
+    const cpu_features = wasm.cpuFeatures();
+    const has_mutable_globals = wasm.canShareMutableGlobals(cpu_features);
+
     if (!is_obj) {
+        const stack_pointer = wasm.preloaded_strings.__stack_pointer;
+        if (!has_mutable_globals and !wasm.isExportedByName(stack_pointer)) {
+            // `--export-all` leaves it out, as with `wasm-ld`.
+            _ = f.missing_exports.swapRemove(stack_pointer);
+            if (wasm.object_global_imports.getPtr(stack_pointer)) |import| import.flags.exported = false;
+        }
+
         // `markInputs` made a global for the address of each of these variables.
         var data_i: usize = 0;
         while (data_i < f.missing_exports.entries.len) {
@@ -827,7 +838,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
 
         if (wasm.pic == .none) try wasm.exportSyntheticObjectGlobals(gpa, &f.missing_exports);
 
-        if (wasm.shouldExportStackPointer()) {
+        if (wasm.shouldExportStackPointer() and has_mutable_globals) {
             const sp_defined_by_object = if (wasm.object_global_imports.get(wasm.preloaded_strings.__stack_pointer)) |imp|
                 imp.resolution != .unresolved and imp.resolution.unpack(wasm) == .object_global
             else
@@ -844,6 +855,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         var exp_i: usize = 0;
         while (exp_i < f.missing_exports.entries.len) {
             const exp_name = f.missing_exports.keys()[exp_i];
+
             const maybe_global_res: ?Wasm.GlobalImport.Resolution = if (exp_name == wasm.preloaded_strings.__tls_align)
                 .__tls_align
             else if (exp_name == wasm.preloaded_strings.__tls_base)
@@ -948,7 +960,6 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         } else false;
         if (is_used) try f.other_features.put(gpa, try wasm.internString(@tagName(tag)), {});
     }
-    const cpu_features = wasm.cpuFeatures();
     for (wasm.objects.items) |*object| {
         if (object.is_included) object.checkFeatures(wasm, cpu_features, f.other_features.keys());
     }
@@ -1002,7 +1013,10 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         }
     }
 
-    if (!is_obj) try f.checkTlsAccesses(wasm, allow_undefined);
+    if (!is_obj) {
+        try f.checkTlsAccesses(wasm, allow_undefined);
+        if (!has_mutable_globals and wasm.options.check_features) f.reportMutableGlobals(wasm);
+    }
     checkRelativeAccesses(wasm);
 
     var object_exports = try ObjectExports.init(gpa, wasm);
@@ -1295,9 +1309,15 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     const heap_alignment: Alignment = .@"16"; // wasm's heap alignment as specified by tool-convention
     const pointer_alignment: Alignment = .@"4";
     // Always place the stack at the start by default unless the user specified the global-base flag.
-    const place_stack_first, var memory_ptr: u64 = if (wasm.global_base) |base| .{ false, base } else .{ true, 0 };
+    const place_stack_first = wasm.global_base == null or wasm.options.stack_first;
     // In a position-independent module, all addresses are relative to `__memory_base`.
     const has_stack = !is_obj and wasm.pic == .none;
+    var memory_ptr: u64 = if (place_stack_first and has_stack) 0 else wasm.global_base orelse 0;
+
+    if (has_stack and !stack_alignment.check(wasm.base.stack_size)) {
+        diags.addError("stack size {d} is not {d}-byte aligned", .{ wasm.base.stack_size, stack_alignment.toByteUnits().? });
+        return error.AlreadyReported;
+    }
 
     const virtual_addrs = &f.virtual_addrs;
     virtual_addrs.* = .{
@@ -1326,6 +1346,16 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             return error.AlreadyReported;
         }
         virtual_addrs.stack_pointer = memory_ptr;
+        // As with `wasm-ld`, zero is no global base then.
+        if (wasm.global_base) |global_base| if (global_base != 0) {
+            if (global_base < memory_ptr) {
+                diags.addError("global base value {d} is less than {d}, the end of the stack, which --stack-first puts before the data", .{
+                    global_base, memory_ptr,
+                });
+                return error.AlreadyReported;
+            }
+            memory_ptr = global_base;
+        };
     }
 
     if (!is64 and memory_ptr > std.math.maxInt(u32)) {
@@ -2089,7 +2119,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         }
     }
     // The optimizer moves code, and removes functions.
-    const optimize = !is_obj and has_own_code and
+    const optimize = !is_obj and has_own_code and !wasm.any_function_index_in_data and
         !f.custom_sections.has_indexes and !f.custom_sections.has_code_positions;
     // Objects have 5 or 10 bytes for each number that depends on the link. Most need less, which
     // makes programs smaller, but moves code. The optimizer does this at the end, because it decides
@@ -3144,6 +3174,25 @@ fn checkTlsAccess(
     try err.addMsg("symbol '{f}' is accessed as thread-local, but it is not", .{name.fmtSymbol(wasm)});
     access.addNote(&err, "accessed here", .{});
     definition.addNote(&err, "defined here", .{});
+}
+
+/// Engines without `mutable_globals` refuse modules that import or export a mutable global.
+fn reportMutableGlobals(f: *const Flush, wasm: *Wasm) void {
+    const diags = &wasm.base.comp.link_diags;
+    const message = "{f}: cannot {s} the mutable global '{f}', because the target CPU does not have mutable_globals";
+    for (f.global_imports.keys(), f.global_imports.values()) |name, id| {
+        if (!id.globalType(wasm).mutable) continue;
+        diags.addError(message, .{ id.sourceLocation(wasm).fmt(wasm), "import", name.fmtSymbol(wasm) });
+    }
+    for (wasm.global_exports.items) |exp| {
+        const is_mutable, const location: Wasm.SourceLocation = switch (exp.resolution.unpack(wasm)) {
+            .__stack_pointer, .__tls_base => .{ true, .none },
+            .asm_global => |i| .{ i.value(wasm).mutable, .zig_object_nofile },
+            .object_global => |i| .{ i.ptr(wasm).flags.global_type.mutable, .fromObject(i.ptr(wasm).object_index, wasm) },
+            else => continue, // The address of a variable is constant.
+        };
+        if (is_mutable) diags.addError(message, .{ location.fmt(wasm), "export", exp.name.fmtSymbol(wasm) });
+    }
 }
 
 /// The functions and symbols of the selected entries in `Wasm.object_function_exports`.
@@ -5370,8 +5419,8 @@ fn emitDylinkSection(f: *const Flush, wasm: *const Wasm, binary_bytes: *ArrayLis
     }
 }
 
+/// Without shared memory, `__tls_base` is `__memory_base`, because thread-local data comes first.
 fn isTlsExport(wasm: *const Wasm, exp: Wasm.GlobalExport) bool {
-    if (!wasm.base.comp.config.shared_memory) return false;
     return switch (exp.resolution.unpack(wasm)) {
         .got_global => |i| switch (i.value(wasm)) {
             .data_export => |name| dataSymbolIsTls(wasm, name),

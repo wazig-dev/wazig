@@ -356,6 +356,8 @@ any_passive_inits: bool = false,
 zcu_passive_inits: bool = false,
 /// Whether objects use the same function with different types.
 any_function_type_mismatch: bool = false,
+/// Whether data contains the index of a function, so that the optimizer must not remove functions.
+any_function_index_in_data: bool = false,
 /// All MIR instructions for all Zcu functions.
 mir_instructions: std.MultiArrayList(Mir.Inst) = .empty,
 /// Corresponds to `mir_instructions`.
@@ -643,6 +645,23 @@ pub fn shouldExportStackPointer(wasm: *const Wasm) bool {
         comp.config.wasi_exec_model,
         target.os.tag,
     );
+}
+
+/// Whether the module can import and export mutable globals. All engines that can load a component or a
+/// shared library have that feature.
+pub fn canShareMutableGlobals(wasm: *const Wasm, cpu_features: std.Target.Cpu.Feature.Set) bool {
+    return switch (wasm.base.comp.root_mod.resolved_target.result.os.tag) {
+        .wasip2, .wasip3 => true,
+        else => wasm.pic != .none or cpu_features.isEnabled(@backingInt(std.Target.wasm.Feature.mutable_globals)),
+    };
+}
+
+/// Whether an option names the symbol, unlike `-rdynamic` and `--export-all`.
+pub fn isExportedByName(wasm: *const Wasm, name: String) bool {
+    for ([_][]const []const u8{ wasm.export_symbol_names, wasm.options.export_if_defined }) |names| {
+        for (names) |exported| if (mem.eql(u8, exported, name.slice(wasm))) return true;
+    }
+    return false;
 }
 
 /// Returns true when `__indirect_function_table` should be exported by default
@@ -6215,6 +6234,7 @@ fn resetSymbols(wasm: *Wasm) void {
     wasm.entry_resolution = .unresolved;
     wasm.any_passive_inits = wasm.zcu_passive_inits;
     wasm.any_function_type_mismatch = false;
+    wasm.any_function_index_in_data = false;
 }
 
 /// Whether an undefined symbol has its own import name or module, so that the host provides it.
@@ -6961,6 +6981,14 @@ fn markRelocations(
             );
             continue;
         }
+        if (location == .data) switch (tag) {
+            .function_index_leb,
+            .function_index_i32,
+            .function_import_index_leb,
+            .function_import_index_i32,
+            => wasm.any_function_index_in_data = true,
+            else => {},
+        };
         switch (tag) {
             .function_import_index_leb,
             .function_import_index_i32,

@@ -40,7 +40,9 @@ pub fn build(b: *std.Build) void {
             test_context.addCode(linker, code);
         }
         test_context.addDependencies(linker);
+        test_context.addThreadLocalExport(linker);
     }
+    test_context.addFunctionIndex();
 }
 
 const Context = struct {
@@ -163,6 +165,41 @@ const Context = struct {
             .lld => "attempted static link of dynamic object",
         });
         static.expectExitCode(1);
+    }
+
+    /// The dynamic linker has to know which exports are thread-local, also without shared memory.
+    fn addThreadLocalExport(c: Context, linker: Linker) void {
+        const compile = c.b.addSystemCommand(&.{
+            c.b.graph.zig_exe, "cc", "-target", "wasm32-freestanding", "-matomics", "-mbulk-memory", "-fPIC", "-c",
+        });
+        compile.addFileArg(c.b.path("thread_local.c"));
+        const command = c.link(linker, &.{ "build-lib", "-dynamic" }, .{
+            .extension = "o",
+            .flags = &.{"-mcpu=generic+atomics+bulk_memory"},
+        });
+        command.addFileArg(compile.addPrefixedOutputFileArg("-o", "thread_local.o"));
+        const module = command.addPrefixedOutputFileArg("-femit-bin=", "thread_local.wasm");
+        // One export with its name and its flags, and a memory that is not shared.
+        const expected: []const []const u8 = &.{ "\x01\x05value\x80\x02", "\x03env\x06memory\x02\x00" };
+        c.link_step.dependOn(&c.b.addCheckFile(module, .{ .expected_matches = expected }).step);
+    }
+
+    /// The index of a function does not depend on where the module is loaded. `wasm-ld` does not support it.
+    fn addFunctionIndex(c: Context) void {
+        const command = c.link(.wazig, &.{ "build-lib", "-dynamic" }, .{ .extension = "s" });
+        command.addFileArg(c.b.path("function_index.s"));
+        const module = command.addPrefixedOutputFileArg("-femit-bin=", "function_index.wasm");
+        const run = c.b.addSystemCommand(&.{ "wasmtime", "run", "--invoke", "get_index" });
+        preload(run, "env", c.b.path("environment.wat"));
+        run.addFileArg(module);
+        c.expectOutput(run, command, "1\n");
+
+        // The optimizer for code of the self-hosted backend must not remove the function.
+        const optimized_command = c.link(.wazig, &.{ "build-lib", "-dynamic" }, .{ .extension = "zig", .flags = &.{"-fno-llvm"} });
+        optimized_command.addFileArg(c.b.path("function_index.zig"));
+        optimized_command.addFileArg(c.b.path("function_index.s"));
+        const optimized = optimized_command.addPrefixedOutputFileArg("-femit-bin=", "function_index.wasm");
+        c.link_step.dependOn(&c.b.addCheckFile(optimized, .{ .expected_matches = &.{"\x41\xc0\xc4\x07\x1a"} }).step);
     }
 
     fn link(c: Context, linker: Linker, mode: []const []const u8, code: Code) *std.Build.Step.Run {

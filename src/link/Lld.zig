@@ -2101,6 +2101,9 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
         if (wasm.global_base) |global_base| {
             const arg = try arena.print("--global-base={d}", .{global_base});
             try argv.append(arg);
+            // `wasm-ld` takes zero for no global base, so then the data cannot be at the start.
+            const stack_first = wasm.options.stack_first or global_base == 0;
+            try argv.append(if (stack_first) "--stack-first" else "--no-stack-first");
         } else {
             // We prepend it by default, so when a stack overflow happens the runtime will trap correctly,
             // rather than silently overwrite all global declarations. See https://github.com/ziglang/zig/issues/4496

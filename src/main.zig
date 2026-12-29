@@ -3092,7 +3092,7 @@ fn buildOutputType(
                 } else if (mem.eql(u8, arg, "--experimental-pic")) {
                     wasm_ld.experimental_pic = true;
                 } else if (mem.eql(u8, arg, "--stack-first")) {
-                    // The default, except for `--global-base`.
+                    wasm_ld.stack_first = true;
                     wasm_ld_arg = wasm_ld_arg orelse arg;
                 } else if (mem.eql(u8, arg, "--threads")) {
                     const next_arg = linker_args_it.nextOrFatal();
