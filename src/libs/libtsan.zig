@@ -1,8 +1,13 @@
 const std = @import("std");
 const assert = std.debug.assert;
+const Cache = std.Build.Cache;
+const Io = std.Io;
+const path = std.fs.path;
 
 const Compilation = @import("../Compilation.zig");
 const build_options = @import("build_options");
+const link = @import("../link.zig");
+const llvm_bindings = @import("../codegen/llvm/bindings.zig");
 const trace = @import("../tracy.zig").trace;
 const Module = @import("../Module.zig");
 
@@ -78,9 +83,10 @@ pub fn buildTsan(comp: *Compilation, prog_node: std.Progress.Node) BuildError!vo
         return error.AlreadyReported;
     };
 
-    const common_flags = [_][]const u8{
-        "-DTSAN_CONTAINS_UBSAN=0",
-    };
+    const common_flags: []const []const u8 = if (comp.queued_jobs.tsan_libc)
+        &.{ "-DTSAN_CONTAINS_UBSAN=0", "-DZIG_STATIC_MUSL" }
+    else
+        &.{"-DTSAN_CONTAINS_UBSAN=0"};
 
     const root_mod = Module.create(arena, .{
         .paths = .{
@@ -105,7 +111,7 @@ pub fn buildTsan(comp: *Compilation, prog_node: std.Progress.Node) BuildError!vo
             .code_model = comp.root_mod.code_model,
         },
         .global = config,
-        .cc_argv = &common_flags,
+        .cc_argv = common_flags,
         .parent = null,
     }) catch |err| {
         comp.lockAndSetMiscFailure(
@@ -324,9 +330,120 @@ pub fn buildTsan(comp: *Compilation, prog_node: std.Progress.Node) BuildError!vo
 
     // libtsan contains `.preinit_array` entries that must run for correctness, hence `must_link = true`.
     const crt_file = try sub_compilation.toCrtFile();
-    try comp.queuePrelinkTaskMode(crt_file.full_object_path, true, &config);
+    if (!comp.queued_jobs.tsan_libc) try comp.queuePrelinkTaskMode(crt_file.full_object_path, true, &config);
     assert(comp.tsan_lib == null);
     comp.tsan_lib = crt_file;
+}
+
+/// `INTERCEPT_FUNCTION` in `lib/libtsan/interception/interception_linux.h` has the same prefix.
+const real_prefix = "__zig_real_";
+
+/// musl also calls these functions itself if the program has its own. This is `dynamic.list` of musl.
+const interposable_functions = [_][*:0]const u8{
+    "malloc",         "calloc",        "realloc",            "free", "memalign",
+    "posix_memalign", "aligned_alloc", "malloc_usable_size",
+};
+
+/// The thread sanitizer replaces functions of libc, such as `memset` and `pthread_create`. If libc is a
+/// shared library, it still calls its own functions, and `dlsym` finds the original ones for the thread
+/// sanitizer. In a static program, libc would call the replacements, even before threads work, and `dlsym`
+/// finds nothing. So link copies in which the functions of libc that the thread sanitizer replaces have
+/// other names. Some of these functions are in compiler-rt.
+pub fn separateLibC(comp: *Compilation, prog_node: std.Progress.Node) anyerror!void {
+    if (!build_options.have_llvm) return error.ZigCompilerNotBuiltWithLLVMExtensions;
+
+    const tracy = trace(@src());
+    defer tracy.end();
+
+    const gpa = comp.gpa;
+    const io = comp.io;
+    var arena_allocator = std.heap.ArenaAllocator.init(gpa);
+    defer arena_allocator.deinit();
+    const arena = arena_allocator.allocator();
+
+    // If one of them is missing, there already is an error for it.
+    const libs = [_]*Compilation.CrtFile{
+        if (comp.tsan_lib) |*lib| lib else return error.AlreadyReported,
+        comp.crt_files.getPtr("libc.a") orelse return error.AlreadyReported,
+        if (comp.zigc_static_lib) |*lib| lib else return error.AlreadyReported,
+        if (comp.compiler_rt_lib) |*lib| lib else return error.AlreadyReported,
+    };
+
+    var cache: Cache = .{
+        .gpa = gpa,
+        .io = io,
+        .manifest_dir = try comp.dirs.global_cache.handle.createDirPathOpen(io, "h", .{}),
+        .cwd = comp.dirs.cwd,
+    };
+    cache.addPrefix(.{ .path = null, .handle = Io.Dir.cwd() });
+    cache.addPrefix(comp.dirs.zig_lib);
+    cache.addPrefix(comp.dirs.global_cache);
+    defer cache.manifest_dir.close(io);
+
+    var man = cache.obtain();
+    defer man.deinit();
+    man.hash.addBytes(build_options.version);
+    man.hash.addBytes(real_prefix);
+    for (libs) |lib| _ = try man.addInputPath(lib.full_object_path, .{});
+
+    var diag: Cache.Manifest.CheckDiagnostic = undefined;
+    const status = man.check(&diag, prog_node) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        error.CacheCheckFailed => {
+            comp.lockAndSetMiscFailure(.libtsan, "unable to prepare libc for the thread sanitizer: checking cache failed: {f}", .{diag.fmt(&man)});
+            return error.AlreadyReported;
+        },
+    };
+    const digest = if (status == .hit) man.hitDigestHex() else man.missDigestHex();
+
+    var copies: [libs.len]Cache.Path = undefined;
+    for (&copies, libs) |*copy, lib| copy.* = .{
+        .root_dir = comp.dirs.global_cache,
+        .sub_path = try path.join(arena, &.{ "o", &digest, path.basename(lib.full_object_path.sub_path) }),
+    };
+
+    if (status != .hit) {
+        try comp.dirs.global_cache.handle.createDirPath(io, path.dirname(copies[0].sub_path).?);
+        var inputs: [libs.len][*:0]const u8 = undefined;
+        var outputs: [libs.len][*:0]const u8 = undefined;
+        for (libs, copies, &inputs, &outputs) |lib, copy, *input, *output| {
+            input.* = try lib.full_object_path.toStringZ(arena);
+            output.* = try copy.toStringZ(arena);
+        }
+        var message: [*:0]u8 = undefined;
+        if (llvm_bindings.SeparateLibCFromTsan(
+            inputs[0],
+            outputs[0],
+            inputs[1..],
+            outputs[1..],
+            libs.len - 1,
+            real_prefix,
+            &interposable_functions,
+            interposable_functions.len,
+            &message,
+        )) {
+            defer std.c.free(message);
+            comp.lockAndSetMiscFailure(.libtsan, "unable to prepare libc for the thread sanitizer: {s}", .{message});
+            return error.AlreadyReported;
+        }
+        man.finalize() catch |err|
+            std.log.warn("failed to write cache manifest for libc of the thread sanitizer: {t}", .{err});
+    }
+
+    for (libs, copies) |lib, copy| {
+        const sub_path = try gpa.dupe(u8, copy.sub_path);
+        gpa.free(lib.full_object_path.sub_path);
+        lib.full_object_path = .{ .root_dir = copy.root_dir, .sub_path = sub_path };
+    }
+    assert(comp.tsan_libc_lock == null);
+    comp.tsan_libc_lock = man.toOwnedLock();
+    // The linker prefers the first weak definition, so the thread sanitizer has to be the first one.
+    var tasks: [libs.len]link.PrelinkTask = undefined;
+    for (&tasks, libs, 0..) |*task, lib, i| task.* = .{ .load_archive = .{
+        .path = lib.full_object_path,
+        .must_link = i == 0,
+    } };
+    try comp.queuePrelinkTasks(&tasks);
 }
 
 fn addCcArgs(target: *const std.Target, args: *std.array_list.Managed([]const u8)) error{OutOfMemory}!void {

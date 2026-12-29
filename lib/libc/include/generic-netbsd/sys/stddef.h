@@ -97,7 +97,10 @@ typedef	_BSD_SIZE_T_	size_t;
 #undef	_BSD_SIZE_T_
 #endif
 
-#if (__STDC_VERSION__ - 0) >= 201112L || (__cplusplus - 0) >= 201103L
+/* zig patch: the compiler's <stddef.h> may define it too */
+#if ((__STDC_VERSION__ - 0) >= 201112L || (__cplusplus - 0) >= 201103L) && \
+    !defined(__CLANG_MAX_ALIGN_T_DEFINED)
+#define	__CLANG_MAX_ALIGN_T_DEFINED
 typedef union {
 	void *_v;
 	long double _ld;

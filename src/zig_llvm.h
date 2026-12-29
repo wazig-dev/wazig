@@ -134,6 +134,17 @@ ZIG_EXTERN_C bool ZigLLDLinkWasm(int argc, const char **argv, bool can_exit_earl
 ZIG_EXTERN_C bool ZigLLVMWriteArchive(const char *archive_name, const char **file_names, size_t file_name_count,
     ZigLLVMArchiveKind archive_kind, size_t *err_file_index_out, char **err_msg_out);
 
+// Lets the thread sanitizer replace functions of a static libc and call the original ones.
+//
+// Copies the archive of the thread sanitizer and `libc_len` archives of libc. If both define a symbol,
+// it has `prefix` before its name in the copies of libc, also where libc uses it. The exceptions are
+// `shared_names`. References of the thread sanitizer to the new names are weak in the original, and strong
+// in the copy if libc has the symbol, so that the linker takes it from the archive.
+//
+// On error, populates `*error_message` and returns `true`. The caller has to free it using `free`.
+ZIG_EXTERN_C bool ZigLLVMSeparateLibCFromTsan(const char *tsan_in, const char *tsan_out, const char *const *libc_in,
+    const char *const *libc_out, size_t libc_len, const char *prefix, const char *const *shared_names_ptr,
+    size_t shared_names_len, char **error_message);
 // synchronize with codegen/llvm/bindings.zig::BitcodeSymbol
 struct ZigLLVMBitcodeSymbol {
     const char *name_ptr;

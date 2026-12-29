@@ -39,9 +39,8 @@
 #    include <machine/mcontext.h>
 #    undef _RTLD_SOURCE
 #    include <sys/param.h>
-#    if __NetBSD_Version__ >= 1099001200
-#      include <machine/lwp_private.h>
-#    endif
+/* zig patch: our headers have it for all versions */
+#    include <machine/lwp_private.h>
 #  endif
 
 #  include <dlfcn.h>  // for dlsym()
@@ -459,6 +458,10 @@ static int CollectStaticTlsBlocks(struct dl_phdr_info *info, size_t size,
 #    else
     size_t mod_and_off[2] = {tls_modid, 0};
     begin = (uptr)__tls_get_addr(mod_and_off);
+#      if SANITIZER_MUSL && SANITIZER_RISCV64
+    /* zig patch: musl adds DTP_OFFSET here instead of in the relocation */
+    begin -= 0x800;
+#      endif
 #    endif
   }
   for (unsigned i = 0; i != info->dlpi_phnum; ++i)

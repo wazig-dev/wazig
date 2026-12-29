@@ -21,7 +21,9 @@
 
 #if SANITIZER_LINUX || SANITIZER_FUCHSIA
 
-#  if (__GLIBC_PREREQ(2, 16) || SANITIZER_ANDROID || SANITIZER_FUCHSIA) && \
+/* zig patch: musl has it too */
+#  if (__GLIBC_PREREQ(2, 16) || SANITIZER_MUSL || SANITIZER_ANDROID || \
+       SANITIZER_FUCHSIA) &&                                           \
       !SANITIZER_GO
 #    define SANITIZER_USE_GETAUXVAL 1
 #  else

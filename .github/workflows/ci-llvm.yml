@@ -28,6 +28,7 @@ on:
       - test/incremental/**
       - test/standalone/build_watch/**
       - test/standalone/musl_start/**
+      - test/standalone/tsan/**
       - test/standalone/wasi_libc/**
       - test/standalone/wasi_sockets/**
       - test/standalone/wasi_cxx_no_exceptions/**
@@ -254,6 +255,15 @@ jobs:
         run: |
           cd test/standalone/musl_start
           ZIG_LIB_DIR="$GITHUB_WORKSPACE/lib" "$RUNNER_TEMP/stage3/bin/zig" build test
+
+      # One of the programs needs a shared musl.
+      - name: Run programs with musl and the thread sanitizer
+        if: *after-setup
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -q -y -o Acquire::Retries=3 --no-install-recommends musl
+          cd test/standalone/tsan
+          ZIG_LIB_DIR="$GITHUB_WORKSPACE/lib" "$RUNNER_TEMP/stage3/bin/zig" build test -Dmusl-only -Dshared-musl
 
       - name: Link Windows resources and DLLs with both linkers
         if: *after-setup

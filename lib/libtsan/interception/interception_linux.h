@@ -31,11 +31,24 @@ bool InterceptFunction(const char *name, const char *ver, uptr *ptr_to_real,
 // Cast func to type of REAL(func) before casting to uptr in case it is an
 // overloaded function, which is the case for some glibc functions when
 // _FORTIFY_SOURCE is used. This disambiguates which overload to use.
+#ifdef ZIG_STATIC_MUSL
+/* zig patch: `dlsym` finds nothing in a static program, but the original
+   functions have this prefix. Those that musl does not have are null.
+   See `separateLibC` in src/libs/libtsan.zig. */
+#define INTERCEPT_FUNCTION_LINUX_OR_FREEBSD(func)                \
+  ({                                                             \
+    extern char zig_real_##func[] __asm__("__zig_real_" #func)   \
+        __attribute__((weak));                                   \
+    REAL(func) = (decltype(REAL(func)))zig_real_##func;          \
+    REAL(func) != nullptr;                                       \
+  })
+#else
 #define INTERCEPT_FUNCTION_LINUX_OR_FREEBSD(func)            \
   ::__interception::InterceptFunction(                       \
       #func, (::__interception::uptr *)&REAL(func),          \
       (::__interception::uptr)(decltype(REAL(func)))&(func), \
       (::__interception::uptr) &TRAMPOLINE(func))
+#endif
 
 // dlvsym is a GNU extension supported by some other platforms.
 #if SANITIZER_GLIBC || SANITIZER_FREEBSD || SANITIZER_NETBSD

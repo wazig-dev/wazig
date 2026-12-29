@@ -66,7 +66,9 @@ extern "C" void *__libc_stack_end;
 void *__libc_stack_end = 0;
 #endif
 
-#if SANITIZER_LINUX && (defined(__aarch64__) || defined(__loongarch_lp64)) && \
+/* zig patch: musl does not mangle the stack pointer */
+#if SANITIZER_LINUX && !SANITIZER_MUSL &&                    \
+    (defined(__aarch64__) || defined(__loongarch_lp64)) && \
     !SANITIZER_GO
 # define INIT_LONGJMP_XOR_KEY 1
 #else
@@ -498,7 +500,10 @@ static uptr UnmangleLongJmpSp(uptr mangled_sp) {
   }
 #    endif
 
-#    if defined(__x86_64__)
+#    if SANITIZER_MUSL
+  /* zig patch: musl does not mangle it */
+  return mangled_sp;
+#    elif defined(__x86_64__)
 #      if SANITIZER_LINUX
   // Reverse of:
   //   xor  %fs:0x30, %rsi
@@ -546,6 +551,11 @@ static uptr UnmangleLongJmpSp(uptr mangled_sp) {
 # else
 #  error unsupported
 # endif
+/* zig patch: musl has it in other slots */
+#elif SANITIZER_MUSL && defined(__powerpc__)
+# define LONG_JMP_SP_ENV_SLOT 2
+#elif SANITIZER_MUSL && SANITIZER_RISCV64
+# define LONG_JMP_SP_ENV_SLOT 12
 #elif defined(__powerpc__)
 # define LONG_JMP_SP_ENV_SLOT 0
 #elif SANITIZER_FREEBSD

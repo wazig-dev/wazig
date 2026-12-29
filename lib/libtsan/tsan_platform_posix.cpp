@@ -73,10 +73,20 @@ void InitializeShadowMemory() {
 
   InitializeShadowMemoryPlatform();
 
+#ifdef ZIG_STATIC_MUSL
+  /* zig patch: `dlsym` finds nothing in a static program */
+  extern void zig_on_initialize() __asm__("__tsan_on_initialize")
+      __attribute__((weak));
+  extern int zig_on_finalize(int) __asm__("__tsan_on_finalize")
+      __attribute__((weak));
+  on_initialize = zig_on_initialize;
+  on_finalize = zig_on_finalize;
+#else
   on_initialize = reinterpret_cast<void (*)(void)>(
       dlsym(RTLD_DEFAULT, "__tsan_on_initialize"));
   on_finalize =
       reinterpret_cast<int (*)(int)>(dlsym(RTLD_DEFAULT, "__tsan_on_finalize"));
+#endif
 }
 
 static bool TryProtectRange(uptr beg, uptr end) {

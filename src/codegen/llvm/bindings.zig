@@ -336,6 +336,19 @@ extern fn ZigLLVMWriteArchive(
     err_msg_out: *[*:0]u8,
 ) bool;
 
+/// The caller has to free the error message using `std.c.free`.
+pub const SeparateLibCFromTsan = ZigLLVMSeparateLibCFromTsan;
+extern fn ZigLLVMSeparateLibCFromTsan(
+    tsan_in: [*:0]const u8,
+    tsan_out: [*:0]const u8,
+    libc_in_ptr: [*]const [*:0]const u8,
+    libc_out_ptr: [*]const [*:0]const u8,
+    libc_len: usize,
+    prefix: [*:0]const u8,
+    shared_names_ptr: [*]const [*:0]const u8,
+    shared_names_len: usize,
+    error_message: *[*:0]u8,
+) bool;
 /// Returns null if the name is not mangled. The caller has to free the result.
 pub const Demangle = ZigLLVMDemangle;
 extern fn ZigLLVMDemangle(name_ptr: [*]const u8, name_len: usize) ?[*:0]u8;

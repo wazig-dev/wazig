@@ -161,6 +161,7 @@ pub const ResolveError = error{
     TargetRequiresPie,
     SanitizeThreadRequiresPie,
     SanitizeThreadRequiresLlvmBackend,
+    SanitizeThreadIncompatibleWithMusl,
     LtoRequiresLlvmBackend,
     BackendLacksErrorTracing,
     LlvmLibraryUnavailable,
@@ -332,6 +333,16 @@ pub fn resolve(options: Options) ResolveError!Config {
         .Obj, .Exe => false,
         .Lib => link_mode == .dynamic,
     };
+
+    if (options.any_sanitize_thread and options.emit_bin and target.isMuslLibC() and
+        (options.output_mode == .Exe or is_dyn_lib))
+    {
+        switch (target.cpu.arch) {
+            // For these, the thread sanitizer still expects thread-local storage and `jmp_buf` of glibc.
+            .mips64, .mips64el, .powerpc64, .powerpc64le, .s390x => return error.SanitizeThreadIncompatibleWithMusl,
+            else => {},
+        }
+    }
 
     // Make a decision on whether to use LLVM backend for machine code generation.
     // Note that using the LLVM backend does not necessarily mean using LLVM libraries.

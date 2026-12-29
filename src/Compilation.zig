@@ -230,6 +230,8 @@ libunwind_static_lib: ?CrtFile = null,
 /// Populated when we build the TSAN library. A Job to build this is placed in the queue
 /// and resolved before calling linker.flush().
 tsan_lib: ?CrtFile = null,
+/// Keeps the copies of `libtsan.separateLibC` in the cache.
+tsan_libc_lock: ?Cache.Lock = null,
 /// Populated when we build the UBSAN library. A Job to build this is placed in the queue
 /// and resolved before calling linker.flush().
 ubsan_rt_lib: ?CrtFile = null,
@@ -331,6 +333,8 @@ const QueuedJobs = struct {
     libcxx: bool = false,
     libcxxabi: bool = false,
     libtsan: bool = false,
+    /// See `libtsan.separateLibC`.
+    tsan_libc: bool = false,
     zigc_lib: bool = false,
 };
 
@@ -1998,6 +2002,8 @@ pub const CreateDiagnostic = union(enum) {
     find_native_libc: std.zig.LibCInstallation.FindError,
     libc_installation_missing_cc_dir,
     libc_installation_missing_crt_dir,
+    tsan_static_libc_installation,
+    tsan_static_without_compiler_rt,
     create_cache_path: CreateCachePath,
     open_output_bin: link.File.OpenError,
     pub const CreateCachePath = struct {
@@ -2014,6 +2020,8 @@ pub const CreateDiagnostic = union(enum) {
             .find_native_libc => |err| try w.print("failed to find libc installation: {t}", .{err}),
             .libc_installation_missing_cc_dir => try w.writeAll("libc installation is missing cc directory"),
             .libc_installation_missing_crt_dir => try w.writeAll("libc installation is missing crt directory"),
+            .tsan_static_libc_installation => try w.writeAll("thread sanitization of static programs requires the bundled musl, not a libc installation; link dynamically, or select a target such as x86_64-linux-musl"),
+            .tsan_static_without_compiler_rt => try w.writeAll("thread sanitization of static programs requires compiler-rt"),
             .create_cache_path => |cache| try w.print("failed to create path '{s}' in {t} cache directory: {t}", .{
                 cache.sub,
                 cache.which,
@@ -2238,7 +2246,8 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             if (!target_util.wantsZigC(target, options.config.link_mode)) break :s .none;
             // libzigc defines functions such as `__clone` and `setjmp` in global assembly, which the
             // self-hosted backends ignore.
-            if (have_zcu and use_llvm and !target.isWasiLibC() and !rt_without_lto) break :s .zcu;
+            // The thread sanitizer must not instrument libc, and has to replace functions of it.
+            if (have_zcu and use_llvm and !target.isWasiLibC() and !rt_without_lto and !any_sanitize_thread) break :s .zcu;
             break :s .lib;
         };
 
@@ -2794,6 +2803,13 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
 
     if (comp.emit_bin != null) {
         if (!comp.skip_linker_dependencies) {
+            const needs_tsan_libc = build_options.have_llvm and is_exe_or_dyn_lib and comp.config.any_sanitize_thread and
+                target.isMuslLibC() and comp.config.link_mode == .static;
+            if (needs_tsan_libc) {
+                if (comp.libc_installation != null) return diag.fail(.tsan_static_libc_installation);
+                if (comp.compiler_rt_strat != .lib) return diag.fail(.tsan_static_without_compiler_rt);
+            }
+
             // If we need to build libc for the target, add work items for it.
             // We go through the work queue so that building can be done in parallel.
             // If linking against host libc installation, instead queue up jobs
@@ -2910,6 +2926,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             }
             if (build_options.have_llvm and is_exe_or_dyn_lib and comp.config.any_sanitize_thread) {
                 comp.queued_jobs.libtsan = true;
+                comp.queued_jobs.tsan_libc = needs_tsan_libc;
             }
 
             switch (comp.compiler_rt_strat) {
@@ -2996,6 +3013,7 @@ pub fn destroy(comp: *Compilation) void {
     if (comp.libcxxabi_static_lib) |*crt_file| crt_file.deinit(gpa, io);
     if (comp.libunwind_static_lib) |*crt_file| crt_file.deinit(gpa, io);
     if (comp.tsan_lib) |*crt_file| crt_file.deinit(gpa, io);
+    if (comp.tsan_libc_lock) |*lock| lock.release(io);
     if (comp.ubsan_rt_lib) |*crt_file| crt_file.deinit(gpa, io);
     if (comp.ubsan_rt_obj) |*crt_file| crt_file.deinit(gpa, io);
     if (comp.zigc_static_lib) |*crt_file| crt_file.deinit(gpa, io);
@@ -5100,6 +5118,7 @@ fn dispatchPrelinkWork(comp: *Compilation, main_progress_node: std.Progress.Node
             RtOptions{
                 .checks_valgrind = true,
                 .allow_lto = false,
+                .for_linker = !comp.queued_jobs.tsan_libc,
             },
             &comp.compiler_rt_lib,
         });
@@ -5288,6 +5307,7 @@ fn dispatchPrelinkWork(comp: *Compilation, main_progress_node: std.Progress.Node
     prelink_group.await(io) catch |err| switch (err) {
         error.Canceled => unreachable, // see swapCancelProtection above
     };
+    if (comp.queued_jobs.tsan_libc) comp.separateLibCFromTsan(main_progress_node);
     if (!comp.linker_has_inputs) if (comp.joined_win32_resources) |win32_resource| {
         comp.joinWin32Resources(win32_resource, main_progress_node) catch |err| switch (err) {
             error.AlreadyReported => {},
@@ -5876,6 +5896,8 @@ fn workerUpdateWin32Resource(
 pub const RtOptions = struct {
     checks_valgrind: bool = false,
     allow_lto: bool = true,
+    /// If false, the caller gives the file to the linker later.
+    for_linker: bool = true,
 };
 
 fn buildRt(
@@ -6099,6 +6121,15 @@ fn buildLibTsan(comp: *Compilation, prog_node: std.Progress.Node) void {
     }
 }
 
+fn separateLibCFromTsan(comp: *Compilation, prog_node: std.Progress.Node) void {
+    if (libtsan.separateLibC(comp, prog_node)) |_| {
+        comp.queued_jobs.tsan_libc = false;
+    } else |err| switch (err) {
+        error.AlreadyReported => return,
+        else => comp.lockAndSetMiscFailure(.libtsan, "unable to prepare libc for the thread sanitizer: {t}", .{err}),
+    }
+}
+
 fn buildLibZigC(comp: *Compilation, prog_node: std.Progress.Node) void {
     comp.buildOutputFromZig(
         "c.zig",
@@ -6107,7 +6138,10 @@ fn buildLibZigC(comp: *Compilation, prog_node: std.Progress.Node) void {
         .static,
         .libzigc,
         prog_node,
-        .{},
+        .{
+            .allow_lto = !comp.queued_jobs.tsan_libc,
+            .for_linker = !comp.queued_jobs.tsan_libc,
+        },
         &comp.zigc_static_lib,
     ) catch |err| switch (err) {
         error.AlreadyReported => return,
@@ -8505,7 +8539,7 @@ pub fn buildOutputFromZig(
     assert(out.* == null);
     out.* = crt_file;
 
-    try comp.queuePrelinkTaskMode(crt_file.full_object_path, false, &config);
+    if (options.for_linker) try comp.queuePrelinkTaskMode(crt_file.full_object_path, false, &config);
 }
 
 pub const CrtFileOptions = struct {
@@ -8515,6 +8549,8 @@ pub const CrtFileOptions = struct {
     no_builtin: ?bool = null,
 
     allow_lto: bool = true,
+    /// If false, the caller gives the file to the linker later.
+    for_linker: bool = true,
 };
 
 pub fn build_crt_file(
@@ -8639,7 +8675,7 @@ pub fn build_crt_file(
     try comp.updateSubCompilation(sub_compilation, misc_task_tag, prog_node);
 
     const crt_file = try sub_compilation.toCrtFile();
-    try comp.queuePrelinkTaskMode(crt_file.full_object_path, false, &config);
+    if (options.for_linker) try comp.queuePrelinkTaskMode(crt_file.full_object_path, false, &config);
 
     {
         comp.mutex.lockUncancelable(io);

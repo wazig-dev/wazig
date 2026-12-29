@@ -164,6 +164,8 @@ pub fn buildCrtFile(comp: *Compilation, in_crt_file: CrtFile, prog_node: std.Pro
             }
             return comp.build_crt_file("c", .Lib, .@"musl libc.a", prog_node, c_source_files.items, .{
                 .no_builtin = true,
+                .allow_lto = !comp.queued_jobs.tsan_libc,
+                .for_linker = !comp.queued_jobs.tsan_libc,
             });
         },
         .libc_so => {

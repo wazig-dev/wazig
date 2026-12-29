@@ -609,6 +609,13 @@ DEFINE_REAL(int, __sigsetjmp, void *env)
 // The real interceptor for setjmp is special, and implemented in pure asm. We
 // just need to initialize the REAL functions so that they can be used in asm.
 static void InitializeSetjmpInterceptors() {
+#ifdef ZIG_STATIC_MUSL
+  /* zig patch: see `INTERCEPT_FUNCTION_LINUX_OR_FREEBSD` */
+  INTERCEPT_FUNCTION(setjmp);
+  INTERCEPT_FUNCTION(_setjmp);
+  INTERCEPT_FUNCTION(sigsetjmp);
+  INTERCEPT_FUNCTION(__sigsetjmp);
+#else
   // We can not use TSAN_INTERCEPT to get setjmp addr, because it does &setjmp and
   // setjmp is not present in some versions of libc.
   using __interception::InterceptFunction;
@@ -619,6 +626,7 @@ static void InitializeSetjmpInterceptors() {
 #if !SANITIZER_NETBSD
   InterceptFunction("__sigsetjmp", (uptr*)&REAL(__sigsetjmp), 0, 0);
 #endif
+#endif  // ZIG_STATIC_MUSL
 }
 #endif  // SANITIZER_APPLE
 

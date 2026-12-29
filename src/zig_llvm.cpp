@@ -22,6 +22,7 @@
 
 #include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/StringExtras.h>
+#include <llvm/ADT/StringSet.h>
 #include <llvm/Analysis/AliasAnalysis.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Analysis/TargetTransformInfo.h>
@@ -53,6 +54,9 @@
 #include <llvm/Passes/StandardInstrumentations.h>
 #include <llvm/Object/Archive.h>
 #include <llvm/Object/ArchiveWriter.h>
+#include <llvm/Object/ELFObjectFile.h>
+#include <llvm/ObjCopy/ConfigManager.h>
+#include <llvm/ObjCopy/ObjCopy.h>
 #include <llvm/PassRegistry.h>
 #include <llvm/Support/Caching.h>
 #include <llvm/Support/CommandLine.h>
@@ -814,6 +818,118 @@ bool ZigLLVMWriteArchive(const char *archive_name, const char **file_names, size
     return false;
 }
 
+// Calls `on_object` for each object file in the archive.
+static Error forEachElfObject(const object::Archive &archive, function_ref<Error(object::ELFObjectFileBase &)> on_object) {
+    Error err = Error::success();
+    for (const object::Archive::Child &child : archive.children(err)) {
+        Expected<std::unique_ptr<object::Binary>> binary = child.getAsBinary();
+        if (!binary) return joinErrors(std::move(err), binary.takeError());
+        auto *object = dyn_cast<object::ELFObjectFileBase>(binary->get());
+        if (!object) return joinErrors(std::move(err), createStringError("'" + archive.getFileName() + "' has a file that is not ELF"));
+        if (Error object_err = on_object(*object)) return joinErrors(std::move(err), std::move(object_err));
+    }
+    return err;
+}
+
+static Error addDefinedSymbols(const object::Archive &archive, StringSet<> &names) {
+    return forEachElfObject(archive, [&](object::ELFObjectFileBase &object) -> Error {
+        for (const object::ELFSymbolRef symbol : object.symbols()) {
+            Expected<uint32_t> flags = symbol.getFlags();
+            if (!flags) return flags.takeError();
+            if (!(*flags & object::SymbolRef::SF_Global) || (*flags & object::SymbolRef::SF_Undefined)) continue;
+            Expected<StringRef> name = symbol.getName();
+            if (!name) return name.takeError();
+            names.insert(*name);
+        }
+        return Error::success();
+    });
+}
+
+// Makes weak references to these symbols strong, in the memory of the object file.
+template <class ELFT>
+static Error requireSymbols(const object::ELFObjectFile<ELFT> &object, const StringSet<> &names) {
+    for (const object::ELFSymbolRef symbol : object.symbols()) {
+        Expected<const typename ELFT::Sym *> elf_symbol = object.getSymbol(symbol.getRawDataRefImpl());
+        if (!elf_symbol) return elf_symbol.takeError();
+        if (!(*elf_symbol)->isUndefined() || (*elf_symbol)->getBinding() != ELF::STB_WEAK) continue;
+        Expected<StringRef> name = symbol.getName();
+        if (!name) return name.takeError();
+        if (names.contains(*name)) const_cast<typename ELFT::Sym *>(*elf_symbol)->setBinding(ELF::STB_GLOBAL);
+    }
+    return Error::success();
+}
+
+static Error separateLibCFromTsan(const char *tsan_in, const char *tsan_out, const char *const *libc_in,
+    const char *const *libc_out, size_t libc_len, StringRef prefix, const StringSet<> &shared_names)
+{
+    struct Input {
+        std::unique_ptr<WritableMemoryBuffer> buffer;
+        std::unique_ptr<object::Archive> archive;
+    };
+    const auto open = [](const char *path) -> Expected<Input> {
+        ErrorOr<std::unique_ptr<WritableMemoryBuffer>> buffer = WritableMemoryBuffer::getFile(path);
+        if (!buffer) return createFileError(path, buffer.getError());
+        Expected<std::unique_ptr<object::Archive>> archive = object::Archive::create((*buffer)->getMemBufferRef());
+        if (!archive) return createFileError(path, archive.takeError());
+        return Input{std::move(*buffer), std::move(*archive)};
+    };
+
+    Expected<Input> tsan = open(tsan_in);
+    if (!tsan) return tsan.takeError();
+    StringSet<> tsan_names;
+    if (Error err = addDefinedSymbols(*tsan->archive, tsan_names)) return err;
+
+    SmallVector<Input, 2> libc;
+    StringSet<> libc_names;
+    for (size_t i = 0; i < libc_len; i += 1) {
+        Expected<Input> input = open(libc_in[i]);
+        if (!input) return input.takeError();
+        if (Error err = addDefinedSymbols(*input->archive, libc_names)) return err;
+        libc.push_back(std::move(*input));
+    }
+
+    objcopy::ConfigManager config;
+    StringSet<> real_names;
+    for (const StringRef name : libc_names.keys()) {
+        if (!tsan_names.contains(name) || shared_names.contains(name)) continue;
+        config.Common.SymbolsToRename[name] = real_names.insert((prefix + name).str()).first->getKey();
+    }
+    for (size_t i = 0; i < libc_len; i += 1) {
+        config.Common.InputFilename = libc_in[i];
+        config.Common.OutputFilename = libc_out[i];
+        if (Error err = objcopy::executeObjcopyOnArchive(config, *libc[i].archive)) return err;
+    }
+
+    if (Error err = forEachElfObject(*tsan->archive, [&](object::ELFObjectFileBase &object) -> Error {
+        if (const auto *elf64le = dyn_cast<object::ELF64LEObjectFile>(&object)) return requireSymbols(*elf64le, real_names);
+        if (const auto *elf64be = dyn_cast<object::ELF64BEObjectFile>(&object)) return requireSymbols(*elf64be, real_names);
+        return createStringError("the thread sanitizer needs a 64-bit target");
+    })) return err;
+    std::error_code ec;
+    raw_fd_ostream out(tsan_out, ec, sys::fs::OF_None);
+    if (ec) return createFileError(tsan_out, ec);
+    out.write(tsan->buffer->getBufferStart(), tsan->buffer->getBufferSize());
+    out.close();
+    if (out.has_error()) {
+        ec = out.error();
+        out.clear_error();
+        return createFileError(tsan_out, ec);
+    }
+    return Error::success();
+}
+
+bool ZigLLVMSeparateLibCFromTsan(const char *tsan_in, const char *tsan_out, const char *const *libc_in,
+    const char *const *libc_out, size_t libc_len, const char *prefix, const char *const *shared_names_ptr,
+    size_t shared_names_len, char **error_message)
+{
+    StringSet<> shared_names;
+    for (size_t i = 0; i < shared_names_len; i += 1) shared_names.insert(shared_names_ptr[i]);
+    if (Error err = separateLibCFromTsan(tsan_in, tsan_out, libc_in, libc_out, libc_len, prefix, shared_names)) {
+        *error_message = strdup(toString(std::move(err)).c_str());
+        return true;
+    }
+    return false;
+}
 char *ZigLLVMDemangle(const char *name_ptr, size_t name_len) {
     std::string result;
     if (!nonMicrosoftDemangle(std::string_view(name_ptr, name_len), result)) return nullptr;
