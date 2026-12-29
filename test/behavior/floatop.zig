@@ -532,13 +532,13 @@ test "vector cmp f32" {
     if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch.isArm()) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_c and builtin.cpu.arch.isAarch64() and builtin.os.tag == .netbsd) return error.SkipZigTest; // https://codeberg.org/ziglang/zig/issues/36765
     if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch.isAarch64() and builtin.os.tag == .netbsd) return error.SkipZigTest; // https://codeberg.org/ziglang/zig/issues/36765
     if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch.isPowerPC64()) return error.SkipZigTest; // https://github.com/llvm/llvm-project/issues/214198
     if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch == .hexagon) return error.SkipZigTest;
 
-    try testCmpVector(f32);
+    // NEON treats subnormal numbers as zero.
+    if (!builtin.cpu.arch.isArm() or !builtin.cpu.has(.arm, .neon)) try testCmpVector(f32);
     try comptime testCmpVector(f32);
 }
 
@@ -1206,6 +1206,15 @@ test "@log2 f80/f128/c_longdouble" {
     try comptime testLog2(f128);
     try testLog2(c_longdouble);
     try comptime testLog2(c_longdouble);
+
+    // Exact for all powers.
+    inline for (.{ f80, f128, c_longdouble }) |T| {
+        var x: T = 0x1p-100;
+        for (0..201) |i| {
+            try expect(@log2(x) == @as(T, @floatFromInt(@as(i32, @intCast(i)) - 100)));
+            x *= 2;
+        }
+    }
 }
 
 fn testLog2(comptime T: type) !void {
@@ -1280,6 +1289,15 @@ test "@log10 f80/f128/c_longdouble" {
     try comptime testLog10(f128);
     try testLog10(c_longdouble);
     try comptime testLog10(c_longdouble);
+
+    // Exact for all powers, but not with every libc.
+    if (!builtin.link_libc or builtin.abi.isMusl()) inline for (.{ f80, f128, c_longdouble }) |T| {
+        var x: T = 1;
+        for (0..23) |i| {
+            try expect(@log10(x) == @as(T, @floatFromInt(i)));
+            x *= 10;
+        }
+    };
 }
 
 fn testLog10(comptime T: type) !void {

@@ -740,7 +740,7 @@ test "tail call with a result in memory" {
     if (builtin.zig_backend == .stage2_llvm or builtin.zig_backend == .stage2_c) {
         if (builtin.cpu.arch.isMIPS() or builtin.cpu.arch.isPowerPC()) return error.SkipZigTest;
         if (comptime builtin.cpu.arch.isWasm() and !builtin.cpu.has(.wasm, .tail_call)) return error.SkipZigTest;
-        if (builtin.zig_backend == .stage2_llvm and (builtin.cpu.arch.isRISCV() or builtin.cpu.arch.isLoongArch())) return error.SkipZigTest; // LLVM does not support it
+        if (builtin.cpu.arch.isRISCV() or builtin.cpu.arch.isLoongArch()) return error.SkipZigTest; // LLVM does not support it
     }
 
     if (builtin.zig_backend == .stage2_c and builtin.os.tag == .windows) return error.SkipZigTest; // MSVC doesn't support always tail calls

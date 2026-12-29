@@ -2633,8 +2633,11 @@ test "small lanes that need more than one register as arguments and results" {
                     return if (before == 1.5 and after == 9) array[index] else array[0];
                 }
                 fn check(a: [len]Lane, b: [len]Lane) !void {
-                    try expect(std.mem.eql(Lane, &a, &@as([len]Lane, select(true, a, 7, b))));
-                    try expect(std.mem.eql(Lane, &b, &@as([len]Lane, select(false, a, 7, b))));
+                    // LLVM crashes on hexagon for a `select` between vectors of more than 8 single bits.
+                    if (builtin.zig_backend != .stage2_llvm or builtin.cpu.arch != .hexagon or @bitSizeOf(Lane) > 1) { // TODO
+                        try expect(std.mem.eql(Lane, &a, &@as([len]Lane, select(true, a, 7, b))));
+                        try expect(std.mem.eql(Lane, &b, &@as([len]Lane, select(false, a, 7, b))));
+                    }
                     try expect(std.mem.eql(Lane, &a, &@as([len]Lane, flip(b, a, b))));
                     for (a, 0..) |expected, index| try expect(lane(1.5, a, index, 9) == expected);
                 }

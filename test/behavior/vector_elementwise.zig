@@ -7,6 +7,9 @@ const builtin = @import("builtin");
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 
+/// NEON treats subnormal `f32` as zero.
+const has_neon = builtin.cpu.arch.isArm() and builtin.cpu.has(.arm, .neon);
+
 fn value(comptime T: type, i: usize) T {
     const n: u128 = @as(u128, i + 1) *% 0x9e3779b97f4a7c15f39cc0605cedc835;
     return switch (@typeInfo(T)) {
@@ -196,6 +199,7 @@ test "vectors with one element in memory" {
 
 test "variadic function with vectors with one element" {
     if (builtin.cpu.arch.isAARCH64() and builtin.os.tag == .windows) return error.SkipZigTest; // LLVM also gives a wrong result for C
+    if (builtin.cpu.arch.isPowerPC32()) return error.SkipZigTest; // LLVM also gives a wrong result for C
     if (builtin.zig_backend != .stage2_llvm) return error.SkipZigTest;
     if (builtin.cpu.arch.isSPARC()) return error.SkipZigTest; // https://github.com/ziglang/zig/issues/23718
     if (builtin.cpu.arch == .s390x) return error.SkipZigTest; // https://github.com/ziglang/zig/issues/21350
@@ -434,7 +438,7 @@ fn testCompare(comptime T: type, comptime len: usize) !void {
     };
     const specials: []const T = switch (@typeInfo(T)) {
         .int => &.{ 0, 1, 2, std.math.maxInt(T), std.math.maxInt(T) - 1, std.math.minInt(T), std.math.minInt(T) + 1, std.math.maxInt(T) / 2, std.math.maxInt(T) / 2 + 1 },
-        .float => &.{ 0.0, -0.0, 1, -1, std.math.inf(T), -std.math.inf(T), std.math.nan(T), std.math.floatMin(T), -std.math.floatTrueMin(T) },
+        .float => &.{ 0.0, -0.0, 1, -1, std.math.inf(T), -std.math.inf(T), std.math.nan(T), std.math.floatMin(T), if (has_neon and T == f32) -std.math.floatMin(T) else -std.math.floatTrueMin(T) },
         else => comptime unreachable,
     };
     for (0..specials.len) |start| {
@@ -534,7 +538,11 @@ fn testElements(comptime T: type, comptime len: usize) !void {
             }
             // Again, with the vector in use after it.
             const y = if (@typeInfo(T) == .float) x * w else x ^ w;
-            inline for (0..len) |i| try expect(y[i] == if (@typeInfo(T) == .float) value(T, i) * value(T, len + i) else value(T, i));
+            inline for (0..len) |i| {
+                const want = if (@typeInfo(T) == .float) value(T, i) * value(T, len + i) else value(T, i);
+                const may_be_zero = has_neon and T == f32 and !std.math.isNormal(want);
+                try expect(y[i] == want or (may_be_zero and y[i] == 0));
+            }
         }
         noinline fn first(v: @Vector(len, T)) T {
             return v[0];
@@ -693,7 +701,7 @@ test "vectors in memory whose elements don't fill whole bytes" {
     inline for (.{ u1, i2, u4, u5, i6, u7, i10, u12, u14, u100 }) |T| {
         inline for (.{ 1, 2, 3, 6, 8, 10, 12, 14, 24 }) |len| try testMemory(T, len);
     }
-    inline for (.{ 2, 12, 24, 72, 96 }) |len| {
+    inline for (.{ 2, 7, 12, 17, 24, 72, 96 }) |len| {
         if (builtin.zig_backend == .stage2_x86_64 and len > 64) continue; // TODO
         try testMemory(bool, len);
     }

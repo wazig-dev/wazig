@@ -10,6 +10,13 @@ const supports_128_bit_atomics = switch (builtin.cpu.arch) {
     else => false,
 };
 
+/// LLVM generates wrong code for `.Max` and `.Min` of 8 and 16 bits on mips, also for C: comparisons of the
+/// old value with a large unsigned constant, and without optimization on big-endian also the new value.
+inline fn hasWrongAtomicMax(comptime T: type) bool {
+    return builtin.cpu.arch.isMIPS() and @sizeOf(T) < 4 and !@inComptime() and
+        (@typeInfo(T).int.signedness == .unsigned or comptime (builtin.cpu.arch.endian() == .big and builtin.mode == .debug));
+}
+
 test "cmpxchg" {
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
@@ -266,6 +273,8 @@ fn testAtomicRmwInt(comptime signedness: std.builtin.Signedness, comptime N: usi
     y = y ^ 2;
     try expect(x == y);
 
+    if (hasWrongAtomicMax(int)) return;
+
     res = @atomicRmw(int, &x, .Max, 1, .seq_cst);
     try expect(res == y);
     y = @max(y, 1);
@@ -488,6 +497,7 @@ fn testAllAtomics(comptime T: type, a: T, b: T) !void {
 
     inline for (@typeInfo(std.lang.AtomicRmwOp).@"enum".field_names) |name| {
         const op = @field(std.lang.AtomicRmwOp, name);
+        if ((op == .Max or op == .Min) and hasWrongAtomicMax(T)) continue;
         x = a;
         try S.expectEqual(a, @atomicRmw(T, &x, op, b, .seq_cst));
         try S.expectEqual(switch (op) {

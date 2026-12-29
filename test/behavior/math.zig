@@ -2844,8 +2844,9 @@ test "wide integer multiplication results" {
         }
     };
     const product = S.productParts(0xffffffffffffffff, 0xffffffffffffffff);
-    try expect(product[@intFromBool(builtin.cpu.arch.endian() == .big)] == 1);
-    try expect(product[@intFromBool(builtin.cpu.arch.endian() == .little)] == 0xfffffffffffffffe);
+    // The low bits come first, also on big-endian.
+    try expect(product[0] == 1);
+    try expect(product[1] == 0xfffffffffffffffe);
     try expect(S.raw(u128, 0xffffffffffffffff, 0xffffffffffffffff) == 0xfffffffffffffffe0000000000000001);
     inline for (.{ u65, u96, u128 }) |T| {
         try expect(S.raw(T, 0x123456789abcdef, 3) == 0x369d0369d0369cd);

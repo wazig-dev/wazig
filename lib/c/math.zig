@@ -2288,17 +2288,27 @@ fn expm1l(x: c_longdouble) callconv(.c) c_longdouble {
     };
 }
 
+// From compiler_rt. These are exact for powers of 10 and 2, unlike the product of `logl` and a constant.
+extern fn __log10x(f80) callconv(.c) f80;
+extern fn log10f128(f128) callconv(.c) f128;
+extern fn __log2x(f80) callconv(.c) f80;
+extern fn log2f128(f128) callconv(.c) f128;
+
 fn log10l(x: c_longdouble) callconv(.c) c_longdouble {
     return switch (@typeInfo(c_longdouble).float.bits) {
         64 => math.log10(@as(f64, @bitCast(x))),
-        else => loglChecked(c_longdouble, x) * @as(c_longdouble, 0.4342944819032518276511289189166050822943970058036665661144537832),
+        80 => __log10x(x),
+        128 => log10f128(x),
+        else => comptime unreachable,
     };
 }
 
 fn log2l(x: c_longdouble) callconv(.c) c_longdouble {
     return switch (@typeInfo(c_longdouble).float.bits) {
         64 => math.log2(@as(f64, @bitCast(x))),
-        else => loglChecked(c_longdouble, x) * @as(c_longdouble, 1.4426950408889634073599246810018921374266459541529859341354494069),
+        80 => __log2x(x),
+        128 => log2f128(x),
+        else => comptime unreachable,
     };
 }
 

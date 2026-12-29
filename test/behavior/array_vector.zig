@@ -117,6 +117,14 @@ fn testLengths(comptime T: type) !void {
         // not a power of two.
         if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch == .aarch64 and (T == *u8 or T == ?*u8) and
             len % 2 == 0 and !comptime std.math.isPowerOfTwo(len)) continue; // TODO
+        // LLVM crashes on s390x for these, also for C.
+        if (builtin.cpu.arch == .s390x and T == f16 and !comptime std.math.isPowerOfTwo(len)) continue; // TODO
+        // LLVM passes vectors of pointers wrongly on s390x, also if it merges such a function with one for integers.
+        if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch == .s390x and (T == *u8 or T == ?*u8) and
+            len == 32) continue; // TODO
+        // LLVM generates wrong code on riscv64 for loads and stores of these vectors that follow each other.
+        if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch == .riscv64 and
+            (@bitSizeOf(T) == 8 and (len == 23 or len == 27) or @bitSizeOf(T) == 16 and len == 15)) continue; // TODO
         try Convert(T, len).check(memory[0..page]);
     }
 }

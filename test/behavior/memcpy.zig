@@ -341,7 +341,8 @@ fn PayloadCopy(comptime n: usize) type {
             try std.testing.expectEqualSlices(u8, &bytes, &payloadBare(bare));
             if (n % 4 == 0) {
                 const words = bitCastWords(bytes);
-                for (words, 0..) |word, i| try expect(word == std.mem.readInt(u32, bytes[4 * i ..][0..4], builtin.cpu.arch.endian()));
+                // The low bits come from the first byte, also on big-endian.
+                for (words, 0..) |word, i| try expect(word == std.mem.readInt(u32, bytes[4 * i ..][0..4], .little));
                 try std.testing.expectEqualSlices(u8, &bytes, &bitCastBytes(words));
             }
         }

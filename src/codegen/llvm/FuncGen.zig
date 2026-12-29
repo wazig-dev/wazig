@@ -7622,12 +7622,7 @@ fn load(
         return result_ptr;
     }
 
-    if (try vectorAccessInts(o, load_ty)) |ints| {
-        var loaded = try fg.wip.load(access_kind, ints.memory, ptr, llvm_ptr_align, "");
-        if (ints.shift != 0) loaded = try fg.wip.bin(.lshr, loaded, try o.builder.intValue(ints.memory, ints.shift), "");
-        const as_int = try fg.wip.conv(.unsigned, loaded, .unneeded, ints.value, "");
-        return fg.intToVector(as_int, ints.value, load_ty);
-    }
+    if (try vectorAccessInts(o, load_ty)) |ints| return fg.loadInts(ints, ptr, llvm_ptr_align, load_ty, access_kind);
 
     const llvm_access_ty = try o.lowerType(load_ty, .memory_access);
     const llvm_value_ty = try o.lowerType(load_ty, .as_value);
@@ -7666,40 +7661,78 @@ fn load(
 
 /// LLVM packs the elements of a vector in memory. If they don't fill whole bytes, its loads and stores
 /// of vectors have bugs: a load like `<6 x i12>` is wrong for every target, and on aarch64 without
-/// optimization a store like `<2 x i5>` is too. Clang never emits these. Elements of 1, 2 and 4 bits
-/// are not affected.
+/// optimization a store like `<2 x i5>` is too. Clang never emits these.
+///
+/// Elements of 1, 2 and 4 bits are only affected on big-endian: there, optimizations turn a store and a
+/// load like `<7 x i1>` into a `bitcast` that `intToVector` avoids.
 ///
 /// So we access such a vector as an integer with the size of the whole vector, and convert it with
 /// `intToVector` and `vectorToInt`. Returns null for all other vectors and types.
 ///
 /// A poison element makes the whole integer poison, so elements that are undefined in Zig must be undef.
-fn vectorAccessInts(o: *Object, ty: Type) Allocator.Error!?struct {
-    /// Has the bits of all elements.
-    value: Builder.Type,
-    /// Has padding above these bits, or on big-endian also below them, see `shift`.
-    memory: Builder.Type,
-    /// The elements come first in memory, so on big-endian the padding after them has the low bits.
-    shift: u32,
-} {
+fn vectorAccessInts(o: *Object, ty: Type) Allocator.Error!?VectorInts {
     const zcu = o.zcu;
     if (elementCount(ty, zcu) == null) return null;
     const elem_bits = ty.childType(zcu).bitSize(zcu);
-    if (elem_bits % 8 == 0 or std.math.isPowerOfTwo(elem_bits)) return null;
+    if (elem_bits % 8 == 0) return null;
+    const value_bits = ty.bitSize(zcu);
+    const endian = zcu.getTarget().cpu.arch.endian();
+    if (std.math.isPowerOfTwo(elem_bits) and (endian == .little or value_bits % 8 == 0)) return null;
     const memory_bits = ty.abiSize(zcu) * 8;
     // LLVM has no larger integers.
     if (memory_bits >= 1 << 23) return null;
-    const value_bits = ty.bitSize(zcu);
     return .{
         .value = try o.builder.intType(@intCast(value_bits)),
         .memory = try o.builder.intType(@intCast(memory_bits)),
-        .shift = switch (zcu.getTarget().cpu.arch.endian()) {
+        .shift = switch (endian) {
             .little => 0,
             .big => @intCast(memory_bits - std.mem.alignForward(u64, value_bits, 8)),
         },
     };
 }
 
-/// Same as a `bitcast`, but LLVM has bugs with that on big-endian.
+/// The integers for `vectorAccessInts`.
+const VectorInts = struct {
+    /// Has the bits of all elements.
+    value: Builder.Type,
+    /// Has padding above these bits, or on big-endian also below them, see `shift`.
+    memory: Builder.Type,
+    /// Whole bytes of padding come after the elements in memory, so on big-endian they have the low bits.
+    shift: u32,
+};
+
+fn loadInts(
+    fg: *FuncGen,
+    ints: VectorInts,
+    ptr: Builder.Value,
+    ptr_align: Builder.Alignment,
+    vector_ty: Type,
+    access_kind: Builder.MemoryAccessKind,
+) Allocator.Error!Builder.Value {
+    const o = fg.object;
+    var loaded = try fg.wip.load(access_kind, ints.memory, ptr, ptr_align, "");
+    if (ints.shift != 0) loaded = try fg.wip.bin(.lshr, loaded, try o.builder.intValue(ints.memory, ints.shift), "");
+    const as_int = try fg.wip.conv(.unsigned, loaded, .unneeded, ints.value, "");
+    return if (isSingleElementVector(vector_ty, o.zcu)) as_int else fg.intToVector(as_int, ints.value, vector_ty);
+}
+
+fn storeInts(
+    fg: *FuncGen,
+    ints: VectorInts,
+    ptr: Builder.Value,
+    ptr_align: Builder.Alignment,
+    vector: Builder.Value,
+    vector_ty: Type,
+    access_kind: Builder.MemoryAccessKind,
+) Allocator.Error!void {
+    const o = fg.object;
+    const as_int = if (isSingleElementVector(vector_ty, o.zcu)) vector else try fg.vectorToInt(vector, vector_ty, ints.value);
+    var extended = try fg.wip.conv(.unsigned, as_int, .unneeded, ints.memory, "");
+    if (ints.shift != 0) extended = try fg.wip.bin(.@"shl nuw", extended, try o.builder.intValue(ints.memory, ints.shift), "");
+    _ = try fg.wip.store(access_kind, extended, ptr, ptr_align);
+}
+
+/// Same as a `bitcast`, but LLVM has bugs with that on big-endian if the bits don't fill whole bytes.
 fn intToVector(fg: *FuncGen, int: Builder.Value, int_ty: Builder.Type, vector_ty: Type) Allocator.Error!Builder.Value {
     const o = fg.object;
     const zcu = o.zcu;
@@ -7794,13 +7827,7 @@ fn store(
 
     assert(elem.typeOfWip(&fg.wip) == try o.lowerType(elem_ty, .as_value));
 
-    if (try vectorAccessInts(o, elem_ty)) |ints| {
-        const as_int = try fg.vectorToInt(elem, elem_ty, ints.value);
-        var extended = try fg.wip.conv(.unsigned, as_int, .unneeded, ints.memory, "");
-        if (ints.shift != 0) extended = try fg.wip.bin(.@"shl nuw", extended, try o.builder.intValue(ints.memory, ints.shift), "");
-        _ = try fg.wip.store(access_kind, extended, ptr, llvm_ptr_align);
-        return;
-    }
+    if (try vectorAccessInts(o, elem_ty)) |ints| return fg.storeInts(ints, ptr, llvm_ptr_align, elem, elem_ty, access_kind);
 
     const llvm_access_ty = try o.lowerType(elem_ty, .memory_access);
     const llvm_value_ty = try o.lowerType(elem_ty, .as_value);
@@ -7821,75 +7848,42 @@ fn store(
     _ = try fg.wip.store(access_kind, elem, ptr, llvm_ptr_align);
 }
 
-/// Where the elements of a vector of `bool` are in memory for C, if they don't fill whole bytes.
+/// How to access a vector of `bool` in memory with the layout of C, if that is not the layout of `load`
+/// and `store`.
 ///
-/// Clang stores less than 8 elements as `<8 x i1>`, with the padding after the elements. It stores more
-/// than that like LLVM, as an integer with the padding in the upper bits. This is only the same on
-/// little-endian, because on big-endian the first element is the highest bit.
+/// Clang stores less than 8 elements as `<8 x i1>`, with the padding after the elements. On big-endian,
+/// the first element is the highest bit, so the padding has the low bits, but LLVM and `store` have it in
+/// the upper bits. Clang stores more elements like LLVM.
 ///
-/// Returns null if `load` and `store` do the right thing. With optimizations, LLVM generates wrong code
-/// for loads and stores like `<12 x i1>` on big-endian, so this is also used for these. For the same
-/// reason, C functions with such a vector don't work, even if they are called from C.
-fn boolVectorForC(ty: Type, zcu: *const Zcu) ?struct {
-    /// The number of elements including the padding, which is a multiple of 8.
-    padded_len: u32,
-    /// The index of the first element that isn't padding.
-    start: u32,
-} {
+/// Not a load of `<8 x i1>`, because optimizations turn that into a load of fewer elements, which gets
+/// other bits. That is a bug of LLVM. Because of it, C functions with such a vector don't work, even if
+/// they are called from C.
+fn boolVectorIntsForC(o: *Object, ty: Type) Allocator.Error!?VectorInts {
+    const zcu = o.zcu;
     if (zcu.getTarget().cpu.arch.endian() == .little) return null;
     if (!ty.isVector(zcu) or ty.childType(zcu).toIntern() != .bool_type) return null;
     const len = ty.vectorLen(zcu);
-    if (len % 8 == 0) return null;
-    const padded_len = std.mem.alignForward(u32, len, 8);
-    return .{ .padded_len = padded_len, .start = if (len < 8) 0 else padded_len - len };
+    if (len >= 8) return null;
+    return .{ .value = try o.builder.intType(@intCast(len)), .memory = .i8, .shift = @intCast(8 - len) };
 }
 
-/// Same as `load`, but the memory has the layout of C, see `boolVectorForC`.
+/// Same as `load`, but the memory has the layout of C, see `boolVectorIntsForC`.
 fn loadForC(fg: *FuncGen, ptr: Builder.Value, ptr_align: InternPool.Alignment, load_ty: Type) Allocator.Error!Builder.Value {
-    const o = fg.object;
-    const zcu = o.zcu;
-    const layout = boolVectorForC(load_ty, zcu) orelse return fg.load(ptr, ptr_align, load_ty, .normal);
-
-    const padded_ty = try o.builder.vectorType(.normal, layout.padded_len, .i1);
-    const llvm_ptr_align = if (ptr_align == .none) load_ty.abiAlignment(zcu) else ptr_align;
-    const padded = try fg.wip.load(.normal, padded_ty, ptr, llvm_ptr_align.toLlvm(), "");
-    if (isSingleElementVector(load_ty, zcu)) return fg.wip.extractElement(padded, .@"0", "");
-
-    const mask = try fg.gpa.alloc(Builder.Constant, load_ty.vectorLen(zcu));
-    defer fg.gpa.free(mask);
-    for (mask, layout.start..) |*index, i| index.* = try o.builder.intConst(.i32, i);
-    const mask_ty = try o.builder.vectorType(.normal, @intCast(mask.len), .i32);
-    return fg.wip.shuffleVector(padded, try o.builder.poisonValue(padded_ty), try o.builder.vectorValue(mask_ty, mask), "");
+    const ints = try boolVectorIntsForC(fg.object, load_ty) orelse return fg.load(ptr, ptr_align, load_ty, .normal);
+    const llvm_ptr_align = if (ptr_align == .none) load_ty.abiAlignment(fg.object.zcu) else ptr_align;
+    return fg.loadInts(ints, ptr, llvm_ptr_align.toLlvm(), load_ty, .normal);
 }
 
-/// Same as `store`, but the memory gets the layout of C, see `boolVectorForC`.
+/// Same as `store`, but the memory gets the layout of C, see `boolVectorIntsForC`.
 fn storeForC(fg: *FuncGen, ptr: Builder.Value, ptr_align: InternPool.Alignment, elem: Builder.Value, elem_ty: Type) Allocator.Error!void {
-    const o = fg.object;
-    const zcu = o.zcu;
-    const layout = boolVectorForC(elem_ty, zcu) orelse return fg.store(ptr, ptr_align, elem, elem_ty, .normal);
-
-    const padded = if (isSingleElementVector(elem_ty, zcu)) padded: {
-        const zero = try o.builder.zeroInitValue(try o.builder.vectorType(.normal, layout.padded_len, .i1));
-        break :padded try fg.wip.insertElement(zero, elem, .@"0", "");
-    } else padded: {
-        const len = elem_ty.vectorLen(zcu);
-        const mask = try fg.gpa.alloc(Builder.Constant, layout.padded_len);
-        defer fg.gpa.free(mask);
-        // `len` is the first element of the zero vector below.
-        @memset(mask, try o.builder.intConst(.i32, len));
-        for (mask[layout.start..][0..len], 0..) |*index, i| index.* = try o.builder.intConst(.i32, i);
-        const mask_ty = try o.builder.vectorType(.normal, layout.padded_len, .i32);
-        const zero = try o.builder.zeroInitValue(try o.lowerType(elem_ty, .as_value));
-        break :padded try fg.wip.shuffleVector(elem, zero, try o.builder.vectorValue(mask_ty, mask), "");
-    };
-    const llvm_ptr_align = if (ptr_align == .none) elem_ty.abiAlignment(zcu) else ptr_align;
-    _ = try fg.wip.store(.normal, padded, ptr, llvm_ptr_align.toLlvm());
+    const ints = try boolVectorIntsForC(fg.object, elem_ty) orelse return fg.store(ptr, ptr_align, elem, elem_ty, .normal);
+    const llvm_ptr_align = if (ptr_align == .none) elem_ty.abiAlignment(fg.object.zcu) else ptr_align;
+    return fg.storeInts(ints, ptr, llvm_ptr_align.toLlvm(), elem, elem_ty, .normal);
 }
 
 /// Changes memory from the layout of `store` to that of `storeForC`.
 fn convertForC(fg: *FuncGen, ptr: Builder.Value, ty: Type) Allocator.Error!void {
-    const layout = boolVectorForC(ty, fg.object.zcu) orelse return;
-    if (layout.start != 0) return;
+    if (try boolVectorIntsForC(fg.object, ty) == null) return;
     try fg.storeForC(ptr, .none, try fg.load(ptr, .none, ty, .normal), ty);
 }
 
@@ -8768,10 +8762,10 @@ pub fn fnReturnStrat(o: *Object, cc: std.lang.CallingConvention, is_var_args: bo
     const strat = try fnReturnStratForAbi(o, cc, is_var_args, ret_ty);
     if (strat != .by_val) return strat;
     // If a vector does not fit in registers, LLVM returns it through memory, with the bugs that we avoid
-    // in `load` and `store`. This only goes wrong if the length is not a power of two. C has no vectors
-    // like this.
+    // in `load` and `store`. This only goes wrong if the length is not a power of two, and not for elements
+    // of 1, 2 and 4 bits. Of these vectors, C only has the ones of `bool`.
     const ints = try vectorAccessInts(o, ret_ty) orelse return strat;
-    if (std.math.isPowerOfTwo(ret_ty.vectorLen(zcu))) return strat;
+    if (std.math.isPowerOfTwo(ret_ty.vectorLen(zcu)) or std.math.isPowerOfTwo(ret_ty.childType(zcu).bitSize(zcu))) return strat;
     return if (ret_ty.abiSize(zcu) > 16) .sret else .{ .mem_cast = ints.memory };
 }
 
