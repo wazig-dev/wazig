@@ -67,6 +67,13 @@ test "divxf3" {
     try test__divxf3(0x1.a23b45362464523375893ab4cdefp+5, 0x1.12394205810257120adae8929f23p+16);
     try test__divxf3(0x1.a23b45362464523375893ab4cdefp+5, 0x1.febdcefa1231245f9abf2c3dfeffp-50);
 
-    // Result rounds down to zero
-    try expect__divxf3_result(6.72420628622418701252535563464350521E-4932, 2.0, 0x0);
+    // The lowest bit of the dividend is set.
+    try expect__divxf3_result(0x1.fffffffffffffffep0, 1.5, 0x3fffaaaaaaaaaaaaaaaa);
+
+    // Subnormal results are rounded, and ties go to the even number.
+    try expect__divxf3_result(math.floatMin(f80), 3.0, 0x2aaaaaaaaaaaaaab);
+    try expect__divxf3_result(0x1.0000000000000002p-16382, 2.0, 0x4000000000000000);
+    try expect__divxf3_result(0x1.0000000000000006p-16382, 2.0, 0x4000000000000002);
+    try expect__divxf3_result(0x1.fffffffffffffffep-16382, 2.0, 0x18000000000000000);
+    try expect__divxf3_result(1.0, math.floatMax(f80), 0x2000000000000000);
 }

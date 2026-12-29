@@ -63,4 +63,12 @@ test "divsf3" {
 
     try test__divsf3(1.0, 0x1p127, 0x00400000);
     try test__divsf3(-1.0, 0x1p127, 0x80400000);
+
+    // Subnormal results are rounded, and ties go to the even number.
+    try test__divsf3(0x1p-126, 3.0, 0x002aaaab);
+    try test__divsf3(0x1.000002p-126, 2.0, 0x00400000);
+    try test__divsf3(0x1.000006p-126, 2.0, 0x00400002);
+    try test__divsf3(0x1.fffffep-126, 2.0, 0x00800000);
+    try test__divsf3(0x1p-149, 2.0, 0x00000000);
+    try test__divsf3(0x1p-149, 0x1.fffffep0, 0x00000001);
 }

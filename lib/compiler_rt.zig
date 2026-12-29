@@ -531,6 +531,33 @@ pub fn normalize(comptime T: type, significand: *@Int(.unsigned, @typeInfo(T).fl
     return @as(i32, 1) - shift;
 }
 
+/// The bits of a quotient that is too small for a normal number, without the sign. `truncated` has the same
+/// number of significant bits as a normal number, and is rounded down or one less than that. `residual` is
+/// the remainder for it, and `shift` is by how much the exponent is too small.
+pub fn roundSubnormalQuotient(
+    comptime T: type,
+    truncated: @Int(.unsigned, @typeInfo(T).float.bits),
+    residual: @TypeOf(truncated),
+    divisor: @TypeOf(truncated),
+    shift: i32,
+) @TypeOf(truncated) {
+    const Z = @TypeOf(truncated);
+    const fractional_bits = std.math.floatFractionalBits(T);
+    const is_too_small = residual >= divisor;
+    const quotient = truncated + @intFromBool(is_too_small);
+    const is_exact = residual == if (is_too_small) divisor else 0;
+    if (shift > fractional_bits + 1) return 0; // less than half of the smallest number
+
+    const shift_amt: std.math.Log2Int(Z) = @intCast(shift);
+    const half = @as(Z, 1) << (shift_amt - 1);
+    const rest = quotient & ((half << 1) - 1);
+    var result = quotient >> shift_amt;
+    if (rest > half or (rest == half and (!is_exact or result & 1 != 0))) result += 1;
+    // The smallest normal number. For the other types, the carry already set the exponent.
+    if (T == f80 and result >> fractional_bits != 0) result |= @as(Z, 1) << std.math.floatMantissaBits(T);
+    return result;
+}
+
 pub inline fn fneg(a: anytype) @TypeOf(a) {
     const F = @TypeOf(a);
     const bits = @typeInfo(F).float.bits;

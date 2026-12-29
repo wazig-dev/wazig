@@ -54,6 +54,13 @@ test "divtf3" {
 
     try test__divtf3(std.math.floatMin(f128), 2.0, 0x0000800000000000, 0x0000000000000000);
     try test__divtf3(std.math.floatMin(f128), 4.0, 0x0000400000000000, 0x0000000000000000);
-    try test__divtf3(1.0, 0x1.0000000000000000000000000001p16382, 0x0000ffffffffffff, 0xfffffffffffffffe);
+    try test__divtf3(1.0, 0x1.0000000000000000000000000001p16382, 0x0000ffffffffffff, 0xffffffffffffffff);
     try test__divtf3(1.2, std.math.floatMax(f128), 0x00004ccccccccccc, 0xcccccccccccccccd);
+
+    // Subnormal results are rounded, and ties go to the even number.
+    try test__divtf3(std.math.floatMin(f128), 3.0, 0x0000555555555555, 0x5555555555555555);
+    try test__divtf3(0x1.0000000000000000000000000001p-16382, 2.0, 0x0000800000000000, 0x0000000000000000);
+    try test__divtf3(0x1.0000000000000000000000000003p-16382, 2.0, 0x0000800000000000, 0x0000000000000002);
+    try test__divtf3(0x1.ffffffffffffffffffffffffffffp-16382, 2.0, 0x0001000000000000, 0x0000000000000000);
+    try test__divtf3(std.math.floatTrueMin(f128), std.math.floatMax(f128), 0, 0);
 }

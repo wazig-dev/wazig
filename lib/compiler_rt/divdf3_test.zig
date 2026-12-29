@@ -63,4 +63,10 @@ test "divdf3" {
 
     try test__divdf3(1.0, 0x1p1023, 0x0008000000000000);
     try test__divdf3(-1.0, 0x1p1023, 0x8008000000000000);
+
+    // Subnormal results are rounded, and ties go to the even number.
+    try test__divdf3(0x1p-1022, 3.0, 0x0005555555555555);
+    try test__divdf3(0x1.0000000000001p-1022, 2.0, 0x0008000000000000);
+    try test__divdf3(0x1.0000000000003p-1022, 2.0, 0x0008000000000002);
+    try test__divdf3(0x1.fffffffffffffp-1022, 2.0, 0x0010000000000000);
 }

@@ -397,7 +397,8 @@
     __pragma(comment(linker, "/alternatename:" zig_mangle_c(#fn_name) "=" zig_mangle_c(#libc_name)));
 #define zig_import_builtin(Type, fn_name, libc_name, sig_args, call_args) zig_import(Type, fn_name, libc_name, sig_args, call_args)
 #else /* zig_msvc */
-#define zig_import(Type, fn_name, libc_name, sig_args, call_args) zig_extern Type fn_name sig_args __asm(zig_mangle_c(#libc_name));
+#define zig_import(Type, fn_name, libc_name, sig_args, call_args) zig_extern Type fn_name sig_args __asm(zig_mangle_c(#libc_name)) \
+    zig_expand_concat(zig_compiler_rt_attr_, zig_compiler_rt_abbrev_##Type);
 #define zig_import_builtin(Type, fn_name, libc_name, sig_args, call_args) zig_extern Type libc_name sig_args; \
     static inline Type fn_name sig_args { return libc_name call_args; }
 #endif
@@ -592,6 +593,16 @@
 #else
 #define zig_compiler_rt_abbrev_zig_f128 tf
 #endif
+
+/* Attributes of the functions of compiler_rt that take or return the type. For `hf`, see `zig_f16`. */
+#define zig_compiler_rt_attr_si
+#define zig_compiler_rt_attr_di
+#define zig_compiler_rt_attr_ti
+#define zig_compiler_rt_attr_sf
+#define zig_compiler_rt_attr_df
+#define zig_compiler_rt_attr_xf
+#define zig_compiler_rt_attr_kf
+#define zig_compiler_rt_attr_tf
 
 zig_extern void *memcpy (void *zig_restrict, void const *zig_restrict, size_t);
 zig_extern void *memset (void *, int, size_t);
@@ -5782,6 +5793,12 @@ typedef uint16_t zig_f16;
 #undef zig_init_special_f16
 #define zig_init_special_f16(sign, name, arg, repr) repr
 #endif
+#if !zig_has_f16 && !defined(ZIG_TARGET_SOFT_COMPILER_RT_F16_ABI) && defined(zig_gcc) && defined(__ARM_PCS_VFP)
+/* compiler_rt takes and returns an f16 in registers for floats, but `zig_f16` is an integer. */
+#define zig_compiler_rt_attr_hf __attribute__((error("compile with -mfp16-format=ieee to use f16")))
+#else
+#define zig_compiler_rt_attr_hf
+#endif
 
 #define zig_has_f32 1
 #define zig_libc_name_f32(name) name##f
@@ -6055,7 +6072,9 @@ static inline zig_i128 zig_i128_bitCast_f128(zig_f128 arg) {
 
 #define zig_convert_float_00(ResType, operation, ArgType, version) \
     zig_extern ResType zig_expand_concat(zig_expand_concat(zig_expand_concat(__##operation, \
-        zig_compiler_rt_abbrev_##ArgType), zig_compiler_rt_abbrev_##ResType), version)(ArgType arg); \
+        zig_compiler_rt_abbrev_##ArgType), zig_compiler_rt_abbrev_##ResType), version)(ArgType arg) \
+        zig_expand_concat(zig_compiler_rt_attr_, zig_compiler_rt_abbrev_##ArgType) \
+        zig_expand_concat(zig_compiler_rt_attr_, zig_compiler_rt_abbrev_##ResType); \
     return zig_expand_concat(zig_expand_concat(zig_expand_concat(__##operation, \
         zig_compiler_rt_abbrev_##ArgType), zig_compiler_rt_abbrev_##ResType), version)(arg)
 #define zig_convert_float_01(ResType, operation, ArgType, version) \
@@ -6108,7 +6127,8 @@ zig_float_negate_builtin(128, UINT64_C(1) << 63)
 
 #define zig_float_less_builtin_0(Type, operation) \
     zig_extern zig_FloatCompareResult zig_expand_concat(zig_expand_concat(__##operation, \
-        zig_compiler_rt_abbrev_zig_##Type), 2)(zig_##Type, zig_##Type); \
+        zig_compiler_rt_abbrev_zig_##Type), 2)(zig_##Type, zig_##Type) \
+        zig_expand_concat(zig_compiler_rt_attr_, zig_compiler_rt_abbrev_zig_##Type); \
     static inline int32_t zig_##operation##_##Type(zig_##Type lhs, zig_##Type rhs) { \
         return (int32_t)zig_expand_concat(zig_expand_concat(__##operation, zig_compiler_rt_abbrev_zig_##Type), 2)(lhs, rhs); \
     }
@@ -6126,7 +6146,8 @@ zig_float_negate_builtin(128, UINT64_C(1) << 63)
 
 #define zig_float_binary_builtin_0(Type, operation, operator) \
     zig_extern zig_##Type zig_expand_concat(zig_expand_concat(__##operation, \
-        zig_compiler_rt_abbrev_zig_##Type), 3)(zig_##Type, zig_##Type); \
+        zig_compiler_rt_abbrev_zig_##Type), 3)(zig_##Type, zig_##Type) \
+        zig_expand_concat(zig_compiler_rt_attr_, zig_compiler_rt_abbrev_zig_##Type); \
     static inline zig_##Type zig_##operation##_##Type(zig_##Type lhs, zig_##Type rhs) { \
         return zig_expand_concat(zig_expand_concat(__##operation, zig_compiler_rt_abbrev_zig_##Type), 3)(lhs, rhs); \
     }
@@ -6182,7 +6203,8 @@ zig_float_negate_builtin(128, UINT64_C(1) << 63)
     static inline void zig_expand_concat(zig_expand_concat(zig_fix, \
         zig_compiler_rt_abbrev_zig_f##w), ei)(void *res, zig_f##w arg, uint16_t bits) { \
         zig_extern void zig_expand_concat(zig_expand_concat(__fix, \
-            zig_compiler_rt_abbrev_zig_f##w), ei)(uint8_t *res, uintptr_t bits, zig_f##w arg); \
+            zig_compiler_rt_abbrev_zig_f##w), ei)(uint8_t *res, uintptr_t bits, zig_f##w arg) \
+            zig_expand_concat(zig_compiler_rt_attr_, zig_compiler_rt_abbrev_zig_f##w); \
         zig_expand_concat(zig_expand_concat(__fix, \
             zig_compiler_rt_abbrev_zig_f##w), ei)(res, bits, arg); \
     } \
@@ -6190,7 +6212,8 @@ zig_float_negate_builtin(128, UINT64_C(1) << 63)
     static inline void zig_expand_concat(zig_expand_concat(zig_fixuns, \
         zig_compiler_rt_abbrev_zig_f##w), ei)(void *res, zig_f##w arg, uint16_t bits) { \
         zig_extern void zig_expand_concat(zig_expand_concat(__fixuns, \
-            zig_compiler_rt_abbrev_zig_f##w), ei)(uint8_t *res, uintptr_t bits, zig_f##w arg); \
+            zig_compiler_rt_abbrev_zig_f##w), ei)(uint8_t *res, uintptr_t bits, zig_f##w arg) \
+            zig_expand_concat(zig_compiler_rt_attr_, zig_compiler_rt_abbrev_zig_f##w); \
         zig_expand_concat(zig_expand_concat(__fixuns, \
             zig_compiler_rt_abbrev_zig_f##w), ei)(res, bits, arg); \
     } \
@@ -6198,14 +6221,16 @@ zig_float_negate_builtin(128, UINT64_C(1) << 63)
     static inline zig_f##w zig_expand_concat(zig_floatei, \
         zig_compiler_rt_abbrev_zig_f##w)(void *res, uint16_t bits) { \
         zig_extern zig_f##w zig_expand_concat(__floatei, \
-            zig_compiler_rt_abbrev_zig_f##w)(const uint8_t *arg, uintptr_t bits); \
+            zig_compiler_rt_abbrev_zig_f##w)(const uint8_t *arg, uintptr_t bits) \
+            zig_expand_concat(zig_compiler_rt_attr_, zig_compiler_rt_abbrev_zig_f##w); \
         return zig_expand_concat(__floatei, zig_compiler_rt_abbrev_zig_f##w)(res, bits); \
     } \
 \
     static inline zig_f##w zig_expand_concat(zig_floatunei, \
         zig_compiler_rt_abbrev_zig_f##w)(void *res, uint16_t bits) { \
         zig_extern zig_f##w zig_expand_concat(__floatunei, \
-            zig_compiler_rt_abbrev_zig_f##w)(const uint8_t *arg, uintptr_t bits); \
+            zig_compiler_rt_abbrev_zig_f##w)(const uint8_t *arg, uintptr_t bits) \
+            zig_expand_concat(zig_compiler_rt_attr_, zig_compiler_rt_abbrev_zig_f##w); \
         return zig_expand_concat(__floatunei, zig_compiler_rt_abbrev_zig_f##w)(res, bits); \
     } \
 \
@@ -6256,7 +6281,7 @@ zig_float_negate_builtin(128, UINT64_C(1) << 63)
     static inline zig_f##w zig_mod_f##w(zig_f##w lhs, zig_f##w rhs) { \
         zig_f##w rem = zig_fmod_f##w(lhs, rhs); \
         zig_f##w zero = zig_sub_f##w(rem, rem); \
-        if (zig_eq_f##w(rem, zero) == 0) return zero; \
+        if (zig_eq_f##w(rem, zero) == 0) return zig_eq_f##w(lhs, zero) == 0 ? lhs : zero; \
         if ((zig_lt_f##w(rem, zero) < 0) == (zig_lt_f##w(rhs, zero) < 0)) return rem; \
         return zig_fmod_f##w(zig_add_f##w(rem, rhs), rhs); \
     }

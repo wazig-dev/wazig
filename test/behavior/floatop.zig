@@ -197,6 +197,21 @@ test "f128 operands and results of compiler-rt helpers" {
     try expect(@as(f128, @floatFromInt(i)) == -42.0);
 }
 
+test "@mod keeps the sign of zero" {
+    if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest; // https://github.com/wazig-dev/wazig/issues/293
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    inline for (.{ f16, f32, f64, f80, f128 }) |T| {
+        var a: T = -0.0;
+        var b: T = 1.5;
+        _ = .{ &a, &b };
+        try expect(math.signbit(@mod(a, b)));
+        try expect(!math.signbit(@mod(-a, b)));
+    }
+}
+
 test "f128 conversions with integers wider than 128 bits" {
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
