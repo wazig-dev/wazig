@@ -14,7 +14,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, args[1], "generate")) return generate(io, arena);
 
     const is_app = for (args) |arg| {
-        if (std.mem.eql(u8, arg, "refused")) std.process.fatal("refused", .{});
+        if (std.mem.eql(u8, arg, "refused")) std.process.fatal("no such option", .{});
         if (std.mem.eql(u8, arg, "app")) break true;
     } else false;
     if (!is_app) {

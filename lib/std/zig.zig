@@ -1997,11 +1997,6 @@ pub fn buildExeSubprocess(
     if (stderr_contents.len > 0)
         log.warn("unexpected stderr from {s} command:\n{s}", .{ options.argv[0], stderr_contents });
 
-    eos_err catch {
-        log.err("unexpected end of stream from command: {f}", .{cmd});
-        return error.AlreadyReported;
-    };
-
     // Send EOF to stdin.
     child.stdin.?.close(io);
     child.stdin = null;
@@ -2019,6 +2014,11 @@ pub fn buildExeSubprocess(
         if (received_fs_inputs) return error.FailedButCacheIntact;
         return error.AlreadyReported;
     }
+
+    eos_err catch {
+        log.err("unexpected end of stream from command: {f}", .{cmd});
+        return error.AlreadyReported;
+    };
 
     if (default_error_bundle.errorMessageCount() > 0) {
         default_error_bundle.renderToStderr(io, .{}, .auto) catch |err| switch (err) {

@@ -452,8 +452,6 @@ pub const ZigProcess = struct {
     progress_ipc_index: ?if (std.Progress.have_ipc) std.Progress.Ipc.Index else noreturn,
     /// Whether the process ended instead of finishing the update.
     has_exited: bool,
-    /// Whether the process got a request for an update. Not if it ended right after its start.
-    has_request: bool,
 
     pub const StreamEnum = enum { stdout, stderr };
 
@@ -535,7 +533,7 @@ pub fn evalZigProcess(
             zp.releaseIpc();
             zp.destroy(gpa, io);
         } else zp.saveState(prog_node);
-        const result = zigProcessUpdate(step_index, maker, zp, watch) catch |err| switch (err) {
+        const result = zigProcessUpdate(step_index, maker, zp, watch, false) catch |err| switch (err) {
             error.BrokenPipe, error.EndOfStream, error.RestartRequired => |reason| {
                 // Process restart required.
                 if (reason != error.RestartRequired)
@@ -568,7 +566,6 @@ pub fn evalZigProcess(
     defer if (!watch) gpa.destroy(zp);
 
     zp.has_exited = false;
-    zp.has_request = false;
     zp.argv = if (watch) try dupeArgv(gpa, argv) else &.{};
     zp.child = std.process.spawn(io, .{
         .argv = argv,
@@ -588,7 +585,7 @@ pub fn evalZigProcess(
 
     const result = result: {
         defer if (watch) zp.saveState(prog_node);
-        break :result zigProcessUpdate(step_index, maker, zp, watch) catch |err| switch (err) {
+        break :result zigProcessUpdate(step_index, maker, zp, watch, true) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled, error.MakeFailed => |e| return e,
             else => |e| return s.fail(maker, "zig child process monitoring failed: {t}", .{e}),
         };
@@ -596,7 +593,7 @@ pub fn evalZigProcess(
 
     if (!watch) {
         try waitForExit(step_index, maker, zp, argv[0]);
-        if (!zp.has_request) return s.fail(maker, "{s} ended before the update was done", .{argv[0]});
+        if (zp.has_exited) return s.fail(maker, "{s} ended before the update was done", .{argv[0]});
     } else if (zp.has_exited) {
         s.clearZigProcess();
         defer {
@@ -656,7 +653,13 @@ fn dupeArgv(gpa: Allocator, argv: []const []const u8) Allocator.Error![]const []
     return copy;
 }
 
-fn zigProcessUpdate(step_index: Configuration.Step.Index, maker: *Maker, zp: *ZigProcess, watch: bool) !OptCacheDigest {
+fn zigProcessUpdate(
+    step_index: Configuration.Step.Index,
+    maker: *Maker,
+    zp: *ZigProcess,
+    watch: bool,
+    is_new: bool,
+) !OptCacheDigest {
     const s = maker.stepByIndex(step_index);
     const gpa = maker.gpa;
     const graph = maker.graph;
@@ -665,7 +668,6 @@ fn zigProcessUpdate(step_index: Configuration.Step.Index, maker: *Maker, zp: *Zi
 
     const start_ts = Io.Clock.awake.now(io);
 
-    const is_new = !zp.has_request;
     requestUpdate(io, zp, watch) catch |err| switch (err) {
         // If a new process has already ended, its stderr and exit code say why.
         error.BrokenPipe => |e| if (!is_new) return e,
@@ -673,7 +675,7 @@ fn zigProcessUpdate(step_index: Configuration.Step.Index, maker: *Maker, zp: *Zi
     };
 
     var result: OptCacheDigest = .{ .bin = null };
-    var eos_err: error{EndOfStream}!void = {};
+    var is_done = false;
 
     var client: std.zig.Client = .{
         .in = zp.multi_reader.reader(0),
@@ -683,13 +685,8 @@ fn zigProcessUpdate(step_index: Configuration.Step.Index, maker: *Maker, zp: *Zi
     while (true) {
         const header = client.receiveMessageWithMultiReader(&zp.multi_reader, .none) catch |err| switch (err) {
             error.Timeout => unreachable,
-            error.EndOfStream => |e| {
-                zp.has_exited = true;
-                if (client.in.bufferedLen() == 0) break;
-                // Better to report the crash with stderr below, but we set
-                // this in case the child exits successfully while violating
-                // this protocol.
-                eos_err = e;
+            error.EndOfStream => {
+                zp.has_exited = !is_done;
                 break;
             },
             else => |e| return e,
@@ -716,6 +713,7 @@ fn zigProcessUpdate(step_index: Configuration.Step.Index, maker: *Maker, zp: *Zi
             .error_bundle => {
                 s.result_error_bundle = try std.zig.Server.allocErrorBundle(gpa, body);
                 // This message indicates the end of the update.
+                is_done = true;
                 if (watch) break;
             },
             .restart_required => return error.RestartRequired,
@@ -724,6 +722,8 @@ fn zigProcessUpdate(step_index: Configuration.Step.Index, maker: *Maker, zp: *Zi
                 const digest = body_r.takeArray(Cache.bin_digest_len) catch unreachable;
                 s.result_cached = emit_digest.flags.cache_hit;
                 result = .{ .bin = digest.* };
+                // `translate-c` sends no empty error bundle at the end.
+                if (s.extended == .translate_c) is_done = true;
             },
             .file_system_inputs => {
                 clearWatchInputs(s, maker);
@@ -810,8 +810,6 @@ fn zigProcessUpdate(step_index: Configuration.Step.Index, maker: *Maker, zp: *Zi
         try s.result_error_msgs.append(arena, try arena.dupe(u8, stderr_contents));
     }
 
-    try eos_err;
-
     return result;
 }
 
@@ -831,7 +829,6 @@ fn clearZigProcess(s: *Step) void {
 
 fn requestUpdate(io: Io, zp: *ZigProcess, watch: bool) !void {
     try sendMessage(io, zp.child.stdin.?, .update);
-    zp.has_request = true;
     if (!watch) try sendMessage(io, zp.child.stdin.?, .exit);
 }
 

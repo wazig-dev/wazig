@@ -96,7 +96,7 @@ fn testRefused(init: std.process.Init, maker: []const u8, compiler: []const u8, 
         try io.sleep(.fromMilliseconds(100), .awake);
         const log = try cwd.readFileAlloc(io, "log", arena, .unlimited);
         if (std.mem.find(u8, log, "Build Summary") == null) continue;
-        const count = std.mem.count(u8, log, "error: refused");
+        const count = std.mem.count(u8, log, "no such option");
         if (count == refused_count) return;
         return fail(io, arena, try arena.print("{d} of {d} messages", .{ count, refused_count }));
     }
@@ -186,6 +186,8 @@ fn start(
         maker,                                        "build",
         try arena.print("--zig-lib={s}", .{zig_lib}), try arena.print("--zig={s}", .{compiler}),
         "--global-cache=global-cache",                "--seed=0x0",
+        "--summary",                                  "line",
+        "--error-style",                              "verbose",
     });
     switch (mode) {
         .build => {},
