@@ -18,6 +18,11 @@ const have_i128 = builtin.cpu.arch != .x86 and !builtin.cpu.arch.isArm() and
 const have_f128 = builtin.cpu.arch.isWasm() or (builtin.cpu.arch.isX86() and !builtin.os.tag.isDarwin() and builtin.abi != .msvc);
 const have_f80 = builtin.cpu.arch.isX86() and builtin.abi != .msvc;
 
+/// A bug in clang: on these targets, a function returns a vector of less than 8 `bool` with the padding in
+/// the upper bits, but its caller expects it in the lower bits. This also fails if C calls the C function.
+const have_small_bool_vector_results_from_c = builtin.cpu.arch.endian() == .little or
+    !(builtin.cpu.arch.isMIPS() or builtin.cpu.arch.isPowerPC64());
+
 export fn zig_panic() noreturn {
     @panic("zig_panic called from C");
 }
@@ -448,10 +453,6 @@ test "long double" {
 comptime {
     skip: {
         if (builtin.zig_backend == .stage2_wasm) break :skip;
-        if (builtin.cpu.arch == .hexagon) break :skip;
-        if (builtin.cpu.arch == .loongarch64) break :skip;
-        if (builtin.cpu.arch.isMIPS()) break :skip;
-        if (builtin.cpu.arch.isPowerPC64()) break :skip;
         if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) break :skip;
 
         _ = struct {
@@ -475,17 +476,13 @@ extern fn c_test_vector_2_bool() void;
 
 test "@Vector(2, bool)" {
     if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest;
-    if (builtin.cpu.arch.isAARCH64()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .hexagon) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMIPS()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerPC64()) return error.SkipZigTest;
     if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) return error.SkipZigTest;
 
-    const vec = c_ret_vector_2_bool();
-    try expect(vec[0] == true);
-    try expect(vec[1] == false);
+    if (have_small_bool_vector_results_from_c) {
+        const vec = c_ret_vector_2_bool();
+        try expect(vec[0] == true);
+        try expect(vec[1] == false);
+    }
     c_vector_2_bool(.{
         true,
         true,
@@ -496,10 +493,6 @@ test "@Vector(2, bool)" {
 comptime {
     skip: {
         if (builtin.zig_backend == .stage2_wasm) break :skip;
-        if (builtin.cpu.arch == .hexagon) break :skip;
-        if (builtin.cpu.arch == .loongarch64) break :skip;
-        if (builtin.cpu.arch.isMIPS()) break :skip;
-        if (builtin.cpu.arch.isPowerPC64()) break :skip;
         if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) break :skip;
 
         _ = struct {
@@ -527,19 +520,15 @@ extern fn c_test_vector_4_bool() void;
 
 test "@Vector(4, bool)" {
     if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest;
-    if (builtin.cpu.arch.isAARCH64()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .hexagon) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMIPS()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerPC64()) return error.SkipZigTest;
     if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) return error.SkipZigTest;
 
-    const vec = c_ret_vector_4_bool();
-    try expect(vec[0] == true);
-    try expect(vec[1] == false);
-    try expect(vec[2] == true);
-    try expect(vec[3] == false);
+    if (have_small_bool_vector_results_from_c) {
+        const vec = c_ret_vector_4_bool();
+        try expect(vec[0] == true);
+        try expect(vec[1] == false);
+        try expect(vec[2] == true);
+        try expect(vec[3] == false);
+    }
     c_vector_4_bool(.{
         true,
         true,
@@ -552,10 +541,6 @@ test "@Vector(4, bool)" {
 comptime {
     skip: {
         if (builtin.zig_backend == .stage2_wasm) break :skip;
-        if (builtin.cpu.arch == .hexagon) break :skip;
-        if (builtin.cpu.arch == .loongarch64) break :skip;
-        if (builtin.cpu.arch.isMIPS()) break :skip;
-        if (builtin.cpu.arch.isPowerPC64()) break :skip;
         if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) break :skip;
 
         _ = struct {
@@ -591,12 +576,6 @@ extern fn c_test_vector_8_bool() void;
 
 test "@Vector(8, bool)" {
     if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest;
-    if (builtin.cpu.arch.isAARCH64()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .hexagon) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMIPS()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerPC64()) return error.SkipZigTest;
     if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const vec = c_ret_vector_8_bool();
@@ -624,10 +603,6 @@ test "@Vector(8, bool)" {
 comptime {
     skip: {
         if (builtin.zig_backend == .stage2_wasm) break :skip;
-        if (builtin.cpu.arch == .hexagon) break :skip;
-        if (builtin.cpu.arch == .loongarch64) break :skip;
-        if (builtin.cpu.arch.isMIPS()) break :skip;
-        if (builtin.cpu.arch.isPowerPC64()) break :skip;
         if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) break :skip;
 
         _ = struct {
@@ -679,12 +654,6 @@ extern fn c_test_vector_16_bool() void;
 
 test "@Vector(16, bool)" {
     if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest;
-    if (builtin.cpu.arch.isAARCH64()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .hexagon) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMIPS()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerPC64()) return error.SkipZigTest;
     if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const vec = c_ret_vector_16_bool();
@@ -728,10 +697,6 @@ test "@Vector(16, bool)" {
 comptime {
     skip: {
         if (builtin.zig_backend == .stage2_wasm) break :skip;
-        if (builtin.cpu.arch == .hexagon) break :skip;
-        if (builtin.cpu.arch == .loongarch64) break :skip;
-        if (builtin.cpu.arch.isMIPS()) break :skip;
-        if (builtin.cpu.arch.isPowerPC64()) break :skip;
         if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) break :skip;
 
         _ = struct {
@@ -815,12 +780,6 @@ extern fn c_test_vector_32_bool() void;
 
 test "@Vector(32, bool)" {
     if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest;
-    if (builtin.cpu.arch.isAARCH64()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
-    if (builtin.cpu.arch == .hexagon) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMIPS()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerPC64()) return error.SkipZigTest;
     if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const vec = c_ret_vector_32_bool();
@@ -896,10 +855,6 @@ test "@Vector(32, bool)" {
 comptime {
     skip: {
         if (builtin.zig_backend == .stage2_wasm) break :skip;
-        if (builtin.cpu.arch == .hexagon) break :skip;
-        if (builtin.cpu.arch == .loongarch64) break :skip;
-        if (builtin.cpu.arch.isMIPS()) break :skip;
-        if (builtin.cpu.arch.isPowerPC64()) break :skip;
         if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) break :skip;
 
         _ = struct {
@@ -1047,10 +1002,6 @@ extern fn c_test_vector_64_bool() void;
 
 test "@Vector(64, bool)" {
     if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest;
-    if (builtin.cpu.arch == .hexagon) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMIPS()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerPC64()) return error.SkipZigTest;
     if (builtin.cpu.arch == .x86) return error.SkipZigTest;
 
     const vec = c_ret_vector_64_bool();
@@ -1190,10 +1141,6 @@ test "@Vector(64, bool)" {
 comptime {
     skip: {
         if (builtin.zig_backend == .stage2_wasm) break :skip;
-        if (builtin.cpu.arch == .hexagon) break :skip;
-        if (builtin.cpu.arch == .loongarch64) break :skip;
-        if (builtin.cpu.arch.isMIPS()) break :skip;
-        if (builtin.cpu.arch.isPowerPC64()) break :skip;
         if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) break :skip;
 
         _ = struct {
@@ -1469,10 +1416,6 @@ extern fn c_test_vector_128_bool() void;
 
 test "@Vector(128, bool)" {
     if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest;
-    if (builtin.cpu.arch == .hexagon) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMIPS()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerPC64()) return error.SkipZigTest;
     if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const vec = c_ret_vector_128_bool();
@@ -1740,10 +1683,6 @@ test "@Vector(128, bool)" {
 comptime {
     skip: {
         if (builtin.zig_backend == .stage2_wasm) break :skip;
-        if (builtin.cpu.arch == .hexagon) break :skip;
-        if (builtin.cpu.arch == .loongarch64) break :skip;
-        if (builtin.cpu.arch.isMIPS()) break :skip;
-        if (builtin.cpu.arch.isPowerPC64()) break :skip;
         if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) break :skip;
 
         _ = struct {
@@ -2275,10 +2214,6 @@ extern fn c_test_vector_256_bool() void;
 
 test "@Vector(256, bool)" {
     if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest;
-    if (builtin.cpu.arch == .hexagon) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMIPS()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerPC64()) return error.SkipZigTest;
     if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const vec = c_ret_vector_256_bool();
@@ -2802,10 +2737,6 @@ test "@Vector(256, bool)" {
 comptime {
     skip: {
         if (builtin.zig_backend == .stage2_wasm) break :skip;
-        if (builtin.cpu.arch == .hexagon) break :skip;
-        if (builtin.cpu.arch == .loongarch64) break :skip;
-        if (builtin.cpu.arch.isMIPS()) break :skip;
-        if (builtin.cpu.arch.isPowerPC64()) break :skip;
         if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) break :skip;
 
         _ = struct {
@@ -3849,10 +3780,6 @@ extern fn c_test_vector_512_bool() void;
 
 test "@Vector(512, bool)" {
     if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest;
-    if (builtin.cpu.arch == .hexagon) return error.SkipZigTest;
-    if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
-    if (builtin.cpu.arch.isMIPS()) return error.SkipZigTest;
-    if (builtin.cpu.arch.isPowerPC64()) return error.SkipZigTest;
     if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const vec = c_ret_vector_512_bool();

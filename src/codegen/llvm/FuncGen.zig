@@ -285,7 +285,7 @@ pub fn genMainBody(fg: *FuncGen) TodoError!void {
                 if (alignment == .none and isByRef(param_ty, zcu)) {
                     args.appendAssumeCapacity(param);
                 } else {
-                    args.appendAssumeCapacity(try fg.load(param, alignment, param_ty, .normal));
+                    args.appendAssumeCapacity(try fg.loadForC(param, alignment, param_ty));
                 }
             },
             .abi_sized_int => {
@@ -300,7 +300,7 @@ pub fn genMainBody(fg: *FuncGen) TodoError!void {
                 if (isByRef(param_ty, zcu)) {
                     args.appendAssumeCapacity(arg_ptr);
                 } else {
-                    args.appendAssumeCapacity(try fg.load(arg_ptr, .none, param_ty, .normal));
+                    args.appendAssumeCapacity(try fg.loadForC(arg_ptr, .none, param_ty));
                 }
             },
             .slice => {
@@ -330,7 +330,7 @@ pub fn genMainBody(fg: *FuncGen) TodoError!void {
                 if (isByRef(param_ty, zcu)) {
                     args.appendAssumeCapacity(arg_ptr);
                 } else {
-                    args.appendAssumeCapacity(try fg.load(arg_ptr, .none, param_ty, .normal));
+                    args.appendAssumeCapacity(try fg.loadForC(arg_ptr, .none, param_ty));
                 }
             },
             .float_array => {
@@ -344,7 +344,7 @@ pub fn genMainBody(fg: *FuncGen) TodoError!void {
                 if (isByRef(param_ty, zcu)) {
                     args.appendAssumeCapacity(arg_ptr);
                 } else {
-                    args.appendAssumeCapacity(try fg.load(arg_ptr, .none, param_ty, .normal));
+                    args.appendAssumeCapacity(try fg.loadForC(arg_ptr, .none, param_ty));
                 }
             },
             .i32_array, .i64_array => {
@@ -358,7 +358,7 @@ pub fn genMainBody(fg: *FuncGen) TodoError!void {
                 if (isByRef(param_ty, zcu)) {
                     args.appendAssumeCapacity(arg_ptr);
                 } else {
-                    args.appendAssumeCapacity(try fg.load(arg_ptr, .none, param_ty, .normal));
+                    args.appendAssumeCapacity(try fg.loadForC(arg_ptr, .none, param_ty));
                 }
             },
         }
@@ -941,7 +941,7 @@ fn buildCall(
                     try llvm_args.append(fg.gpa, arg_val);
                 } else {
                     const arg_ptr = try fg.buildZigAlloca(arg_ty, .none);
-                    try fg.store(arg_ptr, .none, arg_val, arg_ty, .normal);
+                    try fg.storeForC(arg_ptr, .none, arg_val, arg_ty);
                     try llvm_args.append(fg.gpa, arg_ptr);
                 }
                 // The attributes below are only for parameters, not for variadic arguments.
@@ -954,7 +954,7 @@ fn buildCall(
                 try llvm_args.append(fg.gpa, arg_val);
             } else {
                 const arg_ptr = try fg.buildZigAlloca(arg_ty, .none);
-                try fg.store(arg_ptr, .none, arg_val, arg_ty, .normal);
+                try fg.storeForC(arg_ptr, .none, arg_val, arg_ty);
                 try llvm_args.append(fg.gpa, arg_ptr);
             },
             .abi_sized_int => {
@@ -969,7 +969,7 @@ fn buildCall(
                     // a local, store as one type, and then load as another type.
                     const alignment = arg_ty.abiAlignment(zcu).toLlvm();
                     const ptr = try fg.buildAlloca(int_llvm_ty, alignment);
-                    try fg.store(ptr, .none, arg_val, arg_ty, .normal);
+                    try fg.storeForC(ptr, .none, arg_val, arg_ty);
                     const loaded = try fg.wip.load(.normal, int_llvm_ty, ptr, alignment, "");
                     try llvm_args.append(fg.gpa, loaded);
                 }
@@ -983,7 +983,7 @@ fn buildCall(
                 const arg_alignment = arg_ty.abiAlignment(zcu);
                 const llvm_ty = try o.builder.arrayType(it.offsets_buffer[it.types_len], .i8);
                 const arg_ptr = try fg.buildAlloca(llvm_ty, arg_alignment.toLlvm());
-                try fg.store(arg_ptr, .none, arg_val, arg_ty, .normal);
+                try fg.storeForC(arg_ptr, .none, arg_val, arg_ty);
 
                 try llvm_args.ensureUnusedCapacity(fg.gpa, it.types_len);
                 for (it.types_buffer[0..it.types_len], it.offsets_buffer[0..it.types_len]) |field_ty, offset| {
@@ -995,7 +995,7 @@ fn buildCall(
             .float_array => |count| {
                 const arg_ptr: Builder.Value = if (!isByRef(arg_ty, zcu)) ptr: {
                     const ptr = try fg.buildZigAlloca(arg_ty, .none);
-                    try fg.store(ptr, .none, arg_val, arg_ty, .normal);
+                    try fg.storeForC(ptr, .none, arg_val, arg_ty);
                     break :ptr ptr;
                 } else arg_val;
 
@@ -1012,7 +1012,7 @@ fn buildCall(
 
                 const arg_ptr: Builder.Value = if (!isByRef(arg_ty, zcu) or arg_ty.abiSize(zcu) < arr_len * elem_size) ptr: {
                     const ptr = try fg.buildAlloca(array_ty, alignment);
-                    try fg.store(ptr, .none, arg_val, arg_ty, .normal);
+                    try fg.storeForC(ptr, .none, arg_val, arg_ty);
                     break :ptr ptr;
                 } else arg_val;
 
@@ -1152,7 +1152,7 @@ fn buildCall(
     if (isByRef(return_type, zcu)) {
         return ret_val_ptr;
     } else {
-        return fg.load(ret_val_ptr, .none, return_type, .normal);
+        return fg.loadForC(ret_val_ptr, .none, return_type);
     }
 }
 
@@ -1245,7 +1245,7 @@ fn airRet(self: *FuncGen, inst: Air.Inst.Index, safety: bool) Allocator.Error!vo
         .void => _ = try self.wip.retVoid(),
         .sret => {
             const operand = try self.resolveInst(un_op);
-            try self.store(self.ret_ptr, .none, operand, ret_ty, .normal);
+            try self.storeForC(self.ret_ptr, .none, operand, ret_ty);
             _ = try self.wip.retVoid();
         },
         .by_val => {
@@ -1257,7 +1257,7 @@ fn airRet(self: *FuncGen, inst: Air.Inst.Index, safety: bool) Allocator.Error!vo
             const operand = try self.resolveInst(un_op);
             const ptr: Builder.Value = if (!isByRef(ret_ty, zcu)) ptr: {
                 const ptr = try self.buildZigAlloca(ret_ty, .none);
-                try self.store(ptr, .none, operand, ret_ty, .normal);
+                try self.storeForC(ptr, .none, operand, ret_ty);
                 break :ptr ptr;
             } else operand;
             _ = try self.wip.ret(try self.loadMemCast(fn_info.cc, ret_ty, llvm_ret_ty, ptr));
@@ -1303,6 +1303,8 @@ fn airRetLoad(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!void {
         .void => _ = try self.wip.retVoid(),
         .sret => {
             assert(self.ret_ptr != .none);
+            // The function body wrote the result directly to `self.ret_ptr`.
+            try self.convertForC(self.ret_ptr, ret_ty);
             _ = try self.wip.retVoid();
         },
         .by_val => {
@@ -1312,6 +1314,7 @@ fn airRetLoad(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!void {
         },
         .mem_cast => |llvm_abi_ret_ty| {
             assert(self.ret_ptr == .none);
+            try self.convertForC(ptr, ret_ty);
             _ = try self.wip.ret(try self.loadMemCast(fn_info.cc, ret_ty, llvm_abi_ret_ty, ptr));
         },
     }
@@ -1351,7 +1354,7 @@ fn airCVaArg(self: *FuncGen, inst: Air.Inst.Index) TodoError!Builder.Value {
         const alignment = arg_ty.abiAlignment(zcu).toLlvm();
         const arg_ptr = try self.buildAlloca(int_ty, alignment);
         _ = try self.wip.store(.normal, try self.wip.vaArg(list, int_ty, ""), arg_ptr, alignment);
-        return self.load(arg_ptr, .none, arg_ty, .normal);
+        return self.loadForC(arg_ptr, .none, arg_ty);
     }
 
     if (isSingleElementVector(arg_ty, zcu)) return self.airCVaArgSingleElementVector(list, arg_ty);
@@ -1662,9 +1665,9 @@ fn airCVaArgAapcsAarch64(
     );
     if (is_indirect) {
         const arg_ptr = try self.wip.load(.normal, .ptr, addr_phi.toValue(), ptr_align, "vaarg.indirect_ptr");
-        return self.load(arg_ptr, .none, arg_ty, .normal);
+        return self.loadForC(arg_ptr, .none, arg_ty);
     }
-    return self.load(addr_phi.toValue(), .none, arg_ty, .normal);
+    return self.loadForC(addr_phi.toValue(), .none, arg_ty);
 }
 
 /// s390x ELF: LLVM's SystemZ backend does not implement ISD::VAARG selection,
@@ -7847,6 +7850,78 @@ fn store(
     _ = try fg.wip.store(access_kind, elem, ptr, llvm_ptr_align);
 }
 
+/// Where the elements of a vector of `bool` are in memory for C, if they don't fill whole bytes.
+///
+/// Clang stores less than 8 elements as `<8 x i1>`, with the padding after the elements. It stores more
+/// than that like LLVM, as an integer with the padding in the upper bits. This is only the same on
+/// little-endian, because on big-endian the first element is the highest bit.
+///
+/// Returns null if `load` and `store` do the right thing. With optimizations, LLVM generates wrong code
+/// for loads and stores like `<12 x i1>` on big-endian, so this is also used for these. For the same
+/// reason, C functions with such a vector don't work, even if they are called from C.
+fn boolVectorForC(ty: Type, zcu: *const Zcu) ?struct {
+    /// The number of elements including the padding, which is a multiple of 8.
+    padded_len: u32,
+    /// The index of the first element that isn't padding.
+    start: u32,
+} {
+    if (zcu.getTarget().cpu.arch.endian() == .little) return null;
+    if (!ty.isVector(zcu) or ty.childType(zcu).toIntern() != .bool_type) return null;
+    const len = ty.vectorLen(zcu);
+    if (len % 8 == 0) return null;
+    const padded_len = std.mem.alignForward(u32, len, 8);
+    return .{ .padded_len = padded_len, .start = if (len < 8) 0 else padded_len - len };
+}
+
+/// Same as `load`, but the memory has the layout of C, see `boolVectorForC`.
+fn loadForC(fg: *FuncGen, ptr: Builder.Value, ptr_align: InternPool.Alignment, load_ty: Type) Allocator.Error!Builder.Value {
+    const o = fg.object;
+    const zcu = o.zcu;
+    const layout = boolVectorForC(load_ty, zcu) orelse return fg.load(ptr, ptr_align, load_ty, .normal);
+
+    const padded_ty = try o.builder.vectorType(.normal, layout.padded_len, .i1);
+    const llvm_ptr_align = if (ptr_align == .none) load_ty.abiAlignment(zcu) else ptr_align;
+    const padded = try fg.wip.load(.normal, padded_ty, ptr, llvm_ptr_align.toLlvm(), "");
+    if (isSingleElementVector(load_ty, zcu)) return fg.wip.extractElement(padded, .@"0", "");
+
+    const mask = try fg.gpa.alloc(Builder.Constant, load_ty.vectorLen(zcu));
+    defer fg.gpa.free(mask);
+    for (mask, layout.start..) |*index, i| index.* = try o.builder.intConst(.i32, i);
+    const mask_ty = try o.builder.vectorType(.normal, @intCast(mask.len), .i32);
+    return fg.wip.shuffleVector(padded, try o.builder.poisonValue(padded_ty), try o.builder.vectorValue(mask_ty, mask), "");
+}
+
+/// Same as `store`, but the memory gets the layout of C, see `boolVectorForC`.
+fn storeForC(fg: *FuncGen, ptr: Builder.Value, ptr_align: InternPool.Alignment, elem: Builder.Value, elem_ty: Type) Allocator.Error!void {
+    const o = fg.object;
+    const zcu = o.zcu;
+    const layout = boolVectorForC(elem_ty, zcu) orelse return fg.store(ptr, ptr_align, elem, elem_ty, .normal);
+
+    const padded = if (isSingleElementVector(elem_ty, zcu)) padded: {
+        const zero = try o.builder.zeroInitValue(try o.builder.vectorType(.normal, layout.padded_len, .i1));
+        break :padded try fg.wip.insertElement(zero, elem, .@"0", "");
+    } else padded: {
+        const len = elem_ty.vectorLen(zcu);
+        const mask = try fg.gpa.alloc(Builder.Constant, layout.padded_len);
+        defer fg.gpa.free(mask);
+        // `len` is the first element of the zero vector below.
+        @memset(mask, try o.builder.intConst(.i32, len));
+        for (mask[layout.start..][0..len], 0..) |*index, i| index.* = try o.builder.intConst(.i32, i);
+        const mask_ty = try o.builder.vectorType(.normal, layout.padded_len, .i32);
+        const zero = try o.builder.zeroInitValue(try o.lowerType(elem_ty, .as_value));
+        break :padded try fg.wip.shuffleVector(elem, zero, try o.builder.vectorValue(mask_ty, mask), "");
+    };
+    const llvm_ptr_align = if (ptr_align == .none) elem_ty.abiAlignment(zcu) else ptr_align;
+    _ = try fg.wip.store(.normal, padded, ptr, llvm_ptr_align.toLlvm());
+}
+
+/// Changes memory from the layout of `store` to that of `storeForC`.
+fn convertForC(fg: *FuncGen, ptr: Builder.Value, ty: Type) Allocator.Error!void {
+    const layout = boolVectorForC(ty, fg.object.zcu) orelse return;
+    if (layout.start != 0) return;
+    try fg.storeForC(ptr, .none, try fg.load(ptr, .none, ty, .normal), ty);
+}
+
 fn valgrindMarkUndef(fg: *FuncGen, ptr: Builder.Value, len: Builder.Value) Allocator.Error!void {
     const VG_USERREQ__MAKE_MEM_UNDEFINED = 1296236545;
     const o = fg.object;
@@ -8193,7 +8268,7 @@ const ParamTypeIterator = struct {
             .mips_o32 => {
                 it.zig_index += 1;
                 it.llvm_index += 1;
-                if (isAggregate(ty, zcu) or isNonBoolVector(ty, zcu)) return it.byvalWithMaxAlignment(ty, .@"8");
+                if (isAggregate(ty, zcu) or ty.isVector(zcu)) return it.byvalWithMaxAlignment(ty, .@"8");
                 switch (mips_c_abi.classifyType(ty, zcu, .arg)) {
                     .memory => {
                         it.byval_attr = .{};
@@ -8205,7 +8280,7 @@ const ParamTypeIterator = struct {
             },
             .mips64_n64, .mips64_n32 => {
                 it.zig_index += 1;
-                const in_int_registers = isAggregate(ty, zcu) or isNonBoolVector(ty, zcu);
+                const in_int_registers = isAggregate(ty, zcu) or ty.isVector(zcu);
                 const is_f128 = ty.isRuntimeFloat() and ty.floatBits(zcu.getTarget()) == 128;
                 // Clang adds a parameter that skips a slot, and LLVM does the same for `byval`. For `i128`,
                 // clang only counts it.
@@ -8230,7 +8305,7 @@ const ParamTypeIterator = struct {
             .powerpc64_elf, .powerpc64_elf_v2 => |_, abi| {
                 it.zig_index += 1;
                 it.llvm_index += 1;
-                if (isNonBoolVector(ty, zcu)) return switch (ty.abiSize(zcu)) {
+                if (ty.isVector(zcu)) return switch (ty.abiSize(zcu)) {
                     1...15 => .abi_sized_int,
                     16 => .byval,
                     else => .byref,
@@ -8395,7 +8470,7 @@ const ParamTypeIterator = struct {
     /// On ARM and AArch64, clang only passes some vectors directly.
     fn armVector(it: *ParamTypeIterator, ty: Type) Allocator.Error!?Lowering {
         const zcu = it.object.zcu;
-        if (!isNonBoolVector(ty, zcu)) return null;
+        if (!ty.isVector(zcu)) return null;
         const size = ty.abiSize(zcu);
         const cast_ty: Builder.Type = intTypeOfSmallVector(it.cc, ty, zcu) orelse cast_ty: {
             if (std.math.isPowerOfTwo(ty.vectorLen(zcu))) return switch (it.cc) {
@@ -8783,12 +8858,12 @@ fn fnReturnStratForAbi(o: *Object, cc: std.lang.CallingConvention, is_var_args: 
         },
         .mips_o32 => if (isAggregate(ret_ty, zcu)) .sret else switch (mips_c_abi.classifyType(ret_ty, zcu, .ret)) {
             .memory, .i32_array => .sret,
-            .byval => if (isNonBoolVector(ret_ty, zcu))
+            .byval => if (ret_ty.isVector(zcu))
                 .{ .mem_cast = try lowerMipsRegisters(o, ret_ty.abiSize(zcu), 4) }
             else
                 .forceByVal(o, ret_ty),
         },
-        .mips64_n64, .mips64_n32 => if (!isAggregate(ret_ty, zcu) and !isNonBoolVector(ret_ty, zcu))
+        .mips64_n64, .mips64_n32 => if (!isAggregate(ret_ty, zcu) and !ret_ty.isVector(zcu))
             .forceByVal(o, ret_ty)
         else if (ret_ty.abiSize(zcu) > 16)
             .sret
@@ -8800,7 +8875,7 @@ fn fnReturnStratForAbi(o: *Object, cc: std.lang.CallingConvention, is_var_args: 
             .{ .mem_cast = try o.builder.intType(@intCast(ret_ty.abiSize(zcu) * 8)) }
         else
             .sret,
-        .powerpc64_elf, .powerpc64_elf_v2 => |_, abi| if (isNonBoolVector(ret_ty, zcu)) switch (ret_ty.abiSize(zcu)) {
+        .powerpc64_elf, .powerpc64_elf_v2 => |_, abi| if (ret_ty.isVector(zcu)) switch (ret_ty.abiSize(zcu)) {
             1...15 => |size| .{ .mem_cast = try o.builder.intType(@intCast(size * 8)) },
             16 => .forceByVal(o, ret_ty),
             else => .sret,
@@ -8944,13 +9019,9 @@ fn floatArrayType(o: *Object, ty: Type, len: u64) Allocator.Error!Builder.Type {
     return o.builder.arrayType(len, try o.lowerType(codegen.homogeneousFloats(ty, o.zcu).?.ty, .memory_access));
 }
 
-fn isNonBoolVector(ty: Type, zcu: *const Zcu) bool {
-    return ty.isVector(zcu) and ty.childType(zcu).toIntern() != .bool_type;
-}
-
 /// C passes some small vectors as an integer, with the first element at the lowest address.
 fn intTypeOfSmallVector(cc: std.lang.CallingConvention, ty: Type, zcu: *const Zcu) ?Builder.Type {
-    if (!isNonBoolVector(ty, zcu)) return null;
+    if (!ty.isVector(zcu)) return null;
     const size = ty.abiSize(zcu);
     return switch (cc) {
         .aarch64_aapcs,
@@ -8961,6 +9032,13 @@ fn intTypeOfSmallVector(cc: std.lang.CallingConvention, ty: Type, zcu: *const Zc
         .mips_o32,
         => if (size <= 4) .i32 else null,
         .mips64_n64, .mips64_n32 => if (size <= 8) .i64 else null,
+        .powerpc64_elf, .powerpc64_elf_v2 => switch (size) {
+            1 => .i8,
+            2 => .i16,
+            4 => .i32,
+            8 => .i64,
+            else => null,
+        },
         else => null,
     };
 }
