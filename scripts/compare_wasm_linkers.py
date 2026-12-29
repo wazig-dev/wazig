@@ -882,7 +882,8 @@ CASES = {
     "imported global": (FREE, LIBRARY, [("global_import.s",)], None),
     "global of another object": (FREE, ["-fno-entry"], [("global_define.c",), ("global_use.c",)], "get"),
     "externref table": (FREE, ["-fno-entry"], [("externref.c", "-mreference-types")], "size"),
-    "--no-gc-sections": (WASI, [*COMMAND, "--no-gc-sections"], [*MAIN, ("unused.c",)], None),
+    # Without libc, because ours uses the option only for the files of the user.
+    "--no-gc-sections": (FREE, ["-fno-entry", "--no-gc-sections"], [("f.c",), ("unused.c",)], None),
     "--gc-sections": (WASI, [*COMMAND, "--gc-sections"], [*MAIN, ("unused.c",)], None),
     "--build-id": (WASI, [*COMMAND, "--build-id=fast", "-fno-strip"], MAIN, None),
     "--build-id -fstrip": (WASI, [*COMMAND, "--build-id=fast", "-fstrip"], MAIN, None),
@@ -913,11 +914,6 @@ FAILING = {
 # Differences that do not matter: patterns for both results, and the reason.
 ACCEPTED = {
     "--global-base in the stack": ("error", "exit code 0: f=42", "ours puts the stack after the data"),
-    "equal strings": (
-        "exit code 0: a long shared string literal a long shared string literal 1",
-        "exit code 0: a long shared string literal a long shared string literal 0",
-        "ours does not merge them, which `size` covers",
-    ),
 }
 
 
