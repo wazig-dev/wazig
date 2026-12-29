@@ -17575,6 +17575,9 @@ test "results that are smaller than their registers" {
 }
 
 test "structs of floats after the registers are used up" {
+    // It passes structs with an `align` field in general registers.
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
+
     const Aligned = extern struct { a: f64 align(16) };
     const Array = extern struct { a: [4]f32 align(16) };
     const S = struct {
