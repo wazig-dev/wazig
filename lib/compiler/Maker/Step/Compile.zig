@@ -22,6 +22,8 @@ zig_process: ?*Step.ZigProcess = null,
 installed_path: ?Path = null,
 /// Populated by `make`, used by `Run`.
 config: ?std.zig.Server.Message.Config = null,
+/// Whether the compiler sent the files to watch since `make` was called.
+received_inputs: bool = false,
 
 pub fn make(
     compile: *Compile,
@@ -29,7 +31,17 @@ pub fn make(
     maker: *Maker,
     progress_node: std.Progress.Node,
 ) Step.ExtendedMakeError!void {
-    _ = compile; // only accessed by `Step.evalZigProcess`.
+    compile.received_inputs = false;
+    const result = makeInner(compile_index, maker, progress_node);
+    if (maker.watch and !compile.received_inputs) try addSourceWatchInputs(compile_index, maker);
+    return result;
+}
+
+fn makeInner(
+    compile_index: Configuration.Step.Index,
+    maker: *Maker,
+    progress_node: std.Progress.Node,
+) Step.ExtendedMakeError!void {
     const graph = maker.graph;
     const gpa = maker.gpa;
     const conf = &maker.scanned_config.configuration;
@@ -86,6 +98,97 @@ pub fn make(
             try maker.installSymLinks(arena, full_dest_path, compile_index, compile_index);
         }
     }
+}
+
+/// If the compiler crashed or refused its arguments, it did not send the files to watch. Those of the
+/// last update are still watched, if there was one. This adds the source files that can be found
+/// without the compiler, including the Zig files that they import.
+fn addSourceWatchInputs(compile_index: Configuration.Step.Index, maker: *Maker) Step.ExtendedMakeError!void {
+    const io = maker.graph.io;
+    const conf = &maker.scanned_config.configuration;
+    const step = maker.stepByIndex(compile_index);
+
+    var arena_allocator: std.heap.ArenaAllocator = .init(maker.gpa);
+    defer arena_allocator.deinit();
+    const arena = arena_allocator.allocator();
+
+    var files: std.array_hash_map.Custom(Path, void, Path.TableAdapter, false) = .empty;
+    var module_graph: ModuleGraph = .empty;
+    const root_module = compile_index.ptr(conf).extended.get(conf.extra).compile.root_module;
+    for ((try getModuleList(arena, &module_graph, root_module, conf)).keys()) |mod_index| {
+        const mod = mod_index.get(conf);
+        if (mod.root_source_file.unwrap()) |file| {
+            if (try sourcePath(arena, file, compile_index, maker)) |path| try files.put(arena, path, {});
+        }
+        for (0..mod.link_objects.len) |i| {
+            const file = switch (mod.link_objects.get(conf.extra, i)) {
+                .static_path, .assembly_file => |file| file,
+                .c_source_file => |index| index.get(conf).file,
+                .win32_resource_file => |index| index.get(conf).file,
+                .c_source_files => |index| {
+                    const c_source_files = index.get(conf);
+                    const root = try sourcePath(arena, c_source_files.root, compile_index, maker) orelse continue;
+                    for (c_source_files.sub_paths.slice) |sub_path|
+                        try files.put(arena, try root.join(arena, sub_path.slice(conf)), {});
+                    continue;
+                },
+                .system_lib, .other_step => continue,
+            };
+            if (try sourcePath(arena, file, compile_index, maker)) |path| try files.put(arena, path, {});
+        }
+    }
+
+    var file_i: usize = 0;
+    while (file_i < files.count()) : (file_i += 1) {
+        const path = files.keys()[file_i];
+        try step.addSourceWatchInput(maker, path);
+
+        if (!mem.endsWith(u8, path.sub_path, ".zig")) continue;
+        const source = path.root_dir.handle.readFileAllocOptions(
+            io,
+            path.sub_path,
+            arena,
+            .limited(std.zig.max_src_size),
+            .of(u8),
+            0,
+        ) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => continue,
+        };
+        var tokenizer: std.zig.Tokenizer = .init(source);
+        while (true) {
+            const builtin_token = tokenizer.next();
+            if (builtin_token.tag == .eof) break;
+            if (builtin_token.tag != .builtin) continue;
+            if (!mem.eql(u8, source[builtin_token.loc.start..builtin_token.loc.end], "@import")) continue;
+            if (tokenizer.next().tag != .l_paren) continue;
+            const string_token = tokenizer.next();
+            if (string_token.tag != .string_literal) continue;
+            const string = source[string_token.loc.start..string_token.loc.end];
+            const import = std.zig.string_literal.parseAlloc(arena, string) catch |err| switch (err) {
+                error.OutOfMemory => |e| return e,
+                error.InvalidLiteral => continue,
+            };
+            // Everything else is the name of a module.
+            if (!mem.endsWith(u8, import, ".zig") and !mem.endsWith(u8, import, ".zon")) continue;
+            try files.put(arena, .{
+                .root_dir = path.root_dir,
+                .sub_path = try Dir.path.resolve(arena, &.{ Dir.path.dirname(path.sub_path) orelse "", import }),
+            }, {});
+        }
+    }
+}
+
+/// Returns `null` for a file that another step generates. That step starts the update if it changes.
+fn sourcePath(
+    arena: Allocator,
+    lazy_path_index: Configuration.LazyPath.Index,
+    compile_index: Configuration.Step.Index,
+    maker: *const Maker,
+) error{ OutOfMemory, MakeFailed }!?Path {
+    const lazy_path = lazy_path_index.get(&maker.scanned_config.configuration);
+    if (lazy_path == .generated) return null;
+    return try maker.resolveLazyPath(arena, lazy_path, compile_index);
 }
 
 pub fn deinit(compile: *Compile, gpa: Allocator, io: Io) void {

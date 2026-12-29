@@ -349,7 +349,11 @@ pub fn reset(step: *Step, maker: *Maker) void {
     step.result_duration_ns = null;
     step.result_peak_rss = 0;
     step.test_results = .{};
-    clearWatchInputs(step, maker);
+    switch (step.extended) {
+        // The compiler sends a new list at the end of an update, but not if it crashes.
+        .compile, .translate_c => {},
+        else => clearWatchInputs(step, maker),
+    }
     clearErrorBundle(step, gpa);
 }
 
@@ -715,6 +719,10 @@ fn zigProcessUpdate(step_index: Configuration.Step.Index, maker: *Maker, zp: *Zi
             },
             .file_system_inputs => {
                 clearWatchInputs(s, maker);
+                switch (s.extended) {
+                    .compile => |*compile| compile.received_inputs = true,
+                    else => {},
+                }
                 const conf = &maker.scanned_config.configuration;
                 const conf_step = step_index.ptr(conf);
                 var it = std.mem.splitScalar(u8, body, 0);
@@ -993,6 +1001,30 @@ fn addWatchInputPath(step: *Step, maker: *Maker, path: Path) Allocator.Error!voi
         .root_dir = path.root_dir,
         .sub_path = Dir.path.dirname(path.sub_path) orelse "",
     }, Dir.path.basename(path.sub_path));
+}
+
+/// For a source file that the compiler may not send, because it crashed or refused its arguments.
+/// Does nothing if the file is already watched. `path` does not need to outlive the call.
+pub fn addSourceWatchInput(step: *Step, maker: *Maker, path: Path) (Allocator.Error || Io.Cancelable)!void {
+    const directory: Path = .{
+        .root_dir = path.root_dir,
+        .sub_path = Dir.path.dirname(path.sub_path) orelse "",
+    };
+    const basename = Dir.path.basename(path.sub_path);
+    if (step.inputs.table.get(directory)) |files| {
+        for (files.items) |file| if (std.mem.eql(u8, file, basename)) return;
+    }
+    // Watching a directory that does not exist is an error on some systems.
+    const stat = directory.root_dir.handle.statFile(maker.graph.io, directory.subPathOrDot(), .{}) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => return,
+    };
+    if (stat.kind != .directory) return;
+    const arena = maker.graph.arena; // TODO don't leak into the process arena
+    try addWatchInputPath(step, maker, .{
+        .root_dir = path.root_dir,
+        .sub_path = try arena.dupe(u8, path.sub_path),
+    });
 }
 
 fn addWatchInputFromPath(step: *Step, maker: *Maker, directory: Path, basename: []const u8) Allocator.Error!void {

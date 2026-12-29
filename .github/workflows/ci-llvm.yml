@@ -26,6 +26,7 @@ on:
       - test/behavior/**
       - test/c_abi/**
       - test/incremental/**
+      - test/standalone/build_watch/**
       - test/standalone/musl_start/**
       - test/standalone/wasi_libc/**
       - test/standalone/wasi_sockets/**
@@ -241,6 +242,12 @@ jobs:
             -Dskip-release-small \
             -Dskip-release-safe \
             -fwasmtime
+
+      - name: Run zig build --watch with a compiler that crashes
+        if: *after-setup
+        run: |
+          cd test/standalone/build_watch
+          ZIG_LIB_DIR="$GITHUB_WORKSPACE/lib" "$RUNNER_TEMP/stage3/bin/zig" build test
 
       - name: Run programs with musl
         if: *after-setup

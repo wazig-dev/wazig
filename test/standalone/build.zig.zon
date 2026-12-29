@@ -102,6 +102,9 @@
         .musl_start = .{
             .path = "musl_start",
         },
+        .build_watch = .{
+            .path = "build_watch",
+        },
         .glibc_compat = .{
             .path = "glibc_compat",
         },

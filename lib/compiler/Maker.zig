@@ -2853,6 +2853,13 @@ fn makeStep(
             error.Canceled => |e| return e,
         };
 
+        switch (new_state) {
+            // The step did not run. If its dependency writes a file that the step used before, and
+            // then fails, watching that file would start one update after the other.
+            .dependency_failure, .dependency_skipped => make_step.clearWatchInputs(maker),
+            else => {},
+        }
+
         @atomicStore(Step.State, &make_step.state, new_state, .monotonic);
 
         const success = switch (new_state) {

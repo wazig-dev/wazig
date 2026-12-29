@@ -25,6 +25,11 @@ pub fn make(
     const conf_tc = conf_step.extended.get(conf.extra).translate_c;
     const cache_root = graph.local_cache_root;
 
+    const src_path = conf_tc.src_path.get(conf);
+    if (maker.watch and src_path != .generated) {
+        try step.addSourceWatchInput(maker, try maker.resolveLazyPath(arena, src_path, step_index));
+    }
+
     var argv: std.ArrayList([]const u8) = .empty;
 
     try argv.ensureUnusedCapacity(arena, 10);

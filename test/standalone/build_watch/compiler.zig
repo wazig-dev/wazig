@@ -1,0 +1,69 @@
+//! In place of the compiler. For `app`, it only writes the source files to `seen`, and then does what
+//! `src/main.zig` says. It runs the real compiler for the build script. It is also the generator.
+
+const std = @import("std");
+const Io = std.Io;
+
+const source_paths = [_][]const u8{ "src/main.zig", "src/imported.zig", "src/generated", "src/other" };
+
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+    if (std.mem.eql(u8, args[1], "generate")) return generate(io, arena);
+
+    const is_app = for (args) |arg| {
+        if (std.mem.eql(u8, arg, "app")) break true;
+    } else false;
+    if (!is_app) {
+        const real_args = try arena.dupe([]const u8, args);
+        real_args[0] = init.environ_map.get("REAL_COMPILER").?;
+        var child = try std.process.spawn(io, .{ .argv = real_args });
+        const term = try child.wait(io);
+        std.process.exit(if (term == .exited) term.exited else 1);
+    }
+
+    if (std.mem.find(u8, try readSources(io, arena), "refuse") != null) std.process.fatal("refused", .{});
+
+    var in_buffer: [64]u8 = undefined;
+    var in = Io.File.stdin().readerStreaming(io, &in_buffer);
+    var out = Io.File.stdout().writerStreaming(io, &.{});
+    var server: std.zig.Server = .{ .in = &in.interface, .out = &out.interface };
+    while (true) {
+        const header = server.receiveMessage() catch |err| switch (err) {
+            error.EndOfStream => return,
+            else => |e| return e,
+        };
+        if (header.tag != .update) return;
+        if (std.mem.find(u8, try readSources(io, arena), "crash") != null) std.process.abort();
+        var inputs: std.ArrayList(u8) = .empty;
+        for (source_paths, 0..) |path, i| {
+            if (i != 0) try inputs.append(arena, 0);
+            try inputs.append(arena, @backingInt(std.zig.Server.Message.PathPrefix.build_root) + 1);
+            try inputs.appendSlice(arena, path);
+        }
+        try server.serveStringMessage(.file_system_inputs, inputs.items);
+        try server.serveErrorBundle(.error_bundle, .empty);
+    }
+}
+
+fn generate(io: Io, arena: std.mem.Allocator) !void {
+    const cwd: Io.Dir = .cwd();
+    const input = try cwd.readFileAlloc(io, "input", arena, .unlimited);
+    const runs = try cwd.readFileAlloc(io, "runs", arena, .unlimited);
+    try cwd.writeFile(io, .{ .sub_path = "runs", .data = try arena.print("{s}.", .{runs}) });
+    try cwd.writeFile(io, .{ .sub_path = "src/generated", .data = input });
+    try cwd.writeFile(io, .{ .sub_path = "seen", .data = input });
+    if (std.mem.find(u8, input, "fail") != null) std.process.fatal("failed", .{});
+}
+
+fn readSources(io: Io, arena: std.mem.Allocator) ![]const u8 {
+    const cwd: Io.Dir = .cwd();
+    var contents: [source_paths.len][]const u8 = undefined;
+    for (&contents, source_paths) |*content, path| {
+        content.* = try cwd.readFileAlloc(io, path, arena, .unlimited);
+    }
+    const all = try std.mem.join(arena, "\n", &contents);
+    try cwd.writeFile(io, .{ .sub_path = "seen", .data = all });
+    return all;
+}
