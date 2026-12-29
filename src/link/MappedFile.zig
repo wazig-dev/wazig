@@ -2516,8 +2516,9 @@ pub fn unmap(mf: *MappedFile) void {
     mf.memory_map.file = file;
 }
 
-pub fn flush(mf: *MappedFile) (Io.Cancelable || error{MappedFileIo})!void {
-    mf.flushInner() catch |err| switch (err) {
+/// `stays_mapped` is whether the next update writes to the same mapping.
+pub fn flush(mf: *MappedFile, stays_mapped: bool) (Io.Cancelable || error{MappedFileIo})!void {
+    mf.flushInner(stays_mapped) catch |err| switch (err) {
         error.Canceled => |e| return e,
 
         error.WouldBlock, // file was not opened as non-blocking
@@ -2535,9 +2536,13 @@ pub fn flush(mf: *MappedFile) (Io.Cancelable || error{MappedFileIo})!void {
     };
 }
 
-fn flushInner(mf: *MappedFile) (Io.File.WritePositionalError || Io.File.SetTimestampsError)!void {
+fn flushInner(mf: *MappedFile, stays_mapped: bool) (Io.File.WritePositionalError || Io.File.SetTimestampsError)!void {
     try mf.memory_map.write(mf.io);
-    if (is_windows) try mf.memory_map.file.setTimestampsNow(mf.io);
+    // Windows does not update the time of the file for changes in memory. Other systems do it for the
+    // first change of a page, but not always for the next one. Without a new time, whoever uses the
+    // file does not notice that it changed.
+    if (is_windows or (stays_mapped and mf.memory_map.section != null))
+        try mf.memory_map.file.setTimestampsNow(mf.io);
 }
 
 fn verify(mf: *MappedFile) void {

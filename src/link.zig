@@ -843,6 +843,12 @@ pub const File = struct {
         };
     }
 
+    /// Whether a linker that maps its output file writes to the same mapping in the next update.
+    /// `makeExecutable` ends the mapping of the other files.
+    pub fn staysMapped(base: *File) bool {
+        return base.comp.config.incremental and !base.canMakeExecutable();
+    }
+
     pub fn makeExecutable(base: *File) !void {
         dev.check(.make_executable);
         const comp = base.comp;

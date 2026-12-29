@@ -1115,7 +1115,7 @@ pub fn flush(
         macho.targetStore(&entry_point_ptr.entryoff, @intCast(entry_file_off));
     }
 
-    macho.mf.flush() catch |err| switch (err) {
+    macho.mf.flush(macho.base.staysMapped()) catch |err| switch (err) {
         error.MappedFileIo => return diags.fail("failed to write output file: {t}", .{macho.mf.io_err.?}),
         else => |e| return e,
     };

@@ -10974,7 +10974,7 @@ fn flushInner(
         inline else => |ehdr| elf.targetStore(&ehdr.entry, @intCast(entry_addr)),
     }
 
-    try elf.mf.flush();
+    try elf.mf.flush(elf.base.staysMapped());
 
     if (elf.options.enable_link_snapshots)
         elf.dumpStderr() catch |err|

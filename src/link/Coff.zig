@@ -6299,7 +6299,7 @@ pub fn flush(
             return comp.link_diags.fail("flushing implib '{f}' failed: {t}", .{ implib_path, err });
     }
 
-    coff.mf.flush() catch |err| switch (err) {
+    coff.mf.flush(coff.base.staysMapped()) catch |err| switch (err) {
         error.Canceled => |e| return e,
         else => |e| return comp.link_diags.fail("flush write failed: {t}", .{e}),
     };
