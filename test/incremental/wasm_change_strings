@@ -1,0 +1,77 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip x86_64-linux-none-incremental-selfhosted-new-nopic
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+#skip aarch64-macos-incremental-selfhosted-old-pie
+
+#exe {
+first.c
+second.c
+-Mroot=main.zig
+#}
+
+#write first.c {
+const char *first(void) { return "out of memory"; }
+const char *other(void) { return "file not found"; }
+#}
+#write second.c {
+const char *second(void) { return "memory"; }
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn first() [*:0]const u8;
+extern fn other() [*:0]const u8;
+extern fn second() [*:0]const u8;
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    const is_merged = @intFromPtr(second()) -% @intFromPtr(first()) == "out of ".len;
+    try stdout.interface.print("{s}, {s}, {s}, {}\n", .{ first(), other(), second(), is_merged });
+}
+#}
+#update {
+the second string is the end of the first one#}
+#check stdout {
+out of memory, file not found, memory, true
+#}
+
+#write second.c {
+const char *second(void) { return "disk"; }
+#}
+#update {
+another string#}
+#check stdout {
+out of memory, file not found, disk, false
+#}
+
+#write first.c {
+const char *first(void) { return "out of disk"; }
+const char *other(void) { return "disk"; }
+#}
+#update {
+the other file changes#}
+#check stdout {
+out of disk, disk, disk, true
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn first() [*:0]const u8;
+extern fn second() [*:0]const u8;
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    const is_merged = @intFromPtr(second()) -% @intFromPtr(first()) == "out of ".len;
+    try stdout.interface.print("{s}; {s}; {}\n", .{ first(), second(), is_merged });
+}
+#}
+#update {
+only the Zig code changes#}
+#check stdout {
+out of disk; disk; true
+#}

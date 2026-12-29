@@ -55,6 +55,13 @@ pub fn build(b: *std.Build) void {
         expectProgramOutput(b, run_step, whole_archive, program, "constructors 4\n");
     }
 
+    // A string can be the end of one in another file. LLD does not do that in Debug.
+    const strings = link(b, optimize, .own, "equal strings");
+    strings.addArgs(&.{ "-cflags", "-DMAIN", "--" });
+    strings.addFileArg(b.path("strings.c"));
+    strings.addFileArg(compile(b, optimize, "strings.c"));
+    expectOutput(b, run_step, strings, "1 1 out\n");
+
     const groups = [_]std.Build.LazyPath{
         compileGroup(b, "first", 1, &.{}),
         compileGroup(b, "second", 2, &.{}),
