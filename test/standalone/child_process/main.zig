@@ -65,10 +65,55 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
     if (parent_test_error) return error.ParentTestError;
 
+    try testOtherThread(io, child_path);
+
     // Check that FileNotFound is consistent across platforms when trying to spawn an executable that doesn't exist
     const missing_child_path = try std.mem.concat(gpa, u8, &.{ child_path, "_intentionally_missing" });
     defer gpa.free(missing_child_path);
     try std.testing.expectError(error.FileNotFound, std.process.run(gpa, io, .{ .argv = &.{missing_child_path} }));
+}
+
+/// One thread starts to read the output of the child, and another one waits for it.
+fn testOtherThread(io: Io, child_path: []const u8) !void {
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ child_path, "hello arg" },
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .inherit,
+    });
+    var hello_buffer: [17]u8 = undefined;
+    var stdout_reader = child.stdout.?.readerStreaming(io, &.{});
+    try stdout_reader.interface.readSliceAll(&hello_buffer);
+
+    // The next read is done when the child ends. It first waits for its input.
+    var buffer: [1]u8 = undefined;
+    const data: [1][]u8 = .{&buffer};
+    var storage: [1]Io.Operation.Storage = undefined;
+    var batch: Io.Batch = .init(&storage);
+    defer batch.cancel(io);
+    batch.addAt(0, .{ .file_read_streaming = .{ .file = child.stdout.?, .data = &data } });
+
+    var started: Io.Event = .unset;
+    var done: Io.Event = .unset;
+    var result: Io.Batch.AwaitConcurrentError!void = {};
+    const thread = try std.Thread.spawn(.{}, struct {
+        fn run(b: *Io.Batch, i: Io, s: *Io.Event, d: *Io.Event, r: *Io.Batch.AwaitConcurrentError!void) void {
+            r.* = b.awaitConcurrent(i, .{ .duration = .{ .raw = .fromMilliseconds(10), .clock = .awake } });
+            s.set(i);
+            d.waitUncancelable(i); // Windows cancels the reads of a thread that ends.
+        }
+    }.run, .{ &batch, io, &started, &done, &result });
+    defer thread.join();
+    defer done.set(io);
+    started.waitUncancelable(io);
+    try std.testing.expectError(error.Timeout, result);
+
+    try child.stdin.?.writeStreamingAll(io, "hello from stdin");
+    child.stdin.?.close(io);
+    child.stdin = null;
+    try batch.awaitConcurrent(io, .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } });
+    try std.testing.expectError(error.EndOfStream, batch.next().?.result.file_read_streaming);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 42 }, try child.wait(io));
 }
 
 var parent_test_error = false;

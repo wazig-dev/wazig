@@ -563,10 +563,13 @@ pub fn operateTimeout(io: Io, operation: Operation, timeout: Timeout) OperateTim
     if (timeout == .none) return io.vtable.operate(io.userdata, operation);
     var storage: [1]Operation.Storage = undefined;
     var batch: Batch = .init(&storage);
-    defer batch.cancel(io); // After a timeout, the operation is still pending.
+    defer batch.cancel(io);
     batch.addAt(0, operation);
-    try batch.awaitConcurrent(io, timeout);
-    const completion = batch.next().?;
+    batch.awaitConcurrent(io, timeout) catch |err| switch (err) {
+        error.Timeout => batch.cancel(io), // The operation may still finish until this returns.
+        else => |e| return e,
+    };
+    const completion = batch.next() orelse return error.Timeout;
     assert(completion.index == 0);
     return completion.result;
 }

@@ -2706,9 +2706,12 @@ fn batchAwaitAsync(userdata: ?*anyopaque, b: *Io.Batch) Io.Cancelable!void {
             error.ConcurrencyUnavailable => unreachable, // passed concurrency=false
             else => |e| return e,
         };
-        const alertable_syscall = try AlertableSyscall.start();
-        while (batchNeedsWaitWindows(b)) _ = windows.ntdll.NtWaitForSingleObject(b.userdata.?, .TRUE, null);
-        alertable_syscall.finish();
+        try Thread.checkCancel();
+        while (batchNeedsWaitWindows(b)) {
+            const alertable_syscall = try AlertableSyscall.start();
+            _ = windows.ntdll.NtWaitForSingleObject(b.userdata.?, .TRUE, null);
+            alertable_syscall.finish();
+        }
         return;
     }
     if (have_poll) {
@@ -2859,6 +2862,7 @@ fn batchAwaitConcurrent(userdata: ?*anyopaque, b: *Io.Batch, timeout: Io.Timeout
     const t: *Threaded = @ptrCast(@alignCast(userdata));
     if (is_windows) {
         const deadline: ?Io.Clock.Timestamp = timeout.toTimestamp(io(t));
+        try Thread.checkCancel();
         try batchDrainSubmittedWindows(t, b, true);
         while (batchNeedsWaitWindows(b)) {
             const interval: ?windows.LARGE_INTEGER = if (deadline) |d|
@@ -3105,7 +3109,7 @@ fn batchCancel(userdata: ?*anyopaque, b: *Io.Batch) void {
             index = pending.node.next;
         }
         while (true) {
-            batchCollectWindows(b);
+            batchCollectWindows(b, .cancel);
             if (b.pending.head == .none) break;
             _ = windows.ntdll.NtWaitForSingleObject(event, .FALSE, null);
         }
@@ -3145,20 +3149,27 @@ fn batchCompleteBlockingWindows(
 
 /// Returns whether nothing is completed yet, but something is pending.
 fn batchNeedsWaitWindows(b: *Io.Batch) bool {
-    batchCollectWindows(b);
+    batchCollectWindows(b, .wait);
     return b.pending.head != .none and b.completed.head == .none;
 }
 
 /// Finishes the pending operations that are done.
-fn batchCollectWindows(b: *Io.Batch) void {
+fn batchCollectWindows(b: *Io.Batch, purpose: enum { wait, cancel }) void {
     var index = b.pending.head;
     while (index != .none) {
         const pending = &b.storage[index.toIndex()].pending;
         index = pending.node.next;
         const operation_userdata: *WindowsBatchOperationUserdata = .fromErased(&pending.userdata);
         // The kernel writes the status last.
-        const status = @atomicLoad(windows.NTSTATUS, &operation_userdata.iosb.u.Status, .acquire);
-        if (status != .PENDING) batchFinishWindows(b, operation_userdata);
+        switch (@atomicLoad(windows.NTSTATUS, &operation_userdata.iosb.u.Status, .acquire)) {
+            .PENDING => continue,
+            // Windows cancels the operations of a thread that ends. That is an error for the others.
+            .CANCELLED => if (purpose == .wait) {
+                operation_userdata.iosb.u.Status = .THREAD_IS_TERMINATING;
+            },
+            else => {},
+        }
+        batchFinishWindows(b, operation_userdata);
     }
 }
 

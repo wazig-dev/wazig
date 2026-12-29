@@ -679,16 +679,21 @@ const Os = switch (builtin.os.tag) {
             while (true) {
                 for (w.os.handle_table.keys()) |dir| {
                     switch (dir.status()) {
-                        .PENDING => continue,
+                        .PENDING, .CANCELLED => {},
                         .SUCCESS => return if (try markDirtySteps(w, dir)) .dirty else .clean,
-                        .CANCELLED => {},
                         else => |status| return windows.unexpectedStatus(status),
                     }
-                    try dir.startListening(w);
                 }
+                // Windows cancels the requests of a thread that ends.
+                var restarted = false;
+                for (w.os.handle_table.keys()) |dir| if (dir.status() == .CANCELLED) {
+                    try dir.startListening(w);
+                    restarted = true;
+                };
+                if (restarted) continue;
                 try io.checkCancel();
                 if (timed_out) return .timeout;
-                const wait_rc = windows.ntdll.NtWaitForSingleObject(w.os.event, .TRUE, if (interval) |*i| i else null);
+                const wait_rc = windows.ntdll.NtWaitForSingleObject(w.os.event, .FALSE, if (interval) |*i| i else null);
                 timed_out = wait_rc == .TIMEOUT;
             }
         }

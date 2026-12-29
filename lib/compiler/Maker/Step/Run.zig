@@ -1835,6 +1835,7 @@ fn evalGeneric(
             var multi_reader_buffer: Io.File.MultiReader.Buffer(2) = undefined;
             var multi_reader: Io.File.MultiReader = undefined;
             multi_reader.init(arena, io, multi_reader_buffer.toStreams(), &.{ stdout, stderr });
+            defer multi_reader.batch.cancel(io); // The output stays valid, unlike with `deinit`.
 
             const stdout_reader = multi_reader.reader(0);
             const stderr_reader = multi_reader.reader(1);
