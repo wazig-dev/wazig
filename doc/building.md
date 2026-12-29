@@ -140,7 +140,7 @@ The 202 headers in `generic-wasi` and `generic-wasip2` are unmodified copies. Do
 1. Replace `generic-wasi` with `include/wasm32-wasip2` of the new `wasi-sysroot`, move `netdb.h` from there to `generic-wasip2`, and leave out the files above.
 2. Check that Preview 1, 2, and 3 still have the same headers. In WASI SDK 34, only `netdb.h` and files that are left out differ.
 3. Run `wazig build run -fwasmtime` in `test/standalone/wasi_libc`. It compiles every header, except for those in `bits` and those that start with `__`, which are only for other headers. It also fails for functions that the headers declare but wazig does not define, except for the known ones in `headers.zig`.
-4. Update this section.
+4. Update the version in `wazig-wasi/wasi/version.h` and `lib/compiler/wasi-sdk.zig`, and this section.
 
 To check the copy, compare it with the SDK. This must only list files that are left out, and `netdb.h`:
 

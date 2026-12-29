@@ -24,6 +24,12 @@
 #error "wrong WASI version"
 #endif
 
+// CPython does not compile without these.
+#if __wasi_sdk_major__ != 34
+#error "wrong WASI SDK version"
+#endif
+_Static_assert(__builtin_strcmp(__wasi_sdk_version__, "34.0") == 0, "__wasi_sdk_version__");
+
 // Programs use these if they are defined, but wazig does not support them.
 #if defined(SO_BROADCAST) || defined(SO_LINGER) || defined(SO_REUSEPORT) || defined(F_DUPFD) || defined(F_DUPFD_CLOEXEC) || defined(_POSIX_SEMAPHORES)
 #error "unsupported feature"

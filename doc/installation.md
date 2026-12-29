@@ -69,7 +69,7 @@ export WASI_SDK_PATH=/path/to/wazig-wasi-sdk/
 
 Keep the trailing slash on `WASI_SDK_PATH`: .NET joins paths such as `bin/clang` directly to it.
 
-The default `VERSION` is 34.0, whose C++ ABI wazig matches. Use `--sdk-version <version>` when a consumer pins another exact version; the command warns that the C++ ABI may not match but writes the requested version. Use `--target wasm32-wasip2` to build only one target when the other Preview versions are not needed, and repeat the option for more. Writing to an existing layout removes the libraries of targets that are not selected.
+The default `VERSION` is 34.0, whose C++ ABI wazig matches. Use `--sdk-version <version>` when a consumer pins another exact version; the command warns that the C++ ABI may not match but writes the requested version. `__wasi_sdk_version__` in `<wasi/version.h>` stays 34.0, because it describes wazig's headers. Use `--target wasm32-wasip2` to build only one target when the other Preview versions are not needed, and repeat the option for more. Writing to an existing layout removes the libraries of targets that are not selected.
 
 Run the command again after updating wazig. The launchers use the absolute path of the wazig executable that created them, and `ghr` installs each wazig version in a different directory.
 

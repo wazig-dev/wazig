@@ -10,4 +10,8 @@
 #error "Unknown WASI version"
 #endif
 
+// The version of WASI SDK that wazig's headers and C++ ABI match, as in `lib/compiler/wasi-sdk.zig`.
+#define __wasi_sdk_major__ 34
+#define __wasi_sdk_version__ "34.0"
+
 #endif

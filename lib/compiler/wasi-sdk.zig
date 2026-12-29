@@ -8,6 +8,7 @@ const fs = std.fs;
 const mem = std.mem;
 const process = std.process;
 
+/// `lib/libc/include/wazig-wasi/wasi/version.h` defines it for C, too.
 const compatible_sdk_version = "34.0";
 const lock_name = ".wazig-layout.lock";
 const marker_name = ".wazig-layout.incomplete";
