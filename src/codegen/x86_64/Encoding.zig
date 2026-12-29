@@ -160,12 +160,13 @@ pub fn modRmExt(encoding: Encoding) u3 {
 
 pub fn format(encoding: Encoding, writer: *std.Io.Writer) std.Io.Writer.Error!void {
     var opc = encoding.opcode();
-    if (encoding.data.mode.isVex()) {
-        try writer.writeAll("VEX.");
+    if (encoding.data.mode.isVex() or encoding.data.mode.isEvex()) {
+        try writer.writeAll(if (encoding.data.mode.isEvex()) "EVEX." else "VEX.");
 
         try writer.writeAll(switch (encoding.data.mode) {
             .vex_128_w0, .vex_128_w1, .vex_128_wig => "128",
             .vex_256_w0, .vex_256_w1, .vex_256_wig => "256",
+            .evex_512_w0 => "512",
             .vex_lig_w0, .vex_lig_w1, .vex_lig_wig => "LIG",
             .vex_lz_w0, .vex_lz_w1, .vex_lz_wig => "LZ",
             else => unreachable,
@@ -184,7 +185,7 @@ pub fn format(encoding: Encoding, writer: *std.Io.Writer) std.Io.Writer.Error!vo
 
         try writer.writeAll(".W");
         try writer.writeAll(switch (encoding.data.mode) {
-            .vex_128_w0, .vex_256_w0, .vex_lig_w0, .vex_lz_w0 => "0",
+            .vex_128_w0, .vex_256_w0, .vex_lig_w0, .vex_lz_w0, .evex_512_w0 => "0",
             .vex_128_w1, .vex_256_w1, .vex_lig_w1, .vex_lz_w1 => "1",
             .vex_128_wig, .vex_256_wig, .vex_lig_wig, .vex_lz_wig => "IG",
             else => unreachable,
@@ -568,13 +569,14 @@ pub const Op = enum {
     r8, r16, r32, r64,
     rm8, rm16, rm32, rm64,
     r32_m8, r32_m16, r64_m16,
-    m8, m16, m32, m64, m80, m128, m256,
+    m8, m16, m32, m64, m80, m128, m256, m512,
     rel8, rel16, rel32,
     m, moffs, mrip8,
     sreg,
     st0, st, mm, mm_m64,
     xmm0, xmm, xmm_m8, xmm_m16, xmm_m32, xmm_m64, xmm_m128,
     ymm, ymm_m256,
+    zmm, zmm_m512,
     cr, dr,
     // zig fmt: on
 
@@ -610,6 +612,7 @@ pub const Op = enum {
                     else => switch (reg.size().bitSize(target)) {
                         128 => .xmm,
                         256 => .ymm,
+                        512 => .zmm,
                         else => unreachable,
                     },
                 },
@@ -634,6 +637,7 @@ pub const Op = enum {
                     80 => .m80,
                     128 => .m128,
                     256 => .m256,
+                    512 => .m512,
                     else => unreachable,
                 },
                 .rip => switch (mem.bitSize(target)) {
@@ -644,6 +648,7 @@ pub const Op = enum {
                     80 => .m80,
                     128 => .m128,
                     256 => .m256,
+                    512 => .m512,
                     else => unreachable,
                 },
             },
@@ -698,7 +703,8 @@ pub const Op = enum {
             .st0, .st, .mm, .mm_m64 => unreachable,
             .xmm0, .xmm, .xmm_m8, .xmm_m16, .xmm_m32, .xmm_m64, .xmm_m128 => unreachable,
             .ymm, .ymm_m256 => unreachable,
-            .m8, .m16, .m32, .m64, .m80, .m128, .m256 => unreachable,
+            .zmm, .zmm_m512 => unreachable,
+            .m8, .m16, .m32, .m64, .m80, .m128, .m256, .m512 => unreachable,
             .cr, .dr => unreachable,
             .unity => 1,
             .imm8, .imm8s, .rel8 => 8,
@@ -713,7 +719,7 @@ pub const Op = enum {
             .none, .m, .moffs, .mrip8, .sreg => unreachable,
             .unity, .imm8, .imm8s, .imm16, .imm16s, .imm32, .imm32s, .imm64 => unreachable,
             .rel8, .rel16, .rel32 => unreachable,
-            .m8, .m16, .m32, .m64, .m80, .m128, .m256 => unreachable,
+            .m8, .m16, .m32, .m64, .m80, .m128, .m256, .m512 => unreachable,
             .al, .cl, .r8, .rm8 => 8,
             .ax, .dx, .ip, .r16, .rm16 => 16,
             .eax, .eip, .r32, .rm32, .r32_m8, .r32_m16 => 32,
@@ -721,6 +727,7 @@ pub const Op = enum {
             .st0, .st => 80,
             .xmm0, .xmm, .xmm_m8, .xmm_m16, .xmm_m32, .xmm_m64, .xmm_m128 => 128,
             .ymm, .ymm_m256 => 256,
+            .zmm, .zmm_m512 => 512,
         };
     }
 
@@ -730,7 +737,7 @@ pub const Op = enum {
             .unity, .imm8, .imm8s, .imm16, .imm16s, .imm32, .imm32s, .imm64 => unreachable,
             .rel8, .rel16, .rel32 => unreachable,
             .al, .cl, .r8, .ax, .dx, .ip, .r16, .eax, .eip, .r32, .rax, .rip, .r64 => unreachable,
-            .st0, .st, .mm, .xmm0, .xmm, .ymm => unreachable,
+            .st0, .st, .mm, .xmm0, .xmm, .ymm, .zmm => unreachable,
             .cr, .dr => unreachable,
             .mrip8, .m8, .rm8, .r32_m8, .xmm_m8 => 8,
             .m16, .rm16, .r32_m16, .r64_m16, .xmm_m16 => 16,
@@ -739,6 +746,7 @@ pub const Op = enum {
             .m80 => 80,
             .m128, .xmm_m128 => 128,
             .m256, .ymm_m256 => 256,
+            .m512, .zmm_m512 => 512,
         };
     }
 
@@ -767,6 +775,7 @@ pub const Op = enum {
             .st0, .st, .mm, .mm_m64,
             .xmm0, .xmm, .xmm_m8, .xmm_m16, .xmm_m32, .xmm_m64, .xmm_m128,
             .ymm, .ymm_m256,
+            .zmm, .zmm_m512,
             .cr, .dr,
             => true,
             else => false,
@@ -792,11 +801,12 @@ pub const Op = enum {
         return switch (op) {
             .rm8, .rm16, .rm32, .rm64,
             .r32_m8, .r32_m16, .r64_m16,
-            .m8, .m16, .m32, .m64, .m80, .m128, .m256,
+            .m8, .m16, .m32, .m64, .m80, .m128, .m256, .m512,
             .m, .moffs, .mrip8,
             .mm_m64,
             .xmm_m8, .xmm_m16, .xmm_m32, .xmm_m64, .xmm_m128,
             .ymm_m256,
+            .zmm_m512,
             => true,
             else => false,
         };
@@ -822,6 +832,7 @@ pub const Op = enum {
             .mm, .mm_m64 => .mmx,
             .xmm0, .xmm, .xmm_m8, .xmm_m16, .xmm_m32, .xmm_m64, .xmm_m128 => .sse,
             .ymm, .ymm_m256 => .sse,
+            .zmm, .zmm_m512 => .sse,
             .rip, .eip, .ip => .ip,
             .cr => .cr,
             .dr => .dr,
@@ -878,6 +889,7 @@ pub const Mode = enum {
     vex_256_w0, vex_256_w1, vex_256_wig,
     vex_lig_w0, vex_lig_w1, vex_lig_wig,
     vex_lz_w0,  vex_lz_w1,  vex_lz_wig,
+    evex_512_w0,
     // zig fmt: on
 
     pub fn isShort(mode: Mode) bool {
@@ -919,6 +931,10 @@ pub const Mode = enum {
         };
     }
 
+    pub fn isEvex(mode: Mode) bool {
+        return mode == .evex_512_w0;
+    }
+
     pub fn isVecLong(mode: Mode) bool {
         return switch (mode) {
             // zig fmt: off
@@ -943,6 +959,7 @@ pub const Feature = enum {
     @"aes avx",
     avx,
     avx2,
+    avx512f,
     bmi,
     bmi2,
     cldemote,

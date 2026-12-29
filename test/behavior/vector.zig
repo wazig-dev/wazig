@@ -2712,8 +2712,8 @@ test "vectors in optionals, error unions and tuples after a function with the C 
                 noinline fn get(p: *const V) callconv(.c) V {
                     return p.*;
                 }
-                noinline fn twice(p: *const V) callconv(.c) V {
-                    return p.* + p.*;
+                noinline fn other(p: *const V) callconv(.c) V {
+                    return if (T == bool) ~p.* else p.* + p.*;
                 }
                 noinline fn optional(x: V, out: *?V) callconv(.c) void {
                     out.* = x;
@@ -2726,7 +2726,11 @@ test "vectors in optionals, error unions and tuples after a function with the C 
                 }
             };
             var array: [len]T = undefined;
-            for (&array, 3..) |*elem, i| elem.* = if (@typeInfo(T) == .float) @floatFromInt(i) else @intCast(i);
+            for (&array, 3..) |*elem, i| elem.* = switch (@typeInfo(T)) {
+                .bool => i % 3 == 0,
+                .float => @floatFromInt(i),
+                else => @intCast(i),
+            };
             const vector: V = array;
 
             var o: ?V = null;
@@ -2748,8 +2752,8 @@ test "vectors in optionals, error unions and tuples after a function with the C 
             try expectEqual(array, @as([len]T, t[1]));
             t = .{ 2, static.get(&vector) };
             try expectEqual(array, @as([len]T, t[1]));
-            t = .{ 3, static.twice(&vector) };
-            try expectEqual(@as([len]T, vector + vector), @as([len]T, t[1]));
+            t = .{ 3, static.other(&vector) };
+            try expectEqual(@as([len]T, if (T == bool) ~vector else vector + vector), @as([len]T, t[1]));
         }
     };
     try S.check(4, u8);
@@ -2761,6 +2765,10 @@ test "vectors in optionals, error unions and tuples after a function with the C 
     try S.check(3, f64);
     try S.check(8, f32);
     try S.check(8, f64);
+    if (builtin.zig_backend == .stage2_aarch64) return; // https://github.com/wazig-dev/wazig/issues/290
+    try S.check(3, bool);
+    try S.check(8, bool);
+    try S.check(32, bool);
 }
 
 test "vectors in different registers as arguments of a function with the C calling convention" {

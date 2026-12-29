@@ -304,6 +304,9 @@ jobs:
             "$zig" test "${flags[@]}" -target x86_64-linux-musl -mcpu=x86_64_v3
             "$zig" test "${flags[@]}" -target aarch64-linux-musl --test-cmd qemu-aarch64-static --test-cmd-bin
           done
+          # Not every runner has AVX-512.
+          "$zig" test --zig-lib-dir lib -fno-llvm -OReleaseFast -lc test/c_abi/main.zig test/c_abi/cfuncs.c \
+            -target x86_64-linux-musl -mcpu=x86_64_v4 --test-no-exec
 
   behavior:
     name: "Test LLVM Compiler: behavior"

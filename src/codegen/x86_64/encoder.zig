@@ -367,6 +367,10 @@ pub const Instruction = struct {
             try inst.encodeVexPrefix(encoder);
             const opc = inst.encoding.opcode();
             try encoder.opcode_1byte(opc[opc.len - 1]);
+        } else if (data.mode.isEvex()) {
+            try inst.encodeEvexPrefix(encoder);
+            const opc = inst.encoding.opcode();
+            try encoder.opcode_1byte(opc[opc.len - 1]);
         } else {
             try inst.encodeLegacyPrefixes(encoder);
             try inst.encodeMandatoryPrefix(encoder);
@@ -535,6 +539,27 @@ pub const Instruction = struct {
         try encoder.rex(rex);
     }
 
+    /// Only for the instructions that exist in `encodings.zon`: 512 bits, W0, no mandatory prefix.
+    fn encodeEvexPrefix(inst: Instruction, encoder: anytype) !void {
+        const opc = inst.encoding.opcode();
+        assert(inst.encoding.data.mode == .evex_512_w0 and opc.len == 2 and opc[0] == 0x0f);
+        const r_op, const b_x_op = switch (inst.encoding.data.op_en) {
+            .rm => .{ inst.ops[0], inst.ops[1] },
+            .mr => .{ inst.ops[1], inst.ops[0] },
+            else => unreachable,
+        };
+        const r = r_op.baseExtEnc();
+        const b = b_x_op.baseExtEnc();
+        // For a register, this is the highest bit of its number.
+        const x = if (b_x_op == .reg) b >> 1 else b_x_op.indexExtEnc();
+        try encoder.evex(.{
+            .r = r & 0b01 != 0,
+            .r2 = r & 0b10 != 0,
+            .x = x & 0b01 != 0,
+            .b = b & 0b01 != 0,
+        });
+    }
+
     fn encodeVexPrefix(inst: Instruction, encoder: anytype) !void {
         const op_en = inst.encoding.data.op_en;
         const opc = inst.encoding.opcode();
@@ -605,6 +630,12 @@ pub const Instruction = struct {
         try encoder.opcode_1byte(prefix);
     }
 
+    /// The byte for a displacement, if it fits into one. With EVEX, it counts whole operands.
+    fn shortDisp(encoding: Encoding, disp: i32) ?i8 {
+        if (!encoding.data.mode.isEvex()) return math.cast(i8, disp);
+        return math.cast(i8, math.divExact(i32, disp, 64) catch return null);
+    }
+
     fn encodeMemory(encoding: Encoding, mem: Memory, operand: Operand, encoder: anytype) !void {
         const operand_enc: u3 = switch (operand) {
             .reg => |reg| @truncate(reg.enc()),
@@ -649,7 +680,7 @@ pub const Instruction = struct {
                                 } else {
                                     try encoder.sib_base(dst);
                                 }
-                            } else if (math.cast(i8, sib.disp)) |_| {
+                            } else if (shortDisp(encoding, sib.disp)) |disp| {
                                 try encoder.modRm_SIBDisp8(src);
                                 if (mem.scaleIndex()) |si| {
                                     const scale = math.log2_int(u4, si.scale);
@@ -657,7 +688,7 @@ pub const Instruction = struct {
                                 } else {
                                     try encoder.sib_baseDisp8(dst);
                                 }
-                                try encoder.disp8(@as(i8, @truncate(sib.disp)));
+                                try encoder.disp8(disp);
                             } else {
                                 try encoder.modRm_SIBDisp32(src);
                                 if (mem.scaleIndex()) |si| {
@@ -671,9 +702,9 @@ pub const Instruction = struct {
                         } else {
                             if (sib.disp == 0 and dst != 5) {
                                 try encoder.modRm_indirectDisp0(src, dst);
-                            } else if (math.cast(i8, sib.disp)) |_| {
+                            } else if (shortDisp(encoding, sib.disp)) |disp| {
                                 try encoder.modRm_indirectDisp8(src, dst);
-                                try encoder.disp8(@as(i8, @truncate(sib.disp)));
+                                try encoder.disp8(disp);
                             } else {
                                 try encoder.modRm_indirectDisp32(src, dst);
                                 try encoder.disp32(sib.disp);
@@ -865,6 +896,22 @@ fn Encoder(comptime opts: Options) type {
                         @as(u8, @backingInt(fields.p)) << 0,
                 );
             }
+        }
+
+        /// Encodes the EVEX prefix of a 512-bit instruction of the 0F map
+        ///
+        /// See struct `Evex` for a description of each field.
+        pub fn evex(self: Self, fields: Evex) !void {
+            try self.w.writeAll(&.{
+                0b0110_0010,
+                @as(u8, ~@intFromBool(fields.r)) << 7 |
+                    @as(u8, ~@intFromBool(fields.x)) << 6 |
+                    @as(u8, ~@intFromBool(fields.b)) << 5 |
+                    @as(u8, ~@intFromBool(fields.r2)) << 4 |
+                    0b0001, // 0F map
+                0b0_1111_1_00, // W0, no register in vvvv, no mandatory prefix
+                0b0_10_0_1_000, // 512 bits, no broadcast, no mask
+            });
         }
 
         // ------
@@ -1163,6 +1210,15 @@ pub const Vex = struct {
     pub fn is3Byte(vex: Vex) bool {
         return vex.w or vex.x or vex.b or vex.m != .@"0f";
     }
+};
+
+/// The bits of register numbers that do not fit into ModRM and SIB.
+pub const Evex = struct {
+    r: bool = false,
+    /// R', the fifth bit of the register
+    r2: bool = false,
+    x: bool = false,
+    b: bool = false,
 };
 
 // Tests

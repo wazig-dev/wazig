@@ -2075,6 +2075,8 @@
     .{ .vmovups, .mr, .{ .xmm_m128, .xmm      }, .{ 0x0f, 0x11 }, 0, .vex_128_wig, .avx },
     .{ .vmovups, .rm, .{ .ymm,      .ymm_m256 }, .{ 0x0f, 0x10 }, 0, .vex_256_wig, .avx },
     .{ .vmovups, .mr, .{ .ymm_m256, .ymm      }, .{ 0x0f, 0x11 }, 0, .vex_256_wig, .avx },
+    .{ .vmovups, .rm, .{ .zmm,      .zmm_m512 }, .{ 0x0f, 0x10 }, 0, .evex_512_w0, .avx512f },
+    .{ .vmovups, .mr, .{ .zmm_m512, .zmm      }, .{ 0x0f, 0x11 }, 0, .evex_512_w0, .avx512f },
 
     .{ .vmulpd, .rvm, .{ .xmm, .xmm, .xmm_m128 }, .{ 0x66, 0x0f, 0x59 }, 0, .vex_128_wig, .avx },
     .{ .vmulpd, .rvm, .{ .ymm, .ymm, .ymm_m256 }, .{ 0x66, 0x0f, 0x59 }, 0, .vex_256_wig, .avx },

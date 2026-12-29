@@ -17191,3 +17191,29 @@ COPY_VECTORS(4, f16, __fp16, 8)
 COPY_VECTORS(8, f16, __fp16, 16)
 COPY_VECTORS(16, f16, __fp16, 32)
 #endif
+
+// These return their last argument.
+#define LAST(name, type) \
+    type c_last_##name(type a, type b, type c) { \
+        (void)a; \
+        (void)b; \
+        return c; \
+    } \
+    type c_call_last_##name(type (*last)(type, type, type), type a, type b, type c) { \
+        return last(a, b, c); \
+    }
+typedef struct {
+    _Alignas(16) uint32_t a;
+} Aligned_u32;
+typedef struct {
+    _Alignas(16) uint8_t a[3];
+} Aligned_3_u8;
+LAST(aligned_u32, Aligned_u32)
+LAST(aligned_3_u8, Aligned_3_u8)
+#if (defined __x86_64__ || defined __i386__) && !defined _MSC_VER
+LAST(f80_struct, f80_struct)
+#endif
+#if defined __x86_64__ && !defined _WIN32 && !defined ZIG_NO_F128
+typedef __float128 Vector_2_f128 __attribute__((ext_vector_type(2)));
+LAST(vector_2_f128, Vector_2_f128)
+#endif

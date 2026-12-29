@@ -257,6 +257,21 @@ pub fn classifySystemV(ty: Type, zcu: *Zcu, target: *const std.Target, ctx: Cont
             if (unaligned_size <= 8 * 1) return .{ .sse, .none, .none, .none, .none, .none, .none, .none };
             if (unaligned_size <= 8 * 2) return .{ .sse, .sseup, .none, .none, .none, .none, .none, .none };
             if (elem_ty.isAbiInt(zcu) and elem_ty.abiSize(zcu) > 8) return Class.stack;
+            if (elem_ty.isRuntimeFloat() and elem_ty.floatBits(target) == 128) switch (ctx) {
+                // Each element is in a register of its own.
+                .arg => {
+                    const max_size: u64 = if (target.cpu.has(.x86, .avx512f)) 64 else if (target.cpu.has(.x86, .avx)) 32 else 16;
+                    if (unaligned_size > max_size) return Class.stack;
+                    var result: [8]Class = @splat(.none);
+                    for (0..len) |elem_i| result[2 * elem_i ..][0..2].* = .{ .sse, .sseup };
+                    return result;
+                },
+                .ret => return if (len == 2)
+                    .{ .sse_per_xword, .none, .none, .none, .none, .none, .none, .none }
+                else
+                    Class.stack,
+                .other => {},
+            };
             if (!target.cpu.has(.x86, .avx)) {
                 if (ctx == .ret) switch (unaligned_size) {
                     else => {},
