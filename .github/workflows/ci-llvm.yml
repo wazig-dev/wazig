@@ -4,6 +4,12 @@ name: LLVM Compiler CI
 # Clang, and LLD, and runs the same tests on it as a release. It also runs the behavior tests with
 # the self-hosted x86_64 backend, which is the default for Debug builds on Linux, and with the
 # self-hosted WebAssembly backend, which `wazigb` and `wazigi` always use for WebAssembly.
+#
+# One job builds the compiler, and the others test it at the same time. The organization can run 20
+# jobs at once, for all pull requests together, so add tests to one of these jobs, not a new job.
+#
+# To add a folder of `test/standalone`, list it in `test/standalone/build.zig.zon`, in `paths`, and
+# in the shorter group of the job `standalone`.
 
 on:
   push:
@@ -40,6 +46,7 @@ on:
       - test/standalone/wasm_shared/**
       - test/standalone/wasm_table_base/**
       - test/standalone/windows_link_inputs/**
+      - test/standalone/windows_resources/**
   pull_request:
     paths: *paths
 
@@ -57,22 +64,21 @@ env:
   VERSION: 0.0.0-ci.${{ github.run_number }}
 
 jobs:
-  llvm-compiler:
-    name: Build & Test LLVM Compiler
+  build:
+    name: Build LLVM Compiler
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Fetch pinned Zig, LLVM, and Wasmtime
+      - name: Fetch pinned Zig and LLVM
         run: |
-          python3 scripts/fetch_release_input.py --out-dir "$RUNNER_TEMP" \
-            "zig-x86_64-linux-${ZIG_VERSION}.tar.xz" "wasmtime-v${WASMTIME_VERSION}-x86_64-linux.tar.xz"
+          python3 scripts/fetch_release_input.py --out-dir "$RUNNER_TEMP" "zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
           python3 scripts/fetch_release_input.py --out-dir "$RUNNER_TEMP" --exclude-bin \
             "llvm-zig-${LLVM_VERSION}-x86_64-linux.tar.xz"
-          echo "$RUNNER_TEMP/wasmtime-v${WASMTIME_VERSION}-x86_64-linux" >> "$GITHUB_PATH"
 
       - name: Build the compiler
         run: |
@@ -87,53 +93,107 @@ jobs:
             -Dno-langref \
             -Dversion-string="$VERSION"
 
-      - name: Test it
+      # An artifact does not keep the permission to execute, but a tar file in it does.
+      - name: Pack the compiler and its lib directory
+        run: tar -C "$RUNNER_TEMP" --zstd -cf "$RUNNER_TEMP/stage3.tar.zst" stage3
+
+      - name: Upload the compiler for the other jobs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: llvm-compiler
+          path: ${{ runner.temp }}/stage3.tar.zst
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+
+  smoke:
+    name: "Test LLVM Compiler: release"
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - *checkout
+
+      - &download
+        name: Download the compiler
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: llvm-compiler
+          path: ${{ runner.temp }}
+
+      - &setup
+        name: Unpack the compiler, and fetch pinned Wasmtime
+        id: setup
+        run: |
+          tar -C "$RUNNER_TEMP" -xf "$RUNNER_TEMP/stage3.tar.zst"
+          python3 scripts/fetch_release_input.py --out-dir "$RUNNER_TEMP" "wasmtime-v${WASMTIME_VERSION}-x86_64-linux.tar.xz"
+          echo "$RUNNER_TEMP/wasmtime-v${WASMTIME_VERSION}-x86_64-linux" >> "$GITHUB_PATH"
+
+      - name: Test it like a release
         run: python3 scripts/smoke_release.py "$RUNNER_TEMP/stage3" --flavor wazig --version "$VERSION"
 
+  standalone:
+    name: "Test LLVM Compiler: standalone, ${{ matrix.group }}"
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Compiling libc++ takes long, so the programs that need it are in the same group.
+          - group: C++
+            folders: >-
+              wasi_cxx_no_exceptions wasm_cc_linker wasm_cxx_exceptions wasm_cxx_thread_local
+              wasm_cxx_weak wasm_link_order
+          - group: C and Zig
+            folders: >-
+              wasi_libc wasi_sockets wasm_c_compat wasm_custom_sections wasm_ld_options
+              wasm_linker_tags wasm_llvm_code wasm_lto wasm_memory_limits wasm_object_got
+              wasm_optimizer_large_locals wasm_shared wasm_table_base
+    steps:
+      - *checkout
+
+      - *download
+
+      - *setup
+
       - name: Run the standalone WASI tests
+        env:
+          FOLDERS: ${{ matrix.folders }}
         run: |
           zig="$RUNNER_TEMP/stage3/bin/zig"
-          for name in \
-            wasi_sockets \
-            wasi_libc wasm_c_compat wasm_cc_linker wasm_custom_sections wasm_cxx_exceptions \
-            wasm_cxx_thread_local wasm_cxx_weak wasm_ld_options wasm_link_order wasm_linker_tags \
-            wasm_llvm_code wasm_lto wasm_memory_limits wasm_object_got wasm_optimizer_large_locals \
-            wasm_shared wasm_table_base
-          do
-            test_dir="test/standalone/$name"
-            for mode in Debug ReleaseFast; do
-              echo "$test_dir $mode"
+          failed=0
+          for name in $FOLDERS; do
+            modes="Debug ReleaseFast"
+            if [ "$name" = wasi_cxx_no_exceptions ]; then
+              modes="Debug ReleaseSmall ReleaseFast"
+            fi
+            for mode in $modes; do
+              echo "test/standalone/$name $mode"
               (
-                cd "$test_dir"
-                ZIG_LIB_DIR="$GITHUB_WORKSPACE/lib" "$zig" build run -fwasmtime "-Doptimize=$mode"
-              )
+                cd "test/standalone/$name" &&
+                  ZIG_LIB_DIR="$GITHUB_WORKSPACE/lib" "$zig" build run -fwasmtime "-Doptimize=$mode"
+              ) || {
+                echo "::error::test/standalone/$name failed with -Doptimize=$mode"
+                failed=1
+              }
             done
           done
-          for mode in Debug ReleaseSmall ReleaseFast; do
-            echo "test/standalone/wasi_cxx_no_exceptions $mode"
-            (
-              cd test/standalone/wasi_cxx_no_exceptions
-              ZIG_LIB_DIR="$GITHUB_WORKSPACE/lib" "$zig" build run -fwasmtime "-Doptimize=$mode"
-            )
-          done
+          exit "$failed"
 
-      - name: Run programs with musl
-        run: |
-          cd test/standalone/musl_start
-          ZIG_LIB_DIR="$GITHUB_WORKSPACE/lib" "$RUNNER_TEMP/stage3/bin/zig" build test
+  incremental:
+    name: "Test LLVM Compiler: incremental, musl, Windows, aarch64"
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - *checkout
 
-      - name: Link Windows resources and DLLs with both linkers
-        run: |
-          for name in windows_link_inputs windows_resources; do
-            (
-              cd "test/standalone/$name"
-              ZIG_LIB_DIR="$GITHUB_WORKSPACE/lib" "$RUNNER_TEMP/stage3/bin/zig" build test
-            )
-          done
-          ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/stage3/bin/zig" build test-incremental \
-            -Dversion-string="$VERSION" \
-            -Dtest-target-filter=x86_64-windows-none-incremental-selfhosted \
-            -Dtest-filter=change_windows_resource
+      - *download
+
+      - *setup
 
       # LLVM compiles everything again in each update, so run only the tests of what is different for it.
       - name: Run incremental tests with the LLVM backend
@@ -153,6 +213,8 @@ jobs:
             -Dtest-filter=change_linked_object
 
       - name: Run the incremental tests for WebAssembly
+        # Run each step even if another one failed, so that one run shows all problems.
+        if: &after-setup ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: |
           ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/stage3/bin/zig" build test-incremental \
             -Dversion-string="$VERSION" \
@@ -162,6 +224,49 @@ jobs:
             -Dversion-string="$VERSION" \
             -Dtest-target-filter=wasm32-wasi-none-incremental-llvm \
             -fwasmtime
+
+      - name: Run programs with musl
+        if: *after-setup
+        run: |
+          cd test/standalone/musl_start
+          ZIG_LIB_DIR="$GITHUB_WORKSPACE/lib" "$RUNNER_TEMP/stage3/bin/zig" build test
+
+      - name: Link Windows resources and DLLs with both linkers
+        if: *after-setup
+        run: |
+          for name in windows_link_inputs windows_resources; do
+            (
+              cd "test/standalone/$name"
+              ZIG_LIB_DIR="$GITHUB_WORKSPACE/lib" "$RUNNER_TEMP/stage3/bin/zig" build test
+            )
+          done
+          ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/stage3/bin/zig" build test-incremental \
+            -Dversion-string="$VERSION" \
+            -Dtest-target-filter=x86_64-windows-none-incremental-selfhosted \
+            -Dtest-filter=change_windows_resource
+
+      # Without optimization, LLVM uses another instruction selector for aarch64 than for other CPUs.
+      - name: Run the behavior tests for vectors with the LLVM backend for aarch64
+        if: *after-setup
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -q -y -o Acquire::Retries=3 --no-install-recommends qemu-user-static
+          for file in vector_elementwise array_vector; do
+            "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target aarch64-linux \
+              --test-cmd qemu-aarch64-static --test-cmd-bin "test/behavior/$file.zig"
+          done
+
+  behavior:
+    name: "Test LLVM Compiler: behavior"
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - *checkout
+
+      - *download
+
+      - *setup
 
       - name: Run the behavior tests with the LLVM backend
         run: |
@@ -174,19 +279,10 @@ jobs:
             done
           done
 
-      # Without optimization, LLVM uses another instruction selector for aarch64 than for other CPUs.
-      - name: Run the behavior tests for vectors with the LLVM backend for aarch64
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -q -y -o Acquire::Retries=3 --no-install-recommends qemu-user-static
-          for file in vector_elementwise array_vector; do
-            "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target aarch64-linux \
-              --test-cmd qemu-aarch64-static --test-cmd-bin "test/behavior/$file.zig"
-          done
-
       # The two CPUs use different instructions, so each can fail tests that pass on the other.
       # Debug info changes how code is generated, so run the tests without it too.
       - name: Run the behavior tests with the self-hosted backend
+        if: *after-setup
         run: |
           zig="$RUNNER_TEMP/stage3/bin/zig"
           failed=0
@@ -205,6 +301,7 @@ jobs:
           exit "$failed"
 
       - name: Run the behavior tests with the self-hosted WebAssembly backend
+        if: *after-setup
         run: |
           zig="$RUNNER_TEMP/stage3/bin/zig"
           failed=0
