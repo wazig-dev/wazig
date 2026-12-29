@@ -1300,6 +1300,46 @@ test "read a part of a float in a struct or union argument" {
     const copy = S.copy(&int, 1, 2, 3, 4, 5, 6, 7, .{ .a = 3, .b = 4.5 });
     try expect(int == 3 and copy.a == 3 and copy.b == 4.5);
 }
+test "read a part of a computed or selected value" {
+    const S = struct {
+        const Unaligned = extern struct { a: u32, b: f64 align(4) };
+        noinline fn sum(comptime T: type, a: T, b: T) u32 {
+            const x = a + b;
+            return @as(*const u32, @ptrCast(&x)).* ^ 1;
+        }
+        noinline fn both(a: u64, b: u64, x_ptr: *u64) u32 {
+            const x = a * b;
+            x_ptr.* = x + 1;
+            return @as(*const u32, @ptrCast(&x)).* ^ 1;
+        }
+        noinline fn select(comptime T: type, condition: bool) u32 {
+            const x: T = if (condition) one(T) else 3;
+            return @as(*const u32, @ptrCast(&x)).* ^ 1;
+        }
+        fn one(comptime T: type) T {
+            return if (@typeInfo(T) == .float) 1.1 else 0x1234567890abcdef << (@bitSizeOf(T) - 64);
+        }
+        fn first(x: anytype) u32 {
+            const array: [@divExact(@sizeOf(@TypeOf(x)), 4)]u32 = @bitCast(x);
+            return array[0] ^ 1;
+        }
+        // The float is in two registers.
+        noinline fn make(a: f64, b: f64) callconv(.c) Unaligned {
+            return .{ .a = 1, .b = a + b };
+        }
+    };
+    try expect(S.sum(u64, 0x1234567890abcdef, 5) == S.first(@as(u64, 0x1234567890abcdf4)));
+    try expect(S.sum(f64, 1.25, 2.3) == S.first(@as(f64, 1.25) + 2.3));
+    var x: u64 = undefined;
+    try expect(S.both(0x123456789, 0x10001, &x) == S.first(@as(u64, 0x123456789 * 0x10001)));
+    try expect(x == 0x123456789 * 0x10001 + 1);
+    inline for (.{ u64, f64 }) |T| {
+        try expect(S.select(T, true) == S.first(S.one(T)));
+        try expect(S.select(T, false) == S.first(@as(T, 3)));
+    }
+    const made = S.make(1.25, 2.5);
+    try expect(made.a == 1 and made.b == 3.75);
+}
 test "undefined bits above small C parameters and results are ignored" {
     if (builtin.zig_backend == .stage2_c) return error.SkipZigTest;
     // It calls functions with wider types than they have, which only works if AAPCS64 allows it.

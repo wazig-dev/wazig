@@ -600,7 +600,6 @@ pub fn analyze(isel: *Select, air_body: []const Air.Inst.Index, outermost: bool)
                 } orelse continue;
                 defer param_vi.deref(isel);
                 try isel.analyzeUse(arg);
-
             }
             // With the padding, which the callee can overwrite: a tail call writes its own arguments there.
             isel.stack_size = @max(isel.stack_size, param_it.stackSize());

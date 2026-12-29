@@ -248,7 +248,10 @@ pub const Index = enum(u32) {
     }
 
     pub fn hasRegisterRecursive(vi: Value.Index, isel: *Select) bool {
-        if (vi.register(isel)) |_| return true;
+        return vi.register(isel) != null or vi.hasRegisterInPart(isel);
+    }
+
+    fn hasRegisterInPart(vi: Value.Index, isel: *Select) bool {
         var part_it = vi.parts(isel);
         if (part_it.only() == null) while (part_it.next()) |part_vi| if (part_vi.hasRegisterRecursive(isel)) return true;
         return false;
@@ -1048,6 +1051,15 @@ pub const Index = enum(u32) {
         /// the definition is loaded from that slot: memory already holds it.
         store_home: bool = true,
     }) !?Register.Alias {
+        // Uses can have split a value that is defined as a whole, such as a float of which a part is
+        // read as an integer. These parts are extracted from the register of the definition.
+        if (def_vi.size(isel) <= @as(u64, if (def_vi.isVector(isel)) 16 else 8) and def_vi.hasRegisterInPart(isel)) {
+            const ra = def_vi.register(isel) orelse
+                if (def_vi.isVector(isel)) try isel.allocVecReg() else try isel.allocIntReg();
+            try def_vi.liveIn(isel, ra, comptime &.initFill(.free));
+            try def_vi.spillReg(isel, ra, 0, comptime &.initFill(.free));
+            isel.live_registers.set(ra, def_vi);
+        }
         var vi = def_vi;
         var offset: i65 = 0;
         var def_ra: ?Register.Alias = null;
@@ -1886,7 +1898,7 @@ pub const FieldPartIterator = struct {
             var skip_padding = false;
             type_key: switch (ip.indexToKey(ty.toIntern())) {
                 else => return isel.fail("Value.FieldPartIterator.next({f})", .{isel.fmtType(ty)}),
-                .int_type => |int_type| switch (int_type.bits) {
+                .int_type => |int_type| bits: switch (int_type.bits) {
                     0 => unreachable,
                     // A part boundary of the enclosing value falls inside the
                     // integer, as for an 8-byte field at offset 4 of an extern
@@ -1902,7 +1914,7 @@ pub const FieldPartIterator = struct {
                         const parts_len = @divCeil(bits, 64);
                         vi.setParts(isel, @intCast(parts_len));
                         for (0..parts_len) |part_index| _ = vi.addPart(isel, 8 * part_index, 8);
-                    },
+                    } else continue :bits 64,
                     else => return isel.fail("Value.FieldPartIterator.next({f})", .{isel.fmtType(ty)}),
                 },
                 .ptr_type => |ptr_type| switch (ptr_type.flags.size) {
@@ -2464,22 +2476,22 @@ pub const Materialize = struct {
                                 } },
                             },
                             .int => |int| break :free switch (int.storage) {
-                                .u64 => |imm| try isel.movImmediate(switch (size) {
+                                .u64 => |imm| switch (size) {
                                     else => unreachable,
-                                    1...4 => mat.ra.w(),
-                                    5...8 => mat.ra.x(),
-                                }, @bitCast(std.math.shr(u64, imm, 8 * offset))),
+                                    1...4 => try isel.movImmediate(mat.ra.w(), @as(u32, @truncate(std.math.shr(u64, imm, 8 * offset)))),
+                                    5...8 => try isel.movImmediate(mat.ra.x(), std.math.shr(u64, imm, 8 * offset)),
+                                },
                                 .i64 => |imm| switch (size) {
                                     else => unreachable,
                                     1...4 => try isel.movImmediate(mat.ra.w(), @as(u32, @bitCast(@as(i32, @truncate(std.math.shr(i64, imm, 8 * offset)))))),
                                     5...8 => try isel.movImmediate(mat.ra.x(), @bitCast(std.math.shr(i64, imm, 8 * offset))),
                                 },
                                 .big_int => |big_int| {
-                                    assert(size == 8);
+                                    assert(offset % 8 + size <= 8);
                                     var imm: u64 = 0;
                                     const limb_bits = @bitSizeOf(std.math.big.Limb);
                                     const limbs = @divExact(64, limb_bits);
-                                    var limb_index: usize = @intCast(@divExact(offset, @divExact(limb_bits, 8)) + limbs);
+                                    var limb_index: usize = @intCast(@divExact(offset - offset % 8, @divExact(limb_bits, 8)) + limbs);
                                     for (0..limbs) |_| {
                                         limb_index -= 1;
                                         if (limb_index >= big_int.limbs.len) continue;
@@ -2493,7 +2505,11 @@ pub const Materialize = struct {
                                             if (big_int.limbs[limb_index] != 0) break ~imm;
                                         } else -%imm;
                                     }
-                                    try isel.movImmediate(mat.ra.x(), imm);
+                                    imm >>= @intCast(8 * (offset % 8));
+                                    if (size <= 4)
+                                        try isel.movImmediate(mat.ra.w(), @as(u32, @truncate(imm)))
+                                    else
+                                        try isel.movImmediate(mat.ra.x(), imm);
                                 },
                             },
                             .err => |err| continue :constant_key .{ .int = .{
@@ -2613,6 +2629,13 @@ pub const Materialize = struct {
                                     64 => continue :storage .{ .f64 = @floatCast(imm) },
                                     128 => {
                                         const bits: u128 = @bitCast(imm);
+                                        if (!mat.ra.isVector()) {
+                                            const part: u64 = @truncate(bits >> @intCast(8 * offset));
+                                            break :free if (size <= 4)
+                                                try isel.movImmediate(mat.ra.w(), @as(u32, @truncate(part)))
+                                            else
+                                                try isel.movImmediate(mat.ra.x(), part);
+                                        }
                                         const hi64: u64 = @intCast(bits >> 64);
                                         const lo64: u64 = @truncate(bits >> 0);
                                         const temp_ra = try isel.allocIntReg();
