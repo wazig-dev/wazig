@@ -155,6 +155,8 @@ pub fn classifyWindows(init_ty: Type, zcu: *Zcu, target: *const std.Target, ctx:
                 .{ 16, .sse_per_xword };
             if (elem_ty.toIntern() == .bool_type) {
                 if (len > reg_size) return if (ctx == .arg) .integer_per_element else .memory;
+                if (!std.math.isPowerOfTwo(len))
+                    return if (ctx == .ret and len > Win64.c_abi_int_return_regs.len) .memory else .integer_per_element;
                 return .bool_vector_mask;
             }
             const elem_size = elem_ty.abiSize(zcu);

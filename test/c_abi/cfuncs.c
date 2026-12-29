@@ -17213,6 +17213,12 @@ LAST(aligned_3_u8, Aligned_3_u8)
 #if (defined __x86_64__ || defined __i386__) && !defined _MSC_VER
 LAST(f80_struct, f80_struct)
 #endif
+#if defined __x86_64__
+typedef bool Vector_3_bool __attribute__((ext_vector_type(3)));
+typedef bool Vector_5_bool __attribute__((ext_vector_type(5)));
+LAST(vector_3_bool, Vector_3_bool)
+LAST(vector_5_bool, Vector_5_bool)
+#endif
 #if defined __x86_64__ && !defined _WIN32 && !defined ZIG_NO_F128
 typedef __float128 Vector_2_f128 __attribute__((ext_vector_type(2)));
 LAST(vector_2_f128, Vector_2_f128)

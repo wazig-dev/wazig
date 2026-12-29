@@ -2713,6 +2713,9 @@ test "vectors in optionals, error unions and tuples after a function with the C 
                     return p.*;
                 }
                 noinline fn other(p: *const V) callconv(.c) V {
+                    return compute(p);
+                }
+                noinline fn compute(p: *const V) V {
                     return if (T == bool) ~p.* else p.* + p.*;
                 }
                 noinline fn optional(x: V, out: *?V) callconv(.c) void {
@@ -2765,6 +2768,7 @@ test "vectors in optionals, error unions and tuples after a function with the C 
     try S.check(3, f64);
     try S.check(8, f32);
     try S.check(8, f64);
+    if (builtin.cpu.arch == .x86_64) try S.check(2, f128);
     if (builtin.zig_backend == .stage2_aarch64) return; // https://github.com/wazig-dev/wazig/issues/290
     try S.check(3, bool);
     try S.check(8, bool);

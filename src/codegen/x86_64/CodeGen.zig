@@ -177034,6 +177034,12 @@ fn abiCopyType(cg: *CodeGen, ty: Type, mcv: MCValue) ?Type {
     };
 }
 
+/// Whether each register holds one element of a vector of bools.
+fn isBoolPerReg(cg: *CodeGen, ty: Type, mcv: MCValue) bool {
+    const zcu = cg.pt.zcu;
+    return ty.isVector(zcu) and ty.childType(zcu).toIntern() == .bool_type and mcv.getRegs().len == ty.vectorLen(zcu);
+}
+
 /// The next arguments are still in their registers.
 fn lockParamRegs(cg: *CodeGen) [16]?RegisterLock {
     const cc = cg.pt.zcu.typeToFunc(cg.fn_type).?.cc;
@@ -177148,6 +177154,8 @@ fn airArg(cg: *CodeGen, inst: Air.Inst.Index) !void {
                     ) |src_reg, elem_index| {
                         assert(cg.register_manager.isRegFree(src_reg));
                         if (elem_ty.toIntern() == .bool_type) {
+                            // Only the lowest bit is defined.
+                            try cg.asmRegisterImmediate(.{ ._, .@"and" }, src_reg.to32(), .u(1));
                             if (elem_index > 0) {
                                 try cg.asmRegisterImmediate(
                                     .{ ._l, .sh },
@@ -177193,7 +177201,7 @@ fn airArg(cg: *CodeGen, inst: Air.Inst.Index) !void {
 
                     const loop: Mir.Inst.Index = @intCast(cg.mir_instructions.len);
                     if (elem_ty.toIntern() == .bool_type) {
-                        try cg.asmMemoryImmediate(.{ ._, .cmp }, .{
+                        try cg.asmMemoryImmediate(.{ ._, .@"test" }, .{
                             .base = .{ .frame = regs_frame_addr.frame_index },
                             .mod = .{ .rm = .{
                                 .size = .byte,
@@ -177201,7 +177209,7 @@ fn airArg(cg: *CodeGen, inst: Air.Inst.Index) !void {
                                 .scale = .@"8",
                                 .disp = @as(i32, regs_frame_addr.info.frame_off) - 8 * param_reg_len,
                             } },
-                        }, Immediate.u(0));
+                        }, .u(1));
                         const unset = try cg.asmJccReloc(.e, undefined);
                         try cg.asmMemoryRegister(
                             .{ ._s, .bt },
@@ -177516,6 +177524,7 @@ fn airCall(cg: *CodeGen, inst: Air.Inst.Index, modifier: std.lang.CallModifier, 
     defer allocator.free(arg_vals);
     for (arg_vals, arg_refs) |*arg_val, arg_ref| arg_val.* = .{ .air_ref = arg_ref };
 
+    const zcu = cg.pt.zcu;
     const ret = try cg.genCall(.{ .air = call.callee }, arg_tys, arg_vals, opts, inst);
 
     var bt = cg.liveness.iterateBigTomb(inst);
@@ -177529,6 +177538,21 @@ fn airCall(cg: *CodeGen, inst: Air.Inst.Index, modifier: std.lang.CallModifier, 
         var reg_locks: [4]?RegisterLock = @splat(null);
         defer cg.unlockRegs(&reg_locks);
         for (regs, reg_locks[0..regs.len]) |reg, *reg_lock| reg_lock.* = cg.register_manager.lockReg(reg);
+        if (cg.isBoolPerReg(ret_ty, ret)) {
+            const dst_reg = try cg.register_manager.allocReg(inst, abi.RegisterClass.gp);
+            try cg.spillEflagsIfOccupied();
+            for (regs, 0..) |reg, elem_index| {
+                // Only the lowest bit is defined.
+                try cg.asmRegisterImmediate(.{ ._, .@"and" }, reg.to32(), .u(1));
+                if (elem_index == 0) {
+                    try cg.asmRegisterRegister(.{ ._, .mov }, dst_reg.to32(), reg.to32());
+                } else {
+                    try cg.asmRegisterImmediate(.{ ._l, .sh }, reg.to32(), .u(elem_index));
+                    try cg.asmRegisterRegister(.{ ._, .@"or" }, dst_reg.to32(), reg.to32());
+                }
+            }
+            break :result .{ .register = registerAlias(dst_reg, @intCast(ret_ty.abiSize(zcu))) };
+        }
         const dst_mcv = try cg.allocRegOrMem(inst, regs.len == 1);
         try cg.genCopy(copy_ty, dst_mcv, ret, .{});
         for (regs) |reg| if (reg.isClass(.x87)) try cg.asmRegister(.{ .f_, .free }, reg);
@@ -177695,6 +177719,21 @@ fn airDivPowerOfTwo(cg: *CodeGen, inst: Air.Inst.Index) !bool {
     return true;
 }
 
+/// Where to load the elements of a vector from that C passes one by one.
+fn elementwiseArgMem(cg: *CodeGen, ty: Type, arg: MCValue, opts: CopyOptions) !Memory {
+    if (arg.isBase()) return arg.mem(cg, .{ .size = .dword });
+    const src_mcv = switch (arg) {
+        else => arg,
+        .air_ref => |src_ref| try cg.resolveInst(src_ref),
+    };
+    // Small constants and values in registers have no address.
+    const mem_mcv = if (src_mcv.isMemory()) src_mcv else try cg.copyToTmpFrame(ty, src_mcv, opts);
+    return .{
+        .base = .{ .reg = try cg.copyToTmpRegister(.usize, mem_mcv.address()) },
+        .mod = .{ .rm = .{ .size = .dword } },
+    };
+}
+
 fn genCall(cg: *CodeGen, info: union(enum) {
     air: Air.Inst.Ref,
     extern_func: struct {
@@ -177814,14 +177853,11 @@ fn genCall(cg: *CodeGen, info: union(enum) {
             );
         },
         .indirect_mask => |reg_mask| {
-            const mask_ty = try cg.maskType(arg_ty);
-            var src = if (mask_ty.toIntern() != arg_ty.toIntern())
-                try cg.tempInit(mask_ty, try cg.copyToTmpFrame(arg_ty, src_arg, opts))
-            else switch (src_arg) {
+            var src = switch (src_arg) {
                 else => try cg.tempInit(arg_ty, src_arg),
                 .air_ref => |src_ref| try cg.tempFromOperand(src_ref, false),
             };
-            var dst = try cg.tempInit(mask_ty, .{ .register_mask = .{
+            var dst = try cg.tempInit(arg_ty, .{ .register_mask = .{
                 .reg = try cg.register_manager.allocReg(null, abi.RegisterClass.sse),
                 .info = reg_mask.info,
             } });
@@ -177870,13 +177906,7 @@ fn genCall(cg: *CodeGen, info: union(enum) {
             };
         },
         .elementwise_gpr, .elementwise_sse => |regs_frame_addr| {
-            const src_mem: Memory = if (src_arg.isBase()) try src_arg.mem(cg, .{ .size = .dword }) else .{
-                .base = .{ .reg = try cg.copyToTmpRegister(.usize, switch (src_arg) {
-                    else => src_arg,
-                    .air_ref => |src_ref| try cg.resolveInst(src_ref),
-                }.address()) },
-                .mod = .{ .rm = .{ .size = .dword } },
-            };
+            const src_mem = try cg.elementwiseArgMem(arg_ty, src_arg, opts);
             const src_lock = switch (src_mem.base) {
                 .reg => |src_reg| cg.register_manager.lockReg(src_reg),
                 else => null,
@@ -178079,16 +178109,7 @@ fn genCall(cg: *CodeGen, info: union(enum) {
             }, opts);
         },
         .elementwise_gpr, .elementwise_sse => |regs_frame_addr| {
-            const src_mem: Memory = if (src_arg.isBase()) try src_arg.mem(cg, .{ .size = .dword }) else .{
-                .base = .{ .reg = try cg.copyToTmpRegister(
-                    .usize,
-                    switch (src_arg) {
-                        else => src_arg,
-                        .air_ref => |src_ref| try cg.resolveInst(src_ref),
-                    }.address(),
-                ) },
-                .mod = .{ .rm = .{ .size = .dword } },
-            };
+            const src_mem = try cg.elementwiseArgMem(arg_ty, src_arg, opts);
             const src_lock = switch (src_mem.base) {
                 .reg => |src_reg| cg.register_manager.lockReg(src_reg),
                 else => null,
@@ -178226,15 +178247,14 @@ fn airRet(cg: *CodeGen, inst: Air.Inst.Index, safety: bool) !void {
         inline .register_pair, .register_triple, .register_quadruple => |regs| {
             const reg_locks = cg.register_manager.lockRegsAssumeUnused(regs.len, regs);
             defer for (reg_locks) |reg_lock| cg.register_manager.unlockReg(reg_lock);
-            try cg.genCopy(ret_ty, cg.ret_mcv.short, .{ .air_ref = un_op }, .{ .safety = safety });
+            if (cg.isBoolPerReg(ret_ty, cg.ret_mcv.short))
+                try cg.splitBools(&regs, try cg.copyToTmpRegister(ret_ty, .{ .air_ref = un_op }))
+            else
+                try cg.genCopy(ret_ty, cg.ret_mcv.short, .{ .air_ref = un_op }, .{ .safety = safety });
         },
         .register_mask => {
-            const mask_ty = try cg.maskType(ret_ty);
-            var src = if (mask_ty.toIntern() != ret_ty.toIntern())
-                try cg.tempInit(mask_ty, try cg.copyToTmpFrame(ret_ty, .{ .air_ref = un_op }, .{ .safety = safety }))
-            else
-                try cg.tempFromOperand(un_op, true);
-            var dst = try cg.tempInit(mask_ty, cg.ret_mcv.short);
+            var src = try cg.tempFromOperand(un_op, true);
+            var dst = try cg.tempInit(ret_ty, cg.ret_mcv.short);
             dst.copyToMask(&src, cg) catch |err| switch (err) {
                 error.SelectFailed => return cg.fail("failed to select ret {f} {f} {f}", .{
                     ret_ty.fmt(zcu),
@@ -178282,6 +178302,17 @@ fn airRet(cg: *CodeGen, inst: Air.Inst.Index, safety: bool) !void {
     try cg.epilogue_relocs.append(cg.gpa, jmp_reloc);
 }
 
+/// Puts each of the lowest bits of `bits_reg` in a register of its own.
+fn splitBools(cg: *CodeGen, dst_regs: []const Register, bits_reg: Register) !void {
+    try cg.spillEflagsIfOccupied();
+    for (dst_regs, 0..) |dst_reg, elem_index| {
+        assert(dst_reg.id() != bits_reg.id());
+        try cg.asmRegisterRegister(.{ ._, .mov }, dst_reg.to32(), bits_reg.to32());
+        if (elem_index > 0) try cg.asmRegisterImmediate(.{ ._r, .sh }, dst_reg.to32(), .u(elem_index));
+        try cg.asmRegisterImmediate(.{ ._, .@"and" }, dst_reg.to32(), .u(1));
+    }
+}
+
 fn airRetLoad(cg: *CodeGen, inst: Air.Inst.Index) !void {
     const zcu = cg.pt.zcu;
     const un_op = cg.air.instructions.items(.data)[@backingInt(inst)].un_op;
@@ -178293,8 +178324,19 @@ fn airRetLoad(cg: *CodeGen, inst: Air.Inst.Index) !void {
         .register_quadruple,
         => {
             const ptr_ty = cg.typeOf(un_op);
-            const copy_ty = cg.abiCopyType(cg.fn_type.fnReturnType(zcu), cg.ret_mcv.short);
-            try cg.load(
+            const ret_ty = cg.fn_type.fnReturnType(zcu);
+            const copy_ty = cg.abiCopyType(ret_ty, cg.ret_mcv.short);
+            if (cg.isBoolPerReg(ret_ty, cg.ret_mcv.short)) {
+                const regs = cg.ret_mcv.short.getRegs();
+                var reg_locks: [4]?RegisterLock = @splat(null);
+                defer cg.unlockRegs(&reg_locks);
+                for (regs, reg_locks[0..regs.len]) |reg, *reg_lock| reg_lock.* = cg.register_manager.lockReg(reg);
+                const bits_reg = try cg.register_manager.allocReg(null, abi.RegisterClass.gp);
+                const bits_lock = cg.register_manager.lockRegAssumeUnused(bits_reg);
+                defer cg.register_manager.unlockReg(bits_lock);
+                try cg.load(.{ .register = registerAlias(bits_reg, @intCast(ret_ty.abiSize(zcu))) }, ptr_ty, try cg.resolveInst(un_op));
+                try cg.splitBools(regs, bits_reg);
+            } else try cg.load(
                 cg.ret_mcv.short,
                 if (copy_ty) |ty| try cg.pt.singleConstPtrType(ty) else ptr_ty,
                 try cg.resolveInst(un_op),
@@ -178302,7 +178344,7 @@ fn airRetLoad(cg: *CodeGen, inst: Air.Inst.Index) !void {
         },
         .register_mask => {
             var ptr = try cg.tempFromOperand(un_op, true);
-            const ret_ty = try cg.maskType(ptr.typeOf(cg).childType(zcu));
+            const ret_ty = ptr.typeOf(cg).childType(zcu);
             var src = try ptr.load(ret_ty, .{}, cg);
             try ptr.die(cg);
             var dst = try cg.tempInit(ret_ty, cg.ret_mcv.short);
@@ -180821,8 +180863,8 @@ fn genCopy(self: *CodeGen, ty: Type, dst_mcv: MCValue, src_mcv: MCValue, opts: C
         inline .register_pair, .register_triple, .register_quadruple => |dst_regs, dst_tag| {
             const src_info: ?struct { addr_reg: Register, addr_lock: RegisterLock } = src_info: switch (src_mcv) {
                 .undef, .memory, .indirect, .load_frame => null,
-                .register => |src_reg| if (dst_regs.len != 2) {
-                    // Each part is one element of a small vector.
+                .register => |src_reg| if (dst_regs.len != 2 or dst_regs[0].isClass(.sse)) {
+                    // Each part is one element of a small vector, or of a vector of `f128`.
                     return self.genCopy(ty, dst_mcv, try self.copyToTmpFrame(ty, src_mcv, opts), opts);
                 } else switch (dst_regs[0].class()) {
                     .general_purpose => switch (src_reg.class()) {
@@ -185056,13 +185098,6 @@ fn memSize(self: *CodeGen, ty: Type, class: Register.Class) Memory.Size {
         }));
 }
 
-/// The type of the vector of bools with the next power of two as length. It has the same size.
-fn maskType(cg: *CodeGen, ty: Type) !Type {
-    const len = ty.vectorLen(cg.pt.zcu);
-    if (std.math.isPowerOfTwo(len)) return ty;
-    return cg.pt.vectorType(.{ .len = std.math.ceilPowerOfTwoAssert(u32, len), .child = .bool_type });
-}
-
 fn splitType(self: *CodeGen, comptime parts_len: usize, ty: Type) ![parts_len]Type {
     const pt = self.pt;
     const zcu = pt.zcu;
@@ -186676,7 +186711,6 @@ const Temp = struct {
         try cg.asmOpOnly(.{ .@"rep _sb", .sto });
     }
 
-    /// Only for vectors of bools with a power of two as length, see `maskType`.
     fn copyToMask(dst: *Temp, src: *Temp, cg: *CodeGen) Select.Error!void {
         var ops: [2]Temp = .{ dst.*, src.* };
         try cg.select(&.{}, &.{}, &ops, comptime &.{ .{

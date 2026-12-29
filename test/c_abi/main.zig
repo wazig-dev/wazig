@@ -17976,7 +17976,7 @@ test "vectors of bool as variadic arguments" {
     };
 }
 
-test "structs with padding or f80, and vectors of f128" {
+test "structs with padding or f80, and vectors of f128 or an odd number of bools" {
     const S = struct {
         fn check(comptime T: type, comptime name: []const u8, a: T, b: T, c: T) !void {
             const Last = fn (T, T, T) callconv(.c) T;
@@ -17996,6 +17996,10 @@ test "structs with padding or f80, and vectors of f128" {
     const Aligned_3_u8 = extern struct { a: [3]u8 align(16) };
     try S.check(Aligned_3_u8, "aligned_3_u8", .{ .a = .{ 1, 2, 3 } }, .{ .a = .{ 4, 5, 6 } }, .{ .a = .{ 7, 8, 9 } });
     if (have_f80) try S.check(f80_struct, "f80_struct", .{ .a = 1.5 }, .{ .a = 2.5 }, .{ .a = 3.5 });
+    if (builtin.cpu.arch == .x86_64) {
+        try S.check(@Vector(3, bool), "vector_3_bool", .{ true, true, true }, .{ false, false, false }, .{ true, false, true });
+        try S.check(@Vector(5, bool), "vector_5_bool", @splat(true), @splat(false), .{ true, false, false, true, true });
+    }
     if (builtin.cpu.arch == .x86_64 and builtin.os.tag != .windows and have_f128)
         try S.check(@Vector(2, f128), "vector_2_f128", .{ 1, 2 }, .{ 3, 4 }, .{ 5, 6 });
 }
