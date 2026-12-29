@@ -1,6 +1,8 @@
 //! `zig build --watch` starts a new update when a source file changes, even if the compiler crashed
-//! or refused its arguments. `compiler.zig` is in place of the compiler, and `main.zig` changes the
-//! source files.
+//! or refused its arguments. So does the build server (`zig build --listen=-`) if its client asks for
+//! it. `compiler.zig` is in place of the compiler, and `main.zig` changes the source files.
+//!
+//! The test `library` uses the real compiler. A program gets the new code of a library and an object.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -14,15 +16,25 @@ pub fn build(b: *std.Build) void {
         else => return, // `--watch` does not work there, or is not tested.
     }
 
-    const run = b.addRunArtifact(addProgram(b, "main", b.path("main.zig")));
-    run.addArtifactArg(addProgram(b, "maker", std.Build.LazyPath.zig_lib.path(b, "compiler/Maker.zig")));
-    run.addArtifactArg(addProgram(b, "compiler", b.path("compiler.zig")));
-    run.addArg(b.graph.zig_exe);
-    run.addDirectoryArg(.zig_lib);
-    run.setCwd(b.tmpPath());
-    run.has_side_effects = true;
-    run.expectExitCode(0);
-    test_step.dependOn(&run.step);
+    const main = addProgram(b, "main", b.path("main.zig"));
+    const maker = addProgram(b, "maker", std.Build.LazyPath.zig_lib.path(b, "compiler/Maker.zig"));
+    const compiler = addProgram(b, "compiler", b.path("compiler.zig"));
+    const tests: []const []const u8 = switch (builtin.os.tag) {
+        .windows => &.{ "watch", "library" }, // https://github.com/wazig-dev/wazig/issues/270
+        else => &.{ "watch", "server", "library" },
+    };
+    for (tests) |test_name| {
+        const run = b.addRunArtifact(main);
+        run.addArtifactArg(maker);
+        run.addArtifactArg(compiler);
+        run.addFileArg(.zig_exe);
+        run.addDirectoryArg(.zig_lib);
+        run.addArg(test_name);
+        run.setCwd(b.tmpPath());
+        run.has_side_effects = true;
+        run.expectExitCode(0);
+        test_step.dependOn(&run.step);
+    }
 }
 
 fn addProgram(b: *std.Build, name: []const u8, root: std.Build.LazyPath) *std.Build.Step.Compile {

@@ -952,6 +952,7 @@ pub fn main(init: process.Init.Minimal) !void {
                                 assert(in_debounce);
                                 markFailedStepsDirty(&maker);
                                 try maker.makeSteps(main_progress_node, null);
+                                try updateWatch(&maker, &watch.?);
                                 in_debounce = false;
                             },
                             .dirty => in_debounce = true,

@@ -1,5 +1,6 @@
-//! Runs `zig build --watch` in an empty directory, and changes the source files. `compiler.zig` writes
-//! what it finds in them to `seen`.
+//! Runs `zig build` with `--watch` or as a build server in an empty directory, and changes the source
+//! files. `compiler.zig` writes what it finds in them to `seen`, and in the test `library`, the program
+//! writes its result there.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -23,11 +24,61 @@ const build_zig =
     \\}
 ;
 
+const library_build_zig =
+    \\pub fn build(b: *@import("std").Build) void {
+    \\    const app = b.addExecutable(.{ .name = "app", .root_module = module(b, "main") });
+    \\    app.root_module.linkLibrary(b.addLibrary(.{ .name = "library", .root_module = module(b, "library") }));
+    \\    app.root_module.addObject(b.addObject(.{ .name = "object", .root_module = module(b, "object") }));
+    \\    const run = b.addRunArtifact(app);
+    \\    run.has_side_effects = true;
+    \\    b.default_step.dependOn(&run.step);
+    \\}
+    \\
+    \\fn module(b: *@import("std").Build, name: []const u8) *@import("std").Build.Module {
+    \\    return b.createModule(.{ .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})), .target = b.graph.host });
+    \\}
+;
+
+const library_main_zig =
+    \\extern fn library() u32;
+    \\extern fn object() u32;
+    \\pub fn main(init: @import("std").process.Init) !void {
+    \\    const result = try init.arena.allocator().print("library {d}, object {d}", .{ library(), object() });
+    \\    try @import("std").Io.Dir.cwd().writeFile(init.io, .{ .sub_path = "seen", .data = result });
+    \\}
+;
+
 pub fn main(init: std.process.Init) !void {
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    const maker, const compiler, const real_compiler, const zig_lib, const test_name = args[1..6].*;
+
+    if (std.mem.eql(u8, test_name, "library")) return testLibrary(init, maker, real_compiler, zig_lib);
+    try init.environ_map.put("REAL_COMPILER", real_compiler);
+    try testCompiler(init, maker, compiler, zig_lib, std.mem.eql(u8, test_name, "server"));
+}
+
+fn testLibrary(init: std.process.Init, maker: []const u8, compiler: []const u8, zig_lib: []const u8) !void {
     const io = init.io;
     const arena = init.arena.allocator();
-    const args = try init.minimal.args.toSlice(arena);
-    const maker, const compiler, const real_compiler, const zig_lib = args[1..5].*;
+
+    const cwd: Io.Dir = .cwd();
+    try cwd.createDirPath(io, "src");
+    try cwd.writeFile(io, .{ .sub_path = "build.zig", .data = library_build_zig });
+    try cwd.writeFile(io, .{ .sub_path = "src/main.zig", .data = library_main_zig });
+    try cwd.writeFile(io, .{ .sub_path = "src/library.zig", .data = "export fn library() u32 { return 1; }" });
+    try cwd.writeFile(io, .{ .sub_path = "src/object.zig", .data = "export fn object() u32 { return 1; }" });
+
+    var child = try start(init, maker, compiler, zig_lib, false);
+    defer child.kill(io);
+    if (!try wasSeen(io, arena, "library 1, object 1", 3000)) return fail(io, arena, "the first update failed");
+    try changeUntil(io, arena, "src/library.zig", "export fn library() u32 { return 2; }", "library 2, object 1");
+    try changeUntil(io, arena, "src/object.zig", "export fn object() u32 { return 2; }", "library 2, object 2");
+    try changeUntil(io, arena, "src/library.zig", "export fn library() u32 { return 3; }", "library 3, object 2");
+}
+
+fn testCompiler(init: std.process.Init, maker: []const u8, compiler: []const u8, zig_lib: []const u8, is_server: bool) !void {
+    const io = init.io;
+    const arena = init.arena.allocator();
 
     const cwd: Io.Dir = .cwd();
     try cwd.createDirPath(io, "src");
@@ -38,26 +89,7 @@ pub fn main(init: std.process.Init) !void {
     try cwd.writeFile(io, .{ .sub_path = "runs", .data = "" });
     try cwd.writeFile(io, .{ .sub_path = "src/main.zig", .data = "// 1 refuse" });
 
-    try init.environ_map.put("REAL_COMPILER", real_compiler);
-    _ = init.environ_map.swapRemove("ZIG_PROGRESS");
-    const log = try cwd.createFile(io, "log", .{});
-    defer log.close(io);
-    var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(arena, &.{
-        maker,                                        "build",
-        try arena.print("--zig-lib={s}", .{zig_lib}), try arena.print("--zig={s}", .{compiler}),
-        "--global-cache=global-cache",                "--seed=0x0",
-        "--watch",
-    });
-    // With it, the compiler stays alive for the next update. https://github.com/wazig-dev/wazig/issues/270
-    if (builtin.os.tag != .windows) try argv.append(arena, "-fincremental");
-    var child = try std.process.spawn(io, .{
-        .argv = argv.items,
-        .environ_map = init.environ_map,
-        .stdin = .ignore,
-        .stdout = .{ .file = log },
-        .stderr = .{ .file = log },
-    });
+    var child = try start(init, maker, compiler, zig_lib, is_server);
     defer child.kill(io);
 
     // The compiler has not sent any files yet.
@@ -87,13 +119,79 @@ pub fn main(init: std.process.Init) !void {
     try change(io, arena, "input", "11");
 }
 
+fn start(
+    init: std.process.Init,
+    maker: []const u8,
+    compiler: []const u8,
+    zig_lib: []const u8,
+    is_server: bool,
+) !std.process.Child {
+    const io = init.io;
+    const arena = init.arena.allocator();
+    const cwd: Io.Dir = .cwd();
+
+    _ = init.environ_map.swapRemove("ZIG_PROGRESS");
+    const log = try cwd.createFile(io, "log", .{});
+    defer log.close(io);
+    const messages = try cwd.createFile(io, "messages", .{});
+    defer messages.close(io);
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(arena, &.{
+        maker,                                        "build",
+        try arena.print("--zig-lib={s}", .{zig_lib}), try arena.print("--zig={s}", .{compiler}),
+        "--global-cache=global-cache",                "--seed=0x0",
+        if (is_server) "--listen=-" else "--watch",
+    });
+    // With it, the compiler stays alive for the next update. https://github.com/wazig-dev/wazig/issues/270
+    if (builtin.os.tag != .windows) try argv.append(arena, "-fincremental");
+    var child = try std.process.spawn(io, .{
+        .argv = argv.items,
+        .environ_map = init.environ_map,
+        .stdin = if (is_server) .pipe else .ignore,
+        .stdout = .{ .file = if (is_server) messages else log },
+        .stderr = .{ .file = log },
+    });
+    errdefer child.kill(io);
+    if (is_server) try requestBuild(io, arena, child.stdin.?);
+    return child;
+}
+
+/// Asks the build server for the default step, and to watch its files.
+fn requestBuild(io: Io, arena: std.mem.Allocator, stdin: Io.File) !void {
+    const configuration_path = for (0..3000) |_| {
+        try io.sleep(.fromMilliseconds(100), .awake);
+        const messages = try Io.Dir.cwd().readFileAlloc(io, "messages", arena, .unlimited);
+        if (findMessage(messages, .bsp_configuration)) |path| break path;
+    } else return fail(io, arena, "no configuration");
+    const file = try Io.Dir.cwd().openFile(io, configuration_path, .{});
+    defer file.close(io);
+    const configuration = try std.Build.Configuration.loadFile(arena, io, file);
+
+    var writer = stdin.writerStreaming(io, &.{});
+    var client: std.zig.Client = .{ .in = undefined, .out = &writer.interface };
+    try client.serveBuildSteps(&.{configuration.default_step}, .{ .watch = true });
+}
+
+fn findMessage(messages: []const u8, tag: std.zig.Server.Message.Tag) ?[]const u8 {
+    var reader: Io.Reader = .fixed(messages);
+    while (true) {
+        const header = reader.takeStruct(std.zig.Server.Message.Header, .little) catch return null;
+        const body = reader.take(header.bytes_len) catch return null;
+        if (header.tag == tag) return body;
+    }
+}
+
 fn change(io: Io, arena: std.mem.Allocator, path: []const u8, data: []const u8) !void {
+    return changeUntil(io, arena, path, data, data);
+}
+
+fn changeUntil(io: Io, arena: std.mem.Allocator, path: []const u8, data: []const u8, result: []const u8) !void {
     // `zig build` only notices changes after the last update is done. So if nothing happens, try again.
     for (0..30) |_| {
         try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data });
-        if (try wasSeen(io, arena, data, 10)) return;
+        if (try wasSeen(io, arena, result, 10)) return;
     }
-    return fail(io, arena, try arena.print("no update after a change of {s} to: {s}", .{ path, data }));
+    return fail(io, arena, try arena.print("no result after a change of {s} to: {s}", .{ path, data }));
 }
 
 fn wasSeen(io: Io, arena: std.mem.Allocator, data: []const u8, tenths: usize) !bool {
