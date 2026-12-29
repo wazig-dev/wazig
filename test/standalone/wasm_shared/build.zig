@@ -43,6 +43,7 @@ pub fn build(b: *std.Build) void {
         test_context.addThreadLocalExport(linker);
     }
     test_context.addFunctionIndex();
+    test_context.addAddress32();
 }
 
 const Context = struct {
@@ -202,6 +203,18 @@ const Context = struct {
         c.link_step.dependOn(&c.b.addCheckFile(optimized, .{ .expected_matches = &.{"\x41\xc0\xc4\x07\x1a"} }).step);
     }
 
+    /// A 64-bit library can store the lower half of an address. `wasm-ld` writes an invalid module then.
+    fn addAddress32(c: Context) void {
+        const command = c.link(.wazig, &.{ "build-lib", "-dynamic" }, .{ .extension = "s", .flags = &.{ "-target", "wasm64-freestanding" } });
+        command.addFileArg(c.b.path("address32.s"));
+        const module = command.addPrefixedOutputFileArg("-femit-bin=", "address32.wasm");
+        const run = c.b.addSystemCommand(&.{ "wasmtime", "run", "-Wmemory64=y", "--invoke", "check" });
+        preload(run, "env", c.b.path("environment64.wat"));
+        preload(run, "library", module);
+        run.addFileArg(c.b.path("loader64.wat"));
+        c.expectOutput(run, command, "7\n");
+    }
+
     fn link(c: Context, linker: Linker, mode: []const []const u8, code: Code) *std.Build.Step.Run {
         const command = c.zig(linker, mode, code);
         if (linker == .lld) {
@@ -214,10 +227,9 @@ const Context = struct {
     fn zig(c: Context, linker: Linker, mode: []const []const u8, code: Code) *std.Build.Step.Run {
         const command = c.b.addSystemCommand(&.{c.b.graph.zig_exe});
         command.addArgs(mode);
+        command.addArgs(&.{ "-target", "wasm32-freestanding" });
         command.addArgs(code.flags);
         command.addArgs(&.{
-            "-target",
-            "wasm32-freestanding",
             switch (linker) {
                 .wazig => "-fno-lld",
                 .lld => "-flld",

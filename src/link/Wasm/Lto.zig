@@ -411,6 +411,7 @@ pub fn compile(lto: *Lto, wasm: *Wasm) link.Error!bool {
         }
     }
     try wasm.linkMembersForDiscarded();
+    try wasm.resolveHostSymbols();
     return lto.needed_later.count() == needed_before;
 }
 
@@ -450,7 +451,7 @@ fn compileLinked(lto: *Lto, wasm: *Wasm) link.Error![]const Wasm.ObjectIndex {
     writeRequest(&request.writer, .{
         .inputs_len = @intCast(inputs.len),
         .opt_level = 2,
-        .reloc = if (wasm.base.isRelocatable()) .as_compiled else if (wasm.pic != .none) .pic else .static,
+        .reloc = if (wasm.base.isRelocatable() or wasm.importsData()) .as_compiled else if (wasm.pic != .none) .pic else .static,
         .exceptions = target.cpu.has(.wasm, .exception_handling),
         .legacy_exceptions = @import("../Lld.zig").wasmUseLegacyEh(comp),
         .cpu_len = @intCast(cpu.len),

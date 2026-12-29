@@ -16,6 +16,7 @@ const Wasm = @This();
 pub const Archive = @import("Wasm/Archive.zig");
 const Lto = @import("Wasm/Lto.zig");
 const SharedLibrary = @import("Wasm/SharedLibrary.zig");
+pub const StubLibrary = @import("Wasm/StubLibrary.zig");
 const Report = @import("Wasm/Report.zig");
 pub const Object = @import("Wasm/Object.zig");
 pub const Flush = @import("Wasm/Flush.zig");
@@ -115,6 +116,7 @@ checkpoint: ?Checkpoint = null,
 optimizer_cache: component.Optimizer.Cache = .{},
 /// The dynamic linker has to load these before the output, in this order.
 shared_libraries: std.ArrayList(SharedLibrary) = .empty,
+stub_libraries: std.ArrayList(StubLibrary) = .empty,
 /// Inputs that `prelink` has not parsed yet, in the order in which they arrived.
 pending_inputs: std.ArrayList(PendingInput) = .empty,
 /// The file that is at the path of the output, if there is one.
@@ -123,7 +125,8 @@ old_output: ?Io.File.INode = null,
 input_files: std.ArrayList(InputFile) = .empty,
 /// Whether `updateInputs` has to read all inputs, because it did not succeed the last time.
 needs_inputs: bool = false,
-/// The members of thin archives, which are files. Only for incremental builds.
+/// Files that static libraries refer to: the members of thin archives, and lists of symbols that the
+/// host defines. Only for incremental builds.
 thin_members: std.ArrayList(ThinMember) = .empty,
 /// For the paths in `thin_members`.
 thin_member_arena: std.heap.ArenaAllocator,
@@ -158,6 +161,10 @@ zcu_defined: std.array_hash_map.Auto(String, void) = .empty,
 zcu_undefined: std.array_hash_map.Auto(String, void) = .empty,
 /// Symbols that the Zcu exports, but that an object defines instead.
 zcu_overridden: std.array_hash_map.Auto(String, void) = .empty,
+/// Undefined symbols that `stub_libraries` have.
+host_symbols: std.array_hash_map.Auto(String, void) = .empty,
+/// What the host needs for `host_symbols`, so it is exported.
+host_dependencies: std.array_hash_map.Auto(String, void) = .empty,
 /// Functions that a component exports if something defines them.
 optional_exports: std.ArrayList(String) = .empty,
 
@@ -328,8 +335,10 @@ got_globals: std.array_hash_map.Auto(GotGlobal, void) = .empty,
 tls_accesses: std.array_hash_map.Auto(String, ObjectIndex) = .empty,
 /// Symbols that position-independent code expects in the same module, with the first such object.
 relative_accesses: std.array_hash_map.Auto(GotGlobal, ObjectIndex) = .empty,
-/// Symbols whose addresses are stored in data. Only used for position-independent output.
+/// Symbols whose addresses are stored in data. Only used if the output can import them.
 data_pointers: std.array_hash_map.Auto(GotGlobal, void) = .empty,
+/// Variables whose addresses have to be known now, although `importsData`.
+fixed_accesses: std.array_hash_map.Auto(String, void) = .empty,
 /// The symbols `__start_<section>` and `__stop_<section>` that something refers to.
 section_bounds: std.array_hash_map.Auto(String, SectionBound) = .empty,
 global_imports: std.array_hash_map.Auto(String, GlobalImportId) = .empty,
@@ -591,6 +600,16 @@ fn hasPassiveData(wasm: *const Wasm) bool {
     return wasm.base.comp.config.shared_memory;
 }
 
+/// Whether a module at a fixed address gets the addresses of undefined variables from the dynamic
+/// linker. Only its data and code compiled with -fPIC can use them.
+pub fn importsData(wasm: *const Wasm) bool {
+    if (wasm.options.unresolved_symbols != .import_dynamic or wasm.pic != .none or wasm.base.isRelocatable()) return false;
+    return switch (wasm.base.comp.root_mod.resolved_target.result.os.tag) {
+        .wasip2, .wasip3 => false, // A component can only import functions.
+        else => true,
+    };
+}
+
 pub fn importsMemory(wasm: *const Wasm) bool {
     return wasm.base.comp.config.import_memory or wasm.pic == .shared_library;
 }
@@ -656,8 +675,9 @@ pub fn canShareMutableGlobals(wasm: *const Wasm, cpu_features: std.Target.Cpu.Fe
     };
 }
 
-/// Whether an option names the symbol, unlike `-rdynamic` and `--export-all`.
+/// Whether something asks for the export of this symbol, unlike `-rdynamic` and `--export-all`.
 pub fn isExportedByName(wasm: *const Wasm, name: String) bool {
+    if (wasm.host_dependencies.contains(name)) return true;
     for ([_][]const []const u8{ wasm.export_symbol_names, wasm.options.export_if_defined }) |names| {
         for (names) |exported| if (mem.eql(u8, exported, name.slice(wasm))) return true;
     }
@@ -4262,20 +4282,26 @@ pub const ObjectRelocation = struct {
             };
         }
 
-        fn isPointer(t: Tag, wasm: *const Wasm) bool {
+        /// The size of the address if it is stored in data.
+        pub fn addressSize(t: Tag) ?u32 {
             return switch (t) {
                 .memory_addr_i32,
                 .memory_addr_import_i32,
                 .table_index_i32,
                 .table_import_index_i32,
-                => wasm.pointerSize() == 4,
+                => 4,
                 .memory_addr_i64,
                 .memory_addr_import_i64,
                 .table_index_i64,
                 .table_import_index_i64,
-                => wasm.pointerSize() == 8,
-                else => false,
+                => 8,
+                else => null,
             };
+        }
+
+        /// A 64-bit module can also store the lower half of an address.
+        fn isPointer(t: Tag, wasm: *const Wasm) bool {
+            return (t.addressSize() orelse return false) <= wasm.pointerSize();
         }
 
         /// Asserts `isAbsolute`.
@@ -4903,6 +4929,11 @@ fn parsePendingInput(wasm: *Wasm, input: PendingInput) !void {
         try wasm.dump_argv_list.append(gpa, try input.path.toString(comp.arena));
     }
 
+    if (mem.startsWith(u8, contents, StubLibrary.magic)) {
+        try wasm.input_contents.append(gpa, input_contents);
+        owns_contents = false;
+        return wasm.addStubLibrary(input.path, contents, .stub);
+    }
     switch (input.kind) {
         .object => if (wasm.base.isStaticLib()) {
             var symbols: std.ArrayList([]const u8) = .empty;
@@ -4951,8 +4982,43 @@ fn parsePendingInput(wasm: *Wasm, input: PendingInput) !void {
             try wasm.input_contents.append(gpa, input_contents);
             owns_contents = false;
             try wasm.parseArchive(input);
+            if (!input.is_runtime) try wasm.readImportsFile(input.path);
         },
     }
+}
+
+fn addStubLibrary(wasm: *Wasm, path: Path, contents: []const u8, format: StubLibrary.Format) !void {
+    const gpa = wasm.base.comp.gpa;
+    try wasm.stub_libraries.ensureUnusedCapacity(gpa, 1);
+    wasm.stub_libraries.appendAssumeCapacity(try StubLibrary.parse(gpa, path, contents, format));
+}
+
+/// Next to a static library, there can be a list of symbols that the host defines.
+fn readImportsFile(wasm: *Wasm, archive_path: Path) !void {
+    const comp = wasm.base.comp;
+    const io = comp.io;
+    var arena_allocator: std.heap.ArenaAllocator = .init(comp.gpa);
+    defer arena_allocator.deinit();
+    const path = try StubLibrary.importsPath(arena_allocator.allocator(), archive_path);
+    path.root_dir.handle.access(io, path.sub_path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return,
+        error.Canceled => |e| return e,
+        else => {}, // reported below
+    };
+    // First, so that a later update notices a change of the file while this reads it.
+    if (comp.config.incremental) try wasm.watchLibraryFile(path);
+    const contents = path.root_dir.handle.readFileAlloc(io, path.sub_path, comp.gpa, .unlimited) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        else => |e| return comp.link_diags.failParse(path, "failed to read the symbols of the host: {t}", .{e}),
+    };
+    {
+        errdefer comp.gpa.free(contents);
+        try wasm.input_contents.append(comp.gpa, .{ .bytes = contents });
+    }
+    wasm.addStubLibrary(archive_path, contents, .imports) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        else => |e| return comp.link_diags.failParse(path, "failed to parse the symbols of the host: {t}", .{e}),
+    };
 }
 
 /// Finds the symbols of an object that is only linked if something needs one of them.
@@ -5113,18 +5179,21 @@ fn readThinMember(wasm: *Wasm, archive_path: Path, name: []const u8) ![]const u8
     var arena_allocator: std.heap.ArenaAllocator = .init(comp.gpa);
     defer arena_allocator.deinit();
     const path = try Archive.thinMemberPath(arena_allocator.allocator(), archive_path, name);
-    if (comp.config.incremental) {
-        const stat: ?Io.File.Stat = path.root_dir.handle.statFile(io, path.sub_path, .{}) catch |err| switch (err) {
-            error.Canceled => |e| return e,
-            else => null, // reported below
-        };
-        try wasm.thin_members.append(comp.gpa, .{
-            .path = try path.clone(wasm.thin_member_arena.allocator()),
-            .stat = stat,
-        });
-        try comp.appendLinkerFileSystemInput(path);
-    }
+    if (comp.config.incremental) try wasm.watchLibraryFile(path);
     return path.root_dir.handle.readFileAlloc(io, path.sub_path, comp.gpa, .unlimited);
+}
+
+fn watchLibraryFile(wasm: *Wasm, path: Path) (Allocator.Error || Io.Cancelable)!void {
+    const comp = wasm.base.comp;
+    const stat: ?Io.File.Stat = path.root_dir.handle.statFile(comp.io, path.sub_path, .{}) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => null, // The caller reports it.
+    };
+    try wasm.thin_members.append(comp.gpa, .{
+        .path = try path.clone(wasm.thin_member_arena.allocator()),
+        .stat = stat,
+    });
+    try comp.appendLinkerFileSystemInput(path);
 }
 
 fn thinMembersChanged(wasm: *Wasm) Io.Cancelable!bool {
@@ -5182,6 +5251,82 @@ fn resolveSymbols(wasm: *Wasm) link.Error!void {
     }
     for (wasm.lto.needed_later.keys()) |name| try wasm.linkMemberUnlessDefined(name.slice(wasm), "<libcall>");
     try wasm.linkMembersForDiscarded();
+    try wasm.resolveHostSymbols();
+}
+
+/// Finds the undefined symbols that the host defines, and links what it needs for them. That can need
+/// more of its symbols.
+pub fn resolveHostSymbols(wasm: *Wasm) link.Error!void {
+    if (wasm.base.isRelocatable()) return; // The next link does it.
+    while (true) {
+        const len = wasm.host_symbols.count();
+        for (wasm.stub_libraries.items, 0..) |*library, library_index| {
+            for (library.symbols.keys(), library.symbols.values()) |name, dependencies| {
+                const symbol = wasm.getExistingString(name) orelse continue;
+                if (!wasm.isMissing(symbol)) continue;
+                try wasm.addHostSymbol(@intCast(library_index), symbol, dependencies);
+            }
+            // A stub library can also have the name of the import instead of that of the symbol.
+            var i: usize = 0;
+            while (i < wasm.object_function_imports.count()) : (i += 1) {
+                const import = &wasm.object_function_imports.values()[i];
+                if (!import.flags.explicit_name) continue;
+                const dependencies = library.symbols.get(import.name.slice(wasm)) orelse continue;
+                const symbol = wasm.object_function_imports.keys()[i];
+                if (!wasm.isMissing(symbol)) continue;
+                try wasm.addHostSymbol(@intCast(library_index), symbol, dependencies);
+            }
+        }
+        if (wasm.host_symbols.count() == len) return;
+        try wasm.linkMembersForDiscarded();
+    }
+}
+
+/// Whether the output needs the host to define the symbol. Without a dynamic linker, an undefined weak
+/// symbol is null.
+fn isMissing(wasm: *const Wasm, name: String) bool {
+    return switch (wasm.symbolState(name)) {
+        .undefined => true,
+        .weak_undefined => wasm.pic != .none and !wasm.isHiddenReference(name),
+        .absent, .defined => false,
+    };
+}
+
+fn addHostSymbol(wasm: *Wasm, library: u32, symbol: String, dependencies: []const []const u8) link.Error!void {
+    const comp = wasm.base.comp;
+    if ((try wasm.host_symbols.getOrPut(comp.gpa, symbol)).found_existing) return; // The first library wins.
+    for (dependencies) |name| {
+        const string = try wasm.internString(name);
+        try wasm.lto.addRoot(wasm, name);
+        if (wasm.symbolState(string) != .defined) {
+            const member = wasm.lazy_symbols.get(name);
+            if (wasm.lto.stage == .objects) {
+                const lazy_member = if (member) |i| &wasm.lazy_members.items[i] else null;
+                if (try wasm.lto.needLater(comp.gpa, string, lazy_member)) continue;
+            }
+            if (member) |i| try wasm.linkMember(i, name, .{ .file = .{ .stub_library = library } });
+        }
+        if (wasm.symbolState(string) == .defined or wasm.definesIfExported(string)) {
+            try wasm.host_dependencies.put(comp.gpa, string, {});
+        } else {
+            comp.link_diags.addError("{f}: undefined symbol: {f}, which the host needs for {f}", .{
+                wasm.stub_libraries.items[library].path, string.fmtSymbol(wasm), symbol.fmtSymbol(wasm),
+            });
+        }
+    }
+}
+
+/// Whether the linker defines the symbol if no input does.
+fn definesIfExported(wasm: *const Wasm, name: String) bool {
+    inline for (.{ "__stack_pointer", "__wasm_call_ctors", "__tls_base", "__tls_size", "__tls_align", "__wasm_init_tls" }) |field| {
+        if (name == @field(wasm.preloaded_strings, field)) return true;
+    }
+    return ObjectDataImport.Resolution.fromSyntheticName(wasm, name) != null;
+}
+
+/// Whether an option or a library says that the host can define the symbol.
+pub fn isAllowedUndefined(wasm: *const Wasm, name: String) bool {
+    return wasm.allowed_undefined.contains(name) or wasm.host_symbols.contains(name);
 }
 
 /// Looks in the static libraries for symbols that the owner of a COMDAT group did not define.
@@ -5666,6 +5811,10 @@ pub fn deinit(wasm: *Wasm) void {
     wasm.optional_exports.deinit(gpa);
     for (wasm.shared_libraries.items) |*library| library.deinit(gpa);
     wasm.shared_libraries.deinit(gpa);
+    for (wasm.stub_libraries.items) |*library| library.deinit(gpa);
+    wasm.stub_libraries.deinit(gpa);
+    wasm.host_symbols.deinit(gpa);
+    wasm.host_dependencies.deinit(gpa);
 
     wasm.func_types.deinit(gpa);
     wasm.function_exports.deinit(gpa);
@@ -5696,6 +5845,7 @@ pub fn deinit(wasm: *Wasm) void {
     wasm.tls_accesses.deinit(gpa);
     wasm.relative_accesses.deinit(gpa);
     wasm.data_pointers.deinit(gpa);
+    wasm.fixed_accesses.deinit(gpa);
     wasm.section_bounds.deinit(gpa);
 
     wasm.string_bytes.deinit(gpa);
@@ -6101,6 +6251,8 @@ fn forgetInputs(wasm: *Wasm) void {
     wasm.lazy_members.clearRetainingCapacity();
     for (wasm.shared_libraries.items) |*library| library.deinit(gpa);
     wasm.shared_libraries.clearRetainingCapacity();
+    for (wasm.stub_libraries.items) |*library| library.deinit(gpa);
+    wasm.stub_libraries.clearRetainingCapacity();
     for (wasm.input_contents.items) |*contents| contents.deinit(comp);
     wasm.lto.restore(gpa, 0, 0);
     inline for (Checkpoint.list_names) |name| {
@@ -6199,6 +6351,7 @@ fn resetSymbols(wasm: *Wasm) void {
         "tls_accesses",
         "relative_accesses",
         "data_pointers",
+        "fixed_accesses",
         "section_bounds",
         "global_imports",
         "tags",
@@ -6218,6 +6371,8 @@ fn resetSymbols(wasm: *Wasm) void {
         "zcu_defined",
         "zcu_undefined",
         "zcu_overridden",
+        "host_symbols",
+        "host_dependencies",
         "optional_exports",
         "zcu_function_types",
     }) |field_name| @field(wasm, field_name).clearRetainingCapacity();
@@ -6310,6 +6465,7 @@ fn markInputs(wasm: *Wasm) link.Error!void {
     }
 
     for (wasm.export_symbol_names) |name| try wasm.markExport(try wasm.internString(name));
+    for (wasm.host_dependencies.keys()) |name| try wasm.markExport(name);
     if (!is_obj) {
         for (wasm.options.export_if_defined) |name| try wasm.markExportIfDefined(name);
         // As `wasm-ld`, export what the linker defines.
@@ -6540,7 +6696,13 @@ fn allowsDynamicSymbol(wasm: *const Wasm, flags: SymbolFlags) bool {
 /// Whether position-independent code has to get the address from an import, because another
 /// module can define the symbol.
 pub fn isDynamicSymbol(wasm: *const Wasm, got: GotGlobal) bool {
-    if (wasm.pic == .none) return false;
+    if (wasm.pic == .none) {
+        if (got != .data_import or !wasm.importsData()) return false;
+        const name = got.data_import;
+        const import = wasm.object_data_imports.getPtr(name) orelse return false;
+        return import.resolution == .unresolved and !import.flags.visibility_hidden and
+            !wasm.fixed_accesses.contains(name) and !wasm.flush_buffer.data_exports.contains(name);
+    }
     const flags: SymbolFlags, const defined = switch (got) {
         .data, .function, .data_export => return false,
         .data_import => |name| symbol: {
@@ -6586,6 +6748,7 @@ pub fn externGot(wasm: *const Wasm, nav_index: InternPool.Nav.Index) ?GotGlobal 
 pub fn objectCallsConstructors(wasm: *const Wasm) bool {
     const name = wasm.preloaded_strings.__wasm_call_ctors;
     if (wasm.symbolState(name) != .absent or wasm.entry_name == name.toOptional()) return true;
+    if (wasm.host_dependencies.contains(name)) return true;
     for (wasm.export_symbol_names) |exp_name| if (mem.eql(u8, exp_name, "__wasm_call_ctors")) return true;
     return false;
 }
@@ -6966,6 +7129,7 @@ fn markRelocations(
     object_index: ObjectIndex,
 ) link.Error!void {
     const gpa = wasm.base.comp.gpa;
+    const imports_data = wasm.importsData();
     for (relocs.slice.tags(wasm), relocs.slice.pointees(wasm), relocs.slice.offsets(wasm)) |tag, pointee, offset| {
         if (offset >= relocs.end) break;
         const supported = switch (tag) {
@@ -7068,6 +7232,7 @@ fn markRelocations(
                     else => {},
                 }
                 if (location == .data) try wasm.markDataPointer(.{ .data_import = name });
+                if (imports_data and !(location == .data and tag.isPointer(wasm))) try wasm.fixed_accesses.put(gpa, name, {});
                 const i = ObjectDataImport.Index.fromSymbolName(wasm, name).?;
                 try markDataImport(wasm, name, i.value(wasm), i);
             },
@@ -7142,7 +7307,7 @@ fn markRelativeAccess(wasm: *Wasm, symbol: GotGlobal, object_index: ObjectIndex)
 }
 
 fn markDataPointer(wasm: *Wasm, got: GotGlobal) Allocator.Error!void {
-    if (wasm.pic == .none) return;
+    if (wasm.pic == .none and !wasm.importsData()) return;
     try wasm.data_pointers.put(wasm.base.comp.gpa, got, {});
 }
 

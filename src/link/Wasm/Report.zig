@@ -29,6 +29,8 @@ pub const File = union(enum) {
     bitcode: Lto.File.Index,
     /// Index into `Wasm.lazy_members`.
     member: u32,
+    /// Index into `Wasm.stub_libraries`.
+    stub_library: u32,
 
     fn fmt(file: File, wasm: *const Wasm) Formatter {
         return .{ .file = file, .wasm = wasm };
@@ -46,6 +48,7 @@ pub const File = union(enum) {
                 .object => |index| .{ index.ptr(wasm).path, index.ptr(wasm).archive_member_name.slice(wasm) },
                 .bitcode => |index| .{ index.ptr(&wasm.lto).path, index.ptr(&wasm.lto).member_name },
                 .member => |index| .{ wasm.lazy_members.items[index].path, wasm.lazy_members.items[index].name },
+                .stub_library => |index| .{ wasm.stub_libraries.items[index].path, null },
             };
             try w.print("{f}", .{path});
             if (member_name) |name| try w.print("({s})", .{std.fs.path.basename(name)});
@@ -125,6 +128,11 @@ fn traceInputs(wasm: *const Wasm, w: *Io.Writer) Io.Writer.Error!void {
             if (wasm.zcu_undefined.contains(string)) try w.print("{f}: reference to {s}\n", .{ @as(File, .zcu).fmt(wasm), name });
         },
         .member => {},
+    };
+    for (wasm.stub_libraries.items) |*library| for (wasm.options.trace_symbols) |name| {
+        const string = wasm.getExistingString(name) orelse continue;
+        if (wasm.host_symbols.contains(string) and library.symbols.contains(name))
+            try w.print("{f}: importing {s}\n", .{ library.path, name });
     };
 }
 

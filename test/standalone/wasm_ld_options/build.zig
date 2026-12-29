@@ -60,7 +60,7 @@ const Context = struct {
         c.expectLinkError(&.{"-Wl,-z,stack-size=65537"}, "options.c", "16-byte aligned");
         // Without `--stack-first`, the stack comes after the data.
         const stack_last = c.b.addSystemCommand(&.{
-            c.b.graph.zig_exe, "build-exe",  "-target",      "wasm32-freestanding", if (c.linker == .lld) "-flld" else "-fno-lld",
+            c.b.graph.zig_exe, "build-exe",    "-target",            "wasm32-freestanding", if (c.linker == .lld) "-flld" else "-fno-lld",
             "-fno-entry",      "--export=get", "--global-base=1024",
         });
         stack_last.addFileArg(c.b.path("options.c"));
@@ -143,6 +143,7 @@ const Context = struct {
         c.expect(c.link(&.{"-Wl,-z,muldefs"}, &.{ "second.c", "first.c" }), &.{}, "get", "22\n");
 
         c.addReportTests();
+        c.addHostSymbolTests();
         for ([_][]const u8{ "-fno-lto", "-flto" }) |lto| {
             const command = c.linkCommand(&.{ lto, "-Wl,--allow-multiple-definition,--start-lib" }, &.{});
             command.addFileArg(c.compile("second.c", lto));
@@ -232,13 +233,64 @@ const Context = struct {
         }
     }
 
+    /// Files that say what the host defines, and data that it defines.
+    fn addHostSymbolTests(c: Context) void {
+        const b = c.b;
+        for ([_][]const u8{ "-fno-lto", "-flto" }) |lto| {
+            const archive = b.addSystemCommand(&.{ b.graph.zig_exe, "ar", "rcs" });
+            const library = archive.addOutputFileArg("libvalue.a");
+            archive.addFileArg(c.compile("second.c", lto));
+            archive.addFileArg(c.compile("unused.c", lto));
+
+            // The host needs a function that only a static library has.
+            const files = b.addWriteFiles();
+            const stub = files.add("libhost.so", "#STUB\n# comment\nmissing: value,__stack_pointer\nunneeded: not_defined\n");
+            const stub_command = c.linkCommand(&.{ lto, "-Wl,-y,missing" }, &.{});
+            for ([_]std.Build.LazyPath{ c.compile("undefined_function.c", lto), stub, library }) |file| stub_command.addFileArg(file);
+            stub_command.expectStdOutMatch("libhost.so: importing missing\n");
+            const program = c.output(stub_command);
+            const host: Preload = .{ "env", b.path("host.wat") };
+            c.expect(program, &.{host}, "call", "5\n");
+            c.expect(program, &.{host}, "value", "2\n");
+
+            const without_library = c.linkCommand(&.{lto}, &.{});
+            for ([_]std.Build.LazyPath{ c.compile("undefined_function.c", lto), stub }) |file| without_library.addFileArg(file);
+            without_library.expectStdErrMatch("undefined symbol: value");
+            without_library.expectExitCode(1);
+            _ = c.output(without_library);
+
+            const with_imports = b.addWriteFiles();
+            const imports_library = with_imports.addCopyFile(library, "libvalue.a");
+            _ = with_imports.add("libvalue.imports", "# comment\nmissing\n");
+            const imports_command = c.linkCommand(&.{lto}, &.{});
+            for ([_]std.Build.LazyPath{ c.compile("undefined_function.c", lto), imports_library }) |file| imports_command.addFileArg(file);
+            c.expect(c.output(imports_command), &.{host}, "call", "5\n");
+        }
+
+        const options: []const []const u8 = &.{"-Wl,--experimental-pic,--unresolved-symbols=import-dynamic"};
+        for ([_][]const u8{ "-fPIC", "-DONLY_POINTERS" }) |flag| {
+            const command = c.linkCommand(options, &.{});
+            command.addFileArg(c.compile("imported_data.c", flag));
+            const preloads: []const Preload = &.{ .{ "GOT.mem", b.path("got_mem.wat") }, .{ "program", c.output(command) } };
+            c.expect(b.path("data_user.wat"), preloads, "check", "7\n");
+        }
+        // For this program, `wasm-ld` makes code that is not position-independent.
+        if (c.linker == .wazig) {
+            const lto = c.link(&.{ "-flto", "-fPIC", options[0] }, &.{"imported_data.c"});
+            const preloads: []const Preload = &.{ .{ "GOT.mem", b.path("got_mem.wat") }, .{ "program", lto } };
+            c.expect(b.path("data_user.wat"), preloads, "check", "7\n");
+        }
+        // Code that is not position-independent needs the address at link time.
+        c.expectLinkError(options, "imported_data.c", "recompile with -fPIC");
+    }
+
     fn expectText(c: Context, file: std.Build.LazyPath, expected: []const []const u8) void {
         const check = c.b.addCheckFile(file, .{ .expected_matches = expected });
         c.link_step.dependOn(&check.step);
     }
 
-    fn compile(c: Context, source: []const u8, lto: []const u8) std.Build.LazyPath {
-        const command = c.b.addSystemCommand(&.{ c.b.graph.zig_exe, "cc", "-target", "wasm32-freestanding", "-fno-sanitize=undefined", "-c", lto });
+    fn compile(c: Context, source: []const u8, flag: []const u8) std.Build.LazyPath {
+        const command = c.b.addSystemCommand(&.{ c.b.graph.zig_exe, "cc", "-target", "wasm32-freestanding", "-fno-sanitize=undefined", "-c", flag });
         command.addFileArg(c.b.path(source));
         return command.addPrefixedOutputFileArg("-o", "object.o");
     }

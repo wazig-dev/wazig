@@ -2282,7 +2282,22 @@ fn hashThinArchiveMembers(man: *Cache.Manifest, archive: Input.Object) Allocator
         _ = try man.addInputPath(try Archive.thinMemberPath(arena, archive.path, member.name), .{});
     }
 }
-pub fn hashInputs(man: *Cache.Manifest, link_inputs: []const Input) !void {
+
+/// Next to a static library, there can be a file with symbols that the host of a WebAssembly module
+/// defines.
+fn hashImportsFile(man: *Cache.Manifest, archive: Input.Object) !void {
+    const io = man.cache.io;
+    var arena_allocator: std.heap.ArenaAllocator = .init(man.cache.gpa);
+    defer arena_allocator.deinit();
+    const path = try File.Wasm.StubLibrary.importsPath(arena_allocator.allocator(), archive.path);
+    path.root_dir.handle.access(io, path.sub_path, .{}) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => return, // The linker reports it if there is one.
+    };
+    _ = try man.addInputPath(path, .{});
+}
+
+pub fn hashInputs(man: *Cache.Manifest, link_inputs: []const Input, target: *const std.Target) !void {
     for (link_inputs) |link_input| {
         man.hash.add(@as(@typeInfo(Input).@"union".tag_type.?, link_input));
         switch (link_input) {
@@ -2294,7 +2309,10 @@ pub fn hashInputs(man: *Cache.Manifest, link_inputs: []const Input) !void {
                 man.hash.add(obj.must_link);
                 man.hash.add(obj.lazy);
                 man.hash.add(obj.hidden);
-                if (link_input == .archive) try hashThinArchiveMembers(man, obj);
+                if (link_input == .archive) {
+                    try hashThinArchiveMembers(man, obj);
+                    if (target.ofmt == .wasm) try hashImportsFile(man, obj);
+                }
             },
             .res => |res| {
                 _ = try man.addInputPath(res.path, .{

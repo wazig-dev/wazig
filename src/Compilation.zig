@@ -3984,7 +3984,7 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
         cache_helpers.addModule(&man.hash, comp.root_mod);
     }
 
-    try link.hashInputs(man, comp.link_inputs);
+    try link.hashInputs(man, comp.link_inputs, &comp.root_mod.resolved_target.result);
 
     var arena_allocator: std.heap.ArenaAllocator = .init(comp.gpa);
     defer arena_allocator.deinit();
