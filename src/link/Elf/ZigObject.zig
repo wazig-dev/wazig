@@ -1903,10 +1903,9 @@ pub fn updateExports(
         const exp_name = exp.opts.name.toSlice(&zcu.intern_pool);
 
         const global_sym_index = try self.getGlobalSymbol(elf_file, exp_name, null);
-        const global_sym = self.symbol(global_sym_index);
-        const global_esym = &self.symtab.items(.elf_sym)[global_sym.esym_index];
+        const global_esym_index = self.symbol(global_sym_index).esym_index;
 
-        if (global_esym.st_shndx != std.elf.SHN_UNDEF and exp.opts.linkage == .weak) {
+        if (self.symtab.items(.elf_sym)[global_esym_index].st_shndx != elf.SHN_UNDEF and exp.opts.linkage == .weak) {
             // The symbol is already defined by a previous export, so ignore this weak export.
             continue;
         }
@@ -1946,6 +1945,9 @@ pub fn updateExports(
         try metadata.exports.append(gpa, global_sym_index);
 
         const value = self.symbol(sym_index).value;
+        // Get these pointers only now, because getting `metadata` can add symbols.
+        const global_sym = self.symbol(global_sym_index);
+        const global_esym = &self.symtab.items(.elf_sym)[global_esym_index];
         global_sym.value = value;
         global_sym.flags.weak = exp.opts.linkage == .weak;
         global_sym.version_index = elf_file.default_sym_version;
@@ -1955,7 +1957,7 @@ pub fn updateExports(
         global_esym.st_info = (stb_bits << 4) | stt_bits;
         global_esym.st_name = name_off;
         global_esym.st_size = esym.st_size;
-        self.symtab.items(.shndx)[global_sym.esym_index] = esym_shndx;
+        self.symtab.items(.shndx)[global_esym_index] = esym_shndx;
     }
 }
 

@@ -45,6 +45,30 @@ test "exporting comptime-known value" {
     try expect(S.exporting_comptime_known_value_foo == 10);
 }
 
+test "exporting many comptime-known values" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_c) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    // Enough to make the linker enlarge its lists of symbols while it adds the exports, at least if this
+    // file is compiled on its own.
+    const count = 1000;
+    const S = struct {
+        const exported: [count]*const u32 = pointers: {
+            @setEvalBranchQuota(1_000_000);
+            var pointers: [count]*const u32 = undefined;
+            for (&pointers, 0..) |*pointer, i| {
+                const name = "exporting_many_" ++ .{ '0' + i / 100, '0' + i / 10 % 10, '0' + i % 10 };
+                const x: u32 = 5000 + i;
+                @export(&x, .{ .name = name });
+                pointer.* = @extern(*const u32, .{ .name = name });
+            }
+            break :pointers pointers;
+        };
+    };
+    for (&S.exported, 5000..) |pointer, expected| try expect(pointer.* == expected);
+}
+
 const NameOfLocal = struct {
     const exported: u32 = 1;
     var local: u32 = 2;

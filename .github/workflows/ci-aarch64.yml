@@ -79,6 +79,8 @@ jobs:
             "$zig" test --zig-lib-dir lib -fno-llvm $flags test/behavior.zig || failed=1
             echo "::endgroup::"
           done
+          # With few other symbols, its exports make the linker enlarge its lists.
+          "$zig" test --zig-lib-dir lib -fno-llvm test/behavior/export_builtin.zig || failed=1
           exit "$failed"
 
       - name: Build programs for Windows with wazig's own COFF linker
