@@ -17414,6 +17414,9 @@ test "structs as variadic arguments" {
 }
 
 test "structs read by a variadic function" {
+    // Clang does not pass structs of 16 bytes in the way that `va_arg` reads them, if there is only one register left.
+    if (builtin.cpu.arch == .aarch64 and builtin.os.tag == .windows) return error.SkipZigTest;
+
     const S = variadic_structs;
     const static = struct {
         extern fn c_pass_variadic_structs(read: *const fn (c_int, ...) callconv(.c) void) void;

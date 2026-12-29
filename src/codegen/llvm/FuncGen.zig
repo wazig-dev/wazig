@@ -1551,7 +1551,9 @@ fn vaArgSlot(self: *FuncGen, cc: std.lang.CallingConvention, arg_ty: Type) TodoE
             // Clang passes the first ones in registers for vectors.
             if (is_vector and cc == .x86_win) return self.failCVaArg(arg_ty);
             if (!is_vector or arg_ty.vectorLen(zcu) == 1 or (arg_ty.bitSize(zcu) == 64 and !is_float_vector)) {
-                return .{ .size = 4, .alignment = .@"4" };
+                const is_f128 = arg_ty.isRuntimeFloat() and arg_ty.floatBits(target) == 128;
+                // With soft float, it is passed like a struct.
+                return .{ .size = 4, .alignment = if (is_f128 and !isByRef(arg_ty, zcu)) .@"16" else .@"4" };
             }
             // Without registers for vectors, each element is passed on its own.
             if (is_bool_vector or !hasX86VectorRegisters(arg_ty, zcu)) return self.failCVaArg(arg_ty);
