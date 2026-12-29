@@ -799,11 +799,17 @@ test "functions with the calling convention of Windows keep xmm6 to xmm15 (x86_6
                 });
         }
         fn callsZig() callconv(win64) void {
+            zig();
+        }
+        fn callsFloats() callconv(win64) void {
             result = floats(1, 2, 3, 4, 5, 6, 7, 8);
         }
         fn callsWindows() callconv(win64) void {
             @call(.never_inline, clobbers, .{});
             result = 9;
+        }
+        noinline fn zig() void {
+            asm volatile ("xorps %%xmm15, %%xmm15" ::: .{ .xmm15 = true });
         }
         noinline fn floats(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, h: f64) f64 {
             return a + b + c + d + e + f + g + h;
@@ -874,6 +880,7 @@ test "functions with the calling convention of Windows keep xmm6 to xmm15 (x86_6
     };
     try S.check(&S.clobbers);
     try S.check(&S.callsZig);
+    try S.check(&S.callsFloats);
     try expectEqual(36, S.result);
     try S.check(&S.callsWindows);
     try expectEqual(9, S.result);

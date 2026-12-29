@@ -175537,17 +175537,22 @@ pub fn spillCallerPreservedRegs(
     cc: std.lang.CallingConvention.Tag,
     ignore_reg: Register,
     ignore_set: RegisterManager.RegisterBitSet,
+    is_noreturn: bool,
 ) !void {
     switch (cc) {
-        inline .auto, .x86_64_sysv, .x86_64_win => |tag| inline for (comptime abi.getCallerPreservedRegs(tag)) |reg|
-            if (reg != ignore_reg and !isRegInSet(ignore_set, reg) and !self.isPreservedAndFree(tag, reg))
-                try self.register_manager.getKnownReg(reg, null),
+        inline .auto, .x86_64_sysv, .x86_64_win => |tag| inline for (comptime abi.getCallerPreservedRegs(tag)) |reg| {
+            // `getKnownReg` makes this function save the register, if its caller needs it.
+            const is_not_needed = reg == ignore_reg or isRegInSet(ignore_set, reg) or
+                self.isPreservedAndFree(tag, reg) or
+                (is_noreturn and self.register_manager.isKnownRegFree(reg));
+            if (!is_not_needed) try self.register_manager.getKnownReg(reg, null);
+        },
         else => unreachable,
     }
 }
 
 /// Whether a call leaves `reg` as it was for the caller of this function, and this function has no
-/// value in it that could be larger than what the call preserves. `getReg` would make this function save it.
+/// value in it that could be larger than what the call preserves.
 fn isPreservedAndFree(self: *CodeGen, comptime cc: std.lang.CallingConvention.Tag, comptime reg: Register) bool {
     const is_preserved = comptime std.mem.findScalar(Register, abi.getCalleePreservedSseRegs(cc), reg) != null;
     return is_preserved and self.register_manager.isKnownRegFree(reg);
@@ -177734,7 +177739,12 @@ fn genCall(cg: *CodeGen, info: union(enum) {
         try cg.placeDyingArgs(inst, call_info.args)
     else
         .empty;
-    try cg.spillCallerPreservedRegs(fn_info.cc, call_info.err_ret_trace_reg, placed_regs);
+    try cg.spillCallerPreservedRegs(
+        fn_info.cc,
+        call_info.err_ret_trace_reg,
+        placed_regs,
+        fn_info.return_type == .noreturn_type,
+    );
 
     // set stack arguments first because this can clobber registers
     // also clobber spill arguments as we go
