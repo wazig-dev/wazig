@@ -3420,7 +3420,7 @@ fn airCall(cg: *CodeGen, inst: Air.Inst.Index, modifier: std.lang.CallModifier) 
 
     const varargs_buf: WValue = if (fn_info.is_var_args) buf: {
         var varargs_size: u32 = 0;
-        var varargs_align: Alignment = .fromByteUnits(1);
+        var varargs_align: Alignment = .@"4";
 
         for (args[fixed_arg_count..]) |arg| {
             const arg_ty = cg.typeOf(arg);
