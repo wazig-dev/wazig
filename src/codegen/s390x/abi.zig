@@ -16,6 +16,8 @@ pub const Class = enum {
 };
 
 pub fn classifyType(ty: Type, context: Context, zcu: *Zcu) Class {
+    const target = zcu.getTarget();
+    const is_soft_float = target.abi.float() == .soft or target.cpu.has(.s390x, .soft_float);
     tag: switch (ty.zigTypeTag(zcu)) {
         .type,
         .comptime_float,
@@ -38,9 +40,9 @@ pub fn classifyType(ty: Type, context: Context, zcu: *Zcu) Class {
             1...64 => .simple,
             else => .pointer,
         },
-        .float => switch (ty.floatBits(zcu.getTarget())) {
+        .float => switch (ty.floatBits(target)) {
             else => unreachable,
-            16, 32, 64 => return .double_or_float,
+            16, 32, 64 => return if (is_soft_float) .simple else .double_or_float,
             80 => {},
             128 => return .pointer,
         },
@@ -52,27 +54,27 @@ pub fn classifyType(ty: Type, context: Context, zcu: *Zcu) Class {
             .@"extern" => if (tag == .@"struct") switch (context) {
                 .ret => {},
                 .arg => {
-                    const size = ty.abiSize(zcu);
-                    if (size > 8) break :tag;
-                    var class: Class = .none;
-                    var field_size: u64 = 0;
+                    var single_field_ty: ?Type = null;
                     for (0..ty.structFieldCount(zcu)) |field_index| {
                         if (ty.structFieldIsComptime(field_index, zcu)) continue;
                         const field_ty = ty.fieldType(field_index, zcu);
-                        const field_class = classifyType(field_ty, context, zcu);
-                        if (field_class == .none) continue;
-                        if (class != .none) break :tag;
-                        class = field_class;
-                        field_size = field_ty.abiSize(zcu);
+                        if (field_ty.zigTypeTag(zcu) == .void) continue; // C has no such fields.
+                        // Clang also counts an empty struct or array.
+                        if (single_field_ty != null) break :tag;
+                        single_field_ty = field_ty;
                     }
-                    // An integer with more alignment than its type is not passed like the integer.
-                    if (class == .simple and field_size != size) break :tag;
-                    return class;
+                    const class = classifyType(single_field_ty orelse return .none, context, zcu);
+                    // With padding, only a float is passed like the field.
+                    return switch (class) {
+                        .none, .pointer => class,
+                        .double_or_float => if (ty.abiSize(zcu) <= 8) class else .pointer,
+                        .vector, .simple, .simple_aggregate => break :tag,
+                    };
                 },
             },
             .@"packed" => return classifyType(ty.backingIntType(zcu), context, zcu),
         },
-        .vector => return if (ty.abiSize(zcu) <= 16) .vector else .pointer,
+        .vector => return if (ty.abiSize(zcu) <= 16 and !is_soft_float and target.cpu.has(.s390x, .vector)) .vector else .pointer,
     }
     return switch (ty.abiSize(zcu)) {
         0 => .none,

@@ -17414,8 +17414,6 @@ test "structs as variadic arguments" {
 }
 
 test "structs read by a variadic function" {
-    if (builtin.zig_backend == .stage2_llvm) return error.SkipZigTest; // TODO
-
     const S = variadic_structs;
     const static = struct {
         extern fn c_pass_variadic_structs(read: *const fn (c_int, ...) callconv(.c) void) void;
@@ -17446,6 +17444,70 @@ test "struct as the result of a variadic function" {
         extern fn c_variadic_result(c_int, ...) Floats;
     };
     try expectEqual(Floats{ .a = 1, .b = 2 }, S.c_variadic_result(1, @as(c_int, 2)));
+}
+
+test "each struct read by a variadic function" {
+    const S = struct {
+        fn check(comptime name: []const u8, comptime T: type) !void {
+            const Read = fn (*const anyopaque, usize, ...) callconv(.c) c_int;
+            const functions = struct {
+                fn read(expected: *const anyopaque, size: usize, ...) callconv(.c) c_int {
+                    const expected_bytes: [*]const u8 = @ptrCast(expected);
+                    var ap = @cVaStart();
+                    defer @cVaEnd(&ap);
+                    for (0..6) |i| {
+                        const value = @cVaArg(&ap, T);
+                        if (!std.mem.eql(u8, std.mem.asBytes(&value)[0..size], expected_bytes[0..size])) return 1;
+                        if (@cVaArg(&ap, c_int) != i) return 2;
+                        if (@cVaArg(&ap, f64) != 0.5) return 3;
+                    }
+                    return 0;
+                }
+                fn pass(f: *const Read, x: *const T, size: usize) c_int {
+                    const d: f64 = 0.5;
+                    // zig fmt: off
+                    return f(
+                        x, size,
+                        x.*, @as(c_int, 0), d, x.*, @as(c_int, 1), d, x.*, @as(c_int, 2), d,
+                        x.*, @as(c_int, 3), d, x.*, @as(c_int, 4), d, x.*, @as(c_int, 5), d,
+                    );
+                    // zig fmt: on
+                }
+            };
+            var x: T = undefined;
+            for (std.mem.asBytes(&x), 1..) |*byte, i| byte.* = @intCast(i);
+            // There is only padding after the last field.
+            const fields = @typeInfo(T).@"struct".field_names;
+            const last = fields[fields.len - 1];
+            const size = @offsetOf(T, last) + @sizeOf(@FieldType(T, last));
+            try expectEqual(0, functions.pass(&functions.read, &x, size));
+
+            // Clang reads these from another address than where it passes them, if there are no registers left.
+            if (comptime switch (builtin.cpu.arch) {
+                .hexagon => @sizeOf(T) <= 8 and @sizeOf(T) != @alignOf(T),
+                .powerpc, .powerpcle => @alignOf(T) > 4,
+                .aarch64 => builtin.os.tag == .windows and @sizeOf(T) == 16,
+                else => false,
+            }) return;
+            const c_read = @extern(*const Read, .{ .name = "c_read_variadic_" ++ name });
+            const c_pass = @extern(*const fn (*const Read, *const T, usize) callconv(.c) c_int, .{ .name = "c_pass_variadic_" ++ name });
+            try expectEqual(0, functions.pass(c_read, &x, size));
+            try expectEqual(0, c_pass(&functions.read, &x, size));
+        }
+    };
+    try S.check("u8", extern struct { a: u8 });
+    try S.check("3_u8", extern struct { a: [3]u8 });
+    try S.check("f32", extern struct { a: f32 });
+    try S.check("2_i32", extern struct { a: [2]i32 });
+    try S.check("2_f32", extern struct { a: f32, b: f32 });
+    try S.check("2_f64", extern struct { a: f64, b: f64 });
+    try S.check("5_f32", extern struct { a: [5]f32 });
+    try S.check("i64_f32", extern struct { a: i64, b: f32 });
+    try S.check("f64_i32", extern struct { a: f64, b: i32 });
+    try S.check("3_i64", extern struct { a: [3]i64 });
+    try S.check("i32_align_8", extern struct { a: i32 align(8) });
+    // https://github.com/wazig-dev/wazig/issues/289
+    if (builtin.zig_backend != .stage2_x86_64) try S.check("i32_align_16", extern struct { a: i32 align(16) });
 }
 
 test "struct of an integer and a double" {
@@ -17641,6 +17703,40 @@ const VariadicVectors = struct {
         }.read;
     }
 
+    /// Clang passes some vectors in a different way than `va_arg` expects. Often this is because LLVM has no
+    /// registers for them, and splits them.
+    fn clangReadsWhatItPasses(len: comptime_int, T: type) bool {
+        const size = @sizeOf(@Vector(len, T));
+        const is_big_endian = builtin.cpu.arch.endian() == .big;
+        const is_power_of_two = std.math.isPowerOfTwo(len);
+        return switch (builtin.cpu.arch) {
+            .aarch64 => builtin.os.tag != .windows or size <= 4,
+            .aarch64_be, .mips => size >= 4,
+            .arm, .armeb, .thumb, .thumbeb => if (size <= 4)
+                size == 4 or !is_big_endian
+            else if (!is_power_of_two)
+                true
+            else if (builtin.abi.float() == .hard and builtin.cpu.has(.arm, .neon))
+                !is_big_endian or @sizeOf(T) == 8 or size > 16
+            else
+                @sizeOf(T) >= 4,
+            .hexagon => size <= 8 and !(len == 2 and T == f32),
+            .mips64 => size >= 8,
+            .powerpc, .powerpcle => len == 1 and T == u32,
+            .powerpc64, .powerpc64le => size < 16 or size == 16 and builtin.cpu.has(.powerpc, .vsx),
+            .s390x => is_power_of_two or size > 8,
+            // Clang aligns the arguments to only 16 bytes, but aligns more to read larger vectors.
+            .wasm32, .wasm64 => @bitSizeOf(@Vector(len, T)) <= 128,
+            .x86 => if (len == 1 or size == 8 and T != f32)
+                true
+            else
+                size == 16 and builtin.cpu.has(.x86, .sse2) or size == 32 and builtin.cpu.has(.x86, .avx),
+            .x86_64 => builtin.os.tag != .windows or len == 1 or
+                size == 16 or size > 16 and size <= 32 and builtin.cpu.has(.x86, .avx),
+            else => true,
+        };
+    }
+
     fn check(comptime len: comptime_int, comptime T: type) !void {
         const V = @Vector(len, T);
         const Read = @TypeOf(read(len, T));
@@ -17659,20 +17755,20 @@ const VariadicVectors = struct {
         var v: [10]V = undefined;
         for (&v, 0..) |*x, i| x.* = in[i * len ..][0..len].*;
 
-        // For WebAssembly, clang aligns the arguments to only 16 bytes, but aligns more to read larger vectors.
-        const llvm_can_pass = @bitSizeOf(V) <= 128 or !builtin.cpu.arch.isWasm();
-
+        const c_can_read = comptime clangReadsWhatItPasses(len, T);
         var out: [10 * len]T = undefined;
-        if (builtin.zig_backend != .stage2_llvm or llvm_can_pass) {
+        const is_wasm_backend = builtin.zig_backend == .stage2_wasm;
+        if (c_can_read or is_wasm_backend) {
             pass(c_read, &out, v);
             try expectEqual(in, out);
         }
-        if (builtin.zig_backend == .stage2_llvm) return; // TODO
+        // Then `@cVaArg` is a compile error for most of these.
+        if (!c_can_read and !is_wasm_backend) return;
 
         out = undefined;
         pass(&read(len, T), &out, v);
         try expectEqual(in, out);
-        if (llvm_can_pass) {
+        if (c_can_read) {
             out = undefined;
             c_pass(&read(len, T), &out, &in);
             try expectEqual(in, out);
@@ -17708,9 +17804,8 @@ const VariadicVectors = struct {
 };
 
 test "vectors as variadic arguments" {
-    if (builtin.zig_backend == .stage2_llvm and !builtin.cpu.arch.isWasm()) return error.SkipZigTest; // TODO
     // Clang passes small vectors in memory, but reads them from the argument itself.
-    if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .windows) return error.SkipZigTest;
+    if (builtin.zig_backend != .stage2_llvm and builtin.cpu.arch == .x86_64 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     try VariadicVectors.check(1, u8);
     try VariadicVectors.check(3, u8);
@@ -17837,6 +17932,48 @@ test "small vectors after the registers are used up" {
     const expected = S.sum(.{ 1, 2 }, .{ 3, 4 }, .{ 5, 6 }, .{ 7, 8 }, .{ 9, 10 }, .{ 11, 12 }, .{ 13, 14 }, .{ 15, 16 }, .{ 17, 18 }, .{ 19, 20 }, 21, .{ 22, 23 }, 24);
     try expectEqual(expected, S.c_sum_vectors(.{ 1, 2 }, .{ 3, 4 }, .{ 5, 6 }, .{ 7, 8 }, .{ 9, 10 }, .{ 11, 12 }, .{ 13, 14 }, .{ 15, 16 }, .{ 17, 18 }, .{ 19, 20 }, 21, .{ 22, 23 }, 24));
     try expectEqual(expected, S.c_call_sum_vectors(&S.sum));
+}
+
+test "vectors of bool as variadic arguments" {
+    if (builtin.cpu.arch.isWasm()) return error.SkipZigTest; // see "vectors as variadic arguments"
+    switch (builtin.cpu.arch) {
+        // LLVM passes each `bool` on its own, or in another place than C expects.
+        .hexagon, .mips64, .powerpc, .powerpcle, .s390x, .x86 => return error.SkipZigTest,
+        else => if (builtin.abi.isAndroid() or (builtin.cpu.arch == .x86_64 and builtin.os.tag == .windows)) return error.SkipZigTest,
+    }
+
+    const V = @Vector(32, bool);
+    const S = struct {
+        fn read(out: [*]V, ...) callconv(.c) void {
+            var ap = @cVaStart();
+            defer @cVaEnd(&ap);
+            for (0..6) |i| {
+                expectEqual(@as(c_int, @intCast(i)), @cVaArg(&ap, c_int)) catch @panic("test failure");
+                out[i] = @cVaArg(&ap, V);
+            }
+        }
+        fn pass(f: *const @TypeOf(read), out: [*]V, v: *const [6]V) void {
+            // zig fmt: off
+            f(
+                out,
+                @as(c_int, 0), v[0], @as(c_int, 1), v[1], @as(c_int, 2), v[2],
+                @as(c_int, 3), v[3], @as(c_int, 4), v[4], @as(c_int, 5), v[5],
+            );
+            // zig fmt: on
+        }
+        extern fn c_read_variadic_vectors_32_bool(out: [*]V, ...) void;
+        extern fn c_pass_variadic_vectors_32_bool(f: *const @TypeOf(read), out: [*]V, in: [*]const V) void;
+    };
+    var in: [6]V = undefined;
+    for (&in, 0..) |*v, i| v.* = @bitCast(@as(u32, 0x8123_4567) *% @as(u32, @intCast(i + 1)));
+
+    var out: [3][6]V = undefined;
+    S.pass(&S.c_read_variadic_vectors_32_bool, &out[0], &in);
+    S.c_pass_variadic_vectors_32_bool(&S.read, &out[1], &in);
+    S.pass(&S.read, &out[2], &in);
+    for (out) |result| for (in, result) |expected, actual| {
+        try expectEqual(@as([32]bool, expected), @as([32]bool, actual));
+    };
 }
 
 const preserve_none_cc: ?std.lang.CallingConvention = if (builtin.zig_backend != .stage2_llvm)

@@ -197,8 +197,8 @@ test "vectors with one element in memory" {
 test "variadic function with vectors with one element" {
     if (builtin.cpu.arch.isAARCH64() and builtin.os.tag == .windows) return error.SkipZigTest; // LLVM also gives a wrong result for C
     if (builtin.zig_backend != .stage2_llvm) return error.SkipZigTest;
+    if (builtin.cpu.arch == .x86 and builtin.abi == .msvc) return error.SkipZigTest; // the same
     if (builtin.cpu.arch.isSPARC()) return error.SkipZigTest; // https://github.com/ziglang/zig/issues/23718
-    if (builtin.cpu.arch == .s390x) return error.SkipZigTest; // https://github.com/ziglang/zig/issues/21350
 
     const S = struct {
         fn sum(count: c_int, ...) callconv(.c) i64 {

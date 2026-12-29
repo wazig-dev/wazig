@@ -358,11 +358,9 @@ test "overflowed frame varargs" {
         return error.SkipZigTest;
     }
     if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .windows and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest; // TODO
-    if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest; // https://codeberg.org/ziglang/zig/issues/37448
     if (builtin.cpu.arch == .s390x and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/ziglang/zig/issues/21350
     if (builtin.cpu.arch.isSPARC() and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/ziglang/zig/issues/23718
     if (builtin.cpu.arch.isRISCV() and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/ziglang/zig/issues/25064
-    if (builtin.cpu.arch.isPowerpc() and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest; // https://codeberg.org/ziglang/zig/issues/37431
 
     const S = struct {
         fn foo(out: *[3]u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, ...) callconv(.c) void {
@@ -433,8 +431,13 @@ test "vector register count of variadic functions on x86_64" {
 
 test "vectors and structs as variadic arguments" {
     switch (builtin.zig_backend) {
-        .stage2_x86_64, .stage2_aarch64, .stage2_wasm => {},
+        .stage2_x86_64, .stage2_aarch64, .stage2_wasm, .stage2_llvm => {},
         else => return error.SkipZigTest, // TODO
+    }
+    if (builtin.zig_backend == .stage2_llvm) {
+        if (builtin.cpu.arch.isSPARC()) return error.SkipZigTest; // TODO
+        if (builtin.cpu.arch == .hexagon and !builtin.abi.isMusl()) return error.SkipZigTest; // TODO
+        if (builtin.cpu.arch == .powerpc64 and builtin.abi.isGnu()) return error.SkipZigTest; // TODO
     }
 
     const S = struct {
@@ -497,7 +500,29 @@ test "vectors and structs as variadic arguments" {
             try std.testing.expectEqual(77, R.ignore(0, v[0], v[1], @as(c_int, 77)));
         }
 
+        fn hasVector(comptime len: comptime_int, comptime T: type) bool {
+            if (builtin.zig_backend != .stage2_llvm) return builtin.os.tag != .windows or len * @sizeOf(T) == 16;
+
+            const size = @sizeOf(@Vector(len, T));
+            // LLVM passes some vectors in parts, or in registers that are not in the list. Then `@cVaArg` is a
+            // compile error.
+            return switch (builtin.cpu.arch) {
+                .aarch64 => builtin.os.tag != .windows or size <= 4,
+                .arm, .thumb => !builtin.abi.isAndroid() and (@sizeOf(T) >= 4 or size <= 4 or
+                    (builtin.abi.float() == .hard and builtin.cpu.has(.arm, .neon))),
+                .armeb, .thumbeb => size <= 4,
+                .hexagon => T != f32 and std.math.isPowerOfTwo(len),
+                .powerpc, .powerpcle => false,
+                .powerpc64, .powerpc64le => builtin.cpu.has(.powerpc, .vsx),
+                .wasm32, .wasm64 => size <= 16,
+                .x86 => builtin.abi != .msvc and builtin.cpu.has(.x86, .sse2),
+                .x86_64 => !builtin.cpu.has(.x86, .soft_float) and (builtin.os.tag != .windows or size == 16),
+                else => true,
+            };
+        }
+
         fn checkVector(comptime len: comptime_int, comptime T: type) !void {
+            if (comptime !hasVector(len, T)) return;
             var v: [10]@Vector(len, T) = undefined;
             for (&v, 0..) |*x, i| {
                 var array: [len]T = undefined;
@@ -520,15 +545,16 @@ test "vectors and structs as variadic arguments" {
     try S.checkVector(4, i32);
     try S.checkVector(4, f32);
     try S.checkVector(2, f64);
-    if (builtin.os.tag != .windows) {
-        try S.checkVector(1, u8);
-        try S.checkVector(4, u8);
-        try S.checkVector(2, i32);
-        try S.checkVector(3, u32);
-        try S.checkVector(8, f32);
-        try S.checkVector(8, u64);
-    }
+    try S.checkVector(1, u8);
+    try S.checkVector(4, u8);
+    try S.checkVector(2, i32);
+    try S.checkVector(3, u32);
+    try S.checkVector(8, f32);
+    try S.checkVector(8, u64);
+    try S.checkStruct(extern struct { a: u8, b: u8, c: u8 });
     try S.checkStruct(extern struct { a: i32, b: i32 });
+    // https://github.com/wazig-dev/wazig/issues/289
+    if (builtin.zig_backend != .stage2_x86_64) try S.checkStruct(extern struct { a: i32 align(16) });
     try S.checkStruct(extern struct { a: f32 });
     try S.checkStruct(extern struct { a: f32, b: f32, c: f32 });
     try S.checkStruct(extern struct { a: f64, b: f64 });
@@ -540,6 +566,42 @@ test "vectors and structs as variadic arguments" {
     try S.checkStruct(extern struct { a: u128 });
     const Large = extern struct { a: [1024]u8, b: u64 };
     try S.check(@as([10]Large, @splat(.{ .a = @splat(5), .b = 6 })));
-    try S.check(@as([10]i128, .{ -1, 2, -3, 4, 5, 6, 7, 8, 9, std.math.minInt(i128) }));
+    if (builtin.zig_backend != .stage2_llvm or !builtin.cpu.arch.isPowerPC32()) {
+        try S.check(@as([10]i128, .{ -1, 2, -3, 4, 5, 6, 7, 8, 9, std.math.minInt(i128) }));
+    }
     if (!builtin.os.tag.isDarwin()) try S.check(@as([10]f128, .{ -1, 2, -3, 4, 5, 6, 7, 8, 9, 0.5 }));
+}
+
+test "types without bits as variadic arguments" {
+    switch (builtin.zig_backend) {
+        .stage2_x86_64, .stage2_aarch64, .stage2_wasm, .stage2_llvm => {},
+        else => return error.SkipZigTest, // TODO
+    }
+    if (builtin.cpu.arch.isSPARC()) return error.SkipZigTest; // TODO
+
+    const S = struct {
+        const Empty = extern struct {};
+
+        fn read(_: c_int, ...) callconv(.c) c_int {
+            var ap = @cVaStart();
+            defer @cVaEnd(&ap);
+            for (0..10) |i| {
+                _ = @cVaArg(&ap, Empty);
+                if (@cVaArg(&ap, c_int) != i) return 1;
+                _ = @cVaArg(&ap, u0);
+            }
+            return @cVaArg(&ap, c_int);
+        }
+    };
+    const e: S.Empty = .{};
+    const z: u0 = 0;
+    // zig fmt: off
+    const result = S.read(
+        0,
+        e, @as(c_int, 0), z, e, @as(c_int, 1), z, e, @as(c_int, 2), z, e, @as(c_int, 3), z, e, @as(c_int, 4), z,
+        e, @as(c_int, 5), z, e, @as(c_int, 6), z, e, @as(c_int, 7), z, e, @as(c_int, 8), z, e, @as(c_int, 9), z,
+        @as(c_int, 1000),
+    );
+    // zig fmt: on
+    try expect(result == 1000);
 }

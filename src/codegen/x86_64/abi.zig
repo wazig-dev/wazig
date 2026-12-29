@@ -248,7 +248,11 @@ pub fn classifySystemV(ty: Type, zcu: *Zcu, target: *const std.Target, ctx: Cont
             if (unaligned_size <= 4) return Class.one_integer;
             if (unaligned_size == 8 * 1 * 1 and len == 1) {
                 if (ctx == .arg and elem_ty.isRuntimeFloat()) return Class.stack; // what?
-                if (ctx != .other and !elem_ty.isRuntimeFloat() and target.os.tag == .freebsd) return Class.one_integer; // who?
+                // See `classifyIntegerMMXAsSSE` in clang.
+                if (ctx != .other and !elem_ty.isRuntimeFloat()) switch (target.os.tag) {
+                    .freebsd, .ps4, .ps5 => return Class.one_integer,
+                    else => |tag| if (tag.isDarwin()) return Class.one_integer,
+                };
             }
             if (unaligned_size <= 8 * 1) return .{ .sse, .none, .none, .none, .none, .none, .none, .none };
             if (unaligned_size <= 8 * 2) return .{ .sse, .sseup, .none, .none, .none, .none, .none, .none };

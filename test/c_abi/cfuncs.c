@@ -16909,6 +16909,40 @@ struct VariadicFloats c_variadic_result(int a, ...) {
     va_end(ap);
     return result;
 }
+
+// The other arguments show if too much or too little was read for a struct.
+#define VARIADIC_STRUCT(name, fields) \
+    struct Variadic_##name { fields }; \
+    int c_read_variadic_##name(const void *expected, size_t size, ...) { \
+        va_list ap; \
+        va_start(ap, size); \
+        int result = 0; \
+        for (int i = 0; i < 6; i++) { \
+            struct Variadic_##name x = va_arg(ap, struct Variadic_##name); \
+            if (memcmp(&x, expected, size) != 0) result = 1; \
+            if (va_arg(ap, int) != i) result = 2; \
+            if (va_arg(ap, double) != 0.5) result = 3; \
+            if (result != 0) break; \
+        } \
+        va_end(ap); \
+        return result; \
+    } \
+    int c_pass_variadic_##name(int (*read)(const void *expected, size_t size, ...), const struct Variadic_##name *x, size_t size) { \
+        return read(x, size, *x, 0, 0.5, *x, 1, 0.5, *x, 2, 0.5, *x, 3, 0.5, *x, 4, 0.5, *x, 5, 0.5); \
+    }
+VARIADIC_STRUCT(u8, uint8_t a;)
+VARIADIC_STRUCT(3_u8, uint8_t a[3];)
+VARIADIC_STRUCT(f32, float a;)
+VARIADIC_STRUCT(2_i32, int32_t a[2];)
+VARIADIC_STRUCT(2_f32, float a; float b;)
+VARIADIC_STRUCT(2_f64, double a; double b;)
+VARIADIC_STRUCT(5_f32, float a[5];)
+VARIADIC_STRUCT(i64_f32, int64_t a; float b;)
+VARIADIC_STRUCT(f64_i32, double a; int32_t b;)
+VARIADIC_STRUCT(3_i64, int64_t a[3];)
+VARIADIC_STRUCT(i32_align_8, alignas(8) int32_t a;)
+VARIADIC_STRUCT(i32_align_16, alignas(16) int32_t a;)
+
 struct VariadicMixed c_struct_i32_f64(struct VariadicMixed x) {
     return (struct VariadicMixed){-x.a, -x.b};
 }
@@ -17044,6 +17078,22 @@ SECOND_VECTOR_1(i128, __int128)
             memcpy(vector, elems, len * sizeof(type)); \
         } \
     } while (0)
+
+#if !(defined(__i386__) && defined(_WIN32)) && !defined(__wasm__)
+/* The integers show if the size of a vector is wrong. */
+void c_read_variadic_vectors_32_bool(Vector_32_bool *out, ...) {
+    va_list ap;
+    va_start(ap, out);
+    for (int i = 0; i < 6; i++) {
+        assert_or_panic(va_arg(ap, int) == i);
+        out[i] = va_arg(ap, Vector_32_bool);
+    }
+    va_end(ap);
+}
+void c_pass_variadic_vectors_32_bool(void (*read)(Vector_32_bool *out, ...), Vector_32_bool *out, const Vector_32_bool *in) {
+    read(out, 0, in[0], 1, in[1], 2, in[2], 3, in[3], 4, in[4], 5, in[5]);
+}
+#endif
 
 /* The integers show if the size of a vector is wrong. There are more vectors than registers for them. */
 #define VARIADIC_VECTORS(len, name, type) \

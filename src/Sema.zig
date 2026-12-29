@@ -21216,6 +21216,11 @@ fn zirCVaArg(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) C
     }
 
     try sema.requireRuntimeBlock(block, src, null);
+    if (try arg_ty.onePossibleValue(sema.pt)) |opv| {
+        // C passes nothing for an empty struct, but `coerceVarArgParam` turns a `u0` into a `c_uint`.
+        if (arg_ty.isAbiInt(zcu)) _ = try block.addTyOp(.c_va_arg, .c_int, va_list_ref);
+        return .fromValue(opv);
+    }
     return block.addTyOp(.c_va_arg, arg_ty, va_list_ref);
 }
 

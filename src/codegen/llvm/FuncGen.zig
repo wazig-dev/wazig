@@ -1376,120 +1376,456 @@ fn airCVaArg(self: *FuncGen, inst: Air.Inst.Index) TodoError!Builder.Value {
     const list = try self.resolveInst(ty_op.operand);
     const arg_ty = ty_op.ty;
 
-    if ((target.os.tag == .windows or target.os.tag == .uefi) and target.cpu.arch == .x86_64) {
-        return self.airCVaArgX86_64Win(list, arg_ty);
+    const cc = target.cCallingConvention().?;
+    const arg_size = arg_ty.abiSize(zcu);
+    const is_aggregate = isAggregate(arg_ty, zcu);
+    if (arg_ty.isVector(zcu) and !isBoolVector(arg_ty, zcu)) {
+        const elem_ty = arg_ty.childType(zcu);
+        const is_in_c = switch (elem_ty.bitSize(zcu)) {
+            8, 16, 32, 64 => true,
+            80 => elem_ty.isRuntimeFloat() and target.cpu.arch == .x86_64,
+            128 => target.cpu.arch != .x86 or arg_ty.vectorLen(zcu) == 1,
+            else => false,
+        };
+        if (!is_in_c) return self.failCVaArg(arg_ty);
+    }
+    if (target.cpu.arch.isAARCH64() and isBoolVector(arg_ty, zcu) and arg_size > 4 and arg_size <= 16 and
+        isLegalArmVector(arg_ty, zcu)) return self.failCVaArg(arg_ty);
+
+    switch (cc) {
+        .aarch64_aapcs => return self.airCVaArgAapcsAarch64(list, arg_ty),
+        .s390x_sysv => return self.airCVaArgS390x(list, arg_ty),
+        .hexagon_sysv => return self.airCVaArgHexagon(list, arg_ty),
+        .powerpc_sysv => return self.airCVaArgPowerpc(list, arg_ty),
+        // LLVM reads a `c_int` as if it took less space than it does on x86_64, and an `f64` as if it had more
+        // alignment than it has on x86.
+        .x86_64_win, .x86_win, .x86_mingw => return self.loadVaArgSlot(list, arg_ty, try self.vaArgSlot(cc, arg_ty)),
+        // LLVM reads everything that is not a float from the registers for integers.
+        .x86_64_sysv, .x86_64_x32 => if (is_aggregate or arg_ty.isVector(zcu) or arg_size > 8) {
+            return self.airCVaArgX86_64SysV(list, arg_ty);
+        },
+        else => {},
     }
 
-    if ((target.cpu.arch == .aarch64 or target.cpu.arch == .aarch64_be) and
-        !target.os.tag.isDarwin() and target.os.tag != .windows)
-    {
-        return self.airCVaArgAapcsAarch64(list, arg_ty);
-    }
+    // The instruction `va_arg` of LLVM is only complete for small scalars.
+    const is_scalar = !is_aggregate and !arg_ty.isVector(zcu) and !isByRef(arg_ty, zcu);
+    const max_scalar_size: u64 = switch (cc) {
+        .riscv32_ilp32 => 4,
+        .mips64_n64, .mips64_n32, .powerpc64_elf, .powerpc64_elf_v2 => 8,
+        .x86_sysv => if (arg_ty.isAbiInt(zcu)) 8 else 16,
+        else => 16,
+    };
+    if (is_scalar and arg_size <= max_scalar_size) return self.wip.vaArg(list, try o.lowerType(arg_ty, .as_value), "");
 
-    if (target.cpu.arch == .s390x) {
-        return self.airCVaArgS390x(list, arg_ty);
-    }
-
-    if (isByRef(arg_ty, zcu)) {
-        const llvm_arg_ty = try o.lowerType(arg_ty, .in_memory);
-        const val = try self.wip.vaArg(list, llvm_arg_ty, "");
-        const result_ptr = try self.buildZigAlloca(arg_ty, .none);
-        _ = try self.wip.store(.normal, val, result_ptr, arg_ty.abiAlignment(zcu).toLlvm());
-        return result_ptr;
-    }
-
-    if (intTypeOfSmallVector(target.cCallingConvention().?, arg_ty, zcu)) |int_ty| {
-        const alignment = arg_ty.abiAlignment(zcu).toLlvm();
-        const arg_ptr = try self.buildAlloca(int_ty, alignment);
-        _ = try self.wip.store(.normal, try self.wip.vaArg(list, int_ty, ""), arg_ptr, alignment);
-        return self.loadForC(arg_ptr, .none, arg_ty);
-    }
-
-    if (isSingleElementVector(arg_ty, zcu)) return self.airCVaArgSingleElementVector(list, arg_ty);
-
-    const llvm_arg_ty = try o.lowerType(arg_ty, .as_value);
-    return self.wip.vaArg(list, llvm_arg_ty, "");
+    return self.loadVaArgSlot(list, arg_ty, try self.vaArgSlot(cc, arg_ty));
 }
 
-/// LLVM can only read `<1 x T>` with `va_arg` on a few targets, so this reads another type that is
-/// passed in the same way.
-fn airCVaArgSingleElementVector(
-    self: *FuncGen,
-    list: Builder.Value,
-    arg_ty: Type,
-) TodoError!Builder.Value {
+/// Whether a vector of 16 bytes is passed as it is.
+fn hasX86VectorRegisters(vector_ty: Type, zcu: *const Zcu) bool {
+    const cpu = &zcu.getTarget().cpu;
+    const elem_ty = vector_ty.childType(zcu);
+    const is_f32 = elem_ty.isRuntimeFloat() and elem_ty.floatBits(zcu.getTarget()) == 32;
+    return !cpu.has(.x86, .soft_float) and cpu.has(.x86, if (is_f32) .sse else .sse2);
+}
+
+/// If clang does not convert such a vector to another type, LLVM passes each element on its own. Then
+/// `va_arg` of clang does not work either.
+fn isBoolVector(ty: Type, zcu: *const Zcu) bool {
+    return ty.isVector(zcu) and ty.childType(zcu).toIntern() == .bool_type;
+}
+
+fn failCVaArg(self: *FuncGen, arg_ty: Type) TodoError {
+    return self.todo("@cVaArg with the type '{f}'", .{arg_ty.fmt(self.object.zcu)});
+}
+
+/// How an argument is passed, if the list is a pointer to the next argument.
+const VaArgSlot = struct {
+    /// All arguments take a multiple of this, and are aligned to it.
+    size: u64,
+    /// An argument that is passed directly can have a larger alignment.
+    alignment: InternPool.Alignment,
+    /// An argument that is passed directly takes at least this.
+    min_size: u64 = 0,
+    /// The slot has a pointer to the argument.
+    is_indirect: bool = false,
+    /// If the argument is smaller than the slot, it is at the end on big-endian.
+    is_right_adjusted: bool = false,
+};
+
+/// This is what clang calls `EmitVAArg`. For some types, clang does not read what it passes in a call.
+/// Then we read what is passed, or fail if that is not simple.
+fn vaArgSlot(self: *FuncGen, cc: std.lang.CallingConvention, arg_ty: Type) TodoError!VaArgSlot {
+    const zcu = self.object.zcu;
+    const target = zcu.getTarget();
+    const size = arg_ty.abiSize(zcu);
+    const alignment = arg_ty.abiAlignment(zcu);
+    const is_vector = arg_ty.isVector(zcu);
+    const is_float_vector = is_vector and arg_ty.childType(zcu).isRuntimeFloat();
+    const is_bool_vector = isBoolVector(arg_ty, zcu);
+    if (is_float_vector and arg_ty.childType(zcu).floatBits(target) == 16) switch (target.cpu.arch) {
+        .x86, .x86_64 => if (size == 2) return self.failCVaArg(arg_ty),
+        // C has no such vectors, and LLVM passes them in different ways.
+        .mips, .mipsel, .mips64, .mips64el, .powerpc64, .powerpc64le => if (size > 8) return self.failCVaArg(arg_ty),
+        else => {},
+    };
+    switch (cc) {
+        .aarch64_aapcs_darwin => return .{
+            .size = 8,
+            .alignment = alignment,
+            .is_indirect = aarch64_c_abi.classifyType(arg_ty, zcu) == .memory,
+        },
+        .aarch64_aapcs_win => {
+            // These are passed in registers for vectors, which are not in the list.
+            if (is_vector and size > 4 and size <= 16) return self.failCVaArg(arg_ty);
+            return .{
+                .size = 8,
+                .alignment = alignment.min(.@"16"),
+                .is_indirect = aarch64_c_abi.classifyTypeForIntRegisters(arg_ty, zcu) == .memory,
+            };
+        },
+        .arm_aapcs, .arm_aapcs_vfp => {
+            // On Android, clang passes each element of these on its own.
+            if (is_vector and target.abi.isAndroid() and arg_ty.vectorLen(zcu) > 1 and
+                (size <= 4 or arg_ty.vectorLen(zcu) == 3)) return self.failCVaArg(arg_ty);
+            const is_legal = !is_vector or isLegalArmVector(arg_ty, zcu);
+            if (is_vector and is_legal and size > 4) {
+                if (is_bool_vector) return self.failCVaArg(arg_ty);
+                const elem_size = arg_ty.childType(zcu).abiSize(zcu);
+                if (cc == .arm_aapcs_vfp and target.cpu.has(.arm, .neon)) {
+                    // In the registers, the elements have the opposite order.
+                    if (target.cpu.arch.endian() == .big and elem_size < 8 and size <= 16) return self.failCVaArg(arg_ty);
+                } else {
+                    // Each element is passed on its own.
+                    if (elem_size < 4 and !is_float_vector) return self.failCVaArg(arg_ty);
+                }
+            }
+            return .{ .size = 4, .alignment = alignment.min(.@"8"), .is_indirect = !is_legal and size > 16 };
+        },
+        .loongarch32_ilp32, .loongarch64_lp64, .riscv32_ilp32, .riscv64_lp64 => {
+            const register_size = Type.ptrAbiSize(target);
+            const is_rv32e = target.cpu.arch.isRiscv32() and target.cpu.has(.riscv, .e);
+            return .{
+                .size = register_size,
+                .alignment = if (is_rv32e) .@"4" else alignment,
+                .is_indirect = size > 2 * register_size,
+            };
+        },
+        .mips_o32 => return .{ .size = 4, .alignment = alignment.min(.@"8") },
+        .mips64_n64, .mips64_n32 => return .{ .size = 8, .alignment = if (arg_ty.isAbiInt(zcu)) .@"8" else alignment.min(.@"16") },
+        .powerpc64_elf, .powerpc64_elf_v2 => |_, abi| {
+            if (abi == .powerpc64_elf and isAggregate(arg_ty, zcu)) return self.failCVaArg(arg_ty); // see `ParamTypeIterator`
+            // Without registers for these vectors, each element is passed on its own.
+            if (is_vector and size == 16 and (is_bool_vector or
+                !target.cpu.has(.powerpc, if (arg_ty.childType(zcu).bitSize(zcu) >= 64) .vsx else .altivec))) return self.failCVaArg(arg_ty);
+            const is_float_array = if (try powerpc64FloatArray(self.object, arg_ty)) |_|
+                codegen.homogeneousFloats(arg_ty, zcu).?.ty.floatBits(target) <= 64
+            else
+                false;
+            return .{
+                .size = 8,
+                .alignment = if (arg_ty.isAbiInt(zcu) or is_float_array) .@"8" else alignment.min(.@"16"),
+                .is_indirect = is_vector and size > 16,
+                .is_right_adjusted = true,
+            };
+        },
+        .wasm_mvp => {
+            // The caller does not align the list to more than 16 bytes.
+            if (is_vector and size > 16) return self.failCVaArg(arg_ty);
+            return .{
+                .size = 4,
+                .alignment = alignment,
+                .is_indirect = wasm_c_abi.classifyTypeForLlvm(arg_ty, zcu) == .indirect,
+            };
+        },
+        .x86_64_win => {
+            const has_elements = is_vector and arg_ty.vectorLen(zcu) > 1;
+            // Other vectors are split.
+            if (has_elements and x86_64_abi.classifyWindows(arg_ty, zcu, target, .arg) != .memory) return self.failCVaArg(arg_ty);
+            return .{
+                .size = 8,
+                .alignment = .@"8",
+                .is_indirect = has_elements or size > 8 or !std.math.isPowerOfTwo(size),
+            };
+        },
+        .x86_sysv, .x86_win, .x86_mingw => {
+            // Clang passes the first ones in registers for vectors.
+            if (is_vector and cc == .x86_win) return self.failCVaArg(arg_ty);
+            if (!is_vector or arg_ty.vectorLen(zcu) == 1 or (arg_ty.bitSize(zcu) == 64 and !is_float_vector)) {
+                return .{ .size = 4, .alignment = .@"4" };
+            }
+            // Without registers for vectors, each element is passed on its own.
+            if (is_bool_vector or !hasX86VectorRegisters(arg_ty, zcu)) return self.failCVaArg(arg_ty);
+            // Clang expects something else for vectors that are smaller or larger than the registers.
+            const max_alignment: InternPool.Alignment = if (target.cpu.has(.x86, .avx512f)) .@"64" else if (target.cpu.has(.x86, .avx)) .@"32" else .@"16";
+            // This is also the case for these.
+            if (!std.math.isPowerOfTwo(arg_ty.vectorLen(zcu)) and
+                (alignment.compareStrict(.gt, max_alignment) or (size <= 8 and !is_float_vector))) return self.failCVaArg(arg_ty);
+            return .{ .size = 4, .alignment = alignment.min(max_alignment).max(.@"16"), .min_size = 16 };
+        },
+        else => return self.failCVaArg(arg_ty),
+    }
+}
+
+/// Returns the address of the next argument, and moves `list` to the one after it.
+fn nextVaArgSlot(self: *FuncGen, list: Builder.Value, size: u64, slot: VaArgSlot) Allocator.Error!Builder.Value {
+    const o = self.object;
+    const target = o.zcu.getTarget();
+    const ptr_align = Type.ptrAbiAlignment(target).toLlvm();
+    var ptr = try self.wip.load(.normal, .ptr, list, ptr_align, "");
+    const alignment = (if (slot.is_indirect) Type.ptrAbiAlignment(target) else slot.alignment).toByteUnits().?;
+    if (alignment > slot.size) {
+        const usize_ty = try o.lowerType(.usize, .as_value);
+        const end = try self.wip.cast(.ptrtoint, try self.ptraddConst(ptr, alignment - 1), usize_ty, "");
+        const mask = try o.builder.intValue(usize_ty, -@as(i64, @intCast(alignment)));
+        ptr = try self.wip.cast(.inttoptr, try self.wip.bin(.@"and", end, mask, ""), .ptr, "");
+    }
+    const next = try self.ptraddConst(ptr, std.mem.alignForward(u64, @max(size, slot.min_size), slot.size));
+    _ = try self.wip.store(.normal, next, list, ptr_align);
+    if (slot.is_right_adjusted and size < slot.size and target.cpu.arch.endian() == .big) {
+        return self.ptraddConst(ptr, slot.size - size);
+    }
+    return ptr;
+}
+
+fn loadVaArgSlot(self: *FuncGen, list: Builder.Value, arg_ty: Type, slot: VaArgSlot) Allocator.Error!Builder.Value {
+    const zcu = self.object.zcu;
+    const target = zcu.getTarget();
+    if (slot.is_indirect) {
+        const ptr = try self.nextVaArgSlot(list, Type.ptrAbiSize(target), slot);
+        const arg_ptr = try self.wip.load(.normal, .ptr, ptr, Type.ptrAbiAlignment(target).toLlvm(), "");
+        return self.loadForC(arg_ptr, .none, arg_ty);
+    }
+    const ptr = try self.nextVaArgSlot(list, arg_ty.abiSize(zcu), slot);
+    const alignment = slot.alignment.max(.fromByteUnits(slot.size));
+    return self.loadForC(ptr, arg_ty.abiAlignment(zcu).min(alignment), arg_ty);
+}
+
+/// Types that are passed in up to two registers, or in memory.
+fn airCVaArgX86_64SysV(self: *FuncGen, list: Builder.Value, arg_ty: Type) TodoError!Builder.Value {
     const o = self.object;
     const zcu = o.zcu;
     const target = zcu.getTarget();
     const arg_size = arg_ty.abiSize(zcu);
-    const llvm_arg_ty = try o.lowerType(arg_ty, .as_value);
+    const ptr_size = Type.ptrAbiSize(target);
+    const ptr_align = Type.ptrAbiAlignment(target).toLlvm();
 
-    if (target.cpu.arch == .x86_64) switch (x86_64_abi.classifySystemV(arg_ty, zcu, target, .arg)[0]) {
-        // This is also the class of a vector with an integer.
-        .sse, .float => {
-            if (arg_size > 16) return self.todo("@cVaArg with the type '{f}'", .{arg_ty.fmt(zcu)});
-            const reg_ty: Builder.Type = if (arg_size > 8) .fp128 else .double;
-            const reg_ptr = try self.buildAlloca(reg_ty, .fromByteUnits(16));
-            const reg_val = try self.wip.vaArg(list, reg_ty, "");
-            _ = try self.wip.store(.normal, reg_val, reg_ptr, .fromByteUnits(16));
-            return self.load(reg_ptr, .@"16", arg_ty, .normal);
-        },
-        .memory => {
-            if (arg_size > 8) return self.todo("@cVaArg with the type '{f}'", .{arg_ty.fmt(zcu)});
-            // `overflow_arg_area` is after two 32-bit offsets.
-            const area_ptr = try self.ptraddConst(list, 8);
-            const area_align = Type.ptrAbiAlignment(target).toLlvm();
-            const arg_ptr = try self.wip.load(.normal, .ptr, area_ptr, area_align, "");
-            _ = try self.wip.store(.normal, try self.ptraddConst(arg_ptr, 8), area_ptr, area_align);
-            return self.load(arg_ptr, .@"8", arg_ty, .normal);
-        },
-        else => {},
-    };
+    // The fields of `std.lang.VaListX86_64`.
+    const gp_offset_ptr = list;
+    const fp_offset_ptr = try self.ptraddConst(list, 4);
+    const overflow_arg_area_ptr = try self.ptraddConst(list, 8);
+    const reg_save_area_ptr = try self.ptraddConst(list, 8 + ptr_size);
+    const memory_slot: VaArgSlot = .{ .size = 8, .alignment = arg_ty.abiAlignment(zcu) };
 
-    if (target.cpu.arch.isAARCH64()) {
-        const abi_ty = try o.lowerAbiType(arg_ty, target.cCallingConvention().?, .param);
-        return self.fromAbiValue(try self.wip.vaArg(list, abi_ty, ""), arg_ty);
+    const classes = x86_64_abi.classifySystemV(arg_ty, zcu, target, .arg);
+    var gp_count: u32 = 0;
+    var fp_count: u32 = 0;
+    // As a variadic argument, a larger vector is never passed in a register.
+    if (classes[0] == .integer_per_element) return self.failCVaArg(arg_ty);
+    const in_memory = arg_ty.isVector(zcu) and arg_size > 16 or for (classes) |class| switch (class) {
+        .integer => gp_count += 1,
+        .sse, .float, .float_combine => fp_count += 1,
+        .sseup, .none => {},
+        .memory, .x87, .x87up => break true,
+        else => unreachable,
+    } else false;
+    if (in_memory) return self.loadVaArgSlot(overflow_arg_area_ptr, arg_ty, memory_slot);
+    // Without registers for vectors, each element is passed on its own.
+    if (fp_count > 0 and arg_ty.isVector(zcu) and !hasX86VectorRegisters(arg_ty, zcu)) return self.failCVaArg(arg_ty);
+
+    const gp_offset = try self.wip.load(.normal, .i32, gp_offset_ptr, .fromByteUnits(4), "");
+    const fp_offset = try self.wip.load(.normal, .i32, fp_offset_ptr, .fromByteUnits(4), "");
+    const new_gp_offset = try self.wip.bin(.add, gp_offset, try o.builder.intValue(.i32, 8 * gp_count), "");
+    const new_fp_offset = try self.wip.bin(.add, fp_offset, try o.builder.intValue(.i32, 16 * fp_count), "");
+    const gp_fits = try self.wip.icmp(.ule, new_gp_offset, try o.builder.intValue(.i32, 6 * 8), "");
+    const fp_fits = try self.wip.icmp(.ule, new_fp_offset, try o.builder.intValue(.i32, 6 * 8 + 8 * 16), "");
+    const fits = if (gp_count == 0) fp_fits else if (fp_count == 0) gp_fits else try self.wip.bin(.@"and", gp_fits, fp_fits, "");
+
+    const registers_block = try self.wip.block(1, "VaArgRegisters");
+    const memory_block = try self.wip.block(1, "VaArgMemory");
+    const done_block = try self.wip.block(2, "VaArgDone");
+    _ = try self.wip.brCond(fits, registers_block, memory_block, .none);
+
+    self.wip.cursor = .{ .block = registers_block };
+    const reg_save_area = try self.wip.load(.normal, .ptr, reg_save_area_ptr, ptr_align, "");
+    const gp_ptr = try self.wip.gep(.inbounds, .i8, reg_save_area, &.{gp_offset}, "");
+    const fp_ptr = try self.wip.gep(.inbounds, .i8, reg_save_area, &.{fp_offset}, "");
+    const registers_ptr = try self.buildAlloca(
+        try o.builder.arrayType(@divCeil(@max(arg_size, 16), 8), .i64),
+        arg_ty.abiAlignment(zcu).max(.@"16").toLlvm(),
+    );
+    var gp_index: u64 = 0;
+    var fp_index: u64 = 0;
+    for (classes, 0..) |class, i| {
+        const src_ptr = switch (class) {
+            .integer => src_ptr: {
+                defer gp_index += 1;
+                break :src_ptr try self.ptraddConst(gp_ptr, 8 * gp_index);
+            },
+            .sse, .float, .float_combine => src_ptr: {
+                defer fp_index += 1;
+                break :src_ptr try self.ptraddConst(fp_ptr, 16 * fp_index);
+            },
+            .sseup => try self.ptraddConst(fp_ptr, 16 * (fp_index - 1) + 8),
+            .none => continue,
+            else => unreachable,
+        };
+        const eightbyte = try self.wip.load(.normal, .i64, src_ptr, .fromByteUnits(8), "");
+        _ = try self.wip.store(.normal, eightbyte, try self.ptraddConst(registers_ptr, 8 * i), .fromByteUnits(8));
     }
+    if (gp_count > 0) _ = try self.wip.store(.normal, new_gp_offset, gp_offset_ptr, .fromByteUnits(4));
+    if (fp_count > 0) _ = try self.wip.store(.normal, new_fp_offset, fp_offset_ptr, .fromByteUnits(4));
+    _ = try self.wip.br(done_block);
 
-    if (arg_ty.childType(zcu).isRuntimeFloat() and arg_size <= 4) {
-        // For `float`, `va_arg` only skips 4 bytes, but the vector takes the slot of an integer.
-        const int_ty = try o.builder.intType(@intCast(arg_size * 8));
-        return self.wip.cast(.bitcast, try self.wip.vaArg(list, int_ty, ""), llvm_arg_ty, "");
-    }
+    self.wip.cursor = .{ .block = memory_block };
+    const memory_ptr = try self.nextVaArgSlot(overflow_arg_area_ptr, arg_size, memory_slot);
+    _ = try self.wip.br(done_block);
 
-    return self.wip.vaArg(list, llvm_arg_ty, "");
+    self.wip.cursor = .{ .block = done_block };
+    const arg_ptr = try self.wip.phi(.ptr, "");
+    arg_ptr.finish(&.{ registers_ptr, memory_ptr }, &.{ registers_block, memory_block }, &self.wip);
+    return self.load(arg_ptr.toValue(), .none, arg_ty, .normal);
 }
 
-/// Win64 `va_list` is a single `*u8` pointer into the outgoing arg area, where
-/// every variadic argument occupies an 8-byte slot regardless of its natural
-/// size. LLVM's `va_arg` instruction advances the pointer by `sizeof(T)` (e.g.
-/// 4 for `c_int`) rather than the 8-byte slot size. Emit the slot arithmetic
-/// directly, matching clang. See ctaggart/zig#247.
-fn airCVaArgX86_64Win(
-    self: *FuncGen,
-    list: Builder.Value,
-    arg_ty: Type,
-) Allocator.Error!Builder.Value {
+fn airCVaArgPowerpc(self: *FuncGen, list: Builder.Value, arg_ty: Type) TodoError!Builder.Value {
     const o = self.object;
     const zcu = o.zcu;
-    const usize_ty = try o.lowerType(.usize, .as_value);
-    const slot_align: Builder.Alignment = comptime .fromByteUnits(8);
-    const arg_size = arg_ty.abiSize(zcu);
-    const indirect = arg_size > 8 or !std.math.isPowerOfTwo(arg_size);
+    const target = zcu.getTarget();
+    const is_indirect = isAggregate(arg_ty, zcu);
+    // LLVM passes each element of a vector on its own.
+    const is_split = arg_ty.isVector(zcu) and arg_ty.vectorLen(zcu) > 1;
+    const size = if (is_indirect) 4 else arg_ty.abiSize(zcu);
+    if (is_split or size > 8 or (!is_indirect and isByRef(arg_ty, zcu))) return self.failCVaArg(arg_ty);
+    const float_bits: u16 = if (is_indirect or !arg_ty.scalarType(zcu).isRuntimeFloat() or target.abi.float() == .soft)
+        0
+    else
+        arg_ty.scalarType(zcu).floatBits(target);
 
-    // Load current ap pointer from *ap.
-    const cur = try self.wip.load(.normal, .ptr, list, slot_align, "");
-    // Advance ap by 8 bytes.
-    const slot_size_val = try o.builder.intValue(usize_ty, 8);
-    const next = try self.wip.gep(.inbounds, .i8, cur, &.{slot_size_val}, "");
-    _ = try self.wip.store(.normal, next, list, slot_align);
+    // The fields of `std.lang.VaListPowerPc`.
+    const is_fpr = float_bits >= 32;
+    const count_ptr = try self.ptraddConst(list, @intFromBool(is_fpr));
+    const overflow_arg_area_ptr = try self.ptraddConst(list, 4);
+    const reg_save_area_ptr = try self.ptraddConst(list, 8);
 
-    if (indirect) {
-        // Slot contains a pointer to the real argument.
-        const arg_ptr = try self.wip.load(.normal, .ptr, cur, slot_align, "");
+    const is_pair = !is_fpr and size > 4;
+    var count = try self.wip.load(.normal, .i8, count_ptr, .fromByteUnits(1), "");
+    if (is_pair) {
+        // The first register has an odd number.
+        count = try self.wip.bin(.add, count, try o.builder.intValue(.i8, 1), "");
+        count = try self.wip.bin(.@"and", count, try o.builder.intValue(.i8, 0xfe), "");
+    }
+    const max_count = try o.builder.intValue(.i8, 8);
+    const fits = try self.wip.icmp(.ult, count, max_count, "");
+
+    const registers_block = try self.wip.block(1, "VaArgRegisters");
+    const memory_block = try self.wip.block(1, "VaArgMemory");
+    const done_block = try self.wip.block(2, "VaArgDone");
+    _ = try self.wip.brCond(fits, registers_block, memory_block, .none);
+
+    self.wip.cursor = .{ .block = registers_block };
+    const reg_save_area = try self.wip.load(.normal, .ptr, reg_save_area_ptr, .fromByteUnits(4), "");
+    const index = try self.wip.cast(.zext, count, .i32, "");
+    var registers_ptr = if (is_fpr)
+        try self.ptraddScaled(try self.ptraddConst(reg_save_area, 8 * 4), index, 8)
+    else
+        try self.ptraddScaled(reg_save_area, index, 4);
+    const new_count = try self.wip.bin(.add, count, try o.builder.intValue(.i8, 1 + @as(u8, @intFromBool(is_pair))), "");
+    _ = try self.wip.store(.normal, new_count, count_ptr, .fromByteUnits(1));
+    if (float_bits == 32) {
+        // The registers have an `f64`.
+        const double = try self.wip.load(.normal, .double, registers_ptr, .fromByteUnits(8), "");
+        registers_ptr = try self.buildAlloca(.float, .fromByteUnits(4));
+        _ = try self.wip.store(.normal, try self.wip.cast(.fptrunc, double, .float, ""), registers_ptr, .fromByteUnits(4));
+    } else if (size < 4 and target.cpu.arch.endian() == .big) {
+        registers_ptr = try self.ptraddConst(registers_ptr, 4 - size);
+    }
+    _ = try self.wip.br(done_block);
+
+    self.wip.cursor = .{ .block = memory_block };
+    _ = try self.wip.store(.normal, max_count, count_ptr, .fromByteUnits(1));
+    const memory_ptr = try self.nextVaArgSlot(overflow_arg_area_ptr, size, .{
+        .size = 4,
+        .alignment = if (size > 4) .@"8" else .@"4",
+        .is_right_adjusted = true,
+    });
+    _ = try self.wip.br(done_block);
+
+    self.wip.cursor = .{ .block = done_block };
+    const ptr = try self.wip.phi(.ptr, "");
+    ptr.finish(&.{ registers_ptr, memory_ptr }, &.{ registers_block, memory_block }, &self.wip);
+    if (is_indirect) {
+        const arg_ptr = try self.wip.load(.normal, .ptr, ptr.toValue(), .fromByteUnits(4), "");
         return self.load(arg_ptr, .none, arg_ty, .normal);
     }
-    return self.load(cur, .@"8", arg_ty, .normal);
+    return self.load(ptr.toValue(), arg_ty.abiAlignment(zcu).min(.@"4"), arg_ty, .normal);
+}
+
+fn airCVaArgHexagon(self: *FuncGen, list: Builder.Value, arg_ty: Type) TodoError!Builder.Value {
+    const o = self.object;
+    const zcu = o.zcu;
+    const size = arg_ty.abiSize(zcu);
+    const is_scalar = !isAggregate(arg_ty, zcu) and !arg_ty.isVector(zcu);
+    if (!zcu.getTarget().abi.isMusl()) {
+        // This is another ABI, with a list that is a pointer.
+        const is_simple = is_scalar or (isSingleElementVector(arg_ty, zcu) and size >= 4);
+        if (!is_simple or isByRef(arg_ty, zcu)) return self.failCVaArg(arg_ty);
+        return self.wip.vaArg(list, try o.lowerType(arg_ty, .as_value), "");
+    }
+    const overflow_area_ptr = try self.ptraddConst(list, 8);
+    if (arg_ty.isVector(zcu)) {
+        // These are not passed as they are in memory.
+        const elem_ty = arg_ty.childType(zcu);
+        const len = arg_ty.vectorLen(zcu);
+        if (len > 1 and (size < 4 or isBoolVector(arg_ty, zcu) or
+            (elem_ty.isRuntimeFloat() and elem_ty.abiSize(zcu) < 8) or
+            (size > 8 and !std.math.isPowerOfTwo(len)))) return self.failCVaArg(arg_ty);
+    } else if (size > 8 and !arg_ty.isAbiInt(zcu)) {
+        // Clang passes these without padding, but expects it.
+        if (size % 4 != 0) return self.failCVaArg(arg_ty);
+        return self.loadVaArgSlot(overflow_area_ptr, arg_ty, .{ .size = 4, .alignment = arg_ty.abiAlignment(zcu) });
+    }
+
+    // Larger vectors and integers are passed in parts.
+    const part_ty: Builder.Type, const part_size: u64 = if (size <= 4) .{ .i32, 4 } else .{ .i64, 8 };
+    const part_align: Builder.Alignment = .fromByteUnits(part_size);
+    const parts_len = @divCeil(size, part_size);
+    const parts_ptr = try self.buildAlloca(
+        try o.builder.arrayType(parts_len, part_ty),
+        arg_ty.abiAlignment(zcu).toLlvm().max(part_align),
+    );
+    for (0..parts_len) |i| {
+        const ptr = try self.nextVaArgHexagon(list, part_size);
+        const part = try self.wip.load(.normal, part_ty, ptr, part_align, "");
+        _ = try self.wip.store(.normal, part, try self.ptraddConst(parts_ptr, i * part_size), part_align);
+    }
+    return self.load(parts_ptr, .none, arg_ty, .normal);
+}
+
+/// Returns the address of the next argument with 4 or 8 bytes.
+fn nextVaArgHexagon(self: *FuncGen, list: Builder.Value, size: u64) Allocator.Error!Builder.Value {
+    // The fields of `std.lang.VaListHexagon`.
+    const current_saved_reg_area_ptr = list;
+    const saved_reg_area_end_ptr = try self.ptraddConst(list, 4);
+    const overflow_area_ptr = try self.ptraddConst(list, 8);
+    const slot: VaArgSlot = .{ .size = 4, .alignment = .fromByteUnits(size) };
+
+    const register_ptr = try self.nextVaArgSlot(current_saved_reg_area_ptr, size, slot);
+    const next_ptr = try self.ptraddConst(register_ptr, size);
+    const end_ptr = try self.wip.load(.normal, .ptr, saved_reg_area_end_ptr, .fromByteUnits(4), "");
+    const fits = try self.wip.icmp(.ule, next_ptr, end_ptr, "");
+    const start_block = self.wip.cursor.block;
+
+    const memory_block = try self.wip.block(1, "VaArgMemory");
+    const done_block = try self.wip.block(2, "VaArgDone");
+    _ = try self.wip.brCond(fits, done_block, memory_block, .none);
+
+    self.wip.cursor = .{ .block = memory_block };
+    const memory_ptr = try self.nextVaArgSlot(overflow_area_ptr, size, slot);
+    _ = try self.wip.br(done_block);
+
+    self.wip.cursor = .{ .block = done_block };
+    const ptr = try self.wip.phi(.ptr, "");
+    ptr.finish(&.{ register_ptr, memory_ptr }, &.{ start_block, memory_block }, &self.wip);
+    return ptr.toValue();
 }
 
 /// AAPCS64 SysV (non-Darwin, non-Windows; little- and big-endian aarch64).
@@ -1552,10 +1888,14 @@ fn airCVaArgAapcsAarch64(
                 "aarch64 AAPCS @cVaArg soft-float HFA (see ctaggart/zig#282); got type '{f}'",
                 .{arg_ty.fmt(zcu)},
             );
+            // In memory, a call does not pass the padding, and never aligns to more than 16 bytes. `va_arg` of
+            // clang expects both.
+            const floats = codegen.homogeneousFloats(arg_ty, zcu).?;
+            if (arg_align_bytes > 16 or floats.count * floats.ty.abiSize(zcu) != arg_size) return self.failCVaArg(arg_ty);
             is_fpr = true;
             is_hfa = true;
             num_regs = n;
-            if (n > 1) hfa_base_ty = codegen.homogeneousFloats(arg_ty, zcu).?.ty;
+            if (n > 1) hfa_base_ty = floats.ty;
         },
     }
 
@@ -1725,16 +2065,20 @@ fn airCVaArgS390x(
     self: *FuncGen,
     list: Builder.Value,
     arg_ty: Type,
-) Allocator.Error!Builder.Value {
+) TodoError!Builder.Value {
     const o = self.object;
     const zcu = o.zcu;
     const arg_size = arg_ty.abiSize(zcu);
-    const is_fpr = s390x_c_abi.classifyType(arg_ty, .arg, zcu) == .double_or_float;
-
-    const is_indirect = switch (arg_size) {
-        1, 2, 4, 8 => false,
-        else => true,
-    };
+    const class = s390x_c_abi.classifyType(arg_ty, .arg, zcu);
+    if (class == .vector) {
+        // LLVM passes each element on its own.
+        if (isBoolVector(arg_ty, zcu) or (arg_size <= 8 and !arg_ty.childType(zcu).isRuntimeFloat() and
+            !std.math.isPowerOfTwo(arg_ty.vectorLen(zcu)))) return self.failCVaArg(arg_ty);
+        const overflow_arg_area_ptr = try self.ptraddConst(list, 16);
+        return self.loadVaArgSlot(overflow_arg_area_ptr, arg_ty, .{ .size = 8, .alignment = .@"8" });
+    }
+    const is_fpr = class == .double_or_float;
+    const is_indirect = class == .pointer;
 
     const padded_size: u64 = 8;
     const mem_padding: u64 = if (is_indirect) 0 else padded_size - arg_size;
@@ -1820,7 +2164,7 @@ fn airCVaArgS390x(
 
     if (is_indirect) {
         const real_ptr = try self.wip.load(.normal, .ptr, addr_phi.toValue(), ptr_align, "vaarg.indirect");
-        return self.load(real_ptr, .none, arg_ty, .normal);
+        return self.loadForC(real_ptr, .none, arg_ty);
     }
     return self.load(addr_phi.toValue(), .none, arg_ty, .normal);
 }
@@ -8220,7 +8564,18 @@ const ParamTypeIterator = struct {
                         it.types_len = 1;
                         return .multiple_llvm_types;
                     },
-                    .double_integer => return try it.registerPair(ty, 64),
+                    .double_integer => {
+                        if (it.cc == .aarch64_aapcs_win and it.is_variadic and ty.abiAlignment(zcu).compare(.lte, .@"8")) {
+                            // Unlike a register pair, this can be half in a register and half in memory. The ABI
+                            // of Windows says so, and `va_arg` of clang expects it, but calls of clang don't do it.
+                            it.types_buffer[0..2].* = .{ .i64, .i64 };
+                            it.offsets_buffer[0..3].* = .{ 0, 8, 16 };
+                            it.types_len = 2;
+                            it.llvm_index += 1;
+                            return .multiple_llvm_types;
+                        }
+                        return try it.registerPair(ty, 64);
+                    },
                 }
             },
             .arm_aapcs, .arm_aapcs_vfp => {
@@ -8246,7 +8601,9 @@ const ParamTypeIterator = struct {
                     if (size <= 8) _ = it.takeHexagonRegisters(size);
                     return .byval;
                 }
-                if (size <= 8 and (it.takeHexagonRegisters(size) or size <= ty.abiAlignment(zcu).toByteUnits().?)) {
+                // For variadic arguments, `va_arg` of clang always expects this, but its calls only do it if there are registers.
+                const is_variadic = it.is_variadic and zcu.getTarget().abi.isMusl();
+                if (size <= 8 and (it.takeHexagonRegisters(size) or is_variadic or size <= ty.abiAlignment(zcu).toByteUnits().?)) {
                     return .abi_sized_int;
                 }
                 it.byval_attr = .{};
@@ -8375,19 +8732,22 @@ const ParamTypeIterator = struct {
                 it.zig_index += 1;
                 switch (s390x_c_abi.classifyType(ty, .arg, zcu)) {
                     .none => return .no_bits,
-                    .double_or_float, .vector, .simple => |class| {
+                    .double_or_float, .vector, .simple => {
                         it.llvm_index += 1;
-                        if (class != .double_or_float or !isAggregate(ty, zcu)) return .byval;
-                        // A struct can be larger than the float in it, because of its alignment.
-                        const size = ty.abiSize(zcu);
-                        it.types_buffer[0..1].* = .{switch (size) {
-                            4 => .float,
-                            8 => .double,
-                            else => return .byval,
-                        }};
-                        it.offsets_buffer[0..2].* = .{ 0, size };
-                        it.types_len = 1;
-                        return .multiple_llvm_types;
+                        if (isAggregate(ty, zcu)) {
+                            // If there is padding after a float, it is passed as a larger one.
+                            const size = ty.abiSize(zcu);
+                            it.types_buffer[0..1].* = .{switch (size) {
+                                2 => .half,
+                                4 => .float,
+                                8 => .double,
+                                else => unreachable,
+                            }};
+                            it.offsets_buffer[0..2].* = .{ 0, size };
+                            it.types_len = 1;
+                            return .multiple_llvm_types;
+                        }
+                        return .byval;
                     },
                     .simple_aggregate => {
                         it.llvm_index += 1;
@@ -8433,6 +8793,16 @@ const ParamTypeIterator = struct {
                 }
             },
             .x86_sysv, .x86_win, .x86_mingw => {
+                if (it.cc != .x86_win and ty.isVector(zcu) and ty.vectorLen(zcu) > 1 and
+                    ty.bitSize(zcu) == 64 and !ty.childType(zcu).isRuntimeFloat())
+                {
+                    it.types_buffer[0..1].* = .{.i64};
+                    it.offsets_buffer[0..2].* = .{ 0, 8 };
+                    it.types_len = 1;
+                    it.zig_index += 1;
+                    it.llvm_index += 1;
+                    return .multiple_llvm_types;
+                }
                 if (isByRef(ty, zcu)) {
                     var items_buf: [1]codegen.FlattenedItem = undefined;
                     if (codegen.flattenType(&items_buf, ty, zcu, .{
@@ -8500,7 +8870,7 @@ const ParamTypeIterator = struct {
             ty.childType(zcu).toIntern() != .f16_type) return .byval;
         const size = ty.abiSize(zcu);
         const cast_ty: Builder.Type = intTypeOfSmallVector(it.cc, ty, zcu) orelse cast_ty: {
-            if (std.math.isPowerOfTwo(len)) return if (is_arm) .byval else null;
+            if (isLegalArmVector(ty, zcu)) return if (is_arm) .byval else null;
             if (size > 16) return .byref;
             break :cast_ty try it.object.builder.vectorType(.normal, @intCast(@divExact(size, 4)), .i32);
         };
@@ -8656,7 +9026,10 @@ const ParamTypeIterator = struct {
         const target = zcu.getTarget();
 
         var used_regs: ParamTypeIterator.Regs = .{ .gpr = 0, .fpr = 0 };
-        const classes = x86_64_abi.classifySystemV(ty, zcu, target, .arg);
+        const classes = if (it.is_variadic and ty.isVector(zcu) and ty.abiSize(zcu) > 16)
+            x86_64_abi.Class.stack
+        else
+            x86_64_abi.classifySystemV(ty, zcu, target, .arg);
         const classes_len = std.mem.findScalar(x86_64_abi.Class, classes[0..], .none) orelse classes.len;
         const early_lowering: ?Lowering = for (classes[0..classes_len], 0..) |class, index| switch (class) {
             .integer => {
@@ -9056,6 +9429,15 @@ fn floatArrayType(o: *Object, ty: Type, len: u64) Allocator.Error!Builder.Type {
     return o.builder.arrayType(len, try o.lowerType(codegen.homogeneousFloats(ty, o.zcu).?.ty, .memory_access));
 }
 
+/// Whether clang passes a vector of more than 4 bytes as it is, on ARM and AArch64.
+fn isLegalArmVector(ty: Type, zcu: *const Zcu) bool {
+    const target = zcu.getTarget();
+    const elem_ty = ty.childType(zcu);
+    if (target.cpu.arch.isArm() and !target.cpu.has(.arm, .fullfp16) and
+        elem_ty.isRuntimeFloat() and elem_ty.floatBits(target) == 16) return false;
+    return std.math.isPowerOfTwo(ty.vectorLen(zcu));
+}
+
 /// C passes some small vectors as an integer, with the first element at the lowest address.
 fn intTypeOfSmallVector(cc: std.lang.CallingConvention, ty: Type, zcu: *const Zcu) ?Builder.Type {
     if (!ty.isVector(zcu)) return null;
@@ -9110,6 +9492,8 @@ fn powerpc64FloatArray(o: *Object, ty: Type) Allocator.Error!?Builder.Type {
         else => return null,
     };
     if (floats.count * registers_per_float > 8) return null;
+    // On big-endian, an array starts at another address, if there is no register for it.
+    if (floats.count == 1) return try o.lowerType(floats.ty, .as_value);
     return try floatArrayType(o, ty, floats.count);
 }
 
