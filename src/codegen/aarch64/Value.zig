@@ -1088,17 +1088,13 @@ pub const Index = enum(u32) {
                     else
                         first_part_vi.register(isel) != null;
                     if (insert_first_part) part_it = vi.parts(isel);
+                    // Reserved until every part is inserted: a scratch register for
+                    // one part must not be the register that holds the others.
+                    live_vi.* = .allocating;
                     const first_part_ra = if (insert_first_part or first_part_value.flags.is_padding or
-                        first_part_vi.isVector(isel) == ra.isVector()) ra else first_part_ra: {
-                        live_vi.* = .allocating;
-                        break :first_part_ra if (first_part_vi.isVector(isel)) try isel.allocVecReg() else try isel.allocIntReg();
-                    };
-                    if (insert_first_part or first_part_value.flags.is_padding) {
-                        live_vi.* = .allocating;
-                    } else {
-                        first_part_value.location_payload.small.register = first_part_ra;
-                        isel.live_registers.set(first_part_ra, first_part_vi);
-                    }
+                        first_part_vi.isVector(isel) == ra.isVector())
+                        ra
+                    else if (first_part_vi.isVector(isel)) try isel.allocVecReg() else try isel.allocIntReg();
 
                     const vi_size = vi.size(isel);
                     while (part_it.next()) |part_vi| {
@@ -1201,7 +1197,12 @@ pub const Index = enum(u32) {
                         });
                         isel.freeReg(ra);
                     }
-                    if (insert_first_part or first_part_vi.get(isel).flags.is_padding) isel.freeReg(ra);
+                    if (insert_first_part or first_part_vi.get(isel).flags.is_padding) {
+                        isel.freeReg(ra);
+                    } else {
+                        first_part_vi.get(isel).location_payload.small.register = first_part_ra;
+                        isel.live_registers.set(first_part_ra, first_part_vi);
+                    }
                     vi = def_vi;
                     offset = 0;
                     continue;
@@ -1821,7 +1822,7 @@ pub const FieldPartIterator = struct {
     /// fits one.
     pub fn isVectorField(ty: ZigType, size: u64, zcu: *Zcu) bool {
         return Value.isVectorSize(size) and
-            CallAbiIterator.homogeneousAggregateBaseType(zcu, ty.toIntern()) != null;
+            CallAbiIterator.homogeneousAggregate(zcu, ty) != null;
     }
 
     pub fn next(it: *FieldPartIterator, isel: *Select) !?struct { offset: u64, vi: Value.Index } {

@@ -1183,6 +1183,44 @@ test "stack arguments staged while the argument registers hold arguments and eve
     try expect(S.caller(&values, &pair) == expected);
 }
 
+test "more small structs from calls as arguments than there are registers" {
+    const S = struct {
+        fn Struct(comptime size: comptime_int) type {
+            return extern struct {
+                bytes: [size]u8,
+
+                noinline fn get(first: u8) callconv(.c) @This() {
+                    var result: @This() = undefined;
+                    for (&result.bytes, 0..) |*byte, i| byte.* = first + @as(u8, @intCast(i));
+                    return result;
+                }
+                noinline fn check(
+                    a: @This(),
+                    b: @This(),
+                    c: @This(),
+                    d: @This(),
+                    e: @This(),
+                    f: @This(),
+                    g: @This(),
+                    h: @This(),
+                    i: @This(),
+                    j: @This(),
+                    k: @This(),
+                    l: @This(),
+                ) callconv(.c) bool {
+                    for ([_]@This(){ a, b, c, d, e, f, g, h, i, j, k, l }, 1..) |x, first| {
+                        for (x.bytes, first..) |byte, expected| if (byte != expected) return false;
+                    }
+                    return true;
+                }
+            };
+        }
+    };
+    inline for (.{ 3, 5, 6, 7 }) |size| {
+        const get = S.Struct(size).get;
+        try expect(S.Struct(size).check(get(1), get(2), get(3), get(4), get(5), get(6), get(7), get(8), get(9), get(10), get(11), get(12)));
+    }
+}
 test "undefined bits above small C parameters and results are ignored" {
     if (builtin.zig_backend == .stage2_c) return error.SkipZigTest;
     // It calls functions with wider types than they have, which only works if AAPCS64 allows it.

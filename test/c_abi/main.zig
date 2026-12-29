@@ -27,23 +27,6 @@ export fn zig_panic() noreturn {
     @panic("zig_panic called from C");
 }
 
-/// The aarch64 backend cannot return these types. C needs the functions, but no test calls them.
-/// https://github.com/wazig-dev/wazig/issues/290
-fn unsupported() callconv(.c) noreturn {
-    @panic("unsupported");
-}
-comptime {
-    if (builtin.zig_backend == .stage2_aarch64) for ([_][]const u8{
-        "zig_ret_vector_3_u8",
-        "zig_ret_vector_32_bool",
-        "zig_vector_32_bool",
-        "zig_ret_vector_64_bool",
-        "zig_vector_64_bool",
-        "zig_ret_vector_128_bool",
-        "zig_vector_128_bool",
-    }) |name| @export(&unsupported, .{ .name = name });
-}
-
 extern fn run_c_tests() void;
 test run_c_tests {
     run_c_tests();
@@ -705,7 +688,6 @@ test "@Vector(16, bool)" {
 
 comptime {
     skip: {
-        if (builtin.zig_backend == .stage2_aarch64) break :skip;
         if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) break :skip;
 
         _ = struct {
@@ -788,7 +770,6 @@ extern fn c_vector_32_bool(@Vector(32, bool)) void;
 extern fn c_test_vector_32_bool() void;
 
 test "@Vector(32, bool)" {
-    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const vec = c_ret_vector_32_bool();
@@ -863,7 +844,6 @@ test "@Vector(32, bool)" {
 
 comptime {
     skip: {
-        if (builtin.zig_backend == .stage2_aarch64) break :skip;
         if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) break :skip;
 
         _ = struct {
@@ -1010,7 +990,6 @@ extern fn c_vector_64_bool(@Vector(64, bool)) void;
 extern fn c_test_vector_64_bool() void;
 
 test "@Vector(64, bool)" {
-    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.cpu.arch == .x86) return error.SkipZigTest;
 
     const vec = c_ret_vector_64_bool();
@@ -1149,7 +1128,6 @@ test "@Vector(64, bool)" {
 
 comptime {
     skip: {
-        if (builtin.zig_backend == .stage2_aarch64) break :skip;
         if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) break :skip;
 
         _ = struct {
@@ -1424,7 +1402,6 @@ extern fn c_vector_128_bool(@Vector(128, bool)) void;
 extern fn c_test_vector_128_bool() void;
 
 test "@Vector(128, bool)" {
-    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const vec = c_ret_vector_128_bool();
@@ -4857,12 +4834,8 @@ test "@Vector(2, u8)" {
     c_test_vector_2_u8();
 }
 
-comptime {
-    if (builtin.zig_backend != .stage2_aarch64) _ = struct {
-        export fn zig_ret_vector_3_u8() @Vector(3, u8) {
-            return .{ 13, 14, 15 };
-        }
-    };
+export fn zig_ret_vector_3_u8() @Vector(3, u8) {
+    return .{ 13, 14, 15 };
 }
 export fn zig_vector_3_u8(v: @Vector(3, u8), i: usize) void {
     expect(v[0] == 16) catch @panic("test failure");
@@ -4876,8 +4849,6 @@ extern fn c_vector_3_u8(@Vector(3, u8), usize) void;
 extern fn c_test_vector_3_u8() void;
 
 test "@Vector(3, u8)" {
-    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
-
     const v = c_ret_vector_3_u8();
     try expect(v[0] == 19);
     try expect(v[1] == 20);
@@ -16296,7 +16267,6 @@ extern fn c_union_f64(Union_f64, usize) void;
 extern fn c_test_union_f64() void;
 
 test "union f64" {
-    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest; // https://github.com/wazig-dev/wazig/issues/290
     if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const s = c_ret_union_f64();
@@ -17530,8 +17500,6 @@ test "struct of a pointer and a double" {
 }
 
 test "struct of a union and a float" {
-    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest; // https://github.com/wazig-dev/wazig/issues/290
-
     const S = extern struct {
         a: extern union { a: f32, b: f32 },
         b: f32,
@@ -17640,9 +17608,6 @@ test "results that are smaller than their registers" {
 }
 
 test "structs of floats after the registers are used up" {
-    // It passes structs with an `align` field in general registers.
-    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
-
     const Aligned = extern struct { a: f64 align(16) };
     const Array = extern struct { a: [4]f32 align(16) };
     const S = struct {
@@ -17999,7 +17964,11 @@ test "structs with padding or f80, and vectors of f128 or an odd number of bools
     const Aligned_3_u8 = extern struct { a: [3]u8 align(16) };
     try S.check(Aligned_3_u8, "aligned_3_u8", .{ .a = .{ 1, 2, 3 } }, .{ .a = .{ 4, 5, 6 } }, .{ .a = .{ 7, 8, 9 } });
     if (have_f80) try S.check(f80_struct, "f80_struct", .{ .a = 1.5 }, .{ .a = 2.5 }, .{ .a = 3.5 });
-    if (builtin.cpu.arch == .x86_64) {
+    if (builtin.cpu.arch == .aarch64) {
+        const Aligned_4_f64 = extern struct { a: [4]f64 align(32) };
+        try S.check(Aligned_4_f64, "aligned_4_f64", .{ .a = @splat(1) }, .{ .a = @splat(2) }, .{ .a = .{ 3, 4, 5, 6 } });
+    }
+    if (builtin.cpu.arch == .x86_64 or builtin.cpu.arch == .aarch64) {
         try S.check(@Vector(3, bool), "vector_3_bool", .{ true, true, true }, .{ false, false, false }, .{ true, false, true });
         try S.check(@Vector(5, bool), "vector_5_bool", @splat(true), @splat(false), .{ true, false, false, true, true });
     }

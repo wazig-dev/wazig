@@ -585,7 +585,13 @@ pub fn analyze(isel: *Select, air_body: []const Air.Inst.Index, outermost: bool)
                 defer isel.values.shrinkRetainingCapacity(restore_values_len);
                 const param_vi = param_vi: {
                     const param_ty = isel.air.typeOf(arg, ip);
-                    if (call_info.isVarArg(arg_index)) {
+                    if (!call_info.isVarArg(arg_index)) {
+                        if (param_it.splitLanes(isel, isel.callInfoCc(call_info), param_ty)) |_| {
+                            isel.stack_size = @max(isel.stack_size, param_it.stackSize());
+                            try isel.analyzeUse(arg);
+                            continue;
+                        }
+                    } else {
                         switch (isel.va_list) {
                             .other => break :param_vi try param_it.nonSysvVarArg(isel, param_ty),
                             .sysv => {},
@@ -615,7 +621,7 @@ pub fn analyze(isel: *Select, air_body: []const Air.Inst.Index, outermost: bool)
             }
 
             var ret_it: CallAbiIterator = .init;
-            if (try ret_it.ret(isel, isel.air.typeOfIndex(air_inst_index, ip))) |ret_vi| {
+            if (try ret_it.ret(isel, isel.callInfoCc(call_info), isel.air.typeOfIndex(air_inst_index, ip))) |ret_vi| {
                 tracking_log.debug("${d} <- %{d}", .{ @backingInt(ret_vi), @backingInt(air_inst_index) });
                 switch (ret_vi.parent(isel)) {
                     .unallocated, .stack_slot => {},
@@ -1229,7 +1235,7 @@ fn sharedValue(isel: *Select, inst: Air.Inst.Index) !Value.Index {
                 // A float field of a value in general registers is a general
                 // register part, but users of a float take a vector register.
                 const load_is_vector = Value.isVectorSize(load_size) and
-                    CallAbiIterator.homogeneousAggregateBaseType(zcu, load_ty.toIntern()) != null;
+                    CallAbiIterator.homogeneousAggregate(zcu, load_ty) != null;
                 if (try part_it.only(isel)) |part_vi| if (part_vi.position(isel)[1] == load_size and
                     part_vi.isVector(isel) == load_is_vector)
                     break :shared part_vi;
@@ -1269,7 +1275,7 @@ fn promotableType(isel: *Select, ty: ZigType) ?bool {
     if (size == 0 or size > 8) return null;
     // The same register class `use` gives the loaded value.
     const is_vector = Value.isVectorSize(size) and
-        CallAbiIterator.homogeneousAggregateBaseType(zcu, ty.toIntern()) != null;
+        CallAbiIterator.homogeneousAggregate(zcu, ty) != null;
     switch (ty.zigTypeTag(zcu)) {
         else => return null,
         .int, .bool, .@"enum", .error_set => {},
@@ -1943,18 +1949,22 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index, block_pred: ?Air.In
 
             try call.prepareReturn(isel);
             const maybe_def_ret_vi = isel.live_values.fetchRemove(air.inst_index);
+            const cc = isel.callInfoCc(call_info);
+            const vector_abi = isel.vectorAbi(cc, isel.air.typeOfIndex(air.inst_index, ip));
             var maybe_ret_addr_vi: ?Value.Index = null;
             if (maybe_def_ret_vi) |def_ret_vi| {
                 defer def_ret_vi.value.deref(isel);
 
                 var ret_it: CallAbiIterator = .init;
-                const ret_vi = try ret_it.ret(isel, isel.air.typeOfIndex(air.inst_index, ip));
+                const ret_vi = try ret_it.ret(isel, cc, isel.air.typeOfIndex(air.inst_index, ip));
                 defer ret_vi.?.deref(isel);
                 switch (ret_vi.?.parent(isel)) {
                     .unallocated, .stack_slot => if (ret_vi.?.hint(isel)) |ret_ra| {
                         try call.returnLiveIn(isel, def_ret_vi.value, ret_ra);
-                        if (isel.vectorAbi(isel.air.typeOfIndex(air.inst_index, ip))) |info| if (info.bits < 128)
-                            try isel.vectorAbiAdapt(info, ret_ra, true);
+                        switch (vector_abi) {
+                            .unchanged, .registers, .memory => {},
+                            .lanes => |info| if (info.bits < 128) try isel.vectorAbiAdapt(info, ret_ra, true),
+                        }
                     } else {
                         var def_ret_part_it = def_ret_vi.value.parts(isel);
                         var ret_part_it = ret_vi.?.parts(isel);
@@ -1988,10 +1998,12 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index, block_pred: ?Air.In
             }
             try call.finishReturn(isel);
             if (maybe_def_ret_vi != null) {
-                // This reads x0 and x1, so it has to run before other values are moved there.
-                if (isel.vectorAbi(isel.air.typeOfIndex(air.inst_index, ip))) |info| if (info.bits == 128)
-                    try isel.vectorAbiAdapt(info, .v0, true);
-                const cc = if (call_info.func_type) |func_type| func_type.cc else isel.target.cCallingConvention().?;
+                // These read general registers, so they have to run before other values are moved there.
+                switch (vector_abi) {
+                    .unchanged, .memory => {},
+                    .lanes => |info| if (info.bits == 128) try isel.vectorAbiAdapt(info, .v0, true),
+                    .registers => |info| try isel.packRegisters(info),
+                }
                 if (isel.foreignExtension(cc, isel.air.typeOfIndex(air.inst_index, ip))) |info|
                     try isel.normalizeIntReg(.r0, .r0, info);
             }
@@ -2732,8 +2744,11 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index, block_pred: ?Air.In
                 const src_vi = try isel.use(un_op);
                 switch (ret_vi.parent(isel)) {
                     .unallocated, .stack_slot => if (ret_vi.hint(isel)) |ret_ra| {
-                        if (isel.vectorAbi(isel.air.typeOf(un_op, ip))) |info|
-                            try isel.vectorAbiAdapt(info, ret_ra, false);
+                        switch (isel.vectorAbi(isel.currentCc(), isel.air.typeOf(un_op, ip))) {
+                            .unchanged, .memory => {},
+                            .lanes => |info| try isel.vectorAbiAdapt(info, ret_ra, false),
+                            .registers => |info| try isel.unpackRegisters(info),
+                        }
                         try src_vi.liveOut(isel, ret_ra);
                     } else {
                         var ret_part_it = ret_vi.parts(isel);
@@ -2798,8 +2813,11 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index, block_pred: ?Air.In
             if (isel.live_values.get(Block.main)) |ret_vi| switch (ret_vi.parent(isel)) {
                 .unallocated, .stack_slot => {
                     var ret_part_it: Value.PartIterator = if (ret_vi.hint(isel)) |_| .initOne(ret_vi) else ret_vi.parts(isel);
-                    if (isel.vectorAbi(.fromInterned(ptr_info.child))) |info|
-                        try isel.vectorAbiAdapt(info, ret_vi.hint(isel).?, false);
+                    switch (isel.vectorAbi(isel.currentCc(), .fromInterned(ptr_info.child))) {
+                        .unchanged, .memory => {},
+                        .lanes => |info| try isel.vectorAbiAdapt(info, ret_vi.hint(isel).?, false),
+                        .registers => |info| try isel.unpackRegisters(info),
+                    }
                     while (ret_part_it.next()) |ret_part_vi| try ret_part_vi.liveOut(isel, ret_part_vi.hint(isel).?);
                     const ptr_vi = try isel.use(un_op);
                     const ptr_mat = try ptr_vi.matReg(isel);
@@ -10252,6 +10270,17 @@ fn packedExtension(isel: *Select, ty: ZigType) ?InternPool.Key.IntType {
     };
 }
 
+/// The calling convention of the function that is being compiled.
+fn currentCc(isel: *Select) std.lang.CallingConvention {
+    const zcu = isel.pt.zcu;
+    const nav = zcu.intern_pool.getNav(isel.nav_index);
+    return zcu.typeToFunc(.fromInterned(nav.resolved.?.type)).?.cc;
+}
+
+fn callInfoCc(isel: *Select, call_info: CallInfo) std.lang.CallingConvention {
+    return if (call_info.func_type) |func_type| func_type.cc else isel.target.cCallingConvention().?;
+}
+
 /// The integer by which a register that holds a parameter or result of type `ty` must be extended
 /// when it comes from a function with the calling convention `cc`, or null if that is not needed.
 ///
@@ -11919,6 +11948,8 @@ fn tailCall(isel: *Select, inst: Air.Inst.Index) !void {
         const restore_values_len = isel.values.items.len;
         defer isel.values.shrinkRetainingCapacity(restore_values_len);
         const param_ty = isel.air.typeOf(arg, ip);
+        if (param_it.splitLanes(isel, func_info.cc, param_ty)) |_|
+            return isel.fail("tail call with a {f} argument", .{isel.fmtType(param_ty)});
         const param_vi = try param_it.param(isel, param_ty) orelse continue;
         defer param_vi.deref(isel);
         if (param_vi.parent(isel) == .address)
@@ -11997,16 +12028,43 @@ fn tailCall(isel: *Select, inst: Air.Inst.Index) !void {
     try call.finishParams(isel);
 }
 
-/// How LLVM returns a vector in a register, which clang leaves to it.
-const VectorAbi = struct {
-    lanes: u5,
-    bits: u8,
-    lane_bits: u8,
+/// How LLVM returns a vector, which clang leaves to it.
+const VectorAbi = union(enum) {
+    /// Like the value is in memory, or not a vector.
+    unchanged,
+    /// In one vector register, where the lanes can be wider than in memory.
+    lanes: Lanes,
+    /// Each lane in a general register of its own.
+    registers: Registers,
+    memory,
+
+    const Lanes = struct {
+        lanes: u5,
+        bits: u8,
+        lane_bits: u8,
+    };
+    const Registers = struct {
+        lanes: u3,
+        bits: u4,
+    };
 };
 
-pub fn vectorAbi(isel: *Select, ty: ZigType) ?VectorAbi {
+pub fn vectorAbi(isel: *Select, cc: std.lang.CallingConvention, ty: ZigType) VectorAbi {
     const zcu = isel.pt.zcu;
-    if (ty.zigTypeTag(zcu) != .vector) return null;
+    if (ty.zigTypeTag(zcu) != .vector) return .unchanged;
+    const len = ty.vectorLen(zcu);
+    if (cc != .auto) switch (ty.childType(zcu).zigTypeTag(zcu)) {
+        else => {},
+        .bool => if (len > 16) return .memory else if (!std.math.isPowerOfTwo(len))
+            return if (len > 8) .memory else .{ .registers = .{ .lanes = @intCast(len), .bits = 1 } },
+        .int => if (len == 3 and ty.childType(zcu).intInfo(zcu).bits == 8)
+            return .{ .registers = .{ .lanes = 3, .bits = 8 } },
+    };
+    return if (isel.vectorLanes(ty)) |lanes| .{ .lanes = lanes } else .unchanged;
+}
+
+fn vectorLanes(isel: *Select, ty: ZigType) ?VectorAbi.Lanes {
+    const zcu = isel.pt.zcu;
     const lanes = ty.arrayLen(zcu);
     if (lanes < 1 or lanes > 16) return null;
     // LLVM widens a non-power-of-two lane count to the next power of two.
@@ -12048,9 +12106,35 @@ pub fn vectorAbi(isel: *Select, ty: ZigType) ?VectorAbi {
     };
 }
 
+/// After a call, moves the lanes from `w0`, `w1` and so on to where they are in memory, in `w0`.
+/// Only the lowest `bits` of these registers are defined.
+fn packRegisters(isel: *Select, info: VectorAbi.Registers) !void {
+    var lane: u5 = info.lanes;
+    while (lane > 1) {
+        lane -= 1;
+        const lane_ra: Register.Alias = @fromBackingInt(@intCast(@backingInt(Register.Alias.r0) + lane));
+        try isel.emit(.bfm(Register.Alias.r0.w(), lane_ra.w(), .{
+            .N = .word,
+            .immr = @intCast(32 - @as(u6, lane) * info.bits),
+            .imms = info.bits - 1,
+        }));
+    }
+    try isel.emit(.ubfm(Register.Alias.r0.w(), Register.Alias.r0.w(), .{ .N = .word, .immr = 0, .imms = info.bits - 1 }));
+}
+
+/// The opposite of `packRegisters`, before a return.
+fn unpackRegisters(isel: *Select, info: VectorAbi.Registers) !void {
+    try isel.emit(.ubfm(Register.Alias.r0.w(), Register.Alias.r0.w(), .{ .N = .word, .immr = 0, .imms = info.bits - 1 }));
+    for (1..info.lanes) |lane| {
+        const lane_ra: Register.Alias = @fromBackingInt(@intCast(@backingInt(Register.Alias.r0) + lane));
+        const offset: u6 = @intCast(lane * info.bits);
+        try isel.emit(.ubfm(lane_ra.w(), Register.Alias.r0.w(), .{ .N = .word, .immr = offset, .imms = offset + info.bits - 1 }));
+    }
+}
+
 /// LLVM's legal SIMD lanes can be wider than the packed memory lanes.
 /// Keep Values in their logical layout and adapt only at the ABI boundary.
-fn vectorAbiAdapt(isel: *Select, info: VectorAbi, ra: Register.Alias, comptime pack: bool) Error!void {
+fn vectorAbiAdapt(isel: *Select, info: VectorAbi.Lanes, ra: Register.Alias, comptime pack: bool) Error!void {
     assert(ra.isVector());
     if (info.bits == 128) {
         // LLVM returns a single 128-bit integer as the scalar it holds, in x0 and x1.
@@ -12204,7 +12288,12 @@ fn callArguments(isel: *Select, call_info: CallInfo, tail: bool) !u24 {
     for (args, 0..) |arg, arg_index| {
         const param_ty = isel.air.typeOf(arg, ip);
         const param_vi = param_vi: {
-            if (call_info.isVarArg(arg_index)) {
+            if (!call_info.isVarArg(arg_index)) {
+                if (param_it.splitLanes(isel, isel.callInfoCc(call_info), param_ty)) |lanes| {
+                    try isel.passSplitLanes(lanes, param_ty, try isel.use(arg));
+                    continue;
+                }
+            } else {
                 switch (isel.va_list) {
                     .other => break :param_vi try param_it.nonSysvVarArg(isel, param_ty),
                     .sysv => {},
@@ -12282,6 +12371,59 @@ fn callArguments(isel: *Select, call_info: CallInfo, tail: bool) !u24 {
         }
     }
     return param_it.stackSize();
+}
+
+/// Moves each lane of the `bool` vector `arg_vi` to where the callee expects it.
+fn passSplitLanes(isel: *Select, lanes: CallAbiIterator.SplitLanes, ty: ZigType, arg_vi: Value.Index) !void {
+    const slot = isel.initSplitLanesSlot(lanes);
+    const bits_ra = try isel.allocIntReg();
+    defer isel.freeReg(bits_ra);
+    const lane_ra = try isel.allocIntReg();
+    defer isel.freeReg(lane_ra);
+    var lane = lanes.len;
+    while (lane > 0) {
+        lane -= 1;
+        const ra = lanes.register(lane) orelse lane_ra;
+        if (ra == lane_ra) try isel.storeReg(ra, 4, .sp, lanes.stackOffset(lane));
+        const bit: u6 = @truncate(lane);
+        try isel.emit(.ubfm(ra.x(), bits_ra.x(), .{ .N = .doubleword, .immr = bit, .imms = bit }));
+        if (bit == 0) try isel.loadReg(bits_ra, 8, .unsigned, slot.base, slot.offset + lane / 8);
+    }
+    try arg_vi.store(isel, ty, slot.base, .{ .offset = @intCast(slot.offset) });
+}
+
+/// The opposite of `passSplitLanes`, at the entry of the callee. `stack_args` is where its parameters on
+/// the stack are.
+pub fn defineSplitLanes(
+    isel: *Select,
+    lanes: CallAbiIterator.SplitLanes,
+    slot: Value.Indirect,
+    stack_args: Value.Indirect,
+) !void {
+    // The parameters are in these registers.
+    var locks: [9]RegLock = undefined;
+    for (&locks, 0..) |*lock, index| lock.* = isel.tryLockReg(@fromBackingInt(@intCast(@backingInt(Register.Alias.r0) + index)));
+    defer for (locks) |lock| lock.unlock(isel);
+    const bits_ra = try isel.allocIntReg();
+    defer isel.freeReg(bits_ra);
+    const lane_ra = try isel.allocIntReg();
+    defer isel.freeReg(lane_ra);
+    var lane = lanes.len;
+    while (lane > 0) {
+        lane -= 1;
+        const bit: u6 = @truncate(lane);
+        if (bit == 63) try isel.storeReg(bits_ra, 8, slot.base, slot.offset + lane / 64 * 8);
+        const ra = lanes.register(lane) orelse lane_ra;
+        // Only the lowest bit of a lane is defined.
+        try isel.emit(.bfm(bits_ra.x(), ra.x(), .{ .N = .doubleword, .immr = -%bit, .imms = 0 }));
+        if (ra == lane_ra) try isel.loadReg(ra, 4, .unsigned, stack_args.base, stack_args.offset + lanes.stackOffset(lane));
+    }
+}
+
+pub fn initSplitLanesSlot(isel: *Select, lanes: CallAbiIterator.SplitLanes) Value.Indirect {
+    const offset = std.mem.alignForward(u24, isel.stack_size, 16);
+    isel.stack_size = offset + lanes.len / 8;
+    return .{ .base = .sp, .offset = @intCast(offset) };
 }
 
 /// `switch_br` and `loop_switch_br`: a branch table when the cases are
@@ -14689,7 +14831,7 @@ pub fn use(isel: *Select, air_ref: Air.Inst.Ref) !Value.Index {
         const int_info = ty.intInfo(zcu);
         if (int_info.bits <= 16) vi.setSignedness(isel, int_info.signedness);
     } else if (Value.isVectorSize(vi.size(isel)) and
-        CallAbiIterator.homogeneousAggregateBaseType(zcu, ty.toIntern()) != null) vi.setIsVector(isel);
+        CallAbiIterator.homogeneousAggregate(zcu, ty) != null) vi.setIsVector(isel);
     return vi;
 }
 
@@ -14974,13 +15116,40 @@ fn fillMemory(isel: *Select, dst_ra: Register.Alias) Error!bool {
     };
     assert(dst_vi.get(isel).location_payload.small.register == dst_ra);
     const dst_size = dst_vi.size(isel);
-    if (dst_vi.stackLocation(isel)) |location| if (memoryOffsetFits(dst_size, location.offset)) {
-        // Reload straight from the stack slot: `ldr dst, [sp, #offset]`.
-        dst_live_vi.* = .allocating;
-        try isel.loadReg(dst_ra, dst_size, dst_vi.signedness(isel), location.base, location.offset);
-        dst_vi.get(isel).location_payload.small.register = .zr;
-        dst_live_vi.* = .free;
-        return true;
+    if (dst_vi.stackLocation(isel)) |location| switch (dst_size) {
+        else => if (memoryOffsetFits(dst_size, location.offset)) {
+            // Reload straight from the stack slot: `ldr dst, [sp, #offset]`.
+            dst_live_vi.* = .allocating;
+            try isel.loadReg(dst_ra, dst_size, dst_vi.signedness(isel), location.base, location.offset);
+            dst_vi.get(isel).location_payload.small.register = .zr;
+            dst_live_vi.* = .free;
+            return true;
+        },
+        3, 5, 6, 7 => {
+            // Loading fragments needs scratch registers, and freeing one can
+            // need another reload like this. The bytes after the value are on
+            // the stack too, so load a whole register and extract the value.
+            assert(!dst_ra.isVector());
+            dst_live_vi.* = .allocating;
+            const size: u64, const dst, const N: codegen.aarch64.encoding.Register.GeneralSize = if (dst_size == 3)
+                .{ 4, dst_ra.w(), .word }
+            else
+                .{ 8, dst_ra.x(), .doubleword };
+            const imms: u6 = @intCast(8 * dst_size - 1);
+            try isel.emit(switch (dst_vi.signedness(isel)) {
+                .signed => .sbfm(dst, dst, .{ .N = N, .immr = 0, .imms = imms }),
+                .unsigned => .ubfm(dst, dst, .{ .N = N, .immr = 0, .imms = imms }),
+            });
+            if (memoryOffsetFits(size, location.offset)) {
+                try isel.loadReg(dst_ra, size, .unsigned, location.base, location.offset);
+            } else {
+                try isel.loadReg(dst_ra, size, .unsigned, dst_ra, 0);
+                try isel.stackAddress(dst_ra, .{ .base = location.base, .offset = @intCast(location.offset) });
+            }
+            dst_vi.get(isel).location_payload.small.register = .zr;
+            dst_live_vi.* = .free;
+            return true;
+        },
     };
     const base_ra = if (dst_ra.isVector()) try isel.allocIntReg() else dst_ra;
     defer if (base_ra != dst_ra) isel.freeReg(base_ra);
@@ -15535,15 +15704,20 @@ pub fn checkSoftF128CallConv(isel: *Select, func_type: InternPool.Key.FuncType) 
     const zcu = isel.pt.zcu;
     const ip = &zcu.intern_pool;
     for (func_type.param_types.get(ip)) |param_ty| {
-        if (CallAbiIterator.homogeneousAggregateBaseType(zcu, param_ty) == .quad) return isel.fail(
+        if (isSoftF128Aggregate(zcu, .fromInterned(param_ty))) return isel.fail(
             "unsupported f128 parameter {f} in the {t} calling convention",
             .{ isel.fmtType(.fromInterned(param_ty)), func_type.cc },
         );
     }
-    if (CallAbiIterator.homogeneousAggregateBaseType(zcu, func_type.return_type) == .quad) return isel.fail(
+    if (isSoftF128Aggregate(zcu, .fromInterned(func_type.return_type))) return isel.fail(
         "unsupported f128 return {f} in the {t} calling convention",
         .{ isel.fmtType(.fromInterned(func_type.return_type)), func_type.cc },
     );
+}
+
+fn isSoftF128Aggregate(zcu: *Zcu, ty: ZigType) bool {
+    const aggregate = CallAbiIterator.homogeneousAggregate(zcu, ty) orelse return false;
+    return aggregate.fdt == .quad;
 }
 
 /// LLVM returns a vector whose lane count must be widened and whose lanes must
@@ -15552,18 +15726,22 @@ pub fn checkSoftF128CallConv(isel: *Select, func_type: InternPool.Key.FuncType) 
 /// conventions must not silently disagree with LLVM-compiled code.
 pub fn checkVectorCallConv(isel: *Select, func_type: InternPool.Key.FuncType) !void {
     if (func_type.cc == .auto) return;
-    if (!isel.vectorAbiMatchesLlvm(.fromInterned(func_type.return_type)))
+    if (!isel.vectorAbiMatchesLlvm(func_type.cc, .fromInterned(func_type.return_type)))
         return isel.fail("unsupported vector return ABI {f} in the {t} calling convention", .{
             isel.fmtType(.fromInterned(func_type.return_type)), func_type.cc,
         });
 }
 
-fn vectorAbiMatchesLlvm(isel: *Select, ty: ZigType) bool {
-    const info = isel.vectorAbi(ty) orelse {
-        const zcu = isel.pt.zcu;
-        // Passed in memory or as the scalar of a single lane, except for lanes
-        // that fit one register only before they are promoted.
-        return !ty.isVector(zcu) or ty.bitSize(zcu) > 128 or ty.vectorLen(zcu) == 1;
+fn vectorAbiMatchesLlvm(isel: *Select, cc: std.lang.CallingConvention, ty: ZigType) bool {
+    const info = switch (isel.vectorAbi(cc, ty)) {
+        .unchanged => {
+            const zcu = isel.pt.zcu;
+            // Passed in memory or as the scalar of a single lane, except for lanes
+            // that fit one register only before they are promoted.
+            return !ty.isVector(zcu) or ty.bitSize(zcu) > 128 or ty.vectorLen(zcu) == 1;
+        },
+        .lanes => |info| info,
+        .registers, .memory => return true,
     };
     if (std.math.isPowerOfTwo(info.lanes)) return true;
     return info.lane_bits == @max(8, std.math.ceilPowerOfTwo(u16, info.bits) catch unreachable);

@@ -2769,10 +2769,28 @@ test "vectors in optionals, error unions and tuples after a function with the C 
     try S.check(8, f32);
     try S.check(8, f64);
     if (builtin.cpu.arch == .x86_64) try S.check(2, f128);
-    if (builtin.zig_backend == .stage2_aarch64) return; // https://github.com/wazig-dev/wazig/issues/290
     try S.check(3, bool);
     try S.check(8, bool);
     try S.check(32, bool);
+}
+
+test "every element of a large vector of bool that depends on a condition" {
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn select(condition: bool, a: *const @Vector(192, bool), result: *[192]bool) void {
+            const vector = a.*;
+            result.* = if (condition) vector else @as(@Vector(192, bool), @splat(false));
+        }
+    };
+    var array: [192]bool = undefined;
+    for (&array, 0..) |*element, i| element.* = i % 3 != 1;
+    const vector: @Vector(192, bool) = array;
+    var result: [192]bool = undefined;
+    S.select(true, &vector, &result);
+    try expectEqual(array, result);
+    S.select(false, &vector, &result);
+    try expectEqual(@as([192]bool, @splat(false)), result);
 }
 
 test "vectors in different registers as arguments of a function with the C calling convention" {

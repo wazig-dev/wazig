@@ -11,8 +11,8 @@ nsrn: Register.Alias,
 nsaa: u24,
 /// Set while classifying a variadic argument passed on the stack.
 var_arg: bool,
-/// Set while classifying a return value.
-is_ret: bool,
+/// The calling convention, while classifying a return value.
+ret_cc: ?std.lang.CallingConvention,
 /// Apple arm64: named stack arguments other than non-homogeneous
 /// composites use their natural size and alignment instead of
 /// 8-byte slots.
@@ -32,7 +32,7 @@ pub const init: CallAbiIterator = .{
     // A.3
     .nsaa = nsaa_start,
     .var_arg = false,
-    .is_ret = false,
+    .ret_cc = null,
     .stack_natural = false,
 };
 
@@ -73,10 +73,21 @@ pub fn param(it: *CallAbiIterator, isel: *Select, ty: ZigType) !?Value.Index {
             else => it.indirect(isel, wip_vi),
         },
         .vector_type => {
+            if (it.ret_cc) |cc| switch (isel.vectorAbi(cc, ty)) {
+                .unchanged, .lanes => {},
+                .registers => {
+                    it.integer(isel, wip_vi);
+                    break :type_key;
+                },
+                .memory => {
+                    it.indirect(isel, wip_vi);
+                    break :type_key;
+                },
+            };
             switch (wip_vi.size(isel)) {
                 0 => unreachable,
                 // Clang passes these as an integer, but leaves how to return them to LLVM.
-                1...4 => if (it.is_ret and isel.vectorAbi(ty) != null)
+                1...4 => if (it.ret_cc != null and isel.vectorAbi(it.ret_cc.?, ty) == .lanes)
                     it.vector(isel, wip_vi)
                 else
                     it.integer(isel, wip_vi),
@@ -173,14 +184,11 @@ pub fn param(it: *CallAbiIterator, isel: *Select, ty: ZigType) !?Value.Index {
                 .auto, .@"extern" => {},
                 .@"packed" => continue :type_key ip.indexToKey(loaded_struct.packed_backing_int_type),
             }
-            const size = wip_vi.size(isel);
-            if (size <= 16 * 4) homogeneous_aggregate: {
-                const fdt = homogeneousStructBaseType(zcu, &loaded_struct) orelse break :homogeneous_aggregate;
-                const parts_len = @shrExact(size, fdt.log2Size());
-                if (parts_len > 4) break :homogeneous_aggregate;
-                it.vectors(isel, wip_vi, fdt, @intCast(parts_len));
+            if (homogeneousAggregate(zcu, ty)) |aggregate| if (aggregate.len <= 4) {
+                it.vectors(isel, wip_vi, aggregate.fdt, @intCast(aggregate.len));
                 break :type_key;
-            }
+            };
+            const size = wip_vi.size(isel);
             switch (size) {
                 0 => unreachable,
                 1...8 => it.integer(isel, wip_vi),
@@ -225,14 +233,11 @@ pub fn param(it: *CallAbiIterator, isel: *Select, ty: ZigType) !?Value.Index {
             }
         },
         .tuple_type => |tuple_type| {
-            const size = wip_vi.size(isel);
-            if (size <= 16 * 4) homogeneous_aggregate: {
-                const fdt = homogeneousTupleBaseType(zcu, tuple_type) orelse break :homogeneous_aggregate;
-                const parts_len = @shrExact(size, fdt.log2Size());
-                if (parts_len > 4) break :homogeneous_aggregate;
-                it.vectors(isel, wip_vi, fdt, @intCast(parts_len));
+            if (homogeneousAggregate(zcu, ty)) |aggregate| if (aggregate.len <= 4) {
+                it.vectors(isel, wip_vi, aggregate.fdt, @intCast(aggregate.len));
                 break :type_key;
-            }
+            };
+            const size = wip_vi.size(isel);
             switch (size) {
                 0 => unreachable,
                 1...8 => it.integer(isel, wip_vi),
@@ -277,6 +282,10 @@ pub fn param(it: *CallAbiIterator, isel: *Select, ty: ZigType) !?Value.Index {
                     .bits = @intCast(ty.bitSize(zcu)),
                 } },
             }
+            if (homogeneousAggregate(zcu, ty)) |aggregate| if (aggregate.len <= 4) {
+                it.vectors(isel, wip_vi, aggregate.fdt, @intCast(aggregate.len));
+                break :type_key;
+            };
             switch (wip_vi.size(isel)) {
                 0 => unreachable,
                 1...8 => it.integer(isel, wip_vi),
@@ -348,9 +357,49 @@ pub fn nonSysvVarArg(it: *CallAbiIterator, isel: *Select, ty: ZigType) !?Value.I
     return it.param(isel, ty);
 }
 
-pub fn ret(it: *CallAbiIterator, isel: *Select, ty: ZigType) !?Value.Index {
-    it.is_ret = true;
-    defer it.is_ret = false;
+/// Where the lanes of a vector parameter are that LLVM passes one by one.
+pub const SplitLanes = struct {
+    len: u8,
+    /// How many lanes are in general registers, the first one in `first_ra`.
+    registers_len: u4,
+    first_ra: Register.Alias,
+    /// The other lanes are on the stack.
+    stack_offset: u24,
+    stack_stride: u4,
+
+    pub fn register(lanes: SplitLanes, lane: u8) ?Register.Alias {
+        if (lane >= lanes.registers_len) return null;
+        return @fromBackingInt(@intCast(@backingInt(lanes.first_ra) + lane));
+    }
+    pub fn stackOffset(lanes: SplitLanes, lane: u8) u24 {
+        return lanes.stack_offset + @as(u24, lane - lanes.registers_len) * lanes.stack_stride;
+    }
+};
+/// Clang passes vectors of `bool` as an integer or as a vector with larger lanes, except for these.
+/// Returns null, without a change of the state, for types that `param` classifies.
+pub fn splitLanes(it: *CallAbiIterator, isel: *Select, cc: std.lang.CallingConvention, ty: ZigType) ?SplitLanes {
+    const zcu = isel.pt.zcu;
+    if (cc == .auto or ty.zigTypeTag(zcu) != .vector or ty.childType(zcu).zigTypeTag(zcu) != .bool) return null;
+    const len: u8 = switch (ty.vectorLen(zcu)) {
+        64, 128 => |len| @intCast(len),
+        else => return null,
+    };
+    const stack_stride: u4 = if (isel.target.os.tag.isDarwin()) 4 else 8;
+    const lanes: SplitLanes = .{
+        .len = len,
+        .registers_len = @intCast(@backingInt(ngrn_end) - @backingInt(it.ngrn)),
+        .first_ra = it.ngrn,
+        .stack_offset = std.mem.alignForward(u24, it.nsaa, stack_stride),
+        .stack_stride = stack_stride,
+    };
+    it.ngrn = ngrn_end;
+    it.nsaa = lanes.stackOffset(len);
+    return lanes;
+}
+
+pub fn ret(it: *CallAbiIterator, isel: *Select, cc: std.lang.CallingConvention, ty: ZigType) !?Value.Index {
+    it.ret_cc = cc;
+    defer it.ret_cc = null;
     const wip_vi = try it.param(isel, ty) orelse return null;
     switch (wip_vi.parent(isel)) {
         .unallocated, .stack_slot => {},
@@ -394,21 +443,28 @@ pub const FundamentalDataType = enum {
         return @as(u64, 1) << fdt.log2Size();
     }
 };
-pub fn homogeneousAggregateBaseType(zcu: *Zcu, initial_ty: InternPool.Index) ?FundamentalDataType {
+pub const HomogeneousAggregate = struct {
+    fdt: FundamentalDataType,
+    len: u64,
+};
+/// Like in clang, the members have to fill the type completely. A field can have an alignment of its own.
+pub fn homogeneousAggregate(zcu: *Zcu, ty: ZigType) ?HomogeneousAggregate {
     const ip = &zcu.intern_pool;
-    var ty = initial_ty;
-    return type_key: switch (ip.indexToKey(ty)) {
-        else => null,
+    var result: ?HomogeneousAggregate = null;
+    switch (ip.indexToKey(ty.toIntern())) {
+        else => return null,
         .array_type => |array_type| {
-            ty = array_type.child;
-            continue :type_key ip.indexToKey(ty);
+            const len = array_type.lenIncludingSentinel();
+            if (len == 0) return null;
+            result = homogeneousAggregate(zcu, .fromInterned(array_type.child)) orelse return null;
+            result.?.len *= len;
         },
-        .vector_type => switch (ZigType.fromInterned(ty).abiSize(zcu)) {
-            else => null,
+        .vector_type => return .{ .fdt = switch (ty.abiSize(zcu)) {
+            else => return null,
             8 => .vector64,
             16 => .vector128,
-        },
-        .simple_type => |simple_type| switch (simple_type) {
+        }, .len = 1 },
+        .simple_type => |simple_type| return .{ .fdt = switch (simple_type) {
             .f16 => .half,
             .f32 => .single,
             .f64 => .double,
@@ -416,36 +472,49 @@ pub fn homogeneousAggregateBaseType(zcu: *Zcu, initial_ty: InternPool.Index) ?Fu
             .c_longdouble => switch (zcu.getTarget().cTypeBitSize(.longdouble).?) {
                 else => unreachable,
                 64 => .double,
-                80 => null,
+                80 => return null,
                 128 => .quad,
             },
-            else => null,
+            else => return null,
+        }, .len = 1 },
+        .struct_type => {
+            const loaded_struct = ip.loadStructType(ty.toIntern());
+            if (loaded_struct.layout == .@"packed") return null;
+            for (0.., loaded_struct.field_types.get(ip)) |field_index, field_ty| {
+                if (loaded_struct.field_is_comptime_bits.get(ip, field_index)) continue;
+                if (!addHomogeneousField(zcu, &result, field_ty, .@"struct")) return null;
+            }
         },
-        .struct_type => homogeneousStructBaseType(zcu, &ip.loadStructType(ty)),
-        .tuple_type => |tuple_type| homogeneousTupleBaseType(zcu, tuple_type),
-    };
-}
-pub fn homogeneousStructBaseType(zcu: *Zcu, loaded_struct: *const InternPool.LoadedStructType) ?FundamentalDataType {
-    const ip = &zcu.intern_pool;
-    var common_fdt: ?FundamentalDataType = null;
-    for (0.., loaded_struct.field_types.get(ip)) |field_index, field_ty| {
-        if (loaded_struct.field_is_comptime_bits.get(ip, field_index)) continue;
-        if (loaded_struct.field_aligns.getOrNone(ip, field_index) != .none) return null;
-        if (!ZigType.fromInterned(field_ty).hasRuntimeBits(zcu)) continue;
-        const fdt = homogeneousAggregateBaseType(zcu, field_ty) orelse return null;
-        if (common_fdt == null) common_fdt = fdt else if (fdt != common_fdt) return null;
+        .tuple_type => |tuple_type| for (tuple_type.values.get(ip), tuple_type.types.get(ip)) |field_val, field_ty| {
+            if (field_val != .none) continue;
+            if (!addHomogeneousField(zcu, &result, field_ty, .@"struct")) return null;
+        },
+        .union_type => {
+            const loaded_union = ip.loadUnionType(ty.toIntern());
+            if (loaded_union.layout != .@"extern") return null;
+            for (loaded_union.field_types.get(ip)) |field_ty|
+                if (!addHomogeneousField(zcu, &result, field_ty, .@"union")) return null;
+        },
     }
-    return common_fdt;
+    const aggregate = result orelse return null;
+    return if (ty.abiSize(zcu) == aggregate.fdt.size() * aggregate.len) aggregate else null;
 }
-pub fn homogeneousTupleBaseType(zcu: *Zcu, tuple_type: InternPool.Key.TupleType) ?FundamentalDataType {
-    const ip = &zcu.intern_pool;
-    var common_fdt: ?FundamentalDataType = null;
-    for (tuple_type.values.get(ip), tuple_type.types.get(ip)) |field_val, field_ty| {
-        if (field_val != .none) continue;
-        const fdt = homogeneousAggregateBaseType(zcu, field_ty) orelse return null;
-        if (common_fdt == null) common_fdt = fdt else if (fdt != common_fdt) return null;
-    }
-    return common_fdt;
+fn addHomogeneousField(
+    zcu: *Zcu,
+    result: *?HomogeneousAggregate,
+    field_ty: InternPool.Index,
+    parent: enum { @"struct", @"union" },
+) bool {
+    if (!ZigType.fromInterned(field_ty).hasRuntimeBits(zcu)) return true;
+    const field = homogeneousAggregate(zcu, .fromInterned(field_ty)) orelse return false;
+    if (result.*) |*aggregate| {
+        if (aggregate.fdt != field.fdt) return false;
+        aggregate.len = switch (parent) {
+            .@"struct" => aggregate.len + field.len,
+            .@"union" => @max(aggregate.len, field.len),
+        };
+    } else result.* = field;
+    return true;
 }
 
 pub const Spec = struct {
@@ -543,8 +612,11 @@ pub fn vectors(
 ) void {
     const fdt_log2_size = fdt.log2Size();
     assert(wip_vi.size(isel) == @shlExact(@as(u9, parts_len), fdt_log2_size));
-    const natural_alignment = wip_vi.alignment(isel);
-    assert(natural_alignment.order(.@"16").compare(.lte));
+    // Like in clang, which ignores a larger alignment of the aggregate for Apple arm64.
+    const natural_alignment: InternPool.Alignment = if (isel.target.os.tag.isDarwin())
+        .fromByteUnits(fdt.size())
+    else
+        wip_vi.alignment(isel).minStrict(.@"16");
     wip_vi.setAlignment(isel, natural_alignment.maxStrict(.@"8"));
     if (@backingInt(it.nsrn) > @backingInt(nsrn_end) - parts_len) {
         it.nsrn = nsrn_end;

@@ -188,6 +188,8 @@ fn generateAttempt(
     try isel.checkVectorCallConv(func_type);
     const air_main_body = air.getMainBody();
     var param_it: Select.CallAbiIterator = .init;
+    var split_lanes: std.ArrayList(struct { Air.Inst.Index, Select.CallAbiIterator.SplitLanes, Select.Value.Indirect }) = .empty;
+    defer split_lanes.deinit(gpa);
     const air_args = for (air_main_body, 0..) |air_inst_index, body_index| {
         if (air.instructions.items(.tag)[@backingInt(air_inst_index)] != .arg) break air_main_body[0..body_index];
         const arg = air.instructions.items(.data)[@backingInt(air_inst_index)].arg;
@@ -196,6 +198,12 @@ fn generateAttempt(
             if (arg.zir_param_index >= named_params_len) {
                 assert(func_type.is_var_args);
                 if (!is_sysv) break :param_vi try param_it.nonSysvVarArg(&isel, param_ty);
+            } else if (param_it.splitLanes(&isel, func_type.cc, param_ty)) |lanes| {
+                try split_lanes.append(gpa, .{ air_inst_index, lanes, undefined });
+                try isel.values.ensureUnusedCapacity(gpa, 1);
+                const param_vi = isel.initValue(param_ty);
+                param_vi.setIsVector(&isel);
+                break :param_vi param_vi.ref(&isel);
             }
             break :param_vi try param_it.param(&isel, param_ty);
         };
@@ -252,7 +260,7 @@ fn generateAttempt(
 
     ret: {
         var ret_it: Select.CallAbiIterator = .init;
-        const ret_vi = try ret_it.ret(&isel, .fromInterned(func_type.return_type)) orelse break :ret;
+        const ret_vi = try ret_it.ret(&isel, func_type.cc, .fromInterned(func_type.return_type)) orelse break :ret;
         tracking_log.debug("${d} <- %main", .{@backingInt(ret_vi)});
         try isel.live_values.putNoClobber(gpa, Select.Block.main, ret_vi);
     }
@@ -261,6 +269,11 @@ fn generateAttempt(
     try isel.analyze(air_main_body, true);
     try isel.finishAnalysis(promote and !func_type.cc.eql(.naked));
     isel.verify(false);
+    for (split_lanes.items) |*param| {
+        const air_inst_index, const lanes, const slot = .{ param[0], param[1], &param[2] };
+        slot.* = isel.initSplitLanesSlot(lanes);
+        isel.live_values.get(air_inst_index).?.setParent(&isel, .{ .stack_slot = slot.* });
+    }
 
     isel.blocks.values()[0] = .{
         .live_registers = isel.live_registers,
@@ -278,6 +291,10 @@ fn generateAttempt(
             ),
         }
         ret_vi.value.deref(&isel);
+    }
+    for (split_lanes.items) |param| {
+        _, const lanes, const slot = param;
+        try isel.defineSplitLanes(lanes, slot, named_stack_args);
     }
     isel.verify(true);
 
