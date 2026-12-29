@@ -17545,8 +17545,6 @@ test "structs after the registers are used up" {
 }
 
 test "vectors with one element" {
-    if (builtin.zig_backend == .stage2_x86_64 and builtin.os.tag == .windows) return error.SkipZigTest; // https://github.com/wazig-dev/wazig/issues/289
-
     const S = struct {
         fn check(comptime T: type, comptime name: []const u8) !void {
             const V = @Vector(1, T);

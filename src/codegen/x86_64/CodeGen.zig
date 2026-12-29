@@ -176953,6 +176953,31 @@ fn genBinOpMir(
     }
 }
 
+/// Whether the C ABI puts the vector in registers where other instructions do not expect it.
+/// They expect one SSE register or memory.
+fn isVectorInAbiRegs(cg: *CodeGen, ty: Type, mcv: MCValue) bool {
+    if (!ty.isVector(cg.pt.zcu)) return false;
+    return switch (mcv) {
+        .register => |reg| reg.isClass(.general_purpose) and cg.regClassForType(ty) != .general_purpose,
+        .register_pair, .register_triple, .register_quadruple => true,
+        else => false,
+    };
+}
+
+fn copyArg(cg: *CodeGen, inst: Air.Inst.Index, copy_ty: Type, src_mcv: MCValue) !MCValue {
+    const cc = cg.pt.zcu.typeToFunc(cg.fn_type).?.cc;
+    const param_gpr = abi.getCAbiIntParamRegs(cc);
+    const param_sse = abi.getCAbiSseParamRegs(cc, cg.target);
+    // This argument and the next ones are still in their registers.
+    var reg_locks: [16]?RegisterLock = @splat(null);
+    defer for (reg_locks) |reg_lock| if (reg_lock) |lock| cg.register_manager.unlockReg(lock);
+    for (param_gpr, reg_locks[0..param_gpr.len]) |reg, *reg_lock| reg_lock.* = cg.register_manager.lockReg(reg);
+    for (param_sse, reg_locks[param_gpr.len..][0..param_sse.len]) |reg, *reg_lock| reg_lock.* = cg.register_manager.lockReg(reg);
+    const dst_mcv = try cg.allocRegOrMem(inst, src_mcv.getRegs().len <= 1);
+    try cg.genCopy(copy_ty, dst_mcv, src_mcv, .{});
+    return dst_mcv;
+}
+
 fn airArg(cg: *CodeGen, inst: Air.Inst.Index) !void {
     const zcu = cg.pt.zcu;
     const arg_index = for (cg.args, 0..) |arg, arg_index| {
@@ -176968,18 +176993,7 @@ fn airArg(cg: *CodeGen, inst: Air.Inst.Index) !void {
                 const stack_arg: StackArg = .initSystemV(cg, arg_ty);
                 if (stack_arg.size >= arg_ty.abiSize(zcu)) break :result src_mcv;
                 // C has less space for a small vector, and less alignment.
-                // The next arguments are still in their registers.
-                var reg_locks: [32]?RegisterLock = @splat(null);
-                var reg_locks_len: usize = 0;
-                defer for (reg_locks[0..reg_locks_len]) |reg_lock|
-                    if (reg_lock) |lock| cg.register_manager.unlockReg(lock);
-                for (cg.args) |*next_arg| for (next_arg.getRegs()) |reg| {
-                    reg_locks[reg_locks_len] = cg.register_manager.lockReg(reg);
-                    reg_locks_len += 1;
-                };
-                const dst_mcv = try cg.allocRegOrMem(inst, true);
-                try cg.genCopy(stack_arg.copy_ty, dst_mcv, src_mcv, .{});
-                break :result dst_mcv;
+                break :result try cg.copyArg(inst, stack_arg.copy_ty, src_mcv);
             },
             .register,
             .register_pair,
@@ -176987,6 +177001,7 @@ fn airArg(cg: *CodeGen, inst: Air.Inst.Index) !void {
             .register_quadruple,
             .register_mask,
             => {
+                if (cg.isVectorInAbiRegs(arg_ty, src_mcv)) break :result try cg.copyArg(inst, arg_ty, src_mcv);
                 for (src_mcv.getRegs()) |reg| cg.register_manager.getRegAssumeFree(reg, inst);
                 break :result src_mcv;
             },
@@ -177423,7 +177438,18 @@ fn airCall(cg: *CodeGen, inst: Air.Inst.Index, modifier: std.lang.CallModifier, 
     try cg.feed(&bt, call.callee);
     for (arg_refs) |arg_ref| try cg.feed(&bt, arg_ref);
 
-    const result = if (cg.liveness.isUnused(inst)) .unreach else ret;
+    const result: MCValue = if (cg.liveness.isUnused(inst)) .unreach else result: {
+        const ret_ty = cg.typeOfIndex(inst);
+        if (!cg.isVectorInAbiRegs(ret_ty, ret)) break :result ret;
+        const regs = ret.getRegs();
+        var reg_locks: [4]?RegisterLock = @splat(null);
+        defer for (reg_locks) |reg_lock| if (reg_lock) |lock| cg.register_manager.unlockReg(lock);
+        for (regs, reg_locks[0..regs.len]) |reg, *reg_lock| reg_lock.* = cg.register_manager.lockReg(reg);
+        const dst_mcv = try cg.allocRegOrMem(inst, regs.len == 1);
+        try cg.genCopy(ret_ty, dst_mcv, ret, .{});
+        for (regs) |reg| if (reg.isClass(.x87)) try cg.asmRegister(.{ .f_, .free }, reg);
+        break :result dst_mcv;
+    };
     return cg.finishAirResult(inst, result);
 }
 
@@ -180679,7 +180705,10 @@ fn genCopy(self: *CodeGen, ty: Type, dst_mcv: MCValue, src_mcv: MCValue, opts: C
         inline .register_pair, .register_triple, .register_quadruple => |dst_regs, dst_tag| {
             const src_info: ?struct { addr_reg: Register, addr_lock: RegisterLock } = src_info: switch (src_mcv) {
                 .undef, .memory, .indirect, .load_frame => null,
-                .register => |src_reg| switch (dst_regs[0].class()) {
+                .register => |src_reg| if (dst_regs.len != 2) {
+                    // Each part is one element of a small vector.
+                    return self.genCopy(ty, dst_mcv, try self.copyToTmpFrame(ty, src_mcv, opts), opts);
+                } else switch (dst_regs[0].class()) {
                     .general_purpose => switch (src_reg.class()) {
                         else => unreachable,
                         .general_purpose, .gphi => {

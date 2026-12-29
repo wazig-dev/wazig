@@ -2697,3 +2697,102 @@ test "non-power-of-two vector bitwise not and mask" {
     try S.doTheTest();
     try comptime S.doTheTest();
 }
+
+test "vectors in optionals, error unions and tuples after a function with the C calling convention" {
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        fn check(comptime len: comptime_int, comptime T: type) !void {
+            const V = @Vector(len, T);
+            const Tuple = struct { u8, V };
+            const static = struct {
+                noinline fn get(p: *const V) callconv(.c) V {
+                    return p.*;
+                }
+                noinline fn twice(p: *const V) callconv(.c) V {
+                    return p.* + p.*;
+                }
+                noinline fn optional(x: V, out: *?V) callconv(.c) void {
+                    out.* = x;
+                }
+                noinline fn errorUnion(x: V, out: *anyerror!V) callconv(.c) void {
+                    out.* = x;
+                }
+                noinline fn tuple(x: V, out: *Tuple) callconv(.c) void {
+                    out.* = .{ 1, x };
+                }
+            };
+            var array: [len]T = undefined;
+            for (&array, 3..) |*elem, i| elem.* = if (@typeInfo(T) == .float) @floatFromInt(i) else @intCast(i);
+            const vector: V = array;
+
+            var o: ?V = null;
+            static.optional(vector, &o);
+            try expectEqual(array, @as([len]T, o.?));
+            o = null;
+            o = static.get(&vector);
+            try expectEqual(array, @as([len]T, o.?));
+
+            var e: anyerror!V = error.Unexpected;
+            static.errorUnion(vector, &e);
+            try expectEqual(array, @as([len]T, try e));
+            e = error.Unexpected;
+            e = static.get(&vector);
+            try expectEqual(array, @as([len]T, try e));
+
+            var t: Tuple = undefined;
+            static.tuple(vector, &t);
+            try expectEqual(array, @as([len]T, t[1]));
+            t = .{ 2, static.get(&vector) };
+            try expectEqual(array, @as([len]T, t[1]));
+            t = .{ 3, static.twice(&vector) };
+            try expectEqual(@as([len]T, vector + vector), @as([len]T, t[1]));
+        }
+    };
+    try S.check(4, u8);
+    try S.check(1, u32);
+    try S.check(1, f32);
+    try S.check(2, u32);
+    try S.check(3, u16);
+    try S.check(3, u64);
+    try S.check(3, f64);
+    try S.check(8, f32);
+    try S.check(8, f64);
+}
+
+test "vectors in different registers as arguments of a function with the C calling convention" {
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        const Ints = struct { @Vector(4, u8), @Vector(1, u32), @Vector(4, f32), @Vector(2, u16), @Vector(3, f32), u64 };
+        const Floats = struct { @Vector(1, u32), @Vector(3, f32) };
+
+        noinline fn ints(
+            a: @Vector(4, u8),
+            b: @Vector(1, u32),
+            c: @Vector(4, f32),
+            d: @Vector(2, u16),
+            e: @Vector(3, f32),
+            f: u64,
+            out: *Ints,
+        ) callconv(.c) void {
+            out.* = .{ a, b, c, d, e, f };
+        }
+        noinline fn floats(a: @Vector(1, u32), b: @Vector(3, f32), out: *Floats) callconv(.c) void {
+            out.* = .{ a, b };
+        }
+    };
+    var i: S.Ints = undefined;
+    S.ints(.{ 1, 2, 3, 4 }, .{5}, .{ 6, 7, 8, 9 }, .{ 10, 11 }, .{ 12, 13, 14 }, 15, &i);
+    try expectEqual([4]u8{ 1, 2, 3, 4 }, @as([4]u8, i[0]));
+    try expectEqual(5, i[1][0]);
+    try expectEqual([4]f32{ 6, 7, 8, 9 }, @as([4]f32, i[2]));
+    try expectEqual([2]u16{ 10, 11 }, @as([2]u16, i[3]));
+    try expectEqual([3]f32{ 12, 13, 14 }, @as([3]f32, i[4]));
+    try expectEqual(15, i[5]);
+
+    var f: S.Floats = undefined;
+    S.floats(.{1}, .{ 2, 3, 4 }, &f);
+    try expectEqual(1, f[0][0]);
+    try expectEqual([3]f32{ 2, 3, 4 }, @as([3]f32, f[1]));
+}
