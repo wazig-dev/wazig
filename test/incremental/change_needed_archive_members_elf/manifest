@@ -1,0 +1,344 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip aarch64-macos-incremental-selfhosted-old-pie
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+#skip wasm32-wasi-none-incremental-llvm-old-nopic
+
+#write lib.a lib.a
+#exe {
+-Mroot=main.zig
+lib.a
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{0});
+}
+#}
+#update {
+nothing needs a member#}
+#check stdout {
+0
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn foo() c_int;
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{foo()});
+}
+#}
+#update {
+a member is needed#}
+#check stdout {
+1
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+export fn foo() c_int {
+    return 7;
+}
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{foo()});
+}
+#}
+#update {
+an export replaces what the member defines#}
+#check stdout {
+7
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+export fn foo() c_int {
+    return 7;
+}
+extern fn fooToo() c_int;
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{foo() + fooToo()});
+}
+#}
+#update {
+the export and another symbol of the member#}
+#check errors {
+error: multiple definitions of 'foo'
+    note: while parsing lib.a
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn foo() c_int;
+extern fn fooToo() c_int;
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{foo() + fooToo()});
+}
+#}
+#update {
+both symbols of the member#}
+#check stdout {
+11
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn twin() c_int;
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{twin()});
+}
+#}
+#update {
+another member that defines one of them, too#}
+#check stdout {
+101
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn bar() c_int;
+export fn add(x: c_int) c_int {
+    return x + 2;
+}
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{bar()});
+}
+#}
+#update {
+a member that uses an export#}
+#check stdout {
+102
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{3});
+}
+#}
+#update {
+neither the member nor the export#}
+#check stdout {
+3
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn bar() c_int;
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{bar()});
+}
+#}
+#update {
+the member without the export#}
+#check errors {
+error: undefined global symbol 'add'
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{4});
+}
+#}
+#update {
+neither of them again#}
+#check stdout {
+4
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn bar() c_int;
+export fn add(x: c_int) c_int {
+    return x + 2;
+}
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{bar()});
+}
+#}
+#update {
+the export is back#}
+#check stdout {
+102
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn callHook() c_int;
+fn one() callconv(.c) c_int {
+    return 1;
+}
+fn two() callconv(.c) c_int {
+    return 2;
+}
+comptime {
+    @export(&one, .{ .name = "hook", .linkage = .weak });
+}
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{callHook()});
+}
+#}
+#update {
+a weak export has priority over a weak definition of the member#}
+#check stdout {
+1
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn callHook() c_int;
+fn one() callconv(.c) c_int {
+    return 1;
+}
+fn two() callconv(.c) c_int {
+    return 2;
+}
+comptime {
+    @export(&two, .{ .name = "hook", .linkage = .weak });
+}
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{callHook()});
+}
+#}
+#update {
+another function has the name#}
+#check stdout {
+2
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn callHook() c_int;
+fn one() callconv(.c) c_int {
+    return 1;
+}
+fn two() callconv(.c) c_int {
+    return 2;
+}
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{callHook()});
+}
+#}
+#update {
+the definition of the member#}
+#check stdout {
+1000
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn callHook() c_int;
+fn one() callconv(.c) c_int {
+    return 1;
+}
+fn two() callconv(.c) c_int {
+    return 2;
+}
+comptime {
+    @export(&one, .{ .name = "hook", .linkage = .weak });
+}
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{callHook()});
+}
+#}
+#update {
+the export again#}
+#check stdout {
+1
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn small() c_int;
+var after: c_int = 5;
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{small() + after});
+}
+#}
+#update {
+a common symbol#}
+#check stdout {
+6
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn small() c_int;
+extern fn big() c_int;
+var after: c_int = 5;
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{small() + big() + after});
+}
+#}
+#update {
+a bigger definition of the common symbol#}
+#check stdout {
+1006
+#}

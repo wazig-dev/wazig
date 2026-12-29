@@ -21,6 +21,37 @@ pub fn build(b: *Build) void {
     addOne(b, test_step, x86_64_linux_target, false, .static, false, true, "elf2-hello-selfhosted-static-libc");
     addOne(b, test_step, x86_64_linux_target, false, .static, true, true, "elf2-hello-selfhosted-static-libc-pie");
     addOne(b, test_step, x86_64_linux_target, true, .static, false, true, "elf2-hello-llvm-static-libc");
+
+    addArchives(b, test_step, x86_64_linux_target);
+}
+
+/// Of a static library, a program only contains what it needs.
+fn addArchives(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget) void {
+    const exe = b.addExecutable(.{
+        .name = "elf2-archives",
+        .root_module = b.createModule(.{ .target = target, .optimize = .debug, .link_libc = true }),
+        .linkage = .static,
+    });
+    exe.use_new_linker = true;
+    exe.root_module.addCSourceFiles(.{ .files = &.{ "archives/main.c", "archives/common.c" }, .flags = &.{"-fcommon"} });
+    for ([_][]const []const u8{
+        &.{"archives/first.c"},
+        &.{ "archives/second_unneeded.c", "archives/second.c" },
+    }, [_][]const u8{ "first", "second" }) |files, name| {
+        const lib = b.addLibrary(.{
+            .name = name,
+            .root_module = b.createModule(.{ .target = target, .optimize = .debug, .link_libc = true }),
+            .linkage = .static,
+        });
+        lib.root_module.addCSourceFiles(.{ .files = files, .flags = &.{"-fcommon"} });
+        exe.root_module.linkLibrary(lib);
+    }
+
+    const run = b.addRunArtifact(exe);
+    run.expectExitCode(0);
+    run.expectStdOutEqual("1 2 0\n1 5 0 0.5\n");
+    run.skip_foreign_checks = true;
+    test_step.dependOn(&run.step);
 }
 
 fn addOne(

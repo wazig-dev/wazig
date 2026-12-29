@@ -89,8 +89,9 @@ link_input_stats: []?Io.File.Stat,
 /// Whether the linker got its inputs, except for the object that LLVM makes of the Zcu. This happens
 /// in the first update.
 linker_has_inputs: bool = false,
-/// Set by `update` if an input of the linker changed and the linker cannot replace it. The update is
-/// not finished, and only a new `Compilation` can do it.
+/// Set by `update` if an input of the linker changed and the linker cannot replace it, or if the linker
+/// would have to remove a part of a static library. The update is not finished, and only a new
+/// `Compilation` can do it.
 restart_required: bool = false,
 /// Needed only for passing -F args to clang.
 framework_dirs: []const Cache.Directory,

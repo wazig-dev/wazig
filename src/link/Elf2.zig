@@ -173,6 +173,25 @@ inputs: std.ArrayList(struct {
 input_pending_index: u32,
 input_sections: std.ArrayList(InputSection),
 input_section_pending_index: u32,
+/// Every global symbol which an input defines as a "common" symbol (`SHN_COMMON`), such as `int x;` in C
+/// with `-fcommon`. This is data which the linker allocates, unless there is another definition.
+/// `defineCommonGlobals` does that, and until then the symbol is undefined.
+common_globals: std.array_hash_map.Auto(Symbol.Global.Index, CommonGlobal),
+/// All static libraries whose members are only part of the output if something needs them.
+input_archives: std.ArrayList(InputArchive),
+input_archive_members: std.ArrayList(InputArchive.Member),
+input_archive_definitions: std.ArrayList(InputArchive.Definition),
+input_archive_uses: std.ArrayList(InputArchive.String),
+input_archive_string_bytes: std.ArrayList(u8),
+/// Maps the name of a symbol to the first member which defines it. The first `flush` populates it, because
+/// all static libraries have to be known. Keys are slices of `input_archive_string_bytes`.
+input_archive_member_by_symbol: std.array_hash_map.String(InputArchive.Member.Index),
+/// The lowest `InputArchive.Member.order` of a member of compiler_rt.
+first_compiler_rt_order: u32,
+/// The items of `inputs` from this index on are members which `loadNeededMembers` has added.
+first_member_input: u32,
+/// Whether an earlier update could only add a part of a member.
+has_incomplete_member: bool,
 /// SPARC has some weird relocations which involve setting some bits to fixed constant values. When
 /// we encounter such a relocation, we queue the action here, and apply them during `idle`.
 one_shot_fixups: std.ArrayList(struct {
@@ -494,9 +513,90 @@ const Archive = struct {
     strtab_member_too_big: bool,
 };
 
+const CommonGlobal = struct {
+    /// The first input which defines the symbol.
+    input: Node.InputIndex,
+    /// Whether this is only in members which `loadNeededMembers` has added.
+    is_only_in_members: bool,
+    size: u64,
+    alignment: Alignment,
+    /// The input section which defines the symbol, if `defineCommonGlobals` has allocated it.
+    node: MappedFile.Node.Index.Optional,
+};
+
+/// A static library, except if the output has to contain all of its members.
+const InputArchive = struct {
+    path: std.Build.Cache.Path,
+    /// The start index of the contiguous sequence of members in `input_archive_members`.
+    first_member: u32,
+
+    const Index = enum(u32) {
+        _,
+
+        fn ptr(iai: InputArchive.Index, elf: *const Elf) *InputArchive {
+            return &elf.input_archives.items[@backingInt(iai)];
+        }
+    };
+
+    const Member = struct {
+        archive: InputArchive.Index,
+        name: InputArchive.String,
+        file_location: MappedFile.Node.FileLocation,
+        /// The start index of the contiguous sequence of symbols in `input_archive_definitions`.
+        first_definition: u32,
+        definitions_len: u32,
+        /// The start index of the contiguous sequence of names in `input_archive_uses`. These are the
+        /// undefined symbols, except for the weak ones.
+        first_use: u32,
+        uses_len: u32,
+        /// Whether the member contains code which runs without a use.
+        has_init_fini: bool,
+        /// If more than one member defines a symbol, then the one with the lowest value here counts.
+        /// `orderInputArchives` populates it.
+        order: u32,
+        /// The index in `inputs` if the member is a part of the output.
+        input: ?Node.InputIndex,
+
+        const Index = enum(u32) {
+            _,
+
+            fn ptr(mi: Member.Index, elf: *const Elf) *Member {
+                return &elf.input_archive_members.items[@backingInt(mi)];
+            }
+        };
+
+        fn definitions(member: *const Member, elf: *const Elf) []const Definition {
+            return elf.input_archive_definitions.items[member.first_definition..][0..member.definitions_len];
+        }
+        fn uses(member: *const Member, elf: *const Elf) []const InputArchive.String {
+            return elf.input_archive_uses.items[member.first_use..][0..member.uses_len];
+        }
+    };
+
+    /// A global symbol which a member defines. A default version has two: "foo" and "foo@version".
+    const Definition = struct {
+        name: InputArchive.String,
+        kind: enum { strong, weak, common },
+        /// For the "foo" of a default version, this is the "foo@version".
+        default_version: ?InputArchive.String,
+    };
+
+    /// Index into `Elf.input_archive_string_bytes`.
+    const String = enum(u32) {
+        _,
+
+        fn slice(s: InputArchive.String, elf: *const Elf) [:0]const u8 {
+            const overlong = elf.input_archive_string_bytes.items[@backingInt(s)..];
+            return overlong[0..std.mem.findScalar(u8, overlong, 0).? :0];
+        }
+    };
+};
+
 const Section = struct {
     /// The node corresponding to this section.
     ni: MappedFile.Node.Index,
+    /// The last input section which is a header child of `ni`.
+    last_input_ni: MappedFile.Node.Index.Optional = .none,
     /// A symbol which is exactly at the start of this section.
     ///
     /// When not emitting a relocatable, or for special section types, this is `.null`.
@@ -2334,6 +2434,12 @@ const DsoGlobals = struct {
     /// Stored key is an index into `DsoGlobals.symbols`.
     default_sym_vers: std.array_hash_map.Custom(u32, void, void, true),
 
+    /// The names of all symbols without a version which a needed DSO uses but does not define. They can
+    /// also be symbols which another DSO defines.
+    undefined_names: std.ArrayList(DsoGlobals.String),
+    /// The same for weak uses.
+    weak_undefined_names: std.ArrayList(DsoGlobals.String),
+
     /// Index into `DsoGlobals.string_bytes`. This is a different type than `Elf.String` because
     /// these string bytes are in a `std.ArrayList` rather than a section of the output binary.
     const String = enum(u32) {
@@ -2419,6 +2525,14 @@ const DsoGlobals = struct {
             }
         };
     };
+
+    fn addString(dso_globals: *DsoGlobals, gpa: std.mem.Allocator, bytes: []const u8) std.mem.Allocator.Error!DsoGlobals.String {
+        const index = dso_globals.string_bytes.items.len;
+        try dso_globals.string_bytes.ensureUnusedCapacity(gpa, bytes.len + 1);
+        dso_globals.string_bytes.appendSliceAssumeCapacity(bytes);
+        dso_globals.string_bytes.appendAssumeCapacity(0);
+        return @fromBackingInt(@intCast(index));
+    }
 
     fn find(dso_globals: *const DsoGlobals, name: []const u8, version: ?[]const u8) ?*const DsoGlobals.Symbol {
         if (dso_globals.symbols.getIndexAdapted(@as(DsoGlobals.Symbol.Key, .{
@@ -2773,6 +2887,7 @@ fn addGlobalSymbol(elf: *Elf, opts: Symbol.Global.AddOptions) (error{
         if (opts.shndx == .UNDEF) {
             // We are not defining the symbol, so we won't set its value and we should only
             // update its bind if it is undefined and we won't weaken it.
+            if (opts.bind == .weak) gsi.ptr(elf).status.has_weak_use = true;
             if (!gsi.defined(elf)) {
                 if (gsi.ptr(elf).status.bind == .weak and opts.bind == .strong) {
                     elf.setGlobalSymbolBind(gsi, .strong);
@@ -2804,22 +2919,42 @@ fn addGlobalSymbol(elf: *Elf, opts: Symbol.Global.AddOptions) (error{
                 .shndx = opts.shndx,
             });
             force_apply_relocs = true;
-        } else switch (opts.bind) {
-            .strong => switch (gsi.ptr(elf).status.bind) {
-                .strong => return error.MultipleDefinitions,
-                .weak => {
-                    elf.setGlobalSymbolBind(gsi, .strong);
-                    try elf.setGlobalSymbolValue(gsi, .{
-                        .node = opts.node,
-                        .value = opts.value,
-                        .size = opts.size,
-                        .type = opts.type,
-                        .shndx = opts.shndx,
-                    });
-                    force_apply_relocs = true;
+        } else {
+            const has_priority = switch (opts.bind) {
+                .strong => switch (gsi.ptr(elf).status.bind) {
+                    .strong => return error.MultipleDefinitions,
+                    .weak => true,
                 },
-            },
-            .weak => {},
+                .weak => false,
+            };
+            if (has_priority) {
+                elf.setGlobalSymbolBind(gsi, .strong);
+                try elf.setGlobalSymbolValue(gsi, .{
+                    .node = opts.node,
+                    .value = opts.value,
+                    .size = opts.size,
+                    .type = opts.type,
+                    .shndx = opts.shndx,
+                });
+                force_apply_relocs = true;
+            }
+            // `loadNeededMembers` adds definitions after the exports.
+            if (elf.exported_globals.getPtr(gsi)) |exported| {
+                const base = &exported.base;
+                const visibility = strictestVisibility(base.visibility, opts.visibility);
+                if (has_priority or base.shndx == .UNDEF) base.* = .{
+                    .node = opts.node,
+                    .value = opts.value -% GlobalState.nodeAddr(opts.node, elf),
+                    .size = opts.size,
+                    .type = opts.type,
+                    .bind = opts.bind,
+                    .visibility = undefined, // populated below
+                    .shndx = opts.shndx,
+                    .is_default_version = name.is_default_version,
+                };
+                base.visibility = visibility;
+                if (has_priority) exported.is_definition = false;
+            }
         }
 
         try elf.updateGlobalDynamic(gsi, force_apply_relocs);
@@ -2891,6 +3026,7 @@ fn addGlobalSymbol(elf: *Elf, opts: Symbol.Global.AddOptions) (error{
             .any_static_target_relocs = false,
             .any_static_relative_target_relocs = false,
             .any_dynamic_target_relocs = false,
+            .has_weak_use = opts.shndx == .UNDEF and opts.bind == .weak,
         },
         .dynsym_index = 0,
         .symtab_index = sym_index,
@@ -3852,7 +3988,7 @@ const Symbol = struct {
     first_target_reloc: SymbolReloc.Index,
 
     const Global = struct {
-        status: packed struct(u8) {
+        status: packed struct(u16) {
             /// We cannot reliably recover this information from the symbol table, because symbols
             /// with visibility `STV_HIDDEN` are "demoted" to `STB_LOCAL` binding, yet we must still
             /// consider them strong or weak for the purposes of the link.
@@ -3870,9 +4006,15 @@ const Symbol = struct {
             any_static_target_relocs: bool,
             any_static_relative_target_relocs: bool,
             any_dynamic_target_relocs: bool,
-            /// Whether an input file requires a definition of the symbol, but does not have one.
+            /// Whether an input file requires a definition of the symbol, but does not have one. Members
+            /// which `loadNeededMembers` has added do not count here and for `defined_by_input`: in each
+            /// update, that function finds out again which of them the program needs.
             used_by_input: bool = false,
-            _: u1 = 0,
+            /// Whether an input file defines the symbol, even if another definition has priority.
+            defined_by_input: bool = false,
+            /// Whether there has ever been a weak use, for which it matters if the symbol is defined.
+            has_weak_use: bool = false,
+            _: u7 = 0,
         },
 
         dynsym_index: u32,
@@ -4393,6 +4535,12 @@ fn globalByName(elf: *Elf, name: Symbol.Global.VersionedName) ?Symbol.Global.Ind
     const adapter: Symbol.Global.VersionedName.Adapter = .{ .elf = elf };
     const index_raw = elf.globals_by_name.getIndexAdapted(name, adapter) orelse return null;
     return @fromBackingInt(@intCast(index_raw));
+}
+/// The symbol which "foo" refers to if there is no other definition than "foo@@version".
+fn defaultVersionGlobal(elf: *Elf, name: []const u8) ?Symbol.Global.Index {
+    const adapter: Symbol.Global.DefaultVersionAdapter = .{ .elf = elf };
+    const index = elf.default_version_globals.getIndexAdapted(name, adapter) orelse return null;
+    return elf.default_version_globals.keys()[index];
 }
 fn globalBySym(elf: *Elf, sym_index: Symbol.Index) Symbol.Global.Index {
     const raw_name: String(.strtab) = switch (elf.symPtr(sym_index)) {
@@ -5009,6 +5157,8 @@ fn create(
             .string_bytes = .empty,
             .symbols = .empty,
             .default_sym_vers = .empty,
+            .undefined_names = .empty,
+            .weak_undefined_names = .empty,
         },
         .shstrtab = .{ .map = .empty },
         .strtab = .{ .map = .empty },
@@ -5022,6 +5172,16 @@ fn create(
         .input_pending_index = 0,
         .input_sections = .empty,
         .input_section_pending_index = 0,
+        .common_globals = .empty,
+        .input_archives = .empty,
+        .input_archive_members = .empty,
+        .input_archive_definitions = .empty,
+        .input_archive_uses = .empty,
+        .input_archive_string_bytes = .empty,
+        .input_archive_member_by_symbol = .empty,
+        .first_compiler_rt_order = std.math.maxInt(u32),
+        .first_member_input = std.math.maxInt(u32),
+        .has_incomplete_member = false,
         .one_shot_fixups = .empty,
         .navs = .empty,
         .uavs = .empty,
@@ -5093,6 +5253,8 @@ pub fn deinit(elf: *Elf) void {
     elf.dso_globals.string_bytes.deinit(gpa);
     elf.dso_globals.symbols.deinit(gpa);
     elf.dso_globals.default_sym_vers.deinit(gpa);
+    elf.dso_globals.undefined_names.deinit(gpa);
+    elf.dso_globals.weak_undefined_names.deinit(gpa);
     elf.shstrtab.map.deinit(gpa);
     elf.strtab.map.deinit(gpa);
     elf.dynstr.map.deinit(gpa);
@@ -5102,6 +5264,13 @@ pub fn deinit(elf: *Elf) void {
     for (elf.inputs.items) |input| if (input.member) |m| gpa.free(m);
     elf.inputs.deinit(gpa);
     elf.input_sections.deinit(gpa);
+    elf.common_globals.deinit(gpa);
+    elf.input_archives.deinit(gpa);
+    elf.input_archive_members.deinit(gpa);
+    elf.input_archive_definitions.deinit(gpa);
+    elf.input_archive_uses.deinit(gpa);
+    elf.input_archive_string_bytes.deinit(gpa);
+    elf.input_archive_member_by_symbol.deinit(gpa);
     elf.one_shot_fixups.deinit(gpa);
     elf.navs.deinit(gpa);
     elf.uavs.deinit(gpa);
@@ -7460,7 +7629,6 @@ fn navMapIndex(elf: *Elf, zcu: *Zcu, nav_index: InternPool.Nav.Index) Error!Node
     const ip = &zcu.intern_pool;
     const nav = ip.getNav(nav_index);
 
-    try elf.nodes.ensureUnusedCapacity(gpa, 1);
     try elf.navs.ensureUnusedCapacity(gpa, 1);
 
     const nav_gop = elf.navs.getOrPutAssumeCapacity(nav_index);
@@ -7469,6 +7637,7 @@ fn navMapIndex(elf: *Elf, zcu: *Zcu, nav_index: InternPool.Nav.Index) Error!Node
         const shndx = try elf.navSection(nav.resolved.?);
         const alignment = navAlignment(zcu, nav_index);
         try shndx.ensureAligned(elf, alignment);
+        try elf.nodes.ensureUnusedCapacity(gpa, 1); // `navSection` can add nodes, too
         const node = elf.addNodeAssumeCapacity(try shndx.get(elf).ni.addFloatingChild(gpa, &elf.mf, .{
             .alignment = alignment,
         }), .{ .nav = nmi });
@@ -7607,7 +7776,7 @@ fn loadInputInner(elf: *Elf, input: link.Input) (Error || error{BadMagic})!void 
         },
         .archive => |archive| {
             var fr = archive.file.reader(io, &buf);
-            elf.loadArchive(archive.path, &fr) catch |err| switch (err) {
+            elf.loadArchive(archive.path, archive.must_link, &fr) catch |err| switch (err) {
                 else => |e| return e,
                 error.EndOfStream => return diags.failParse(
                     archive.path,
@@ -7647,7 +7816,12 @@ fn loadInputInner(elf: *Elf, input: link.Input) (Error || error{BadMagic})!void 
         .tbd => unreachable,
     }
 }
-fn loadArchive(elf: *Elf, path: std.Build.Cache.Path, fr: *Io.File.Reader) (LoadParseInputError || error{BadMagic})!void {
+fn loadArchive(
+    elf: *Elf,
+    path: std.Build.Cache.Path,
+    must_link: bool,
+    fr: *Io.File.Reader,
+) (LoadParseInputError || error{BadMagic})!void {
     const comp = elf.base.comp;
     const gpa = comp.gpa;
     const diags = &comp.link_diags;
@@ -7666,6 +7840,11 @@ fn loadArchive(elf: *Elf, path: std.Build.Cache.Path, fr: *Io.File.Reader) (Load
             return error.BadMagic;
         }
     }
+    const iai: InputArchive.Index = @fromBackingInt(@intCast(elf.input_archives.items.len));
+    if (!must_link) try elf.input_archives.append(gpa, .{
+        .path = path,
+        .first_member = @intCast(elf.input_archive_members.items.len),
+    });
     var strtab: Io.Writer.Allocating = .init(gpa);
     defer strtab.deinit();
     while (r.takeStruct(std.elf.ar_hdr, .native)) |header| {
@@ -7706,7 +7885,11 @@ fn loadArchive(elf: *Elf, path: std.Build.Cache.Path, fr: *Io.File.Reader) (Load
             } catch |err| switch (err) {
                 error.Overflow => return diags.failParse(path, "bad member name offset", .{}),
             };
-            try elf.loadObject(path, member, fr, .{ .offset = offset, .size = size });
+            const file_location: MappedFile.Node.FileLocation = .{ .offset = offset, .size = size };
+            if (must_link)
+                try elf.loadObject(path, member, fr, file_location)
+            else
+                try elf.addInputArchiveMember(iai, member, fr, file_location);
         }
         try fr.seekTo(std.mem.alignForward(u64, offset + size, 2));
     } else |err| switch (err) {
@@ -7714,6 +7897,721 @@ fn loadArchive(elf: *Elf, path: std.Build.Cache.Path, fr: *Io.File.Reader) (Load
         error.EndOfStream => if (!fr.atEnd()) return error.EndOfStream,
     }
 }
+/// Stores which symbols a member of a static library defines and uses, for `loadNeededMembers`.
+fn addInputArchiveMember(
+    elf: *Elf,
+    iai: InputArchive.Index,
+    name: []const u8,
+    fr: *Io.File.Reader,
+    fl: MappedFile.Node.FileLocation,
+) LoadParseInputError!void {
+    const gpa = elf.base.comp.gpa;
+    const path = iai.ptr(elf).path;
+    const r = &fr.interface;
+
+    const first_definition: u32 = @intCast(elf.input_archive_definitions.items.len);
+    const first_use: u32 = @intCast(elf.input_archive_uses.items.len);
+    var has_init_fini = false;
+    try elf.checkObjectIdent(path, r);
+    const target_endian = elf.targetEndian();
+    switch (elf.identClass()) {
+        .NONE, _ => unreachable,
+        inline else => |class| {
+            const ElfN = class.ElfN();
+            const sections = try elf.readObjectSections(class, path, fr, fl) orelse return;
+            defer gpa.free(sections);
+            for (sections[1..]) |*symtab| {
+                switch (symtab.shdr.type) {
+                    else => continue,
+                    .INIT_ARRAY, .FINI_ARRAY, .PREINIT_ARRAY => {
+                        has_init_fini = true;
+                        continue;
+                    },
+                    .SYMTAB => {},
+                }
+                const strtab, const symtab_len = try elf.readObjectSymbolNames(class, path, fr, fl, sections, &symtab.shdr);
+                defer gpa.free(strtab);
+                // The local symbols come first.
+                const first_global = @min(symtab.shdr.info, symtab_len);
+                try fr.seekTo(fl.offset + symtab.shdr.offset + first_global * symtab.shdr.entsize);
+                for (first_global..symtab_len) |_| {
+                    const sym = try r.peekStruct(ElfN.Sym, target_endian);
+                    try r.discardAll64(symtab.shdr.entsize);
+                    const is_common = sym.shndx == std.elf.SHN_COMMON;
+                    if (sym.name >= strtab.len or inputSymbolType(sym.info.type, is_common) == null) continue;
+                    const sym_name = std.mem.sliceTo(strtab[sym.name..], 0);
+                    const is_strong = switch (sym.info.bind) {
+                        .GLOBAL => true,
+                        .WEAK, .GNU_UNIQUE => false,
+                        else => continue,
+                    };
+                    if (sym.shndx == std.elf.SHN_UNDEF) {
+                        if (is_strong) try elf.input_archive_uses.append(gpa, try elf.addInputArchiveString(&.{sym_name}));
+                        continue;
+                    }
+                    if (sym.shndx >= sections.len and !is_common) continue;
+                    const parsed = parseVersionedSymbolName(sym_name);
+                    const definition: InputArchive.Definition = .{
+                        .name = if (parsed.is_default_version)
+                            try elf.addInputArchiveString(&.{ parsed.name, "@", parsed.version.? })
+                        else
+                            try elf.addInputArchiveString(&.{sym_name}),
+                        .kind = if (is_common) .common else if (is_strong) .strong else .weak,
+                        .default_version = null,
+                    };
+                    try elf.input_archive_definitions.append(gpa, definition);
+                    if (parsed.is_default_version) try elf.input_archive_definitions.append(gpa, .{
+                        .name = try elf.addInputArchiveString(&.{parsed.name}),
+                        .kind = definition.kind,
+                        .default_version = definition.name,
+                    });
+                }
+            }
+        },
+    }
+    try elf.input_archive_members.append(gpa, .{
+        .archive = iai,
+        .name = try elf.addInputArchiveString(&.{name}),
+        .file_location = fl,
+        .first_definition = first_definition,
+        .definitions_len = @intCast(elf.input_archive_definitions.items.len - first_definition),
+        .first_use = first_use,
+        .uses_len = @intCast(elf.input_archive_uses.items.len - first_use),
+        .has_init_fini = has_init_fini,
+        .order = undefined,
+        .input = null,
+    });
+}
+fn addInputArchiveString(elf: *Elf, parts: []const []const u8) std.mem.Allocator.Error!InputArchive.String {
+    const index = elf.input_archive_string_bytes.items.len;
+    for (parts) |part| try elf.input_archive_string_bytes.appendSlice(elf.base.comp.gpa, part);
+    try elf.input_archive_string_bytes.append(elf.base.comp.gpa, 0);
+    return @fromBackingInt(@intCast(index));
+}
+
+/// What the program needs of the static libraries.
+const MemberPlan = struct {
+    members: std.array_hash_map.Auto(InputArchive.Member.Index, void) = .empty,
+    /// What `members` define. Keys are the names of `InputArchive.Definition`. If more than one member
+    /// defines a symbol, then this is the definition that counts.
+    definitions: std.array_hash_map.String(struct {
+        member: InputArchive.Member.Index,
+        definition: InputArchive.Definition,
+    }) = .empty,
+    /// The common symbols among `definitions`, even if another definition has priority.
+    common_symbols: std.array_hash_map.String(void) = .empty,
+    /// The symbols which `members` need, but which nothing defines.
+    undefined_symbols: std.array_hash_map.String(void) = .empty,
+    /// Whether there was an error. Then the members must not be added.
+    any_failed: bool = false,
+    /// Whether an earlier update has added something other than `members`.
+    has_unneeded_member: bool = false,
+
+    /// The next one is that of the first member.
+    const Queue = std.PriorityQueue(Need, void, Need.compare);
+    const Need = struct {
+        member: InputArchive.Member.Index,
+        order: u32,
+        symbol: []const u8,
+
+        fn compare(_: void, lhs: Need, rhs: Need) std.math.Order {
+            return std.math.order(lhs.order, rhs.order);
+        }
+    };
+
+    fn deinit(plan: *MemberPlan, gpa: std.mem.Allocator) void {
+        plan.members.deinit(gpa);
+        plan.definitions.deinit(gpa);
+        plan.common_symbols.deinit(gpa);
+        plan.undefined_symbols.deinit(gpa);
+    }
+};
+/// Adds the members of static libraries which define symbols that are still missing, like other linkers
+/// do. This has to wait until all other definitions are known, including the exports of the ZCU: when
+/// something else defines the symbol, the member would only cause multiple definitions.
+///
+/// In an incremental update, this first finds out what a new link would add, and only then compares it
+/// with the members which are already there.
+fn loadNeededMembers(elf: *Elf, plan: *MemberPlan, got_uses: *const GotUses) Error!void {
+    const comp = elf.base.comp;
+    if (elf.input_archive_members.items.len == 0) return;
+    if (elf.input_archive_member_by_symbol.count() == 0) try elf.orderInputArchives();
+
+    try elf.planNeededMembers(plan, got_uses);
+    if (comp.config.output_mode == .Exe) for (plan.undefined_symbols.keys()) |name| {
+        comp.link_diags.addUpdateError("undefined global symbol '{s}'", .{name});
+        plan.any_failed = true;
+    };
+    // Without the members, the next update starts from a good state.
+    if (plan.any_failed) return;
+
+    const has_earlier_members = elf.first_member_input != std.math.maxInt(u32);
+    for (elf.input_archive_members.items, 0..) |*member, i| {
+        if (member.input == null or plan.members.contains(@fromBackingInt(@intCast(i)))) continue;
+        plan.has_unneeded_member = true;
+    }
+    if (elf.has_incomplete_member or (has_earlier_members and elf.hasHarmfulMember(plan))) {
+        // `loadMember` could find multiple definitions.
+        comp.restart_required = true;
+        return;
+    }
+    const first_msg = comp.link_diags.msgs.items.len;
+    defer if (comp.link_diags.msgs.items.len > first_msg) {
+        // The next update may not need the member any more, but this one already has a part of it.
+        comp.link_diags.markUpdateErrors(first_msg);
+        elf.has_incomplete_member = true;
+        // Maybe it conflicts with one that is not needed any more.
+        if (plan.has_unneeded_member) comp.restart_required = true;
+    };
+    for (plan.members.keys()) |mi| if (mi.ptr(elf).input == null) try elf.loadMember(mi, plan);
+
+    // In the first update, there is nothing to compare, so a new `Compilation` never needs another one.
+    if (!has_earlier_members) return;
+    // The new members can have weak uses of what the program does not need.
+    if (elf.hasHarmfulMember(plan)) comp.restart_required = true;
+    for (plan.definitions.keys(), plan.definitions.values()) |symbol, planned| {
+        const gsi = elf.findWeakMemberDefinition(symbol) orelse continue;
+        if (elf.isCommonNeeded(gsi, plan)) continue; // this has priority over a weak definition
+        // Maybe both members were already there, but now the other one comes first.
+        if (!elf.isDefinedInMember(gsi, planned.member.ptr(elf))) comp.restart_required = true;
+    }
+}
+/// Whether a member which the program needs has a use of `symbol` which requires a definition.
+fn isUsedByPlannedMember(elf: *Elf, plan: *const MemberPlan, symbol: []const u8) bool {
+    for (plan.members.keys()) |mi| for (mi.ptr(elf).uses(elf)) |use| {
+        if (std.mem.eql(u8, use.slice(elf), symbol)) return true;
+    };
+    return false;
+}
+/// The symbol with this name, if its definition is a weak one in a member of a static library.
+fn findWeakMemberDefinition(elf: *Elf, symbol: []const u8) ?Symbol.Global.Index {
+    const name = parseVersionedSymbolName(symbol);
+    const gsi = elf.globalByName(.{ .name = name.name, .version = name.version }) orelse return null;
+    if (gsi.ptr(elf).status.bind == .strong or gsi.resolveAlias(elf) != gsi) return null;
+    return if (elf.isNeededMember(gsi.ptr(elf).symtab_index.ptr(elf).node)) gsi else null;
+}
+fn isDefinedInMember(elf: *Elf, gsi: Symbol.Global.Index, member: *const InputArchive.Member) bool {
+    const input = member.input orelse return false;
+    return switch (elf.getNode(gsi.ptr(elf).symtab_index.ptr(elf).node.unwrap() orelse return false)) {
+        .input_section => |isi| isi.input(elf) == input,
+        else => false,
+    };
+}
+/// Makes `gsi` undefined, so that a weak definition can replace another one.
+fn removeGlobalDefinition(elf: *Elf, gsi: Symbol.Global.Index) Error!void {
+    try elf.setGlobalSymbolValue(gsi, .{
+        .node = .none,
+        .value = 0,
+        .size = 0,
+        .type = .NOTYPE,
+        .shndx = .UNDEF,
+    });
+    try elf.updateGlobalDynamic(gsi, true);
+}
+fn planNeededMembers(elf: *Elf, plan: *MemberPlan, got_uses: *const GotUses) Error!void {
+    const comp = elf.base.comp;
+    const gpa = comp.gpa;
+
+    var queue: MemberPlan.Queue = .initContext({});
+    defer queue.deinit(gpa);
+    for (0..elf.globals.items.len) |i| {
+        const gsi: Symbol.Global.Index = @fromBackingInt(@intCast(i));
+        if (elf.isDefinedWithoutMembers(gsi)) continue;
+        // Weak uses do not add members. Without a definition, the symbol is null.
+        try elf.planSymbol(&queue, gsi.name(elf), gsi.version(elf), .{ .gsi = gsi, .got_uses = got_uses });
+    }
+    if (elf.entryName()) |name| try elf.planSymbol(&queue, name, null, null);
+    for (comp.force_undefined_symbols.keys()) |name| try elf.planSymbol(&queue, name, null, null);
+    for (elf.dso_globals.undefined_names.items) |undefined_name| {
+        const name = undefined_name.slice(&elf.dso_globals);
+        if (!elf.isDefinedByDso(name, null)) try elf.planSymbol(&queue, name, null, null);
+    }
+
+    while (queue.pop()) |need| try elf.planMember(plan, &queue, need, need.order);
+}
+/// Like LLD, this makes a single pass over the static libraries. `position` is the member which the pass
+/// has reached. What needs an earlier one adds it at once.
+fn planMember(
+    elf: *Elf,
+    plan: *MemberPlan,
+    queue: *MemberPlan.Queue,
+    need: MemberPlan.Need,
+    position: u32,
+) Error!void {
+    if (plan.definitions.contains(need.symbol)) return;
+    const gpa = elf.base.comp.gpa;
+    try plan.members.putNoClobber(gpa, need.member, {});
+    const member = need.member.ptr(elf);
+    for (member.definitions(elf)) |definition| try elf.planDefinition(plan, need.member, definition);
+    for (member.uses(elf)) |use| {
+        const symbol = use.slice(elf);
+        if (plan.definitions.contains(symbol)) continue;
+        const name = parseVersionedSymbolName(symbol);
+        if (elf.isNameDefinedWithoutMembers(name.name, name.version)) continue;
+        if (elf.input_archive_member_by_symbol.get(symbol)) |mi| {
+            if (elf.isDsoBeforeMember(mi, name.name, name.version)) continue;
+            const next: MemberPlan.Need = .{ .member = mi, .order = mi.ptr(elf).order, .symbol = symbol };
+            if (next.order < position)
+                try elf.planMember(plan, queue, next, position)
+            else
+                try queue.push(gpa, next);
+        } else if (!elf.isDefinedByDso(name.name, name.version)) {
+            try plan.undefined_symbols.put(gpa, symbol, {});
+        }
+    }
+}
+/// Adds the symbol to `queue` if a member defines it and nothing else does. With `opt_only_if_used`, only if
+/// that global symbol has a use which requires a definition.
+fn planSymbol(
+    elf: *Elf,
+    queue: *MemberPlan.Queue,
+    name: []const u8,
+    opt_version: ?[]const u8,
+    opt_only_if_used: ?struct { gsi: Symbol.Global.Index, got_uses: *const GotUses },
+) Error!void {
+    const gpa = elf.base.comp.gpa;
+    const by_symbol = &elf.input_archive_member_by_symbol;
+    const index = if (opt_version) |version| index: {
+        const full_name = try std.fmt.allocPrint(gpa, "{s}@{s}", .{ name, version });
+        defer gpa.free(full_name);
+        break :index by_symbol.getIndex(full_name) orelse return;
+    } else by_symbol.getIndex(name) orelse return;
+    if (elf.isNameDefinedWithoutMembers(name, opt_version)) return;
+    if (opt_only_if_used) |opts| {
+        // That "foo" refers to "foo@@version" can be because of a member.
+        if (!try elf.isGlobalUsed(opts.gsi, opts.got_uses, .without_alias)) return;
+    }
+    const mi = by_symbol.values()[index];
+    if (elf.isDsoBeforeMember(mi, name, opt_version)) return;
+    try queue.push(gpa, .{ .member = mi, .order = mi.ptr(elf).order, .symbol = by_symbol.keys()[index] });
+}
+/// Static libraries come before shared libraries, except for compiler_rt, which has some functions of libc.
+fn isDsoBeforeMember(elf: *const Elf, mi: InputArchive.Member.Index, name: []const u8, version: ?[]const u8) bool {
+    return mi.ptr(elf).order >= elf.first_compiler_rt_order and elf.isDefinedByDso(name, version);
+}
+fn planDefinition(
+    elf: *Elf,
+    plan: *MemberPlan,
+    mi: InputArchive.Member.Index,
+    definition: InputArchive.Definition,
+) Error!void {
+    const member = mi.ptr(elf);
+    const symbol = definition.name.slice(elf);
+    const name = parseVersionedSymbolName(symbol);
+
+    // Compare it with the definitions outside of static libraries.
+    const default_gsi = if (name.version == null) elf.defaultVersionGlobal(name.name) else null;
+    for ([2]?Symbol.Global.Index{
+        elf.globalByName(.{ .name = name.name, .version = name.version }),
+        default_gsi,
+    }) |opt_gsi| {
+        const gsi = opt_gsi orelse continue;
+        const node = gsi.ptr(elf).symtab_index.ptr(elf).node;
+        if (definition.kind != .strong or gsi.ptr(elf).status.bind == .weak or !gsi.defined(elf)) continue;
+        if (elf.isAllocatedCommon(gsi, node)) {
+            // `definition` has priority, but an earlier update has already allocated the common symbol.
+            elf.base.comp.restart_required = true;
+        } else if (!elf.isNeededMember(node)) {
+            elf.failPlan(plan, member, "multiple definitions of '{s}'", .{symbol});
+        }
+    }
+    if (definition.default_version) |default_version| if (default_gsi) |gsi| {
+        if (elf.isDefinedWithoutMembers(gsi) and !std.mem.eql(
+            u8,
+            gsi.version(elf).?,
+            parseVersionedSymbolName(default_version.slice(elf)).version.?,
+        )) elf.failPlan(plan, member, "multiple default versions of '{s}'", .{symbol});
+    };
+
+    // Compare it with the other members.
+    if (definition.kind == .common) try plan.common_symbols.put(elf.base.comp.gpa, symbol, {});
+    const gop = try plan.definitions.getOrPut(elf.base.comp.gpa, symbol);
+    if (!gop.found_existing) {
+        gop.value_ptr.* = .{ .member = mi, .definition = definition };
+        return;
+    }
+    const other = gop.value_ptr.definition;
+    if (definition.kind == .strong) {
+        if (other.kind == .strong) elf.failPlan(plan, member, "multiple definitions of '{s}'", .{symbol});
+        gop.value_ptr.* = .{ .member = mi, .definition = definition };
+    }
+    if (definition.default_version) |default_version| if (other.default_version) |other_version| {
+        if (!std.mem.eql(u8, default_version.slice(elf), other_version.slice(elf)))
+            elf.failPlan(plan, member, "multiple default versions of '{s}'", .{symbol});
+    };
+}
+fn failPlan(
+    elf: *Elf,
+    plan: *MemberPlan,
+    member: *const InputArchive.Member,
+    comptime format: []const u8,
+    args: anytype,
+) void {
+    const diags = &elf.base.comp.link_diags;
+    const first_msg = diags.msgs.items.len;
+    diags.addParseError(member.archive.ptr(elf).path, format, args);
+    diags.markUpdateErrors(first_msg);
+    plan.any_failed = true;
+}
+/// Whether an earlier update has added a member which the program does not need any more, but with which it
+/// can behave differently.
+fn hasHarmfulMember(elf: *Elf, plan: *const MemberPlan) bool {
+    if (!plan.has_unneeded_member) return elf.hasInitFiniInOtherOrder(plan);
+    // Everyone can see what a shared library exports.
+    if (elf.base.comp.config.output_mode == .Lib) return true;
+    for (elf.input_archive_members.items, 0..) |*member, i| {
+        if (member.input == null or plan.members.contains(@fromBackingInt(@intCast(i)))) continue;
+        if (member.has_init_fini) return true;
+        for (member.definitions(elf)) |definition| {
+            const symbol = definition.name.slice(elf);
+            const name = parseVersionedSymbolName(symbol);
+            const gsi = elf.globalByName(.{ .name = name.name, .version = name.version }) orelse continue;
+            if (!elf.isDefinedInMember(gsi.resolveAlias(elf), member)) continue;
+            // The symbol should be another definition, or the use should be null.
+            if (plan.definitions.contains(symbol) or
+                gsi.ptr(elf).status.defined_by_input or
+                gsi.ptr(elf).status.has_weak_use or
+                elf.exported_globals.contains(gsi) or
+                elf.isDefinedByDso(name.name, name.version) or
+                elf.hasWeakUseInDso(name.name)) return true;
+        }
+    }
+    return elf.hasInitFiniInOtherOrder(plan);
+}
+/// Initialization and finalization code runs in the order in which its members were added.
+fn hasInitFiniInOtherOrder(elf: *Elf, plan: *const MemberPlan) bool {
+    var last_input: ?u32 = null;
+    var any_missing = false;
+    for (plan.members.keys()) |mi| {
+        const member = mi.ptr(elf);
+        if (!member.has_init_fini) continue;
+        const input = @backingInt(member.input orelse {
+            any_missing = true;
+            continue;
+        });
+        if (any_missing or (last_input != null and input < last_input.?)) return true;
+        last_input = input;
+    }
+    return false;
+}
+/// Whether something other than the members which `loadNeededMembers` has added defines `gsi`. A common
+/// symbol counts, because it is going to have a definition.
+fn isDefinedWithoutMembers(elf: *Elf, gsi: Symbol.Global.Index) bool {
+    if (gsi.ptr(elf).status.defined_by_input) return true;
+    if (!gsi.defined(elf)) return false;
+    return !elf.isNeededMember(gsi.ptr(elf).symtab_index.ptr(elf).node) or elf.exported_globals.contains(gsi);
+}
+fn isNameDefinedWithoutMembers(elf: *Elf, name: []const u8, version: ?[]const u8) bool {
+    if (elf.globalByName(.{ .name = name, .version = version })) |gsi| {
+        if (elf.isDefinedWithoutMembers(gsi)) return true;
+    }
+    if (version != null) return false;
+    return elf.isDefinedWithoutMembers(elf.defaultVersionGlobal(name) orelse return false);
+}
+fn hasWeakUseInDso(elf: *const Elf, name: []const u8) bool {
+    for (elf.dso_globals.weak_undefined_names.items) |weak_name| {
+        if (std.mem.eql(u8, weak_name.slice(&elf.dso_globals), name)) return true;
+    }
+    return false;
+}
+fn isDefinedByDso(elf: *const Elf, name: []const u8, version: ?[]const u8) bool {
+    if (elf.dso_globals.find(name, version) != null) return true;
+    return version == null and elf.dso_globals.findDefaultVersion(name) != null;
+}
+/// Decides which member counts if more than one defines a symbol. The linker gets the static libraries
+/// which the compiler builds itself in the order in which they are ready, so this is the order in which
+/// `Lld` gets them: those of the user, those of the compiler, and compiler_rt at the end.
+fn orderInputArchives(elf: *Elf) std.mem.Allocator.Error!void {
+    const comp = elf.base.comp;
+    const gpa = comp.gpa;
+
+    const RankedArchive = struct {
+        rank: usize,
+        is_compiler_rt: bool,
+        members: []InputArchive.Member,
+        first_member: u32,
+
+        fn lessThan(_: void, lhs: @This(), rhs: @This()) bool {
+            return lhs.rank < rhs.rank;
+        }
+    };
+    const archives = try gpa.alloc(RankedArchive, elf.input_archives.items.len);
+    defer gpa.free(archives);
+    for (archives, elf.input_archives.items, 1..) |*archive, input, next| {
+        const end = if (next < archives.len)
+            elf.input_archives.items[next].first_member
+        else
+            elf.input_archive_members.items.len;
+        archive.* = .{
+            .rank = rank: {
+                for (comp.link_inputs, 0..) |link_input, i| switch (link_input) {
+                    .archive => |a| if (a.path.eql(input.path)) break :rank i,
+                    else => {},
+                };
+                const libc_index = 5;
+                const own = [_]?*const Compilation.CrtFile{
+                    if (comp.fuzzer_lib) |*lib| lib else null,
+                    if (comp.ubsan_rt_lib) |*lib| lib else null,
+                    if (comp.libcxxabi_static_lib) |*lib| lib else null,
+                    if (comp.libcxx_static_lib) |*lib| lib else null,
+                    if (comp.libunwind_static_lib) |*lib| lib else null,
+                    null, // see `libc_index`
+                    if (comp.zigc_static_lib) |*lib| lib else null,
+                    if (comp.compiler_rt_lib) |*lib| lib else null,
+                };
+                for (own, comp.link_inputs.len..) |opt_lib, i| {
+                    if (opt_lib) |lib| if (lib.full_object_path.eql(input.path)) break :rank i;
+                }
+                break :rank comp.link_inputs.len + libc_index;
+            },
+            .is_compiler_rt = if (comp.compiler_rt_lib) |lib| lib.full_object_path.eql(input.path) else false,
+            .members = elf.input_archive_members.items[input.first_member..end],
+            .first_member = input.first_member,
+        };
+    }
+    std.mem.sort(RankedArchive, archives, {}, RankedArchive.lessThan);
+
+    var order: u32 = 0;
+    for (archives) |archive| for (archive.members, archive.first_member..) |*member, i| {
+        if (archive.is_compiler_rt) elf.first_compiler_rt_order = @min(elf.first_compiler_rt_order, order);
+        member.order = order;
+        order += 1;
+        for (member.definitions(elf)) |definition| {
+            const gop = try elf.input_archive_member_by_symbol.getOrPut(gpa, definition.name.slice(elf));
+            if (!gop.found_existing) gop.value_ptr.* = @fromBackingInt(@intCast(i));
+        }
+    };
+}
+fn loadMember(elf: *Elf, mi: InputArchive.Member.Index, plan: *const MemberPlan) Error!void {
+    const comp = elf.base.comp;
+    const io = comp.io;
+    const diags = &comp.link_diags;
+    const member = mi.ptr(elf);
+    const path = member.archive.ptr(elf).path;
+
+    const input_index: u32 = @intCast(elf.inputs.items.len);
+    elf.first_member_input = @min(elf.first_member_input, input_index);
+    member.input = @fromBackingInt(input_index);
+
+    // An earlier update may have added a member which comes after this one.
+    for (member.definitions(elf)) |definition| {
+        if (definition.kind != .weak) continue;
+        const symbol = definition.name.slice(elf);
+        if (plan.definitions.get(symbol).?.member != mi) continue;
+        if (elf.findWeakMemberDefinition(symbol)) |gsi| try elf.removeGlobalDefinition(gsi);
+    }
+
+    const file = path.root_dir.handle.openFile(io, path.sub_path, .{}) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => |e| return diags.fail("failed to open input file \"{f}\": {t}", .{ path.fmtEscapeString(), e }),
+    };
+    defer file.close(io);
+    var buf: [4096]u8 = undefined;
+    var fr = file.reader(io, &buf);
+    elf.loadMemberInner(member, &fr) catch |err| switch (err) {
+        else => |e| return e,
+        error.EndOfStream => return diags.failParse(path, "unexpected eof", .{}),
+        error.AccessDenied, error.Unexpected, error.Unseekable => |e| return diags.fail(
+            "failed to read \"{f}\": {t}",
+            .{ path.fmtEscapeString(), e },
+        ),
+        error.ReadFailed => switch (fr.err.?) {
+            error.Canceled => |e| return e,
+            else => |e| return diags.fail("failed to read \"{f}\": {t}", .{ path.fmtEscapeString(), e }),
+        },
+    };
+}
+fn loadMemberInner(elf: *Elf, member: *const InputArchive.Member, fr: *Io.File.Reader) LoadParseInputError!void {
+    try fr.seekTo(member.file_location.offset);
+    try elf.loadObject(member.archive.ptr(elf).path, member.name.slice(elf), fr, member.file_location);
+}
+/// Whether `loadNeededMembers` has added the input which contains `node`.
+fn isNeededMember(elf: *Elf, node: MappedFile.Node.Index.Optional) bool {
+    return switch (elf.getNode(node.unwrap() orelse return false)) {
+        .input_section => |isi| @backingInt(isi.input(elf)) >= elf.first_member_input,
+        else => false,
+    };
+}
+
+fn addCommonGlobal(
+    elf: *Elf,
+    gsi: Symbol.Global.Index,
+    input_index: Node.InputIndex,
+    size: u64,
+    alignment: Alignment,
+) std.mem.Allocator.Error!void {
+    const gop = try elf.common_globals.getOrPut(elf.base.comp.gpa, gsi);
+    if (!gop.found_existing) gop.value_ptr.* = .{
+        .input = input_index,
+        .is_only_in_members = @backingInt(input_index) >= elf.first_member_input,
+        .size = 0,
+        .alignment = .@"1",
+        .node = .none,
+    };
+    const common = gop.value_ptr;
+    if (common.node != .none and (size > common.size or alignment.compare(.gt, common.alignment))) {
+        // An earlier update has allocated less.
+        elf.base.comp.restart_required = true;
+    }
+    common.size = @max(common.size, size);
+    common.alignment = common.alignment.max(alignment);
+}
+/// Whether `gsi` is a common symbol of an input which is a part of the program in this update.
+fn isCommonNeeded(elf: *Elf, gsi: Symbol.Global.Index, plan: *const MemberPlan) bool {
+    const common = elf.common_globals.getPtr(gsi) orelse return false;
+    return !common.is_only_in_members or plan.common_symbols.contains(gsi.rawName(elf).slice(elf));
+}
+fn isAllocatedCommon(elf: *Elf, gsi: Symbol.Global.Index, node: MappedFile.Node.Index.Optional) bool {
+    const common = elf.common_globals.getPtr(gsi) orelse return false;
+    return common.node != .none and common.node == node;
+}
+/// Allocates the common symbols which nothing else defines. Weak definitions do not count.
+fn defineCommonGlobals(elf: *Elf, plan: *const MemberPlan) Error!void {
+    const gpa = elf.base.comp.gpa;
+    for (elf.common_globals.keys(), elf.common_globals.values()) |gsi, *common| {
+        const definition = gsi.resolveAlias(elf);
+        if (definition.defined(elf) and definition.ptr(elf).status.bind == .strong) continue;
+        if (!elf.isCommonNeeded(gsi, plan)) continue;
+
+        // This is like an input section without contents.
+        const shndx: Section.Index = .data;
+        try shndx.ensureAligned(elf, common.alignment);
+        try elf.nodes.ensureUnusedCapacity(gpa, 1);
+        try elf.input_sections.ensureUnusedCapacity(gpa, 1);
+        const ni = elf.addNodeAssumeCapacity(
+            try shndx.get(elf).ni.addFloatingChild(gpa, &elf.mf, .{
+                .size = common.alignment.forward(common.size),
+                .alignment = common.alignment,
+                .moved = true,
+            }),
+            .{ .input_section = @fromBackingInt(@intCast(elf.input_sections.items.len)) },
+        );
+        common.node = .wrap(ni);
+        elf.input_sections.appendAssumeCapacity(.{
+            .input = common.input,
+            .file_location = .{ .offset = 0, .size = 0 },
+            .vaddr = 0,
+            .node = ni,
+            .first_symbol_reloc = .none,
+            .first_got_reloc = .none,
+        });
+        elf.input_prog_node.increaseEstimatedTotalItems(1);
+
+        const name = try gpa.dupe(u8, gsi.rawName(elf).slice(elf));
+        defer gpa.free(name);
+        const defined_gsi = elf.addGlobalSymbol(.{
+            .node = .wrap(ni),
+            .name = name,
+            .value = 0,
+            .size = common.size,
+            .type = .OBJECT,
+            .bind = .strong,
+            .visibility = .DEFAULT, // merged with the current one
+            .shndx = shndx,
+        }) catch |err| switch (err) {
+            error.MultipleDefinitions => unreachable, // checked above
+            error.MultipleDefaultVersions => unreachable, // an undefined symbol has no default version
+            error.UndefinedDefaultVersion => unreachable, // shndx is not `.UNDEF`
+            else => |e| return e,
+        };
+        assert(defined_gsi == gsi);
+    }
+}
+
+/// Returns `null` if `loadObject` does not support the symbol.
+fn inputSymbolType(@"type": std.elf.STT, is_common: bool) ?std.elf.STT {
+    return switch (@"type") {
+        .NOTYPE, .OBJECT, .FUNC => |t| t,
+        .TLS => if (is_common) null else .TLS, // TODO: common symbols in thread-local storage
+        .SECTION => .NOTYPE,
+        .COMMON => if (is_common) .OBJECT else null,
+        .FILE, _ => null,
+    };
+}
+fn checkObjectIdent(elf: *Elf, path: std.Build.Cache.Path, r: *Io.Reader) LoadParseInputError!void {
+    elf.checkInputIdent(path, r) catch |err| switch (err) {
+        else => |e| return e,
+        error.BadMagic => return elf.base.comp.link_diags.failParse(path, "bad ELF magic", .{}),
+    };
+}
+fn ObjectSection(class: std.elf.CLASS) type {
+    return struct { shdr: class.ElfN().Shdr, isi: ?InputSection.Index };
+}
+/// Returns `null` if the object has no sections, else all of them including `SHN_UNDEF`, allocated with
+/// `gpa`. The position of `fr` has to be the start of the object.
+fn readObjectSections(
+    elf: *Elf,
+    comptime class: std.elf.CLASS,
+    path: std.Build.Cache.Path,
+    fr: *Io.File.Reader,
+    fl: MappedFile.Node.FileLocation,
+) LoadParseInputError!?[]ObjectSection(class) {
+    const ElfN = class.ElfN();
+    const gpa = elf.base.comp.gpa;
+    const diags = &elf.base.comp.link_diags;
+    const r = &fr.interface;
+    const target_endian = elf.targetEndian();
+    const ehdr = try r.peekStruct(ElfN.Ehdr, target_endian);
+    if (ehdr.type != .REL) return diags.failParse(path, "unsupported object type", .{});
+    if (ehdr.machine != elf.ehdrMachine().toElf())
+        return diags.failParse(path, "bad machine", .{});
+    if (ehdr.shoff == 0 or ehdr.shnum <= 1) return null;
+    if (ehdr.shoff + @as(u64, ehdr.shentsize) * @as(u64, ehdr.shnum) > fl.size)
+        return diags.failParse(path, "bad section header location", .{});
+    if (ehdr.shentsize < @sizeOf(ElfN.Shdr))
+        return diags.failParse(path, "unsupported shentsize", .{});
+    const sections = try gpa.alloc(ObjectSection(class), ehdr.shnum);
+    errdefer gpa.free(sections);
+    try fr.seekTo(fl.offset + ehdr.shoff);
+    for (sections) |*section| {
+        section.* = .{
+            .shdr = try r.peekStruct(ElfN.Shdr, target_endian),
+            .isi = null,
+        };
+        try r.discardAll(ehdr.shentsize);
+        switch (section.shdr.type) {
+            .NULL, .NOBITS => {},
+            else => if (section.shdr.offset + section.shdr.size > fl.size)
+                return diags.failParse(path, "bad section location", .{}),
+        }
+    }
+    return sections;
+}
+/// Returns the string table of `symtab`, allocated with `gpa`, and how many symbols `symtab` has.
+fn readObjectSymbolNames(
+    elf: *Elf,
+    comptime class: std.elf.CLASS,
+    path: std.Build.Cache.Path,
+    fr: *Io.File.Reader,
+    fl: MappedFile.Node.FileLocation,
+    sections: []const ObjectSection(class),
+    symtab: *const class.ElfN().Shdr,
+) LoadParseInputError!struct { []u8, u32 } {
+    const gpa = elf.base.comp.gpa;
+    const diags = &elf.base.comp.link_diags;
+    if (symtab.entsize < @sizeOf(class.ElfN().Sym))
+        return diags.failParse(path, "unsupported symtab entsize", .{});
+    if (symtab.link == std.elf.SHN_UNDEF or symtab.link >= sections.len)
+        return diags.failParse(path, "missing symbol names", .{});
+    const symtab_len = std.math.divExact(
+        u32,
+        @intCast(symtab.size),
+        @intCast(symtab.entsize),
+    ) catch return diags.failParse(
+        path,
+        "symtab section size (0x{x}) is not a multiple of entsize (0x{x})",
+        .{ symtab.size, symtab.entsize },
+    );
+    const shdr = &sections[symtab.link].shdr;
+    if (shdr.type != .STRTAB)
+        return diags.failParse(path, "invalid strtab type", .{});
+    const strtab = try gpa.alloc(u8, @intCast(shdr.size));
+    errdefer gpa.free(strtab);
+    try fr.seekTo(fl.offset + shdr.offset);
+    try fr.interface.readSliceAll(strtab);
+    return .{ strtab, symtab_len };
+}
+
 fn fmtMemberString(member: ?[]const u8) std.fmt.Alt(?[]const u8, memberStringEscape) {
     return .{ .data = member };
 }
@@ -7734,14 +8632,8 @@ fn loadObject(
 
     const input_index: Node.InputIndex = @fromBackingInt(@intCast(elf.inputs.items.len));
     log.debug("loadObject({f}{f})", .{ path.fmtEscapeString(), fmtMemberString(member) });
-    elf.checkInputIdent(path, r) catch |err| switch (err) {
-        else => |e| return e,
-        error.BadMagic => return diags.failParse(
-            path,
-            "bad ELF magic",
-            .{},
-        ),
-    };
+    try elf.checkObjectIdent(path, r);
+    const is_needed_member = @backingInt(input_index) >= elf.first_member_input;
 
     const input = try elf.inputs.addOne(gpa);
     input.* = .{
@@ -7826,29 +8718,8 @@ fn loadObject(
         inline else => |class| {
             const ElfN = class.ElfN();
             const ehdr = try r.peekStruct(ElfN.Ehdr, target_endian);
-            if (ehdr.type != .REL) return diags.failParse(path, "unsupported object type", .{});
-            if (ehdr.machine != elf.ehdrMachine().toElf())
-                return diags.failParse(path, "bad machine", .{});
-            if (ehdr.shoff == 0 or ehdr.shnum <= 1) return;
-            if (ehdr.shoff + @as(u64, ehdr.shentsize) * @as(u64, ehdr.shnum) > fl.size)
-                return diags.failParse(path, "bad section header location", .{});
-            if (ehdr.shentsize < @sizeOf(ElfN.Shdr))
-                return diags.failParse(path, "unsupported shentsize", .{});
-            const sections = try gpa.alloc(struct { shdr: ElfN.Shdr, isi: ?InputSection.Index }, ehdr.shnum);
+            const sections = try elf.readObjectSections(class, path, fr, fl) orelse return;
             defer gpa.free(sections);
-            try fr.seekTo(fl.offset + ehdr.shoff);
-            for (sections) |*section| {
-                section.* = .{
-                    .shdr = try r.peekStruct(ElfN.Shdr, target_endian),
-                    .isi = null,
-                };
-                try r.discardAll(ehdr.shentsize);
-                switch (section.shdr.type) {
-                    .NULL, .NOBITS => {},
-                    else => if (section.shdr.offset + section.shdr.size > fl.size)
-                        return diags.failParse(path, "bad section location", .{}),
-                }
-            }
             const shstrtab = shstrtab: {
                 if (ehdr.shstrndx == std.elf.SHN_UNDEF or ehdr.shstrndx >= ehdr.shnum)
                     return diags.failParse(path, "missing section names", .{});
@@ -7861,7 +8732,6 @@ fn loadObject(
                 break :shstrtab shstrtab;
             };
             defer gpa.free(shstrtab);
-            try elf.nodes.ensureUnusedCapacity(gpa, ehdr.shnum - 1);
             try elf.input_sections.ensureUnusedCapacity(gpa, ehdr.shnum - 1);
             for (sections[1..]) |*section| {
                 if (section.shdr.name >= shstrtab.len) continue;
@@ -7939,7 +8809,7 @@ fn loadObject(
                         .shndx = shndx: {
                             // TODO: the input section name may include a "priority" value between 1
                             // and 65535 which should affect the order we assemble input sections in
-                            const init_fini_section_name: []const u8 = switch (@"type") {
+                            const init_fini_section_name = switch (@"type") {
                                 .INIT_ARRAY => "init_array",
                                 .FINI_ARRAY => "fini_array",
                                 .PREINIT_ARRAY => "preinit_array",
@@ -7955,6 +8825,13 @@ fn loadObject(
                                 return diags.failParse(path, "bad addralign on {t} shdr", .{@"type"});
                             }
                             if (shndx.* == .UNDEF) {
+                                const section_name = try elf.string(.shstrtab, "." ++ init_fini_section_name);
+                                // A `linksection` of the ZCU has already created a normal section.
+                                if (elf.section_by_name.contains(section_name)) return diags.failParse(
+                                    path,
+                                    "type of section '{s}' conflicts with other inputs",
+                                    .{name},
+                                );
                                 try elf.createInitFiniArraySection(shndx, init_fini_section_name, @"type");
                             }
                             switch (elf.shdrPtr(shndx.*)) {
@@ -7981,17 +8858,19 @@ fn loadObject(
                     .alignment = need_align,
                     .moved = true, // see assert at end of `flushInputSection`
                 };
+                try elf.nodes.ensureUnusedCapacity(gpa, 1);
                 const ni = elf.addNodeAssumeCapacity(
                     if (opts.node_fixed) ni: {
-                        const shndx_ni = opts.shndx.get(elf).ni;
-                        const after_oni: MappedFile.Node.Index.Optional = after: {
-                            const last_ni = shndx_ni.last(&elf.mf).unwrap() orelse break :after .none;
-                            break :after switch (last_ni.position(&elf.mf)) {
-                                .header => .wrap(last_ni),
-                                .footer, .floating => .none,
-                            };
-                        };
-                        break :ni try shndx_ni.addHeaderChildAfter(gpa, &elf.mf, after_oni, add_node_opts);
+                        const dest_section = opts.shndx.get(elf);
+                        // Other header nodes must be after all input sections: see `prelinkInner`.
+                        const input_ni = try dest_section.ni.addHeaderChildAfter(
+                            gpa,
+                            &elf.mf,
+                            dest_section.last_input_ni,
+                            add_node_opts,
+                        );
+                        dest_section.last_input_ni = .wrap(input_ni);
+                        break :ni input_ni;
                     } else try opts.shndx.get(elf).ni.addFloatingChild(gpa, &elf.mf, add_node_opts),
                     .{ .input_section = @fromBackingInt(@intCast(elf.input_sections.items.len)) },
                 );
@@ -8016,30 +8895,9 @@ fn loadObject(
             for (sections[1..], 1..) |*symtab, symtab_shndx| switch (symtab.shdr.type) {
                 else => {},
                 .SYMTAB => {
-                    if (symtab.shdr.entsize < @sizeOf(ElfN.Sym))
-                        return diags.failParse(path, "unsupported symtab entsize", .{});
-                    const strtab = strtab: {
-                        if (symtab.shdr.link == std.elf.SHN_UNDEF or symtab.shdr.link >= ehdr.shnum)
-                            return diags.failParse(path, "missing symbol names", .{});
-                        const shdr = &sections[symtab.shdr.link].shdr;
-                        if (shdr.type != .STRTAB)
-                            return diags.failParse(path, "invalid strtab type", .{});
-                        const strtab = try gpa.alloc(u8, @intCast(shdr.size));
-                        errdefer gpa.free(strtab);
-                        try fr.seekTo(fl.offset + shdr.offset);
-                        try r.readSliceAll(strtab);
-                        break :strtab strtab;
-                    };
+                    const strtab, const symtab_len = try elf.readObjectSymbolNames(class, path, fr, fl, sections, &symtab.shdr);
                     defer gpa.free(strtab);
-                    const symnum = std.math.sub(u32, std.math.divExact(
-                        u32,
-                        @intCast(symtab.shdr.size),
-                        @intCast(symtab.shdr.entsize),
-                    ) catch return diags.failParse(
-                        path,
-                        "symtab section size (0x{x}) is not a multiple of entsize (0x{x})",
-                        .{ symtab.shdr.size, symtab.shdr.entsize },
-                    ), 1) catch continue;
+                    const symnum = std.math.sub(u32, symtab_len, 1) catch continue;
                     symmap.clearRetainingCapacity();
                     try symmap.resize(gpa, symnum);
                     try fr.seekTo(fl.offset + symtab.shdr.offset + symtab.shdr.entsize);
@@ -8047,17 +8905,16 @@ fn loadObject(
                         si.* = .null;
                         const input_sym = try r.peekStruct(ElfN.Sym, target_endian);
                         try r.discardAll64(symtab.shdr.entsize);
-                        if (input_sym.name >= strtab.len or input_sym.shndx >= ehdr.shnum) continue;
+                        // TODO: a relocatable output has to keep common symbols.
+                        const is_common = input_sym.shndx == std.elf.SHN_COMMON and elf.ehdrType() != .REL;
+                        if (input_sym.name >= strtab.len or
+                            (input_sym.shndx >= ehdr.shnum and !is_common)) continue;
 
                         const name = std.mem.sliceTo(strtab[input_sym.name..], 0);
 
-                        const sym_type: std.elf.STT = switch (input_sym.info.type) {
-                            .NOTYPE, .OBJECT, .FUNC, .TLS => |t| t,
-                            .SECTION => .NOTYPE,
-                            .FILE, .COMMON, _ => continue,
-                        };
+                        const sym_type = inputSymbolType(input_sym.info.type, is_common) orelse continue;
 
-                        if (input_sym.shndx == std.elf.SHN_UNDEF) switch (input_sym.info.bind) {
+                        if (input_sym.shndx == std.elf.SHN_UNDEF or is_common) switch (input_sym.info.bind) {
                             else => |bind| return diags.failParse(
                                 path,
                                 "symbol '{s}' has unsupported binding (0x{x})",
@@ -8068,8 +8925,8 @@ fn loadObject(
                                 si.* = .global(elf.addGlobalSymbol(.{
                                     .node = .none,
                                     .name = name,
-                                    .value = input_sym.value,
-                                    .size = input_sym.size,
+                                    .value = if (is_common) 0 else input_sym.value,
+                                    .size = if (is_common) 0 else input_sym.size,
                                     .type = sym_type,
                                     .bind = switch (bind) {
                                         .WEAK, .GNU_UNIQUE => .weak,
@@ -8088,7 +8945,24 @@ fn loadObject(
                                     ),
                                     else => |e| return e,
                                 });
-                                if (bind == .GLOBAL) si.unwrap().global.ptr(elf).status.used_by_input = true;
+                                if (!is_needed_member) {
+                                    const status = &si.unwrap().global.ptr(elf).status;
+                                    if (bind == .GLOBAL) status.used_by_input = true;
+                                    if (is_common) status.defined_by_input = true;
+                                }
+                                if (is_common) {
+                                    if (!std.math.isPowerOfTwo(input_sym.value)) return diags.failParse(
+                                        path,
+                                        "common symbol '{s}' has invalid alignment (0x{x})",
+                                        .{ name, input_sym.value },
+                                    );
+                                    try elf.addCommonGlobal(
+                                        si.unwrap().global,
+                                        input_index,
+                                        input_sym.size,
+                                        .fromByteUnits(input_sym.value),
+                                    );
+                                }
                                 continue;
                             },
                         };
@@ -8140,6 +9014,7 @@ fn loadObject(
                                     error.UndefinedDefaultVersion => unreachable, // shndx is not `.UNDEF` (i.e. the symbol is defined)
                                     else => |e| return e,
                                 });
+                                if (!is_needed_member) si.unwrap().global.ptr(elf).status.defined_by_input = true;
                             },
                         }
                     }
@@ -8470,10 +9345,7 @@ fn loadDso(
                             return diags.failParse(path, "bad verdaux entry name string", .{});
                         }
                         const version_name = std.mem.sliceTo(dynstr[aux.name..], 0);
-                        verdef[ver_ndx] = @fromBackingInt(@intCast(elf.dso_globals.string_bytes.items.len));
-                        try elf.dso_globals.string_bytes.ensureUnusedCapacity(gpa, version_name.len + 1);
-                        elf.dso_globals.string_bytes.appendSliceAssumeCapacity(version_name);
-                        elf.dso_globals.string_bytes.appendAssumeCapacity(0);
+                        verdef[ver_ndx] = .wrap(try elf.dso_globals.addString(gpa, version_name));
                     }
                     verdef_offset += def.next;
                 }
@@ -8520,11 +9392,24 @@ fn loadDso(
                     .DEFAULT, .PROTECTED => {},
                 }
 
-                if (sym.shndx == std.elf.SHN_UNDEF) continue;
                 if (sym.shndx >= ehdr.shnum) continue;
 
                 if (sym.name >= dynstr.len) {
                     return diags.failParse(path, "bad symbol name string", .{});
+                }
+
+                if (sym.shndx == std.elf.SHN_UNDEF) {
+                    const has_version = versym.len > 0 and switch (versym[in_dynsym_index]) {
+                        .LOCAL, .GLOBAL => false,
+                        else => true,
+                    };
+                    if (has_version) continue;
+                    const names = switch (sym.info.bind) {
+                        .GLOBAL => &elf.dso_globals.undefined_names,
+                        else => &elf.dso_globals.weak_undefined_names,
+                    };
+                    try names.append(gpa, try elf.dso_globals.addString(gpa, std.mem.sliceTo(dynstr[sym.name..], 0)));
+                    continue;
                 }
 
                 const maybe_version: DsoGlobals.String.Optional, const is_default_version: bool = if (versym.len > 0) switch (versym[in_dynsym_index]) {
@@ -8564,11 +9449,7 @@ fn loadDso(
                     gop.key_ptr.* = .{
                         .name = name: {
                             if (gop.found_existing) break :name gop.key_ptr.name;
-                            const name_str_off = elf.dso_globals.string_bytes.items.len;
-                            try elf.dso_globals.string_bytes.ensureUnusedCapacity(gpa, name.len + 1);
-                            elf.dso_globals.string_bytes.appendSliceAssumeCapacity(name);
-                            elf.dso_globals.string_bytes.appendAssumeCapacity(0);
-                            break :name @fromBackingInt(@intCast(name_str_off));
+                            break :name try elf.dso_globals.addString(gpa, name);
                         },
                         .version = maybe_version,
                         .soname = soname,
@@ -8707,6 +9588,7 @@ fn createInitFiniArraySection(
         .name = "__" ++ name ++ "_end",
         .version = null,
     }).?;
+    try elf.node_global_symbols.ensureUnusedCapacity(gpa, 1);
     try elf.setGlobalSymbolValue(start_gsi, .{
         .node = .wrap(shndx.get(elf).ni),
         .value = shndx.vaddr(elf),
@@ -9584,6 +10466,9 @@ fn addRelocAssumeCapacity(
                         .name = "__tls_get_addr",
                         .type = .FUNC,
                     });
+                    if (elf.getNode(node) == .input_section) {
+                        callee_sym.unwrap().global.ptr(elf).status.used_by_input = true;
+                    }
                     try elf.addSymbolRelocAssumeCapacity(node, offset, callee_sym, addend, .simple(.pltrel, .{ .dest = .@"32[29:0]", .cast = .signed, .shift = .@"2_exact" }));
                 },
 
@@ -10556,8 +11441,8 @@ fn updateFuncInner(
             const mod = zcu.fileByIndex(nav.srcInst(ip).resolveFile(ip)).mod.?;
             if (mod.strip and mod.unwind_tables == .none) break :debug_output .{ .none, undefined };
 
-            try elf.nodes.ensureUnusedCapacity(gpa, 4);
             const dwarf_fi = try dwarf.getFunc(func.owner_nav);
+            try elf.nodes.ensureUnusedCapacity(gpa, 4); // `getFunc` adds nodes, too
 
             const wip_func = &debug_output_buf.wip_func;
             wip_func.* = .{
@@ -10800,18 +11685,56 @@ pub fn flush(
         ),
     };
 }
-/// Whether the program requires a definition of `gsi`. In an incremental update, what used it may have
-/// changed, or may not be part of the program any more. Debug info can also use it without the program.
-fn isUnknownGlobalUsed(elf: *Elf, gsi: Symbol.Global.Index) std.mem.Allocator.Error!bool {
-    const zcu = elf.base.comp.zcu orelse return true;
+/// The GOT relocations of code and data of the ZCU for each symbol, except for weak uses.
+const GotUses = struct {
+    /// Index into `Elf.got_relocs` and `next`.
+    first: std.array_hash_map.Auto(Symbol.Id, u32),
+    /// The next relocation for the same symbol.
+    next: []?u32,
+
+    fn init(elf: *Elf) std.mem.Allocator.Error!GotUses {
+        const gpa = elf.base.comp.gpa;
+        const relocs = if (elf.base.comp.zcu == null or elf.ehdrType() == .REL) &.{} else elf.got_relocs.items;
+        var got_uses: GotUses = .{ .first = .empty, .next = try gpa.alloc(?u32, relocs.len) };
+        errdefer got_uses.deinit(gpa);
+        for (relocs, got_uses.next, 0..) |*reloc, *next, i| {
+            next.* = null;
+            const node = reloc.node.unwrap() orelse continue;
+            if (reloc.is_weak_use or elf.getNode(node) == .input_section) continue;
+            switch (reloc.target) {
+                .symbol, .tpoff, .tlsgd0, .tlsgd1 => |sym| {
+                    const gop = try got_uses.first.getOrPut(gpa, sym);
+                    if (gop.found_existing) next.* = gop.value_ptr.*;
+                    gop.value_ptr.* = @intCast(i);
+                },
+                .reserved, .tlsld0, .tlsld1 => {},
+            }
+        }
+        return got_uses;
+    }
+    fn deinit(got_uses: *GotUses, gpa: std.mem.Allocator) void {
+        got_uses.first.deinit(gpa);
+        gpa.free(got_uses.next);
+    }
+};
+/// Whether an input or the ZCU requires a definition of `gsi`. In an incremental update, what used it may
+/// have changed, or may not be part of the program any more. Debug info can also use it without the program.
+fn isGlobalUsed(
+    elf: *Elf,
+    gsi: Symbol.Global.Index,
+    got_uses: *const GotUses,
+    /// Whether to include the uses of "foo" if that refers to `gsi`, which is "foo@@version".
+    alias: enum { with_alias, without_alias },
+) std.mem.Allocator.Error!bool {
     if (gsi.ptr(elf).status.used_by_input) return true;
+    const zcu = elf.base.comp.zcu orelse return false;
 
     // Go from `gsi` to everything which refers to it, through constants, until something is reachable.
     const gpa = elf.base.comp.gpa;
     var symbols: std.array_hash_map.Auto(Symbol.Id, void) = .empty;
     defer symbols.deinit(gpa);
     try symbols.put(gpa, .global(gsi), {});
-    if (gsi.findAliaser(elf)) |alias_gsi| try symbols.put(gpa, .global(alias_gsi), {});
+    if (alias == .with_alias) if (gsi.findAliaser(elf)) |alias_gsi| try symbols.put(gpa, .global(alias_gsi), {});
     var i: usize = 0;
     while (i < symbols.count()) : (i += 1) {
         const target = symbols.keys()[i];
@@ -10820,15 +11743,9 @@ fn isUnknownGlobalUsed(elf: *Elf, gsi: Symbol.Global.Index) std.mem.Allocator.Er
             if (ri.get(elf).is_weak_use) continue;
             if (try elf.isNodeUsed(zcu, ri.get(elf).node.unwrap().?, &symbols)) return true;
         }
-        if (elf.ehdrType() == .REL) continue;
-        for (elf.got_relocs.items) |*reloc| {
-            const node = reloc.node.unwrap() orelse continue;
-            if (reloc.is_weak_use) continue;
-            switch (reloc.target) {
-                .symbol, .tpoff, .tlsgd0, .tlsgd1 => |sym| if (sym != target) continue,
-                .reserved, .tlsld0, .tlsld1 => continue,
-            }
-            if (try elf.isNodeUsed(zcu, node, &symbols)) return true;
+        var got_use = got_uses.first.get(target);
+        while (got_use) |got_index| : (got_use = got_uses.next[got_index]) {
+            if (try elf.isNodeUsed(zcu, elf.got_relocs.items[got_index].node.unwrap().?, &symbols)) return true;
         }
     }
     return false;
@@ -10866,6 +11783,7 @@ fn isNodeUsed(
             };
         },
         inline .uav, .lazy_code, .lazy_const_data => |mi| {
+            if (elf.node_global_symbols.contains(node)) return true; // the ZCU exports it
             try symbols.put(elf.base.comp.gpa, .local(mi.symbol(elf)), {});
             return false;
         },
@@ -10876,6 +11794,7 @@ fn isNodeUsed(
             return zcu.isReachable(.wrap(.{ .nav_val = nav_index }));
         },
         .debug_addr, .const_debug_info, .func_debug_info, .func_debug_line, .func_frame_fde => return false,
+        .input_section => return false, // see `used_by_input`
         else => return true,
     }
 }
@@ -10900,13 +11819,24 @@ fn flushInner(
     try elf.flushFiles();
     elf.dwarf.line_refs.apply(&elf.dwarf, &elf.mf);
 
-    var any_undefined = false;
+    var got_uses: GotUses = try .init(elf);
+    defer got_uses.deinit(comp.gpa);
+    var plan: MemberPlan = .{};
+    defer plan.deinit(comp.gpa);
+    try elf.loadNeededMembers(&plan, &got_uses);
+    if (!plan.any_failed) try elf.defineCommonGlobals(&plan);
+
+    var any_undefined = plan.any_failed;
     for (elf.unknown_globals.keys()) |gsi| {
-        const used = try elf.isUnknownGlobalUsed(gsi);
+        const name = gsi.rawName(elf).slice(elf);
+        // These errors are already reported, or are only a consequence of them.
+        if (plan.any_failed and (plan.undefined_symbols.contains(name) or
+            plan.definitions.contains(name) or elf.common_globals.contains(gsi))) continue;
+        const used = try elf.isGlobalUsed(gsi, &got_uses, .with_alias) or elf.isUsedByPlannedMember(&plan, name);
         elf.setUnknownGlobalBind(gsi, if (used) .GLOBAL else .WEAK);
         if (used and comp.config.output_mode == .Exe) {
             any_undefined = true;
-            diags.addUpdateError("undefined global symbol '{s}'", .{gsi.rawName(elf).slice(elf)});
+            diags.addUpdateError("undefined global symbol '{s}'", .{name});
         }
     }
     if (any_undefined) return error.AlreadyReported;
@@ -10934,6 +11864,10 @@ fn flushInner(
     elf.mf.nodes_lock.lock();
     defer elf.mf.nodes_lock.unlock();
 
+    if (elf.overflowed_reloc_count + elf.misaligned_reloc_count > 0 and plan.has_unneeded_member) {
+        // Maybe that member has the relocations.
+        comp.restart_required = true;
+    }
     if (elf.overflowed_reloc_count > 0) {
         diags.addUpdateError("failed to apply {d} relocations: overflow", .{elf.overflowed_reloc_count});
     }
@@ -10955,19 +11889,9 @@ fn flushInner(
     elf.flushDynamic();
 
     const entry_addr: u64 = entry: {
-        const sym_name: []const u8 = name: switch (elf.options.entry) {
-            .default => switch (comp.config.output_mode) {
-                .Exe => continue :name .enabled,
-                .Lib, .Obj => continue :name .disabled,
-            },
-            .disabled => break :entry 0,
-            .enabled => "_start",
-            .named => |named| named,
-        };
-        const gsi = elf.globalByName(.{
-            .name = sym_name,
-            .version = null,
-        }) orelse break :entry 0;
+        const name = elf.entryName() orelse break :entry 0;
+        const gsi = elf.globalByName(.{ .name = name, .version = null }) orelse
+            elf.defaultVersionGlobal(name) orelse break :entry 0;
         break :entry Symbol.Id.global(gsi).value(elf);
     };
     switch (elf.ehdrPtr()) {
@@ -10979,6 +11903,18 @@ fn flushInner(
     if (elf.options.enable_link_snapshots)
         elf.dumpStderr() catch |err|
             return diags.fail("dumping link snapshot failed: {t}", .{err});
+}
+
+fn entryName(elf: *const Elf) ?[]const u8 {
+    return name: switch (elf.options.entry) {
+        .default => switch (elf.base.comp.config.output_mode) {
+            .Exe => continue :name .enabled,
+            .Lib, .Obj => continue :name .disabled,
+        },
+        .disabled => null,
+        .enabled => "_start",
+        .named => |named| named,
+    };
 }
 
 pub fn idle(elf: *Elf) link.Error!bool {
@@ -11437,8 +12373,12 @@ fn flushInput(elf: *Elf, ii: Node.InputIndex) Error!void {
 
 fn flushInputSection(elf: *Elf, isi: InputSection.Index) Error!void {
     const file_loc = isi.fileLocation(elf);
-    if (file_loc.size == 0) return;
     const comp = elf.base.comp;
+    if (file_loc.size == 0) {
+        // The node can be in the place of something that an incremental update has deleted.
+        if (comp.zcu) |zcu| if (zcu.generation > 0) @memset(isi.node(elf).slice(&elf.mf), 0);
+        return;
+    }
     const io = comp.io;
     const gpa = comp.gpa;
     const diags = &comp.link_diags;
@@ -12834,7 +13774,8 @@ fn updateExportsInner(elf: *Elf, pt: Zcu.PerThread, export_indices: []const Zcu.
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
     const ip = &zcu.intern_pool;
-    const diags = &elf.base.comp.link_diags;
+    const comp = elf.base.comp;
+    const diags = &comp.link_diags;
 
     var definitions: std.array_hash_map.Auto(InternPool.NullTerminatedString, ExportedGlobal.Definition) = .empty;
     defer definitions.deinit(gpa);
@@ -12921,6 +13862,10 @@ fn updateExportsInner(elf: *Elf, pt: Zcu.PerThread, export_indices: []const Zcu.
         else
             .unused;
 
+        // Without the earlier update that added the member, the export would have come first.
+        const replaces_member = definition.bind == .weak and base.bind == .weak and elf.isNeededMember(base.node);
+        if (replaces_member) try elf.removeGlobalDefinition(opt_gsi.?);
+
         // Initialize the global symbol with the same value that the local one currently has. If the
         // NAV/UAV moves, then `flushMoved` will update the value of the global.
         const lsi = try elf.exportedSymbol(zcu, definition.exported);
@@ -12940,7 +13885,8 @@ fn updateExportsInner(elf: *Elf, pt: Zcu.PerThread, export_indices: []const Zcu.
                 try elf.removeGlobalExport(gsi, &.{
                     .base = base,
                     .definition = definition.*,
-                    .is_definition = gsi.ptr(elf).symtab_index.ptr(elf).node == definition.node,
+                    .is_definition = replaces_member or
+                        gsi.ptr(elf).symtab_index.ptr(elf).node == definition.node,
                 }, .DEFAULT);
                 try removed.put(gpa, gsi, base);
                 switch (e) {
@@ -12949,11 +13895,19 @@ fn updateExportsInner(elf: *Elf, pt: Zcu.PerThread, export_indices: []const Zcu.
                         const node = base.node.unwrap() orelse continue;
                         if (elf.getNode(node) != .input_section) continue;
                         diags.addUpdateError("multiple definitions of '{s}'", .{name});
+                        // Maybe only this symbol was needed, and now the ZCU defines it. Or an earlier update
+                        // has allocated a common symbol, over which the export has priority.
+                        if (elf.isNeededMember(base.node) or elf.isAllocatedCommon(gsi, base.node)) {
+                            comp.restart_required = true;
+                        }
                     },
-                    error.MultipleDefaultVersions => diags.addUpdateError(
-                        "multiple default versions of '{s}'",
-                        .{parsed.name},
-                    ),
+                    error.MultipleDefaultVersions => {
+                        diags.addUpdateError("multiple default versions of '{s}'", .{parsed.name});
+                        const default_gsi = elf.defaultVersionGlobal(parsed.name).?;
+                        if (elf.isNeededMember(default_gsi.ptr(elf).symtab_index.ptr(elf).node)) {
+                            comp.restart_required = true;
+                        }
+                    },
                 }
                 any_failed = true;
                 continue;

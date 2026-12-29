@@ -17,6 +17,7 @@ pub fn build(b: *std.Build) void {
     testZig(b, test_step, musl, can_run);
     testC(b, test_step, .{ .target = musl, .linkage = .static, .run = can_run });
     testC(b, test_step, .{ .target = musl, .linkage = .static, .run = can_run, .use_lld = false });
+    testC(b, test_step, .{ .target = musl, .linkage = .static, .run = can_run, .use_new_linker = true });
     testC(b, test_step, .{ .target = musl, .linkage = .dynamic, .run = can_run and has_shared_musl });
 
     const unsupported = b.addSystemCommand(&.{ b.graph.zig_exe, "build-exe", "-fsanitize-thread", "-target", "powerpc64le-linux-musl" });
@@ -30,6 +31,7 @@ pub fn build(b: *std.Build) void {
     const glibc = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu });
     testZig(b, test_step, glibc, can_run);
     testC(b, test_step, .{ .target = glibc, .linkage = .dynamic, .run = can_run });
+    testC(b, test_step, .{ .target = glibc, .linkage = .dynamic, .run = can_run, .use_new_linker = true });
 
     // Compiling it for macOS requires system headers that aren't present during cross-compilation.
     if (host.os.tag == .macos) testZig(b, test_step, b.graph.host, false);
@@ -73,6 +75,7 @@ fn testC(b: *std.Build, test_step: *std.Build.Step, options: struct {
     linkage: std.builtin.LinkMode,
     run: bool,
     use_lld: ?bool = null,
+    use_new_linker: ?bool = null,
 }) void {
     const program = b.addExecutable(.{
         .name = "libc",
@@ -87,6 +90,7 @@ fn testC(b: *std.Build, test_step: *std.Build.Step, options: struct {
             .sanitize_c = .off,
         }),
     });
+    program.use_new_linker = options.use_new_linker;
     program.root_module.addCSourceFile(.{ .file = b.path("libc.c") });
     if (!options.run) return program.getEmittedBin().addStepDependencies(test_step);
 

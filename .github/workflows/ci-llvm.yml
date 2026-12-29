@@ -27,6 +27,7 @@ on:
       - test/c_abi/**
       - test/incremental/**
       - test/standalone/build_watch/**
+      - test/standalone/elf2/**
       - test/standalone/musl_start/**
       - test/standalone/tsan/**
       - test/standalone/wasi_libc/**
@@ -217,7 +218,8 @@ jobs:
           ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/stage3/bin/zig" build test-incremental \
             -Dversion-string="$VERSION" \
             -Dtest-target-filter=x86_64-linux-none-incremental-selfhosted \
-            -Dtest-filter=change_linked_object
+            -Dtest-filter=change_linked_object \
+            -Dtest-filter=change_needed_archive_members
 
       - name: Run the incremental tests for WebAssembly
         # Run each step even if another one failed, so that one run shows all problems.
@@ -255,6 +257,12 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -q -y -o Acquire::Retries=3 --no-install-recommends qemu-user-static
+
+      - name: Run programs that the new ELF linker links
+        if: *after-setup
+        run: |
+          cd test/standalone/elf2
+          ZIG_LIB_DIR="$GITHUB_WORKSPACE/lib" "$RUNNER_TEMP/stage3/bin/zig" build test
 
       - name: Run programs with musl
         if: *after-setup
