@@ -245,6 +245,86 @@ test "asm inputs pinned to callee-saved registers (AArch64)" {
     try expectEqual(@as(u64, 0x5678_1234), preserved);
 }
 
+test "asm that changes the return address and the frame pointer (AArch64)" {
+    if (!builtin.target.cpu.arch.isAARCH64()) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_c and builtin.os.tag == .windows) return error.SkipZigTest; // MSVC doesn't support inline assembly
+
+    const S = struct {
+        var calls: u32 = 0;
+        fn increment() callconv(.c) void {
+            calls += 1;
+        }
+        noinline fn last(add: u32) u32 {
+            return calls + add;
+        }
+        // There is no other call before the tail call, which would save x30.
+        noinline fn tail() u32 {
+            asm volatile ("mov x30, #0" ::: .{ .x30 = true });
+            return @call(.never_inline, last, .{1});
+        }
+        noinline fn leaf(x: u64) u64 {
+            return asm volatile (
+                \\mov x30, %[x]
+                \\add %[ret], x30, #1
+                : [ret] "=r" (-> u64),
+                : [x] "r" (x),
+                : .{ .x30 = true });
+        }
+        noinline fn named(x: u64) u64 {
+            return asm volatile ("add x30, x30, #1"
+                : [ret] "={x30}" (-> u64),
+                : [x] "{x30}" (x),
+            );
+        }
+        fn changeFramePointer() callconv(.c) void {
+            asm volatile ("mov x29, #0" ::: .{ .x29 = true });
+        }
+        noinline fn callChangeFramePointer() u64 {
+            return asm volatile (
+                \\mov x19, x29
+                \\mov x29, #1234
+                \\bl %[f]
+                \\mov %[ret], x29
+                \\mov x29, x19
+                : [ret] "=r" (-> u64),
+                : [f] "X" (&changeFramePointer),
+                : .{ .x19 = true, .x30 = true });
+        }
+    };
+    S.increment();
+    try expectEqual(2, S.tail());
+    try expectEqual(8, S.leaf(7));
+    try expectEqual(10, S.named(9));
+    // In other modes, functions use x29 as the frame pointer, so assembly must not change it.
+    if (builtin.zig_backend == .stage2_llvm and builtin.mode == .small) try expectEqual(1234, S.callChangeFramePointer());
+}
+
+test "asm that changes the return address (Arm)" {
+    if (!builtin.target.cpu.arch.isArm()) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    const is_thumb = comptime builtin.target.cpu.arch.isThumb() or builtin.cpu.has(.arm, .thumb_mode);
+    if (comptime is_thumb and !builtin.cpu.has(.arm, .thumb2)) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn leaf(x: u32) u32 {
+            return asm volatile (
+                \\mov r14, %[x]
+                \\add %[ret], r14, #1
+                : [ret] "=r" (-> u32),
+                : [x] "r" (x),
+                : .{ .r14 = true });
+        }
+        noinline fn named(x: u32) u32 {
+            return asm volatile ("add r14, r14, #1"
+                : [ret] "={r14}" (-> u32),
+                : [x] "{r14}" (x),
+            );
+        }
+    };
+    try expectEqual(8, S.leaf(7));
+    try expectEqual(10, S.named(9));
+}
+
 const AsmResult = struct { value: u64, len: u64, tag: u16 };
 
 /// Returns `AsmResult` through the indirect result register x8 while the asm
@@ -413,7 +493,7 @@ test "asm with SIMD register operands (AArch64)" {
     );
     try expectEqual(@Vector(4, u32){ 11, 22, 33, 44 }, sum);
 
-    if (!builtin.cpu.has(.aarch64, .aes)) return;
+    if (comptime !builtin.cpu.has(.aarch64, .aes)) return;
     var block: @Vector(16, u8) = @splat(0);
     _ = &block;
     const zero: @Vector(16, u8) = @splat(0);

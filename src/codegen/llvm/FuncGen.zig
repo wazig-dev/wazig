@@ -3305,7 +3305,7 @@ fn airAssembly(self: *FuncGen, inst: Air.Inst.Index) TodoError!Builder.Value {
         const constraint = output.constraint;
         const name = output.name;
 
-        try llvm_constraints.ensureUnusedCapacity(gpa, constraint.len + 3);
+        try llvm_constraints.ensureUnusedCapacity(gpa, 3);
         if (total_i != 0) {
             llvm_constraints.appendAssumeCapacity(',');
         }
@@ -3362,13 +3362,13 @@ fn airAssembly(self: *FuncGen, inst: Air.Inst.Index) TodoError!Builder.Value {
         // We still allow the user to use commas in a way that is similar
         // to GCC's inline assembly.
         // http://llvm.org/docs/LangRef.html#constraint-codes
-        for (constraint[1..]) |byte| {
-            switch (byte) {
-                ',' => llvm_constraints.appendAssumeCapacity('|'),
-                '*' => {}, // Indirect outputs are handled above
-                else => llvm_constraints.appendAssumeCapacity(byte),
-            }
-        }
+        var i: usize = 1;
+        while (i < constraint.len) : (i += 1) switch (constraint[i]) {
+            ',' => try llvm_constraints.append(gpa, '|'),
+            '*' => {}, // Indirect outputs are handled above
+            '{' => i += try appendRegister(gpa, &llvm_constraints, constraint[i..], target),
+            else => |byte| try llvm_constraints.append(gpa, byte),
+        };
 
         if (!std.mem.eql(u8, name, "_")) {
             const gop = name_map.getOrPutAssumeCapacity(name);
@@ -3410,19 +3410,16 @@ fn airAssembly(self: *FuncGen, inst: Air.Inst.Index) TodoError!Builder.Value {
             }
         }
 
-        try llvm_constraints.ensureUnusedCapacity(gpa, constraint.len + 1);
-        if (total_i != 0) {
-            llvm_constraints.appendAssumeCapacity(',');
-        }
+        if (total_i != 0) try llvm_constraints.append(gpa, ',');
         // LLVM puts a constant for `r,m` into a constant pool, which WebAssembly does not have.
         const only_register = target.cpu.arch.isWasm() and !is_by_ref and constraintAllowsRegister(constraint);
-        for (constraint) |byte| {
-            llvm_constraints.appendAssumeCapacity(switch (byte) {
-                ',' => '|',
-                'm' => if (only_register) 'r' else byte,
-                else => byte,
-            });
-        }
+        var i: usize = 0;
+        while (i < constraint.len) : (i += 1) switch (constraint[i]) {
+            ',' => try llvm_constraints.append(gpa, '|'),
+            '{' => i += try appendRegister(gpa, &llvm_constraints, constraint[i..], target),
+            'm' => try llvm_constraints.append(gpa, if (only_register) 'r' else 'm'),
+            else => |byte| try llvm_constraints.append(gpa, byte),
+        };
 
         if (!std.mem.eql(u8, name, "_")) {
             const gop = name_map.getOrPutAssumeCapacity(name);
@@ -8975,6 +8972,9 @@ fn appendConstraints(
             llvm_constraints.appendSliceAssumeCapacity(llvm_name);
             llvm_constraints.appendSliceAssumeCapacity("},");
             return 1;
+        } else if (std.mem.eql(u8, zig_name, "lr")) {
+            try llvm_constraints.appendSlice(gpa, "~{ra},");
+            return 1;
         },
         else => {},
     }
@@ -8988,15 +8988,38 @@ fn appendConstraints(
             .{ 3, "xmm" }
         else
             .{ 0, "" },
+        // LLVM calls the scalar registers `sx0` to `sx63`.
+        .ve => if (zig_name.len > 1 and zig_name[0] == 's' and std.ascii.isDigit(zig_name[1])) .{ 1, "sx" } else .{ 0, "" },
         else => .{ 0, "" },
     };
 
-    try llvm_constraints.ensureUnusedCapacity(gpa, zig_name.len + 4);
-    llvm_constraints.appendSliceAssumeCapacity("~{");
-    llvm_constraints.appendSliceAssumeCapacity(llvm_prefix);
-    llvm_constraints.appendSliceAssumeCapacity(zig_name[prefix_len..]);
-    llvm_constraints.appendSliceAssumeCapacity("},");
+    try llvm_constraints.print(gpa, "~{{{s}{s}}},", .{
+        llvm_prefix, llvmRegisterName(zig_name, target)[prefix_len..],
+    });
     return 1;
+}
+
+/// Appends the register at the start of `constraint`, such as `{x0}`, and returns the length of the name.
+fn appendRegister(
+    gpa: Allocator,
+    llvm_constraints: *std.ArrayList(u8),
+    constraint: []const u8,
+    target: *const std.Target,
+) error{OutOfMemory}!usize {
+    const name = std.mem.cutPrefix(u8, std.mem.sliceTo(constraint, '}'), "{").?;
+    try llvm_constraints.print(gpa, "{{{s}", .{llvmRegisterName(name, target)});
+    return name.len;
+}
+
+/// LLVM knows some registers only by one name. It ignores a clobber with another one.
+fn llvmRegisterName(name: []const u8, target: *const std.Target) []const u8 {
+    const names: []const [2][]const u8 = switch (target.cpu.arch) {
+        .aarch64, .aarch64_be => &.{ .{ "x29", "fp" }, .{ "x30", "lr" } },
+        .arm, .armeb, .thumb, .thumbeb => &.{ .{ "r13", "sp" }, .{ "r14", "lr" }, .{ "r15", "pc" } },
+        else => &.{},
+    };
+    for (names) |pair| if (std.mem.eql(u8, name, pair[0])) return pair[1];
+    return name;
 }
 
 /// LLVM does not support all relevant intrinsics for all targets, so we
