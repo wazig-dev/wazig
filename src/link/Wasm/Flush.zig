@@ -3,6 +3,7 @@
 
 const Flush = @This();
 const Wasm = @import("../Wasm.zig");
+const Lto = @import("Lto.zig");
 const Object = @import("Object.zig");
 const Report = @import("Report.zig");
 const CustomSections = @import("CustomSections.zig");
@@ -963,6 +964,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     for (wasm.objects.items) |*object| {
         if (object.is_included) object.checkFeatures(wasm, cpu_features, f.other_features.keys());
     }
+    if (target.os.tag == .wasip3 and !is_obj) try f.reportSharedThreadLocals(wasm);
 
     try f.redirectMismatchedCalls(wasm);
 
@@ -3183,6 +3185,70 @@ fn checkTlsAccess(
     try err.addMsg("symbol '{f}' is accessed as thread-local, but it is not", .{name.fmtSymbol(wasm)});
     access.addNote(&err, "accessed here", .{});
     definition.addNote(&err, "defined here", .{});
+}
+
+/// The threads of WASI 0.3 only have their own thread-local variables if C code is compiled and linked for that.
+fn reportSharedThreadLocals(f: *const Flush, wasm: *Wasm) Allocator.Error!void {
+    if (!wasm.options.check_features) return;
+    for (f.function_imports.values()) |id| {
+        if (id.createsThread(wasm)) break;
+    } else return;
+
+    const Culprit = union(enum) {
+        compiled_without: Wasm.SourceLocation,
+        linked_without: Wasm.SourceLocation,
+        bitcode: Lto.File.Index,
+    };
+    var first: [4]Culprit = undefined;
+    var count: usize = 0;
+    var bitcode_is_shared = false;
+    for (wasm.objects.items, 0..) |*object, i| {
+        if (!object.is_included or object.is_runtime) continue;
+        const index: Wasm.ObjectIndex = @fromBackingInt(@intCast(i));
+        const location: Wasm.SourceLocation = .fromObject(index, wasm);
+        // Zig code knows at compile time whether there are threads.
+        if (location.unpackForMessage(wasm) == .zig_object_nofile) continue;
+        // LLVM adds this if it replaced thread-local variables, or atomic operations, by normal ones.
+        const forbids_threads = for (object.features.slice(wasm)) |feature| {
+            if (feature.tag == .@"shared-mem" and feature.prefix == .@"-") break true;
+        } else false;
+        const culprit: Culprit = if (forbids_threads)
+            .{ .compiled_without = location }
+        else if (object.has_tls and !wasm.hasCooperativeTls())
+            .{ .linked_without = location }
+        else
+            continue;
+        if (wasm.lto.isOutput(index)) {
+            // It can have code of wazig's libraries too.
+            bitcode_is_shared = true;
+            continue;
+        }
+        if (count < first.len) first[count] = culprit;
+        count += 1;
+    }
+    if (bitcode_is_shared) for (wasm.lto.linked.items) |file| {
+        if (!file.ptr(&wasm.lto).has_tls) continue;
+        if (count < first.len) first[count] = .{ .bitcode = file };
+        count += 1;
+    };
+    if (count == 0) return;
+
+    const shown = @min(count, first.len);
+    var err = try wasm.base.comp.link_diags.addErrorWithNotes(shown + @intFromBool(count > shown));
+    try err.addMsg("threads could share thread-local variables; compile and link with -pthread, or with -fno-single-threaded if it is not zig cc", .{});
+    for (first[0..shown]) |culprit| switch (culprit) {
+        .compiled_without => |location| location.addNote(&err, "compiled without the option", .{}),
+        .linked_without => |location| location.addNote(&err, "has thread-local variables, but the program is linked without the option", .{}),
+        .bitcode => |index| {
+            const file = index.ptr(&wasm.lto);
+            const member_name = file.member_name orelse "";
+            const open, const close = if (file.member_name == null) .{ "", "" } else .{ "(", ")" };
+            err.addNote("{f}{s}{s}{s}: has thread-local variables, but not all LLVM bitcode is compiled and linked with the option", .{
+                file.path, open, member_name, close,
+            });
+        },
+    };
+    if (count > shown) err.addNote("and {d} more", .{count - shown});
 }
 
 /// Engines without `mutable_globals` refuse modules that import or export a mutable global.

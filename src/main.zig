@@ -1257,6 +1257,7 @@ fn buildOutputType(
 
         .llvm_m_args = .empty,
         .cli_wasm_exception_handling = false,
+        .cli_pthread = false,
         .cli_nostdlib = false,
         .cli_nostdlib_cpp = false,
         .cli_nostdlibinc = false,
@@ -2241,6 +2242,11 @@ fn buildOutputType(
                         } else {
                             fatal("language not recognized: {q}", .{lang});
                         }
+                    },
+                    .pthread, .no_pthread => |equivalent| {
+                        create_module.cli_pthread = equivalent == .pthread;
+                        try cli_cc_argv.appendSlice(arena, it.other_args);
+                        try cc_argv.appendSlice(arena, it.other_args);
                     },
                     .other => {
                         try cli_cc_argv.appendSlice(arena, it.other_args);
@@ -4637,6 +4643,8 @@ const CreateModule = struct {
     /// CPU features.
     llvm_m_args: std.ArrayList([]const u8),
     cli_wasm_exception_handling: bool,
+    /// Whether zig cc got -pthread. For WASI 0.3, this is the same as `-fno-single-threaded`.
+    cli_pthread: bool,
     /// Whether zig cc got -nostdlib. What it does depends on the target.
     cli_nostdlib: bool,
     /// Likewise for -nostdlib++.
@@ -4763,8 +4771,21 @@ fn createModule(
         }
 
         var target_query = std.zig.parseTargetQueryOrReportFatalError(arena, target_parse_options);
-        if (has_c_source_files and explicitly_multithreaded and target_query.os_tag == .wasip3) {
-            addWasip3MultithreadedCFeatures(&target_query);
+        if (target_query.os_tag == .wasip3) {
+            if (create_module.cli_pthread) {
+                cli_mod.inherited.single_threaded = false;
+                create_module.opts.any_non_single_threaded = true;
+            }
+            // For objects, wazig's C and C++ libraries need the features. But objects can be from Zig code too.
+            const has_objects = for (create_module.cli_link_inputs.items) |input| {
+                if (input == .path_query) break true;
+            } else !create_module.opts.have_zcu;
+            const disables_features = std.Target.wasm.featureSetHasAny(target_query.cpu_features_sub, &.{ .atomics, .bulk_memory });
+            if (create_module.cli_pthread or
+                (explicitly_multithreaded and (has_c_source_files or (has_objects and !disables_features))))
+            {
+                addWasip3MultithreadedCFeatures(&target_query);
+            }
         }
         if (create_module.cli_wasm_exception_handling) {
             addWasmExceptionHandlingFeature(&target_query);

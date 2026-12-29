@@ -1256,6 +1256,8 @@ pub const ClangCliParam = struct {
         no_lto,
         fuse_ld,
         ld_path,
+        pthread,
+        no_pthread,
         unwind_tables,
         no_unwind_tables,
         asynchronous_unwind_tables,

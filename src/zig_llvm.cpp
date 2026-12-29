@@ -55,6 +55,7 @@
 #include <llvm/Object/Archive.h>
 #include <llvm/Object/ArchiveWriter.h>
 #include <llvm/Object/ELFObjectFile.h>
+#include <llvm/Object/IRObjectFile.h>
 #include <llvm/ObjCopy/ConfigManager.h>
 #include <llvm/ObjCopy/ObjCopy.h>
 #include <llvm/PassRegistry.h>
@@ -937,7 +938,7 @@ char *ZigLLVMDemangle(const char *name_ptr, size_t name_len) {
 }
 
 bool ZigLLVMReadBitcodeSymbols(const char *bytes_ptr, size_t bytes_len, const char *arch, void *context,
-    void (*on_symbol)(void *context, const ZigLLVMBitcodeSymbol *symbol), char **error_message)
+    void (*on_symbol)(void *context, const ZigLLVMBitcodeSymbol *symbol), bool *has_tls, char **error_message)
 {
     Expected<std::unique_ptr<lto::InputFile>> file =
         lto::InputFile::create(MemoryBufferRef(StringRef(bytes_ptr, bytes_len), "bitcode"));
@@ -968,6 +969,16 @@ bool ZigLLVMReadBitcodeSymbols(const char *bytes_ptr, size_t bytes_len, const ch
             symbol.isTLS(),
         };
         on_symbol(context, &info);
+    }
+
+    if (has_tls != nullptr) {
+        Expected<object::IRSymtabFile> all =
+            object::readIRSymtab(MemoryBufferRef(StringRef(bytes_ptr, bytes_len), "bitcode"));
+        if (!all) {
+            *error_message = strdup(toString(all.takeError()).c_str());
+            return true;
+        }
+        *has_tls = any_of(all->TheReader.symbols(), [](const auto &symbol) { return symbol.isTLS(); });
     }
     return false;
 }

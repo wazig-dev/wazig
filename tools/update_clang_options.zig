@@ -121,6 +121,14 @@ const known_options = [_]KnownOpt{
         .ident = "ld_path",
     },
     .{
+        .name = "pthread",
+        .ident = "pthread",
+    },
+    .{
+        .name = "no-pthread",
+        .ident = "no_pthread",
+    },
+    .{
         .name = "funwind-tables",
         .ident = "unwind_tables",
     },

@@ -372,6 +372,7 @@ extern fn ZigLLVMReadBitcodeSymbols(
     arch: [*:0]const u8,
     context: *anyopaque,
     on_symbol: *const fn (context: *anyopaque, symbol: *const BitcodeSymbol) callconv(.c) void,
+    has_tls: ?*bool,
     error_message: *[*:0]u8,
 ) bool;
 

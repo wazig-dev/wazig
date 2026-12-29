@@ -16,6 +16,7 @@ thread_local Guard guard;
 static void worker() { (void)guard; }
 
 int main() {
+  (void)guard;
   std::thread thread(worker);
   thread.join();
   if (destroyed != 1)

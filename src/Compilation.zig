@@ -5166,6 +5166,7 @@ fn dispatchPrelinkWork(comp: *Compilation, main_progress_node: std.Progress.Node
             main_progress_node,
             RtOptions{
                 .allow_lto = false,
+                .single_threaded = true,
             },
             &comp.ubsan_rt_lib,
         });
@@ -5182,6 +5183,7 @@ fn dispatchPrelinkWork(comp: *Compilation, main_progress_node: std.Progress.Node
             main_progress_node,
             RtOptions{
                 .allow_lto = false,
+                .single_threaded = true,
             },
             &comp.ubsan_rt_obj,
         });
@@ -5898,6 +5900,9 @@ pub const RtOptions = struct {
     allow_lto: bool = true,
     /// If false, the caller gives the file to the linker later.
     for_linker: bool = true,
+    /// Whether the library never returns after it waited for something. On WASI 0.3, it can do without `std.Thread`
+    /// then, which would make programs without threads need an engine that supports them.
+    single_threaded: bool = false,
 };
 
 fn buildRt(
@@ -8421,7 +8426,7 @@ pub fn buildOutputFromZig(
     const strip = comp.compilerRtStrip();
     const optimize_mode = comp.compilerRtOptMode();
     const wasip3_mt = comp.root_mod.resolved_target.result.os.tag == .wasip3 and
-        comp.config.any_non_single_threaded;
+        comp.config.any_non_single_threaded and !options.single_threaded;
 
     const config = Config.resolve(.{
         .output_mode = output_mode,
@@ -8433,7 +8438,8 @@ pub fn buildOutputFromZig(
         .root_optimize_mode = optimize_mode,
         .root_strip = strip,
         .link_libc = comp.config.link_libc,
-        .use_llvm = if (wasip3_mt) comp.config.use_llvm else null,
+        // Only our own backend can switch the thread-local variables of cooperative threads.
+        .use_llvm = if (wasip3_mt) false else null,
         .any_non_single_threaded = wasip3_mt,
         .any_unwind_tables = comp.root_mod.unwind_tables != .none,
         .any_error_tracing = false,

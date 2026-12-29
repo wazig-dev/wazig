@@ -68,6 +68,8 @@ pub const File = struct {
     len: u64,
     symbols: []const FileSymbol,
     is_linked: bool,
+    /// Whether it has thread-local variables that the threads of WASI 0.3 could share.
+    has_tls: bool,
 
     /// Appends the names of the symbols that the file defines. They stay valid as long as the linker.
     pub fn definedSymbols(file: *const File, wasm: *Wasm, names: *std.ArrayList([]const u8)) Allocator.Error!void {
@@ -176,6 +178,8 @@ pub fn addFile(
     in_library: bool,
     offset: u64,
     bytes: []const u8,
+    /// Whether it is from a compiler that does not know whether there are threads.
+    is_foreign: bool,
 ) link.Error!File.Index {
     if (!build_options.have_llvm) return failWithoutLlvm(wasm, path, member_name);
     const comp = wasm.base.comp;
@@ -210,8 +214,10 @@ pub fn addFile(
     var reader: Reader = .{ .wasm = wasm };
     defer reader.symbols.deinit(gpa);
     var message: [*:0]u8 = undefined;
-    const arch = @tagName(comp.root_mod.resolved_target.result.cpu.arch);
-    if (llvm.ReadBitcodeSymbols(bytes.ptr, bytes.len, arch, &reader, Reader.add, &message)) {
+    const target = &comp.root_mod.resolved_target.result;
+    var has_tls = false;
+    const has_tls_ptr = if (is_foreign and target.os.tag == .wasip3) &has_tls else null;
+    if (llvm.ReadBitcodeSymbols(bytes.ptr, bytes.len, @tagName(target.cpu.arch), &reader, Reader.add, has_tls_ptr, &message)) {
         defer std.c.free(message);
         return comp.link_diags.failParse(path, "failed to parse {s}: {s}", .{ member_name orelse "bitcode", message });
     }
@@ -226,6 +232,7 @@ pub fn addFile(
         .len = bytes.len,
         .symbols = try reader.symbols.toOwnedSlice(gpa),
         .is_linked = false,
+        .has_tls = has_tls,
     });
     return @fromBackingInt(@intCast(lto.files.items.len - 1));
 }

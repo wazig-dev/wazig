@@ -160,6 +160,8 @@ struct ZigLLVMBitcodeSymbol {
 };
 
 // Calls `on_symbol` for each symbol of a bitcode file. The names are only valid during the call.
+// If `has_tls` is not null, sets it to whether the file mentions a thread-local variable. Those that
+// other files cannot use are not among the symbols.
 // Fails if the bitcode is for another architecture than `arch`.
 //
 // On error, populates `*error_message`, which the caller frees using `free`, and returns `true`.
@@ -167,7 +169,7 @@ struct ZigLLVMBitcodeSymbol {
 ZIG_EXTERN_C char *ZigLLVMDemangle(const char *name_ptr, size_t name_len);
 
 ZIG_EXTERN_C bool ZigLLVMReadBitcodeSymbols(const char *bytes_ptr, size_t bytes_len, const char *arch, void *context,
-    void (*on_symbol)(void *context, const ZigLLVMBitcodeSymbol *symbol), char **error_message);
+    void (*on_symbol)(void *context, const ZigLLVMBitcodeSymbol *symbol), bool *has_tls, char **error_message);
 
 // synchronize with codegen/llvm/bindings.zig::LtoInput
 struct ZigLLVMLtoInput {

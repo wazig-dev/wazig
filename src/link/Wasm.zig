@@ -483,6 +483,10 @@ const PendingInput = struct {
     /// Whether LLVM wrote it for the Zcu.
     is_llvm: bool,
 
+    fn isForeign(input: PendingInput) bool {
+        return !input.is_runtime and !input.is_llvm;
+    }
+
     fn lessThan(_: void, a: PendingInput, b: PendingInput) bool {
         return a.rank < b.rank;
     }
@@ -1130,7 +1134,7 @@ pub const SourceLocation = enum(u32) {
 
     /// For messages. The object that LLVM makes of the Zcu is a temporary file, so its path says
     /// nothing to users.
-    fn unpackForMessage(sl: SourceLocation, wasm: *const Wasm) Unpacked {
+    pub fn unpackForMessage(sl: SourceLocation, wasm: *const Wasm) Unpacked {
         const unpacked = sl.unpack(wasm);
         const llvm_input = wasm.llvm_input orelse return unpacked;
         switch (wasm.inputs.items[llvm_input]) {
@@ -3870,6 +3874,14 @@ pub const FunctionImportId = enum(u32) {
         };
     }
 
+    /// Whether the function creates a thread of WASI 0.3. `build_component.zig` accepts these names.
+    pub fn createsThread(id: FunctionImportId, wasm: *const Wasm) bool {
+        const module_name = (id.moduleName(wasm).unwrap() orelse return false).slice(wasm);
+        const name = id.importName(wasm).slice(wasm);
+        return (mem.startsWith(u8, module_name, "[thread]") and mem.eql(u8, name, "new-indirect")) or
+            (mem.eql(u8, module_name, "$root") and mem.eql(u8, name, "[thread-new-indirect-v0]"));
+    }
+
     pub fn functionType(id: FunctionImportId, wasm: *Wasm) FunctionType.Index {
         return switch (unpack(id, wasm)) {
             inline .object_function_import, .zcu_import => |i| i.functionType(wasm),
@@ -4949,7 +4961,7 @@ fn parsePendingInput(wasm: *Wasm, input: PendingInput) !void {
             var symbols: std.ArrayList([]const u8) = .empty;
             errdefer symbols.deinit(gpa);
             if (link.isLlvmBitcode(contents)) {
-                const file = try wasm.lto.addFile(wasm, input.path, null, false, 0, contents);
+                const file = try wasm.lto.addFile(wasm, input.path, null, false, 0, contents, input.isForeign());
                 try file.ptr(&wasm.lto).definedSymbols(wasm, &symbols);
             } else {
                 try Archive.definedSymbols(gpa, contents, &symbols);
@@ -4965,7 +4977,7 @@ fn parsePendingInput(wasm: *Wasm, input: PendingInput) !void {
             owns_contents = false;
             try wasm.parseLazyObject(input);
         } else if (link.isLlvmBitcode(contents)) {
-            const file = try wasm.lto.addFile(wasm, input.path, null, false, 0, contents);
+            const file = try wasm.lto.addFile(wasm, input.path, null, false, 0, contents, input.isForeign());
             try wasm.inputs.append(gpa, .{ .bitcode = file });
         } else {
             try wasm.input_contents.ensureUnusedCapacity(gpa, 1);
@@ -5038,7 +5050,7 @@ fn parseLazyObject(wasm: *Wasm, input: PendingInput) !void {
     var symbols: std.ArrayList([]const u8) = .empty;
     errdefer symbols.deinit(gpa);
     const bitcode = if (link.isLlvmBitcode(contents)) bitcode: {
-        const file = try wasm.lto.addFile(wasm, input.path, null, false, 0, contents);
+        const file = try wasm.lto.addFile(wasm, input.path, null, false, 0, contents, input.isForeign());
         try file.ptr(&wasm.lto).definedSymbols(wasm, &symbols);
         break :bitcode file;
     } else null;
@@ -5127,8 +5139,11 @@ fn parseArchive(wasm: *Wasm, input: PendingInput) !void {
                     comp.mutex.lockUncancelable(comp.io); // protect comp.arena
                     defer comp.mutex.unlock(comp.io);
                     const path = try Archive.thinMemberPath(comp.arena, input.path, member.name);
-                    break :file try wasm.lto.addFile(wasm, path, null, true, 0, contents);
-                } else try wasm.lto.addFile(wasm, input.path, member.name, true, contents.ptr - input.contents.bytes.ptr, contents);
+                    break :file try wasm.lto.addFile(wasm, path, null, true, 0, contents, input.isForeign());
+                } else file: {
+                    const offset = contents.ptr - input.contents.bytes.ptr;
+                    break :file try wasm.lto.addFile(wasm, input.path, member.name, true, offset, contents, input.isForeign());
+                };
                 if (input.must_link) {
                     try wasm.inputs.append(gpa, .{ .bitcode = file });
                     continue;

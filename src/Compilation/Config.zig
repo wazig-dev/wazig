@@ -457,7 +457,11 @@ pub fn resolve(options: Options) ResolveError!Config {
             break :b false;
         }
 
-        if (target.os.tag == .wasip3 and options.any_non_single_threaded and options.any_c_source_files) {
+        // Without Zig code, the objects are from C or C++ too. A single input is only copied, see below.
+        const copies_input = !options.have_zcu and options.output_mode == .Obj and !options.joins_inputs;
+        if (target.os.tag == .wasip3 and options.any_non_single_threaded and !copies_input and
+            (options.any_c_source_files or !options.have_zcu))
+        {
             if (require_lld) return error.LldIncompatibleWithWasip3Tls;
             break :b false;
         }

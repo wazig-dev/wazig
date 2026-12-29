@@ -89,6 +89,8 @@ pub fn build(b: *std.Build) void {
     }
     expectMessage(b, run_step, "x86_64-linux-musl", &.{ "-flto", "-fuse-ld=wazig" }, 1, "LTO requires LLD for elf files, so it cannot be used with -fuse-ld=wazig");
 
+    for ([_][]const u8{ "wasm32-wasip3", "wasm64-wasip3" }) |target| addThreads(b, link_step, run_step, target, level);
+
     // Clang does not accept unknown linkers for WebAssembly either, but only if it links.
     expectMessage(b, run_step, "wasm32-wasip1", &.{"-fuse-ld=mold"}, 1, "option '-fuse-ld=mold' is not supported");
     expectMessage(b, run_step, "wasm32-wasip1", &.{ "-fuse-ld=mold", "-r" }, 1, "option '-fuse-ld=mold' is not supported");
@@ -159,6 +161,83 @@ pub fn build(b: *std.Build) void {
     windows_zig.addFileArg(b.path("thread_local.zig"));
     _ = windows_zig.addPrefixedOutputFileArg("-femit-bin=", "main.exe");
     run_step.dependOn(&windows_zig.step);
+}
+
+/// With `-pthread`, the threads of WASI 0.3 have their own thread-local variables.
+fn addThreads(
+    b: *std.Build,
+    link_step: *std.Build.Step,
+    run_step: *std.Build.Step,
+    target: []const u8,
+    level: []const u8,
+) void {
+    const cc: []const []const u8 = &.{ b.graph.zig_exe, "cc", "-target", target, level };
+    const shared_message = "threads could share thread-local variables";
+
+    for ([_]struct { []const []const u8, ?[]const u8 }{
+        .{ &.{"-pthread"}, "4 finished, 0 wrong\n" },
+        .{ &.{ "-pthread", "-flto" }, "4 finished, 0 wrong\n" },
+        .{ &.{}, null },
+        .{ &.{ "-pthread", "-no-pthread" }, null },
+        .{ &.{"-flto"}, null },
+        .{ &.{"-DNO_THREAD_LOCAL"}, "4 finished, 0 wrong\n" },
+        .{ &.{ "-DNO_THREAD_LOCAL", "-flto" }, "4 finished, 0 wrong\n" },
+        // Programs without threads run in an engine that does not support them.
+        .{ &.{"-DNO_THREADS"}, "1 finished, 0 wrong\n" },
+        .{ &.{ "-DNO_THREADS", "-pthread" }, "1 finished, 0 wrong\n" },
+    }) |case| {
+        const options, const expected = case;
+        const link = b.addSystemCommand(cc);
+        link.addArgs(options);
+        link.addFileArg(b.path("threads.c"));
+        if (expected) |stdout| {
+            const has_threads = !std.mem.eql(u8, options[0], "-DNO_THREADS");
+            addThreadsRun(b, run_step, link.addPrefixedOutputFileArg("-o", "threads.wasm"), has_threads, stdout);
+        } else expectLinkError(link_step, link, "-o", shared_message);
+    }
+
+    for ([_]bool{ false, true }) |compile_with| {
+        const compile = b.addSystemCommand(cc);
+        if (compile_with) compile.addArg("-pthread");
+        compile.addArg("-c");
+        compile.addFileArg(b.path("threads.c"));
+        const object = compile.addPrefixedOutputFileArg("-o", "threads.o");
+        for ([_]bool{ false, true }) |link_with| {
+            const link = b.addSystemCommand(cc);
+            if (link_with) link.addArg("-pthread");
+            link.addFileArg(object);
+            if (compile_with and link_with) {
+                addThreadsRun(b, run_step, link.addPrefixedOutputFileArg("-o", "threads.wasm"), true, "4 finished, 0 wrong\n");
+            } else expectLinkError(link_step, link, "-o", shared_message);
+        }
+    }
+
+    // LLVM compiles the Zig code, but not the code of libc that switches between the threads.
+    const mixed = b.addSystemCommand(&.{ b.graph.zig_exe, "cc", "-target", target, "-O2", "-pthread" });
+    mixed.addFileArg(b.path("threads.c"));
+    mixed.addFileArg(b.path("empty.zig"));
+    addThreadsRun(b, run_step, mixed.addPrefixedOutputFileArg("-o", "threads.wasm"), true, "4 finished, 0 wrong\n");
+
+    // The output is not an object.
+    for ([_][]const []const u8{ &.{"-E"}, &.{ "-x", "c-header" } }) |options| {
+        const compile = b.addSystemCommand(cc);
+        compile.addArg("-pthread");
+        compile.addArgs(options);
+        compile.addFileArg(b.path("add.c"));
+        _ = compile.addPrefixedOutputFileArg("-o", "output");
+        link_step.dependOn(&compile.step);
+    }
+}
+
+fn addThreadsRun(b: *std.Build, step: *std.Build.Step, exe: std.Build.LazyPath, has_threads: bool, stdout: []const u8) void {
+    const run = b.addSystemCommand(&.{
+        "wasmtime",                                                        "run",    "-Wcomponent-model-memory64=y",
+        "-Wcomponent-model-async=y,component-model-more-async-builtins=y", "-Sp3=y",
+    });
+    if (has_threads) run.addArg("-Wcomponent-model-threading=y");
+    run.addFileArg(exe);
+    run.expectStdOutEqual(stdout);
+    step.dependOn(&run.step);
 }
 
 fn addCc(b: *std.Build, target: []const u8, level: []const u8, options: []const []const u8) *std.Build.Step.Run {

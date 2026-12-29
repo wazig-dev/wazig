@@ -12,7 +12,6 @@ struct Value {
 
 thread_local Value value;
 
-// Built without threads, so all threads share `value`. It has to live until the program exits.
 int main() {
   std::thread thread([] { value.text = "from the thread"; });
   thread.join();
