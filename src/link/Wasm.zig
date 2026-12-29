@@ -3063,12 +3063,14 @@ pub const DataSegmentId = enum(u32) {
     __zig_tag_names,
     /// All tag name slices for all `@tagName` implementations, concatenated together.
     __zig_tag_name_table,
+    /// The strings of several object files, see `MergedStrings`.
+    __merged_strings,
     /// First, an `ObjectDataSegment.Index`.
     /// Next, index into `uavs_obj` or `uavs_exe` depending on whether emitting an object.
     /// Next, index into `navs_obj` or `navs_exe` depending on whether emitting an object.
     _,
 
-    const first_object = @backingInt(DataSegmentId.__zig_tag_name_table) + 1;
+    const first_object = @backingInt(DataSegmentId.__merged_strings) + 1;
 
     pub const Category = enum {
         /// Thread-local variables.
@@ -3085,6 +3087,7 @@ pub const DataSegmentId = enum(u32) {
         __zig_error_name_table,
         __zig_tag_names,
         __zig_tag_name_table,
+        __merged_strings,
         object: ObjectDataSegment.Index,
         uav_exe: UavsExeIndex,
         uav_obj: UavsObjIndex,
@@ -3098,6 +3101,7 @@ pub const DataSegmentId = enum(u32) {
             .__zig_error_name_table => .__zig_error_name_table,
             .__zig_tag_names => .__zig_tag_names,
             .__zig_tag_name_table => .__zig_tag_name_table,
+            .__merged_strings => .__merged_strings,
             .object => |i| @fromBackingInt(@intCast(first_object + @backingInt(i))),
             inline .uav_exe, .uav_obj => |i| @fromBackingInt(@intCast(first_object + wasm.object_data_segments.items.len + @backingInt(i))),
             .nav_exe => |i| @fromBackingInt(@intCast(first_object + wasm.object_data_segments.items.len + wasm.uavs_exe.entries.len + @backingInt(i))),
@@ -3111,6 +3115,7 @@ pub const DataSegmentId = enum(u32) {
             .__zig_error_name_table => .__zig_error_name_table,
             .__zig_tag_names => .__zig_tag_names,
             .__zig_tag_name_table => .__zig_tag_name_table,
+            .__merged_strings => .__merged_strings,
             _ => {
                 const object_index = @backingInt(id) - first_object;
 
@@ -3158,6 +3163,7 @@ pub const DataSegmentId = enum(u32) {
             .__zig_error_name_table,
             .__zig_tag_names,
             .__zig_tag_name_table,
+            .__merged_strings,
             => .data,
 
             .object => |i| {
@@ -3204,6 +3210,7 @@ pub const DataSegmentId = enum(u32) {
             .__zig_error_name_table,
             .__zig_tag_names,
             .__zig_tag_name_table,
+            .__merged_strings,
             => false,
 
             .object => |i| i.ptr(wasm).flags.tls,
@@ -3224,6 +3231,7 @@ pub const DataSegmentId = enum(u32) {
             .__zig_tag_names,
             .__zig_error_name_table,
             .__zig_tag_name_table,
+            .__merged_strings,
             => false,
 
             .object => |i| i.ptr(wasm).flags.strings,
@@ -3238,6 +3246,7 @@ pub const DataSegmentId = enum(u32) {
             .__zig_error_name_table,
             .__zig_tag_names,
             .__zig_tag_name_table,
+            .__merged_strings,
             => false,
 
             .object => |i| i.ptr(wasm).flags.retain,
@@ -3259,6 +3268,7 @@ pub const DataSegmentId = enum(u32) {
             .uav_exe,
             .uav_obj,
             => ".data",
+            .__merged_strings => ".rodata",
 
             .object => |i| i.ptr(wasm).name.unwrap().?.slice(wasm),
             inline .nav_exe, .nav_obj => |i| {
@@ -3276,7 +3286,7 @@ pub const DataSegmentId = enum(u32) {
 
     pub fn alignment(id: DataSegmentId, wasm: *const Wasm) Alignment {
         return switch (unpack(id, wasm)) {
-            .__zig_error_names, .__zig_tag_names => .@"1",
+            .__zig_error_names, .__zig_tag_names, .__merged_strings => .@"1",
             .__zig_error_name_table, .__zig_tag_name_table => wasm.pointerAlignment(),
             .object => |i| i.ptr(wasm).flags.alignment,
             inline .uav_exe, .uav_obj => |i| {
@@ -3309,7 +3319,7 @@ pub const DataSegmentId = enum(u32) {
             .__zig_error_name_table => wasm.error_name_table_ref_count,
             .__zig_tag_names => @intCast(wasm.tag_name_offs.items.len),
             .__zig_tag_name_table => wasm.tag_name_table_ref_count,
-            .object, .uav_obj, .nav_obj => 0,
+            .__merged_strings, .object, .uav_obj, .nav_obj => 0,
             inline .uav_exe, .nav_exe => |i| i.value(wasm).count,
         };
     }
@@ -3328,6 +3338,7 @@ pub const DataSegmentId = enum(u32) {
             .__zig_error_name_table,
             .__zig_tag_names,
             .__zig_tag_name_table,
+            .__merged_strings,
             => false,
 
             .object => |i| i.ptr(wasm).flags.is_passive,
@@ -3341,6 +3352,7 @@ pub const DataSegmentId = enum(u32) {
             .__zig_error_name_table,
             .__zig_tag_names,
             .__zig_tag_name_table,
+            .__merged_strings,
             => false,
 
             .object => |i| i.ptr(wasm).payload.off == .none,
@@ -3366,6 +3378,7 @@ pub const DataSegmentId = enum(u32) {
                 const elem_size = Zcu.Type.slice_const_u8_sentinel_0.abiSize(zcu);
                 return @intCast(table_len * elem_size);
             },
+            .__merged_strings => @intCast(wasm.flush_buffer.merged_strings.bytes.items.len),
             .object => |i| i.ptr(wasm).payload.len,
             inline .uav_exe, .uav_obj, .nav_exe, .nav_obj => |i| i.value(wasm).code.len,
         };
@@ -7892,7 +7905,7 @@ pub fn navAddr(wasm: *const Wasm, nav_index: InternPool.Nav.Index) u64 {
             if (wasm.dataResolutionByName(symbol_name)) |resolution| {
                 if (wasm.syntheticDataAddr(resolution)) |addr| return addr;
                 const data_loc = resolution.dataLoc(wasm);
-                return wasm.flush_buffer.data_segments.get(data_loc.segment).? + data_loc.offset;
+                return wasm.flush_buffer.dataLocAddress(data_loc).?;
             }
             if (ObjectDataImport.Resolution.fromSyntheticName(wasm, symbol_name)) |resolution| {
                 return wasm.syntheticDataAddr(resolution).?;

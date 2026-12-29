@@ -598,7 +598,6 @@ const Relocator = struct {
 
     fn dataAddress(r: *const Relocator, symbol: *const Object.Symbol) error{MalformedObject}!?u64 {
         const wasm = r.wasm;
-        const data_segments = &wasm.flush_buffer.data_segments;
         const location: Wasm.DataLoc = switch (symbol.pointee) {
             .data, .data_import => location: {
                 if (symbol.pointee == .data and symbol.flags.binding == .local) {
@@ -610,27 +609,27 @@ const Relocator = struct {
             },
             else => return error.MalformedObject,
         };
-        const address = (data_segments.get(location.segment) orelse return null) + location.offset;
+        const address = wasm.flush_buffer.dataLocAddress(location) orelse return null;
         // Each thread has its own copy of a thread-local variable, so this is the position in the copy.
         const is_relative = wasm.base.comp.config.shared_memory and location.segment.isTls(wasm);
-        return if (is_relative) address - data_segments.values()[0] else address;
+        return if (is_relative) address - wasm.flush_buffer.data_segments.values()[0] else address;
     }
 };
 
 /// A string of an object, which the output has at another place.
-const MovedString = struct {
+pub const MovedString = struct {
     input_offset: u32,
     output_offset: u32,
 
     /// `strings` has all strings of a section in order. The offset can be inside of one, or at its end.
-    fn outputOffset(strings: []const MovedString, input_offset: u32) u32 {
+    pub fn outputOffset(strings: []const MovedString, input_offset: u32) u33 {
         const S = struct {
             fn order(offset: u32, string: MovedString) std.math.Order {
                 return std.math.order(offset, string.input_offset);
             }
         };
         const string = strings[std.sort.upperBound(MovedString, strings, input_offset, S.order) - 1];
-        return string.output_offset + (input_offset - string.input_offset);
+        return @as(u33, string.output_offset) + (input_offset - string.input_offset);
     }
 };
 

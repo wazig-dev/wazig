@@ -6,6 +6,7 @@ const Wasm = @import("../Wasm.zig");
 const Object = @import("Object.zig");
 const CustomSections = @import("CustomSections.zig");
 const Optimizer = Wasm.component.Optimizer;
+const MergedStrings = @import("MergedStrings.zig");
 const Compilation = @import("../../Compilation.zig");
 const Zcu = @import("../../Zcu.zig");
 const Alignment = Wasm.Alignment;
@@ -71,6 +72,7 @@ code_relocs: std.ArrayList(Relocation) = .empty,
 data_relocs: std.ArrayList(Relocation) = .empty,
 
 custom_sections: CustomSections = .{},
+merged_strings: MergedStrings = .{},
 /// Functions with more locals than engines accept. `compactLastFunction` changed their code.
 large_functions: std.ArrayList(Wasm.FunctionIndex) = .empty,
 
@@ -295,6 +297,7 @@ const DataSegmentGroup = struct {
 
 pub fn clear(f: *Flush) void {
     f.data_segments.clearRetainingCapacity();
+    f.merged_strings.clear();
     f.data_segment_groups.clearRetainingCapacity();
     f.binary_bytes.clearRetainingCapacity();
     f.intrinsic_function_imports.clearRetainingCapacity();
@@ -346,6 +349,7 @@ pub fn deinit(f: *Flush, gpa: Allocator) void {
     f.code_relocs.deinit(gpa);
     f.data_relocs.deinit(gpa);
     f.custom_sections.deinit(gpa);
+    f.merged_strings.deinit(gpa);
     f.large_functions.deinit(gpa);
     f.* = undefined;
 }
@@ -1105,7 +1109,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     // unused segments can be omitted.
     try f.data_segments.ensureUnusedCapacity(gpa, wasm.data_segments.entries.len +
         wasm.uavs_obj.entries.len + wasm.navs_obj.entries.len +
-        wasm.uavs_exe.entries.len + wasm.navs_exe.entries.len + 4);
+        wasm.uavs_exe.entries.len + wasm.navs_exe.entries.len + 5);
     if (is_obj) assert(wasm.uavs_exe.entries.len == 0);
     if (is_obj) assert(wasm.navs_exe.entries.len == 0);
     if (!is_obj) assert(wasm.uavs_obj.entries.len == 0);
@@ -1135,7 +1139,13 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         f.data_segments.putAssumeCapacity(.__zig_tag_names, @as(u32, undefined));
         f.data_segments.putAssumeCapacity(.__zig_tag_name_table, @as(u32, undefined));
     }
-    for (wasm.data_segments.keys()) |data_id| f.data_segments.putAssumeCapacity(data_id, @as(u32, undefined));
+    // The next linker does it for a relocatable output.
+    if (!is_obj) try f.merged_strings.collect(wasm, wasm.data_segments.keys());
+    if (f.merged_strings.bytes.items.len != 0) f.data_segments.putAssumeCapacity(.__merged_strings, @as(u32, undefined));
+    for (wasm.data_segments.keys()) |data_id| {
+        if (f.merged_strings.segments.contains(data_id)) continue;
+        f.data_segments.putAssumeCapacity(data_id, @as(u32, undefined));
+    }
 
     try wasm.functions.ensureUnusedCapacity(gpa, 3);
 
@@ -2370,6 +2380,10 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                             const base = f.data_segments.get(.__zig_tag_names).?;
                             try emitTagNameTable(wasm, binary_bytes, wasm.tag_name_offs.items, wasm.tag_name_bytes.items, base, is64);
                         }
+                        break :append;
+                    },
+                    .__merged_strings => {
+                        try binary_bytes.appendSlice(gpa, f.merged_strings.bytes.items);
                         break :append;
                     },
                     .object => |i| {
@@ -4820,7 +4834,7 @@ const RelocAddr = struct {
     }
 
     fn fromDataLoc(flush: *const Flush, data_loc: Wasm.DataLoc, addend: i64) RelocAddr {
-        return fromAddr(flush.data_segments.get(data_loc.segment).? + data_loc.offset, addend);
+        return fromAddr(flush.dataLocAddress(data_loc).?, addend);
     }
 
     fn relativeTo(ra: RelocAddr, addr: u64) RelocAddr {
@@ -5076,7 +5090,7 @@ fn emitDataRelocs(
                 try emitRelocateNameTable(wasm, bytes, segment_vaddr, segment_id.size(wasm));
                 continue;
             },
-            .__zig_error_names, .__zig_tag_names => continue,
+            .__zig_error_names, .__zig_tag_names, .__merged_strings => continue,
             inline .uav_exe, .nav_exe => |i| {
                 try f.emitApplyZigDataRelocs(wasm, bytes, i.value(wasm).code, start);
                 continue;
@@ -5790,8 +5804,14 @@ fn dataAddress(wasm: *const Wasm, resolution: Wasm.ObjectDataImport.Resolution) 
 fn dataAddressFromResolution(wasm: *const Wasm, resolution: Wasm.ObjectDataImport.Resolution) ?u64 {
     if (resolution == .unresolved) return null;
     if (wasm.syntheticDataAddr(resolution)) |addr| return addr;
-    const loc = resolution.dataLoc(wasm);
-    return wasm.flush_buffer.data_segments.get(loc.segment).? + loc.offset;
+    return wasm.flush_buffer.dataLocAddress(resolution.dataLoc(wasm)).?;
+}
+
+/// Returns null if the output does not have the segment.
+pub fn dataLocAddress(f: *const Flush, location: Wasm.DataLoc) ?u64 {
+    if (f.data_segments.get(location.segment)) |addr| return addr + location.offset;
+    const offset = f.merged_strings.outputOffset(location) orelse return null;
+    return f.data_segments.get(.__merged_strings).? + offset;
 }
 
 fn dataAddressByName(wasm: *const Wasm, name: String) ?u64 {
