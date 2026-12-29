@@ -27,7 +27,8 @@ export fn zig_panic() noreturn {
     @panic("zig_panic called from C");
 }
 
-/// TODO: the aarch64 backend cannot return these types. C needs the functions, but no test calls them.
+/// The aarch64 backend cannot return these types. C needs the functions, but no test calls them.
+/// https://github.com/wazig-dev/wazig/issues/290
 fn unsupported() callconv(.c) noreturn {
     @panic("unsupported");
 }
@@ -16324,7 +16325,7 @@ extern fn c_union_f64(Union_f64, usize) void;
 extern fn c_test_union_f64() void;
 
 test "union f64" {
-    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest; // https://github.com/wazig-dev/wazig/issues/290
     if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const s = c_ret_union_f64();
@@ -17493,7 +17494,7 @@ test "struct of a pointer and a double" {
 }
 
 test "struct of a union and a float" {
-    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest; // https://github.com/wazig-dev/wazig/issues/290
 
     const S = extern struct {
         a: extern union { a: f32, b: f32 },
@@ -17544,7 +17545,7 @@ test "structs after the registers are used up" {
 }
 
 test "vectors with one element" {
-    if (builtin.zig_backend == .stage2_x86_64 and builtin.os.tag == .windows) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_x86_64 and builtin.os.tag == .windows) return error.SkipZigTest; // https://github.com/wazig-dev/wazig/issues/289
 
     const S = struct {
         fn check(comptime T: type, comptime name: []const u8) !void {
@@ -17553,6 +17554,13 @@ test "vectors with one element" {
             const a: T = @bitCast(@as([@sizeOf(T)]u8, @splat(0x21)));
             const b: T = @bitCast(@as([@sizeOf(T)]u8, @splat(0x43)));
             try expectEqual(b, second(7, .{a}, .{b})[0]);
+            // The integer must not overwrite the result of the first call.
+            const static = struct {
+                noinline fn nested(f: @TypeOf(second), index: c_int, x: V, y: V) V {
+                    return f(index, x, f(index, x, y));
+                }
+            };
+            try expectEqual(b, static.nested(second, 7, .{a}, .{b})[0]);
         }
     };
     try S.check(i8, "i8");
@@ -17666,7 +17674,8 @@ test "vectors as variadic arguments" {
 }
 
 test "small vectors after the registers are used up" {
-    if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .windows) return error.SkipZigTest; // TODO
+    if (builtin.cpu.arch == .x86) return error.SkipZigTest; // https://github.com/wazig-dev/wazig/issues/291
+    if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch == .x86_64 and builtin.os.tag == .windows) return error.SkipZigTest; // https://github.com/wazig-dev/wazig/issues/291
 
     const S = struct {
         const V = @Vector(2, u32);

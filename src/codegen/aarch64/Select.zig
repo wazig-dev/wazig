@@ -1953,7 +1953,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index, block_pred: ?Air.In
                 switch (ret_vi.?.parent(isel)) {
                     .unallocated, .stack_slot => if (ret_vi.?.hint(isel)) |ret_ra| {
                         try call.returnLiveIn(isel, def_ret_vi.value, ret_ra);
-                        if (isel.vectorAbi(isel.air.typeOfIndex(air.inst_index, ip))) |info|
+                        if (isel.vectorAbi(isel.air.typeOfIndex(air.inst_index, ip))) |info| if (info.bits < 128)
                             try isel.vectorAbiAdapt(info, ret_ra, true);
                     } else {
                         var def_ret_part_it = def_ret_vi.value.parts(isel);
@@ -1988,6 +1988,9 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index, block_pred: ?Air.In
             }
             try call.finishReturn(isel);
             if (maybe_def_ret_vi != null) {
+                // This reads x0 and x1, so it has to run before other values are moved there.
+                if (isel.vectorAbi(isel.air.typeOfIndex(air.inst_index, ip))) |info| if (info.bits == 128)
+                    try isel.vectorAbiAdapt(info, .v0, true);
                 const cc = if (call_info.func_type) |func_type| func_type.cc else isel.target.cCallingConvention().?;
                 if (isel.foreignExtension(cc, isel.air.typeOfIndex(air.inst_index, ip))) |info|
                     try isel.normalizeIntReg(.r0, .r0, info);

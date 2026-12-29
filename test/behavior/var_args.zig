@@ -538,6 +538,8 @@ test "vectors and structs as variadic arguments" {
     try S.checkStruct(extern struct { a: u64, b: f64, c: u64 });
     try S.checkStruct(extern struct { a: f64, b: f64, c: f64, d: f64 });
     try S.checkStruct(extern struct { a: u128 });
+    const Large = extern struct { a: [1024]u8, b: u64 };
+    try S.check(@as([10]Large, @splat(.{ .a = @splat(5), .b = 6 })));
     try S.check(@as([10]i128, .{ -1, 2, -3, 4, 5, 6, 7, 8, 9, std.math.minInt(i128) }));
     if (!builtin.os.tag.isDarwin()) try S.check(@as([10]f128, .{ -1, 2, -3, 4, 5, 6, 7, 8, 9, 0.5 }));
 }

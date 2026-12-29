@@ -176963,10 +176963,11 @@ fn airArg(cg: *CodeGen, inst: Air.Inst.Index) !void {
     const result: MCValue = if (cg.mod.strip and cg.liveness.isUnused(inst)) .unreach else result: {
         const arg_ty = cg.typeOfIndex(inst);
         switch (src_mcv) {
-            .load_frame => |frame_addr| {
-                // Small vectors have less space and alignment in C.
-                if (cg.getFrameAddrAlignment(frame_addr).compare(.gte, arg_ty.abiAlignment(zcu)) or
-                    !arg_ty.isVector(zcu)) break :result src_mcv;
+            .load_frame => {
+                if (zcu.typeToFunc(cg.fn_type).?.cc != .x86_64_sysv) break :result src_mcv;
+                const stack_arg: StackArg = .initSystemV(cg, arg_ty);
+                if (stack_arg.size >= arg_ty.abiSize(zcu)) break :result src_mcv;
+                // C has less space for a small vector, and less alignment.
                 // The next arguments are still in their registers.
                 var reg_locks: [32]?RegisterLock = @splat(null);
                 var reg_locks_len: usize = 0;
@@ -176977,7 +176978,7 @@ fn airArg(cg: *CodeGen, inst: Air.Inst.Index) !void {
                     reg_locks_len += 1;
                 };
                 const dst_mcv = try cg.allocRegOrMem(inst, true);
-                try cg.genCopy(StackArg.initSystemV(cg, arg_ty).copy_ty, dst_mcv, src_mcv, .{});
+                try cg.genCopy(stack_arg.copy_ty, dst_mcv, src_mcv, .{});
                 break :result dst_mcv;
             },
             .register,
@@ -184086,21 +184087,22 @@ fn airVaArg(self: *CodeGen, inst: Air.Inst.Index) !void {
                 },
                 .memory, .win_i128 => {
                     const next_arg_ptr_reg = try self.copyToTmpRegister(.usize, next_arg_ptr);
-                    if (!unused) {
-                        const next_arg_ptr_lock = self.register_manager.lockRegAssumeUnused(next_arg_ptr_reg);
-                        defer self.register_manager.unlockReg(next_arg_ptr_lock);
-                        const arg_ptr_reg = try self.copyToTmpRegister(.usize, .{
-                            .indirect = .{ .reg = next_arg_ptr_reg },
-                        });
-                        const arg_ptr_lock = self.register_manager.lockRegAssumeUnused(arg_ptr_reg);
-                        defer self.register_manager.unlockReg(arg_ptr_lock);
-                        try self.genCopy(promote_ty, promote_mcv, .{ .indirect = .{ .reg = arg_ptr_reg } }, .{});
-                    }
+                    const next_arg_ptr_lock = self.register_manager.lockRegAssumeUnused(next_arg_ptr_reg);
+                    defer self.register_manager.unlockReg(next_arg_ptr_lock);
+                    const arg_ptr_reg = try self.copyToTmpRegister(.usize, .{
+                        .indirect = .{ .reg = next_arg_ptr_reg },
+                    });
+                    const arg_ptr_lock = self.register_manager.lockRegAssumeUnused(arg_ptr_reg);
+                    defer self.register_manager.unlockReg(arg_ptr_lock);
                     try self.asmRegisterMemory(.{ ._, .lea }, next_arg_ptr_reg, .{
                         .base = .{ .reg = next_arg_ptr_reg.to64() },
                         .mod = .{ .rm = .{ .disp = 8 } },
                     });
                     try self.genCopy(.usize, next_arg_ptr, .{ .register = next_arg_ptr_reg }, .{});
+                    // A large copy overwrites registers, so it has to be last.
+                    if (!unused) try self.genCopy(promote_ty, promote_mcv, .{
+                        .indirect = .{ .reg = arg_ptr_reg },
+                    }, .{});
                 },
                 else => return self.fail("TODO implement c_va_arg for {f} on Win64", .{promote_ty.fmt(zcu)}),
             }
@@ -184254,7 +184256,10 @@ const StackArg = struct {
         return .{
             .size = size,
             .alignment = .fromByteUnits(size),
-            .copy_ty = if (size == 8) .u64 else ty,
+            .copy_ty = if (ty.abiSize(zcu) > size) copy_ty: {
+                assert(size == 8);
+                break :copy_ty .u64;
+            } else ty,
         };
     }
 };
