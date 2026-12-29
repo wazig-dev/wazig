@@ -37,7 +37,8 @@ pub fn main(init: std.process.Init) !void {
         if (header.tag != .update) return;
         if (std.mem.find(u8, try readSources(io, arena), "crash") != null) std.process.abort();
         var inputs: std.ArrayList(u8) = .empty;
-        for (source_paths, 0..) |path, i| {
+        // The compiler also sends imports that do not exist.
+        for (source_paths ++ .{ "src/main.zig/missing.zig", "src/missing/missing.zig" }, 0..) |path, i| {
             if (i != 0) try inputs.append(arena, 0);
             try inputs.append(arena, @backingInt(std.zig.Server.Message.PathPrefix.build_root) + 1);
             try inputs.appendSlice(arena, path);

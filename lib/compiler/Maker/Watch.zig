@@ -209,7 +209,8 @@ const Os = switch (builtin.os.tag) {
                         if (!gop.found_existing) {
                             var mount_id: MountId = undefined;
                             const dir_handle = getDirHandle(gpa, path, &mount_id) catch |err| switch (err) {
-                                error.FileNotFound => {
+                                // For example, the compiler also sends imports that do not exist.
+                                error.FileNotFound, error.NotDir => {
                                     std.debug.assert(w.dir_table.swapRemove(path));
                                     continue;
                                 },
@@ -587,7 +588,14 @@ const Os = switch (builtin.os.tag) {
                     const dir = dir: {
                         const gop = try w.dir_table.getOrPut(gpa, path);
                         if (!gop.found_existing) {
-                            const dir: *Directory = try .init(gpa, path);
+                            const dir = Directory.init(gpa, path) catch |err| switch (err) {
+                                // For example, the compiler also sends imports that do not exist.
+                                error.FileNotFound, error.NotDir => {
+                                    assert(w.dir_table.swapRemove(path));
+                                    continue;
+                                },
+                                else => |e| return e,
+                            };
                             errdefer dir.deinit(gpa, w);
                             // `dir.id` may already be present in the table in
                             // the case that we have multiple Cache.Path instances
@@ -753,8 +761,13 @@ const Os = switch (builtin.os.tag) {
                             const dir_fd = if (skip_open_dir)
                                 path.root_dir.handle.handle
                             else
-                                posix.openat(path.root_dir.handle.handle, path.sub_path, dir_open_flags, 0) catch |err| {
-                                    fatal("failed to open directory {f}: {t}", .{ path, err });
+                                posix.openat(path.root_dir.handle.handle, path.sub_path, dir_open_flags, 0) catch |err| switch (err) {
+                                    // For example, the compiler also sends imports that do not exist.
+                                    error.FileNotFound, error.NotDir => {
+                                        assert(w.dir_table.swapRemove(path));
+                                        continue;
+                                    },
+                                    else => fatal("failed to open directory {f}: {t}", .{ path, err }),
                                 };
                             // Empirically the dir has to stay open or else no events are triggered.
                             errdefer if (!skip_open_dir) Io.Threaded.closeFd(dir_fd);

@@ -2541,8 +2541,13 @@ fn flushInner(mf: *MappedFile, stays_mapped: bool) (Io.File.WritePositionalError
     // Windows does not update the time of the file for changes in memory. Other systems do it for the
     // first change of a page, but not always for the next one. Without a new time, whoever uses the
     // file does not notice that it changed.
-    if (is_windows or (stays_mapped and mf.memory_map.section != null))
+    if (is_windows) {
         try mf.memory_map.file.setTimestampsNow(mf.io);
+    } else if (stays_mapped and mf.memory_map.section != null) {
+        // Not every file system can set the time, but writing a byte also updates it.
+        const first_byte = mf.memory_map.memory[0..1].*;
+        try mf.memory_map.file.writePositionalAll(mf.io, &first_byte, 0);
+    }
 }
 
 fn verify(mf: *MappedFile) void {
