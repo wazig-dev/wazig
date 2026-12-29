@@ -38,6 +38,9 @@ fn creatLinux(path: [*:0]const c_char, mode: linux.mode_t) callconv(.c) c_int {
     return openLinux(path, @bitCast(@as(u32, @bitCast(std.c.O{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }))), mode);
 }
 
+/// Files can be larger than 2 GiB on all targets.
+const O_LARGEFILE: u32 = if (@hasField(linux.O, "LARGEFILE")) @bitCast(linux.O{ .LARGEFILE = true }) else 0;
+
 const VaList = std.builtin.VaList;
 
 inline fn cVaArg(ap: *VaList, comptime T: type) T {
@@ -99,8 +102,7 @@ fn fcntlLinux(fd: c_int, cmd: c_int, ...) callconv(.c) c_int {
     const arg = cVaArg(&ap, c_ulong);
     @cVaEnd(&ap);
     var a: usize = arg;
-    // F_SETFL must include O_LARGEFILE (musl always uses 64-bit offsets)
-    if (cmd == std.c.F.SETFL) a |= 0o100000; // O_LARGEFILE
+    if (cmd == std.c.F.SETFL) a |= O_LARGEFILE;
     if (cmd == linux.F.GETOWN) {
         const F_GETOWN_EX: i32 = 16;
         const F_OWNER_PGRP: c_int = 2;
@@ -139,11 +141,11 @@ fn fcntlLinux(fd: c_int, cmd: c_int, ...) callconv(.c) c_int {
 }
 
 fn openLinux(path: [*:0]const c_char, flags: c_int, mode: linux.mode_t) callconv(.c) c_int {
-    return errno(linux.openat(linux.AT.FDCWD, @ptrCast(path), @bitCast(flags), mode));
+    return openatLinux(linux.AT.FDCWD, path, flags, mode);
 }
 
 fn openatLinux(fd: c_int, path: [*:0]const c_char, flags: c_int, mode: linux.mode_t) callconv(.c) c_int {
-    return errno(linux.openat(fd, @ptrCast(path), @bitCast(flags), mode));
+    return errno(linux.openat(fd, @ptrCast(path), @bitCast(@as(u32, @bitCast(flags)) | O_LARGEFILE), mode));
 }
 fn fallocateLinux(fd: c_int, mode: c_int, offset: off_t, len: off_t) callconv(.c) c_int {
     return errno(linux.fallocate(fd, @bitCast(mode), offset, len));

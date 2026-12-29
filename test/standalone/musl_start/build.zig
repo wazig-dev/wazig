@@ -1,4 +1,4 @@
-//! Programs with musl start, and their threads work.
+//! Programs with musl start, their threads work, and so do functions that differ between targets.
 
 const std = @import("std");
 
@@ -15,6 +15,14 @@ pub fn build(b: *std.Build) void {
         .{ .{ .cpu_arch = .arm, .os_tag = .linux, .abi = .musleabihf }, .compile },
     };
     for (targets) |target| addTest(b, test_step, target[0], target[1]);
+
+    for ([_]std.Target.Cpu.Arch{ .x86_64, .x86 }) |arch| addFunctionsTest(b, test_step, arch, .musl, &.{});
+    if (b.option(bool, "qemu-user-static", "Also run programs for aarch64 and mips with QEMU") orelse false) {
+        // Some kernels for aarch64 have pages of 64 KiB.
+        addFunctionsTest(b, test_step, .aarch64, .musl, &.{ "qemu-aarch64-static", "-p", "65536" });
+        addFunctionsTest(b, test_step, .mips, .musleabihf, &.{"qemu-mips-static"});
+    }
+
     if (all_targets) for ([_]struct { std.Target.Cpu.Arch, std.Target.Abi }{
         .{ .aarch64, .musl },     .{ .aarch64_be, .musl },  .{ .loongarch64, .musl },
         .{ .mips, .musleabihf },  .{ .mips64, .muslabi64 }, .{ .powerpc, .musleabihf },
@@ -24,6 +32,45 @@ pub fn build(b: *std.Build) void {
     }) |target| {
         addTest(b, test_step, .{ .cpu_arch = target[0], .os_tag = .linux, .abi = target[1] }, .run);
     };
+}
+
+fn addFunctionsTest(
+    b: *std.Build,
+    test_step: *std.Build.Step,
+    arch: std.Target.Cpu.Arch,
+    abi: std.Target.Abi,
+    emulator: []const []const u8,
+) void {
+    const target = b.resolveTargetQuery(.{ .cpu_arch = arch, .os_tag = .linux, .abi = abi });
+    const host = &b.graph.host.result;
+    if (host.os.tag != .linux or host.cpu.arch != .x86_64) return;
+
+    const c_program = b.addExecutable(.{
+        .name = b.fmt("functions-c-{t}", .{arch}),
+        .root_module = b.createModule(.{ .target = target, .optimize = .safe, .link_libc = true }),
+    });
+    c_program.root_module.addCSourceFile(.{ .file = b.path("functions.c") });
+
+    const zig_program = b.addExecutable(.{
+        .name = b.fmt("functions-zig-{t}", .{arch}),
+        // With the other backend, wazig's part of the libc is a library without safety checks.
+        .use_llvm = true,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("functions.zig"),
+            .target = target,
+            .optimize = .debug,
+            .link_libc = true,
+        }),
+    });
+    zig_program.root_module.addCSourceFile(.{ .file = b.path("functions.c"), .flags = &.{"-Dmain=c_main"} });
+
+    for ([_]*std.Build.Step.Compile{ c_program, zig_program }) |program| {
+        const run = std.Build.Step.Run.create(b, b.fmt("run {s}", .{program.name}));
+        run.addArgs(emulator);
+        run.addArtifactArg(program);
+        run.expectExitCode(0);
+        test_step.dependOn(&run.step);
+    }
 }
 
 fn addTest(b: *std.Build, test_step: *std.Build.Step, query: std.Target.Query, what: Test) void {

@@ -108,9 +108,6 @@ extern "c" fn tcgetattr(fd: c_int, termios_p: *anyopaque) c_int;
 extern "c" fn tcsetattr(fd: c_int, action: c_int, termios_p: *const anyopaque) c_int;
 extern "c" fn tcdrain(fd: c_int) c_int;
 extern "c" fn dprintf(fd: c_int, fmt: [*:0]const u8, ...) c_int;
-const O_RDWR = 2;
-const O_NOCTTY = 0o400;
-const O_CLOEXEC = 0o2000000;
 const TCSAFLUSH = 2;
 // termios struct is large and arch-specific; use an opaque buffer
 const TERMIOS_SIZE = 60; // sizeof(struct termios) on Linux
@@ -389,7 +386,7 @@ fn lutimesLinux(path: [*:0]const u8, tv: ?*const [2]timeval) callconv(.c) c_int 
 }
 
 fn getpagesize() callconv(.c) c_int {
-    return std.heap.page_size_min;
+    return @intCast(@import("conf.zig").pageSize());
 }
 
 fn getdtablesizeLinux() callconv(.c) c_int {
@@ -576,27 +573,22 @@ fn getusershell() callconv(.c) ?[*:0]u8 {
 }
 
 fn getpass(prompt: [*:0]const u8) callconv(.c) ?[*:0]u8 {
-    const fd = open("/dev/tty", O_RDWR | O_NOCTTY | O_CLOEXEC);
+    const flags: linux.O = .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true };
+    const fd = open("/dev/tty", @as(c_int, @bitCast(flags)));
     if (fd < 0) return null;
 
     var saved: [TERMIOS_SIZE]u8 = undefined;
-    var current: [TERMIOS_SIZE]u8 = undefined;
+    var current: [TERMIOS_SIZE]u8 align(@alignOf(linux.tcflag_t)) = undefined;
     _ = tcgetattr(fd, &current);
     saved = current;
 
-    // Modify c_lflag: clear ECHO (0o10) and ISIG (1), set ICANON (2)
-    // c_lflag is at offset 12 in struct termios on Linux (after c_iflag, c_oflag, c_cflag)
-    const lflag_offset = 12;
-    var lflag: u32 = @bitCast(current[lflag_offset..][0..4].*);
-    lflag &= ~@as(u32, 0o10 | 1); // clear ECHO | ISIG
-    lflag |= 2; // set ICANON
-    current[lflag_offset..][0..4].* = @bitCast(lflag);
-
-    // Modify c_iflag: clear INLCR (0o100) and IGNCR (0o200), set ICRNL (0o400)
-    var iflag: u32 = @bitCast(current[0..4].*);
-    iflag &= ~@as(u32, 0o100 | 0o200); // clear INLCR | IGNCR
-    iflag |= 0o400; // set ICRNL
-    current[0..4].* = @bitCast(iflag);
+    const termios: *linux.termios = @ptrCast(&current);
+    termios.lflag.ECHO = false;
+    termios.lflag.ISIG = false;
+    termios.lflag.ICANON = true;
+    termios.iflag.INLCR = false;
+    termios.iflag.IGNCR = false;
+    termios.iflag.ICRNL = true;
 
     _ = tcsetattr(fd, TCSAFLUSH, &current);
     _ = tcdrain(fd);

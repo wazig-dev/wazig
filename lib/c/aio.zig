@@ -38,10 +38,7 @@ const SIGEV_THREAD: c_int = 2;
 
 const SI_ASYNCIO: c_int = -4;
 
-const MINSIGSTKSZ: usize = switch (builtin.cpu.arch) {
-    .aarch64, .aarch64_be => 5120,
-    else => 2048,
-};
+const MINSIGSTKSZ = @import("signal.zig").MINSIGSTKSZ;
 const AT_MINSIGSTKSZ: c_ulong = 51;
 
 const PTHREAD_CREATE_DETACHED: c_int = 1;
@@ -886,7 +883,7 @@ fn lio_listio_impl(mode: c_int, cbs: [*]const ?*aiocb, cnt: c_int, sev: ?*sigeve
             }
         } else {
             _ = pthread_attr_init(&a);
-            _ = pthread_attr_setstacksize(&a, std.heap.page_size_min);
+            _ = pthread_attr_setstacksize(&a, std.heap.pageSize());
             _ = pthread_attr_setguardsize(&a, 0);
         }
         _ = pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);

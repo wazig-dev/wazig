@@ -256,7 +256,7 @@ comptime {
     }
     // Functions that depend on other C library internals
     if (builtin.link_libc) {
-        symbol(&cloneLinux, "clone");
+        if (builtin.target.isMuslLibC()) symbol(&cloneLinux, "clone");
         symbol(&membarrierLinux, "membarrier");
         symbol(&membarrier_initLinux, "__membarrier_init");
     }
@@ -891,13 +891,62 @@ fn riscv_flush_icacheLinux(start: *anyopaque, end: *anyopaque, flags: c_ulong) c
 
 // ─── clone (link_libc) ─────────────────────────────────────────────────────
 
-fn cloneLinux(func: *const fn (*anyopaque) callconv(.c) c_int, stack: ?*anyopaque, flags: c_int, func_arg: ?*anyopaque) callconv(.c) c_int {
-    _ = func;
-    _ = stack;
-    _ = flags;
-    _ = func_arg;
-    std.c._errno().* = @backingInt(linux.E.NOSYS);
-    return -1;
+const CloneFn = *const fn (?*anyopaque) callconv(.c) c_int;
+
+const CloneStartArgs = struct {
+    func: CloneFn,
+    arg: ?*anyopaque,
+    sigmask: linux.sigset_t,
+};
+
+extern "c" fn __clone(func: CloneFn, stack: *anyopaque, flags: c_int, arg: ?*anyopaque, ...) c_int;
+extern "c" fn __post_Fork(ret: linux.pid_t) void;
+extern "c" fn __block_all_sigs(set: ?*linux.sigset_t) void;
+extern "c" fn __restore_sigs(set: *const linux.sigset_t) void;
+extern "c" fn __lock(lock: *c_int) void;
+extern var __abort_lock: c_int;
+
+fn cloneStart(p: ?*anyopaque) callconv(.c) c_int {
+    const args: *const CloneStartArgs = @ptrCast(@alignCast(p));
+    __post_Fork(0);
+    __restore_sigs(&args.sigmask);
+    return args.func(args.arg);
+}
+
+fn cloneLinux(func: CloneFn, stack_or_null: ?*anyopaque, flags: c_int, func_arg: ?*anyopaque, ...) callconv(.c) c_int {
+    const CLONE = linux.CLONE;
+    const bits: u32 = @bitCast(flags);
+
+    // These flags would leave the state of the thread or its TLS invalid.
+    if (bits & (CLONE.THREAD | CLONE.SETTLS | CLONE.CHILD_CLEARTID) != 0) return errno(negativeErrno(.INVAL));
+    const stack = stack_or_null orelse return errno(negativeErrno(.INVAL));
+
+    var ptid: ?*linux.pid_t = null;
+    var tls: ?*anyopaque = null;
+    var ctid: ?*linux.pid_t = null;
+    {
+        var ap = @cVaStart();
+        defer @cVaEnd(&ap);
+        if (bits & (CLONE.PIDFD | CLONE.PARENT_SETTID | CLONE.CHILD_SETTID) != 0) ptid = cVaArg(&ap, ?*linux.pid_t);
+        if (bits & CLONE.CHILD_SETTID != 0) {
+            tls = cVaArg(&ap, ?*anyopaque);
+            ctid = cVaArg(&ap, ?*linux.pid_t);
+        }
+    }
+
+    // The child shares the memory, so it can't get a thread structure of its own: it can only do what
+    // it could do after `vfork`.
+    if (bits & CLONE.VM != 0)
+        return errno(@bitCast(@as(isize, __clone(func, stack, flags, func_arg, ptid, tls, ctid))));
+
+    // Like `_Fork`, give the child a consistent state.
+    var args: CloneStartArgs = .{ .func = func, .arg = func_arg, .sigmask = undefined };
+    __block_all_sigs(&args.sigmask);
+    __lock(&__abort_lock);
+    const ret = __clone(&cloneStart, stack, flags, &args, ptid, tls, ctid);
+    __post_Fork(ret);
+    __restore_sigs(&args.sigmask);
+    return errno(@bitCast(@as(isize, ret)));
 }
 
 // ─── membarrier (link_libc) ─────────────────────────────────────────────────

@@ -8,10 +8,16 @@ const sigset_t = [128 / @sizeOf(c_ulong)]c_ulong;
 const SigsetElement = @typeInfo(sigset_t).array.child;
 const bits_per_elem = @bitSizeOf(SigsetElement);
 const errno = c.errno;
-const MINSIGSTKSZ = switch (builtin.cpu.arch) {
+pub const MINSIGSTKSZ = switch (builtin.cpu.arch) {
     .aarch64, .aarch64_be => 6144,
     .loongarch64, .powerpc, .powerpcle, .powerpc64, .powerpc64le, .s390x => 4096,
     else => 2048,
+};
+pub const SIGSTKSZ = switch (builtin.cpu.arch) {
+    .aarch64, .aarch64_be => 12288,
+    .loongarch64 => 16384,
+    .powerpc, .powerpcle, .powerpc64, .powerpc64le, .s390x => 10240,
+    else => 8192,
 };
 const all_mask = blk: {
     var mask: sigset_t = undefined;
@@ -191,7 +197,8 @@ fn sigfillsetLinux(set: *sigset_t) callconv(.c) c_int {
 }
 
 fn sigisemptysetLinux(set: *const sigset_t) callconv(.c) c_int {
-    for (set) |elem| {
+    // The kernel does not write the rest of the set.
+    for (set[0 .. NSIG / bits_per_elem]) |elem| {
         if (elem != 0) return 0;
     }
     return 1;

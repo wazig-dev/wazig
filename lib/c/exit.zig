@@ -224,15 +224,9 @@ fn abortImpl() callconv(.c) noreturn {
     _ = linux.tkill(linux.gettid(), linux.SIG.ABRT);
 
     // Unblock SIGABRT.
-    const sigabrt_bit: usize = @as(usize, 1) << (@backingInt(linux.SIG.ABRT) - 1);
-    const SIG_UNBLOCK: usize = 1;
-    _ = linux.syscall4(
-        .rt_sigprocmask,
-        SIG_UNBLOCK,
-        @intFromPtr(&sigabrt_bit),
-        0,
-        linux.NSIG / 8,
-    );
+    var set = linux.sigemptyset();
+    linux.sigaddset(&set, .ABRT);
+    _ = linux.sigprocmask(linux.SIG.UNBLOCK, &set, null);
 
     // Should be unreachable. Crash hard.
     _ = raise(@backingInt(linux.SIG.KILL));

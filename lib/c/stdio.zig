@@ -1361,8 +1361,6 @@ fn stdio_write_impl(f: *FILE, buf: [*]const u8, len: usize) callconv(.c) usize {
 
 // --- Internal I/O (__stdout_write.c) ---
 
-const TIOCGWINSZ: u32 = 0x5413;
-
 /// __stdout_write.c: size_t __stdout_write(FILE *f, const unsigned char *buf, size_t len)
 fn stdout_write_impl(f: *FILE, buf: [*]const u8, len: usize) callconv(.c) usize {
     f.write_fn = &stdio_write_impl;
@@ -1371,7 +1369,7 @@ fn stdout_write_impl(f: *FILE, buf: [*]const u8, len: usize) callconv(.c) usize 
             if (isatty_fn(f.fd) == 0) f.lbf = -1;
         } else {
             var wsz: [4]u16 = undefined; // struct winsize placeholder
-            const r: isize = @bitCast(linux.ioctl(@bitCast(f.fd), TIOCGWINSZ, @intFromPtr(&wsz)));
+            const r: isize = @bitCast(linux.ioctl(@bitCast(f.fd), linux.T.IOCGWINSZ, @intFromPtr(&wsz)));
             if (r != 0) f.lbf = -1;
         }
     }

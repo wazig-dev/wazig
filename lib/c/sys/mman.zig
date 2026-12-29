@@ -113,7 +113,8 @@ fn shm_openLinux(name: [*:0]const u8, flag: c_int, mode: linux.mode_t) callconv(
     const path = shm_mapnameLinux(name, &buf) orelse return -1;
 
     // Open with O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK
-    const extra_flags: linux.O = .{ .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true };
+    var extra_flags: linux.O = .{ .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true };
+    if (@hasField(linux.O, "LARGEFILE")) extra_flags.LARGEFILE = true;
     const combined: linux.O = @bitCast(@as(u32, @bitCast(extra_flags)) | @as(u32, @bitCast(flag)));
     return errno(linux.openat(linux.AT.FDCWD, path, combined, mode));
 }

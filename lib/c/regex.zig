@@ -6,7 +6,8 @@ const symbol = @import("../c.zig").symbol;
 const wchar_t = c_int;
 const wint_t = c_uint;
 const wctype_t = c_ulong;
-const regoff_t = c_int;
+/// `_Addr` in musl's `bits/alltypes.h`: as wide as a pointer.
+const regoff_t = isize;
 const reg_errcode_t = c_int;
 
 // ============================================================
@@ -39,27 +40,7 @@ const glob_t = extern struct {
 // ============================================================
 // OS types (musl Linux layout)
 // ============================================================
-const Stat = switch (builtin.cpu.arch) {
-    .x86_64, .powerpc64, .powerpc64le, .s390x, .mips, .mipsel, .wasm32, .wasm64 => extern struct {
-        _pad0: [24]u8,
-        st_mode: u32,
-        _rest: [228]u8,
-    },
-    .mips64, .mips64el => if (builtin.target.abi == .muslabin32) extern struct {
-        _pad0: [24]u8,
-        st_mode: u32,
-        _rest: [228]u8,
-    } else extern struct {
-        _pad0: [32]u8,
-        st_mode: u32,
-        _rest: [220]u8,
-    },
-    else => extern struct {
-        _pad0: [16]u8,
-        st_mode: u32,
-        _rest: [236]u8,
-    },
-};
+const Stat = @import("stat.zig").MuStat;
 
 const DIR = opaque {};
 
@@ -125,6 +106,7 @@ extern fn getuid() u32;
 extern fn getpwnam_r(name: [*:0]const u8, pwd: *Passwd, buf: [*]u8, buflen: usize, result: *?*Passwd) c_int;
 extern fn getpwuid_r(uid: u32, pwd: *Passwd, buf: [*]u8, buflen: usize, result: *?*Passwd) c_int;
 extern fn __strchrnul(s: [*]const u8, c: c_int) [*]u8;
+extern fn __ctype_get_mb_cur_max() usize;
 
 // ============================================================
 // Constants
@@ -165,8 +147,8 @@ const GLOB_NOCHECK: c_int = 16;
 const GLOB_APPEND: c_int = 32;
 const GLOB_NOESCAPE: c_int = 64;
 const GLOB_PERIOD: c_int = 128;
-const GLOB_TILDE: c_int = 0x800;
-const GLOB_TILDE_CHECK: c_int = 0x1000;
+const GLOB_TILDE: c_int = 0x1000;
+const GLOB_TILDE_CHECK: c_int = 0x4000;
 const GLOB_NOSPACE: c_int = 1;
 const GLOB_ABORTED: c_int = 2;
 const GLOB_NOMATCH: c_int = 3;
@@ -941,6 +923,26 @@ fn marksub(ctx: *TreParseCtx, node_in: ?*TreAstNode, subid: c_int) reg_errcode_t
     return REG_OK;
 }
 
+/// `parse_literal` in musl's `parse_atom`.
+fn parseLiteral(ctx: *TreParseCtx, s: [*]const u8) reg_errcode_t {
+    var wc: wchar_t = 0;
+    const len = mbtowc(&wc, s, std.math.maxInt(usize));
+    if (len < 0) return REG_BADPAT;
+    const c: wint_t = @intCast(wc);
+    if (ctx.cflags & REG_ICASE != 0 and (iswupper(c) != 0 or iswlower(c) != 0)) {
+        const upper: c_int = @intCast(towupper(c));
+        const lower: c_int = @intCast(towlower(c));
+        const tmp1 = treAstNewLiteral(ctx.mem.?, upper, upper, ctx.position);
+        const tmp2 = treAstNewLiteral(ctx.mem.?, lower, lower, ctx.position);
+        ctx.n = if (tmp1 != null and tmp2 != null) treAstNewUnion(ctx.mem.?, tmp1, tmp2) else null;
+    } else {
+        ctx.n = treAstNewLiteral(ctx.mem.?, wc, wc, ctx.position);
+    }
+    ctx.position += 1;
+    ctx.s = s + @as(usize, @intCast(len));
+    return if (ctx.n == null) REG_ESPACE else REG_OK;
+}
+
 fn parseAtom(ctx: *TreParseCtx, s_in: [*]const u8) reg_errcode_t {
     const ere: c_int = ctx.cflags & REG_EXTENDED;
     var s: [*]const u8 = s_in;
@@ -1000,13 +1002,7 @@ fn parseAtom(ctx: *TreParseCtx, s_in: [*]const u8) reg_errcode_t {
                         s -= 1; // will be incremented below
                         s += 1;
                     },
-                    '{', '+', '?' => {
-                        if (ere == 0) return REG_BADRPT;
-                        // ERE: fall through to '|' case → EMPTY
-                        node = treAstNewLiteral(ctx.mem.?, EMPTY_LIT, -1, -1);
-                        s -= 1; // back to before the '\\', s will not advance
-                        break :got_node;
-                    },
+                    '{', '+', '?' => return if (ere == 0) REG_BADRPT else parseLiteral(ctx, s),
                     '|' => {
                         if (ere == 0) {
                             // BRE: treat \| as alternation marker (empty node, s stays)
@@ -1014,9 +1010,7 @@ fn parseAtom(ctx: *TreParseCtx, s_in: [*]const u8) reg_errcode_t {
                             s -= 1;
                             break :got_node;
                         }
-                        // ERE: EMPTY
-                        node = treAstNewLiteral(ctx.mem.?, EMPTY_LIT, -1, -1);
-                        s += 1;
+                        return parseLiteral(ctx, s);
                     },
                     else => {
                         if (ere == 0 and s[0] >= '1' and s[0] <= '9') {
@@ -1025,22 +1019,7 @@ fn parseAtom(ctx: *TreParseCtx, s_in: [*]const u8) reg_errcode_t {
                             ctx.position += 1;
                             ctx.max_backref = treMax(val, ctx.max_backref);
                         } else {
-                            // Treat as literal
-                            var wc: wchar_t = 0;
-                            const wlen = mbtowc(&wc, s, std.math.maxInt(usize));
-                            if (wlen < 0) return REG_BADPAT;
-                            if (ctx.cflags & REG_ICASE != 0 and
-                                (iswupper(@intCast(wc)) != 0 or iswlower(@intCast(wc)) != 0))
-                            {
-                                const tmp1 = treAstNewLiteral(ctx.mem.?, @intCast(towupper(@intCast(wc))), @intCast(towupper(@intCast(wc))), ctx.position);
-                                const tmp2 = treAstNewLiteral(ctx.mem.?, @intCast(towlower(@intCast(wc))), @intCast(towlower(@intCast(wc))), ctx.position);
-                                node = if (tmp1 != null and tmp2 != null) treAstNewUnion(ctx.mem.?, tmp1, tmp2) else null;
-                            } else {
-                                node = treAstNewLiteral(ctx.mem.?, wc, wc, ctx.position);
-                            }
-                            ctx.position += 1;
-                            s += @intCast(wlen);
-                            break :got_node;
+                            return parseLiteral(ctx, s);
                         }
                         s += 1;
                     },
@@ -1061,77 +1040,26 @@ fn parseAtom(ctx: *TreParseCtx, s_in: [*]const u8) reg_errcode_t {
                 s += 1;
             },
             '^' => {
-                if (ere == 0 and s != ctx.start) {
-                    // BRE: treat as literal
-                    var wc: wchar_t = 0;
-                    const wlen = mbtowc(&wc, s, std.math.maxInt(usize));
-                    if (wlen < 0) return REG_BADPAT;
-                    node = treAstNewLiteral(ctx.mem.?, wc, wc, ctx.position);
-                    ctx.position += 1;
-                    s += @intCast(wlen);
-                    break :got_node;
-                }
+                if (ere == 0 and s != ctx.start) return parseLiteral(ctx, s);
                 node = treAstNewLiteral(ctx.mem.?, ASSERTION_LIT, ASSERT_AT_BOL, -1);
                 s += 1;
             },
             '$' => {
-                if (ere == 0 and s[1] != 0 and (s[1] != '\\' or (s[2] != ')' and s[2] != '|'))) {
-                    var wc: wchar_t = 0;
-                    const wlen = mbtowc(&wc, s, std.math.maxInt(usize));
-                    if (wlen < 0) return REG_BADPAT;
-                    node = treAstNewLiteral(ctx.mem.?, wc, wc, ctx.position);
-                    ctx.position += 1;
-                    s += @intCast(wlen);
-                    break :got_node;
-                }
+                if (ere == 0 and s[1] != 0 and (s[1] != '\\' or (s[2] != ')' and s[2] != '|')))
+                    return parseLiteral(ctx, s);
                 node = treAstNewLiteral(ctx.mem.?, ASSERTION_LIT, ASSERT_AT_EOL, -1);
                 s += 1;
             },
-            '*', '{', '+', '?' => {
-                if (ere != 0) return REG_BADRPT;
-                // BRE: these are literal chars (same as '|' in BRE → literal)
-                var wc: wchar_t = 0;
-                const wlen = mbtowc(&wc, s, std.math.maxInt(usize));
-                if (wlen < 0) return REG_BADPAT;
-                node = treAstNewLiteral(ctx.mem.?, wc, wc, ctx.position);
-                ctx.position += 1;
-                s += @intCast(wlen);
-                break :got_node;
-            },
+            '*', '{', '+', '?' => return if (ere != 0) REG_BADRPT else parseLiteral(ctx, s),
             '|' => {
-                if (ere == 0) {
-                    // BRE: literal '|'
-                    var wc: wchar_t = 0;
-                    const wlen = mbtowc(&wc, s, std.math.maxInt(usize));
-                    if (wlen < 0) return REG_BADPAT;
-                    node = treAstNewLiteral(ctx.mem.?, wc, wc, ctx.position);
-                    ctx.position += 1;
-                    s += @intCast(wlen);
-                    break :got_node;
-                }
+                if (ere == 0) return parseLiteral(ctx, s);
                 // ERE '|': EMPTY
                 node = treAstNewLiteral(ctx.mem.?, EMPTY_LIT, -1, -1);
             },
             0 => {
                 node = treAstNewLiteral(ctx.mem.?, EMPTY_LIT, -1, -1);
             },
-            else => {
-                var wc: wchar_t = 0;
-                const wlen = mbtowc(&wc, s, std.math.maxInt(usize));
-                if (wlen < 0) return REG_BADPAT;
-                if (ctx.cflags & REG_ICASE != 0 and
-                    (iswupper(@intCast(wc)) != 0 or iswlower(@intCast(wc)) != 0))
-                {
-                    const tmp1 = treAstNewLiteral(ctx.mem.?, @intCast(towupper(@intCast(wc))), @intCast(towupper(@intCast(wc))), ctx.position);
-                    const tmp2 = treAstNewLiteral(ctx.mem.?, @intCast(towlower(@intCast(wc))), @intCast(towlower(@intCast(wc))), ctx.position);
-                    node = if (tmp1 != null and tmp2 != null) treAstNewUnion(ctx.mem.?, tmp1, tmp2) else null;
-                } else {
-                    node = treAstNewLiteral(ctx.mem.?, wc, wc, ctx.position);
-                }
-                ctx.position += 1;
-                s += @intCast(wlen);
-                break :got_node;
-            },
+            else => return parseLiteral(ctx, s),
         }
     } // got_node
 
@@ -1619,17 +1547,11 @@ fn treAddTags(mem_opt: ?TreMem, stack: *TreStack, tree: *TreAstNode, tnfa: *Tnfa
                     n.num_tags = iter.arg.?.num_tags + treStackPopInt(stack);
                     minimal_tag = -1;
                 } else {
-                    const min_flag: c_int = treStackPopInt(stack);
-                    const enter_tag: c_int = treStackPopInt(stack);
-                    if (min_flag != 0) minimal_tag = enter_tag;
-                }
-                if (!first_pass) {
-                    const iter: *TreIteration = @ptrCast(@alignCast(n.obj.?));
-                    if (iter.minimal != 0) {
-                        direction = TRE_TAG_MINIMIZE;
-                    } else {
-                        direction = TRE_TAG_MAXIMIZE;
-                    }
+                    // `n` can be a catenation now, because of `treAddTagLeft`.
+                    const minimal = treStackPopInt(stack) != 0;
+                    const enter_tag = treStackPopInt(stack);
+                    if (minimal) minimal_tag = enter_tag;
+                    direction = if (minimal) TRE_TAG_MINIMIZE else TRE_TAG_MAXIMIZE;
                 }
             },
 
@@ -2692,7 +2614,6 @@ fn treTnfaRunParallel(
     const reg_notbol = eflags & REG_NOTBOL;
     const reg_noteol = eflags & REG_NOTEOL;
     const reg_newline = tnfa.cflags & REG_NEWLINE;
-    var ret: reg_errcode_t = REG_NOMATCH;
 
     const num_tags: c_int = if (match_tags != null) tnfa.num_tags else 0;
 
@@ -2721,6 +2642,7 @@ fn treTnfaRunParallel(
         tbytes + pbytes;
 
     const buf_raw = std.c.calloc(total_bytes, 1) orelse return REG_ESPACE;
+    defer std.c.free(buf_raw);
     const buf: [*]u8 = @ptrCast(buf_raw);
 
     var tmp_tags: [*]regoff_t = @ptrCast(@alignCast(buf));
@@ -2754,11 +2676,7 @@ fn treTnfaRunParallel(
         pos += pos_add_next;
         const wlen = mbtowc(@ptrCast(&next_c), str_byte, MB_LEN_MAX);
         if (wlen <= 0) {
-            if (wlen < 0) {
-                match_end_ofs.* = -1;
-                std.c.free(buf_raw);
-                return REG_NOMATCH;
-            }
+            if (wlen < 0) return REG_NOMATCH;
             pos_add_next = 1;
         } else {
             pos_add_next = @intCast(wlen);
@@ -2822,10 +2740,7 @@ fn treTnfaRunParallel(
             pos += pos_add_next;
             const wlen = mbtowc(@ptrCast(&next_c), str_byte, MB_LEN_MAX);
             if (wlen <= 0) {
-                if (wlen < 0) {
-                    ret = REG_NOMATCH;
-                    break :main_loop;
-                }
+                if (wlen < 0) return REG_NOMATCH;
                 pos_add_next = 1;
             } else {
                 pos_add_next = @intCast(wlen);
@@ -2925,7 +2840,7 @@ fn treTnfaRunParallel(
                         }
                         reach_next_i += 1;
                     } else {
-                        if (treTTagOrder(num_tags, tnfa.tag_directions.?, tmp_tags, reach_pos[@intCast(trans_i2[0].state_id)].tags.?.*)) {
+                        if (treTTagOrder(num_tags, tnfa.tag_directions, tmp_tags, reach_pos[@intCast(trans_i2[0].state_id)].tags.?.*)) {
                             tmp_iptr = reach_pos[@intCast(trans_i2[0].state_id)].tags.?.*;
                             reach_pos[@intCast(trans_i2[0].state_id)].tags.?.* = tmp_tags;
                             if (trans_i2[0].state == tnfa.final) {
@@ -2944,15 +2859,14 @@ fn treTnfaRunParallel(
     }
 
     match_end_ofs.* = match_eo;
-    ret = if (match_eo >= 0) REG_OK else REG_NOMATCH;
-    std.c.free(buf_raw);
-    return ret;
+    return if (match_eo >= 0) REG_OK else REG_NOMATCH;
 }
 
-fn treTTagOrder(num_tags: c_int, tag_directions: [*]c_int, t1: [*]regoff_t, t2: [*]regoff_t) bool {
+/// With `REG_NOSUB`, there are no tags, and `tag_directions` is null.
+fn treTTagOrder(num_tags: c_int, tag_directions: ?[*]c_int, t1: [*]regoff_t, t2: [*]regoff_t) bool {
     var i: usize = 0;
     while (i < @as(usize, @intCast(num_tags))) : (i += 1) {
-        if (tag_directions[i] == TRE_TAG_MINIMIZE) {
+        if (tag_directions.?[i] == TRE_TAG_MINIMIZE) {
             if (t1[i] < t2[i]) return true;
             if (t1[i] > t2[i]) return false;
         } else {
@@ -3038,6 +2952,11 @@ const TreBt = struct {
     next: ?*TreBt,
 };
 
+/// `p + n`, where `n` can be negative.
+fn addOffset(p: [*]const u8, n: regoff_t) [*]const u8 {
+    return if (n < 0) p - @abs(n) else p + @abs(n);
+}
+
 fn treTnfaRunBacktrack(
     tnfa: *Tnfa,
     string: [*]const u8,
@@ -3064,39 +2983,26 @@ fn treTnfaRunBacktrack(
     var states_seen: ?[*]c_int = null;
 
     const mem = treMemNew() orelse return REG_ESPACE;
-    var bt_stack: *TreBt = @ptrCast(@alignCast(treMemAlloc(mem, @sizeOf(TreBt)) orelse {
-        treMemDestroy(mem);
-        return REG_ESPACE;
-    }));
+    defer treMemDestroy(mem);
+    var bt_stack: *TreBt = @ptrCast(@alignCast(treMemAlloc(mem, @sizeOf(TreBt)) orelse return REG_ESPACE));
     bt_stack.prev = null;
     bt_stack.next = null;
 
+    defer std.c.free(@ptrCast(tags));
     if (tnfa.num_tags > 0) {
-        tags = @ptrCast(@alignCast(std.c.malloc(@sizeOf(regoff_t) * @as(usize, @intCast(tnfa.num_tags))) orelse {
-            treMemDestroy(mem);
-            return REG_ESPACE;
-        }));
+        tags = @ptrCast(@alignCast(std.c.malloc(@sizeOf(regoff_t) * @as(usize, @intCast(tnfa.num_tags))) orelse return REG_ESPACE));
     }
 
     var pmatch: ?[*]regmatch_t = null;
+    defer std.c.free(@ptrCast(pmatch));
     if (tnfa.num_submatches > 0) {
-        pmatch = @ptrCast(@alignCast(std.c.malloc(@sizeOf(regmatch_t) * tnfa.num_submatches) orelse {
-            treMemDestroy(mem);
-            if (tags) |t| std.c.free(@ptrCast(t));
-            return REG_ESPACE;
-        }));
+        pmatch = @ptrCast(@alignCast(std.c.malloc(@sizeOf(regmatch_t) * tnfa.num_submatches) orelse return REG_ESPACE));
     }
 
+    defer std.c.free(@ptrCast(states_seen));
     if (tnfa.num_states > 0) {
-        states_seen = @ptrCast(@alignCast(std.c.malloc(@sizeOf(c_int) * @as(usize, @intCast(tnfa.num_states))) orelse {
-            treMemDestroy(mem);
-            if (tags) |t| std.c.free(@ptrCast(t));
-            if (pmatch) |p| std.c.free(@ptrCast(p));
-            return REG_ESPACE;
-        }));
+        states_seen = @ptrCast(@alignCast(std.c.malloc(@sizeOf(c_int) * @as(usize, @intCast(tnfa.num_states))) orelse return REG_ESPACE));
     }
-
-    var ret: c_int = REG_NOMATCH;
 
     restart: while (true) {
         for (0..@intCast(tnfa.num_tags)) |ti| {
@@ -3114,10 +3020,7 @@ fn treTnfaRunBacktrack(
             pos += pos_add_next;
             const wlen = mbtowc(@ptrCast(&next_c), str_byte, MB_LEN_MAX);
             if (wlen <= 0) {
-                if (wlen < 0) {
-                    ret = REG_NOMATCH;
-                    break :restart;
-                }
+                if (wlen < 0) return REG_NOMATCH;
                 pos_add_next = 1;
             } else {
                 pos_add_next = @intCast(wlen);
@@ -3146,22 +3049,10 @@ fn treTnfaRunBacktrack(
                 next_tags = trans_i[0].tags;
             } else {
                 if (bt_stack.next == null) {
-                    const s: *TreBt = @ptrCast(@alignCast(treMemAlloc(mem, @sizeOf(TreBt)) orelse {
-                        treMemDestroy(mem);
-                        if (tags) |t| std.c.free(@ptrCast(t));
-                        if (pmatch) |p| std.c.free(@ptrCast(p));
-                        if (states_seen) |ss| std.c.free(@ptrCast(ss));
-                        return REG_ESPACE;
-                    }));
+                    const s: *TreBt = @ptrCast(@alignCast(treMemAlloc(mem, @sizeOf(TreBt)) orelse return REG_ESPACE));
                     s.prev = bt_stack;
                     s.next = null;
-                    s.item.tags = @ptrCast(@alignCast(treMemAlloc(mem, @sizeOf(regoff_t) * @as(usize, @intCast(tnfa.num_tags))) orelse {
-                        treMemDestroy(mem);
-                        if (tags) |t| std.c.free(@ptrCast(t));
-                        if (pmatch) |p| std.c.free(@ptrCast(p));
-                        if (states_seen) |ss| std.c.free(@ptrCast(ss));
-                        return REG_ESPACE;
-                    }));
+                    s.item.tags = @ptrCast(@alignCast(treMemAlloc(mem, @sizeOf(regoff_t) * @as(usize, @intCast(tnfa.num_tags))) orelse return REG_ESPACE));
                     bt_stack.next = s;
                     bt_stack = s;
                 } else {
@@ -3215,7 +3106,7 @@ fn treTnfaRunBacktrack(
 
             if (state == tnfa.final) {
                 if (match_eo < pos or (match_eo == pos and match_tags != null and
-                    treTTagOrder(tnfa.num_tags, tnfa.tag_directions.?, tags.?, match_tags.?)))
+                    treTTagOrder(tnfa.num_tags, tnfa.tag_directions, tags.?, match_tags.?)))
                 {
                     match_eo = pos;
                     if (match_tags) |mt| {
@@ -3226,7 +3117,7 @@ fn treTnfaRunBacktrack(
             }
 
             if (!go_backtrack) {
-                if (state.?.assertions & ASSERT_BACKREF != 0) {
+                if (state.?.state != null and state.?.assertions & ASSERT_BACKREF != 0) {
                     // Back reference
                     const bt_ref = state.?.u.backref;
                     treFillPmatch(
@@ -3234,34 +3125,28 @@ fn treTnfaRunBacktrack(
                         pmatch.?,
                         tnfa.cflags & ~REG_NOSUB,
                         tnfa,
-                        tags.?,
+                        tags,
                         pos,
                     );
                     const so = pmatch.?[@intCast(bt_ref)].rm_so;
                     const eo = pmatch.?[@intCast(bt_ref)].rm_eo;
                     const bt_len = eo - so;
 
-                    if (bt_len >= 0 and strncmp(
-                        @ptrCast(string + @as(usize, @intCast(so))),
-                        @ptrCast(str_byte - 1),
-                        @intCast(bt_len),
-                    ) == 0) {
+                    // A group that did not take part is an empty string at -1.
+                    if (strncmp(addOffset(string, so), str_byte - 1, @bitCast(bt_len)) == 0) {
                         const empty_br_match = (bt_len == 0);
                         if (empty_br_match and states_seen.?[@intCast(state.?.state_id)] != 0) {
                             go_backtrack = true;
                         } else {
                             states_seen.?[@intCast(state.?.state_id)] = if (empty_br_match) 1 else 0;
-                            str_byte += @intCast(bt_len - 1);
+                            str_byte = addOffset(str_byte, bt_len - 1);
                             pos += bt_len - 1;
                             // GET_NEXT_WCHAR
                             prev_c = next_c;
                             pos += pos_add_next;
                             const wlen = mbtowc(@ptrCast(&next_c), str_byte, MB_LEN_MAX);
                             if (wlen <= 0) {
-                                if (wlen < 0) {
-                                    ret = REG_NOMATCH;
-                                    break :inner;
-                                }
+                                if (wlen < 0) return REG_NOMATCH;
                                 pos_add_next = 1;
                             } else {
                                 pos_add_next = @intCast(wlen);
@@ -3280,10 +3165,7 @@ fn treTnfaRunBacktrack(
                         pos += pos_add_next;
                         const wlen = mbtowc(@ptrCast(&next_c), str_byte, MB_LEN_MAX);
                         if (wlen <= 0) {
-                            if (wlen < 0) {
-                                ret = REG_NOMATCH;
-                                break :inner;
-                            }
+                            if (wlen < 0) return REG_NOMATCH;
                             pos_add_next = 1;
                         } else {
                             pos_add_next = @intCast(wlen);
@@ -3316,16 +3198,10 @@ fn treTnfaRunBacktrack(
                             next_tags2 = ti_arr[0].tags;
                         } else {
                             if (bt_stack.next == null) {
-                                const s: *TreBt = @ptrCast(@alignCast(treMemAlloc(mem, @sizeOf(TreBt)) orelse {
-                                    ret = REG_ESPACE;
-                                    break :inner;
-                                }));
+                                const s: *TreBt = @ptrCast(@alignCast(treMemAlloc(mem, @sizeOf(TreBt)) orelse return REG_ESPACE));
                                 s.prev = bt_stack;
                                 s.next = null;
-                                s.item.tags = @ptrCast(@alignCast(treMemAlloc(mem, @sizeOf(regoff_t) * @as(usize, @intCast(tnfa.num_tags))) orelse {
-                                    ret = REG_ESPACE;
-                                    break :inner;
-                                }));
+                                s.item.tags = @ptrCast(@alignCast(treMemAlloc(mem, @sizeOf(regoff_t) * @as(usize, @intCast(tnfa.num_tags))) orelse return REG_ESPACE));
                                 bt_stack.next = s;
                                 bt_stack = s;
                             } else {
@@ -3386,14 +3262,8 @@ fn treTnfaRunBacktrack(
         break :restart;
     }
 
-    ret = if (match_eo >= 0) REG_OK else REG_NOMATCH;
     match_end_ofs.* = match_eo;
-
-    treMemDestroy(mem);
-    if (tags) |t| std.c.free(@ptrCast(t));
-    if (pmatch) |p| std.c.free(@ptrCast(p));
-    if (states_seen) |ss| std.c.free(@ptrCast(ss));
-    return ret;
+    return if (match_eo >= 0) REG_OK else REG_NOMATCH;
 }
 
 // ============================================================
@@ -3610,8 +3480,10 @@ fn patNextEscaped(pat: [*]const u8, m: usize, step: *usize, esc: *c_int) c_int {
 }
 
 fn casefold(k: c_int) c_int {
-    const c: wint_t = towupper(@intCast(k));
-    return if (c == @as(wint_t, @intCast(k))) @intCast(towlower(@intCast(k))) else @intCast(c);
+    // This is negative for an invalid sequence.
+    const wc: wint_t = @bitCast(k);
+    const upper = towupper(wc);
+    return @bitCast(if (upper == wc) towlower(wc) else upper);
 }
 
 fn matchBracket(p_in: [*]const u8, k: c_int, kfold: c_int) c_int {
@@ -3658,8 +3530,8 @@ fn matchBracket(p_in: [*]const u8, k: c_int, kfold: c_int) c_int {
                     const l = cls_len;
                     @memcpy(buf[0..l], p0[0..l]);
                     buf[l] = 0;
-                    if (iswctype(@intCast(k), wctype(@ptrCast(&buf))) != 0 or
-                        iswctype(@intCast(kfold), wctype(@ptrCast(&buf))) != 0)
+                    if (iswctype(@bitCast(k), wctype(@ptrCast(&buf))) != 0 or
+                        iswctype(@bitCast(kfold), wctype(@ptrCast(&buf))) != 0)
                         return 1 - inv;
                 }
             }
@@ -3757,7 +3629,7 @@ fn fnmatchInternal(
     var s = endstr;
     var tc = tailcnt;
     while (@intFromPtr(s) > @intFromPtr(str) and tc > 0) : (tc -= 1) {
-        if ((s - 1)[0] < 128) {
+        if ((s - 1)[0] < 128 or __ctype_get_mb_cur_max() == 1) {
             s -= 1;
         } else {
             s -= 1;
@@ -3848,7 +3720,7 @@ fn fnmatchImpl(pat: [*:0]const u8, str: [*:0]const u8, flags: c_int) callconv(.c
                 pp += inc;
                 cv = patNext(pp, SIZE_MAX, &inc, flags);
             }
-            if (cv != @as(c_int, ss[0]) and (ss[0] != 0 or flags & FNM_LEADING_DIR == 0))
+            if (cv != @as(c_int, ss[0]) and (ss[0] == 0 or flags & FNM_LEADING_DIR == 0))
                 return FNM_NOMATCH;
             if (fnmatchInternal(p, @intFromPtr(pp) - @intFromPtr(p), s, @intFromPtr(ss) - @intFromPtr(s), flags) != 0)
                 return FNM_NOMATCH;
@@ -3968,7 +3840,7 @@ fn doGlob(
         if (flags & GLOB_MARK != 0 and (@"type" == 0 or @"type" == DT_LNK) and
             stat(@ptrCast(buf), &st) == 0)
         {
-            if (sIsDir(st.st_mode)) @"type" = DT_DIR else @"type" = DT_REG;
+            if (sIsDir(st.mode)) @"type" = DT_DIR else @"type" = DT_REG;
         }
         if (@"type" == 0) {
             if (lstat(@ptrCast(buf), &st) != 0) {

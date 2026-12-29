@@ -79,9 +79,9 @@ const POSIX_SPAWN_SETSIGDEF: c_short = 0x4;
 const POSIX_SPAWN_SETSIGMASK: c_short = 0x8;
 const SIGINT = 2;
 const SIGQUIT = 3;
-const SIGCHLD = 17;
-const SIG_BLOCK = 0;
-const SIG_SETMASK = 2;
+const SIGCHLD = @backingInt(linux.SIG.CHLD);
+const SIG_BLOCK = linux.SIG.BLOCK;
+const SIG_SETMASK = linux.SIG.SETMASK;
 const E = linux.E;
 const ptr_size = @sizeOf(usize);
 const arch = builtin.target.cpu.arch;
@@ -93,7 +93,9 @@ const tp_offset: usize = switch (arch) {
     .mips, .mipsel, .mips64, .mips64el, .powerpc, .powerpcle, .powerpc64, .powerpc64le, .m68k => 0x7000,
     else => 0,
 };
-const part1_size: usize = if (tls_above_tp) 4 * ptr_size else 6 * ptr_size;
+/// Its canary has a padding.
+const is_x32 = arch == .x86_64 and ptr_size == 4;
+const part1_size: usize = if (tls_above_tp) 4 * ptr_size else if (is_x32) 7 * ptr_size else 6 * ptr_size;
 const sizeof_pthread: usize = if (ptr_size == 8) 200 else 112;
 const map_base_off: usize = if (ptr_size == 8) 24 else 20;
 const off_prev = if (tls_above_tp) ptr_size else 2 * ptr_size;

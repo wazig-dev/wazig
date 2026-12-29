@@ -162,15 +162,23 @@ fn kstatMatchesStat() bool {
     const abi = builtin.target.abi;
     if (abi == .muslx32) return true;
     return switch (builtin.cpu.arch) {
-        .x86_64, .aarch64, .aarch64_be, .riscv64, .loongarch64, .powerpc64, .powerpc64le, .s390x => true,
+        // Not loongarch64: it only has `newfstatat` since Linux 6.11.
+        .x86_64, .aarch64, .aarch64_be, .riscv64, .powerpc64, .powerpc64le, .s390x => true,
         else => false,
     };
 }
 
 /// Musl-ABI struct stat, architecture-specific layout.
-const MuStat = muStatType();
+pub const MuStat = muStatType();
 
 fn muStatType() type {
+    if (builtin.target.isWasiLibC()) return extern struct {
+        dev: u64,
+        ino: u64,
+        nlink: u64,
+        mode: u32,
+        _rest: [116]u8,
+    };
     // 64-bit arches where kstat matches stat use direct syscall, no struct needed.
     // But mips64 (and n32 ABI) needs statx, so define structs for those.
     const arch = builtin.cpu.arch;

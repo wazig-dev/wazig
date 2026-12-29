@@ -55,8 +55,8 @@ const JT_ZERO: c_int = -256 | 10;
 const JT_DELAYTIMER_MAX: c_int = -256 | 11;
 const JT_MINSIGSTKSZ: c_int = -256 | 12;
 const JT_SIGSTKSZ: c_int = -256 | 13;
-const RLIM_NPROC: c_int = -32768 | 6; // RLIMIT_NPROC
-const RLIM_NOFILE: c_int = -32768 | 7; // RLIMIT_NOFILE
+const RLIM_NPROC: c_int = -32768 | @backingInt(linux.rlimit_resource.NPROC);
+const RLIM_NOFILE: c_int = -32768 | @backingInt(linux.rlimit_resource.NOFILE);
 const sz_long: c_int = @sizeOf(c_long);
 const ARG_MAX: c_long = 131072;
 const TZNAME_MAX: c_long = 6;
@@ -191,6 +191,11 @@ fn sysconfValue(name: c_int) c_int {
     };
 }
 
+/// `std.heap.pageSize` asks `sysconf`, so that can't use it.
+pub fn pageSize() usize {
+    return if (builtin.target.isWasiLibC()) std.heap.page_size_min else __getauxval(std.elf.AT.PAGESZ);
+}
+
 fn sysconf(name: c_int) callconv(.c) c_long {
     const v = sysconfValue(name);
     if (v == 0) {
@@ -215,7 +220,7 @@ fn sysconf(name: c_int) callconv(.c) c_long {
         1 => _POSIX_VERSION,
         2 => ARG_MAX,
         3 => 32768,
-        4 => @intCast(std.heap.page_size_min),
+        4 => @intCast(pageSize()),
         5 => 2147483647,
         6, 7 => blk: {
             if (builtin.target.isWasiLibC()) break :blk 1;
@@ -235,7 +240,7 @@ fn sysconf(name: c_int) callconv(.c) c_long {
             _ = linux.sysinfo(&si);
             const mem_unit: u64 = if (si.mem_unit == 0) 1 else si.mem_unit;
             const mem = if (code == 8) si.totalram else si.freeram +% si.bufferram;
-            const result = (mem *% mem_unit) / std.heap.page_size_min;
+            const result = (mem *% mem_unit) / pageSize();
             break :blk if (result > LONG_MAX) LONG_MAX else @intCast(result);
         },
         10 => 0,
@@ -245,8 +250,9 @@ fn sysconf(name: c_int) callconv(.c) c_long {
             const saved_errno = std.c._errno().*;
             var val: c_long = @bitCast(__getauxval(std.elf.AT.MINSIGSTKSZ));
             std.c._errno().* = saved_errno;
-            if (val < linux.MINSIGSTKSZ) val = linux.MINSIGSTKSZ;
-            if (code == 13) val += linux.SIGSTKSZ - linux.MINSIGSTKSZ;
+            const signal = @import("signal.zig");
+            if (val < signal.MINSIGSTKSZ) val = signal.MINSIGSTKSZ;
+            if (code == 13) val += signal.SIGSTKSZ - signal.MINSIGSTKSZ;
             break :blk val;
         },
         else => v,

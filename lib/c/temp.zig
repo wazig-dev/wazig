@@ -72,6 +72,7 @@ fn __mkostemps(template: [*:0]u8, len_arg: c_int, flags_arg: c_int) callconv(.c)
     oflags.ACCMODE = .RDWR;
     oflags.CREAT = true;
     oflags.EXCL = true;
+    if (@hasField(linux.O, "LARGEFILE")) oflags.LARGEFILE = true;
     var retries: u32 = 100;
     while (retries > 0) : (retries -= 1) {
         _ = __randname(template + s.len - len - 6);

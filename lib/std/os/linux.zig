@@ -2316,7 +2316,7 @@ pub const F = struct {
             const SETLK = 9;
             const SETLKW = 10;
         },
-        else => if (@sizeOf(usize) == 8) struct {
+        else => if (@bitSizeOf(syscall_arg_t) == 64) struct {
             const GETLK = 5;
             const SETLK = 6;
             const SETLKW = 7;

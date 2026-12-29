@@ -4,6 +4,7 @@ const linux = std.os.linux;
 
 const symbol = @import("../c.zig").symbol;
 const errno = @import("../c.zig").errno;
+const Stat = @import("stat.zig").MuStat;
 
 /// Internal DIR stream structure matching musl's __dirstream layout.
 const DIR = extern struct {
@@ -85,24 +86,18 @@ extern "c" fn free(ptr: ?*anyopaque) void;
 extern "c" fn malloc(size: usize) ?*anyopaque;
 extern "c" fn realloc(ptr: ?*anyopaque, size: usize) ?*anyopaque;
 extern "c" fn lseek(fd: c_int, offset: linux.off_t, whence: c_int) linux.off_t;
-extern "c" fn fstat(fd: c_int, buf: *anyopaque) c_int;
+extern "c" fn fstat(fd: c_int, buf: *Stat) c_int;
 extern "c" fn fcntl(fd: c_int, cmd: c_int, ...) c_int;
 extern "c" fn strcoll(a: [*:0]const u8, b: [*:0]const u8) c_int;
 extern "c" fn strverscmp(a: [*:0]const u8, b: [*:0]const u8) c_int;
 extern "c" fn memcpy(dest: *anyopaque, src: *const anyopaque, n: usize) *anyopaque;
 extern "c" fn qsort(base: *anyopaque, nmemb: usize, size: usize, compar: *const anyopaque) void;
 
-const O_RDONLY = 0;
-const O_DIRECTORY = 0o200000;
-const O_CLOEXEC = 0o2000000;
-const O_PATH = 0o10000000;
 const FD_CLOEXEC = 1;
-const S_IFDIR = 0o040000;
-const S_IFMT = 0o170000;
 const SEEK_SET = 0;
 
 fn opendir(name: [*:0]const u8) callconv(.c) ?*DIR {
-    const fd = open(name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    const fd = open(name, @as(c_int, @bitCast(linux.O{ .DIRECTORY = true, .CLOEXEC = true })));
     if (fd < 0) return null;
     const dir: ?*DIR = @ptrCast(@alignCast(calloc(1, @sizeOf(DIR))));
     if (dir) |d| {
@@ -120,17 +115,17 @@ fn closedir(dir: *DIR) callconv(.c) c_int {
 }
 
 fn fdopendir(fd: c_int) callconv(.c) ?*DIR {
-    // Verify fd points to a directory
-    var st_buf: [256]u8 = undefined; // opaque stat buffer
-    if (fstat(fd, &st_buf) < 0) return null;
-    // Check O_PATH flag
-    const flags = fcntl(fd, linux.F.GETFL);
-    if (flags & O_PATH != 0) {
+    var st: Stat = undefined;
+    if (fstat(fd, &st) < 0) return null;
+    const flags: linux.O = @bitCast(fcntl(fd, linux.F.GETFL));
+    if (flags.PATH) {
         std.c._errno().* = @backingInt(linux.E.BADF);
         return null;
     }
-    // We can't easily check S_ISDIR without knowing struct stat layout,
-    // but the getdents syscall will fail with ENOTDIR if it's not a dir.
+    if (!linux.S.ISDIR(st.mode)) {
+        std.c._errno().* = @backingInt(linux.E.NOTDIR);
+        return null;
+    }
     _ = fcntl(fd, linux.F.SETFD, @as(c_int, FD_CLOEXEC));
     const dir: ?*DIR = @ptrCast(@alignCast(calloc(1, @sizeOf(DIR))));
     if (dir) |d| {

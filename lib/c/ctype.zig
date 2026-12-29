@@ -1721,7 +1721,7 @@ fn __ctype_b_loc() callconv(.c) *const [*]const u16 {
 }
 
 fn __ctype_get_mb_cur_max() callconv(.c) usize {
-    return 1;
+    return if (@import("multibyte.zig").currentUtf8()) 4 else 1;
 }
 
 // glibc compat: __ctype_tolower_loc

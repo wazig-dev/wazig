@@ -94,7 +94,9 @@ const tls_above_tp = switch (arch) {
     .aarch64, .aarch64_be, .arm, .armeb, .thumb, .thumbeb, .riscv64, .riscv32, .mips, .mipsel, .mips64, .mips64el, .powerpc, .powerpcle, .powerpc64, .powerpc64le, .loongarch64, .m68k => true,
     else => false,
 };
-const part1_size: usize = if (tls_above_tp) 4 * ptr_size else 6 * ptr_size;
+/// Its canary has a padding.
+const is_x32 = arch == .x86_64 and ptr_size == 4;
+const part1_size: usize = if (tls_above_tp) 4 * ptr_size else if (is_x32) 7 * ptr_size else 6 * ptr_size;
 const map_base_off: usize = if (ptr_size == 8) 24 else 20;
 const off_locale = part1_size + map_base_off + 11 * ptr_size + 8;
 

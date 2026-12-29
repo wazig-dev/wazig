@@ -1,4 +1,5 @@
 const builtin = @import("builtin");
+const linux = @import("std").os.linux;
 const symbol = @import("../c.zig").symbol;
 
 comptime {
@@ -111,10 +112,7 @@ const sockaddr = extern struct {
     data: [14]u8,
 };
 
-const stat_t = extern struct {
-    // Opaque - only used via fstat pointer
-    _padding: [144]u8,
-};
+const stat_t = @import("stat.zig").MuStat;
 
 // ====================================================================
 // nscd constants (from nscd.h)
@@ -167,22 +165,17 @@ const EACCES = 13;
 const ENOTDIR = 20;
 const EINVAL = 22;
 const ERANGE = 34;
-const EAFNOSUPPORT = 97;
-const ECONNREFUSED = 111;
+const EAFNOSUPPORT = @backingInt(linux.E.AFNOSUPPORT);
+const ECONNREFUSED = @backingInt(linux.E.CONNREFUSED);
 
 // ====================================================================
 // File/socket constants
 // ====================================================================
 
-const O_RDONLY = 0;
-const O_NOFOLLOW = 0o400000;
-const O_NONBLOCK = 0o4000;
-const O_CLOEXEC = 0o2000000;
-
 const AF_UNIX: u16 = 1;
 const PF_UNIX = 1;
-const SOCK_STREAM = 1;
-const SOCK_CLOEXEC = 0o2000000;
+const SOCK_STREAM = linux.SOCK.STREAM;
+const SOCK_CLOEXEC = linux.SOCK.CLOEXEC;
 const MSG_NOSIGNAL = 0x4000;
 
 const PTHREAD_CANCEL_DISABLE = 1;
@@ -236,10 +229,6 @@ extern "c" fn __errno_location() *c_int;
 
 fn errno_val() *c_int {
     return __errno_location();
-}
-
-fn S_ISREG(mode: u32) bool {
-    return (mode & 0o170000) == 0o100000;
 }
 
 // ====================================================================
@@ -1377,18 +1366,12 @@ fn getspnam_r(name: [*:0]const u8, sp: *spwd, buf: [*]u8, size: usize, res: *?*s
         return EINVAL;
     }
 
-    const fd = open(@ptrCast(&path), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    const flags: linux.O = .{ .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true };
+    const fd = open(@ptrCast(&path), @as(c_int, @bitCast(flags)));
     if (fd >= 0) {
         var st: stat_t = undefined;
         errno_val().* = EINVAL;
-        if (fstat(fd, &st) != 0) {
-            _ = pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cs);
-            _ = close(fd);
-            _ = pthread_setcancelstate(cs, null);
-            return errno_val().*;
-        }
-        // S_ISREG check using the stat buffer
-        f = fdopen(fd, "rb");
+        if (fstat(fd, &st) == 0 and linux.S.ISREG(st.mode)) f = fdopen(fd, "rb");
         if (f == null) {
             _ = pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cs);
             _ = close(fd);

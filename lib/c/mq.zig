@@ -56,7 +56,7 @@ fn mq_setattrLinux(mqdes: c_int, new_attr: ?*const anyopaque, old_attr: ?*anyopa
 
 fn mq_openLinux(raw_name: [*:0]const u8, flags: c_int, mode_arg: c_uint, attr_arg: ?*anyopaque) callconv(.c) c_int {
     const name = @intFromPtr(raw_name) + @as(usize, if (raw_name[0] == '/') 1 else 0);
-    const has_create = (flags & 0o100) != 0; // O_CREAT
+    const has_create = @as(linux.O, @bitCast(flags)).CREAT;
     const mode: usize = if (has_create) mode_arg else 0;
     const attr: usize = if (has_create) @intFromPtr(attr_arg) else 0;
     return c.errno(linux.syscall4(.mq_open, name, iarg(flags), mode, attr));
@@ -269,6 +269,7 @@ extern "c" fn pthread_detach(thread: pthread_t) c_int;
 extern "c" fn pthread_self() pthread_t;
 extern "c" fn pthread_attr_init(attr: *pthread_attr_t) c_int;
 extern "c" fn pthread_create(thread: *pthread_t, attr: ?*const pthread_attr_t, start_routine: *const fn (?*anyopaque) callconv(.c) ?*anyopaque, arg: ?*anyopaque) c_int;
+extern "c" fn pthread_sigmask(how: c_int, set: ?*const std.c.sigset_t, oldset: ?*std.c.sigset_t) c_int;
 extern "c" fn pthread_setcancelstate(state: c_int, oldstate: ?*c_int) c_int;
 extern "c" fn pthread_join(thread: pthread_t, retval: ?*?*anyopaque) c_int;
 extern "c" fn sem_init(sem: *sem_t, pshared: c_int, value: c_uint) c_int;
@@ -313,18 +314,20 @@ fn mq_notifyLinux(mqd: c_int, sev: ?*const sigevent_t) callconv(.c) c_int {
     _ = sem_init(&args.sem, 0, 0);
 
     // Block all signals during thread creation
-    var allmask = linux.sigfillset();
-    var origmask: linux.sigset_t = undefined;
-    _ = linux.sigprocmask(0, &allmask, &origmask); // SIG_BLOCK = 0
+    // Unlike `linux.sigfillset`, this leaves out the internal signals of musl, which the new thread needs.
+    var allmask: std.c.sigset_t = undefined;
+    _ = std.c.sigfillset(&allmask);
+    var origmask: std.c.sigset_t = undefined;
+    _ = pthread_sigmask(linux.SIG.BLOCK, &allmask, &origmask);
 
     var td: pthread_t = undefined;
     if (pthread_create(&td, &attr, &notifyStartFn, @ptrCast(&args)) != 0) {
         _ = linux.close(s);
-        _ = linux.sigprocmask(2, &origmask, null); // SIG_SETMASK = 2
+        _ = pthread_sigmask(linux.SIG.SETMASK, &origmask, null);
         std.c._errno().* = @intCast(@backingInt(linux.E.AGAIN));
         return -1;
     }
-    _ = linux.sigprocmask(2, &origmask, null); // SIG_SETMASK = 2
+    _ = pthread_sigmask(linux.SIG.SETMASK, &origmask, null);
 
     var old_cs: c_int = undefined;
     _ = pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cs);

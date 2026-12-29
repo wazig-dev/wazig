@@ -89,9 +89,9 @@ const tp_offset: usize = switch (arch) {
 };
 const ptr_size = @sizeOf(usize);
 /// Part 1 of struct pthread: ABI fields whose presence depends on TLS model.
-/// Non-TLS_ABOVE_TP: self, dtv, prev, next, sysinfo, canary = 6 pointers.
+/// Non-TLS_ABOVE_TP: self, dtv, prev, next, sysinfo, canary = 6 pointers. x32 has a padding before the canary.
 /// TLS_ABOVE_TP: self, prev, next, sysinfo = 4 pointers.
-const part1_size: usize = if (tls_above_tp) 4 * ptr_size else 6 * ptr_size;
+const part1_size: usize = if (tls_above_tp) 4 * ptr_size else if (arch == .x86_64 and ptr_size == 4) 7 * ptr_size else 6 * ptr_size;
 /// Total sizeof(struct pthread): 200 on 64-bit, 112 on 32-bit.
 const sizeof_pthread: usize = if (ptr_size == 8) 200 else 112;
 /// Padding from Part 2 byte 19 to next pointer-aligned boundary.
@@ -1364,7 +1364,7 @@ fn pthread_setschedprio_fn(t: std.c.pthread_t, prio: c_int) callconv(.c) c_int {
 
 // pthread_sigmask.c
 fn pthread_sigmask_fn(how: c_int, set: ?*const anyopaque, old: ?*anyopaque) callconv(.c) c_int {
-    if (set != null and @as(c_uint, @bitCast(how)) > 2) return eint(.INVAL);
+    if (set != null and @as(c_uint, @bitCast(how)) -% linux.SIG.BLOCK > 2) return eint(.INVAL);
     const sig_set_size: usize = linux.NSIG / 8;
     const set_addr: usize = if (set) |s| @intFromPtr(s) else 0;
     const old_addr: usize = if (old) |o| @intFromPtr(o) else 0;

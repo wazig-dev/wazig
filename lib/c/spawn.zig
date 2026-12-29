@@ -138,8 +138,8 @@ const POSIX_SPAWN_SETSID: c_int = 0x80;
 
 const PTHREAD_CANCEL_DISABLE: c_int = 1;
 
-const SIG_BLOCK: c_int = 0;
-const SIG_SETMASK: c_int = 2;
+const SIG_BLOCK: c_int = linux.SIG.BLOCK;
+const SIG_SETMASK: c_int = linux.SIG.SETMASK;
 const F_GETFD: c_int = linux.F.GETFD;
 const F_SETFD: c_int = linux.F.SETFD;
 const FD_CLOEXEC: c_int = linux.FD_CLOEXEC;

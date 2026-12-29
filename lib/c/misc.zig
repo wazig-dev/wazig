@@ -14,9 +14,9 @@ const F_LOCK = 1;
 const F_TLOCK = 2;
 const F_TEST = 3;
 // fcntl commands
-const F_GETLK = 5;
-const F_SETLK = 6;
-const F_SETLKW = 7;
+const F_GETLK = linux.F.GETLK;
+const F_SETLK = linux.F.SETLK;
+const F_SETLKW = linux.F.SETLKW;
 // flock types
 const F_RDLCK: c_short = 0;
 const F_WRLCK: c_short = 1;
@@ -46,8 +46,8 @@ extern "c" fn pipe2(fds: *[2]c_int, flags: c_int) c_int;
 extern "c" fn tcsetattr(fd: c_int, action: c_int, termios_p: *const anyopaque) c_int;
 extern "c" fn snprintf(buf: [*]u8, size: usize, fmt: [*:0]const u8, ...) c_int;
 const O_RDWR: c_int = if (builtin.target.isWasiLibC()) 0x14000000 else 2;
-const O_NOCTTY = 0o400;
-const O_CLOEXEC = 0o2000000;
+const O_NOCTTY: c_int = @bitCast(linux.O{ .NOCTTY = true });
+const O_CLOEXEC: c_int = @bitCast(linux.O{ .CLOEXEC = true });
 const TCSANOW = 0;
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]u8;
 extern "c" fn dprintf(fd: c_int, fmt: [*:0]const u8, ...) c_int;
@@ -65,9 +65,8 @@ const MM_NOTOK = -1;
 const empty: [*:0]const u8 = "";
 extern "c" fn strdup(s: [*:0]const u8) ?[*:0]u8;
 extern "c" fn getcwd(buf: ?[*]u8, size: usize) ?[*:0]u8;
-// Use opaque stat buffers and compare dev+ino fields.
-const STAT_BUF_SIZE = 256;
-extern "c" fn stat(path: [*:0]const u8, buf: *[STAT_BUF_SIZE]u8) c_int;
+const Stat = @import("stat.zig").MuStat;
+extern "c" fn stat(path: [*:0]const u8, buf: *Stat) c_int;
 const FILE = anyopaque;
 extern "c" fn fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*FILE;
 extern "c" fn fclose(f: *FILE) c_int;
@@ -192,8 +191,8 @@ inline fn passVaList(ap: *VaList) CVaList {
 }
 extern "c" fn vsnprintf(buf: [*]u8, size: usize, fmt: [*:0]const u8, ap: CVaList) c_int;
 const AF_UNIX = 1;
-const SOCK_DGRAM = 2;
-const SOCK_CLOEXEC = 0o2000000;
+const SOCK_DGRAM = linux.SOCK.DGRAM;
+const SOCK_CLOEXEC = linux.SOCK.CLOEXEC;
 const LOG_USER = 1 << 3;
 const LOG_FACMASK = 0x3f8;
 const LOG_PID = 0x01;
@@ -254,7 +253,6 @@ extern "c" fn __restore_sigs(set: *const sigset_t) void;
 extern "c" fn pthread_setcancelstate(state: c_int, oldstate: ?*c_int) c_int;
 const PTHREAD_CANCEL_DISABLE: c_int = 1;
 const DIR = anyopaque;
-const stat_buf = [256]u8;
 const FTW_F: c_int = 1;
 const FTW_D: c_int = 2;
 const FTW_DNR: c_int = 3;
@@ -266,8 +264,8 @@ const FTW_PHYS: c_int = 1;
 const FTW_MOUNT: c_int = 2;
 const FTW_DEPTH: c_int = 8;
 const FTW = extern struct { base: c_int, level: c_int };
-const nftw_fn_t = *const fn ([*:0]const u8, *const stat_buf, c_int, *FTW) callconv(.c) c_int;
-extern "c" fn lstat(path: [*:0]const u8, buf: *stat_buf) c_int;
+const nftw_fn_t = *const fn ([*:0]const u8, *const Stat, c_int, *FTW) callconv(.c) c_int;
+extern "c" fn lstat(path: [*:0]const u8, buf: *Stat) c_int;
 extern "c" fn fdopendir(fd: c_int) ?*DIR;
 extern "c" fn readdir(d: *DIR) ?*anyopaque; // returns struct dirent*
 extern "c" fn closedir(d: *DIR) c_int;
@@ -277,20 +275,6 @@ const O_RDONLY: c_int = if (builtin.target.isWasiLibC()) 0x04000000 else 0;
 const S_IFMT: u32 = 0o170000;
 const S_IFDIR: u32 = 0o040000;
 const S_IFLNK: u32 = 0o120000;
-// Offsets for st_dev, st_ino, st_mode in struct stat (Linux 64-bit musl and WASI musl)
-const ST_DEV_OFF = 0;
-const ST_INO_OFF = 8;
-const ST_MODE_OFF = 24; // after dev(8) + ino(8) + nlink(8)
-
-fn get_dev(st: *const stat_buf) u64 {
-    return @as(*const u64, @ptrCast(@alignCast(&st.*[ST_DEV_OFF]))).*;
-}
-fn get_ino(st: *const stat_buf) u64 {
-    return @as(*const u64, @ptrCast(@alignCast(&st.*[ST_INO_OFF]))).*;
-}
-fn get_mode(st: *const stat_buf) u32 {
-    return @as(*const u32, @ptrCast(@alignCast(&st.*[ST_MODE_OFF]))).*;
-}
 
 // dirent d_name offset:
 // WASI: after d_ino(8) + d_type(1) = 9
@@ -888,16 +872,10 @@ fn fmtmsg(
 fn get_current_dir_name() callconv(.c) ?[*:0]u8 {
     const res = getenv("PWD") orelse return getcwd(null, 0);
     if (res[0] == 0) return getcwd(null, 0);
-    var a: [STAT_BUF_SIZE]u8 = undefined;
-    var b: [STAT_BUF_SIZE]u8 = undefined;
+    var a: Stat = undefined;
+    var b: Stat = undefined;
     if (stat(res, &a) != 0 or stat(".", &b) != 0) return getcwd(null, 0);
-    // Compare st_dev (first field) and st_ino (second field on most archs).
-    // Both are typically 8 bytes each, starting at offset 0.
-    if (@as(*const u64, @ptrCast(@alignCast(&a[0]))).* == @as(*const u64, @ptrCast(@alignCast(&b[0]))).* and
-        @as(*const u64, @ptrCast(@alignCast(&a[8]))).* == @as(*const u64, @ptrCast(@alignCast(&b[8]))).*)
-    {
-        return strdup(res);
-    }
+    if (a.dev == b.dev and a.ino == b.ino) return strdup(res);
     return getcwd(null, 0);
 }
 
@@ -1272,7 +1250,10 @@ fn openlog_internal() void {
 }
 
 fn is_lost_conn(e: c_int) bool {
-    return e == 111 or e == 104 or e == 107 or e == 32; // ECONNREFUSED, ECONNRESET, ENOTCONN, EPIPE
+    return switch (@as(linux.E, @fromBackingInt(@intCast(e)))) {
+        .CONNREFUSED, .CONNRESET, .NOTCONN, .PIPE => true,
+        else => false,
+    };
 }
 
 fn _vsyslog(priority: c_int, message: [*:0]const u8, ap: CVaList) void {
@@ -1730,7 +1711,7 @@ fn d_name(de: *anyopaque) [*:0]const u8 {
 fn do_nftw(path: [*:0]u8, func: nftw_fn_t, fd_limit: c_int, flags: c_int, h: ?*const History) c_int {
     const l = strlen(path);
     const j: usize = if (l > 0 and path[l - 1] == '/') l - 1 else l;
-    var st: stat_buf = std.mem.zeroes(stat_buf);
+    var st: Stat = std.mem.zeroes(Stat);
     var ftw_type: c_int = undefined;
     var dfd: c_int = -1;
     var err: c_int = 0;
@@ -1745,7 +1726,7 @@ fn do_nftw(path: [*:0]u8, func: nftw_fn_t, fd_limit: c_int, flags: c_int, h: ?*c
         else
             ftw_type = FTW_NS;
     } else {
-        const mode = get_mode(&st) & S_IFMT;
+        const mode = st.mode & S_IFMT;
         if (mode == S_IFDIR)
             ftw_type = if (flags & FTW_DEPTH != 0) FTW_DP else FTW_D
         else if (mode == S_IFLNK)
@@ -1754,13 +1735,13 @@ fn do_nftw(path: [*:0]u8, func: nftw_fn_t, fd_limit: c_int, flags: c_int, h: ?*c
             ftw_type = FTW_F;
     }
 
-    if (flags & FTW_MOUNT != 0 and h != null and ftw_type != FTW_NS and get_dev(&st) != h.?.dev)
+    if (flags & FTW_MOUNT != 0 and h != null and ftw_type != FTW_NS and st.dev != h.?.dev)
         return 0;
 
     const new_h = History{
         .chain = h,
-        .dev = get_dev(&st),
-        .ino = get_ino(&st),
+        .dev = st.dev,
+        .ino = st.ino,
         .level = if (h) |hh| hh.level + 1 else 0,
         .base = j + 1,
     };
@@ -1790,7 +1771,7 @@ fn do_nftw(path: [*:0]u8, func: nftw_fn_t, fd_limit: c_int, flags: c_int, h: ?*c
     // Check for cycles
     var hh = h;
     while (hh) |cur| : (hh = cur.chain) {
-        if (cur.dev == get_dev(&st) and cur.ino == get_ino(&st)) return 0;
+        if (cur.dev == st.dev and cur.ino == st.ino) return 0;
     }
 
     if ((ftw_type == FTW_D or ftw_type == FTW_DP) and fd_limit > 0) {

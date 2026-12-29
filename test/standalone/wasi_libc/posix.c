@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <regex.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -104,6 +105,17 @@ static void test_inet(void) {
     CHECK(inet_netof(in(0xc0020304)) == 0xc00203 && inet_lnaof(in(0xc0020304)) == 0x04);
 }
 
+static void test_regex(void) {
+    regex_t regex;
+    regmatch_t groups[3];
+    CHECK(regcomp(&regex, "(a+)([ab]+)\\+", REG_EXTENDED) == 0);
+    CHECK(regexec(&regex, "xaaab+", 3, groups, 0) == 0);
+    CHECK(groups[0].rm_so == 1 && groups[0].rm_eo == 6);
+    CHECK(groups[1].rm_so == 1 && groups[1].rm_eo == 4);
+    CHECK(groups[2].rm_so == 4 && groups[2].rm_eo == 5);
+    regfree(&regex);
+}
+
 static void test_file_lock(void) {
     flockfile(stdout);
     CHECK(ftrylockfile(stdout) == 0);
@@ -152,6 +164,7 @@ int main(void) {
     test_standard_streams();
     test_hostname();
     test_inet();
+    test_regex();
     test_file_lock();
     test_sleep();
     return 0;

@@ -384,26 +384,27 @@ fn faccessatLinux(fd: c_int, path: [*:0]const c_char, mode: c_int, flags: c_int)
     return errno(linux.faccessat(fd, @ptrCast(path), @bitCast(mode), @bitCast(flags)));
 }
 
-fn getcwdLinux(buf: ?[*]u8, size: usize) callconv(.c) ?[*]u8 {
-    if (buf) |b| {
-        if (size == 0) {
-            std.c._errno().* = @backingInt(linux.E.INVAL);
-            return null;
-        }
-        const rc: isize = @bitCast(linux.getcwd(b, size));
-        if (rc < 0) {
-            std.c._errno().* = @intCast(-rc);
-            return null;
-        }
-        if (rc == 0 or b[0] != '/') {
-            std.c._errno().* = @backingInt(linux.E.NOENT);
-            return null;
-        }
-        return b;
-    } else {
+extern "c" fn strdup(s: [*]const u8) ?[*]u8;
+
+fn getcwdLinux(buf_or_null: ?[*]u8, size: usize) callconv(.c) ?[*]u8 {
+    const buf = buf_or_null orelse {
+        var tmp: [linux.PATH_MAX]u8 = undefined;
+        return strdup(getcwdLinux(&tmp, tmp.len) orelse return null);
+    };
+    if (size == 0) {
         std.c._errno().* = @backingInt(linux.E.INVAL);
         return null;
     }
+    const rc: isize = @bitCast(linux.getcwd(buf, size));
+    if (rc < 0) {
+        std.c._errno().* = @intCast(-rc);
+        return null;
+    }
+    if (rc == 0 or buf[0] != '/') {
+        std.c._errno().* = @backingInt(linux.E.NOENT);
+        return null;
+    }
+    return buf;
 }
 
 fn gethostnameLinux(name: [*]u8, len: usize) callconv(.c) c_int {

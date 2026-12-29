@@ -5,7 +5,18 @@ const symbol = @import("../c.zig").symbol;
 const errno = @import("../c.zig").errno;
 const syscallArg = @import("../c.zig").syscallArg;
 
-const IPC_64: linux.syscall_arg_t = 0x100;
+/// musl's `IPC_STAT` has this bit on 32-bit targets, for structs with 64-bit times.
+const IPC_TIME64: c_int = if (@sizeOf(c_long) == 4 and builtin.cpu.arch != .x86_64) 0x100 else 0;
+
+/// The command for the kernel, which must not get `IPC_TIME64`. But for some targets, it wants the
+/// same bit as `IPC_64`, else it uses its old structs. The others reject it.
+fn kernelCommand(cmd: c_int) linux.syscall_arg_t {
+    const IPC_64: c_int = switch (builtin.cpu.arch) {
+        .arm, .armeb, .thumb, .thumbeb, .mips64, .mips64el => 0x100,
+        else => 0,
+    };
+    return syscallArg((cmd & ~IPC_TIME64) | IPC_64);
+}
 
 comptime {
     if (builtin.target.isMuslLibC()) {
@@ -44,7 +55,7 @@ fn msgctlLinux(q: c_int, cmd: c_int, buf: ?*anyopaque) callconv(.c) c_int {
     return errno(linux.syscall3(
         .msgctl,
         syscallArg(q),
-        syscallArg(cmd) | IPC_64,
+        kernelCommand(cmd),
         if (buf) |b| @intFromPtr(b) else 0,
     ));
 }
@@ -83,6 +94,18 @@ fn msgsndLinux(q: c_int, m: *const anyopaque, len: usize, flag: c_int) callconv(
         syscallArg(flag),
     ));
 }
+
+const IPC = struct {
+    const SET = 1;
+    const STAT = 2;
+    const INFO = 3;
+};
+const GETALL = 13;
+const SETVAL = 16;
+const SETALL = 17;
+const SEM_STAT = 18;
+const SEM_INFO = 19;
+const SEM_STAT_ANY = 20;
 
 const VaList = std.builtin.VaList;
 
@@ -141,14 +164,20 @@ inline fn cVaArg(ap: *VaList, comptime T: type) T {
 }
 
 fn semctlLinux(id: c_int, num: c_int, cmd: c_int, ...) callconv(.c) c_int {
-    var ap = @cVaStart();
-    defer @cVaEnd(&ap);
-    const arg = cVaArg(&ap, usize);
+    const arg: usize = switch (cmd & ~IPC_TIME64) {
+        IPC.SET, IPC.STAT, IPC.INFO, GETALL, SETVAL, SETALL, SEM_STAT, SEM_INFO, SEM_STAT_ANY => arg: {
+            var ap = @cVaStart();
+            defer @cVaEnd(&ap);
+            // This is a union, and 32-bit PowerPC passes a pointer to that.
+            break :arg if (builtin.cpu.arch.isPowerPC32()) cVaArg(&ap, *const usize).* else cVaArg(&ap, usize);
+        },
+        else => 0,
+    };
     return errno(linux.syscall4(
         .semctl,
         syscallArg(id),
         syscallArg(num),
-        syscallArg(cmd) | IPC_64,
+        kernelCommand(cmd),
         arg,
     ));
 }
@@ -211,7 +240,7 @@ fn shmctlLinux(id: c_int, cmd: c_int, buf: ?*anyopaque) callconv(.c) c_int {
     return errno(linux.syscall3(
         .shmctl,
         syscallArg(id),
-        syscallArg(cmd) | IPC_64,
+        kernelCommand(cmd),
         if (buf) |b| @intFromPtr(b) else 0,
     ));
 }
