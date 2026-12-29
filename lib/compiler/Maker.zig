@@ -893,8 +893,8 @@ pub fn main(init: process.Init.Minimal) !void {
                             .bsp_build_steps => {
                                 if (is_fs_watching) @panic("(zig build system) TODO file watching cannot be canceled without blocking");
 
-                                // Cancel existing file watching
-                                select.cancelDiscard();
+                                // No other task of `select` is running, so there is nothing to cancel.
+                                // It would close the queue, which must stay open for the next `await`.
                                 in_debounce = false;
 
                                 const body = try s.in.takeStruct(Client.Message.BuildSteps, .little);

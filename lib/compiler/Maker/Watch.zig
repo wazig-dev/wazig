@@ -229,7 +229,8 @@ const Os = switch (builtin.os.tag) {
                                         .REPORT_TARGET_FID = true,
                                     }, 0) catch |err| switch (err) {
                                         error.UnsupportedFlags => fatal("fanotify_init failed due to old kernel; requires 5.17+", .{}),
-                                        else => |e| return e,
+                                        // For example, containers often do not have the permission.
+                                        else => |e| fatal("unable to watch files: fanotify_init failed: {t}", .{e}),
                                     };
                                     fd_gop.value_ptr.* = .{
                                         .fd = fan_fd,
