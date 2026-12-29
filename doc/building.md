@@ -60,7 +60,7 @@ for TARGET in x86_64-linux aarch64-linux aarch64-macos; do
     -Doptimize=ReleaseSafe \
     -Dstrip \
     -Dno-langref \
-    -Dversion-string=1.0.0-beta.2
+    -Dversion-string=1.0.0-beta.3
 
   python3 scripts/package_native_bundle.py \
     --flavor wazigb \
@@ -101,7 +101,7 @@ for TARGET in x86_64-linux aarch64-linux; do
     -Doptimize=ReleaseSafe \
     -Dstrip \
     -Dno-langref \
-    -Dversion-string=1.0.0-beta.2
+    -Dversion-string=1.0.0-beta.3
 
   python3 scripts/package_native_bundle.py \
     --flavor wazig \

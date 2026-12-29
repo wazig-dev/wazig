@@ -46,13 +46,13 @@ In `v1.0.0-beta.1`, `wazig version` and `version` in `wazig env` give the wazig 
 ## `wazig`
 
 ```sh
-ghr install wazig-dev/wazig@v1.0.0-beta.2
+ghr install wazig-dev/wazig@v1.0.0-beta.3
 wazig env
 ```
 
 `wazig` is a native executable with LLVM, Clang, and LLD built in. It takes the same commands and options as `zig`.
 
-On macOS, do not pass `-fno-llvm` for native programs: macOS refuses to load the result.
+On Macs with Intel processors, do not pass `-fno-llvm` for native programs: macOS refuses to load the result.
 
 C++ exceptions work on WASI when the target enables the `exception_handling` CPU feature. Pass `-mcpu=generic+exception_handling` to any command, or `-fwasm-exceptions` to `wazig cc` or `wazig c++`; each of them turns on the other for C++ files. `-fno-exceptions` and `-fignore-exceptions` still win. libc++, libc++abi, and libunwind are then built with exceptions, using the standard (exnref) encoding that Wasmtime runs. Pass the same option when linking objects, and link libc++: code with a `catch` needs these libraries.
 
@@ -83,7 +83,7 @@ It includes target-prefixed compiler names such as `wasm32-wasip2-clang` and `wa
 
 Programs for Preview 2 and 3 can use sockets and DNS, if the runtime allows it. For Wasmtime, pass `-S inherit-network=y,allow-ip-name-lookup=y`.
 
-.NET console apps for WASI 0.2 work with this layout. Apps that use `System.Net.Sockets` do not link yet: they need `descriptor_table_get_ref`, an internal function of wasi-libc that wazig does not have.
+.NET console apps and `HttpClient` work for WASI 0.2 with this layout. `System.Net.Sockets` does not: on WASI 0.2, .NET waits for sockets with internal functions of wasi-libc that wazig does not have. Use WASI 0.3 for sockets, with the experimental support in [cataggar/dotnet-runtime#2](https://github.com/cataggar/dotnet-runtime/pull/2). To publish a ReadyToRun app for WASI 0.2, link with `-Wl,--strip-debug` ([#334](https://github.com/wazig-dev/wazig/issues/334)).
 
 ### Choosing the linker
 
@@ -98,16 +98,16 @@ Both linkers support LTO for WebAssembly, with `-flto` and `-flto=thin`. wazig's
 `wazigb` uses only Zig's self-hosted backends. On Linux it is a static executable. It used to be called `wazigc`.
 
 ```sh
-ghr install wazig-dev/wazig/wazigb@v1.0.0-beta.2
+ghr install wazig-dev/wazig/wazigb@v1.0.0-beta.3
 wazigb env
 ```
 
-It cannot compile C or C++ source or build projects that ask for LLVM, for example with `.use_llvm = true`. It cannot link musl libc, and the programs it builds for x86_64 macOS and for Windows do not work. It is built without LLVM, so it compiles more slowly than `wazig`: the first `wazigb build` of a new project takes about 25 seconds on a 16-core machine.
+It cannot compile C or C++ source or build projects that ask for LLVM, for example with `.use_llvm = true`. It cannot link musl libc. It can build programs for x86_64 Windows, but not for Windows on other CPUs, and the programs it builds for x86_64 macOS do not work. It is built without LLVM, so it compiles more slowly than `wazig`: the first `wazigb build` of a new project takes about 25 seconds on a 16-core machine.
 
 ## `wazigi`
 
 ```sh
-ghr install wazig-dev/wazig/wazigi@v1.0.0-beta.2
+ghr install wazig-dev/wazig/wazigi@v1.0.0-beta.3
 wazigi env
 ```
 
@@ -156,7 +156,7 @@ Releases are tested with Wasmtime 52.0.0. These flags turn on Wasmtime features 
 | `wasm32-wasip3` | Experimental | `-S p3=y -W component-model-async=y,component-model-more-async-builtins=y` |
 | `wasm64-wasip3` | Experimental | The same, plus `-W component-model-memory64=y` |
 
-Threads on Preview 3 need an option for compiling and linking: `-pthread` for `wazig cc` and `wazig c++`, `-fno-single-threaded` for `wazig build-exe`, or `.single_threaded = false` in `build.zig`. Without it, threads would share `_Thread_local` variables, so linking a program that has both fails. Programs that can create threads also need `-W component-model-threading=y` when running. Threads that Zig code creates with `std.Thread` need `-fno-llvm` too, because LLVM does not support thread-local variables of Zig code there. Sockets also need `-S inherit-network=y`, and DNS lookups need `-S allow-ip-name-lookup=y`. Preview 2 socket programs also need `-S network-error-code=y`.
+Threads on Preview 3 need an option for compiling and linking: `-pthread` for `wazig cc` and `wazig c++`, `-fno-single-threaded` for `wazig build-exe`, or `.single_threaded = false` in `build.zig`. Without it, threads would share `_Thread_local` variables, so linking a program that has both fails. Programs that can create threads also need `-W component-model-threading=y` when running. Threads that Zig code creates with `std.Thread` need `-fno-llvm` too, because LLVM does not support thread-local variables of Zig code there. Sockets also need `-S inherit-network=y`, and DNS lookups need `-S allow-ip-name-lookup=y`.
 
 WASI's libc has `dup`, `dup2`, `dup3`, `pipe`, and `pipe2`, but does not support them: they fail with `ENOTSUP`.
 

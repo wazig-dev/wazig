@@ -2,83 +2,320 @@
 
 This document catalogs the compiler, linker, standard library, and C library (`lib/c`) changes on the `wazig` branch, originally branched from the Zig 0.17.0 release ([`7647adab80`](https://github.com/cataggar/zig/commit/7647adab80dd088f4de3610fd245915a912eb6ad)) and updated to the Zig 0.17.1 release ([`be248cc1fd`](https://codeberg.org/ziglang/zig/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe)). Changes are grouped into self-contained functional areas with their commits, pull requests, and affected files.
 
-## Unreleased
+## v1.0.0-beta.3
 
-- **Release files:** every archive is a `.tzst` file, including for Windows, and the names no longer have the version, such as `wazig-x86_64-windows.tzst` and `wazigi.tzst`. Releases no longer include `SHA256SUMS` or `SOURCE.txt`: `ghr` checks the SHA-256 that GitHub keeps for each file and its attestation.
-- **C++ without exceptions on WASI:** direct wazig commands compile C++ with exceptions disabled when libc++ has no exception handling, so standard library programs link at every optimization level. Code containing `throw` or `try` now needs `-fexceptions` for the earlier compile-only behavior or `-fwasm-exceptions` for working exceptions. The generated WASI SDK layout keeps the WASI SDK default.
-- **WASI SDK objects with `-fno-lld`:** wazig's own WebAssembly linker accepts global-index relocations against data and function symbols, including the objects in .NET's zstd library.
-- **Static PIC objects with `-fno-lld`:** the linker defines `__memory_base`, `__table_base`, stack, and GOT globals as required by the WebAssembly PIC ABI, including archives whose objects disagree about the input globals' mutability.
-- **WebAssembly memory limits with `-fno-lld`:** initial and maximum memories can use the full 4 GiB wasm32 address space, and wasm64 memory limits are encoded without narrowing their page counts.
-- **WebAssembly table base with `-fno-lld`:** `--table-base` sets function pointer indexes, the element offset, `__table_base`, and the table size, including imported, exported, and growable tables.
-- **C++ weak symbols with `-fno-lld`:** inline variables, vtables, type information, and other COMDAT definitions have one selected address across object files. Strong data overrides weak data, and the first weak definition wins when there is no strong one.
-- **Undefined weak WebAssembly symbols:** C data and function pointers resolve to zero, while a direct call to an undefined weak function traps, matching `wasm-ld`. A weak `@extern` in Zig code compiled without LLVM is still an error when nothing defines it.
-- **Mixed weak and strong WebAssembly references:** a strong undefined reference is no longer hidden by an earlier weak reference, and weak C references use later Zig definitions instead of a null stub. With `-fno-lld`, a C function that is not defined and has no import name is an error, as with `wasm-ld`, unless `--import-symbols` is used. It used to become an import from `env`.
-- **WebAssembly function aliases:** multiple weak aliases of one function keep independent symbol names, bindings, exports, function pointers, constructors, and relocations, including through `build-obj`.
-- **WebAssembly object export names:** `export_name` stays separate from linker symbol resolution, survives relocatable links, and does not add the C symbol name through entry, explicit-export, or dynamic-export options. Exports from discarded weak and COMDAT definitions are removed, and conflicting export names are errors.
-- **Zig data exports and weak C data:** relocations and GOT entries in the defining C object and other objects all use the strong Zig export.
-- **Large unoptimized WebAssembly functions:** the post-link optimizer accepts the specification's full local-count range, so large `-O0` objects such as the SQLite amalgamation can be optimized and linked.
-- **`translate-c`:** updated to version 2.0.2 with fixes from [wazig-dev/translate-c](https://github.com/wazig-dev/translate-c) and [wazig-dev/arocc](https://github.com/wazig-dev/arocc):
-  - `wchar.h`, `wctype.h`, and the socket headers translate for WASI, and so does CPython's `Python.h`.
-  - Structs with alignment from a typedef, or with both `packed` and `aligned`, had the wrong size without a warning. Now they have the same layout as in C.
-  - Code that reads an array member through a pointer to `const` compiles.
-  - Functions that use `__builtin_rotateleft32`, `__builtin_clzll`, `__builtin_memmove`, `__builtin_prefetch`, or similar builtins are translated.
-  - Valid code that reads `_Atomic` pointers is no longer rejected.
-  - Aro's headers come before all other system headers.
-- **WebAssembly exception flags:** C files compile normally when their module enables `exception_handling` but the file does not use exceptions. In `zig cc` and `zig c++`, `-fwasm-exceptions`, `-mllvm -wasm-enable-eh`, and `-mllvm -wasm-enable-sjlj` enable that target feature automatically.
-- **Waiting for descriptors and waitables together on Preview 3:** `__wasip3_poll_waitables` from `<wasi/poll-waitables.h>` is like `poll`, but also waits for component model waitables, such as an async call in progress.
-- **C++ exceptions on WASI:** with the `exception_handling` CPU feature (for example `-mcpu=generic+exception_handling -fwasm-exceptions`), C++ programs for `wasm32-wasip2` and `wasm32-wasip3` can throw and catch exceptions. libc++ and libc++abi are built with exceptions, libunwind provides the Wasm landing pad and the `__cpp_exception` tag, and C and C++ code uses the standard (exnref) encoding by default; pass `-mllvm -wasm-use-legacy-eh=true` for the legacy one.
-- **`setjmp` and `longjmp` on WASI:** C programs built with `exception_handling` and `-mllvm -wasm-enable-sjlj` now link and run on wasm32 and wasm64.
-- **Linker flags from other WASI toolchains:** `wazig cc` accepts `--table-base`, `--error-limit`, `--component-type <wit>` (as with `wasm-component-ld`), memory sizes of 4 GiB, and `-ldl`, so link commands written for wasi-sdk need fewer changes. `--component-type` can be repeated, and each world is added to the default one.
-- **WASI target names:** `wazig cc` and `wazig c++` accept `wasm32-wasip1`, the WASI SDK's name for `wasm32-wasi`, and names with a vendor, such as `wasm32-unknown-wasip2`.
-- **WIT files with nested packages:** a WIT file can declare more packages inside `package x { ... }` blocks, and worlds can use them.
-- **C++ exceptions with LTO on WASI:** programs can throw and catch with `-flto` and `-flto=thin`, including when a bitcode object is linked without enabling LTO on the final link. Full LTO still fails when C or C++ code accesses thread-local C library state such as `errno` (used by `<iostream>` and `std::stoi`); use thin LTO for those programs.
-- **Files on Preview 2:** C programs could not use a file or directory after reading a directory or getting a file's status: the second call failed or the program trapped. Reading a large directory stopped early, `lseek` with `SEEK_END` failed, and each file operation left a directory handle open in the host. A `wasm32-wasip2` program also exports `cabi_realloc`, so a custom WIT world can import functions that return strings or lists.
-- **Strings and lists from WIT functions:** bindings generated by wit-bindgen for C and C# release them with `free`, but the memory did not come from `malloc`, so this corrupted the heap. Now it does.
-- **Preview 2 objects in Preview 3 programs:** object files that were compiled for `wasm32-wasip2`, by wazig or by wasi-sdk, can be linked into a `wasm32-wasip3` program. Before, `errno` was always 0 in them. C programs can also call `environment_get_arguments` from wasi-libc.
-- **WASI SDK 34 C++ ABI compatibility:** C++ code for WASI uses the libc++ namespace and container layouts from WASI SDK 34, so Preview 1 and Preview 2 objects built with its LLVM 23.1.0 toolchain can be linked safely. C++ `thread_local` objects with destructors also work. Preview 3 SDK objects still use `__wasm_get_stack_pointer` and cannot be linked. C++ objects for WASI built with an earlier wazig have to be rebuilt.
-- **C headers for WASI:** they are now those of WASI SDK 34, in a folder of their own, instead of being layered over the headers of Linux's musl. This changes what programs for WASI see:
+Changes since `v1.0.0-beta.2`. Numbers such as (#190) are pull requests of [wazig-dev/wazig](https://github.com/wazig-dev/wazig/pulls?q=is%3Apr).
+
+### Changes that can break existing builds
+
+For most of these, a bullet with the same number has the details below.
+
+**Linking WebAssembly**
+
+- wazig links with its own linker by default, and no longer with LLD. `-fuse-ld=lld` or `-flld` brings LLD back. (#190)
+- Constructors run in another order than with LLD in a few cases. (#143, #175, #189)
+- `--no-gc-sections` only keeps everything from your own files. (#238)
+- A shared library as an input needs `-fPIE`. (#206)
+- With shared memory, or with threads on Preview 3, it is an error if the files of a program do not agree whether a variable is thread-local. (#144)
+
+**wazig's own WebAssembly linker, if you already used it** (`-fno-lld`, `-fno-llvm`, `wazigb`, or `wazigi`)
+
+- Two strong definitions of a symbol, one in Zig code and one in C code, are an error. (#150)
+- A name that is a function in one file and a variable in another is an error. (#185)
+- A C function that nothing defines is an error. (#67)
+- The size of the stack has to be a multiple of 16, and with `--stack-first`, `--global-base` has to leave enough space for it. (#271)
+- Importing or exporting a mutable global is an error for a CPU without `mutable_globals`. (#271)
+- `--import-undefined` only allows undefined functions, not variables. (#237)
+- A shared library together with `-r` is an error. (#184)
+- Members of a static library that nothing needs are not linked, and memory limits in object files do not count. (#143)
+- `-shared`, `-dynamic`, and `-fPIE` make modules that need a dynamic linker. (#206)
+- Objects are linked, and constructors with the same priority run, in the order of the command line. (#126)
+- C and C++ code is not optimized again after the link. (#114, #188)
+- Without `-fstrip`, programs have the debug information of C and C++ code. (#184)
+
+**WASI**
+
+- C++ files are compiled without exceptions by default, so `throw` and `try` are errors unless you pass `-fwasm-exceptions` or `-fexceptions`. (#71)
+- C++ objects that an earlier wazig compiled have to be compiled again. (#66)
+- C++ objects with a `catch` that are compiled with the CPU feature `exception_handling` have to be linked with it too, and with libc++. (#100)
+- About 80 C headers and some constants are gone, and C code for Preview 2 that uses `MSG_PEEK` or `MSG_WAITALL` has to be compiled again. (#78)
+- `errno` is a macro on Preview 1 and 2, so code that includes `<errno.h>` cannot use the name for its own variables and fields. (#98)
+- An async function of a WIT world that is exported under the plain name and calls `task.return` does not build. (#56)
+- C and C++ code for Preview 3 that is compiled with `-fno-single-threaded`, or with `-pthread` in `wazig cc` and `wazig c++`, needs a runtime with WebAssembly atomics. (#7, #340)
+- For Preview 3, a C or C++ program that creates threads and has thread-local variables or atomics does not link without `-pthread` or `-fno-single-threaded`. (#340)
+- A Zig program that links libc has to release memory from `cabi_realloc` with `free`. (#17)
+- `getsockopt` fails if the buffer is too small. (#50)
+- On Preview 2, programs with libc that sleep or use `stdio` import more interfaces of WASI. (#115, #159)
+- On Preview 2, `poll` does not use an adapter from `-fwasi-adapter`. (#154)
+
+**`wazig cc` and `wazig c++`**
+
+- `-nostdinc` and `-nostdlibinc` hide the headers of libc and libc++ for all targets, and `-nostdlib` for glibc changes some types of `<stdint.h>`. (#128)
+- `-fuse-ld=` and `--ld-path=` choose the linker now, and unknown names are an error for WebAssembly. (#101)
+- For an assembly file, `-S` without `-o` prints the result, and `-c -emit-llvm` writes an object file. (#168)
+- `-rtlib=compiler-rt` has no effect with `-c`, as with Clang. It added the 2 MB runtime library to each object file. (#137)
+
+**Zig code**
+
+- Exporting a value without a size, such as a `[0]u8`, is a compile error. (#183)
+- With LLVM, `@call(.always_tail, ...)` is a compile error if it passes a new large value, or a vector in memory to a C function on x86_64 Windows. (#235, #332)
+- A `switch` on `std.wasm.ExternalKind` or `std.wasm.NameSubsection` has to handle the new value `.tag`. (#60)
+- `std.Io.Threaded.UseFcopyfile` and `std.Io.Threaded.use_fcopyfile` are gone. (#82)
+
+**All targets**
+
+- C functions that Zig code defines or calls get and return some structs and vectors in another way, as clang does it. If you mix objects from different versions of wazig, compile all of them again. (#231, #272, #294, #315, #322, #331, #332)
+- In static programs for musl on most 32-bit targets, the plain names of functions with times, such as `stat`, use 32-bit times. C code uses names such as `__stat_time64`. (#329)
+- For Windows, an `align` of more than 4096 bytes is an error in a program that LLD links. With wazig's own linker, the limit is 64 KiB. (#262)
+- For Windows, two resources with the same type, name, and language are an error with wazig's own linker too. (#259)
+- `ar t` shows only the file names of the members of a static library, not their paths. (#172)
+- The release files have other names, and there are no files with checksums. (#72)
+
+### WebAssembly linker
+
+These bullets are about wazig's own linker, unless they name LLD or both linkers. It is the default now. In `v1.0.0-beta.2`, it was only used with `-fno-lld` or `-fno-llvm`, and in `wazigb` and `wazigi`.
+
+- **Default linker for WebAssembly:** wazig links WebAssembly with its own linker now, for C, C++, and Zig code from LLVM, also with `-flto`, `-shared`, and `-fPIE`. It uses LLD only if you ask for it: with `-fuse-ld=lld` for `wazig cc` and `wazig c++`, and with `-flld` for the other commands. (#190) These differences can be noticed:
+  - With LTO, constructors of bitcode run at the place of the last bitcode file. LLD runs them after those of all native objects. (#175, #189)
+  - If several `--export` options link members of a library with constructors, the order of these constructors can differ. (#143)
+  - A shared library as an input needs `-fPIE`, also with `-Bdynamic`. (#206)
+- **Faster links:** on x86_64 Linux, SQLite, Bullet, and a small C++ program link in 17 to 63 ms if they are stripped, compared with 31 to 131 ms with `wasm-ld`. Before these changes, `wazigb` was up to 9 times slower than `wasm-ld`. (#139, #188, #286)
+  - Components are built faster with both linkers, because wazig scans the code only once. A generated program with 60,000 functions for Preview 3 went from 5.9 s to 1.2 s. With wazig's own linker, linking a component takes another 16 to 52% less time. (#102, #140)
+  - An incremental update of a Zig program that is compiled without LLVM went from 257 to 83 ms in Debug, and with a later change from 85 to 75 ms. (#188, #228)
+- **Smaller programs:** stripped programs are about 5% smaller with both linkers, because numbers that the linker fills in take only the bytes that they need. wazig's own linker also keeps equal string literals only once, as `wasm-ld` does. (#114, #188, #232)
+- **Optimizer after the link:** it only works on Zig code that was compiled without LLVM. (#114, #188)
+  - It ran on everything before. This made optimized C and C++ code larger, ignored `noinline`, and broke C code with shared memory: a thread that waited for a `volatile` flag never saw it.
+  - Debug builds of C and C++ are larger and slower without it, as with `wasm-ld`.
+  - With shared memory, it leaves all loads and stores alone.
+- **LTO with wazig's own linker:** it links LLVM bitcode, so `-flto` and `-flto=thin` work without LLD, also with `-r`, bitcode in static libraries, C++ exceptions, and components. C and C++ programs with threads on Preview 3 can use LTO, which LLD does not support there. (#175, #189, #226)
+- **Debug information of C and C++:** without `-fstrip`, programs have it, and stack traces in Wasmtime have line numbers. Programs with libc are about 2 MB larger because of it, as with `wasm-ld`. There is none if the program also has Zig code from the self-hosted backend, because the optimizer moves that code. (#184, #188)
+- **Custom sections:** wazig's own linker keeps the custom sections of objects, such as the metadata of wit-bindgen, and joins those with the same name. `producers` and `target_features` list what all objects use, and `--build-id` works. (#184)
+- **C++ and Rust names** are readable in the messages of the linker and in the `name` section, which tools use for stack traces. The `name` section also has the name of the module, which Wasmtime showed as `<unknown>`. `wazigb` and `wazigi` still show the mangled names. (#197)
+- **Joining objects with `-r`:** `wazig cc -r a.o b.o` joins all inputs. It wrote only the first one before, without a message. It also works with static libraries, with `-flto`, for `wazig cc -c a.c b.c -o c.o`, and for `wazig build-obj` with several C files. The result is a valid module and keeps debug information and COMDAT groups. A shared library is an error. It was ignored before. (#184, #229)
+- **Shared libraries and position-independent programs:** `-shared`, `-dynamic`, and `-fPIE` make modules that follow the [convention for dynamic linking](https://github.com/WebAssembly/tool-conventions/blob/main/DynamicLinking.md), as `wasm-ld` and Emscripten do. wazig's own linker made ordinary programs before, without a message. (#206, #271, #282, #286)
+  - It works for C, C++, and Zig code, with LTO, with threads, and on wasm64. A shared library can also be an input. `-Bsymbolic` and `-rpath` have an effect.
+  - All objects have to be compiled with `-fPIC`. If one is not, the error names the symbol.
+  - Zig code that is compiled without LLVM also needs a dynamic linker with `wazig build-lib -dynamic`. For a module that a host loads directly, use `wazig build-exe -fno-entry`.
+  - It was not tested with a real dynamic linker, such as that of Emscripten.
+- **Position-independent objects in ordinary programs:** wazig's own linker links them, such as those in .NET's zstd library. It accepts global-index relocations against data and function symbols. It defines `__memory_base`, `__table_base`, stack, and GOT globals as required by the WebAssembly PIC ABI, including archives whose objects disagree about the input globals' mutability. (#67)
+- **Static libraries:** a member is linked only if something needs one of its symbols, with the rules of `wasm-ld`. (#143)
+  - A member that nothing needs does not run constructors, and does not add exports, also with `-rdynamic`. The memory limits of objects do not count at all, only the options.
+  - More kinds of archives work: those of GNU, BSD, and Darwin, thin archives, empty ones, and those without a symbol table. If a member of a thin archive changes, wazig links again.
+- **Order of objects and constructors:** the output is the same in every build. Objects are linked in the order of the command line, and constructors with the same priority run in that order. Constructors also run if nothing else in their object is used, if another file defines them, and in libraries without `_start`. (#126, #152, #226)
+- **Weak and strong symbols:** C, C++, and Zig code follow the same rules, also if Zig code is compiled without LLVM. (#67, #126, #150, #185)
+  - A strong definition wins over a weak one, and of two weak ones, the first one wins. Two strong ones are an error. If one was in Zig code and one in C code, one of them silently won before.
+  - A strong undefined reference is no longer hidden by an earlier weak reference, and weak C references use later Zig definitions instead of a null stub.
+  - Relocations and GOT entries in all objects use the definition that wins, also in the C object that has a weak definition of a Zig export.
+- **Undefined weak symbols:** data and function pointers resolve to zero, while a direct call to an undefined weak function traps, matching `wasm-ld`. A weak `@extern` in Zig code is null, also without LLVM. It was an error or an import before. (#67, #150)
+- **C++ weak symbols and COMDAT groups:** inline variables, vtables, type information, and other COMDAT definitions have one selected address across object files. If several files have a group, only the copy of the first file is linked, also for strong symbols and with LTO. (#67, #226)
+- **WebAssembly function aliases:** multiple weak aliases of one function keep independent symbol names, bindings, exports, function pointers, constructors, and relocations, including through `build-obj`. (#67)
+- **WebAssembly export names:** `export_name` stays separate from linker symbol resolution, survives relocatable links, and does not add the C symbol name through entry, explicit-export, or dynamic-export options. Exports from discarded weak and COMDAT definitions are removed. A function with two export names is exported under both. (#67, #99)
+- **C functions that are called with a wrong type:** this is a warning now, and the call traps, as with `wasm-ld`. It was an error before, so checks of CMake and Autoconf reported existing functions as missing. With `-Wl,--fatal-warnings`, it is an error. (#152)
+- **More C and assembly objects link:** objects with CPU features that the target does not have, `__start_x` and `__stop_x` for the data in a section `x`, mutable globals of another object, `externref` tables, more than one table, globals with reference types, and globals, tags, and tables with an import name. The C library of WASI SDK 34 can be used for Preview 1 and 2. (#105, #152, #197, #233, #255)
+- **WebAssembly exception tags:** wazig's own linker links C and C++ exception handling, including tags from objects and static libraries, on wasm32 and wasm64. Code that exhaustively switches on `std.wasm.ExternalKind` or `std.wasm.NameSubsection` must handle their new `.tag` value. (#60)
+- **Exporting variables:** `--export=<name>` works for variables of C, C++, and object files. It exports a global with their address. An exported Zig variable no longer gets a wrong address. (#105, #141, #185)
+- **Symbols that the linker defines:** `__data_end`, `__dso_handle`, `__stack_low`, `__stack_high`, `__memory_base`, and `__table_base` are defined if something uses them. Zig code that is compiled without LLVM can use them with `extern`. (#105, #206)
+- **More options of `wasm-ld`:** `wazig cc` accepts them for WebAssembly with both linkers. `--emit-relocs` is still an error. (#143, #206, #237, #240)
+  - Exports and memory: `--export-all`, `--export-if-defined`, `--import-memory=<module>,<name>`, `--export-memory=<name>`, `--initial-heap`, `--no-growable-memory`, `--stack-first`, `--page-size`
+  - Undefined symbols: `--allow-undefined`, `--allow-undefined-file`, `--import-undefined`, `--unresolved-symbols`, `--warn-unresolved-symbols`, `--undefined`, `--force_undefined`. `--import-undefined` is only for functions, and `--allow-undefined` also for variables.
+  - Definitions and libraries: `--allow-multiple-definition`, `-z muldefs`, `--no-check-features`, `--library`, `--library-path`, `--start-lib`, `--end-lib`, `--keep-section`
+  - Information: `-Map`, `--print-map`, `--trace`, `--trace-symbol`, `--why-extract`
+- **Functions that the host has:** a library that starts with `#STUB`, or a file `libx.imports` next to `libx.a`, can list them. The module may import the functions that such a list names. (#282)
+- **`--no-gc-sections` for Preview 2 and 3:** C programs with this option work now. For Preview 2, they did not link before, and for Preview 3, they were not valid. wazig's own linker uses the option only for your files, not for the libraries that wazig adds. With `-fuse-ld=lld`, such programs still fail. If a program needs a function of Preview 1 that Preview 2 does not have, the error names it. (#238)
+- **New errors:** wazig's own linker reports these mistakes. Several of them made a broken module before.
+  - A C function that is not defined and has no import name, as with `wasm-ld`, unless an option such as `--import-symbols` or `--allow-undefined` allows it. It used to become an import from `env`. (#67)
+  - An export name that is used twice, for example `export_name("memory")`. (#99)
+  - A thread-local access to a variable that another file defines without `_Thread_local`, with shared memory or with threads on Preview 3. Without threads, such a program works. (#144)
+  - An undefined thread-local variable, also with `--import-symbols`. (#144)
+  - A name that is a function in one file and a variable in another. (#185)
+  - An object for wasm64 in a wasm32 program, or the other way around. (#233)
+  - A stack size that is not a multiple of 16, and `--stack-first` with a `--global-base` that leaves less space than the stack needs. (#271)
+  - An import or export of a mutable global, if the CPU does not have `mutable_globals`, such as `-mcpu=mvp`. `--no-check-features` turns this off. (#271)
+- **Duplicate imports:** equal imports of functions, globals, and tables are joined. Wasmtime rejected components that had the same import twice. (#185, #286)
+- **Imported memory and old CPUs:** with `--import-memory`, C globals that start as zero are zero, also if the memory was in use before. Programs for CPUs without bulk memory (`-mcpu=mvp`) no longer need it. (#190, #255)
+- **WebAssembly memory limits:** with wazig's own linker, initial and maximum memories can use the full 4 GiB wasm32 address space, and wasm64 memory limits are encoded without narrowing their page counts. (#67)
+- **WebAssembly table base:** `--table-base` also works with wazig's own linker. It sets function pointer indexes, the element offset, `__table_base`, and the table size, including imported, exported, and growable tables. (#67)
+- **Large unoptimized WebAssembly functions:** engines reject functions with more than 50,000 local variables, which code without optimization can have, such as SQLite with `-O0`. wazig's own linker merges the local variables of such functions. (#67, #114, #228)
+- **Output file:** a failed build keeps the old output file instead of leaving an empty one. (#190)
+
+### WASI libc and components
+
+- **Sockets and DNS on Preview 2:** C programs for `wasm32-wasip2` can use TCP, UDP, `getaddrinfo`, and `getnameinfo`, for IPv4 and IPv6. Sockets also work with `read`, `write`, `fcntl`, `FILE` streams, `poll`, and `select`. For Wasmtime, pass `-S inherit-network=y,allow-ip-name-lookup=y`. Programs that do not use sockets do not import `wasi:sockets`. `System.Net.Sockets` of .NET does not work on Preview 2 yet. (#85)
+- **Standard input on Preview 2:** `read`, `scanf`, `getchar`, `std::cin`, and `std.Io.File.stdin()` work in programs that link libc. They failed with `EBADF`. Programs that contain code to read files, which includes every C program that uses `stdio`, import `wasi:cli/stdin` for this. `fstat` works for standard input, output, and error. (#149, #159)
+- **`poll` and `select`:** they work with standard input, files, and a timeout. (#148, #154)
+  - On Preview 2, they failed with `ENOSYS` in programs without a socket. An adapter from `-fwasi-adapter` is not used for `poll` anymore. Its `poll_oneoff` is only used for timers.
+  - On Preview 3, they returned at once with an error for standard input.
+- **Timers on Preview 2:** `sleep`, `usleep`, `nanosleep`, `std::this_thread::sleep_for`, `pthread_cond_timedwait`, and `std.Io.sleep` in programs that link libc wait now, through `wasi:clocks/monotonic-clock` and `wasi:io/poll`. They failed before and did not wait. In Zig programs without libc, `std.os.wasi.poll_oneoff` waits for the right time of the real-time clock. (#115, #155)
+- **`errno` on Preview 1 and 2:** it is a function call, as on Preview 3, so full LTO works with C and C++ code that uses it. After `#include <errno.h>`, code can no longer declare its own variable or field that is called `errno`. Objects compiled by wazig need `__errno_location` in the libc that they are linked with. WASI SDK 34 has it. (#98)
+- **C headers for WASI:** they are now those of WASI SDK 34, in a folder of their own, instead of being layered over the headers of Linux's musl. This changes what programs for WASI see: (#78)
   - Programs that include one of about 80 headers that WASI does not have, such as `sys/ptrace.h`, `sys/wait.h`, `termios.h`, `pwd.h`, `libintl.h`, or `netdb.h` on Preview 1, no longer compile, as with the WASI SDK. Configuration scripts no longer find them.
   - Headers such as `time.h`, `errno.h`, and `fcntl.h` no longer include `stdint.h` and `wasi/api.h`.
-  - Socket functions and `POLLPRI` are declared for `wasm32-wasip2`. The functions themselves still only link on Preview 3.
+  - Socket functions and `POLLPRI` are declared for `wasm32-wasip2`.
   - `SO_REUSEPORT`, `SO_BROADCAST`, `SO_LINGER`, `MSG_OOB`, `MSG_DONTROUTE`, `MSG_CTRUNC`, and `MSG_EOR` are not defined anymore on Preview 3, because wazig does not support them.
   - `MSG_PEEK` and `MSG_WAITALL` have the values of wasi-libc on Preview 2, where they were those of Preview 1. C code for Preview 2 that uses them has to be compiled again.
   - `int_fast16_t` and `uint_fast16_t` have 32 bits, as in wasi-libc.
-- **WASI SDK layout:** `wazig wasi-sdk <directory>` writes launchers, CMake toolchain files, and C++ libraries that projects such as .NET can use through `WASI_SDK_PATH`. The toolchain files answer the two checks for `/proc` that made .NET's CMake configuration stop.
-- **`-nostdlib` and `-nostdlib++` without linking on WASI:** as with Clang, these options no longer hide the headers of libc from `wazig cc` and `wazig c++`, or those of libc++ from `wazig c++`, when they are used with `-c`, `-S`, or `-E`. Before, `#include <stdlib.h>` and `#include <vector>` failed.
-- **`TCP_NODELAY` on Preview 3:** `setsockopt` accepts it for TCP sockets, as in wasi-libc. WASI has no way to turn off the delay, so it has no effect.
-- **More functions of wasi-libc:** C programs for WASI can call `gethostname`, `posix_close`, `inet_addr`, `inet_network`, `inet_ntoa`, `inet_makeaddr`, `inet_lnaof`, and `inet_netof`, and also `flockfile`, `ftrylockfile`, and `funlockfile` on Preview 1 and 2. `dup`, `dup2`, `dup3`, `pipe`, and `pipe2` now exist too, but are not supported: they fail with `ENOTSUP`. In wasi-libc, the `dup` functions work on Preview 2 and 3, and the `pipe` functions on Preview 3.
-- **`<wasi/wasip2.h>`:** this header of wasi-libc, which the experimental .NET support for WASI 0.3 uses, declares `environment_get_arguments` and its types for `wasm32-wasip2`, in C and in `zig translate-c`. The other declarations of wasi-libc's version are missing.
-- **WASI socket options:** `getsockopt` rejects buffers that are too small instead of returning a truncated integer or timeout value.
-- **Self-hosted aarch64 backend:** it now comes from [canassa/zorg](https://github.com/canassa/zorg) ([§8](#8-port-of-canassazorg)), which passes the behavior tests on Linux and macOS. wazig's own backend could not compile them on macOS:
-  - `wazigb` is also released for macOS on Apple silicon, built by that backend.
-  - `wazigb build test` works on aarch64. The test runner talks to `build` in the same way as on x86_64.
-  - Programs that `wazigb` builds for arm64 macOS work.
-- **Inlining:** the self-hosted x86_64 and aarch64 backends inline small functions in release builds, and on x86_64 also in Debug builds. Pass `-fno-auto-inline`, or set `auto_inline = false` on a `Compile` step, to turn it off. It does not change WebAssembly output.
-- **Incremental builds on macOS:** `zig build --watch -fincremental` works. It uses the self-hosted backend and wazig's Mach-O linker, and reports combinations that it does not support, such as LLVM, instead of crashing.
-- **Copying files on macOS:** these bugs in `std.Io` are fixed. It no longer uses `fcopyfile`.
-  - Sending a whole file to a pipe with `sendFileAll` never finished, or panicked in Debug builds. This affected `wazig translate-c file.h | cat`.
-  - Sending a file to a socket could do the same, or send wrong data.
-  - A copy could leave out data and still report the full size, for example when the same open file was copied twice.
-  - `Dir.copyFile` could report success and leave an empty file when the copy failed partway.
-- **Copying a growing file on Linux:** `Dir.copyFile` no longer panics when something appends to the file during the copy.
-- **Self-hosted x86_64 backend:** zorg's code generation improvements and fixes.
-- **WebAssembly:** these compiled incorrectly or crashed the compiler with the self-hosted backend:
-  - `@memset` of a 1-byte struct passed by value.
-  - Integer arithmetic in a scope with `@setFloatMode(.optimized)`.
-  - A pointer to a zero-length value, such as `&.{}` as a slice's default, in a constant: it could differ from the same pointer elsewhere.
-- **Custom WIT components:** these programs built a component that did not load, could not be linked to another one, or could not be turned back into WIT. Now they work:
+- **`<wasi/version.h>`:** it defines `__wasi_sdk_major__` and `__wasi_sdk_version__` as in WASI SDK 34, which CPython needs. (#268)
+- **`<wasi/wasip2.h>`:** this header of wasi-libc, which the experimental .NET support for WASI 0.3 uses, declares `environment_get_arguments` and its types for `wasm32-wasip2`, in C and in `wazig translate-c`. The other declarations of wasi-libc's version are missing. (#76)
+- **More functions of wasi-libc:** C programs for WASI can call `gethostname`, `posix_close`, `inet_addr`, `inet_network`, `inet_ntoa`, `inet_makeaddr`, `inet_lnaof`, and `inet_netof`, and also `flockfile`, `ftrylockfile`, and `funlockfile` on Preview 1 and 2. `dup`, `dup2`, `dup3`, `pipe`, and `pipe2` now exist too, but are not supported: they fail with `ENOTSUP`. In wasi-libc, the `dup` functions work on Preview 2 and 3, and the `pipe` functions on Preview 3. (#76)
+- **`wctrans` and `towctrans` on wasm64:** programs that call them no longer crash. (#87)
+- **Files on Preview 2:** C programs could not use a file or directory after reading a directory or getting a file's status: the second call failed or the program trapped. Reading a large directory stopped early, `lseek` with `SEEK_END` failed, and each file operation left a directory handle open in the host. (#17)
+- **WASI Preview 3 files:** all files have the same device number, and `O_NONBLOCK` is kept. (#7)
+- **WASI socket options:** `getsockopt` rejects buffers that are too small with `EINVAL`, instead of returning a truncated integer or timeout value. (#50)
+- **`TCP_NODELAY` on Preview 3:** `setsockopt` accepts it for TCP sockets, as in wasi-libc. WASI has no way to turn off the delay, so it has no effect. (#17)
+- **Waiting for descriptors and waitables together on Preview 3:** `__wasip3_poll_waitables` from `<wasi/poll-waitables.h>` is like `poll`, but also waits for component model waitables, such as an async call in progress. (#18, #51)
+- **Thread-local variables in C and C++ on Preview 3:** threads no longer share them. This needs an option for compiling and for linking: `-pthread` for `wazig cc` and `wazig c++`, `-fno-single-threaded` for the other commands, or `.single_threaded = false` in a `build.zig`. (#7, #340)
+  - The option turns on the `atomics` and `bulk_memory` CPU features and uses wazig's own linker. It fails if you turn one of them off. If you ask for LLD, `-fno-single-threaded` is an error, and `-pthread` gives a warning. The program needs a runtime with WebAssembly atomics, which Wasmtime has on by default.
+  - Without the option, a program that creates threads and has thread-local variables does not link. The linker cannot tell these variables from C or C++ atomics, except with LTO, so programs that create threads and use atomics get the error too. `-pthread` helps, or `-Wl,--no-check-features`, which turns the check off. With `-fuse-ld=lld` and without `-pthread`, there is no check.
+  - Variables that are defined in another file or in a static library link. Programs that also have optimized Zig code work, and so do C++ variables with destructors.
+- **Preview 2 objects in Preview 3 programs:** object files that were compiled for `wasm32-wasip2`, by wazig or by wasi-sdk, can be linked into a `wasm32-wasip3` program. Before, `errno` was always 0 in them. C programs can also call `environment_get_arguments` from wasi-libc. (#17)
+- **Strings and lists from WIT functions:** bindings generated by wit-bindgen for C and C# release them with `free`, but the memory did not come from `malloc`, so this corrupted the heap. Now it does. A Zig program that links libc and releases memory from `cabi_realloc` itself has to use `free` too, not `wasm_allocator`. A `wasm32-wasip2` program also exports `cabi_realloc`, so a custom WIT world can import functions that return strings or lists. (#17)
+- **Metadata of wit-bindgen:** programs that link objects from wit-bindgen can also use the WASI interfaces that libc and the standard library need. They failed to build before, or the component was invalid. If a program has metadata of several worlds without a name, the worlds are joined. (#123, #197)
+- **Streams and futures of wit-bindgen:** components can import them under the names that wit-bindgen uses, such as `[async-lower][stream-read-0][static]request.new`. (#18)
+- **WIT files with nested packages:** a WIT file can declare more packages inside `package x { ... }` blocks, and worlds can use them. (#17)
+- **Custom WIT components:** these programs built a component that did not load, could not be linked to another one, or could not be turned back into WIT. Now they work: (#11, #56, #85)
   - Core export names choose how a function is lifted, as with `wit-component`: the plain name is synchronous, `[async-lift]` plus `[callback][async-lift]` is asynchronous with a callback, and `[async-lift-stackful]` is stackful asynchronous. Preview 3 commands now export a synchronous `wasi:cli/run@0.3.0#run`, so they no longer need Wasmtime's `component-model-async-stackful` feature. This breaks async functions that used the plain name and called `task.return`; the build now tells you to use `[async-lift-stackful]`.
   - Interfaces that get types from other interfaces with `use`, or that name a type again with `type a = b;`. They now export these types too.
+  - Imported interfaces that use a type of another interface, if the program does not use that type itself.
   - Worlds that import and export the same interface, such as middleware.
   - Interfaces that have both async functions and resources, on Preview 3.
   - Imported functions with parameters such as `option<tuple<u8, char>>`, which need no memory. The import was left out.
-- **Float comparisons on x86_64:** the self-hosted backend, which is the default for Debug builds on Linux, compiled some `==` and `!=` comparisons of floats incorrectly. `a == c or b == c` could be true when neither was equal, and `a != c or b != c` could be false when one was different. This also happened in `switch`, and it could make `@floor`, `@ceil`, and `std.math.pow` return wrong results. The compiler could also crash on a float comparison in a function that uses many registers.
-- **Thread-local variables in C and C++ on Preview 3:** threads no longer share them. A build that compiles C or C++ for Preview 3 with `-fno-single-threaded` turns on the `atomics` and `bulk_memory` CPU features and uses wazig's own linker. It fails if you turn one of them off or ask for LLD. Variables that are defined in another file or in a static library now link.
-- **WebAssembly exception tags with `-fno-lld`:** wazig's own linker now links C and C++ exception handling, including tags from objects and static libraries, on wasm32 and wasm64. On Preview 3, C++ exceptions and C `setjmp`/`longjmp` also work in threads, in programs built with `-fno-single-threaded`. Code that exhaustively switches on `std.wasm.ExternalKind` or `std.wasm.NameSubsection` must handle their new `.tag` value.
-- **WASI Preview 3 files:** all files have the same device number, and `O_NONBLOCK` is kept.
-- **`fma`, `fmaf`, and `fmal`:** they no longer call themselves forever on targets without an instruction for them, such as WebAssembly.
-- **Optional error sets on x86_64:** the self-hosted backend compared the wrong bytes for `==` and `!=` on types such as `?anyerror`, so the result could be anything, even for `null == null`.
-- **`switch` on x86_64:** the self-hosted backend compiled some `switch` expressions incorrectly:
+
+### C and C++ with `wazig cc`
+
+- **Choosing the linker:** `wazig cc` and `wazig c++` understand `-fuse-ld=` and `--ld-path=`. `wazig` means wazig's own linker, and `lld` means LLD. Unknown names, such as `mold`, are an error for WebAssembly and a warning for other targets. (#101)
+- **C++ without exceptions on WASI:** direct wazig commands compile C++ with exceptions disabled when libc++ has no exception handling, so standard library programs link at every optimization level. Code containing `throw` or `try` now needs `-fexceptions` for the earlier compile-only behavior or `-fwasm-exceptions` for working exceptions. The generated WASI SDK layout keeps the WASI SDK default. (#71)
+- **C++ exceptions on WASI:** with `-fwasm-exceptions` or the CPU feature `exception_handling` (for example `-mcpu=generic+exception_handling`), C++ programs for `wasm32-wasip2` and `wasm32-wasip3` can throw and catch exceptions. (#17, #55, #62, #98, #100)
+  - The CPU feature alone is enough. Before, clang crashed, or every `catch` was left out without a message. `-fwasm-exceptions` alone is enough for `wazig cc` and `wazig c++`. In a `build.zig`, it also needs the feature on the module's target.
+  - Objects with a `catch` have to be linked with the feature or the option too, and with libc++. `-fignore-exceptions` leaves out every `catch`. That is still the default for other WebAssembly targets with this feature.
+  - libc++ and libc++abi are built with exceptions, libunwind provides the Wasm landing pad and the `__cpp_exception` tag, and C and C++ code uses the standard (exnref) encoding by default; pass `-mllvm -wasm-use-legacy-eh=true` for the legacy one.
+  - Exceptions also work with `-flto` and `-flto=thin`, including when a bitcode object is linked without enabling LTO on the final link.
+  - On Preview 3, exceptions also work in threads, in programs built with `-fno-single-threaded` or `-pthread`. An exception that leaves the function of a `std::thread` calls `std::terminate`.
+- **`setjmp` and `longjmp` on WASI:** C programs built with `exception_handling` and `-mllvm -wasm-enable-sjlj` now link and run on wasm32 and wasm64. On Preview 3, they also work in threads, in programs built with `-fno-single-threaded` or `-pthread`. (#57, #60, #62)
+- **WebAssembly exception flags:** C files compile normally when their module enables `exception_handling` but the file does not use exceptions. In `wazig cc` and `wazig c++`, `-fwasm-exceptions`, `-mllvm -wasm-enable-eh`, and `-mllvm -wasm-enable-sjlj` enable that target feature automatically. (#58)
+- **WASI SDK 34 C++ ABI compatibility:** C++ code for WASI uses the libc++ namespace and container layouts from WASI SDK 34, so Preview 1 and Preview 2 objects built with its LLVM 23.1.0 toolchain can be linked safely. C++ `thread_local` objects with destructors also work. Preview 3 SDK objects still use `__wasm_get_stack_pointer` and cannot be linked. C++ objects for WASI built with an earlier wazig have to be rebuilt. (#66)
+- **WASI SDK layout:** `wazig wasi-sdk <directory>` writes launchers, CMake toolchain files, and C++ libraries that projects such as .NET can use through `WASI_SDK_PATH`. The toolchain files answer the two checks for `/proc` that made .NET's CMake configuration stop. (#68, #77)
+- **WASI target names:** `wazig cc` and `wazig c++` accept `wasm32-wasip1`, the WASI SDK's name for `wasm32-wasi`, and names with a vendor, such as `wasm32-unknown-wasip2`. (#52)
+- **Linker flags from other WASI toolchains:** `wazig cc` accepts `--table-base`, `--error-limit`, `--component-type <wit>` (as with `wasm-component-ld`), memory sizes of 4 GiB, and `-ldl`, so link commands written for wasi-sdk need fewer changes. `--component-type` can be repeated, and each world is added to the default one. (#17)
+- **Libraries and response files:** response files can contain other response files. `-Wl,-l<name>` and `-Xlinker -l<name>` work. `-lm`, `-lpthread`, `-lrt`, and the other libraries that are part of the libc are accepted for Preview 2 and 3. (#68)
+- **`-nostdlib`, `-nostdlib++`, `-nostdinc`, and `-nostdlibinc`:** they work as in Clang for all targets. (#77, #84, #128)
+  - `-nostdlib` and `-nostdlib++` only leave out libraries, also if one command compiles and links. Before, `#include <stdlib.h>` and `#include <vector>` failed.
+  - `-nostdinc` and `-nostdlibinc` only hide headers. A program that uses them and includes headers of libc needs its own folder for them.
+  - With `-nostdlib` for glibc, `<stdint.h>` has the types of glibc. For example, `int_fast16_t` has 8 bytes instead of 2.
+  - Different from Clang, wazig's headers stay hidden with `-nostdlib` or `-nostdlib++` if a folder on the command line has those of another libc or C++ library, so that such programs still build.
+- **Several input files:** `wazig cc -c a.c b.c` writes `a.o` and `b.o`, and the same is true for `-S`, `-emit-llvm`, and `-MD`. Only the first file was written before, without a message. `-S` and `-emit-llvm` with `-o` and several input files are an error, as in Clang. `-E` and `-M` with several files use wazig's headers. (#136, #168)
+- **Output of the compiler:** these options work as in Clang: (#168)
+  - `-S -o -` prints the result, `-S -MD` works on Linux and macOS, and `-o /dev/null` writes no file.
+  - `-fsyntax-only` works, and `--output=x.o` is not ignored.
+  - `-S a.S` prints the result if there is no `-o`, and `-c -emit-llvm a.S` writes `a.o` instead of `a.bc`.
+- **LTO options and messages:** `-flto=auto` and `-flto=jobserver` work. If LTO needs LLD, the error says why. If LLD crashes on Windows, `wazig build-exe` reports it. It printed nothing and exited with 0 before. (#113, #190)
+- **LTO in Debug builds:** `-flto` uses the LLVM backend for Zig code, so `-flto -fno-llvm` is an error. `wazig build-exe -flto` for x86_64 Linux in Debug crashed before. (#121)
+- **`-flto -r` for Linux and other ELF targets:** it joins all inputs into one native object. All but the first were dropped before, without a message. For CPUs that LLD cannot merge objects for, such as BPF, m68k, and Xtensa, several inputs are an error. (#137)
+- **Cache:** wazig compiles a C file again if its language, a response file, a configuration file, or a file that these name has changed. It reused the old object before. Changing only a header has an effect also if the C file came from the cache. A file with a new timestamp and the same contents no longer counts as changed, so steps of `wazig build` do not run again without need. (#100, #168, #194, #205)
+- **Reproducible builds:** programs are the same in every build, also if wazig has to build its runtime libraries first. `wazig build-lib` writes the same static library each time, if the paths in the debug information are the same. The members of a static library that LLVM writes have only their file name, without the path. (#172)
+
+### Incremental builds and `--watch`
+
+- **Changed objects, libraries, and C files:** `wazig build --watch -fincremental` links them again. The program kept the old code before, without a message. This includes static libraries and objects of the same `build.zig`, headers of C files, and members of thin archives for WebAssembly. With wazig's own linkers for ELF, COFF, and Mach-O, such a change starts a full build. (#239, #309)
+- **Incremental builds on macOS:** `wazig build --watch -fincremental` works. It uses the self-hosted backend and wazig's Mach-O linker, and reports combinations that it does not support, such as LLVM, instead of crashing. The compiler still crashes if an update links a static library or an object again ([#295](https://github.com/wazig-dev/wazig/issues/295)). (#53)
+- **Changed types and declarations:** constants without a name are updated if the layout of a type or the address of a declaration changes. Programs crashed or printed wrong values before. (#147, #181, #183, #252)
+- **Removed exports:** with the LLVM backend and on WebAssembly, a program no longer keeps an export that an update removed. Errors of the linker go away when the next update corrects them. (#99, #218)
+- **LLVM with wazig's own WebAssembly linker:** updates work, and the linker forgets the objects of earlier updates. Before, the second update crashed. (#175, #189)
+- **After a crash of the compiler:** `wazig build --watch` keeps watching the source files, so the next change starts a new build. You had to start it again before. If the compiler ends in its first update, the step fails and shows the output, instead of a panic of `wazig build`. (#257, #279)
+- **Wrong imports:** `wazig build --watch` no longer ends if a file imports something from a directory that does not exist. (#309)
+- **Build server** (`wazig build --listen=-`): it watches files that an update uses for the first time. On Windows, it noticed no changes at all before. It no longer panics at random at its first build. (#309, #318, #336)
+- **`wazig build --watch` without permission:** if the kernel refuses `fanotify_init`, as in many containers, it shows an error that says so. It panicked before. (#336)
+- **Windows:** `wazig build --watch -fincremental` no longer hangs after the compiler ended in a later update. (#318)
+- **Windows programs without LLVM:** incremental builds work with wazig's own linker. The compiler crashed before in many updates, and a program crashed if a `const` changed to a `var`. (#171, #198, #234)
+- **Fixes from [canassa/zorg](https://github.com/canassa/zorg),** another fork of Zig: for the Mach-O linker, the new linker, debug information, and incremental builds ([§8](#8-port-of-canassazorg)). (#23)
+
+### Linux and musl
+
+- **Functions of static programs with musl:** many functions of the part of musl that wazig has in Zig were missing, or gave other results than in Zig 0.17.1. They are there and right now. (#313, #329)
+  - On all targets: `regexec` and `regcomp` (also on WASI), `clone`, `fnmatch`, `MB_CUR_MAX`, `getcwd(NULL, 0)`, `glob` with `GLOB_TILDE_CHECK`, `shmctl`, `semctl`, `msgctl`, and `mq_notify`.
+  - On some targets, such as aarch64, arm, mips, and powerpc: `opendir`, `scandir`, `glob`, `nftw`, `ftw`, `posix_spawn`, `fcntl`, `lockf`, and `open` for files of 2 GiB and more.
+  - `sysconf(_SC_PAGESIZE)`, `getpagesize`, and `std.heap.pageSize()` return the page size of the kernel.
+  - Programs link again if they use `execvpe`, `dup3`, `mkostemps`, `ptsname_r`, `thrd_equal`, `tss_get`, `cfsetspeed`, `adjtime`, `futimesat`, `bsd_signal`, and others, and on 32-bit targets also `select`, `ppoll`, `setitimer`, `getrusage`, `timerfd_settime`, `cnd_timedwait`, and 14 more.
+  - On 32-bit targets, functions with times or offsets of 64 bits are right, such as `gettimeofday`, `sync_file_range`, `fanotify_mark`, `readahead`, `statvfs`, and `utimes`, and so are the times from `shmctl`, `semctl`, and `msgctl`. In Zig programs, `std.c.clock_gettime` and `std.c.clock_getres` no longer write behind the end of the struct. On most of these targets, the plain names of functions with times are for 32-bit times again, as in musl.
+  - `utimensat`, `futimens`, and `utimes` work for times after January 2038. `ppoll` and `pselect` no longer change the timeout. `cnd_timedwait`, `mtx_timedlock`, and `mtx_trylock` return the right constants, such as `thrd_timedout`. `select` with a huge timeout no longer crashes in Debug. (#329, #338)
+- **`fma`, `fmaf`, and `fmal`:** they no longer call themselves forever on targets without an instruction for them, such as WebAssembly, or with musl on MIPS and for soft-float targets. `@mulAdd` with `f32` and `f64` crashed there for the same reason. (#7, #208)
+- **`log2l` and `log10l` with musl and WASI:** they are exact for all powers of 2 and 10, and so are `@log2` and `@log10` of `f80` and `f128` in programs that link libc. Where `long double` has 128 bits, such as on aarch64, riscv64, and WebAssembly, they were not exact for almost half of all powers of two and some powers of ten. For example, `(int)log2l(8)` was 2 on aarch64. On x86 and x86_64, all powers of two from 2 to 2^63 were right before, but larger and smaller ones could be wrong. (#342)
+- **Debug programs with musl** start on x86, powerpc, powerpc64, powerpc64le, and s390x. They crashed before `main`. (#212)
+- **`pthread_create` with musl** works with attributes from `pthread_attr_init` on 64-bit targets. It failed with `EAGAIN` before. (#212)
+- **`pthread_cancel` with musl:** in static programs, it ends threads that wait in `read`, `write`, `open`, `fcntl` with `F_SETLKW`, `poll`, `select`, `epoll_wait`, `msgrcv`, `mq_receive`, and related functions, or that call one of them later, as in Zig 0.17.1. Before, a program that then called `pthread_join` never ended. `close` can end a canceled thread too, as in musl. In Zig 0.17.1, it did not. `syslog` and similar functions are not interrupted while they hold a lock. (#338)
+- **`printf` on hexagon** with musl no longer prints garbage. (#212)
+- **Many exports with ELF:** the linker for ELF without LLVM could lose an export or crash the compiler if a program has many symbols. (#263)
+- **Programs in QEMU:** programs for riscv64 and loongarch64 no longer crash in QEMU after they set a signal handler. Nothing changes on real hardware. (#242)
+
+### Windows
+
+- **`wazigb` can build programs for x86_64 Windows.** It could not link them before. This also works with `wazigb` for aarch64. (#171, #178)
+- **wazig's own linker for Windows** (`-fno-lld`, `-fno-llvm`, and `wazigb`) can do more. LLD is still the default if LLVM compiles the code. wazig's own linker still cannot link programs for 32-bit x86 or aarch64. (#254, #259, #292, #327)
+  - Zig code from LLVM, C programs with libc, also with `pthread_create`, C++ programs with `-lc++`, and `__declspec(dllexport)` work.
+  - Weak externs that nothing defines are null, also with `-fno-llvm`. If they have a library name, they are null only if the DLL does not have the function.
+  - As with LLD, a library is not searched for a symbol that only weak references need, or that already has a weak definition, unless the object asks for it.
+  - A program can declare the same function with and without `is_dll_import`.
+  - Resources (`.rc`, `.res`, and `.manifest` files) work. They were ignored before, without a message. Two resources with the same type, name, and language are an error, as with LLD.
+  - `wazig build-exe main.zig foo.dll` works without an import library.
+  - DLLs can be loaded at any address, so a program can use two of them.
+  - `-fentry=`, `-fno-entry`, and `-municode` have an effect.
+  - Panics in code from LLVM or C have a stack trace, but only with addresses.
+  - What cannot work is a clear error: a program without an entry point, a variable of a DLL without `is_dll_import` or `__declspec(dllimport)`, `-fllvm -fno-lld` together with `-fincremental`, and programs and DLLs for x86 and UEFI.
+- **Thread-local variables of a DLL that imports nothing:** they work now, with LLD and with wazig's own linker. The first access crashed before. Release builds without libc and without safety checks can be such DLLs. (#327)
+- **Alignment on Windows:** `threadlocal` variables, constants of 16 bytes and more, and data in sections with `$` in their names are aligned with wazig's own linker. Before, SSE instructions could crash. Globals can have an alignment of up to 64 KiB, and a larger one is an error. With LLVM and LLD, the limit is 4096 bytes in a program and 8192 in an object. Larger values were ignored before. (#213, #234, #262)
+- **LTO on Windows:** programs for `x86_64-windows-gnu` link with `-flto`, with and without libc. C++ exceptions also work with it on 32-bit x86. A weak definition in the program itself still does not link with LTO. (#153, #175)
+- **x86_64 programs on Windows on Arm:** programs with threads could hang forever, because a wake-up was lost. `wazigb build` with empty caches did this in 3 of 12 runs. (#192)
+- **`aarch64-windows-msvc`:** programs with debug information compile. (#254)
+- **Large objects and globals:** with wazig's own linker, objects with more than 65,535 relocations in a section work, and Windows starts programs with large globals. (#234)
+
+### LLVM backend
+
+- **Vectors:** these gave wrong results, without a message. They are right now.
+  - Vectors with one element of an unusual size, such as `@Vector(1, u24)` or `@Vector(1, i5)`, and on WebAssembly also `@Vector(1, u8)`. (#199)
+  - Vectors whose elements do not fill whole bytes, such as `@Vector(6, u12)` or `@Vector(24, u7)`, after a load, a store, or a return. (#221)
+  - On WebAssembly with `simd128`: masks of comparisons with 32 or 64 elements, and shifts of 8-bit and 16-bit elements by different amounts, such as `(v << a) >> a`. This also applies to C code. (#246)
+  - On powerpc, powerpc64, mips, mips64, and s390x, which are big-endian, in optimized builds: vectors of `bool` and `u1`, if the number of elements is not a multiple of 8, and vectors with elements of 2 and 4 bits that do not fill whole bytes. The values got lost in a struct, or in the result of `@addWithOverflow` and similar. For example, `@addWithOverflow` of vectors with 3 elements never found an overflow. On mips and mips64, C functions could also get wrong values for `@Vector(2, bool)`. (#342)
+- **Programs with `f16` on WebAssembly with `simd128`:** the compiler never finished if a program compared vectors of `f16`, and in release builds also for other programs. (#235, #246)
+- **Global error unions:** assigning a struct or array literal of `u8` to a global error union could overwrite its error code, so the value was still an error. This happened on native targets and WebAssembly, in Debug and release builds. (#176)
+- **C ABI:** C functions get and return structs and vectors in the same way as with clang on more targets. They got wrong values before, without a message, or the compiler crashed. (#199, #231, #294, #331, #332)
+  - Structs on mips64, 32-bit powerpc, and hexagon, unions on mips, and some structs on aarch64, arm, powerpc64, riscv32, riscv64, and loongarch64.
+  - Vectors on mips, mips64, arm, and powerpc64, small vectors on aarch64, and `@Vector(1, i128)` on x86_64.
+  - Vectors of `bool` on aarch64, arm, mips, and powerpc64.
+  - Structs of more than 16 bytes as arguments of variadic functions on x86_64, x86, and 32-bit MIPS.
+  - Small structs on x86_64 after the registers are used up, `@Vector(1, u64)` on x86_64 macOS, vectors of integers with 8 bytes on x86, and vectors of `f16` on arm.
+  - Structs with one `f32` on big-endian powerpc64, structs with one field and padding on s390x, and vectors on s390x CPUs without vector registers.
+  - Structs of 16 bytes as arguments of variadic functions on aarch64 Windows, if one register is left.
+  - Small vectors on x86_64 Windows, which crashed in Debug mode, and vectors on arm with Android.
+  - Structs of floats with an alignment of 16 on aarch64 after the registers are used up, and on s390x structs with one field that has a larger alignment than its type.
+- **Small results of C functions on aarch64 and arm:** in release builds, a C function in Zig code that returns a small struct, such as three bytes, could return zeros. It returns the right values now. Zig 0.17.1 has the same bug. (#332)
+- **`@cVaArg`:** it works with structs, unions, and vectors, and reads what C functions pass. The compiler crashed before for structs on nearly all targets, and for vectors it crashed or read wrong values. (#331)
+  - These numbers are right too: `f80` and 128-bit integers on x86_64, 128-bit integers on x86 and powerpc64, `f128` on riscv32, `i64` and `f64` on 32-bit Windows, and everything on 32-bit powerpc after the registers are used up.
+  - An empty struct no longer crashes the compiler, with all backends.
+  - For some vectors and a few structs, it is a normal compile error, mostly because clang cannot read them either. [#330](https://github.com/wazig-dev/wazig/issues/330) lists them.
+- **Variadic calls with vectors on WebAssembly:** the values after a vector of at most 16 bytes are right. (#246)
+- **Vectors of `f16` in C functions on WebAssembly:** with `simd128`, they are passed as clang does it. Such calls trapped before. (#322)
+- **Atomic operations on small types:** `@atomicRmw` with `.Add`, `.Sub`, and `.Nand` on integers such as `u5` wraps the result, and `.Max` and `.Min` on packed structs compare only their fields. `@atomicStore` and `.Xchg` are right for packed structs and enums with a signed integer. (#217)
+- **`@cmpxchg` on packed structs:** it compares only the bits of the fields. It could fail for equal values before, and a loop could run forever. This also applies to the self-hosted x86_64 backend. (#204)
+- **Release builds for WebAssembly** no longer stop with `unreachable` if two functions differ only in vectors of pointers and vectors of integers. (#216)
+- **Integers with more than 128 bits:** conversions from and to floats work on all CPUs. LLVM crashed on all but x86. On x86, a value that is too large for the float is infinity. It was a small number before. (#216)
+- **`f80` and `f128`** on targets where C or LLVM does not have them: vectors, packed structs, `@mod`, `@reduce`, and `@bitCast` no longer crash the compiler. (#231, #312)
+- **Tail calls:** `@call(.always_tail, ...)` gives right results for functions that return a large struct. If it passes a new or changed value in memory, such as a large struct or a `?u32`, it is a compile error, even if it happened to work before, because LLVM has no correct way to do this. On RISC-V and LoongArch, a result in memory is an error too. In C functions on x86_64 Windows, so is every vector that is passed in memory, even an unchanged one. These calls on Windows gave wrong code before. (#221, #235, #332)
+- **Inline assembly:** code that changes `x30` on aarch64 or `r14` on arm keeps the return address of its function. `.ymm1 = true` protects `xmm1` on CPUs without AVX. On WebAssembly, functions and constants can be operands. (#199, #216, #243)
+- **Exports with special names and sections:** an export that has the name of a private declaration, such as `main.x`, no longer replaces it. `@export` of a function with a `section` puts it there. (#218)
+- **aarch64 in big-endian mode:** conversions between `f128` and large integers are right. (#235)
+- **Known bugs of LLVM:** a few rare programs still give wrong results or do not compile on mips, powerpc, riscv64, s390x, and hexagon. [#342](https://github.com/wazig-dev/wazig/pull/342) lists them.
+
+### Self-hosted backends
+
+- **Self-hosted aarch64 backend:** it now comes from [canassa/zorg](https://github.com/canassa/zorg) ([§8](#8-port-of-canassazorg)), which passes the behavior tests on Linux and macOS. wazig's own backend could not compile them on macOS: (#20, #21, #25)
+  - `wazigb` is also released for macOS on Apple silicon, built by that backend.
+  - `wazigb build test` works on aarch64. The test runner talks to `build` in the same way as on x86_64.
+  - Programs that `wazigb` builds for arm64 macOS work.
+- **Self-hosted x86_64 backend:** zorg's code generation improvements and fixes. (#22)
+- **Inlining:** the self-hosted x86_64 and aarch64 backends inline small functions in release builds, and on x86_64 also in Debug builds. Pass `-fno-auto-inline`, or set `auto_inline = false` on a `Compile` step, to turn it off. It does not change WebAssembly output. (#22)
+- **`wazigb` with large programs:** it no longer crashes when it reaches the limit of memory mappings on Linux, and it is faster. (#40)
+- **Float comparisons on x86_64:** the self-hosted backend, which is the default for Debug builds on Linux, compiled some `==` and `!=` comparisons of floats incorrectly. `a == c or b == c` could be true when neither was equal, and `a != c or b != c` could be false when one was different. This also happened in `switch`, and it could make `@floor`, `@ceil`, and `std.math.pow` return wrong results. The compiler could also crash on a float comparison in a function that uses many registers. (#9)
+- **Optional error sets on x86_64:** the self-hosted backend compared the wrong bytes for `==` and `!=` on types such as `?anyerror`, so the result could be anything, even for `null == null`. (#12)
+- **`switch` on x86_64:** the self-hosted backend compiled some `switch` expressions incorrectly: (#12, #22)
   - On integers wider than 64 bits, the wrong prong could run, other variables could change, or the compiler could crash.
   - In a function that uses many registers, other variables could change after a `switch` on 33 to 63 bits.
   - A labeled `switch` on a signed integer with more than 128 values could crash the program.
@@ -87,6 +324,70 @@ This document catalogs the compiler, linker, standard library, and C library (`l
   - The compiler crashed when the items were addresses of global variables.
   - With `-fstrip`, a `switch` on a float `==` or `!=` could run the wrong prong when the result was used again later.
   - A `switch` case left the `f80` values that die in it in x87 registers, because its branches jumped past the instructions that free them. A later `long double` calculation in the same thread, even in C or in code that LLVM compiled, could then give NaN instead of its result. It showed as `@sin` of an `f80` failing with `-mcpu=x86_64_v3`. Upstream Zig has the same bug ([#31](https://github.com/wazig-dev/wazig/issues/31)).
+- **Packed structs and optionals:** `==` and `!=` are right in more cases. (#42, #48, #178, #204)
+  - On x86_64, packed structs wider than 128 bits crashed the compiler on CPUs with AVX2, and equal optional packed structs could be different.
+  - On WebAssembly, this affected packed structs wider than 64 bits, optionals of values wider than 64 bits, and `?f16`.
+  - Bits outside of the fields no longer change the result of a comparison or a `switch` on aarch64, or of a `@bitCast` with any of these backends.
+- **`<<|`:** on x86_64, a shift of signed integers of 33 to 64 bits by a constant gave wrong results or crashed the compiler. On WebAssembly, amounts wider than 32 bits, or as large as the number of bits or larger, are right. (#48)
+- **WebAssembly:** these compiled incorrectly or crashed the compiler with the self-hosted backend: (#20, #21)
+  - `@memset` of a 1-byte struct passed by value.
+  - Integer arithmetic in a scope with `@setFloatMode(.optimized)`.
+  - A pointer to a zero-length value, such as `&.{}` as a slice's default, in a constant: it could differ from the same pointer elsewhere.
+- **Atomic operations:** (#207)
+  - On x86_64, a comparison could take the wrong branch if an atomic operation came between the comparison and its use. `@atomicStore` of integers with more than 64 bits stored nothing.
+  - On WebAssembly with `atomics`, results for negative `i8` and `i16` values are right, and `@atomicRmw` works with floats.
+  - On x86_64 and WebAssembly, `.Add`, `.Sub`, and `.Nand` on types such as `u5` wrap the result.
+  - On aarch64, `@atomicLoad` and `@atomicStore` work for integers with more than 64 bits.
+- **C functions on aarch64:** small integers and `bool` from C code are right, also if C leaves other values in the upper bits of the register. (#178)
+- **C functions on x86_64 Windows:** they keep `xmm6` to `xmm15`, as C code expects. C code that called such a function got wrong values before, without a message. Windows programs from this backend get 0.3% larger. (#325)
+- **`@cVaArg` and vectors in C functions:** on x86_64 and aarch64, structs and vectors are passed and read as clang does it. The compiler crashed or read wrong values before. On x86_64 Windows, `@cVaArg` of vectors with more than 16 bytes is still an error. (#315)
+- **C functions on WebAssembly:** vectors are passed as clang does it with `simd128`. This is also true for vectors of `bool`, with and without `simd128`, and for vectors as results with `callconv(.{ .wasm_multivalue = .{} })`. Structs and vectors as arguments of variadic functions are right. (#231, #272, #322)
+- **Pointers far past a global:** a pointer 4 GiB or more past the start of a global, or 2 GiB on WebAssembly, no longer crashes the compiler for x86_64 and WebAssembly. (#118)
+- **WebAssembly objects that LLD links:** `@tagName` and `@errorName` no longer return wrong strings. (#142)
+- **WebAssembly data with the index of a function:** the optimizer no longer makes such an index wrong. (#271)
+- **Targets without a backend:** with `-fno-llvm`, or in `wazigb`, arm, powerpc, and 32-bit x86 give a clear error instead of a crash. (#254)
+
+### All backends
+
+- **`--error-limit` of the compiler:** every value works or gives a normal compile error. Many values crashed the compiler or gave wrong results before. (#47)
+- **`switch` on the addresses of globals:** it also compiles with the LLVM, C, and self-hosted WebAssembly backends. The self-hosted aarch64 backend still rejects it. (#41)
+- **Division of floats without hardware support:** some results were wrong by one unit: 12% of the normal results of `f80`, and 40% of the subnormal results of `f32`, `f64`, and `f128`, some of `f128` by more. All subnormal results of `f80` were zero. This affects `f80` on all targets without x87, `f128` almost everywhere, and `f32` and `f64` on targets without an FPU. (#301)
+- **Structs with an unaligned field on x86_64:** a struct such as `extern struct { a: u8, b: u64 align(1) }` is passed to C functions as in C. With LLVM, it lost bytes before, also between two Zig functions. The self-hosted backend crashed the compiler. Structs of arrays of arrays of floats, and structs with an alignment of 16 or more, are also passed as in C. The self-hosted backend still crashes for some of them, such as `extern struct { a: u64 align(16) }` ([#289](https://github.com/wazig-dev/wazig/issues/289)). (#332)
+- **Exported constants** that are not declarations keep their `align`. (#262)
+- **Exporting a value without a size,** such as a `[0]u8`, or a function that only exists at compile time, is a compile error. It crashed the compiler with LLVM, with the old ELF linker, and for WebAssembly. wazig's own linkers for ELF and Mach-O accepted it. (#183)
+
+### C backend
+
+- **Integers:** these gave wrong results: casts of negative integers to `i128`, `@truncate` to unusual signed widths, `@clz` and `@popCount` of negative integers with unusual widths, and `@divFloor` and `@divCeil` of integers with more than 128 bits. All operations with integers of 65 to 128 bits are right on powerpc, mips, and arm. (#252, #284)
+- **Floats:** `@mod` is right if the quotient is not exact, and for `-0.0`. `f128` is right on 32-bit powerpc. With GCC for 32-bit arm and hard-float, all operations with `f16` were wrong without `-mfp16-format=ieee`. Now such code does not compile, and the error names the option. (#252, #284, #301)
+- **Packed structs and atomic operations:** comparisons, `switch`, `@cmpxchg`, `.Max`, and `.Min` ignore the bits outside of the fields, and small integers wrap. (#204, #207, #217)
+- **Exports with the same name:** the C code has only one definition, so it compiles. (#252)
+- **More code compiles:** `@setFloatMode(.optimized)`, `@tagName` of enums with 128 bits and more, `@bitCast` from `[4]bool` to a vector (also with the self-hosted aarch64 backend), and exported constants that nothing else uses. `noinline` has an effect. (#204, #252)
+
+### Thread sanitizer
+
+- **musl:** programs with `-fsanitize-thread` or `-fsanitize=thread` work with musl, static and shared. Static ones did not link before. On powerpc64, mips64, and s390x, the thread sanitizer needs glibc. That is an error now instead of a crash, and so are static programs with a libc installation or with `-fno-compiler-rt`. (#307)
+- **NetBSD:** the thread sanitizer compiles for x86_64 NetBSD. It was not run there. (#307)
+
+### Standard library, `translate-c`, and releases
+
+- **Release files:** every archive is a `.tzst` file, including for Windows, and the names no longer have the version, such as `wazig-x86_64-windows.tzst` and `wazigi.tzst`. Releases no longer include `SHA256SUMS` or `SOURCE.txt`: `ghr` checks the SHA-256 that GitHub keeps for each file and its attestation. (#72)
+- **`translate-c`:** updated to version 2.0.2 with fixes from [wazig-dev/translate-c](https://github.com/wazig-dev/translate-c) and [wazig-dev/arocc](https://github.com/wazig-dev/arocc): (#79)
+  - `wchar.h`, `wctype.h`, and the socket headers translate for WASI, and so does CPython's `Python.h`.
+  - Structs with alignment from a typedef, or with both `packed` and `aligned`, had the wrong size without a warning. Now they have the same layout as in C.
+  - Code that reads an array member through a pointer to `const` compiles.
+  - Functions that use `__builtin_rotateleft32`, `__builtin_clzll`, `__builtin_memmove`, `__builtin_prefetch`, or similar builtins are translated.
+  - Valid code that reads `_Atomic` pointers is no longer rejected.
+  - Aro's headers come before all other system headers.
+- **Copying files on macOS:** these bugs in `std.Io` are fixed. It no longer uses `fcopyfile`, so `std.Io.Threaded.UseFcopyfile` and `std.Io.Threaded.use_fcopyfile` are gone. (#82)
+  - Sending a whole file to a pipe with `sendFileAll` never finished, or panicked in Debug builds. This affected `wazig translate-c file.h | cat`.
+  - Sending a file to a socket could do the same, or send wrong data.
+  - A copy could leave out data and still report the full size, for example when the same open file was copied twice.
+  - `Dir.copyFile` could report success and leave an empty file when the copy failed partway.
+- **Copying a growing file on Linux:** `Dir.copyFile` no longer panics when something appends to the file during the copy. (#82)
+- **`std.heap.page_allocator`:** programs that use it no longer crash when they reach the limit of memory mappings on Linux. (#40)
+- **`std.mem`:** `eql` and `findDiff` also compare arrays and structs, and `eql` and the linear searches are faster. (#24)
+- **Upstream Zig:** fixes that zorg picked from Zig's `master`, to Sema, `std.math.big.int`, `std.Io`, `std.math`, `std.Random`, and the self-hosted x86_64 backend ([§8](#8-port-of-canassazorg)). (#19)
 
 ## v1.0.0-beta.2
 

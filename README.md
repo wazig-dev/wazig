@@ -5,7 +5,7 @@
 This source tree builds three compilers:
 
 - **`wazig`** runs natively on Linux, macOS, and Windows and includes LLVM, Clang, and LLD. Use it like `zig`.
-- **`wazigb`** runs natively on Linux and uses only Zig's self-hosted backends, without LLVM.
+- **`wazigb`** runs natively on Linux, and on macOS with Apple silicon, and uses only Zig's self-hosted backends, without LLVM.
 - **`wazigi`** runs on WebAssembly (`wasm64-wasip3`), in a sandbox, without LLVM.
 
 See [what has changed from Zig](wazig-changes.md).
@@ -21,7 +21,7 @@ AI tools are used in the development of this project. Upstream Zig does not acce
 Install a release with [`ghr`](https://cataggar.github.io/ghr/) v0.11.1 or later:
 
 ```sh
-ghr install wazig-dev/wazig@v1.0.0-beta.2
+ghr install wazig-dev/wazig@v1.0.0-beta.3
 wazig env
 ```
 
