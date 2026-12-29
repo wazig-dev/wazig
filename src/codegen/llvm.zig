@@ -2995,6 +2995,12 @@ pub const Object = struct {
     ) Allocator.Error!Builder.Type {
         const zcu = o.zcu;
         const llvm_ty = try o.lowerType(ty, .as_value);
+        if (cc == .wasm_mvp and ty.isVector(zcu) and ty.childType(zcu).toIntern() == .f16_type and
+            !zcu.getTarget().cpu.has(.wasm, .fp16))
+        {
+            // With `simd128`, LLVM splits a vector of `half` into its elements, but not a vector of `i16`.
+            return o.builder.vectorType(.normal, ty.vectorLen(zcu), .i16);
+        }
         if (cc == .auto or !isSingleElementVector(ty, zcu)) return llvm_ty;
 
         const size = ty.abiSize(zcu);

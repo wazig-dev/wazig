@@ -175,13 +175,19 @@ fn resolveValue(self: *FuncGen, val: Value) Allocator.Error!Builder.Constant {
     }
 }
 
+/// Whether `ty` is a vector with one element of the type `elem_ty`.
+fn isVectorOf(ty: Builder.Type, elem_ty: Builder.Type, builder: *const Builder) bool {
+    return ty.isVector(builder) and ty.vectorLen(builder) == 1 and ty.childType(builder) == elem_ty;
+}
+
 /// Converts a by-value argument or result from `Object.lowerAbiType`.
 fn fromAbiValue(fg: *FuncGen, val: Builder.Value, ty: Type) Allocator.Error!Builder.Value {
     const o = fg.object;
-    if (!isSingleElementVector(ty, o.zcu)) return val;
+    if (!ty.isVector(o.zcu) or isByRef(ty, o.zcu)) return val;
     const abi_ty = val.typeOfWip(&fg.wip);
-    if (abi_ty == try o.lowerType(ty, .as_value)) return val;
-    if (abi_ty.isVector(&o.builder) and abi_ty.vectorLen(&o.builder) == 1) return fg.wip.extractElement(val, .@"0", "");
+    const llvm_ty = try o.lowerType(ty, .as_value);
+    if (abi_ty == llvm_ty) return val;
+    if (isVectorOf(abi_ty, llvm_ty, &o.builder)) return fg.wip.extractElement(val, .@"0", "");
 
     const ptr = try fg.buildAlloca(abi_ty, .fromByteUnits(16));
     _ = try fg.wip.store(.normal, val, ptr, .fromByteUnits(16));
@@ -196,8 +202,9 @@ fn toAbiValue(
     abi_ty: Builder.Type,
 ) Allocator.Error!Builder.Value {
     const o = fg.object;
-    if (val.typeOfWip(&fg.wip) == abi_ty) return val;
-    if (abi_ty.isVector(&o.builder) and abi_ty.vectorLen(&o.builder) == 1) {
+    const llvm_ty = val.typeOfWip(&fg.wip);
+    if (llvm_ty == abi_ty) return val;
+    if (isVectorOf(abi_ty, llvm_ty, &o.builder)) {
         return fg.wip.insertElement(try o.builder.poisonValue(abi_ty), val, .@"0", "");
     }
 

@@ -18,7 +18,10 @@ pub const Class = union(enum) {
     indirect,
     /// A vector of less than 16 bytes, in the low lanes of a `v128`.
     small_vector,
-    /// Several values of the same type. A result with more than one value is in memory.
+    /// A vector of `bool` as a `v128` with one lane for each element. Only the lowest bit of a lane is defined.
+    bool_vector,
+    /// Several values of the same type. For `bool`, only the lowest bit of a value is defined. A result with
+    /// more than one value is in memory, unless the calling convention is `wasm_multivalue`.
     unrolled: struct {
         elem_type: Type,
         len: u32,
@@ -49,6 +52,7 @@ pub const MultiValueParamClass = union(enum) {
     },
     indirect,
     small_vector,
+    bool_vector,
     unrolled: struct {
         elem_type: Type,
         len: u32,
@@ -63,6 +67,7 @@ pub const MultiValueReturnClass = union(enum) {
     },
     indirect,
     small_vector,
+    bool_vector,
     unrolled: struct {
         elem_type: Type,
         len: u32,
@@ -122,7 +127,7 @@ fn collectMultiValueStructFields(
                     wasm_count.* += 1;
                 }
             },
-            .small_vector, .indirect => return false,
+            .small_vector, .bool_vector, .indirect => return false,
         }
     }
     return true;
@@ -133,6 +138,7 @@ pub fn classifyParamMultiValue(ty: Type, zcu: *const Zcu, target: *const Target)
         .direct => |scalar_ty| return .{ .direct = scalar_ty },
         .double_i64 => return .double_i64,
         .small_vector => return .small_vector,
+        .bool_vector => return .bool_vector,
         .unrolled => |vec| return .{ .unrolled = .{ .elem_type = vec.elem_type, .len = vec.len } },
         .indirect => {},
     }
@@ -178,6 +184,7 @@ pub fn classifyReturnMultiValue(ty: Type, zcu: *const Zcu, target: *const Target
             } };
         },
         .small_vector => return .small_vector,
+        .bool_vector => return .bool_vector,
         .unrolled => |vec| return .{ .unrolled = .{ .elem_type = vec.elem_type, .len = vec.len } },
         .indirect => {},
     }
@@ -222,11 +229,20 @@ pub fn classifyType(ty: Type, zcu: *const Zcu, target: *const Target) Class {
     };
 }
 
+/// Whether C stores a value of this type with one bit for each element. Zig code from this backend uses one byte.
+pub fn isBoolVector(ty: Type, zcu: *const Zcu) bool {
+    return ty.zigTypeTag(zcu) == .vector and ty.childType(zcu).toIntern() == .bool_type;
+}
+
 /// Clang passes vectors to LLVM as they are, so this follows how LLVM splits or widens them.
 fn classifyVector(ty: Type, zcu: *const Zcu, target: *const Target) Class {
     const elem_type = ty.childType(zcu);
     const elem_bits = elem_type.bitSize(zcu);
     const len = ty.vectorLen(zcu);
+    if (isBoolVector(ty, zcu) and target.cpu.has(.wasm, .simd128)) switch (len) {
+        2, 4, 8, 16 => return .bool_vector,
+        else => {},
+    };
     switch (elem_bits) {
         8, 16, 32, 64 => if (target.cpu.has(.wasm, .simd128)) {
             const widened_bits = std.math.ceilPowerOfTwoAssert(u64, len) * elem_bits;
@@ -238,8 +254,11 @@ fn classifyVector(ty: Type, zcu: *const Zcu, target: *const Target) Class {
             // LLVM widens other lengths only once, to the next power of two.
             if (std.math.isPowerOfTwo(len) or widened_bits == 128) return .small_vector;
         },
-        128 => return .{ .unrolled = .{ .elem_type = .u64, .len = len * 2 } },
-        else => {},
+        // C has only elements of 128 bits here. Others just have to work between functions of this backend.
+        else => if (elem_bits > 64) return .{ .unrolled = .{
+            .elem_type = .u64,
+            .len = len *| @as(u32, @intCast(@divExact(elem_type.abiSize(zcu), 8))),
+        } },
     }
     return .{ .unrolled = .{ .elem_type = elem_type, .len = len } };
 }

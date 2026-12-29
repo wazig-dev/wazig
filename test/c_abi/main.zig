@@ -469,7 +469,6 @@ test "long double" {
 
 comptime {
     skip: {
-        if (builtin.zig_backend == .stage2_wasm) break :skip;
         if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) break :skip;
 
         _ = struct {
@@ -492,7 +491,6 @@ extern fn c_vector_2_bool(@Vector(2, bool)) void;
 extern fn c_test_vector_2_bool() void;
 
 test "@Vector(2, bool)" {
-    if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest;
     if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     if (have_small_bool_vector_results_from_c) {
@@ -509,7 +507,6 @@ test "@Vector(2, bool)" {
 
 comptime {
     skip: {
-        if (builtin.zig_backend == .stage2_wasm) break :skip;
         if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) break :skip;
 
         _ = struct {
@@ -536,7 +533,6 @@ extern fn c_vector_4_bool(@Vector(4, bool)) void;
 extern fn c_test_vector_4_bool() void;
 
 test "@Vector(4, bool)" {
-    if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest;
     if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     if (have_small_bool_vector_results_from_c) {
@@ -557,7 +553,6 @@ test "@Vector(4, bool)" {
 
 comptime {
     skip: {
-        if (builtin.zig_backend == .stage2_wasm) break :skip;
         if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) break :skip;
 
         _ = struct {
@@ -592,7 +587,6 @@ extern fn c_vector_8_bool(@Vector(8, bool)) void;
 extern fn c_test_vector_8_bool() void;
 
 test "@Vector(8, bool)" {
-    if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest;
     if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const vec = c_ret_vector_8_bool();
@@ -619,7 +613,6 @@ test "@Vector(8, bool)" {
 
 comptime {
     skip: {
-        if (builtin.zig_backend == .stage2_wasm) break :skip;
         if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) break :skip;
 
         _ = struct {
@@ -670,7 +663,6 @@ extern fn c_vector_16_bool(@Vector(16, bool)) void;
 extern fn c_test_vector_16_bool() void;
 
 test "@Vector(16, bool)" {
-    if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest;
     if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const vec = c_ret_vector_16_bool();
@@ -713,7 +705,6 @@ test "@Vector(16, bool)" {
 
 comptime {
     skip: {
-        if (builtin.zig_backend == .stage2_wasm) break :skip;
         if (builtin.zig_backend == .stage2_aarch64) break :skip;
         if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) break :skip;
 
@@ -797,7 +788,6 @@ extern fn c_vector_32_bool(@Vector(32, bool)) void;
 extern fn c_test_vector_32_bool() void;
 
 test "@Vector(32, bool)" {
-    if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) return error.SkipZigTest;
 
@@ -873,7 +863,6 @@ test "@Vector(32, bool)" {
 
 comptime {
     skip: {
-        if (builtin.zig_backend == .stage2_wasm) break :skip;
         if (builtin.zig_backend == .stage2_aarch64) break :skip;
         if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) break :skip;
 
@@ -1021,7 +1010,6 @@ extern fn c_vector_64_bool(@Vector(64, bool)) void;
 extern fn c_test_vector_64_bool() void;
 
 test "@Vector(64, bool)" {
-    if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.cpu.arch == .x86) return error.SkipZigTest;
 
@@ -1161,7 +1149,6 @@ test "@Vector(64, bool)" {
 
 comptime {
     skip: {
-        if (builtin.zig_backend == .stage2_wasm) break :skip;
         if (builtin.zig_backend == .stage2_aarch64) break :skip;
         if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) break :skip;
 
@@ -1437,7 +1424,6 @@ extern fn c_vector_128_bool(@Vector(128, bool)) void;
 extern fn c_test_vector_128_bool() void;
 
 test "@Vector(128, bool)" {
-    if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) return error.SkipZigTest;
 
@@ -1705,7 +1691,6 @@ test "@Vector(128, bool)" {
 
 comptime {
     skip: {
-        if (builtin.zig_backend == .stage2_wasm) break :skip;
         if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) break :skip;
 
         _ = struct {
@@ -2236,7 +2221,6 @@ extern fn c_vector_256_bool(@Vector(256, bool)) void;
 extern fn c_test_vector_256_bool() void;
 
 test "@Vector(256, bool)" {
-    if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest;
     if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const vec = c_ret_vector_256_bool();
@@ -2759,7 +2743,6 @@ test "@Vector(256, bool)" {
 
 comptime {
     skip: {
-        if (builtin.zig_backend == .stage2_wasm) break :skip;
         if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) break :skip;
 
         _ = struct {
@@ -3802,7 +3785,6 @@ extern fn c_vector_512_bool(@Vector(512, bool)) void;
 extern fn c_test_vector_512_bool() void;
 
 test "@Vector(512, bool)" {
-    if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest;
     if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const vec = c_ret_vector_512_bool();
@@ -17596,12 +17578,16 @@ const VariadicVectors = struct {
         });
 
         var in: [10 * len]T = undefined;
-        for (&in, 1..) |*x, i| x.* = if (@typeInfo(T) == .float) @floatFromInt(i) else @truncate(i);
+        for (&in, 1..) |*x, i| x.* = switch (@typeInfo(T)) {
+            .bool => i % 3 == 0,
+            .float => @floatFromInt(i),
+            else => @truncate(i),
+        };
         var v: [10]V = undefined;
         for (&v, 0..) |*x, i| x.* = in[i * len ..][0..len].*;
 
         // For WebAssembly, clang aligns the arguments to only 16 bytes, but aligns more to read larger vectors.
-        const llvm_can_pass = @sizeOf(V) <= 16 or !builtin.cpu.arch.isWasm();
+        const llvm_can_pass = @bitSizeOf(V) <= 128 or !builtin.cpu.arch.isWasm();
 
         var out: [10 * len]T = undefined;
         if (builtin.zig_backend != .stage2_llvm or llvm_can_pass) {
@@ -17669,6 +17655,94 @@ test "vectors as variadic arguments" {
     try VariadicVectors.check(2, f64);
     try VariadicVectors.check(4, f64);
     try VariadicVectors.check(8, f64);
+    if (!builtin.cpu.arch.isWasm()) return; // TODO
+    try VariadicVectors.check(1, f16);
+    try VariadicVectors.check(4, f16);
+    try VariadicVectors.check(4, bool);
+    try VariadicVectors.check(32, bool);
+    try VariadicVectors.check(64, bool);
+}
+
+fn CopyVectors(comptime len: comptime_int, comptime T: type) type {
+    return struct {
+        const V = @Vector(len, T);
+        const size = if (T == bool) @divCeil(len, 8) else len * @sizeOf(T);
+        const Load = fn ([*]const u8) callconv(.c) V;
+        const Store = fn (V, V, [*]u8) callconv(.c) void;
+        const Copy = fn (*const Load, *const Store, [*]const u8, [*]u8) callconv(.c) void;
+
+        const name = std.fmt.comptimePrint("{d}_{s}", .{ len, @typeName(T) });
+        const c_load = @extern(*const Load, .{ .name = "c_load_vector_" ++ name });
+        const c_store = @extern(*const Store, .{ .name = "c_store_vectors_" ++ name });
+        const c_copy = @extern(*const Copy, .{ .name = "c_copy_vectors_" ++ name });
+
+        fn load(in: [*]const u8) callconv(.c) V {
+            var result: [len]T = undefined;
+            if (T == bool) {
+                for (&result, 0..) |*x, i| x.* = in[i / 8] >> @intCast(i % 8) & 1 != 0;
+            } else @memcpy(std.mem.asBytes(&result), in);
+            return result;
+        }
+
+        fn store(a: V, b: V, out: [*]u8) callconv(.c) void {
+            for ([_][len]T{ a, b }, 0..) |v, vector_index| {
+                const bytes = out[vector_index * size ..][0..size];
+                if (T == bool) {
+                    @memset(bytes, 0);
+                    for (v, 0..) |x, i| if (x) {
+                        bytes[i / 8] |= @as(u8, 1) << @intCast(i % 8);
+                    };
+                } else @memcpy(bytes, std.mem.asBytes(&v));
+            }
+        }
+
+        fn copy(l: *const Load, s: *const Store, in: [*]const u8, out: [*]u8) callconv(.c) void {
+            s(l(in), l(in + size), out);
+        }
+
+        /// LLVM expects that these bits are zero, but sets them in some cases.
+        fn clearUnusedBits(bytes: *[2 * size]u8) void {
+            if (T != bool or len % 8 == 0) return;
+            for ([_]usize{ size - 1, 2 * size - 1 }) |i| bytes[i] &= (1 << len % 8) - 1;
+        }
+
+        fn check() !void {
+            var prng: std.Random.DefaultPrng = .init(len);
+            for (0..10) |_| {
+                var in: [2 * size]u8 = undefined;
+                prng.fill(&in);
+                clearUnusedBits(&in);
+                for ([_]*const Load{ c_load, &load }) |l| {
+                    for ([_]*const Store{ c_store, &store }) |s| {
+                        for ([_]*const Copy{ c_copy, &copy }) |c| {
+                            var out: [2 * size]u8 = undefined;
+                            c(l, s, &in, &out);
+                            clearUnusedBits(&out);
+                            try expectEqual(in, out);
+                        }
+                    }
+                }
+            }
+        }
+    };
+}
+
+test "vectors of bool and f16 for WebAssembly" {
+    if (!builtin.cpu.arch.isWasm()) return error.SkipZigTest;
+
+    try CopyVectors(1, bool).check();
+    try CopyVectors(2, bool).check();
+    try CopyVectors(3, bool).check();
+    try CopyVectors(4, bool).check();
+    try CopyVectors(8, bool).check();
+    try CopyVectors(12, bool).check();
+    try CopyVectors(16, bool).check();
+    try CopyVectors(33, bool).check();
+    try CopyVectors(1, f16).check();
+    try CopyVectors(3, f16).check();
+    try CopyVectors(4, f16).check();
+    try CopyVectors(8, f16).check();
+    try CopyVectors(16, f16).check();
 }
 
 test "small vectors after the registers are used up" {

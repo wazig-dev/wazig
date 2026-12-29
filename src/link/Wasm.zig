@@ -8242,7 +8242,7 @@ fn convertZcuFnType(
                 .direct => |scalar_type| {
                     try returns_buffer.append(gpa, CodeGen.typeToValtype(scalar_type, zcu, target));
                 },
-                .small_vector => try returns_buffer.append(gpa, .v128),
+                .small_vector, .bool_vector => try returns_buffer.append(gpa, .v128),
                 .double_i64, .indirect => unreachable,
                 .unrolled => |vector| {
                     assert(vector.len == 1);
@@ -8254,17 +8254,18 @@ fn convertZcuFnType(
                 .direct => |scalar_type| {
                     try returns_buffer.append(gpa, CodeGen.typeToValtype(scalar_type, zcu, target));
                 },
-                .small_vector => try returns_buffer.append(gpa, .v128),
+                .small_vector, .bool_vector => try returns_buffer.append(gpa, .v128),
                 .fields => |fields| {
                     for (fields.items[0..fields.len]) |field| {
                         try returns_buffer.append(gpa, CodeGen.typeToValtype(field.ty, zcu, target));
                     }
                 },
                 .indirect => unreachable,
-                .unrolled => |vector| {
-                    assert(vector.len == 1);
-                    try returns_buffer.append(gpa, CodeGen.typeToValtype(vector.elem_type, zcu, target));
-                },
+                .unrolled => |vector| try returns_buffer.appendNTimes(
+                    gpa,
+                    CodeGen.typeToValtype(vector.elem_type, zcu, target),
+                    vector.len,
+                ),
             }
         } else if (cc == .auto) {
             switch (CodeGen.classifyAutoReturn(return_type, zcu, target)) {
@@ -8295,7 +8296,7 @@ fn convertZcuFnType(
                     .direct => |scalar_type| {
                         try params_buffer.append(gpa, CodeGen.typeToValtype(scalar_type, zcu, target));
                     },
-                    .small_vector => try params_buffer.append(gpa, .v128),
+                    .small_vector, .bool_vector => try params_buffer.append(gpa, .v128),
                     .double_i64 => {
                         try params_buffer.append(gpa, .i64);
                         try params_buffer.append(gpa, .i64);
@@ -8315,7 +8316,7 @@ fn convertZcuFnType(
                     .direct => |scalar_type| {
                         try params_buffer.append(gpa, CodeGen.typeToValtype(scalar_type, zcu, target));
                     },
-                    .small_vector => try params_buffer.append(gpa, .v128),
+                    .small_vector, .bool_vector => try params_buffer.append(gpa, .v128),
                     .double_i64 => {
                         try params_buffer.append(gpa, .i64);
                         try params_buffer.append(gpa, .i64);

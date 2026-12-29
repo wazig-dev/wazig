@@ -16987,6 +16987,18 @@ SECOND_VECTOR_1(double, double)
 SECOND_VECTOR_1(i128, __int128)
 #endif
 
+/* Clang generates wrong code for `vector[i] = x` if the elements are `bool`. */
+#define SET_ELEMENTS(vector, len, type, elements) do { \
+        const type *elems = elements; \
+        if (_Generic((type)0, bool: 1, default: 0)) { \
+            char bits[sizeof(*(vector))] = { 0 }; \
+            for (int j = 0; j < len; j++) if (elems[j]) bits[j / 8] |= 1 << j % 8; \
+            memcpy(vector, bits, sizeof(bits)); \
+        } else { \
+            memcpy(vector, elems, len * sizeof(type)); \
+        } \
+    } while (0)
+
 /* The integers show if the size of a vector is wrong. There are more vectors than registers for them. */
 #define VARIADIC_VECTORS(len, name, type) \
     void c_read_variadic_vectors_##len##_##name(type *out, ...) { \
@@ -16995,14 +17007,14 @@ SECOND_VECTOR_1(i128, __int128)
         for (int i = 0; i < 10; i++) { \
             assert_or_panic(va_arg(ap, int) == i); \
             Vector_##len##_##name v = va_arg(ap, Vector_##len##_##name); \
-            memcpy(out + i * len, &v, len * sizeof(type)); \
+            for (int j = 0; j < len; j++) out[i * len + j] = v[j]; \
         } \
         assert_or_panic(va_arg(ap, int) == 10); \
         va_end(ap); \
     } \
     void c_pass_variadic_vectors_##len##_##name(void (*read)(type *out, ...), type *out, const type *in) { \
         Vector_##len##_##name v[10]; \
-        for (int i = 0; i < 10; i++) memcpy(&v[i], in + i * len, len * sizeof(type)); \
+        for (int i = 0; i < 10; i++) SET_ELEMENTS(&v[i], len, type, in + i * len); \
         read(out, 0, v[0], 1, v[1], 2, v[2], 3, v[3], 4, v[4], 5, v[5], 6, v[6], 7, v[7], 8, v[8], 9, v[9], 10); \
     }
 VARIADIC_VECTORS(1, u8, uint8_t)
@@ -17039,3 +17051,47 @@ int c_call_sum_vectors(SumVectors *sum) {
     };
     return sum(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], 21, v[10], 24);
 }
+
+#ifdef __wasm__
+typedef __fp16 Vector_1_f16 __attribute__((ext_vector_type(1)));
+typedef __fp16 Vector_4_f16 __attribute__((ext_vector_type(4)));
+VARIADIC_VECTORS(1, f16, __fp16)
+VARIADIC_VECTORS(4, f16, __fp16)
+VARIADIC_VECTORS(4, bool, bool)
+VARIADIC_VECTORS(32, bool, bool)
+VARIADIC_VECTORS(64, bool, bool)
+
+/* For a `bool`, clang only defines the lowest bit. This passes the bits of the elements after it too. */
+#define COPY_VECTORS(len, name, type, size) \
+    typedef type Copied_##len##_##name __attribute__((ext_vector_type(len))); \
+    Copied_##len##_##name c_load_vector_##len##_##name(const char *in) { \
+        Copied_##len##_##name v; \
+        memcpy(&v, in, size); \
+        return v; \
+    } \
+    void c_store_vectors_##len##_##name(Copied_##len##_##name a, Copied_##len##_##name b, char *out) { \
+        memcpy(out, &a, size); \
+        memcpy(out + size, &b, size); \
+    } \
+    void c_copy_vectors_##len##_##name( \
+        Copied_##len##_##name (*load)(const char *in), \
+        void (*store)(Copied_##len##_##name a, Copied_##len##_##name b, char *out), \
+        const char *in, \
+        char *out \
+    ) { \
+        store(load(in), load(in + size), out); \
+    }
+COPY_VECTORS(1, bool, bool, 1)
+COPY_VECTORS(2, bool, bool, 1)
+COPY_VECTORS(3, bool, bool, 1)
+COPY_VECTORS(4, bool, bool, 1)
+COPY_VECTORS(8, bool, bool, 1)
+COPY_VECTORS(12, bool, bool, 2)
+COPY_VECTORS(16, bool, bool, 2)
+COPY_VECTORS(33, bool, bool, 5)
+COPY_VECTORS(1, f16, __fp16, 2)
+COPY_VECTORS(3, f16, __fp16, 6)
+COPY_VECTORS(4, f16, __fp16, 8)
+COPY_VECTORS(8, f16, __fp16, 16)
+COPY_VECTORS(16, f16, __fp16, 32)
+#endif

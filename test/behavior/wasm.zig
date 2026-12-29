@@ -1,5 +1,6 @@
 const std = @import("std");
 const expect = std.testing.expect;
+const expectEqual = std.testing.expectEqual;
 const builtin = @import("builtin");
 
 test "memory size and grow" {
@@ -2340,6 +2341,54 @@ test "wasm_multivalue calling convention (#229)" {
     try expect(five.c == 9.5);
     try expect(five.d == 12.5);
     try expect(five.e == (4 ^ 9));
+}
+
+test "vectors as wasm_multivalue results" {
+    if (builtin.zig_backend != .stage2_wasm) return error.SkipZigTest;
+    if (comptime !std.Target.wasm.featureSetHas(builtin.cpu.features, .multivalue)) return error.SkipZigTest;
+
+    const S = struct {
+        const cc: std.lang.CallingConvention = .{ .wasm_multivalue = .{} };
+        const Floats = extern struct { a: f64, b: f64, c: f64 };
+        const Ints = extern struct { a: u32, b: u32, c: u32 };
+        const Halves = extern struct { a: u64, b: u64 };
+
+        fn floatVector(x: f64) callconv(cc) @Vector(3, f64) {
+            return .{ x, x + 1, x + 2 };
+        }
+        fn floatStruct(x: f64) callconv(cc) Floats {
+            return .{ .a = x, .b = x + 1, .c = x + 2 };
+        }
+        fn boolVector(x: u32) callconv(cc) @Vector(3, bool) {
+            const result: [3]bool = .{ x == 1, x == 2, x != 1 };
+            return result;
+        }
+        fn intStruct(x: u32) callconv(cc) Ints {
+            return .{ .a = x, .b = x + 1, .c = x + 2 };
+        }
+        fn wideVector(x: u64) callconv(cc) @Vector(1, u128) {
+            return .{@as(u128, x + 1) << 64 | x};
+        }
+        fn copy96(x: @Vector(2, u96)) callconv(cc) @Vector(2, u96) {
+            return x;
+        }
+
+        // An indirect call traps if the WebAssembly types of the functions are different.
+        fn call(comptime Result: type, f: anytype, x: anytype) Result {
+            var ptr: *const fn (@TypeOf(x)) callconv(cc) Result = @ptrCast(f);
+            _ = &ptr;
+            return ptr(x);
+        }
+    };
+
+    try expectEqual(S.Floats{ .a = 1, .b = 2, .c = 3 }, S.call(S.Floats, &S.floatVector, @as(f64, 1)));
+    try expectEqual([3]f64{ 1, 2, 3 }, @as([3]f64, S.call(@Vector(3, f64), &S.floatStruct, @as(f64, 1))));
+    try expectEqual(S.Ints{ .a = 0, .b = 1, .c = 1 }, S.call(S.Ints, &S.boolVector, @as(u32, 2)));
+    // Clang only defines the lowest bit of each value.
+    try expectEqual([3]bool{ false, true, false }, @as([3]bool, S.call(@Vector(3, bool), &S.intStruct, @as(u32, 2))));
+    try expectEqual(S.Halves{ .a = 5, .b = 6 }, S.call(S.Halves, &S.wideVector, @as(u64, 5)));
+    const wide: @Vector(2, u96) = .{ 1 << 90 | 1, 1 << 80 | 2 };
+    try expectEqual(@as([2]u96, wide), @as([2]u96, S.call(@Vector(2, u96), &S.copy96, wide)));
 }
 
 test "wasm tail calls: return_call and return_call_indirect (#230)" {
