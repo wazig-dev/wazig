@@ -1283,8 +1283,7 @@ fn appendStackPointerGlobalIndex(
         });
         appendUlebRelocPlaceholder(code);
     } else {
-        const sp_global: Wasm.GlobalIndex = .stack_pointer;
-        writeUleb128(code, @backingInt(sp_global));
+        writeUleb128(code, @backingInt(Wasm.GlobalIndex.stackPointer(wasm)));
     }
 }
 

@@ -1614,6 +1614,7 @@ fn resolveSymbol(
                         source_location.addNote(&err, "imported as '{s}' here", .{ptr.name.slice(wasm)});
                         return;
                     }
+                    if (symbol.flags.explicit_name) gop.value_ptr.flags.explicit_name = true;
                 }
             } else {
                 gop.value_ptr.* = .{
@@ -1667,6 +1668,7 @@ fn resolveSymbol(
                         source_location.addNote(&err, "imported as '{s}' here", .{ptr.name.slice(wasm)});
                         return;
                     }
+                    if (symbol.flags.explicit_name) gop.value_ptr.flags.explicit_name = true;
                 }
             } else {
                 gop.value_ptr.* = .{
@@ -1715,6 +1717,7 @@ fn resolveSymbol(
                 if (symbol.flags.binding == .strong) gop.value_ptr.flags.binding = .strong;
                 if (!symbol.flags.visibility_hidden) gop.value_ptr.flags.visibility_hidden = false;
                 if (symbol.flags.no_strip) gop.value_ptr.flags.no_strip = true;
+                if (symbol.flags.explicit_name) gop.value_ptr.flags.explicit_name = true;
             } else {
                 gop.value_ptr.* = .{
                     .flags = symbol.flags,

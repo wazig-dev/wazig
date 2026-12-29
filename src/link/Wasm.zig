@@ -946,15 +946,15 @@ pub fn dataResolutionByName(wasm: *const Wasm, name: String) ?ObjectDataImport.R
 pub const GlobalIndex = enum(u32) {
     _,
 
-    /// This is only accurate when not emitting an object and there is a Zcu.
-    pub const stack_pointer: GlobalIndex = @fromBackingInt(@intCast(0));
+    /// The index of the stack pointer among the imports of a position-independent module, and among the
+    /// other globals of a program. Only if there is a Zcu, and not for an object.
+    const stack_pointer: GlobalIndex = @fromBackingInt(@intCast(0));
 
-    /// Same as `stack_pointer` but with a safety assertion.
-    pub fn stackPointer(wasm: *const Wasm) ObjectGlobal.Index {
-        const comp = wasm.base.comp;
+    pub fn stackPointer(wasm: *const Wasm) GlobalIndex {
         assert(!wasm.base.isRelocatable());
-        assert(comp.zcu != null);
-        return .stack_pointer;
+        assert(wasm.base.comp.zcu != null);
+        if (wasm.pic != .none) return stack_pointer;
+        return @fromBackingInt(@intCast(wasm.flush_buffer.globalImportsLen() + @backingInt(stack_pointer)));
     }
 
     pub fn fromResolution(wasm: *const Wasm, resolution: GlobalImport.Resolution) ?GlobalIndex {
@@ -3832,11 +3832,7 @@ pub const FunctionImportId = enum(u32) {
         return switch (unpack(id, wasm)) {
             .object_function_import => |i| {
                 const import = i.value(wasm);
-                if (import.flags.binding == .weak) return true;
-                // An explicit import name means that the host provides the function.
-                if (import.flags.explicit_name) return true;
-                const module_name = import.module_name.unwrap() orelse return false;
-                return module_name != wasm.preloaded_strings.env;
+                return import.flags.binding == .weak or wasm.isFromHost(import.flags, import.module_name);
             },
             // Not a weak one, see `addZcuImports`.
             .zcu_import => true,
@@ -6149,6 +6145,12 @@ fn resetSymbols(wasm: *Wasm) void {
     wasm.entry_resolution = .unresolved;
     wasm.any_passive_inits = wasm.zcu_passive_inits;
     wasm.any_function_type_mismatch = false;
+}
+
+/// Whether an undefined symbol has its own import name or module, so that the host provides it.
+pub fn isFromHost(wasm: *const Wasm, flags: SymbolFlags, module_name: OptionalString) bool {
+    if (flags.explicit_name) return true;
+    return (module_name.unwrap() orelse return false) != wasm.preloaded_strings.env;
 }
 
 fn markExport(wasm: *Wasm, name: String) Allocator.Error!void {

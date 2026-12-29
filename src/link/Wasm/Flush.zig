@@ -975,19 +975,24 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         };
     }
     if (!allow_undefined) {
+        // A component can only import functions.
+        const has_host = target.os.tag != .wasip2 and target.os.tag != .wasip3;
         for (f.global_imports.keys(), f.global_imports.values()) |name, global_import_id| {
             if (wasm.pic != .none and Wasm.GlobalImportId.fromDynamicLinker(wasm, name) != null) continue;
+            if (has_host and wasm.isFromHost(global_import_id.flags(wasm), global_import_id.moduleName(wasm))) continue;
             const src_loc = global_import_id.sourceLocation(wasm);
             reportUndefined(wasm, src_loc, "global", name);
         }
         for (f.tag_imports.keys(), f.tag_imports.values()) |name, tag_import_id| {
-            const src_loc = tag_import_id.value(wasm).source_location;
-            reportUndefined(wasm, src_loc, "tag", name);
+            const import = tag_import_id.value(wasm);
+            if (has_host and wasm.isFromHost(import.flags, import.module_name)) continue;
+            reportUndefined(wasm, import.source_location, "tag", name);
         }
         for (wasm.table_imports.keys(), wasm.table_imports.values()) |name, table_import_id| {
             if (wasm.import_table and name == wasm.preloaded_strings.__indirect_function_table) continue;
-            const src_loc = table_import_id.value(wasm).source_location;
-            reportUndefined(wasm, src_loc, "table", name);
+            const import = table_import_id.value(wasm);
+            if (has_host and wasm.isFromHost(import.flags, import.module_name.toOptional())) continue;
+            reportUndefined(wasm, import.source_location, "table", name);
         }
         for (f.data_imports.keys(), f.data_imports.values()) |name, data_import_id| {
             if (wasm.definesSharedData(name)) continue;
@@ -1152,8 +1157,11 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     try wasm.tables.ensureUnusedCapacity(gpa, 1);
 
     // An indirect call and the options need the table even if it has no function.
+    const uses_first_table = for (wasm.objects.items) |*object| {
+        if (object.is_included and object.uses_first_table) break true;
+    } else false;
     if (f.indirect_function_table.entries.len > 0 or has_indirect_call or
-        (!is_obj and (wasm.import_table or wasm.export_table)))
+        (!is_obj and (uses_first_table or wasm.import_table or wasm.export_table)))
     {
         const table_size = std.math.add(
             u32,
@@ -3844,10 +3852,12 @@ fn writeRelocValues(
             .table_index_rel_sleb64,
             => {
                 const index = r.tableIndex(wasm);
-                const value: RelocAddr = .{ .addr = if (index) |i| switch (r.tag) {
-                    .table_index_rel_sleb, .table_index_rel_sleb64 => @backingInt(i), // like LLVM
-                    else => i.toAbi(wasm),
-                } else 0 };
+                const value: RelocAddr = .{
+                    .addr = if (index) |i| switch (r.tag) {
+                        .table_index_rel_sleb, .table_index_rel_sleb64 => @backingInt(i), // like LLVM
+                        else => i.toAbi(wasm),
+                    } else 0,
+                };
                 switch (r.tag) {
                     .table_index_sleb, .table_index_rel_sleb => reloc_sleb_addr(code, value),
                     .table_index_sleb64, .table_index_rel_sleb64 => reloc_sleb64_addr(code, value),

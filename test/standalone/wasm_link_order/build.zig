@@ -172,6 +172,63 @@ pub fn build(b: *std.Build) void {
         run_step.dependOn(&shared_library.step);
     }
 
+    for (std.enums.values(Linker)) |linker| {
+        const host_symbols = b.addSystemCommand(&.{
+            b.graph.zig_exe,                                          "cc",
+            "-target",                                                "wasm32-freestanding",
+            "-g0",                                                    "-mreference-types",
+            "-Wl,--no-entry",                                         "-Wl,--export=run",
+            if (linker == .own) "-fuse-ld=wazig" else "-fuse-ld=lld",
+        });
+        host_symbols.addFileArg(b.path("host_symbols.S"));
+        const run = b.addSystemCommand(&.{ "wasmtime", "run" });
+        run.addPrefixedFileArg("--preload=host=", b.path("host_symbols.wat"));
+        run.addArgs(&.{ "--invoke", "run" });
+        run.addFileArg(host_symbols.addPrefixedOutputFileArg("-o", "host_symbols.wasm"));
+        run.expectStdErrMatch("warning: using `--invoke`");
+        run.expectStdOutEqual("42\n");
+        run_step.dependOn(&run.step);
+    }
+
+    // Without the feature `reference-types`, an object has no relocation for the table that it uses.
+    const indirect_call = b.addSystemCommand(&.{ b.graph.zig_exe, "cc", "-target", "wasm32-freestanding", "-mcpu=mvp", "-c" });
+    indirect_call.addFileArg(b.path("indirect_call.c"));
+    const indirect_call_object = indirect_call.addPrefixedOutputFileArg("-o", "indirect_call.o");
+    for ([_]bool{ false, true }) |has_other_table| {
+        const indirect = b.addSystemCommand(&.{
+            b.graph.zig_exe,  "cc",                "-target",        "wasm32-freestanding", "-g0",
+            "-fuse-ld=wazig", "-mreference-types", "-Wl,--no-entry", "-Wl,--export=call",
+        });
+        indirect.addFileArg(indirect_call_object);
+        if (has_other_table) {
+            indirect.addArg("-Wl,--export=run");
+            indirect.addFileArg(b.path("host_symbols.S"));
+            indirect.expectStdErrMatch("object uses the first table for function pointers, but the output imports other tables");
+            indirect.expectExitCode(1);
+            _ = indirect.addPrefixedOutputFileArg("-o", "indirect_call.wasm");
+            run_step.dependOn(&indirect.step);
+        } else {
+            const validate = b.addSystemCommand(&.{ "wasmtime", "compile" });
+            validate.addFileArg(indirect.addPrefixedOutputFileArg("-o", "indirect_call.wasm"));
+            _ = validate.addPrefixedOutputFileArg("-o", "indirect_call.cwasm");
+            run_step.dependOn(&validate.step);
+        }
+    }
+
+    // Imported globals come before the stack pointer.
+    const zig_host_symbols = b.addSystemCommand(&.{
+        b.graph.zig_exe, "build-exe", "-target",    "wasm32-wasi",    "-mcpu=generic+reference_types",
+        "-fno-llvm",     "-fno-lld",  "-fno-entry", "--export=print", "-fstrip",
+    });
+    zig_host_symbols.addFileArg(b.path("host_symbols.zig"));
+    zig_host_symbols.addFileArg(b.path("host_symbols.S"));
+    const run_zig = b.addSystemCommand(&.{ "wasmtime", "run" });
+    run_zig.addPrefixedFileArg("--preload=host=", b.path("host_symbols.wat"));
+    run_zig.addArgs(&.{ "--invoke", "print" });
+    run_zig.addFileArg(zig_host_symbols.addPrefixedOutputFileArg("-femit-bin=", "host_symbols.wasm"));
+    run_zig.expectStdErrMatch("42\n");
+    run_step.dependOn(&run_zig.step);
+
     // Only link by default, because running needs Wasmtime.
     const link_step = b.step("link", "Link the programs without running them");
     archives.add(b, optimize, run_step, link_step);
