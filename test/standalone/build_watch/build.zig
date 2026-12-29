@@ -3,6 +3,9 @@
 //! it. `compiler.zig` is in place of the compiler, and `main.zig` changes the source files.
 //!
 //! The test `library` uses the real compiler. A program gets the new code of a library and an object.
+//!
+//! In the test `refused`, `zig build` shows the message of a compiler that refuses its arguments, also
+//! if the compiler ends before `zig build` has written to it.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -19,7 +22,7 @@ pub fn build(b: *std.Build) void {
     const main = addProgram(b, "main", b.path("main.zig"));
     const maker = addProgram(b, "maker", std.Build.LazyPath.zig_lib.path(b, "compiler/Maker.zig"));
     const compiler = addProgram(b, "compiler", b.path("compiler.zig"));
-    for ([_][]const u8{ "watch", "server", "library" }) |test_name| {
+    for ([_][]const u8{ "watch", "server", "library", "refused" }) |test_name| {
         const run = b.addRunArtifact(main);
         run.addArtifactArg(maker);
         run.addArtifactArg(compiler);

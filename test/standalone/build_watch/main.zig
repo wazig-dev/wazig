@@ -1,6 +1,6 @@
 //! Runs `zig build` with `--watch` or as a build server in an empty directory, and changes the source
 //! files. `compiler.zig` writes what it finds in them to `seen`, and in the test `library`, the program
-//! writes its result there.
+//! writes its result there. The test `refused` checks what `zig build` shows.
 
 const std = @import("std");
 const Io = std.Io;
@@ -47,13 +47,60 @@ const library_main_zig =
     \\}
 ;
 
+const refused_count = 200;
+const refused_build_zig = std.fmt.comptimePrint(
+    \\pub fn build(b: *@import("std").Build) void {{
+    \\    for (0..{d}) |_| {{
+    \\        const app = b.addExecutable(.{{
+    \\            .name = "refused",
+    \\            .root_module = b.createModule(.{{
+    \\                .root_source_file = b.path("src/main.zig"),
+    \\                .target = b.graph.host,
+    \\            }}),
+    \\        }});
+    \\        b.default_step.dependOn(&app.step);
+    \\    }}
+    \\}}
+, .{refused_count});
+
+const Mode = enum { build, watch, server };
+
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const maker, const compiler, const real_compiler, const zig_lib, const test_name = args[1..6].*;
 
     if (std.mem.eql(u8, test_name, "library")) return testLibrary(init, maker, real_compiler, zig_lib);
     try init.environ_map.put("REAL_COMPILER", real_compiler);
-    try testCompiler(init, maker, compiler, zig_lib, std.mem.eql(u8, test_name, "server"));
+    if (std.mem.eql(u8, test_name, "refused")) {
+        try testRefused(init, maker, compiler, zig_lib, .build);
+        try testRefused(init, maker, compiler, zig_lib, .watch);
+        return;
+    }
+    try testCompiler(init, maker, compiler, zig_lib, if (std.mem.eql(u8, test_name, "server")) .server else .watch);
+}
+
+/// The compiler often ends before it gets its first request. There are many steps to make sure that it
+/// happens. The message of the compiler must always be there.
+fn testRefused(init: std.process.Init, maker: []const u8, compiler: []const u8, zig_lib: []const u8, mode: Mode) !void {
+    const io = init.io;
+    const arena = init.arena.allocator();
+
+    const cwd: Io.Dir = .cwd();
+    try cwd.createDirPath(io, "src");
+    try cwd.writeFile(io, .{ .sub_path = "build.zig", .data = refused_build_zig });
+    try cwd.writeFile(io, .{ .sub_path = "src/main.zig", .data = "" });
+
+    var child = try start(init, maker, compiler, zig_lib, mode);
+    defer child.kill(io);
+    for (0..3000) |_| {
+        try io.sleep(.fromMilliseconds(100), .awake);
+        const log = try cwd.readFileAlloc(io, "log", arena, .unlimited);
+        if (std.mem.find(u8, log, "Build Summary") == null) continue;
+        const count = std.mem.count(u8, log, "error: refused");
+        if (count == refused_count) return;
+        return fail(io, arena, try arena.print("{d} of {d} messages", .{ count, refused_count }));
+    }
+    return fail(io, arena, "the build did not end");
 }
 
 fn testLibrary(init: std.process.Init, maker: []const u8, compiler: []const u8, zig_lib: []const u8) !void {
@@ -67,7 +114,7 @@ fn testLibrary(init: std.process.Init, maker: []const u8, compiler: []const u8, 
     try cwd.writeFile(io, .{ .sub_path = "src/library.zig", .data = "export fn library() u32 { return 1; }" });
     try cwd.writeFile(io, .{ .sub_path = "src/object.zig", .data = "export fn object() u32 { return 1; }" });
 
-    var child = try start(init, maker, compiler, zig_lib, false);
+    var child = try start(init, maker, compiler, zig_lib, .watch);
     defer child.kill(io);
     if (!try wasSeen(io, arena, "library 1, object 1", 3000)) return fail(io, arena, "the first update failed");
     try changeUntil(io, arena, "src/library.zig", "export fn library() u32 { return 2; }", "library 2, object 1");
@@ -75,7 +122,7 @@ fn testLibrary(init: std.process.Init, maker: []const u8, compiler: []const u8, 
     try changeUntil(io, arena, "src/library.zig", "export fn library() u32 { return 3; }", "library 3, object 2");
 }
 
-fn testCompiler(init: std.process.Init, maker: []const u8, compiler: []const u8, zig_lib: []const u8, is_server: bool) !void {
+fn testCompiler(init: std.process.Init, maker: []const u8, compiler: []const u8, zig_lib: []const u8, mode: Mode) !void {
     const io = init.io;
     const arena = init.arena.allocator();
 
@@ -88,7 +135,7 @@ fn testCompiler(init: std.process.Init, maker: []const u8, compiler: []const u8,
     try cwd.writeFile(io, .{ .sub_path = "runs", .data = "" });
     try cwd.writeFile(io, .{ .sub_path = "src/main.zig", .data = "// 1 refuse" });
 
-    var child = try start(init, maker, compiler, zig_lib, is_server);
+    var child = try start(init, maker, compiler, zig_lib, mode);
     defer child.kill(io);
 
     // The compiler has not sent any files yet.
@@ -123,7 +170,7 @@ fn start(
     maker: []const u8,
     compiler: []const u8,
     zig_lib: []const u8,
-    is_server: bool,
+    mode: Mode,
 ) !std.process.Child {
     const io = init.io;
     const arena = init.arena.allocator();
@@ -139,18 +186,22 @@ fn start(
         maker,                                        "build",
         try arena.print("--zig-lib={s}", .{zig_lib}), try arena.print("--zig={s}", .{compiler}),
         "--global-cache=global-cache",                "--seed=0x0",
-        if (is_server) "--listen=-" else "--watch",
     });
+    switch (mode) {
+        .build => {},
+        .watch => try argv.append(arena, "--watch"),
+        .server => try argv.append(arena, "--listen=-"),
+    }
     try argv.append(arena, "-fincremental"); // The compiler stays alive for the next update.
     var child = try std.process.spawn(io, .{
         .argv = argv.items,
         .environ_map = init.environ_map,
-        .stdin = if (is_server) .pipe else .ignore,
-        .stdout = .{ .file = if (is_server) messages else log },
+        .stdin = if (mode == .server) .pipe else .ignore,
+        .stdout = .{ .file = if (mode == .server) messages else log },
         .stderr = .{ .file = log },
     });
     errdefer child.kill(io);
-    if (is_server) try requestBuild(io, arena, child.stdin.?);
+    if (mode == .server) try requestBuild(io, arena, child.stdin.?);
     return child;
 }
 

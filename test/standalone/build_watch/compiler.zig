@@ -1,5 +1,6 @@
 //! In place of the compiler. For `app`, it only writes the source files to `seen`, and then does what
 //! `src/main.zig` says. It runs the real compiler for the build script. It is also the generator.
+//! It refuses a program with the name `refused` at once.
 
 const std = @import("std");
 const Io = std.Io;
@@ -13,6 +14,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, args[1], "generate")) return generate(io, arena);
 
     const is_app = for (args) |arg| {
+        if (std.mem.eql(u8, arg, "refused")) std.process.fatal("refused", .{});
         if (std.mem.eql(u8, arg, "app")) break true;
     } else false;
     if (!is_app) {

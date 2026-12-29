@@ -1901,10 +1901,14 @@ pub fn buildExeSubprocess(
         client.serveMessageHeader(.{ .tag = .exit, .bytes_len = 0 }) catch |err| break :blk err;
         client.out.flush() catch |err| break :blk err;
     }) catch |err| switch (err) {
-        error.WriteFailed => {
-            if (stdin_writer.err.? == error.Canceled) return error.Canceled;
-            log.err("{t} writing to command: {f}", .{ stdin_writer.err.?, cmd });
-            return error.AlreadyReported;
+        error.WriteFailed => switch (stdin_writer.err.?) {
+            error.Canceled => |e| return e,
+            // If the process has already ended, its stderr and exit code say why.
+            error.BrokenPipe => {},
+            else => |e| {
+                log.err("{t} writing to command: {f}", .{ e, cmd });
+                return error.AlreadyReported;
+            },
         },
     };
 
