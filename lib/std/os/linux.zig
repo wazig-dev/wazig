@@ -6993,6 +6993,8 @@ pub const k_sigaction = switch (native_arch) {
         handler: k_sigaction_funcs.handler,
         flags: c_ulong,
         mask: sigset_t,
+        /// Linux does not use this. But QEMU 8.2 writes to it, as if there was a `restorer`.
+        unused: usize = 0,
     },
     .alpha => extern struct {
         handler: k_sigaction_funcs.handler,
