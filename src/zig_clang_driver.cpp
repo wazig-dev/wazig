@@ -471,7 +471,9 @@ static int clang_main(int Argc, char **Argv, const llvm::ToolContext &ToolContex
   return Res;
 }
 
+extern "C" void ZigLLVMRegisterWorkarounds(void);
 extern "C" int ZigClang_main(int, char **);
 int ZigClang_main(int argc, char **argv) {
+  ZigLLVMRegisterWorkarounds();
   return clang_main(argc, argv, {argv[0], nullptr, false});
 }

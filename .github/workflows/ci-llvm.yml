@@ -154,8 +154,10 @@ jobs:
           "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target x86_64-linux -mcpu=x86_64_v3 test/behavior.zig
           # LLVM only merges functions if it optimizes, which changes the types of calls.
           "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target wasm32-wasi -OReleaseSmall --test-cmd wasmtime --test-cmd-bin test/behavior.zig
-          for name in call floatop; do
-            "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target wasm32-wasi -mcpu=lime1+simd128+tail_call -OReleaseFast --test-cmd wasmtime --test-cmd-bin "test/behavior/$name.zig"
+          for name in call floatop vector vector_elementwise; do
+            for mode in Debug ReleaseFast; do
+              "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target wasm32-wasi -mcpu=lime1+simd128+tail_call "-O$mode" --test-cmd wasmtime --test-cmd-bin "test/behavior/$name.zig"
+            done
           done
 
       # Without optimization, LLVM uses another instruction selector for aarch64 than for other CPUs.

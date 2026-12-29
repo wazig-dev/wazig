@@ -95,6 +95,49 @@ pub fn build(b: *std.Build) void {
         link_step.dependOn(&run.step);
     }
 
+    // The compiler replaces some operations with vectors, because LLVM has bugs with them. The code must
+    // still use the instructions for vectors.
+    for ([_][]const []const u8{ &.{}, &.{ "-flto", "-fno-lld" }, &.{ "-flto", "-flld" } }) |lto| {
+        const link = b.addSystemCommand(&.{
+            b.graph.zig_exe,       "build-exe",             "-fllvm",     "-target",
+            "wasm32-freestanding", "-mcpu=generic+simd128", "-fno-entry", "--export=shift_all",
+            "--export=mask",       "--export=less",         "-fstrip",    b.fmt("-O{t}", .{optimize}),
+        });
+        link.addArgs(lto);
+        link.addFileArg(b.path("simd.zig"));
+        const wasm = link.addPrefixedOutputFileArg("-femit-bin=", "simd.wasm");
+        for ([_][]const []const u8{
+            &.{ "shift_all", "fd6d" }, // i8x16.shr_u
+            &.{ "mask", "fd64", "fd64" }, // i8x16.bitmask
+            &.{ "less", "fd43", "fd43" }, // f32x4.lt
+        }) |args| {
+            const run = b.addRunArtifact(check);
+            run.addArg("code");
+            run.addFileArg(wasm);
+            run.addArgs(args);
+            run.expectExitCode(0);
+            link_step.dependOn(&run.step);
+        }
+    }
+
+    // C code, and code that LLVM generates for LTO, in our own linker and in LLD.
+    for ([_][]const u8{ "-mcpu=generic", "-mcpu=generic+simd128" }) |cpu| {
+        for ([_][]const []const u8{ &.{}, &.{ "-flto", "-fuse-ld=wazig" }, &.{ "-flto", "-fuse-ld=lld" } }) |lto| {
+            const compile = b.addSystemCommand(&.{
+                b.graph.zig_exe, "cc", "-target", "wasm32-wasi", cpu, if (optimize == .debug) "-O0" else "-O2",
+            });
+            compile.addArgs(lto);
+            compile.addFileArg(b.path("vectors.c"));
+            compile.addArg("-o");
+            const wasm = compile.addOutputFileArg("vectors.wasm");
+            link_step.dependOn(&compile.step);
+            const run = b.addSystemCommand(&.{ "wasmtime", "run" });
+            run.addFileArg(wasm);
+            run.expectStdOutEqual("ok\n");
+            run_step.dependOn(&run.step);
+        }
+    }
+
     // Both linkers leave out the padding of numbers in stripped programs.
     const size = b.addRunArtifact(check);
     size.addArg("size");

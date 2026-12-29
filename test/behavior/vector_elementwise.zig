@@ -310,6 +310,96 @@ test "shift each element by its own amount" {
     }
 }
 
+fn testVariableShiftsOfResults(comptime T: type, comptime len: usize) !void {
+    const Vector = @Vector(len, T);
+    const Unsigned = @Int(.unsigned, @bitSizeOf(T));
+    const Amounts = @Vector(len, std.math.Log2Int(T));
+    const S = struct {
+        noinline fn shlShr(v: Vector, n: Amounts) Vector {
+            return (v << n) >> n;
+        }
+        noinline fn addShr(v: Vector, w: Vector, n: Amounts) Vector {
+            return (v +% w) >> n;
+        }
+        noinline fn truncateShr(v: @Vector(len, u32), n: Amounts) @Vector(len, Unsigned) {
+            return @as(@Vector(len, Unsigned), @truncate(v)) >> n;
+        }
+        noinline fn insertShr(v: Vector, x: u32, n: Amounts) Vector {
+            var w = v;
+            w[0] = @bitCast(@as(Unsigned, @truncate(x)));
+            return w >> n;
+        }
+        noinline fn overflow(v: Vector, n: Amounts) @Vector(len, u1) {
+            return @shlWithOverflow(v, n)[1];
+        }
+    };
+    var array: [len]std.math.Log2Int(T) = undefined;
+    for (&array, 0..) |*n, i| n.* = @intCast((i * 5 + 3) % @bitSizeOf(T));
+    const amounts: Amounts = array;
+    const v = vector(T, len, 0);
+    const w = vector(T, len, 1);
+    const wide = vector(u32, len, 2);
+    const a: [len]T = S.shlShr(v, amounts);
+    const b: [len]T = S.addShr(v, w, amounts);
+    const c: [len]Unsigned = S.truncateShr(wide, amounts);
+    const d: [len]T = S.insertShr(v, 0xfedc_ba98, amounts);
+    const e: [len]u1 = S.overflow(v, amounts);
+    for (array, 0..) |n, i| {
+        const x = value(T, i);
+        try expect(a[i] == (x << n) >> n);
+        try expect(b[i] == (x +% value(T, i + 1)) >> n);
+        try expect(c[i] == @as(Unsigned, @truncate(value(u32, i + 2))) >> n);
+        try expect(d[i] == (if (i == 0) @as(T, @bitCast(@as(Unsigned, @truncate(0xfedc_ba98)))) else x) >> n);
+        try expect(e[i] == @shlWithOverflow(x, n)[1]);
+    }
+}
+
+test "shift each element of the result of an operation" {
+    inline for (.{ u8, i8, u16, i16, u32, i12, u5 }) |T| {
+        inline for (.{ 2, 4, 7, 8, 16 }) |len| try testVariableShiftsOfResults(T, len);
+    }
+}
+
+fn testMaskBits(comptime T: type, comptime len: usize) !void {
+    const Vector = @Vector(len, T);
+    const Bits = @Int(.unsigned, len);
+    const S = struct {
+        noinline fn equal(a: Vector, b: Vector) Bits {
+            return @bitCast(a == b);
+        }
+        noinline fn less(a: Vector, b: Vector) Bits {
+            return @bitCast(a < b);
+        }
+        noinline fn anyEqual(a: Vector, b: Vector) bool {
+            return @reduce(.Or, a == b);
+        }
+        noinline fn allEqual(a: Vector, b: Vector) bool {
+            return @reduce(.And, a == b);
+        }
+    };
+    var array: [len]T = undefined;
+    var equal: Bits = 0;
+    var less: Bits = 0;
+    for (&array, 0..) |*elem, i| {
+        // Not symmetrical, to notice a wrong order.
+        elem.* = value(T, if (i % 5 == 0 or i == 1) i else i + 1);
+        equal |= @as(Bits, @intFromBool(value(T, i) == elem.*)) << @intCast(i);
+        less |= @as(Bits, @intFromBool(value(T, i) < elem.*)) << @intCast(i);
+    }
+    const v = vector(T, len, 0);
+    try expect(S.equal(v, array) == equal);
+    try expect(S.less(v, array) == less);
+    try expect(S.anyEqual(v, array));
+    try expect(!S.allEqual(v, array));
+    try expect(S.allEqual(v, v));
+}
+
+test "comparisons of many elements as integers" {
+    if (builtin.cpu.arch.endian() == .big) return error.SkipZigTest; // The order of the bits is different.
+    inline for (.{ u8, i16, u32, f32, i64, f64 }) |T| {
+        inline for (.{ 8, 16, 32, 64 }) |len| try testMaskBits(T, len);
+    }
+}
 fn testCompare(comptime T: type, comptime len: usize) !void {
     const Vector = @Vector(len, T);
     const S = struct {

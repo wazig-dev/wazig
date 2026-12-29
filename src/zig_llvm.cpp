@@ -25,7 +25,11 @@
 #include <llvm/Analysis/AliasAnalysis.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Analysis/TargetTransformInfo.h>
+#include <llvm/Analysis/VectorUtils.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
+#include <llvm/CodeGen/Passes.h>
+#include <llvm/CodeGen/TargetPassConfig.h>
+#include <llvm/CodeGen/TargetSubtargetInfo.h>
 #include <llvm/Demangle/Demangle.h>
 #include <llvm/IR/AttributeMask.h>
 #include <llvm/IR/DiagnosticInfo.h>
@@ -34,6 +38,7 @@
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Operator.h>
@@ -56,6 +61,7 @@
 #include <llvm/Support/TimeProfiler.h>
 #include <llvm/Support/Timer.h>
 #include <llvm/Support/raw_ostream.h>
+#include <llvm/Target/RegisterTargetPassConfigCallback.h>
 #include <llvm/Target/TargetMachine.h>
 #include <llvm/Target/TargetOptions.h>
 #include <llvm/Target/CodeGenCWrappers.h>
@@ -94,6 +100,8 @@ LLVMTargetMachineRef ZigLLVMCreateTargetMachine(LLVMTargetRef T, const char *Tri
     LLVMCodeModel CodeModel, bool function_sections, bool data_sections, ZigLLVMFloatABI float_abi,
     const char *abi_name, bool emulated_tls)
 {
+    ZigLLVMRegisterWorkarounds();
+
     std::optional<Reloc::Model> RM;
     switch (Reloc){
         case LLVMRelocStatic:
@@ -212,6 +220,182 @@ struct TimeTracerRAII {
 };
 } // end anonymous namespace
 
+namespace {
+// Avoids bugs in WebAssemblyISelLowering.cpp of LLVM 22:
+//
+// * Variadic functions read a vector as it is in memory. But with SIMD, LLVM passes small vectors as
+//   16 bytes, and vectors of `i1` with more bits than they have. Without SIMD, it passes each element in at
+//   least 4 bytes. So we pass other types.
+//
+// * With SIMD, `performBitcastCombine` converts comparisons of 32 or 64 elements to integers in parts of 16
+//   elements. It puts these parts in the wrong order, and crashes if the compared elements have more than
+//   8 bits. So we convert each part of 16 elements on its own.
+//
+// * With SIMD, `unrollVectorShift` shifts elements of 8 and 16 bits as `i32`. For a logical shift to the
+//   right, it does not clear the upper bits, which are not always zero. So we do such shifts with scalars,
+//   unless all elements are shifted by the same amount, because there is an instruction for that.
+//
+// * With SIMD, but without `fp16`, LLVM never finishes compiling a comparison of vectors of `f16`. So we
+//   compare them as `f32`, which gives the same result.
+//
+// This runs just before instruction selection, because LLVM's optimizer also makes such operations. It
+// runs for all code that this process compiles, also for C and LTO.
+class WasmVectorWorkarounds : public FunctionPass {
+public:
+    static char ID;
+
+    WasmVectorWorkarounds() : FunctionPass(ID) {}
+
+    StringRef getPassName() const override {
+        return "Avoid bugs with vectors for WebAssembly";
+    }
+
+    void getAnalysisUsage(AnalysisUsage &AU) const override {
+        AU.addRequired<TargetPassConfig>();
+        AU.setPreservesCFG();
+    }
+
+    bool runOnFunction(Function &F) override {
+        const TargetMachine &TM = getAnalysis<TargetPassConfig>().getTM<TargetMachine>();
+        const TargetSubtargetInfo &Subtarget = *TM.getSubtargetImpl(F);
+        const bool HasSimd = Subtarget.checkFeatures("+simd128") || Subtarget.checkFeatures("+relaxed-simd");
+        const bool HasFp16 = Subtarget.checkFeatures("+fp16");
+
+        bool Changed = false;
+        for (Instruction &I : make_early_inc_range(instructions(F))) {
+            IRBuilder<> B(&I);
+            if (auto *Call = dyn_cast<CallBase>(&I)) Changed |= replaceVariadicVectors(*Call, HasSimd, B);
+            if (!HasSimd) continue;
+            if (auto *Compare = dyn_cast<FCmpInst>(&I); Compare && !HasFp16) Changed |= widenComparison(*Compare, B);
+
+            Value *Replacement = nullptr;
+            if (auto *Cast = dyn_cast<BitCastInst>(&I)) {
+                Replacement = splitBitcast(Cast->getOperand(0), Cast->getDestTy(), B);
+            } else if (I.getOpcode() == Instruction::LShr) {
+                Replacement = replaceShift(I, B);
+            } else if (I.getOpcode() == Instruction::UDiv || I.getOpcode() == Instruction::URem) {
+                // LLVM uses shifts for a constant divisor.
+                if (isa<Constant>(I.getOperand(1))) Replacement = replaceShift(I, B);
+            } else if (auto *Intrinsic = dyn_cast<IntrinsicInst>(&I)) {
+                if (Intrinsic->getIntrinsicID() == Intrinsic::fshl || Intrinsic->getIntrinsicID() == Intrinsic::fshr)
+                    Replacement = replaceShift(I, B);
+            }
+            if (!Replacement) continue;
+            I.replaceAllUsesWith(Replacement);
+            I.eraseFromParent();
+            Changed = true;
+        }
+        return Changed;
+    }
+
+private:
+    static bool replaceVariadicVectors(CallBase &Call, bool HasSimd, IRBuilder<> &B) {
+        if (!Call.getFunctionType()->isVarArg()) return false;
+        const DataLayout &DL = Call.getDataLayout();
+        bool Changed = false;
+        for (unsigned Index = Call.getFunctionType()->getNumParams(); Index != Call.arg_size(); Index += 1) {
+            Value *Arg = Call.getArgOperand(Index);
+            if (!isa<FixedVectorType>(Arg->getType())) continue;
+            const uint64_t Bits = DL.getTypeSizeInBits(Arg->getType());
+            const uint64_t MemoryBits = DL.getTypeAllocSizeInBits(Arg->getType());
+            const uint64_t ElementBits = DL.getTypeSizeInBits(Arg->getType()->getScalarType());
+            if (MemoryBits > 64) {
+                if (HasSimd ? ElementBits >= 8 : ElementBits >= 32 && Bits == MemoryBits) continue;
+            }
+
+            // An element that is poison must not change the others.
+            Arg = B.CreateFreeze(Arg);
+            if (Arg->getType()->isPtrOrPtrVectorTy()) Arg = B.CreatePtrToInt(Arg, DL.getIntPtrType(Arg->getType()));
+            Value *Int = HasSimd ? splitBitcast(Arg, B.getIntNTy(Bits), B) : nullptr;
+            if (!Int) Int = B.CreateBitCast(Arg, B.getIntNTy(Bits));
+            Int = B.CreateZExt(Int, B.getIntNTy(MemoryBits));
+            if (MemoryBits > 64) Int = B.CreateBitCast(Int, FixedVectorType::get(B.getInt32Ty(), MemoryBits / 32));
+            Call.setArgOperand(Index, Int);
+            // The attributes were for a vector.
+            Call.setAttributes(Call.getAttributes().removeParamAttributes(Call.getContext(), Index));
+            Changed = true;
+        }
+        return Changed;
+    }
+
+    static bool widenComparison(FCmpInst &Compare, IRBuilder<> &B) {
+        auto *VectorTy = dyn_cast<VectorType>(Compare.getOperand(0)->getType());
+        if (!VectorTy || !VectorTy->getElementType()->isHalfTy()) return false;
+        auto *WideTy = VectorType::get(B.getFloatTy(), VectorTy->getElementCount());
+        for (Use &Operand : Compare.operands()) Operand.set(B.CreateFPExt(Operand, WideTy));
+        return true;
+    }
+
+    static Value *splitBitcast(Value *Vector, Type *DestTy, IRBuilder<> &B) {
+        auto *VectorTy = dyn_cast<FixedVectorType>(Vector->getType());
+        if (!VectorTy || !VectorTy->getElementType()->isIntegerTy(1) || !DestTy->isIntegerTy()) return nullptr;
+        const unsigned Len = VectorTy->getNumElements();
+        if (Len <= 16 || Len % 16 != 0) return nullptr;
+
+        Value *Result = nullptr;
+        for (unsigned Start = 0; Start != Len; Start += 16) {
+            Value *Part = B.CreateShuffleVector(Vector, createSequentialMask(Start, 16, 0));
+            Value *Bits = B.CreateZExt(B.CreateBitCast(Part, B.getInt16Ty()), DestTy);
+            Result = Result ? B.CreateOr(Result, B.CreateShl(Bits, Start)) : Bits;
+        }
+        return Result;
+    }
+
+    // `isSplatValue` does not know conversions.
+    static bool isSplat(const Value *V, unsigned Depth = 0) {
+        if (isSplatValue(V)) return true;
+        if (Depth == 4) return false;
+        if (auto *Cast = dyn_cast<CastInst>(V))
+            return Cast->getOpcode() != Instruction::BitCast && isSplat(Cast->getOperand(0), Depth + 1);
+        if (auto *Op = dyn_cast<BinaryOperator>(V))
+            return isSplat(Op->getOperand(0), Depth + 1) && isSplat(Op->getOperand(1), Depth + 1);
+        return false;
+    }
+
+    // The last operand has the amounts, or the divisors.
+    static Value *replaceShift(Instruction &I, IRBuilder<> &B) {
+        auto *VectorTy = dyn_cast<FixedVectorType>(I.getType());
+        if (!VectorTy || VectorTy->getScalarSizeInBits() > 16) return nullptr;
+        const unsigned Len = VectorTy->getNumElements();
+        const unsigned OperandCount = isa<CallBase>(I) ? cast<CallBase>(I).arg_size() : I.getNumOperands();
+        Value *Last = I.getOperand(OperandCount - 1);
+
+        if (auto *Known = dyn_cast<Constant>(Last)) {
+            if (Known->getSplatValue(/*AllowPoison=*/true)) return nullptr;
+        } else if (isSplat(Last)) {
+            // Instruction selection only sees that if it is in the same block.
+            Instruction *Shift = I.clone();
+            Shift->setOperand(OperandCount - 1, B.CreateVectorSplat(Len, B.CreateExtractElement(Last, uint64_t(0))));
+            return B.Insert(Shift);
+        }
+
+        Value *Result = PoisonValue::get(VectorTy);
+        for (unsigned Index = 0; Index != Len; Index += 1) {
+            SmallVector<Value *, 3> Operands;
+            for (unsigned Operand = 0; Operand != OperandCount; Operand += 1)
+                Operands.push_back(B.CreateExtractElement(I.getOperand(Operand), Index));
+            Value *Element = isa<IntrinsicInst>(I)
+                ? B.CreateIntrinsic(cast<IntrinsicInst>(I).getIntrinsicID(), {VectorTy->getElementType()}, Operands)
+                : B.CreateBinOp(Instruction::BinaryOps(I.getOpcode()), Operands[0], Operands[1]);
+            Result = B.CreateInsertElement(Result, Element, Index);
+        }
+        return Result;
+    }
+};
+
+char WasmVectorWorkarounds::ID = 0;
+} // end anonymous namespace
+
+void ZigLLVMRegisterWorkarounds() {
+    // This can't be a global object, because LLVM's list of callbacks is one too.
+    static RegisterTargetPassConfigCallback Callback([](TargetMachine &TM, PassManagerBase &, TargetPassConfig *PassConfig) {
+        if (!TM.getTargetTriple().isWasm()) return;
+        // This pass creates bitcasts of vectors of `i1`.
+        std::unique_ptr<Pass> ExpandReductions(createExpandReductionsPass());
+        PassConfig->insertPass(ExpandReductions->getPassID(), new WasmVectorWorkarounds());
+    });
+}
+
 static SanitizerCoverageOptions getSanCovOptions(ZigLLVMCoverageOptions z) {
     SanitizerCoverageOptions o;
     o.CoverageType = (SanitizerCoverageOptions::Type)z.CoverageType;
@@ -323,24 +507,6 @@ static void simplifyNamesInAssembly(Module &llvm_module) {
                 if (name.empty() || isDigit(name[0])) name = "_" + name;
                 if (name != global->getName()) global->setName(name);
             }
-        }
-    }
-}
-
-// LLVM never finishes compiling a comparison of vectors of f16 for WebAssembly, if the CPU has `simd128`
-// but not `fp16`. So compare them as f32, which gives the same result. This has to run right before the
-// code generation, because LLVM's optimizer makes such comparisons, also from f32.
-static void widenComparisonsOfHalfVectors(Module &llvm_module) {
-    for (Function &function : llvm_module) {
-        if (function.getFnAttribute("target-features").getValueAsString().contains("+fp16")) continue;
-        for (Instruction &instruction : instructions(function)) {
-            auto *compare = dyn_cast<FCmpInst>(&instruction);
-            if (!compare) continue;
-            auto *type = dyn_cast<VectorType>(compare->getOperand(0)->getType());
-            if (!type || !type->getElementType()->isHalfTy()) continue;
-            IRBuilder<> builder(compare);
-            auto *wide_type = VectorType::get(builder.getFloatTy(), type->getElementCount());
-            for (Use &operand : compare->operands()) operand.set(builder.CreateFPExt(operand, wide_type));
         }
     }
 }
@@ -549,7 +715,6 @@ ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitToFile(LLVMTargetMachineRef targ_machi
     if (target_triple.isWasm()) {
         if (pipeline_opts.MergeFunctions) fixCallsOfMergedFunctions(llvm_module);
         simplifyNamesInAssembly(llvm_module);
-        widenComparisonsOfHalfVectors(llvm_module);
     }
 
     // Code generation phase
@@ -695,6 +860,8 @@ bool ZigLLVMRunLto(const ZigLLVMLtoInput *inputs_ptr, size_t inputs_len, const c
     const char *features, unsigned opt_level, ZigLLVMLtoReloc reloc, bool wasm_exceptions, void *context,
     void (*on_object)(void *context, const char *bytes_ptr, size_t bytes_len), char **error_message)
 {
+    ZigLLVMRegisterWorkarounds();
+
     std::string errors;
     std::mutex mutex;
 
@@ -717,10 +884,6 @@ bool ZigLLVMRunLto(const ZigLLVMLtoInput *inputs_ptr, size_t inputs_len, const c
     }
     config.OptLevel = opt_level;
     config.CGOptLevel = *CodeGenOpt::getLevel(opt_level);
-    config.PreCodeGenModuleHook = [](unsigned, const Module &llvm_module) {
-        if (llvm_module.getTargetTriple().isWasm()) widenComparisonsOfHalfVectors(const_cast<Module &>(llvm_module));
-        return true;
-    };
     config.DiagHandler = [&](const DiagnosticInfo &info) {
         std::string text;
         raw_string_ostream stream(text);
@@ -815,6 +978,7 @@ bool ZigLLDLinkELF(int argc, const char **argv, bool can_exit_early, bool disabl
 }
 
 bool ZigLLDLinkWasm(int argc, const char **argv, bool can_exit_early, bool disable_output) {
+    ZigLLVMRegisterWorkarounds();
     std::vector<const char *> args(argv, argv + argc);
     return lld::wasm::link(args, llvm::outs(), llvm::errs(), can_exit_early, disable_output);
 }
