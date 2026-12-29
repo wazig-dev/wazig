@@ -19,11 +19,7 @@ pub fn build(b: *std.Build) void {
     const main = addProgram(b, "main", b.path("main.zig"));
     const maker = addProgram(b, "maker", std.Build.LazyPath.zig_lib.path(b, "compiler/Maker.zig"));
     const compiler = addProgram(b, "compiler", b.path("compiler.zig"));
-    const tests: []const []const u8 = switch (builtin.os.tag) {
-        .windows => &.{ "watch", "library" }, // https://github.com/wazig-dev/wazig/issues/303
-        else => &.{ "watch", "server", "library" },
-    };
-    for (tests) |test_name| {
+    for ([_][]const u8{ "watch", "server", "library" }) |test_name| {
         const run = b.addRunArtifact(main);
         run.addArtifactArg(maker);
         run.addArtifactArg(compiler);

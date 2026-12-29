@@ -2707,7 +2707,7 @@ fn batchAwaitAsync(userdata: ?*anyopaque, b: *Io.Batch) Io.Cancelable!void {
             else => |e| return e,
         };
         const alertable_syscall = try AlertableSyscall.start();
-        while (b.pending.head != .none and b.completed.head == .none) waitForApcOrAlert();
+        while (batchNeedsWaitWindows(b)) _ = windows.ntdll.NtWaitForSingleObject(b.userdata.?, .TRUE, null);
         alertable_syscall.finish();
         return;
     }
@@ -2860,23 +2860,15 @@ fn batchAwaitConcurrent(userdata: ?*anyopaque, b: *Io.Batch, timeout: Io.Timeout
     if (is_windows) {
         const deadline: ?Io.Clock.Timestamp = timeout.toTimestamp(io(t));
         try batchDrainSubmittedWindows(t, b, true);
-        while (b.pending.head != .none and b.completed.head == .none) {
-            var delay_interval: windows.LARGE_INTEGER = interval: {
-                const d = deadline orelse break :interval std.math.minInt(windows.LARGE_INTEGER);
-                break :interval timeoutToWindowsInterval(.{ .deadline = d }).?;
-            };
+        while (batchNeedsWaitWindows(b)) {
+            const interval: ?windows.LARGE_INTEGER = if (deadline) |d|
+                timeoutToWindowsInterval(.{ .deadline = d }).?
+            else
+                null;
             const alertable_syscall = try AlertableSyscall.start();
-            const delay_rc = windows.ntdll.NtDelayExecution(.TRUE, &delay_interval);
+            const wait_rc = windows.ntdll.NtWaitForSingleObject(b.userdata.?, .TRUE, if (interval) |*i| i else null);
             alertable_syscall.finish();
-            switch (delay_rc) {
-                .SUCCESS, .TIMEOUT => {
-                    // The thread woke due to the timeout. Although spurious
-                    // timeouts are OK, when no deadline is passed we must not
-                    // return `error.Timeout`.
-                    if (timeout != .none and b.completed.head == .none) return error.Timeout;
-                },
-                else => {},
-            }
+            if (wait_rc == .TIMEOUT and batchNeedsWaitWindows(b)) return error.Timeout;
         }
         return;
     }
@@ -3103,8 +3095,7 @@ const WindowsBatchOperationUserdata = extern struct {
 fn batchCancel(userdata: ?*anyopaque, b: *Io.Batch) void {
     const t: *Threaded = @ptrCast(@alignCast(userdata));
     if (is_windows) {
-        if (b.pending.head == .none) return;
-        waitForApcOrAlert();
+        const event = b.userdata orelse return;
         var index = b.pending.head;
         while (index != .none) {
             const pending = &b.storage[index.toIndex()].pending;
@@ -3113,7 +3104,13 @@ fn batchCancel(userdata: ?*anyopaque, b: *Io.Batch) void {
             _ = windows.ntdll.NtCancelIoFileEx(operation_userdata.file, &operation_userdata.iosb, &cancel_iosb);
             index = pending.node.next;
         }
-        while (b.pending.head != .none) waitForApcOrAlert();
+        while (true) {
+            batchCollectWindows(b);
+            if (b.pending.head == .none) break;
+            _ = windows.ntdll.NtWaitForSingleObject(event, .FALSE, null);
+        }
+        windows.CloseHandle(event);
+        b.userdata = null;
     } else if (b.userdata) |batch_userdata| {
         const poll_storage: [*]posix.pollfd = @ptrCast(@alignCast(batch_userdata));
         t.allocator.free(poll_storage[0..b.storage.len]);
@@ -3146,13 +3143,64 @@ fn batchCompleteBlockingWindows(
     storage.* = .{ .completion = .{ .node = .{ .next = .none }, .result = result } };
 }
 
-fn batchApc(
-    apc_context: ?*anyopaque,
-    iosb: *windows.IO_STATUS_BLOCK,
-    _: windows.ULONG,
-) align(apc_align) callconv(.winapi) void {
-    const b: *Io.Batch = @ptrCast(@alignCast(apc_context));
-    const operation_userdata: *WindowsBatchOperationUserdata = @fieldParentPtr("iosb", iosb);
+/// Returns whether nothing is completed yet, but something is pending.
+fn batchNeedsWaitWindows(b: *Io.Batch) bool {
+    batchCollectWindows(b);
+    return b.pending.head != .none and b.completed.head == .none;
+}
+
+/// Finishes the pending operations that are done.
+fn batchCollectWindows(b: *Io.Batch) void {
+    var index = b.pending.head;
+    while (index != .none) {
+        const pending = &b.storage[index.toIndex()].pending;
+        index = pending.node.next;
+        const operation_userdata: *WindowsBatchOperationUserdata = .fromErased(&pending.userdata);
+        // The kernel writes the status last.
+        const status = @atomicLoad(windows.NTSTATUS, &operation_userdata.iosb.u.Status, .acquire);
+        if (status != .PENDING) batchFinishWindows(b, operation_userdata);
+    }
+}
+
+/// All pending operations of a batch signal the same event when they are done. Any thread can wait for
+/// it, unlike for an APC, which only the thread that started the operation gets. Waiting resets the
+/// event, and so does starting another operation. So always look for operations that are done before
+/// waiting.
+fn batchEventWindows(b: *Io.Batch, event: *windows.HANDLE) windows.NTSTATUS {
+    if (b.userdata) |existing| {
+        event.* = existing;
+        return .SUCCESS;
+    }
+    const status = windows.ntdll.NtCreateEvent(
+        event,
+        windows.ACCESS_MASK.Specific.Event.ALL_ACCESS,
+        null,
+        .Synchronization,
+        .FALSE,
+    );
+    if (status == .SUCCESS) b.userdata = event.*;
+    return status;
+}
+
+/// `status` is what the system call that starts the operation returned.
+fn batchStartedWindows(
+    b: *Io.Batch,
+    operation_userdata: *WindowsBatchOperationUserdata,
+    status: windows.NTSTATUS,
+) void {
+    switch (status) {
+        .PENDING, .SUCCESS => {}, // `batchCollectWindows` finds the result in `iosb`.
+        .CANCELLED => unreachable,
+        else => {
+            operation_userdata.iosb.u.Status = status;
+            batchFinishWindows(b, operation_userdata);
+        },
+    }
+}
+
+/// Moves the operation from `pending` to `completed`, or to `unused` if it was canceled.
+fn batchFinishWindows(b: *Io.Batch, operation_userdata: *WindowsBatchOperationUserdata) void {
+    const iosb = &operation_userdata.iosb;
     const erased_userdata = operation_userdata.toErased();
     const pending: *Io.Operation.Storage.Pending = @fieldParentPtr("userdata", erased_userdata);
     switch (pending.node.prev) {
@@ -3214,8 +3262,13 @@ fn batchDrainSubmittedWindows(t: *Threaded, b: *Io.Batch, concurrency: bool) (Io
         b.pending.tail = index;
         const operation_userdata: *WindowsBatchOperationUserdata = .fromErased(&storage.pending.userdata);
         errdefer {
-            operation_userdata.iosb = .{ .u = .{ .Status = .CANCELLED }, .Information = undefined };
-            batchApc(b, &operation_userdata.iosb, 0);
+            // It did not start, so it stays submitted. It is the last one in `pending`.
+            b.pending.tail = storage.pending.node.prev;
+            switch (b.pending.tail) {
+                .none => b.pending.head = .none,
+                else => |tail_index| b.storage[tail_index.toIndex()].pending.node.next = .none,
+            }
+            storage.* = .{ .submission = submission };
         }
         switch (submission.operation) {
             .file_read_streaming => |o| o: {
@@ -3223,7 +3276,7 @@ fn batchDrainSubmittedWindows(t: *Threaded, b: *Io.Batch, concurrency: bool) (Io
                 while (o.data.len - data_index != 0 and o.data[data_index].len == 0) data_index += 1;
                 if (o.data.len - data_index == 0) {
                     operation_userdata.iosb = .{ .u = .{ .Status = .SUCCESS }, .Information = 0 };
-                    batchApc(b, &operation_userdata.iosb, 0);
+                    batchFinishWindows(b, operation_userdata);
                     break :o;
                 }
                 const buffer = o.data[data_index];
@@ -3231,24 +3284,22 @@ fn batchDrainSubmittedWindows(t: *Threaded, b: *Io.Batch, concurrency: bool) (Io
 
                 if (o.file.flags.nonblocking) {
                     operation_userdata.file = o.file.handle;
-                    switch (windows.ntdll.NtReadFile(
-                        o.file.handle,
-                        null, // event
-                        &batchApc,
-                        b,
-                        &operation_userdata.iosb,
-                        buffer.ptr,
-                        short_buffer_len,
-                        null, // byte offset
-                        null, // key
-                    )) {
-                        .PENDING, .SUCCESS => {},
-                        .CANCELLED => unreachable,
-                        else => |status| {
-                            operation_userdata.iosb.u.Status = status;
-                            batchApc(b, &operation_userdata.iosb, 0);
-                        },
-                    }
+                    operation_userdata.iosb = .{ .u = .{ .Status = .PENDING }, .Information = 0 };
+                    var event: windows.HANDLE = undefined;
+                    batchStartedWindows(b, operation_userdata, switch (batchEventWindows(b, &event)) {
+                        .SUCCESS => windows.ntdll.NtReadFile(
+                            o.file.handle,
+                            event,
+                            null, // APC routine
+                            null, // APC context
+                            &operation_userdata.iosb,
+                            buffer.ptr,
+                            short_buffer_len,
+                            null, // byte offset
+                            null, // key
+                        ),
+                        else => |status| status,
+                    });
                 } else {
                     if (concurrency) return error.ConcurrencyUnavailable;
 
@@ -3272,7 +3323,7 @@ fn batchDrainSubmittedWindows(t: *Threaded, b: *Io.Batch, concurrency: bool) (Io
                         else => |status| {
                             syscall.finish();
                             operation_userdata.iosb.u.Status = status;
-                            batchApc(b, &operation_userdata.iosb, 0);
+                            batchFinishWindows(b, operation_userdata);
                             break;
                         },
                     };
@@ -3282,29 +3333,27 @@ fn batchDrainSubmittedWindows(t: *Threaded, b: *Io.Batch, concurrency: bool) (Io
                 const buffer = windowsWriteBuffer(o.header, o.data, o.splat);
                 if (buffer.len == 0) {
                     operation_userdata.iosb = .{ .u = .{ .Status = .SUCCESS }, .Information = 0 };
-                    batchApc(b, &operation_userdata.iosb, 0);
+                    batchFinishWindows(b, operation_userdata);
                     break :o;
                 }
                 if (o.file.flags.nonblocking) {
                     operation_userdata.file = o.file.handle;
-                    switch (windows.ntdll.NtWriteFile(
-                        o.file.handle,
-                        null, // event
-                        &batchApc,
-                        b,
-                        &operation_userdata.iosb,
-                        buffer.ptr,
-                        @intCast(buffer.len),
-                        null, // byte offset
-                        null, // key
-                    )) {
-                        .PENDING, .SUCCESS => {},
-                        .CANCELLED => unreachable,
-                        else => |status| {
-                            operation_userdata.iosb.u.Status = status;
-                            batchApc(b, &operation_userdata.iosb, 0);
-                        },
-                    }
+                    operation_userdata.iosb = .{ .u = .{ .Status = .PENDING }, .Information = 0 };
+                    var event: windows.HANDLE = undefined;
+                    batchStartedWindows(b, operation_userdata, switch (batchEventWindows(b, &event)) {
+                        .SUCCESS => windows.ntdll.NtWriteFile(
+                            o.file.handle,
+                            event,
+                            null, // APC routine
+                            null, // APC context
+                            &operation_userdata.iosb,
+                            buffer.ptr,
+                            @intCast(buffer.len),
+                            null, // byte offset
+                            null, // key
+                        ),
+                        else => |status| status,
+                    });
                 } else {
                     if (concurrency) return error.ConcurrencyUnavailable;
 
@@ -3328,7 +3377,7 @@ fn batchDrainSubmittedWindows(t: *Threaded, b: *Io.Batch, concurrency: bool) (Io
                         else => |status| {
                             syscall.finish();
                             operation_userdata.iosb.u.Status = status;
-                            batchApc(b, &operation_userdata.iosb, 0);
+                            batchFinishWindows(b, operation_userdata);
                             break;
                         },
                     };
@@ -3341,25 +3390,23 @@ fn batchDrainSubmittedWindows(t: *Threaded, b: *Io.Batch, concurrency: bool) (Io
                 };
                 if (o.file.flags.nonblocking) {
                     operation_userdata.file = o.file.handle;
-                    switch (NtControlFile(
-                        o.file.handle,
-                        null, // event
-                        &batchApc,
-                        b,
-                        &operation_userdata.iosb,
-                        o.code,
-                        if (o.in.len > 0) o.in.ptr else null,
-                        @intCast(o.in.len),
-                        if (o.out.len > 0) o.out.ptr else null,
-                        @intCast(o.out.len),
-                    )) {
-                        .PENDING, .SUCCESS => {},
-                        .CANCELLED => unreachable,
-                        else => |status| {
-                            operation_userdata.iosb.u.Status = status;
-                            batchApc(b, &operation_userdata.iosb, 0);
-                        },
-                    }
+                    operation_userdata.iosb = .{ .u = .{ .Status = .PENDING }, .Information = 0 };
+                    var event: windows.HANDLE = undefined;
+                    batchStartedWindows(b, operation_userdata, switch (batchEventWindows(b, &event)) {
+                        .SUCCESS => NtControlFile(
+                            o.file.handle,
+                            event,
+                            null, // APC routine
+                            null, // APC context
+                            &operation_userdata.iosb,
+                            o.code,
+                            if (o.in.len > 0) o.in.ptr else null,
+                            @intCast(o.in.len),
+                            if (o.out.len > 0) o.out.ptr else null,
+                            @intCast(o.out.len),
+                        ),
+                        else => |status| status,
+                    });
                 } else {
                     if (concurrency) return error.ConcurrencyUnavailable;
 
@@ -3384,7 +3431,7 @@ fn batchDrainSubmittedWindows(t: *Threaded, b: *Io.Batch, concurrency: bool) (Io
                         else => |status| {
                             syscall.finish();
                             operation_userdata.iosb.u.Status = status;
-                            batchApc(b, &operation_userdata.iosb, 0);
+                            batchFinishWindows(b, operation_userdata);
                             break;
                         },
                     };

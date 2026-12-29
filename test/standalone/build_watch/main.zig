@@ -3,7 +3,6 @@
 //! writes its result there.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const Io = std.Io;
 
 const build_zig =
@@ -142,8 +141,7 @@ fn start(
         "--global-cache=global-cache",                "--seed=0x0",
         if (is_server) "--listen=-" else "--watch",
     });
-    // With it, the compiler stays alive for the next update. https://github.com/wazig-dev/wazig/issues/270
-    if (builtin.os.tag != .windows) try argv.append(arena, "-fincremental");
+    try argv.append(arena, "-fincremental"); // The compiler stays alive for the next update.
     var child = try std.process.spawn(io, .{
         .argv = argv.items,
         .environ_map = init.environ_map,

@@ -337,7 +337,11 @@ const Os = switch (builtin.os.tag) {
 
         /// Keyed differently but indexes correspond 1:1 with `dir_table`.
         handle_table: std.array_hash_map.Custom(*Directory, void, Directory.TableAdapter, false),
-        ready_dirs: std.DoublyLinkedList,
+        /// Signaled when something changed in one of the directories. In the build server, another
+        /// thread waits than the one that starts listening, so this cannot use an APC. Waiting resets
+        /// the event, and so does `startListening`. So always look at `iosb` of all directories before
+        /// waiting.
+        event: windows.HANDLE,
 
         const FileId = struct {
             volumeSerialNumber: windows.ULONG,
@@ -348,22 +352,22 @@ const Os = switch (builtin.os.tag) {
             reaction_set: ReactionSet,
             id: FileId,
             file: Io.File,
-            state: enum { idle, listening, ready },
+            /// The status is `.PENDING` while listening.
             iosb: windows.IO_STATUS_BLOCK,
             // 64 KB is the packet size limit when monitoring over a network.
             // https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-readdirectorychangesw#remarks
             buffer: [64 * 1024]u8 align(@alignOf(windows.FILE.NOTIFY.INFORMATION)),
-            ready_node: std.DoublyLinkedList.Node,
 
             /// Start listening for events, buffer field will be overwritten eventually.
             fn startListening(dir: *Directory, w: *Watch) !void {
                 assert(dir.file.flags.nonblocking);
-                assert(dir.state == .idle);
+                assert(dir.status() != .PENDING);
+                dir.iosb = .{ .u = .{ .Status = .PENDING }, .Information = 0 };
                 switch (windows.ntdll.NtNotifyChangeDirectoryFileEx(
                     dir.file.handle,
+                    w.os.event,
                     null,
-                    &notifyApc,
-                    w,
+                    null,
                     &dir.iosb,
                     &dir.buffer,
                     dir.buffer.len,
@@ -377,19 +381,18 @@ const Os = switch (builtin.os.tag) {
                     .FALSE,
                     .Notify,
                 )) {
-                    .SUCCESS, .PENDING => dir.state = .listening,
-                    .ILLEGAL_FUNCTION => return error.ReadDirectoryChangesUnsupported,
-                    else => |status| return windows.unexpectedStatus(status),
+                    .SUCCESS, .PENDING => {},
+                    else => |rc| {
+                        dir.iosb.u.Status = rc;
+                        if (rc == .ILLEGAL_FUNCTION) return error.ReadDirectoryChangesUnsupported;
+                        return windows.unexpectedStatus(rc);
+                    },
                 }
             }
 
-            fn notifyApc(apc_context: ?*anyopaque, iosb: *windows.IO_STATUS_BLOCK, _: windows.ULONG) align(Io.Threaded.apc_align) callconv(.winapi) void {
-                const w: *Watch = @ptrCast(@alignCast(apc_context));
-                const dir: *Directory = @fieldParentPtr("iosb", iosb);
-                assert(iosb.u.Status != .PENDING);
-                assert(dir.state == .listening);
-                w.os.ready_dirs.append(&dir.ready_node);
-                dir.state = .ready;
+            fn status(dir: *const Directory) windows.NTSTATUS {
+                // The kernel writes the status last.
+                return @atomicLoad(windows.NTSTATUS, &dir.iosb.u.Status, .acquire);
             }
 
             fn init(gpa: Allocator, path: Cache.Path) !*Directory {
@@ -447,28 +450,17 @@ const Os = switch (builtin.os.tag) {
                     .reaction_set = .empty,
                     .id = dir_id,
                     .file = .{ .handle = dir_handle, .flags = .{ .nonblocking = true } },
-                    .state = .idle,
-                    .iosb = undefined,
+                    .iosb = .{ .u = .{ .Status = .CANCELLED }, .Information = 0 },
                     .buffer = undefined,
-                    .ready_node = undefined,
                 };
                 return dir;
             }
 
             fn deinit(dir: *Directory, gpa: Allocator, w: *Watch) void {
-                state: switch (dir.state) {
-                    .idle => {},
-                    .listening => {
-                        var cancel_iosb: windows.IO_STATUS_BLOCK = undefined;
-                        _ = windows.ntdll.NtCancelIoFileEx(dir.file.handle, &dir.iosb, &cancel_iosb);
-                        while (switch (dir.state) {
-                            .idle => unreachable,
-                            .listening => true,
-                            .ready => false,
-                        }) Io.Threaded.waitForApcOrAlert();
-                        continue :state .ready;
-                    },
-                    .ready => w.os.ready_dirs.remove(&dir.ready_node),
+                if (dir.status() == .PENDING) {
+                    var cancel_iosb: windows.IO_STATUS_BLOCK = undefined;
+                    _ = windows.ntdll.NtCancelIoFileEx(dir.file.handle, &dir.iosb, &cancel_iosb);
+                    while (dir.status() == .PENDING) _ = windows.ntdll.NtWaitForSingleObject(w.os.event, .FALSE, null);
                 }
                 windows.CloseHandle(dir.file.handle);
                 gpa.destroy(dir);
@@ -488,13 +480,24 @@ const Os = switch (builtin.os.tag) {
         };
 
         fn init(maker: *Maker) !Watch {
+            var event: windows.HANDLE = undefined;
+            switch (windows.ntdll.NtCreateEvent(
+                &event,
+                windows.ACCESS_MASK.Specific.Event.ALL_ACCESS,
+                null,
+                .Synchronization,
+                .FALSE,
+            )) {
+                .SUCCESS => {},
+                else => |status| return windows.unexpectedStatus(status),
+            }
             return .{
                 .dir_table = .{},
                 .dir_count = 0,
                 .os = switch (builtin.os.tag) {
                     .windows => .{
                         .handle_table = .empty,
-                        .ready_dirs = .{},
+                        .event = event,
                     },
                     else => {},
                 },
@@ -510,6 +513,7 @@ const Os = switch (builtin.os.tag) {
                 dir.deinit(gpa, w);
             }
             w.os.handle_table.deinit(gpa);
+            windows.CloseHandle(w.os.event);
 
             w.dir_table.deinit(gpa);
             w.* = undefined;
@@ -667,27 +671,26 @@ const Os = switch (builtin.os.tag) {
             const maker = w.maker;
             const io = maker.graph.io;
 
-            for (0..2) |attempt| {
-                while (w.os.ready_dirs.popFirst()) |ready_node| {
-                    const dir: *Directory = @fieldParentPtr("ready_node", ready_node);
-                    assert(dir.state == .ready);
-                    dir.state = .idle;
-                    switch (dir.iosb.u.Status) {
+            const interval: ?windows.LARGE_INTEGER = switch (timeout) {
+                .none => null,
+                .ms => |ms| -@as(windows.LARGE_INTEGER, ms) * (std.time.ns_per_ms / 100),
+            };
+            var timed_out = false;
+            while (true) {
+                for (w.os.handle_table.keys()) |dir| {
+                    switch (dir.status()) {
+                        .PENDING => continue,
                         .SUCCESS => return if (try markDirtySteps(w, dir)) .dirty else .clean,
-                        .PENDING => unreachable,
                         .CANCELLED => {},
                         else => |status| return windows.unexpectedStatus(status),
                     }
                     try dir.startListening(w);
                 }
                 try io.checkCancel();
-                if (attempt == 1) return .timeout;
-                const delay_interval: windows.LARGE_INTEGER = switch (timeout) {
-                    .none => std.math.minInt(windows.LARGE_INTEGER),
-                    .ms => |ms| -@as(windows.LARGE_INTEGER, ms) * (std.time.ns_per_ms / 100),
-                };
-                _ = windows.ntdll.NtDelayExecution(.TRUE, &delay_interval);
-            } else unreachable;
+                if (timed_out) return .timeout;
+                const wait_rc = windows.ntdll.NtWaitForSingleObject(w.os.event, .TRUE, if (interval) |*i| i else null);
+                timed_out = wait_rc == .TIMEOUT;
+            }
         }
     },
     .dragonfly, .freebsd, .netbsd, .openbsd, .ios, .tvos, .visionos, .watchos => struct {
