@@ -325,7 +325,8 @@ pub fn genMainBody(fg: *FuncGen) TodoError!void {
                 assert(it.byval_attr == null);
                 const param_ty: Type = .fromInterned(param_types[it.zig_index - 1]);
                 const param_alignment = param_ty.abiAlignment(zcu);
-                const llvm_ty = try o.builder.arrayType(it.offsets_buffer[it.types_len], .i8);
+                // The parameters are larger or smaller than the type, if it has padding at the end.
+                const llvm_ty = try o.builder.arrayType(@max(it.offsets_buffer[it.types_len], param_ty.abiSize(zcu)), .i8);
                 const arg_ptr = try fg.buildAlloca(llvm_ty, param_alignment.toLlvm());
                 const llvm_args_start = it.llvm_index - it.types_len;
                 for (llvm_args_start.., it.offsets_buffer[0..it.types_len]) |llvm_arg_index, offset| {
@@ -797,6 +798,18 @@ fn checkTailCall(fg: *FuncGen, inst: Air.Inst.Index) TodoError!void {
         switch (lowering) {
             .byref => if (it.byval_attr != null) continue, // LLVM copies it.
             .byref_mut => {},
+            .byval => {
+                // LLVM passes a pointer to a copy of most vectors.
+                const param_ty: Type = .fromInterned(fn_info.param_types[it.zig_index - 1]);
+                if (fn_info.cc != .x86_64_win or !param_ty.isVector(zcu)) continue;
+                const len = param_ty.vectorLen(zcu);
+                switch (x86_64_abi.classifyWindows(param_ty, zcu, zcu.getTarget(), .arg)) {
+                    .integer, .integer_per_element => continue,
+                    .sse, .sse_per_element => if (len > 3 or param_ty.childType(zcu).toIntern() != .f16_type) continue,
+                    .bool_vector_mask => if (!std.math.isPowerOfTwo(len)) continue,
+                    else => {},
+                }
+            },
             else => continue,
         }
         const arg = fg.tupleElement(args[it.zig_index - 1]);
@@ -988,7 +1001,8 @@ fn buildCall(
             },
             .multiple_llvm_types => {
                 const arg_alignment = arg_ty.abiAlignment(zcu);
-                const llvm_ty = try o.builder.arrayType(it.offsets_buffer[it.types_len], .i8);
+                // The arguments are larger or smaller than the type, if it has padding at the end.
+                const llvm_ty = try o.builder.arrayType(@max(it.offsets_buffer[it.types_len], arg_ty.abiSize(zcu)), .i8);
                 const arg_ptr = try fg.buildAlloca(llvm_ty, arg_alignment.toLlvm());
                 try fg.storeForC(arg_ptr, .none, arg_val, arg_ty);
 
@@ -1011,6 +1025,9 @@ fn buildCall(
 
                 const loaded = try fg.wip.load(.normal, array_ty, arg_ptr, arg_ty.abiAlignment(zcu).toLlvm(), "");
                 try llvm_args.append(fg.gpa, loaded);
+                if (it.zig_index > fn_info.param_types.len) {
+                    try o.addFloatArrayParamAttrs(&attributes, @intCast(llvm_args.items.len - 1), fn_info.cc, arg_ty);
+                }
             },
             .i32_array, .i64_array => |arr_len| {
                 const elem_ty: Builder.Type, const elem_size: u64 = if (lowering == .i32_array) .{ .i32, 4 } else .{ .i64, 8 };
@@ -1065,11 +1082,14 @@ fn buildCall(
                 try o.addByRefParamAttrs(&attributes, it.llvm_index - 1, it.byval_attr, param_ty);
             },
             .byref_mut => try attributes.addParamAttr(it.llvm_index - 1, .noundef, &o.builder),
+            .float_array => {
+                const param_ty: Type = .fromInterned(fn_info.param_types[it.zig_index - 1]);
+                try o.addFloatArrayParamAttrs(&attributes, it.llvm_index - 1, fn_info.cc, param_ty);
+            },
             // No attributes needed for these.
             .no_bits,
             .abi_sized_int,
             .multiple_llvm_types,
-            .float_array,
             .i32_array,
             .i64_array,
             => continue,
@@ -1151,7 +1171,10 @@ fn buildCall(
                 }
                 break :ret_val_ptr ptr;
             }
-            const ptr = try fg.buildAlloca(llvm_ret_ty, alignment);
+            // The type can have padding at the end that is not returned.
+            const size = return_type.abiSize(zcu);
+            const memory_ty = if (llvm_ret_ty.storeSize(&o.builder).fixed < size) try o.builder.arrayType(size, .i8) else llvm_ret_ty;
+            const ptr = try fg.buildAlloca(memory_ty, alignment);
             _ = try fg.wip.store(.normal, call, ptr, alignment);
             break :ret_val_ptr ptr;
         },
@@ -1280,10 +1303,27 @@ fn loadMemCast(
     llvm_ret_ty: Builder.Type,
     ptr: Builder.Value,
 ) Allocator.Error!Builder.Value {
-    const zcu = fg.object.zcu;
+    const o = fg.object;
+    const zcu = o.zcu;
     var members_buf: [2]codegen.FlattenedItem = undefined;
-    const members = resultMembers(&members_buf, cc, ret_ty, zcu) orelse
-        return fg.wip.load(.normal, llvm_ret_ty, ptr, ret_ty.abiAlignment(zcu).toLlvm(), "");
+    const members = resultMembers(&members_buf, cc, ret_ty, zcu) orelse {
+        const alignment = ret_ty.abiAlignment(zcu).toLlvm();
+        const size = ret_ty.abiSize(zcu);
+        if (llvm_ret_ty.storeSize(&o.builder).fixed <= size) return fg.wip.load(.normal, llvm_ret_ty, ptr, alignment, "");
+        // The registers are larger than the type. LLVM removes the stores to the memory at `ptr` if we load
+        // more than that from it.
+        const copy = try fg.buildAlloca(llvm_ret_ty, alignment);
+        _ = try fg.wip.callMemCpy(
+            copy,
+            alignment,
+            ptr,
+            alignment,
+            try o.builder.intValue(try o.lowerType(.usize, .as_value), size),
+            .normal,
+            fg.disable_intrinsics,
+        );
+        return fg.wip.load(.normal, llvm_ret_ty, copy, alignment, "");
+    };
     var vals: [2]Builder.Value = undefined;
     for (members, vals[0..members.len]) |member, *val| {
         const member_ty = member.type.?;
@@ -8334,9 +8374,19 @@ const ParamTypeIterator = struct {
                 it.zig_index += 1;
                 switch (s390x_c_abi.classifyType(ty, .arg, zcu)) {
                     .none => return .no_bits,
-                    .double_or_float, .vector, .simple => {
+                    .double_or_float, .vector, .simple => |class| {
                         it.llvm_index += 1;
-                        return .byval;
+                        if (class != .double_or_float or !isAggregate(ty, zcu)) return .byval;
+                        // A struct can be larger than the float in it, because of its alignment.
+                        const size = ty.abiSize(zcu);
+                        it.types_buffer[0..1].* = .{switch (size) {
+                            4 => .float,
+                            8 => .double,
+                            else => return .byval,
+                        }};
+                        it.offsets_buffer[0..2].* = .{ 0, size };
+                        it.types_len = 1;
+                        return .multiple_llvm_types;
                     },
                     .simple_aggregate => {
                         it.llvm_index += 1;
@@ -8442,12 +8492,14 @@ const ParamTypeIterator = struct {
     fn armVector(it: *ParamTypeIterator, ty: Type) Allocator.Error!?Lowering {
         const zcu = it.object.zcu;
         if (!ty.isVector(zcu)) return null;
+        const len = ty.vectorLen(zcu);
+        const is_arm = it.cc == .arm_aapcs or it.cc == .arm_aapcs_vfp;
+        // Android keeps the rules of an old version of clang.
+        if (is_arm and zcu.getTarget().abi.isAndroid() and (std.math.isPowerOfTwo(len) or len == 3) and
+            ty.childType(zcu).toIntern() != .f16_type) return .byval;
         const size = ty.abiSize(zcu);
         const cast_ty: Builder.Type = intTypeOfSmallVector(it.cc, ty, zcu) orelse cast_ty: {
-            if (std.math.isPowerOfTwo(ty.vectorLen(zcu))) return switch (it.cc) {
-                .arm_aapcs, .arm_aapcs_vfp => .byval,
-                else => null,
-            };
+            if (std.math.isPowerOfTwo(len)) return if (is_arm) .byval else null;
             if (size > 16) return .byref;
             break :cast_ty try it.object.builder.vectorType(.normal, @intCast(@divExact(size, 4)), .i32);
         };
@@ -8551,6 +8603,13 @@ const ParamTypeIterator = struct {
 
     fn next_x86_64_win(it: *ParamTypeIterator, ty: Type) Lowering {
         const zcu = it.object.zcu;
+        // Like clang, which lets LLVM decide how a vector is passed. This is a pointer for most of them, to
+        // memory that is larger and has more alignment than small vectors have in Zig.
+        if (ty.isVector(zcu) and !isByRef(ty, zcu)) {
+            it.zig_index += 1;
+            it.llvm_index += 1;
+            return .byval;
+        }
         switch (x86_64_abi.classifyWindows(ty, zcu, zcu.getTarget(), .arg)) {
             .integer => {
                 if (isScalar(zcu, ty)) {
@@ -8671,7 +8730,8 @@ const ParamTypeIterator = struct {
         const lowering: Lowering = early_lowering orelse switch (len) {
             0 => unreachable,
             1 => single: {
-                if (isByRef(ty, zcu)) break :single .multiple_llvm_types;
+                // On the stack, a register can have another size and alignment than the struct.
+                if (isByRef(ty, zcu)) break :single if (fits) .multiple_llvm_types else .byref;
 
                 const reg_ty = it.types_buffer[0];
                 const llvm_ty = try o.lowerAbiType(ty, it.cc, .param);
@@ -9069,7 +9129,10 @@ fn fnReturnStrat_x86_fastcall(o: *Object, zcu: *Zcu, ty: Type) Allocator.Error!F
 
 fn fnReturnStrat_x86_64_win(o: *Object, ret_ty: Type) Allocator.Error!FnReturnStrat {
     const zcu = o.zcu;
-    switch (x86_64_abi.classifyWindows(ret_ty, zcu, zcu.getTarget(), .ret)) {
+    const class = x86_64_abi.classifyWindows(ret_ty, zcu, zcu.getTarget(), .ret);
+    // LLVM also returns the other vectors like C, see `next_x86_64_win`.
+    if (class != .memory and ret_ty.isVector(zcu) and !isByRef(ret_ty, zcu)) return .by_val;
+    switch (class) {
         .integer => if (isScalar(zcu, ret_ty)) {
             assert(!isByRef(ret_ty, zcu));
             return .by_val;

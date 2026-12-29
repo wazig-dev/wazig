@@ -4850,8 +4850,6 @@ extern fn c_vector_2_u8(@Vector(2, u8), usize) void;
 extern fn c_test_vector_2_u8() void;
 
 test "@Vector(2, u8)" {
-    if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch == .x86_64 and builtin.os.tag == .windows) return error.SkipZigTest;
-
     const v = c_ret_vector_2_u8();
     try expect(v[0] == 9);
     try expect(v[1] == 10);
@@ -4916,8 +4914,6 @@ extern fn c_vector_4_u8_vector_4_u8(@Vector(4, u8), @Vector(4, u8), usize) void;
 extern fn c_test_vector_4_u8() void;
 
 test "@Vector(4, u8)" {
-    if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch == .x86_64 and builtin.os.tag == .windows) return error.SkipZigTest;
-
     const v = c_ret_vector_4_u8();
     try expect(v[0] == 41);
     try expect(v[1] == 42);
@@ -4978,7 +4974,6 @@ extern fn c_test_vector_8_u8() void;
 
 test "@Vector(8, u8)" {
     if (builtin.cpu.arch == .x86) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch == .x86_64 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const v = c_ret_vector_8_u8();
     try expect(v[0] == 81);
@@ -8999,8 +8994,6 @@ extern fn c_vector_2_u16(@Vector(2, u16), usize) void;
 extern fn c_test_vector_2_u16() void;
 
 test "@Vector(2, u16)" {
-    if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch == .x86_64 and builtin.os.tag == .windows) return error.SkipZigTest;
-
     const v = c_ret_vector_2_u16();
     try expect(v[0] == 9);
     try expect(v[1] == 10);
@@ -9060,7 +9053,6 @@ extern fn c_test_vector_4_u16() void;
 
 test "@Vector(4, u16)" {
     if (builtin.cpu.arch == .x86) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch == .x86_64 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const v = c_ret_vector_4_u16();
     try expect(v[0] == 41);
@@ -11196,7 +11188,6 @@ extern fn c_test_vector_2_u32() void;
 
 test "@Vector(2, u32)" {
     if (builtin.cpu.arch == .x86) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch == .x86_64 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const v = c_ret_vector_2_u32();
     try expect(v[0] == 9);
@@ -13073,8 +13064,6 @@ extern fn c_vector_2_f32(@Vector(2, f32), usize) void;
 extern fn c_test_vector_2_f32() void;
 
 test "@Vector(2, f32)" {
-    if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch == .x86_64 and builtin.os.tag == .windows) return error.SkipZigTest;
-
     const v = c_ret_vector_2_f32();
     try expect(v[0] == 9);
     try expect(v[1] == 10);
@@ -17526,6 +17515,87 @@ test "structs after the registers are used up" {
     );
 }
 
+test "structs with an unaligned field" {
+    const Int = extern struct {
+        a: u8,
+        b: u64 align(1),
+
+        extern fn c_struct_unaligned_u64(x: @This()) @This();
+    };
+    try expectEqual(Int{ .a = 2, .b = 0x8877665544332211 }, Int.c_struct_unaligned_u64(.{ .a = 1, .b = 0x1122334455667788 }));
+
+    const Struct = extern struct {
+        a: u8,
+        b: extern struct { x: u16 } align(1),
+
+        extern fn c_struct_unaligned_struct(x: @This()) @This();
+    };
+    try expectEqual(Struct{ .a = 2, .b = .{ .x = 0x2211 } }, Struct.c_struct_unaligned_struct(.{ .a = 1, .b = .{ .x = 0x1122 } }));
+}
+
+test "struct of an array of arrays of floats" {
+    const S = extern struct {
+        a: [1][2]f32,
+
+        extern fn c_struct_f32_array_array(x: @This()) @This();
+    };
+    try expectEqual(S{ .a = .{.{ 2.5, 1.5 }} }, S.c_struct_f32_array_array(.{ .a = .{.{ 1.5, 2.5 }} }));
+}
+
+test "struct of a double with an alignment of 32" {
+    const S = extern struct {
+        a: f64 align(32),
+
+        extern fn c_struct_f64a32(x: @This()) @This();
+    };
+    try expectEqual(S{ .a = -1.5 }, S.c_struct_f64a32(.{ .a = 1.5 }));
+}
+
+test "results that are smaller than their registers" {
+    const S = struct {
+        fn Small(comptime size: usize) type {
+            return struct {
+                const Result = extern struct { bytes: [size]u8 };
+                noinline fn make(start: u8, second: bool) callconv(.c) Result {
+                    var x: Result = undefined;
+                    var y: Result = undefined;
+                    for (&x.bytes, 0..) |*byte, i| byte.* = start + @as(u8, @intCast(i));
+                    for (&y.bytes, 0..) |*byte, i| byte.* = start + 100 + @as(u8, @intCast(i));
+                    return if (second) y else x;
+                }
+            };
+        }
+    };
+    var start: u8 = 1;
+    _ = &start;
+    inline for (1..17) |size| {
+        for (S.Small(size).make(start, false).bytes, 1..) |byte, expected| try expectEqual(expected, byte);
+        for (S.Small(size).make(start, true).bytes, 101..) |byte, expected| try expectEqual(expected, byte);
+    }
+}
+
+test "structs of floats after the registers are used up" {
+    const Aligned = extern struct { a: f64 align(16) };
+    const Array = extern struct { a: [4]f32 align(16) };
+    const S = struct {
+        extern fn c_float_structs_without_registers(
+            a: f64,
+            b: f64,
+            c: f64,
+            d: f64,
+            e: f64,
+            f: f64,
+            g: f64,
+            h: f64,
+            i: variadic_structs.Floats,
+            j: Aligned,
+            k: f64,
+            l: Array,
+            m: f32,
+        ) void;
+    };
+    S.c_float_structs_without_registers(1, 2, 3, 4, 5, 6, 7, 8, .{ .a = 9, .b = 10 }, .{ .a = 11 }, 12, .{ .a = .{ 13, 14, 15, 16 } }, 17);
+}
 test "vectors with one element" {
     const S = struct {
         fn check(comptime T: type, comptime name: []const u8) !void {

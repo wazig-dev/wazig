@@ -2760,11 +2760,14 @@ pub const Object = struct {
                 };
                 try attributes.addParamAttr(llvm_ptr_index, .{ .@"align" = elem_align }, &o.builder);
             },
+            .float_array => {
+                const param_ty: Type = .fromInterned(fn_info.param_types[it.zig_index - 1]);
+                try o.addFloatArrayParamAttrs(attributes, it.llvm_index - 1, fn_info.cc, param_ty);
+            },
             // No attributes needed for these.
             .no_bits,
             .abi_sized_int,
             .multiple_llvm_types,
-            .float_array,
             .i32_array,
             .i64_array,
             => continue,
@@ -4435,6 +4438,18 @@ pub const Object = struct {
             .none => param_ty.abiAlignment(o.zcu),
             else => alignment,
         }.toLlvm()) }, &o.builder);
+    }
+
+    /// On AArch64, a struct of floats with an alignment of 16 also has it on the stack.
+    pub fn addFloatArrayParamAttrs(
+        o: *Object,
+        attributes: *Builder.FunctionAttributes.Wip,
+        llvm_arg_i: u32,
+        cc: std.lang.CallingConvention,
+        param_ty: Type,
+    ) Allocator.Error!void {
+        if (cc != .aarch64_aapcs or param_ty.abiAlignment(o.zcu).compare(.lt, .@"16")) return;
+        try attributes.addParamAttr(llvm_arg_i, .{ .alignstack = .wrap(.fromByteUnits(16)) }, &o.builder);
     }
 
     pub fn getErrorNameTable(o: *Object) Allocator.Error!Builder.Variable.Index {

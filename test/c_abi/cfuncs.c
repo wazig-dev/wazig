@@ -16971,6 +16971,52 @@ void c_structs_without_registers(
     assert_or_panic(t == 26);
 }
 
+struct __attribute__((packed)) UnalignedU64 {
+    uint8_t a;
+    uint64_t b;
+};
+struct UnalignedU64 c_struct_unaligned_u64(struct UnalignedU64 x) {
+    assert_or_panic(x.a == 1);
+    assert_or_panic(x.b == 0x1122334455667788);
+    return (struct UnalignedU64){2, 0x8877665544332211};
+}
+
+struct __attribute__((packed)) UnalignedStruct {
+    uint8_t a;
+    struct { uint16_t x; } b;
+};
+struct UnalignedStruct c_struct_unaligned_struct(struct UnalignedStruct x) {
+    assert_or_panic(x.a == 1);
+    assert_or_panic(x.b.x == 0x1122);
+    return (struct UnalignedStruct){2, {0x2211}};
+}
+
+struct FloatArrayArray {
+    float a[1][2];
+};
+struct FloatArrayArray c_struct_f32_array_array(struct FloatArrayArray x) {
+    return (struct FloatArrayArray){{{x.a[0][1], x.a[0][0]}}};
+}
+
+struct DoubleAligned32 {
+    double a __attribute__((aligned(32)));
+};
+struct DoubleAligned32 c_struct_f64a32(struct DoubleAligned32 x) {
+    return (struct DoubleAligned32){-x.a};
+}
+
+void c_float_structs_without_registers(
+    double a, double b, double c, double d, double e, double f, double g, double h, struct VariadicFloats i,
+    struct { double a __attribute__((aligned(16))); } j, double k,
+    struct { float a[4] __attribute__((aligned(16))); } l, float m
+) {
+    assert_or_panic(a == 1 && b == 2 && c == 3 && d == 4 && e == 5 && f == 6 && g == 7 && h == 8);
+    assert_or_panic(i.a == 9 && i.b == 10);
+    assert_or_panic(j.a == 11);
+    assert_or_panic(k == 12);
+    assert_or_panic(l.a[0] == 13 && l.a[1] == 14 && l.a[2] == 15 && l.a[3] == 16);
+    assert_or_panic(m == 17);
+}
 #define SECOND_VECTOR_1(name, type) \
     typedef type vector_1_##name __attribute__((vector_size(sizeof(type)))); \
     vector_1_##name c_second_vector_1_##name(int index, vector_1_##name a, vector_1_##name b) { \

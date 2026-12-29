@@ -91,7 +91,12 @@ pub const Class = enum {
     }
 };
 
-pub const Context = enum { ret, arg, other };
+pub const Context = enum {
+    ret,
+    arg,
+    /// Not for a C function: how a value is split into registers. This never depends on the alignment.
+    other,
+};
 
 pub fn classifyWindows(init_ty: Type, zcu: *Zcu, target: *const std.Target, ctx: Context) Class {
     // https://docs.microsoft.com/en-gb/cpp/build/x64-calling-convention?view=vs-2017
@@ -299,15 +304,13 @@ pub fn classifySystemV(ty: Type, zcu: *Zcu, target: *const std.Target, ctx: Cont
                     unreachable; // frontend should not have allowed this type as extern
                 },
             }
-            if (ty_size > 64) return Class.stack;
+            // Only a vector can be larger than two eightbytes and still be in a register, and an
+            // `extern struct` cannot contain one.
+            const max_size: u64 = if (ctx == .other) 64 else 16;
+            if (ty_size > max_size) return Class.stack;
 
             var result: [8]Class = @splat(.none);
-            _ = if (zcu.typeToStruct(ty)) |loaded_struct|
-                classifySystemVStruct(&result, 0, loaded_struct, zcu, target)
-            else if (zcu.typeToUnion(ty)) |loaded_union|
-                classifySystemVUnion(&result, 0, loaded_union, zcu, target)
-            else
-                unreachable;
+            classifySystemVMember(&result, 0, ty, zcu, target, ctx);
 
             // Post-merger cleanup
 
@@ -348,112 +351,60 @@ pub fn classifySystemV(ty: Type, zcu: *Zcu, target: *const std.Target, ctx: Cont
     }
 }
 
-fn classifySystemVStruct(
+/// Merges the classes of `ty`, which is at `offset` in a struct or union, into `result`.
+fn classifySystemVMember(
     result: *[8]Class,
-    starting_byte_offset: u64,
-    loaded_struct: InternPool.LoadedStructType,
+    offset: u64,
+    ty: Type,
     zcu: *Zcu,
     target: *const std.Target,
-) u64 {
-    const ip = &zcu.intern_pool;
-    var byte_offset = starting_byte_offset;
-    var field_it = loaded_struct.iterateRuntimeOrder(ip);
-    while (field_it.next()) |field_index| {
-        const field_ty = Type.fromInterned(loaded_struct.field_types.get(ip)[field_index]);
-        const field_align = loaded_struct.field_aligns.getOrNone(ip, field_index);
-        byte_offset = switch (field_align) {
-            .none => field_ty.abiAlignment(zcu),
-            else => field_align,
-        }.forward(byte_offset);
-        if (zcu.typeToStruct(field_ty)) |field_loaded_struct| {
-            switch (field_loaded_struct.layout) {
-                .auto => unreachable,
-                .@"extern" => {
-                    byte_offset = classifySystemVStruct(result, byte_offset, field_loaded_struct, zcu, target);
-                    continue;
-                },
-                .@"packed" => {},
-            }
-        } else if (zcu.typeToUnion(field_ty)) |field_loaded_union| {
-            switch (field_loaded_union.layout) {
-                .auto => unreachable,
-                .@"extern" => {
-                    byte_offset = classifySystemVUnion(result, byte_offset, field_loaded_union, zcu, target);
-                    continue;
-                },
-                .@"packed" => {},
-            }
-        } else if (field_ty.zigTypeTag(zcu) == .array) {
-            byte_offset = classifySystemVArray(result, byte_offset, field_ty, zcu, target);
-            continue;
-        }
-        const field_classes = std.mem.sliceTo(&classifySystemV(field_ty, zcu, target, .other), .none);
-        for (result[@intCast(byte_offset / 8)..][0..field_classes.len], field_classes) |*result_class, field_class|
-            result_class.* = result_class.combineSystemV(field_class);
-        byte_offset += field_ty.abiSize(zcu);
+    ctx: Context,
+) void {
+    const size = ty.abiSize(zcu);
+    const is_aligned = ty.abiAlignment(zcu).check(offset);
+    // "If the size of an object is larger than eight eightbytes, or it contains unaligned fields, it has
+    // class MEMORY"
+    if (ctx != .other and !is_aligned) {
+        result[0] = .memory;
+        return;
     }
-    const final_byte_offset = starting_byte_offset + loaded_struct.size;
-    std.debug.assert(final_byte_offset == loaded_struct.alignment.forward(byte_offset));
-    return final_byte_offset;
-}
+    if (size == 0) return;
 
-fn classifySystemVUnion(
-    result: *[8]Class,
-    starting_byte_offset: u64,
-    loaded_union: InternPool.LoadedUnionType,
-    zcu: *Zcu,
-    target: *const std.Target,
-) u64 {
-    const ip = &zcu.intern_pool;
-    for (0..loaded_union.field_types.len) |field_index| {
-        const field_ty = Type.fromInterned(loaded_union.field_types.get(ip)[field_index]);
-        if (zcu.typeToStruct(field_ty)) |field_loaded_struct| {
-            switch (field_loaded_struct.layout) {
-                .auto => unreachable,
-                .@"extern" => {
-                    _ = classifySystemVStruct(result, starting_byte_offset, field_loaded_struct, zcu, target);
-                    continue;
-                },
-                .@"packed" => {},
+    switch (ty.zigTypeTag(zcu)) {
+        .@"struct" => if (ty.containerLayout(zcu) != .@"packed") {
+            for (0..ty.structFieldCount(zcu)) |field_index| {
+                const field_offset = offset + ty.structFieldOffset(field_index, zcu);
+                classifySystemVMember(result, field_offset, ty.fieldType(field_index, zcu), zcu, target, ctx);
             }
-        } else if (zcu.typeToUnion(field_ty)) |field_loaded_union| {
-            switch (field_loaded_union.layout) {
-                .auto => unreachable,
-                .@"extern" => {
-                    _ = classifySystemVUnion(result, starting_byte_offset, field_loaded_union, zcu, target);
-                    continue;
-                },
-                .@"packed" => {},
+            return;
+        },
+        .@"union" => if (ty.containerLayout(zcu) != .@"packed") {
+            for (0..zcu.typeToUnion(ty).?.field_types.len) |field_index| {
+                classifySystemVMember(result, offset, ty.fieldType(field_index, zcu), zcu, target, ctx);
             }
-        } else if (field_ty.zigTypeTag(zcu) == .array) {
-            _ = classifySystemVArray(result, starting_byte_offset, field_ty, zcu, target);
-            continue;
-        }
-        const field_classes = std.mem.sliceTo(&classifySystemV(field_ty, zcu, target, .other), .none);
-        for (result[@intCast(starting_byte_offset / 8)..][0..field_classes.len], field_classes) |*result_class, field_class|
-            result_class.* = result_class.combineSystemV(field_class);
+            return;
+        },
+        .array => {
+            const elem_ty = ty.childType(zcu);
+            const elem_size = elem_ty.abiSize(zcu);
+            for (0..@intCast(ty.arrayLenIncludingSentinel(zcu))) |elem_index| {
+                classifySystemVMember(result, offset + elem_index * elem_size, elem_ty, zcu, target, ctx);
+            }
+            return;
+        },
+        else => {},
     }
-    return starting_byte_offset + loaded_union.size;
-}
 
-fn classifySystemVArray(
-    result: *[8]Class,
-    starting_byte_offset: u64,
-    array_ty: Type,
-    zcu: *Zcu,
-    target: *const std.Target,
-) u64 {
-    const field_classes = std.mem.sliceTo(&classifySystemV(array_ty.childType(zcu), zcu, target, .other), .none);
-    var byte_offset = starting_byte_offset;
-    const elem_size = array_ty.childType(zcu).abiSize(zcu);
-    for (0..@intCast(array_ty.arrayLenIncludingSentinel(zcu))) |_| {
-        for (result[@intCast(byte_offset / 8)..][0..field_classes.len], field_classes) |*result_class, field_class|
-            result_class.* = result_class.combineSystemV(field_class);
-        byte_offset += elem_size;
+    if (!is_aligned) {
+        for (result[@intCast(offset / 8)..@intCast((offset + size - 1) / 8 + 1)]) |*class| {
+            class.* = class.combineSystemV(.integer);
+        }
+        return;
     }
-    const final_byte_offset = starting_byte_offset + array_ty.abiSize(zcu);
-    assert(final_byte_offset == byte_offset);
-    return final_byte_offset;
+    const classes = std.mem.sliceTo(&classifySystemV(ty, zcu, target, .other), .none);
+    for (result[@intCast(offset / 8)..][0..classes.len], classes) |*result_class, class| {
+        result_class.* = result_class.combineSystemV(class);
+    }
 }
 
 pub const zigcc = struct {
@@ -651,7 +602,6 @@ pub const RegisterClass = struct {
 
 const builtin = @import("builtin");
 const std = @import("std");
-const assert = std.debug.assert;
 const testing = std.testing;
 
 const InternPool = @import("../../InternPool.zig");

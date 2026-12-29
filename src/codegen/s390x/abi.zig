@@ -52,14 +52,21 @@ pub fn classifyType(ty: Type, context: Context, zcu: *Zcu) Class {
             .@"extern" => if (tag == .@"struct") switch (context) {
                 .ret => {},
                 .arg => {
+                    const size = ty.abiSize(zcu);
+                    if (size > 8) break :tag;
                     var class: Class = .none;
+                    var field_size: u64 = 0;
                     for (0..ty.structFieldCount(zcu)) |field_index| {
                         if (ty.structFieldIsComptime(field_index, zcu)) continue;
-                        const field_class = classifyType(ty.fieldType(field_index, zcu), context, zcu);
+                        const field_ty = ty.fieldType(field_index, zcu);
+                        const field_class = classifyType(field_ty, context, zcu);
                         if (field_class == .none) continue;
                         if (class != .none) break :tag;
                         class = field_class;
+                        field_size = field_ty.abiSize(zcu);
                     }
+                    // An integer with more alignment than its type is not passed like the integer.
+                    if (class == .simple and field_size != size) break :tag;
                     return class;
                 },
             },
