@@ -1182,6 +1182,7 @@ pub const Index = enum(u32) {
                     if (first_part_ra != ra) {
                         try isel.emit(if (ra.isVector()) size: switch (first_part_vi.size(isel)) {
                             else => unreachable,
+                            1 => continue :size 4,
                             2 => if (isel.target.cpu.has(.aarch64, .fullfp16))
                                 .fmov(ra.h(), .{ .register = first_part_ra.w() })
                             else
@@ -2151,7 +2152,11 @@ pub const FieldPartIterator = struct {
                             },
                             .payload => {
                                 if (offset >= field_begin and offset + size <= field_end) {
-                                    ty = try isel.pt.arrayType(.{ .len = field_size, .child = .u8_type });
+                                    // Floats that are passed in vector registers are split like in a struct.
+                                    ty = try isel.pt.arrayType(if (CallAbiIterator.homogeneousAggregate(zcu, ty)) |aggregate|
+                                        .{ .len = aggregate.len, .child = aggregate.fdt.scalarType().toIntern() }
+                                    else
+                                        .{ .len = field_size, .child = .u8_type });
                                     ty_size = field_size;
                                     offset -= field_begin;
                                     continue :type_key ip.indexToKey(ty.toIntern());

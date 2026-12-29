@@ -1221,6 +1221,30 @@ test "more small structs from calls as arguments than there are registers" {
         try expect(S.Struct(size).check(get(1), get(2), get(3), get(4), get(5), get(6), get(7), get(8), get(9), get(10), get(11), get(12)));
     }
 }
+test "return a struct argument on the stack that is also read as an integer" {
+    const S = struct {
+        const Floats = extern struct { a: [2]f32, b: [2]f32 };
+        noinline fn read(
+            _: f64,
+            _: f64,
+            _: f64,
+            _: f64,
+            _: f64,
+            _: f64,
+            _: f64,
+            _: f64,
+            floats: Floats,
+            bits: *u64,
+        ) callconv(.c) Floats {
+            bits.* = @as(*align(4) const u64, @ptrCast(&floats)).*;
+            return floats;
+        }
+    };
+    var bits: u64 = undefined;
+    const floats = S.read(1, 2, 3, 4, 5, 6, 7, 8, .{ .a = .{ 9, 10 }, .b = .{ 11, 12 } }, &bits);
+    try expect(bits == @as(u64, @bitCast([2]f32{ 9, 10 })));
+    try expect(floats.a[0] == 9 and floats.a[1] == 10 and floats.b[0] == 11 and floats.b[1] == 12);
+}
 test "undefined bits above small C parameters and results are ignored" {
     if (builtin.zig_backend == .stage2_c) return error.SkipZigTest;
     // It calls functions with wider types than they have, which only works if AAPCS64 allows it.

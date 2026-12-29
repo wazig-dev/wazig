@@ -198,7 +198,7 @@ fn generateAttempt(
             if (arg.zir_param_index >= named_params_len) {
                 assert(func_type.is_var_args);
                 if (!is_sysv) break :param_vi try param_it.nonSysvVarArg(&isel, param_ty);
-            } else if (param_it.splitLanes(&isel, func_type.cc, param_ty)) |lanes| {
+            } else if (try param_it.splitLanes(&isel, func_type.cc, param_ty)) |lanes| {
                 try split_lanes.append(gpa, .{ air_inst_index, lanes, undefined });
                 try isel.values.ensureUnusedCapacity(gpa, 1);
                 const param_vi = isel.initValue(param_ty);

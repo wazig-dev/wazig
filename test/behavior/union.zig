@@ -2572,3 +2572,26 @@ test "16-byte union(enum) with 12-byte payload passed by value" {
     try S.doTheTest();
     try comptime S.doTheTest();
 }
+
+test "extern unions of floats as parameters, results and fields" {
+    const S = struct {
+        fn check(comptime T: type) !void {
+            const U = extern union { array: [2]T, one: T };
+            const Pair = struct { u64, U };
+            const static = struct {
+                noinline fn wrap(_: T, u: U, pair: *?Pair) callconv(.c) void {
+                    pair.* = .{ 1, u };
+                }
+                noinline fn unwrap(pair: *const ?Pair) callconv(.c) U {
+                    return pair.*.?[1];
+                }
+            };
+            var wrapped: ?Pair = null;
+            static.wrap(2, .{ .array = .{ 3, 4 } }, &wrapped);
+            try expectEqual([2]T{ 3, 4 }, static.unwrap(&wrapped).array);
+            try expectEqual(1, wrapped.?[0]);
+        }
+    };
+    try S.check(f32);
+    try S.check(f64);
+}

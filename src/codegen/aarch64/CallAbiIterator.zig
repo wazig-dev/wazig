@@ -76,10 +76,12 @@ pub fn param(it: *CallAbiIterator, isel: *Select, ty: ZigType) !?Value.Index {
             if (it.ret_cc) |cc| switch (isel.vectorAbi(cc, ty)) {
                 .unchanged, .lanes => {},
                 .registers => {
+                    try checkVectorEndian(isel);
                     it.integer(isel, wip_vi);
                     break :type_key;
                 },
                 .memory => {
+                    if (homogeneousAggregate(zcu, ty) != null) wip_vi.setIsVector(isel);
                     it.indirect(isel, wip_vi);
                     break :type_key;
                 },
@@ -89,13 +91,17 @@ pub fn param(it: *CallAbiIterator, isel: *Select, ty: ZigType) !?Value.Index {
                 // Clang passes these as an integer, but leaves how to return them to LLVM.
                 1...4 => if (it.ret_cc != null and isel.vectorAbi(it.ret_cc.?, ty) == .lanes)
                     it.vector(isel, wip_vi)
-                else
-                    it.integer(isel, wip_vi),
+                else {
+                    const on_stack = it.ngrn == ngrn_end;
+                    // The integer has 32 bits, also on the stack.
+                    if (on_stack) it.nsaa = std.mem.alignForward(u24, it.nsaa, 4);
+                    it.integer(isel, wip_vi);
+                    if (on_stack) it.nsaa = std.mem.alignForward(u24, it.nsaa, 4);
+                },
                 8, 16 => it.vector(isel, wip_vi),
                 else => it.indirect(isel, wip_vi),
             }
-            if (wip_vi.isVector(isel) and isel.target.cpu.arch.endian() != .little)
-                return isel.fail("vector argument/return ABI on a big-endian target", .{});
+            if (wip_vi.isVector(isel)) try checkVectorEndian(isel);
         },
         .array_type => switch (wip_vi.size(isel)) {
             0 => unreachable,
@@ -357,6 +363,11 @@ pub fn nonSysvVarArg(it: *CallAbiIterator, isel: *Select, ty: ZigType) !?Value.I
     return it.param(isel, ty);
 }
 
+fn checkVectorEndian(isel: *Select) !void {
+    if (isel.target.cpu.arch.endian() != .little)
+        return isel.fail("vector argument/return ABI on a big-endian target", .{});
+}
+
 /// Where the lanes of a vector parameter are that LLVM passes one by one.
 pub const SplitLanes = struct {
     len: u8,
@@ -377,13 +388,16 @@ pub const SplitLanes = struct {
 };
 /// Clang passes vectors of `bool` as an integer or as a vector with larger lanes, except for these.
 /// Returns null, without a change of the state, for types that `param` classifies.
-pub fn splitLanes(it: *CallAbiIterator, isel: *Select, cc: std.lang.CallingConvention, ty: ZigType) ?SplitLanes {
+pub fn splitLanes(it: *CallAbiIterator, isel: *Select, cc: std.lang.CallingConvention, ty: ZigType) !?SplitLanes {
     const zcu = isel.pt.zcu;
-    if (cc == .auto or ty.zigTypeTag(zcu) != .vector or ty.childType(zcu).zigTypeTag(zcu) != .bool) return null;
+    // A naked function has no stack frame, in which the lanes could be put together.
+    if (cc == .auto or cc == .naked) return null;
+    if (ty.zigTypeTag(zcu) != .vector or ty.childType(zcu).zigTypeTag(zcu) != .bool) return null;
     const len: u8 = switch (ty.vectorLen(zcu)) {
         64, 128 => |len| @intCast(len),
         else => return null,
     };
+    try checkVectorEndian(isel);
     const stack_stride: u4 = if (isel.target.os.tag.isDarwin()) 4 else 8;
     const lanes: SplitLanes = .{
         .len = len,
@@ -442,6 +456,15 @@ pub const FundamentalDataType = enum {
     pub fn size(fdt: FundamentalDataType) u64 {
         return @as(u64, 1) << fdt.log2Size();
     }
+    pub fn scalarType(fdt: FundamentalDataType) ZigType {
+        return switch (fdt) {
+            .half => .f16,
+            .single => .f32,
+            .double => .f64,
+            .quad => .f128,
+            .vector64, .vector128 => unreachable,
+        };
+    }
 };
 pub const HomogeneousAggregate = struct {
     fdt: FundamentalDataType,
@@ -450,6 +473,7 @@ pub const HomogeneousAggregate = struct {
 /// Like in clang, the members have to fill the type completely. A field can have an alignment of its own.
 pub fn homogeneousAggregate(zcu: *Zcu, ty: ZigType) ?HomogeneousAggregate {
     const ip = &zcu.intern_pool;
+    if (ty.abiSize(zcu) > 4 * 16) return null;
     var result: ?HomogeneousAggregate = null;
     switch (ip.indexToKey(ty.toIntern())) {
         else => return null,
@@ -505,7 +529,16 @@ fn addHomogeneousField(
     field_ty: InternPool.Index,
     parent: enum { @"struct", @"union" },
 ) bool {
-    if (!ZigType.fromInterned(field_ty).hasRuntimeBits(zcu)) return true;
+    var element_ty = field_ty;
+    while (true) switch (zcu.intern_pool.indexToKey(element_ty)) {
+        else => break,
+        .array_type => |array_type| {
+            // Clang ignores empty structs, but not empty arrays.
+            if (array_type.lenIncludingSentinel() == 0) return false;
+            element_ty = array_type.child;
+        },
+    };
+    if (!ZigType.fromInterned(element_ty).hasRuntimeBits(zcu)) return true;
     const field = homogeneousAggregate(zcu, .fromInterned(field_ty)) orelse return false;
     if (result.*) |*aggregate| {
         if (aggregate.fdt != field.fdt) return false;

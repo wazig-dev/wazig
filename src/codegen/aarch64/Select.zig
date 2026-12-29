@@ -586,7 +586,7 @@ pub fn analyze(isel: *Select, air_body: []const Air.Inst.Index, outermost: bool)
                 const param_vi = param_vi: {
                     const param_ty = isel.air.typeOf(arg, ip);
                     if (!call_info.isVarArg(arg_index)) {
-                        if (param_it.splitLanes(isel, isel.callInfoCc(call_info), param_ty)) |_| {
+                        if (try param_it.splitLanes(isel, isel.callInfoCc(call_info), param_ty)) |_| {
                             isel.stack_size = @max(isel.stack_size, param_it.stackSize());
                             try isel.analyzeUse(arg);
                             continue;
@@ -2771,11 +2771,13 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index, block_pred: ?Air.In
                             ret_part_it = ret_vi.parts(isel);
                             src_part_it = src_vi.parts(isel);
                         }
-                        while (ret_part_it.next()) |ret_part_vi| {
-                            const src_part_vi = src_part_it.next().?;
-                            assert(ret_part_vi.get(isel).offset_from_parent == src_part_vi.get(isel).offset_from_parent);
-                            assert(ret_part_vi.size(isel) == src_part_vi.size(isel));
-                            try src_part_vi.liveOut(isel, ret_part_vi.hint(isel).?);
+                        if (partsMatch(isel, ret_vi, src_vi)) {
+                            while (ret_part_it.next()) |ret_part_vi|
+                                try src_part_it.next().?.liveOut(isel, ret_part_vi.hint(isel).?);
+                        } else {
+                            // As for an argument of a call.
+                            while (ret_part_it.next()) |ret_part_vi| try ret_part_vi.liveOut(isel, ret_part_vi.hint(isel).?);
+                            try ret_vi.copy(isel, isel.air.typeOf(un_op, ip), src_vi);
                         }
                     },
                     .value, .constant, .stack_address => unreachable,
@@ -4645,11 +4647,8 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index, block_pred: ?Air.In
                 defer va_list_vi.value.deref(isel);
                 const ty = air.data(air.inst_index).ty;
                 switch (isel.va_list) {
-                    .other => |va_list| if (try va_list_vi.value.defReg(isel)) |va_list_ra| try isel.emit(.add(
-                        va_list_ra.x(),
-                        va_list.base.x(),
-                        .{ .immediate = @intCast(va_list.offset) },
-                    )),
+                    .other => |va_list| if (try va_list_vi.value.defReg(isel)) |va_list_ra|
+                        try isel.stackAddress(va_list_ra, va_list),
                     .sysv => |va_list| {
                         var vr_offs_it = va_list_vi.value.field(ty, 28, 4);
                         const vr_offs_vi = try vr_offs_it.only(isel);
@@ -4679,11 +4678,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index, block_pred: ?Air.In
                         ));
                         var stack_it = va_list_vi.value.field(ty, 0, 8);
                         const stack_vi = try stack_it.only(isel);
-                        if (try stack_vi.?.defReg(isel)) |stack_ra| try isel.emit(.add(
-                            stack_ra.x(),
-                            va_list.__stack.base.x(),
-                            .{ .immediate = @intCast(va_list.__stack.offset) },
-                        ));
+                        if (try stack_vi.?.defReg(isel)) |stack_ra| try isel.stackAddress(stack_ra, va_list.__stack);
                     },
                 }
             }
@@ -11948,7 +11943,7 @@ fn tailCall(isel: *Select, inst: Air.Inst.Index) !void {
         const restore_values_len = isel.values.items.len;
         defer isel.values.shrinkRetainingCapacity(restore_values_len);
         const param_ty = isel.air.typeOf(arg, ip);
-        if (param_it.splitLanes(isel, func_info.cc, param_ty)) |_|
+        if (try param_it.splitLanes(isel, func_info.cc, param_ty)) |_|
             return isel.fail("tail call with a {f} argument", .{isel.fmtType(param_ty)});
         const param_vi = try param_it.param(isel, param_ty) orelse continue;
         defer param_vi.deref(isel);
@@ -12289,7 +12284,7 @@ fn callArguments(isel: *Select, call_info: CallInfo, tail: bool) !u24 {
         const param_ty = isel.air.typeOf(arg, ip);
         const param_vi = param_vi: {
             if (!call_info.isVarArg(arg_index)) {
-                if (param_it.splitLanes(isel, isel.callInfoCc(call_info), param_ty)) |lanes| {
+                if (try param_it.splitLanes(isel, isel.callInfoCc(call_info), param_ty)) |lanes| {
                     try isel.passSplitLanes(lanes, param_ty, try isel.use(arg));
                     continue;
                 }
@@ -12326,17 +12321,7 @@ fn callArguments(isel: *Select, call_info: CallInfo, tail: bool) !u24 {
                     param_part_it = param_vi.parts(isel);
                     arg_part_it = arg_vi.parts(isel);
                 }
-                const matching_parts = matching_parts: {
-                    while (param_part_it.next()) |param_part_vi| {
-                        const arg_part_vi = arg_part_it.next() orelse break :matching_parts false;
-                        if (arg_part_vi.get(isel).offset_from_parent !=
-                            param_part_vi.get(isel).offset_from_parent or
-                            arg_part_vi.size(isel) != param_part_vi.size(isel))
-                            break :matching_parts false;
-                    }
-                    break :matching_parts arg_part_it.next() == null;
-                };
-                param_part_it = param_vi.parts(isel);
+                const matching_parts = partsMatch(isel, param_vi, arg_vi);
                 arg_part_it = (if (matching_parts) arg_vi else param_vi).parts(isel);
                 while (param_part_it.next()) |param_part_vi| {
                     const arg_part_vi = arg_part_it.next().?;
@@ -12371,6 +12356,18 @@ fn callArguments(isel: *Select, call_info: CallInfo, tail: bool) !u24 {
         }
     }
     return param_it.stackSize();
+}
+
+/// Whether two values of the same type are split at the same offsets.
+fn partsMatch(isel: *Select, a_vi: Value.Index, b_vi: Value.Index) bool {
+    var a_part_it = a_vi.parts(isel);
+    var b_part_it = b_vi.parts(isel);
+    while (a_part_it.next()) |a_part_vi| {
+        const b_part_vi = b_part_it.next() orelse return false;
+        if (a_part_vi.get(isel).offset_from_parent != b_part_vi.get(isel).offset_from_parent or
+            a_part_vi.size(isel) != b_part_vi.size(isel)) return false;
+    }
+    return b_part_it.next() == null;
 }
 
 /// Moves each lane of the `bool` vector `arg_vi` to where the callee expects it.
