@@ -3,6 +3,7 @@ const assert = std.debug.assert;
 const RegisterManagerFn = @import("../../register_manager.zig").RegisterManager;
 const Type = @import("../../Type.zig");
 const Zcu = @import("../../Zcu.zig");
+const codegen = @import("../../codegen.zig");
 
 pub const Class = union(enum) {
     memory,
@@ -22,56 +23,34 @@ pub const Class = union(enum) {
 
 pub const Context = enum { ret, arg };
 
+/// The number of floats in a struct or union that `.arm_aapcs_vfp` passes in registers for floats.
+pub fn floatCount(ty: Type, zcu: *Zcu) ?u8 {
+    switch (ty.zigTypeTag(zcu)) {
+        .@"struct", .@"union" => {},
+        else => return null,
+    }
+    const floats = codegen.homogeneousFloats(ty, zcu) orelse return null;
+    if (floats.count == 0 or floats.count > 4) return null;
+    return switch (floats.ty.floatBits(zcu.getTarget())) {
+        32, 64 => @intCast(floats.count),
+        else => null,
+    };
+}
+
+/// `.arm_aapcs_vfp` passes some structs in registers for floats, see `floatCount`.
 pub fn classifyType(ty: Type, zcu: *Zcu, ctx: Context) Class {
     assert(ty.hasRuntimeBits(zcu));
 
-    var maybe_float_bits: ?u16 = null;
     const max_byval_size = 512;
-    const ip = &zcu.intern_pool;
     switch (ty.zigTypeTag(zcu)) {
-        .@"struct" => {
+        .@"struct", .@"union" => {
             if (ty.containerLayout(zcu) == .@"packed") {
                 if (ty.bitSize(zcu) > 64) return .memory;
                 return .byval;
             }
             const bit_size = ty.abiSize(zcu) * 8;
             if (bit_size > max_byval_size) return .memory;
-            const float_count = countFloats(ty, zcu, &maybe_float_bits);
-            if (float_count <= byval_float_count) return .byval;
-
-            if (ty.abiAlignment(zcu).compare(.gt, .@"4")) {
-                return Class.arrSize(bit_size, 64);
-            }
-
-            const fields = ty.structFieldCount(zcu);
-            var i: u32 = 0;
-            while (i < fields) : (i += 1) {
-                const field_ty = ty.fieldType(i, zcu);
-                if (field_ty.abiSize(zcu) > 4) return Class.arrSize(bit_size, 64);
-            }
-            return Class.arrSize(bit_size, 32);
-        },
-        .@"union" => {
-            const union_obj = zcu.typeToUnion(ty).?;
-            if (union_obj.layout == .@"packed") {
-                if (ty.bitSize(zcu) > 64) return .memory;
-                return .byval;
-            }
-            const bit_size = ty.abiSize(zcu) * 8;
-            if (bit_size > max_byval_size) return .memory;
-            const float_count = countFloats(ty, zcu, &maybe_float_bits);
-            if (float_count <= byval_float_count) return .byval;
-
-            if (union_obj.alignment.compareStrict(.gt, .@"4")) {
-                return Class.arrSize(bit_size, 64);
-            }
-
-            for (union_obj.field_types.get(ip)) |field_ty| {
-                if (Type.fromInterned(field_ty).abiSize(zcu) > 4) {
-                    return Class.arrSize(bit_size, 64);
-                }
-            }
-            return Class.arrSize(bit_size, 32);
+            return Class.arrSize(bit_size, if (ty.abiAlignment(zcu).compare(.gt, .@"4")) 64 else 32);
         },
         .bool => return .byval,
         .int => {
@@ -119,50 +98,5 @@ pub fn classifyType(ty: Type, zcu: *Zcu, ctx: Context) Class {
         .enum_literal,
         .array,
         => unreachable,
-    }
-}
-
-const byval_float_count = 4;
-fn countFloats(ty: Type, zcu: *Zcu, maybe_float_bits: *?u16) u32 {
-    const ip = &zcu.intern_pool;
-    const target = zcu.getTarget();
-    const invalid = std.math.maxInt(u32);
-    switch (ty.zigTypeTag(zcu)) {
-        .@"union" => {
-            const union_obj = zcu.typeToUnion(ty).?;
-            var max_count: u32 = 0;
-            for (union_obj.field_types.get(ip)) |field_ty| {
-                const field_count = countFloats(Type.fromInterned(field_ty), zcu, maybe_float_bits);
-                if (field_count == invalid) return invalid;
-                if (field_count > max_count) max_count = field_count;
-                if (max_count > byval_float_count) return invalid;
-            }
-            return max_count;
-        },
-        .@"struct" => {
-            const fields_len = ty.structFieldCount(zcu);
-            var count: u32 = 0;
-            var i: u32 = 0;
-            while (i < fields_len) : (i += 1) {
-                const field_ty = ty.fieldType(i, zcu);
-                const field_count = countFloats(field_ty, zcu, maybe_float_bits);
-                if (field_count == invalid) return invalid;
-                count += field_count;
-                if (count > byval_float_count) return invalid;
-            }
-            return count;
-        },
-        .float => {
-            const float_bits = maybe_float_bits.* orelse {
-                const float_bits = ty.floatBits(target);
-                if (float_bits != 32 and float_bits != 64) return invalid;
-                maybe_float_bits.* = float_bits;
-                return 1;
-            };
-            if (ty.floatBits(target) == float_bits) return 1;
-            return invalid;
-        },
-        .void => return 0,
-        else => return invalid,
     }
 }

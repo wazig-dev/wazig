@@ -5,8 +5,10 @@ const RegisterManagerFn = @import("../../register_manager.zig").RegisterManager;
 const Type = @import("../../Type.zig");
 const InternPool = @import("../../InternPool.zig");
 const Zcu = @import("../../Zcu.zig");
+const codegen = @import("../../codegen.zig");
 const assert = std.debug.assert;
 
+/// For `fields`, see `codegen.floatMembers`.
 pub const Class = enum { memory, byval, integer, double_integer, fields };
 
 pub fn classifyType(ty: Type, zcu: *Zcu) Class {
@@ -21,22 +23,8 @@ pub fn classifyType(ty: Type, zcu: *Zcu) Class {
                 return .byval;
             }
 
-            if (target.cpu.has(.riscv, .d)) fields: {
-                var any_fp = false;
-                var field_count: usize = 0;
-                for (0..ty.structFieldCount(zcu)) |field_index| {
-                    const field_ty = ty.fieldType(field_index, zcu);
-                    if (!field_ty.hasRuntimeBits(zcu)) continue;
-                    if (field_ty.isRuntimeFloat())
-                        any_fp = true
-                    else if (!field_ty.isAbiInt(zcu))
-                        break :fields;
-                    field_count += 1;
-                    if (field_count > 2) break :fields;
-                }
-                std.debug.assert(field_count > 0 and field_count <= 2);
-                if (any_fp) return .fields;
-            }
+            var members: [2]codegen.FlattenedItem = undefined;
+            if (codegen.floatMembers(&members, ty, zcu, floatRegisterBits(target)) != null) return .fields;
 
             // TODO this doesn't exactly match what clang produces but its better than nothing
             const bit_size = ty.abiSize(zcu) * 8;
@@ -100,6 +88,23 @@ pub fn classifyType(ty: Type, zcu: *Zcu) Class {
         .array,
         => unreachable,
     }
+}
+
+pub fn floatRegisterBits(target: *const std.Target) u16 {
+    if (target.abi.float() == .soft) return 0;
+    if (target.cpu.has(.riscv, .d)) return 64;
+    return if (target.cpu.has(.riscv, .f)) 32 else 0;
+}
+
+/// For variadic arguments, and if there are not enough registers for floats.
+pub fn classifyTypeForIntRegisters(ty: Type, zcu: *Zcu) Class {
+    const class = classifyType(ty, zcu);
+    if (class != .fields) return class;
+    const bit_size = ty.abiSize(zcu) * 8;
+    const ptr_bits = zcu.getTarget().ptrBitWidth();
+    if (bit_size > 2 * ptr_bits) return .memory;
+    if (bit_size > ptr_bits) return .double_integer;
+    return .integer;
 }
 
 pub const SystemClass = enum { integer, float, memory, none };

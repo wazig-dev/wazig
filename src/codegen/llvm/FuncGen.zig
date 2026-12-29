@@ -177,8 +177,15 @@ fn resolveValue(self: *FuncGen, val: Value) Allocator.Error!Builder.Constant {
 
 /// Converts a by-value argument or result from `Object.lowerAbiType`.
 fn fromAbiValue(fg: *FuncGen, val: Builder.Value, ty: Type) Allocator.Error!Builder.Value {
-    if (!isSingleElementVector(ty, fg.object.zcu) or !val.typeOfWip(&fg.wip).isVector(&fg.object.builder)) return val;
-    return fg.wip.extractElement(val, .@"0", "");
+    const o = fg.object;
+    if (!isSingleElementVector(ty, o.zcu)) return val;
+    const abi_ty = val.typeOfWip(&fg.wip);
+    if (abi_ty == try o.lowerType(ty, .as_value)) return val;
+    if (abi_ty.isVector(&o.builder) and abi_ty.vectorLen(&o.builder) == 1) return fg.wip.extractElement(val, .@"0", "");
+
+    const ptr = try fg.buildAlloca(abi_ty, .fromByteUnits(16));
+    _ = try fg.wip.store(.normal, val, ptr, .fromByteUnits(16));
+    return fg.load(ptr, .@"16", ty, .normal);
 }
 
 /// Converts a by-value argument or result to `Object.lowerAbiType`.
@@ -186,12 +193,17 @@ fn toAbiValue(
     fg: *FuncGen,
     val: Builder.Value,
     ty: Type,
-    cc: std.lang.CallingConvention,
+    abi_ty: Builder.Type,
 ) Allocator.Error!Builder.Value {
     const o = fg.object;
-    const abi_ty = try o.lowerAbiType(ty, cc);
     if (val.typeOfWip(&fg.wip) == abi_ty) return val;
-    return fg.wip.insertElement(try o.builder.poisonValue(abi_ty), val, .@"0", "");
+    if (abi_ty.isVector(&o.builder) and abi_ty.vectorLen(&o.builder) == 1) {
+        return fg.wip.insertElement(try o.builder.poisonValue(abi_ty), val, .@"0", "");
+    }
+
+    const ptr = try fg.buildAlloca(abi_ty, .fromByteUnits(16));
+    try fg.store(ptr, .@"16", val, ty, .normal);
+    return fg.wip.load(.normal, abi_ty, ptr, .fromByteUnits(16), "");
 }
 
 /// Returns an element of a by-value vector.
@@ -229,9 +241,9 @@ pub fn genMainBody(fg: *FuncGen) TodoError!void {
     const fn_ty: Type = .fromInterned(ip.getNav(fg.nav_index).resolved.?.type);
     const fn_info = zcu.typeToFunc(fn_ty).?;
     const param_types = fn_info.param_types.get(ip);
-    const ret_strat = try fnReturnStrat(o, fn_info.cc, .fromInterned(fn_info.return_type));
+    const ret_strat = try fnReturnStrat(o, fn_info.cc, fn_info.is_var_args, .fromInterned(fn_info.return_type));
 
-    var it = iterateParamTypes(o, fn_info.cc, param_types, ret_strat);
+    var it = iterateParamTypes(o, fn_info.cc, fn_info.is_var_args, param_types, ret_strat);
 
     // Populate `fg.ret_ptr`...
     fg.ret_ptr = if (it.sretIndex()) |i| fg.wip.arg(i) else .none;
@@ -763,7 +775,7 @@ fn checkTailCall(fg: *FuncGen, inst: Air.Inst.Index) TodoError!void {
     const ip = &zcu.intern_pool;
     // The type of the callee is the same.
     const fn_info: Object.FuncInfo = .fromIntern(zcu.typeToFunc(.fromInterned(ip.getNav(fg.nav_index).resolved.?.type)).?, ip);
-    const ret_strat = try fnReturnStrat(o, fn_info.cc, .fromInterned(fn_info.return_type));
+    const ret_strat = try fnReturnStrat(o, fn_info.cc, fn_info.is_var_args, .fromInterned(fn_info.return_type));
 
     if (ret_strat == .sret) switch (zcu.getTarget().cpu.arch) {
         .riscv32, .riscv32be, .riscv64, .riscv64be, .loongarch32, .loongarch64 => return fg.todo("tail call with a result in memory", .{}),
@@ -772,7 +784,7 @@ fn checkTailCall(fg: *FuncGen, inst: Air.Inst.Index) TodoError!void {
 
     // The memory of this function does not exist any more when the callee reads its parameters. But this
     // function can pass on its own parameters, and constants.
-    var it = iterateParamTypes(o, fn_info.cc, fn_info.param_types, ret_strat);
+    var it = iterateParamTypes(o, fn_info.cc, fn_info.is_var_args, fn_info.param_types, ret_strat);
     const args = fg.air.unwrapCall(inst).args;
     while (try it.next()) |lowering| {
         switch (lowering) {
@@ -863,7 +875,7 @@ fn buildCall(
     const zcu = o.zcu;
     const return_type: Type = .fromInterned(fn_info.return_type);
     const target = zcu.getTarget();
-    const ret_strat = try fnReturnStrat(o, fn_info.cc, .fromInterned(fn_info.return_type));
+    const ret_strat = try fnReturnStrat(o, fn_info.cc, fn_info.is_var_args, .fromInterned(fn_info.return_type));
 
     var llvm_args: std.ArrayList(Builder.Value) = .empty;
     defer llvm_args.deinit(fg.gpa);
@@ -896,11 +908,12 @@ fn buildCall(
                 .signed => try attributes.addRetAttr(.signext, &o.builder),
                 .unsigned => try attributes.addRetAttr(.zeroext, &o.builder),
             };
+            if (isInRegResult(fn_info.cc, return_type, ret_strat, zcu)) try attributes.addRetAttr(.inreg, &o.builder);
             break :sret_alloc null;
         },
     };
 
-    var it = iterateParamTypes(o, fn_info.cc, fn_info.param_types, ret_strat);
+    var it = iterateParamTypes(o, fn_info.cc, fn_info.is_var_args, fn_info.param_types, ret_strat);
     if (it.errorReturnTraceIndex() != null) {
         assert(fg.err_ret_trace != .none);
         try llvm_args.append(fg.gpa, fg.err_ret_trace);
@@ -920,7 +933,7 @@ fn buildCall(
                     const loaded = try fg.wip.load(.normal, llvm_arg_ty, arg_val, alignment, "");
                     try llvm_args.append(fg.gpa, loaded);
                 } else {
-                    try llvm_args.append(fg.gpa, try fg.toAbiValue(arg_val, arg_ty, fn_info.cc));
+                    try llvm_args.append(fg.gpa, try fg.toAbiValue(arg_val, arg_ty, try o.lowerAbiType(arg_ty, fn_info.cc, .param)));
                 }
             },
             .byref => {
@@ -986,23 +999,24 @@ fn buildCall(
                     break :ptr ptr;
                 } else arg_val;
 
-                const float_ty = try o.lowerType(aarch64_c_abi.getFloatArrayType(arg_ty, zcu).?, .memory_access);
+                const float_ty = try o.lowerType(codegen.homogeneousFloats(arg_ty, zcu).?.ty, .memory_access);
                 const array_ty = try o.builder.arrayType(count, float_ty);
 
                 const loaded = try fg.wip.load(.normal, array_ty, arg_ptr, arg_ty.abiAlignment(zcu).toLlvm(), "");
                 try llvm_args.append(fg.gpa, loaded);
             },
             .i32_array, .i64_array => |arr_len| {
-                const elem_size: u8 = if (lowering == .i32_array) 32 else 64;
+                const elem_ty: Builder.Type, const elem_size: u64 = if (lowering == .i32_array) .{ .i32, 4 } else .{ .i64, 8 };
+                const array_ty = try o.builder.arrayType(arr_len, elem_ty);
+                const alignment = arg_ty.abiAlignment(zcu).toLlvm();
 
-                const arg_ptr: Builder.Value = if (!isByRef(arg_ty, zcu)) ptr: {
-                    const ptr = try fg.buildZigAlloca(arg_ty, .none);
+                const arg_ptr: Builder.Value = if (!isByRef(arg_ty, zcu) or arg_ty.abiSize(zcu) < arr_len * elem_size) ptr: {
+                    const ptr = try fg.buildAlloca(array_ty, alignment);
                     try fg.store(ptr, .none, arg_val, arg_ty, .normal);
                     break :ptr ptr;
                 } else arg_val;
 
-                const array_ty = try o.builder.arrayType(arr_len, try o.builder.intType(@intCast(elem_size)));
-                const loaded = try fg.wip.load(.normal, array_ty, arg_ptr, arg_ty.abiAlignment(zcu).toLlvm(), "");
+                const loaded = try fg.wip.load(.normal, array_ty, arg_ptr, alignment, "");
                 try llvm_args.append(fg.gpa, loaded);
             },
         }
@@ -1012,7 +1026,7 @@ fn buildCall(
 
     {
         // Add argument attributes.
-        it = iterateParamTypes(o, fn_info.cc, fn_info.param_types, ret_strat);
+        it = iterateParamTypes(o, fn_info.cc, fn_info.is_var_args, fn_info.param_types, ret_strat);
         var remaining_inreg_int = cc_info.inreg_int_params;
         var remaining_inreg_float = cc_info.inreg_float_params;
         while (try it.next()) |lowering| switch (lowering) {
@@ -1114,6 +1128,22 @@ fn buildCall(
         .sret => sret_alloc.?,
         .mem_cast => |llvm_ret_ty| ret_val_ptr: {
             const alignment = return_type.abiAlignment(zcu).toLlvm();
+            var members_buf: [2]codegen.FlattenedItem = undefined;
+            if (resultMembers(&members_buf, fn_info.cc, return_type, zcu)) |members| {
+                const ptr = try fg.buildZigAlloca(return_type, .none);
+                for (members, 0..) |member, i| {
+                    const member_ty = member.type.?;
+                    const member_ptr = try fg.ptraddConst(ptr, member.offset);
+                    const member_align = return_type.abiAlignment(zcu).offset(member.offset);
+                    const member_val = try fg.wip.extractValue(call, &.{@intCast(i)}, "");
+                    if (isByRef(member_ty, zcu)) {
+                        _ = try fg.wip.store(.normal, member_val, member_ptr, member_align.toLlvm());
+                    } else {
+                        try fg.store(member_ptr, member_align, member_val, member_ty, .normal);
+                    }
+                }
+                break :ret_val_ptr ptr;
+            }
             const ptr = try fg.buildAlloca(llvm_ret_ty, alignment);
             _ = try fg.wip.store(.normal, call, ptr, alignment);
             break :ret_val_ptr ptr;
@@ -1161,7 +1191,7 @@ fn airRet(self: *FuncGen, inst: Air.Inst.Index, safety: bool) Allocator.Error!vo
 
     const fn_info = zcu.typeToFunc(Type.fromInterned(ip.getNav(self.nav_index).resolved.?.type)).?;
 
-    const ret_strat = try fnReturnStrat(o, fn_info.cc, .fromInterned(fn_info.return_type));
+    const ret_strat = try fnReturnStrat(o, fn_info.cc, fn_info.is_var_args, .fromInterned(fn_info.return_type));
     const val_is_undef = if (un_op.toInterned()) |i| Value.fromInterned(i).isUndef(zcu) else false;
     const ret_ty_align = ret_ty.abiAlignment(zcu);
 
@@ -1191,11 +1221,10 @@ fn airRet(self: *FuncGen, inst: Air.Inst.Index, safety: bool) Allocator.Error!vo
             },
             .by_val => {
                 const loaded = try self.load(rp, .none, ret_ty, .normal);
-                _ = try self.wip.ret(try self.toAbiValue(loaded, ret_ty, fn_info.cc));
+                _ = try self.wip.ret(try self.toAbiValue(loaded, ret_ty, try o.lowerAbiType(ret_ty, fn_info.cc, .result)));
             },
             .mem_cast => |llvm_abi_ret_ty| {
-                const loaded = try self.wip.load(.normal, llvm_abi_ret_ty, rp, ret_ty_align.toLlvm(), "");
-                _ = try self.wip.ret(loaded);
+                _ = try self.wip.ret(try self.loadMemCast(fn_info.cc, ret_ty, llvm_abi_ret_ty, rp));
             },
         }
         return;
@@ -1222,7 +1251,7 @@ fn airRet(self: *FuncGen, inst: Air.Inst.Index, safety: bool) Allocator.Error!vo
         .by_val => {
             assert(!isByRef(ret_ty, zcu));
             const operand = try self.resolveInst(un_op);
-            _ = try self.wip.ret(try self.toAbiValue(operand, ret_ty, fn_info.cc));
+            _ = try self.wip.ret(try self.toAbiValue(operand, ret_ty, try o.lowerAbiType(ret_ty, fn_info.cc, .result)));
         },
         .mem_cast => |llvm_ret_ty| {
             const operand = try self.resolveInst(un_op);
@@ -1231,10 +1260,34 @@ fn airRet(self: *FuncGen, inst: Air.Inst.Index, safety: bool) Allocator.Error!vo
                 try self.store(ptr, .none, operand, ret_ty, .normal);
                 break :ptr ptr;
             } else operand;
-            const ret_val = try self.wip.load(.normal, llvm_ret_ty, ptr, ret_ty_align.toLlvm(), "");
-            _ = try self.wip.ret(ret_val);
+            _ = try self.wip.ret(try self.loadMemCast(fn_info.cc, ret_ty, llvm_ret_ty, ptr));
         },
     }
+}
+
+/// Loads a result for `FnReturnStrat.mem_cast`.
+fn loadMemCast(
+    fg: *FuncGen,
+    cc: std.lang.CallingConvention,
+    ret_ty: Type,
+    llvm_ret_ty: Builder.Type,
+    ptr: Builder.Value,
+) Allocator.Error!Builder.Value {
+    const zcu = fg.object.zcu;
+    var members_buf: [2]codegen.FlattenedItem = undefined;
+    const members = resultMembers(&members_buf, cc, ret_ty, zcu) orelse
+        return fg.wip.load(.normal, llvm_ret_ty, ptr, ret_ty.abiAlignment(zcu).toLlvm(), "");
+    var vals: [2]Builder.Value = undefined;
+    for (members, vals[0..members.len]) |member, *val| {
+        const member_ty = member.type.?;
+        const member_ptr = try fg.ptraddConst(ptr, member.offset);
+        const member_align = ret_ty.abiAlignment(zcu).offset(member.offset);
+        val.* = if (isByRef(member_ty, zcu))
+            try fg.wip.load(.normal, try lowerResultMember(fg.object, member_ty), member_ptr, member_align.toLlvm(), "")
+        else
+            try fg.load(member_ptr, member_align, member_ty, .normal);
+    }
+    return fg.wip.buildAggregate(llvm_ret_ty, vals[0..members.len], "");
 }
 
 fn airRetLoad(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!void {
@@ -1246,7 +1299,7 @@ fn airRetLoad(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!void {
     const ret_ty = ptr_ty.childType(zcu);
     const fn_info = zcu.typeToFunc(.fromInterned(ip.getNav(self.nav_index).resolved.?.type)).?;
     const ptr = try self.resolveInst(un_op);
-    switch (try fnReturnStrat(o, fn_info.cc, .fromInterned(fn_info.return_type))) {
+    switch (try fnReturnStrat(o, fn_info.cc, fn_info.is_var_args, .fromInterned(fn_info.return_type))) {
         .void => _ = try self.wip.retVoid(),
         .sret => {
             assert(self.ret_ptr != .none);
@@ -1255,13 +1308,11 @@ fn airRetLoad(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!void {
         .by_val => {
             assert(self.ret_ptr == .none);
             const loaded = try self.load(ptr, .none, ret_ty, .normal);
-            _ = try self.wip.ret(try self.toAbiValue(loaded, ret_ty, fn_info.cc));
+            _ = try self.wip.ret(try self.toAbiValue(loaded, ret_ty, try o.lowerAbiType(ret_ty, fn_info.cc, .result)));
         },
         .mem_cast => |llvm_abi_ret_ty| {
             assert(self.ret_ptr == .none);
-            const ret_ty_align = ret_ty.abiAlignment(zcu);
-            const loaded = try self.wip.load(.normal, llvm_abi_ret_ty, ptr, ret_ty_align.toLlvm(), "");
-            _ = try self.wip.ret(loaded);
+            _ = try self.wip.ret(try self.loadMemCast(fn_info.cc, ret_ty, llvm_abi_ret_ty, ptr));
         },
     }
 }
@@ -1294,6 +1345,13 @@ fn airCVaArg(self: *FuncGen, inst: Air.Inst.Index) TodoError!Builder.Value {
         const result_ptr = try self.buildZigAlloca(arg_ty, .none);
         _ = try self.wip.store(.normal, val, result_ptr, arg_ty.abiAlignment(zcu).toLlvm());
         return result_ptr;
+    }
+
+    if (intTypeOfSmallVector(target.cCallingConvention().?, arg_ty, zcu)) |int_ty| {
+        const alignment = arg_ty.abiAlignment(zcu).toLlvm();
+        const arg_ptr = try self.buildAlloca(int_ty, alignment);
+        _ = try self.wip.store(.normal, try self.wip.vaArg(list, int_ty, ""), arg_ptr, alignment);
+        return self.load(arg_ptr, .none, arg_ty, .normal);
     }
 
     if (isSingleElementVector(arg_ty, zcu)) return self.airCVaArgSingleElementVector(list, arg_ty);
@@ -1336,6 +1394,11 @@ fn airCVaArgSingleElementVector(
         },
         else => {},
     };
+
+    if (target.cpu.arch.isAARCH64()) {
+        const abi_ty = try o.lowerAbiType(arg_ty, target.cCallingConvention().?, .param);
+        return self.fromAbiValue(try self.wip.vaArg(list, abi_ty, ""), arg_ty);
+    }
 
     if (arg_ty.childType(zcu).isRuntimeFloat() and arg_size <= 4) {
         // For `float`, `va_arg` only skips 4 bytes, but the vector takes the slot of an integer.
@@ -1393,7 +1456,8 @@ fn airCVaArgAapcsAarch64(
     const target = zcu.getTarget();
     const class = aarch64_c_abi.classifyType(arg_ty, zcu);
     const tag = arg_ty.zigTypeTag(zcu);
-    const arg_size = arg_ty.abiSize(zcu);
+    const is_small_vector = intTypeOfSmallVector(target.cCallingConvention().?, arg_ty, zcu) != null;
+    const arg_size = if (is_small_vector) 4 else arg_ty.abiSize(zcu);
     const arg_align_bytes: u64 = arg_ty.abiAlignment(zcu).toByteUnits() orelse 1;
     const is_hard_float = target.abi.float() == .hard;
     const is_be = target.cpu.arch == .aarch64_be;
@@ -1416,7 +1480,7 @@ fn airCVaArgAapcsAarch64(
                     "aarch64 AAPCS @cVaArg soft-float float/vector (see ctaggart/zig#282); got type '{f}'",
                     .{arg_ty.fmt(zcu)},
                 );
-                is_fpr = true;
+                is_fpr = !is_small_vector;
             },
             .int, .@"enum", .bool, .error_set => {
                 if (arg_size > 16) return self.todo(
@@ -1440,7 +1504,7 @@ fn airCVaArgAapcsAarch64(
             is_fpr = true;
             is_hfa = true;
             num_regs = n;
-            if (n > 1) hfa_base_ty = aarch64_c_abi.getFloatArrayType(arg_ty, zcu).?;
+            if (n > 1) hfa_base_ty = codegen.homogeneousFloats(arg_ty, zcu).?.ty;
         },
     }
 
@@ -6719,6 +6783,14 @@ fn airSplat(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Value 
         .vector => {
             const scalar = try self.resolveInst(ty_op.operand);
             if (isSingleElementVector(result_ty, zcu)) return scalar;
+            if (isByRef(result_ty, zcu)) {
+                const result_ptr = try self.buildZigAlloca(result_ty, .none);
+                for (0..result_ty.vectorLen(zcu)) |i| {
+                    const elem_ptr = try self.vectorElemPtr(result_ptr, result_ty, i);
+                    try self.store(elem_ptr, .none, scalar, result_ty.childType(zcu), .normal);
+                }
+                return result_ptr;
+            }
             return self.wip.splatVector(try o.lowerType(result_ty, .as_value), scalar, "");
         },
         .array => {
@@ -6760,7 +6832,38 @@ fn airSelect(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Value
     const a = try self.resolveInst(extra.lhs);
     const b = try self.resolveInst(extra.rhs);
 
+    const o = self.object;
+    const zcu = o.zcu;
+    const result_ty = self.typeOfIndex(inst);
+    if (isByRef(result_ty, zcu)) {
+        const elem_ty = result_ty.childType(zcu);
+        const elem_align = elem_ty.abiAlignment(zcu).toLlvm();
+        // Not a `select` of the pointers, because an element of `pred` can be undefined. Bytes, because
+        // only the padding can be undefined.
+        const llvm_elem_ty = try o.builder.vectorType(.normal, @intCast(elem_ty.abiSize(zcu)), .i8);
+        const result_ptr = try self.buildZigAlloca(result_ty, .none);
+        for (0..result_ty.vectorLen(zcu)) |i| {
+            const elem = try self.wip.select(
+                .normal,
+                try self.extractVectorElem(self.typeOf(pl_op.operand), pred, try o.builder.intValue(.i32, i), ""),
+                try self.wip.load(.normal, llvm_elem_ty, try self.vectorElemPtr(a, result_ty, i), elem_align, ""),
+                try self.wip.load(.normal, llvm_elem_ty, try self.vectorElemPtr(b, result_ty, i), elem_align, ""),
+                "",
+            );
+            _ = try self.wip.store(.normal, elem, try self.vectorElemPtr(result_ptr, result_ty, i), elem_align);
+        }
+        return result_ptr;
+    }
+
     return self.wip.select(.normal, pred, a, b, "");
+}
+
+/// Returns a pointer to an element of a vector that is by-ref, because LLVM does not support its
+/// elements on this target.
+fn vectorElemPtr(fg: *FuncGen, vector: Builder.Value, vector_ty: Type, index: u64) Allocator.Error!Builder.Value {
+    const zcu = fg.object.zcu;
+    assert(isByRef(vector_ty, zcu));
+    return fg.ptraddConst(vector, index * vector_ty.childType(zcu).abiSize(zcu));
 }
 
 fn airShuffleOne(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Value {
@@ -6772,6 +6875,19 @@ fn airShuffleOne(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Val
 
     const mask = unwrapped.mask;
     const operand_ty = fg.typeOf(unwrapped.operand);
+    if (isByRef(unwrapped.result_ty, zcu)) {
+        const operand = try fg.resolveInst(unwrapped.operand);
+        const result_ptr = try fg.buildZigAlloca(unwrapped.result_ty, .none);
+        for (mask, 0..) |mask_elem, i| {
+            const elem = switch (mask_elem.unwrap()) {
+                .elem => |idx| try fg.vectorElemPtr(operand, operand_ty, idx),
+                .value => |val| if (Value.fromInterned(val).isUndef(zcu)) continue else (try fg.resolveValue(.fromInterned(val))).toValue(),
+            };
+            const elem_ptr = try fg.vectorElemPtr(result_ptr, unwrapped.result_ty, i);
+            try fg.store(elem_ptr, .none, elem, unwrapped.result_ty.childType(zcu), .normal);
+        }
+        return result_ptr;
+    }
     if (isSingleElementVector(unwrapped.result_ty, zcu)) return switch (mask[0].unwrap()) {
         .elem => |idx| fg.extractVectorElem(
             operand_ty,
@@ -6888,6 +7004,21 @@ fn airShuffleTwo(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Val
     const unwrapped = fg.air.unwrapShuffleTwo(zcu, inst);
 
     const mask = unwrapped.mask;
+    if (isByRef(unwrapped.result_ty, zcu)) {
+        const operand_a = try fg.resolveInst(unwrapped.operand_a);
+        const operand_b = try fg.resolveInst(unwrapped.operand_b);
+        const result_ptr = try fg.buildZigAlloca(unwrapped.result_ty, .none);
+        for (mask, 0..) |mask_elem, i| {
+            const elem = switch (mask_elem.unwrap()) {
+                .a_elem => |idx| try fg.vectorElemPtr(operand_a, fg.typeOf(unwrapped.operand_a), idx),
+                .b_elem => |idx| try fg.vectorElemPtr(operand_b, fg.typeOf(unwrapped.operand_b), idx),
+                .undef => continue,
+            };
+            const elem_ptr = try fg.vectorElemPtr(result_ptr, unwrapped.result_ty, i);
+            try fg.store(elem_ptr, .none, elem, unwrapped.result_ty.childType(zcu), .normal);
+        }
+        return result_ptr;
+    }
     const llvm_elem_ty = try o.lowerType(unwrapped.result_ty.childType(zcu), .as_value);
     if (isSingleElementVector(unwrapped.result_ty, zcu)) {
         const operand, const idx = switch (mask[0].unwrap()) {
@@ -7894,14 +8025,19 @@ const ParamTypeIterator = struct {
 
     object: *Object,
     cc: std.lang.CallingConvention,
+    is_var_args: bool,
     param_types: []const InternPool.Index,
     zig_index: u32,
     llvm_index: u32,
     types_len: u32,
-    types_buffer: [8]Builder.Type,
-    offsets_buffer: [9]u64,
+    types_buffer: [10]Builder.Type,
+    offsets_buffer: [11]u64,
     byval_attr: ?Object.Byval,
+    /// Whether the last returned item is a variadic argument.
+    is_variadic: bool,
     free_regs: Regs,
+    /// The number of 8-byte slots that are used, in registers or on the stack.
+    mips64_slots: u64,
     has_sret: bool,
     has_err_ret_trace: bool,
 
@@ -7932,6 +8068,7 @@ const ParamTypeIterator = struct {
             if (it.zig_index >= arg_types.len) {
                 return null;
             } else {
+                it.is_variadic = true;
                 return nextInner(it, .fromInterned(arg_types[it.zig_index]));
             }
         } else {
@@ -7981,7 +8118,12 @@ const ParamTypeIterator = struct {
             .aarch64_aapcs, .aarch64_aapcs_darwin, .aarch64_aapcs_win => {
                 it.zig_index += 1;
                 it.llvm_index += 1;
-                switch (aarch64_c_abi.classifyType(ty, zcu)) {
+                if (try it.armVector(ty)) |lowering| return lowering;
+                // On Windows, all parameters of a variadic function are passed in registers for integers.
+                switch (if (it.cc == .aarch64_aapcs_win and it.is_var_args)
+                    aarch64_c_abi.classifyTypeForIntRegisters(ty, zcu)
+                else
+                    aarch64_c_abi.classifyType(ty, zcu)) {
                     .memory => return .byref_mut,
                     .float_array => |len| return .{ .float_array = len },
                     .byval => return .byval,
@@ -7991,12 +8133,14 @@ const ParamTypeIterator = struct {
                         it.types_len = 1;
                         return .multiple_llvm_types;
                     },
-                    .double_integer => return .{ .i64_array = 2 },
+                    .double_integer => return try it.registerPair(ty, 64),
                 }
             },
             .arm_aapcs, .arm_aapcs_vfp => {
                 it.zig_index += 1;
                 it.llvm_index += 1;
+                if (try it.armVector(ty)) |lowering| return lowering;
+                if (it.cc == .arm_aapcs_vfp and !it.is_var_args) if (arm_c_abi.floatCount(ty, zcu)) |len| return .{ .float_array = len };
                 switch (arm_c_abi.classifyType(ty, zcu, .arg)) {
                     .memory => {
                         it.byval_attr = .{};
@@ -8007,74 +8151,49 @@ const ParamTypeIterator = struct {
                     .i64_array => |size| return .{ .i64_array = size },
                 }
             },
-            .loongarch32_ilp32, .loongarch64_lp64 => switch (loongarch_c_abi.classifyType(ty, zcu)) {
-                .ignored => {
-                    it.zig_index += 1;
-                    return .no_bits;
-                },
-                .gar, .far => {
-                    it.zig_index += 1;
-                    it.llvm_index += 1;
+            .hexagon_sysv, .hexagon_sysv_hvx => {
+                it.zig_index += 1;
+                it.llvm_index += 1;
+                const size = ty.abiSize(zcu);
+                if (!isAggregate(ty, zcu)) {
+                    if (size <= 8) _ = it.takeHexagonRegisters(size);
                     return .byval;
-                },
-                .member => |member_ty| {
-                    it.types_buffer[0..1].* = .{
-                        try it.object.lowerType(member_ty, .as_value),
-                    };
-                    it.offsets_buffer[0..2].* = .{ 0, member_ty.abiSize(zcu) };
-                    it.types_len = 1;
-                    it.zig_index += 1;
-                    it.llvm_index += 1;
-                    return .multiple_llvm_types;
-                },
-                .member_pair => |member_tys| {
-                    it.types_buffer[0..2].* = .{
-                        try it.object.lowerType(member_tys[0], .as_value),
-                        try it.object.lowerType(member_tys[1], .as_value),
-                    };
-                    const first_size = member_tys[0].abiSize(zcu);
-                    const second_size = member_tys[0].abiSize(zcu);
-                    it.offsets_buffer[0..3].* = .{ 0, first_size, first_size + second_size };
-                    it.types_len = 2;
-                    it.zig_index += 1;
-                    it.llvm_index += 2;
-                    return .multiple_llvm_types;
-                },
-                .memory_gar => {
-                    switch (it.cc) {
-                        else => unreachable,
-                        .loongarch32_ilp32 => {
-                            it.types_buffer[0..1].* = .{.i32};
-                            it.offsets_buffer[0..2].* = .{ 0, 4 };
-                        },
-                        .loongarch64_lp64 => {
-                            it.types_buffer[0..1].* = .{.i64};
-                            it.offsets_buffer[0..2].* = .{ 0, 8 };
-                        },
-                    }
-                    it.types_len = 1;
-                    it.zig_index += 1;
-                    it.llvm_index += 1;
-                    return .multiple_llvm_types;
-                },
-                .memory_gar_pair => {
-                    it.zig_index += 1;
-                    it.llvm_index += 1;
-                    return switch (it.cc) {
-                        else => unreachable,
-                        .loongarch32_ilp32 => .{ .i32_array = 2 },
-                        .loongarch64_lp64 => .{ .i64_array = 2 },
-                    };
-                },
-                .address => {
-                    it.zig_index += 1;
-                    it.llvm_index += 1;
-                    return .byref;
-                },
+                }
+                if (size <= 8 and (it.takeHexagonRegisters(size) or size <= ty.abiAlignment(zcu).toByteUnits().?)) {
+                    return .abi_sized_int;
+                }
+                it.byval_attr = .{};
+                return .byref;
+            },
+            .loongarch32_ilp32, .loongarch64_lp64 => {
+                const float_register_bits = if (it.is_variadic) 0 else loongarch_c_abi.floatRegisterBits(zcu.getTarget());
+                var class = loongarch_c_abi.classifyType(ty, zcu);
+                if (class == .members) {
+                    if (!it.is_variadic) if (try it.floatMembers(ty, float_register_bits)) |lowering| return lowering;
+                    class = loongarch_c_abi.classifyTypeForGars(ty, zcu);
+                }
+                it.takeRegisters(ty, float_register_bits);
+                it.zig_index += 1;
+                if (class == .ignored) return .no_bits;
+                it.llvm_index += 1;
+                switch (class) {
+                    .ignored, .members => unreachable,
+                    .gar, .far => return .byval,
+                    .memory_gar => {
+                        const int_ty: Builder.Type, const size: u64 = if (it.cc == .loongarch32_ilp32) .{ .i32, 4 } else .{ .i64, 8 };
+                        it.types_buffer[0..1].* = .{int_ty};
+                        it.offsets_buffer[0..2].* = .{ 0, size };
+                        it.types_len = 1;
+                        return .multiple_llvm_types;
+                    },
+                    .memory_gar_pair => return try it.registerPair(ty, zcu.getTarget().ptrBitWidth()),
+                    .address => return .byref_mut,
+                }
             },
             .mips_o32 => {
                 it.zig_index += 1;
                 it.llvm_index += 1;
+                if (isAggregate(ty, zcu) or isNonBoolVector(ty, zcu)) return it.byvalWithMaxAlignment(ty, .@"8");
                 switch (mips_c_abi.classifyType(ty, zcu, .arg)) {
                     .memory => {
                         it.byval_attr = .{};
@@ -8084,41 +8203,85 @@ const ParamTypeIterator = struct {
                     .i32_array => |size| return .{ .i32_array = size },
                 }
             },
-            .powerpc64_elf_v2 => {
+            .mips64_n64, .mips64_n32 => {
+                it.zig_index += 1;
+                const in_int_registers = isAggregate(ty, zcu) or isNonBoolVector(ty, zcu);
+                const is_f128 = ty.isRuntimeFloat() and ty.floatBits(zcu.getTarget()) == 128;
+                // Clang adds a parameter that skips a slot, and LLVM does the same for `byval`. For `i128`,
+                // clang only counts it.
+                const is_misaligned = it.mips64_slots % 2 != 0 and ty.abiAlignment(zcu).compare(.gte, .@"16");
+                const skips_slot = is_misaligned and (in_int_registers or is_f128);
+                it.mips64_slots += @divCeil(ty.abiSize(zcu), 8) + @intFromBool(is_misaligned);
+                if (in_int_registers) {
+                    if (try it.mips64Doubles(ty, skips_slot)) |lowering| return lowering;
+                    it.llvm_index += 1;
+                    return it.byvalWithMaxAlignment(ty, .@"16");
+                }
+                if (skips_slot) {
+                    it.types_buffer[0..2].* = .{ .i64, .fp128 };
+                    it.offsets_buffer[0..3].* = .{ 0, 0, 16 };
+                    it.types_len = 2;
+                    it.llvm_index += 2;
+                    return .multiple_llvm_types;
+                }
+                it.llvm_index += 1;
+                return .byval;
+            },
+            .powerpc64_elf, .powerpc64_elf_v2 => |_, abi| {
                 it.zig_index += 1;
                 it.llvm_index += 1;
+                if (isNonBoolVector(ty, zcu)) return switch (ty.abiSize(zcu)) {
+                    1...15 => .abi_sized_int,
+                    16 => .byval,
+                    else => .byref,
+                };
+                if (abi == .powerpc64_elf) return .byval; // TODO
+                if (try powerpc64FloatArray(it.object, ty)) |array_ty| {
+                    it.types_buffer[0..1].* = .{array_ty};
+                    it.offsets_buffer[0..2].* = .{ 0, ty.abiSize(zcu) };
+                    it.types_len = 1;
+                    return .multiple_llvm_types;
+                }
+                if (isAggregate(ty, zcu) and ty.abiAlignment(zcu).compare(.gte, .@"16") and ty.abiSize(zcu) <= 64) {
+                    // Like `i64_array`, but LLVM aligns the first register.
+                    it.types_buffer[0..1].* = .{try it.object.builder.arrayType(@divExact(ty.abiSize(zcu), 16), .i128)};
+                    it.offsets_buffer[0..2].* = .{ 0, ty.abiSize(zcu) };
+                    it.types_len = 1;
+                    return .multiple_llvm_types;
+                }
                 if (isByRef(ty, zcu)) return switch (ty.abiSize(zcu)) {
                     1...8 => .abi_sized_int,
                     9...64 => |abi_size| .{ .i64_array = @intCast(@divCeil(abi_size, 8)) },
-                    else => .byref,
+                    else => {
+                        if (isAggregate(ty, zcu)) it.byval_attr = .{};
+                        return .byref;
+                    },
                 };
                 return .byval; // TODO
             },
-            .riscv64_lp64, .riscv32_ilp32 => {
+            .powerpc_sysv, .powerpc_sysv_altivec => {
                 it.zig_index += 1;
                 it.llvm_index += 1;
-                switch (riscv_c_abi.classifyType(ty, zcu)) {
+                if (!isAggregate(ty, zcu)) return .byval;
+                it.byval_attr = .{};
+                return .byref;
+            },
+            .riscv64_lp64, .riscv32_ilp32 => {
+                const float_register_bits = if (it.is_variadic) 0 else riscv_c_abi.floatRegisterBits(zcu.getTarget());
+                var class = riscv_c_abi.classifyType(ty, zcu);
+                if (class == .fields) {
+                    if (!it.is_variadic) if (try it.floatMembers(ty, float_register_bits)) |lowering| return lowering;
+                    class = riscv_c_abi.classifyTypeForIntRegisters(ty, zcu);
+                }
+                it.takeRegisters(ty, float_register_bits);
+                it.zig_index += 1;
+                it.llvm_index += 1;
+                switch (class) {
                     .memory => return .byref_mut,
                     .byval => return .byval,
                     .integer => return .abi_sized_int,
-                    .double_integer => return .{ .i64_array = 2 },
-                    .fields => {
-                        it.types_len = 0;
-                        var field_it: InternPool.LoadedStructType.RuntimeOrderIterator = if (zcu.typeToStruct(ty)) |loaded_struct|
-                            loaded_struct.iterateRuntimeOrder(&zcu.intern_pool)
-                        else
-                            .{ .runtime_order = null, .fields_len = ty.structFieldCount(zcu), .next_index = 0 };
-                        while (field_it.next()) |field_index| {
-                            const field_ty = ty.fieldType(field_index, zcu);
-                            if (!field_ty.hasRuntimeBits(zcu)) continue;
-                            it.types_buffer[it.types_len] = try it.object.lowerType(field_ty, .as_value);
-                            it.offsets_buffer[it.types_len] = ty.structFieldOffset(field_index, zcu);
-                            it.types_len += 1;
-                        }
-                        it.offsets_buffer[it.types_len] = ty.abiSize(zcu);
-                        it.llvm_index += it.types_len - 1;
-                        return .multiple_llvm_types;
-                    },
+                    .double_integer => return try it.registerPair(ty, zcu.getTarget().ptrBitWidth()),
+                    .fields => unreachable,
                 }
             },
             .s390x_sysv, .s390x_sysv_vx => {
@@ -8227,6 +8390,117 @@ const ParamTypeIterator = struct {
                 return .byval;
             },
         }
+    }
+
+    /// On ARM and AArch64, clang only passes some vectors directly.
+    fn armVector(it: *ParamTypeIterator, ty: Type) Allocator.Error!?Lowering {
+        const zcu = it.object.zcu;
+        if (!isNonBoolVector(ty, zcu)) return null;
+        const size = ty.abiSize(zcu);
+        const cast_ty: Builder.Type = intTypeOfSmallVector(it.cc, ty, zcu) orelse cast_ty: {
+            if (std.math.isPowerOfTwo(ty.vectorLen(zcu))) return switch (it.cc) {
+                .arm_aapcs, .arm_aapcs_vfp => .byval,
+                else => null,
+            };
+            if (size > 16) return .byref;
+            break :cast_ty try it.object.builder.vectorType(.normal, @intCast(@divExact(size, 4)), .i32);
+        };
+        it.types_buffer[0..1].* = .{cast_ty};
+        it.offsets_buffer[0..2].* = .{ 0, @max(size, 4) };
+        it.types_len = 1;
+        return .multiple_llvm_types;
+    }
+
+    fn byvalWithMaxAlignment(it: *ParamTypeIterator, ty: Type, max: InternPool.Alignment) Lowering {
+        it.byval_attr = .{ .alignment = if (ty.abiAlignment(it.object.zcu).compareStrict(.gt, max)) max else .none };
+        return .byref;
+    }
+
+    /// Members of a struct that are an `f64` are passed in registers for floats, and everything else in
+    /// registers for integers.
+    fn mips64Doubles(it: *ParamTypeIterator, ty: Type, skips_slot: bool) Allocator.Error!?Lowering {
+        const zcu = it.object.zcu;
+        if (!isAggregate(ty, zcu) or ty.zigTypeTag(zcu) != .@"struct") return null;
+        // Only the first 8 slots can be registers.
+        var is_double: [8]bool = @splat(false);
+        for (0..ty.structFieldCount(zcu)) |field_index| {
+            if (ty.fieldType(field_index, zcu).toIntern() != .f64_type) continue;
+            const offset = ty.structFieldOffset(field_index, zcu);
+            if (offset < 64 and offset % 8 == 0) is_double[@intCast(offset / 8)] = true;
+        }
+        if (std.mem.findScalar(bool, &is_double, true) == null) return null;
+
+        const slots = @divCeil(ty.abiSize(zcu), 8);
+        var slot: u64 = 0;
+        it.types_len = 0;
+        if (skips_slot) {
+            // The value doesn't matter.
+            it.types_buffer[0] = .i64;
+            it.offsets_buffer[0] = 0;
+            it.types_len = 1;
+        }
+        while (slot < slots) : (it.types_len += 1) {
+            const start = slot;
+            const double = start < 8 and is_double[@intCast(start)];
+            while (slot < slots and double == (slot < 8 and is_double[@intCast(slot)])) slot += 1;
+            it.types_buffer[it.types_len] = try it.object.builder.arrayType(slot - start, if (double) .double else .i64);
+            it.offsets_buffer[it.types_len] = start * 8;
+        }
+        it.offsets_buffer[it.types_len] = slots * 8;
+        it.llvm_index += it.types_len;
+        return .multiple_llvm_types;
+    }
+
+    /// Like clang, which passes a small struct as an integer, if there are registers for it.
+    fn takeHexagonRegisters(it: *ParamTypeIterator, size: u64) bool {
+        const gpr = &it.free_regs.gpr;
+        if (size > 4) gpr.* &= ~@as(u8, 1); // The first one has an even number.
+        return it.free_regs.tryTake(.{ .gpr = if (size > 4) 2 else 1 });
+    }
+
+    /// Counts the registers of everything that `floatMembers` doesn't handle, for RISC-V and LoongArch.
+    fn takeRegisters(it: *ParamTypeIterator, ty: Type, float_register_bits: u16) void {
+        const zcu = it.object.zcu;
+        const target = zcu.getTarget();
+        if (ty.isRuntimeFloat() and ty.floatBits(target) <= float_register_bits and it.free_regs.tryTake(.{ .fpr = 1 })) return;
+        const register_size = @divExact(target.ptrBitWidth(), 8);
+        const size = ty.abiSize(zcu);
+        it.free_regs.gpr -|= if (size > register_size and size <= 2 * register_size) 2 else 1;
+    }
+
+    /// The members of a struct in up to two registers, see `codegen.floatMembers`. This returns `null` if
+    /// there are not enough registers.
+    fn floatMembers(it: *ParamTypeIterator, ty: Type, float_register_bits: u16) Allocator.Error!?Lowering {
+        const zcu = it.object.zcu;
+        var buf: [2]codegen.FlattenedItem = undefined;
+        const members = codegen.floatMembers(&buf, ty, zcu, float_register_bits).?;
+        var regs: Regs = .{};
+        for (members) |member| if (member.type.?.isRuntimeFloat()) {
+            regs.fpr += 1;
+        } else {
+            regs.gpr += 1;
+        };
+        if (!it.free_regs.tryTake(regs)) return null;
+        for (members, it.types_buffer[0..members.len], it.offsets_buffer[0..members.len]) |member, *llvm_ty, *offset| {
+            llvm_ty.* = try it.object.lowerType(member.type.?, .as_value);
+            offset.* = member.offset;
+        }
+        it.offsets_buffer[members.len] = ty.abiSize(zcu);
+        it.types_len = @intCast(members.len);
+        it.zig_index += 1;
+        it.llvm_index += it.types_len;
+        return .multiple_llvm_types;
+    }
+
+    /// Two registers for integers. The first one has an even number, if `ty` has their alignment.
+    fn registerPair(it: *ParamTypeIterator, ty: Type, register_bits: u16) Allocator.Error!Lowering {
+        if (ty.abiAlignment(it.object.zcu).toByteUnits().? * 8 <= register_bits) {
+            return if (register_bits == 64) .{ .i64_array = 2 } else .{ .i32_array = 2 };
+        }
+        it.types_buffer[0..1].* = .{try it.object.builder.intType(2 * register_bits)};
+        it.offsets_buffer[0..2].* = .{ 0, @divExact(2 * register_bits, 8) };
+        it.types_len = 1;
+        return .multiple_llvm_types;
     }
 
     fn next_x86_64_win(it: *ParamTypeIterator, ty: Type) Lowering {
@@ -8354,7 +8628,7 @@ const ParamTypeIterator = struct {
                 if (isByRef(ty, zcu)) break :single .multiple_llvm_types;
 
                 const reg_ty = it.types_buffer[0];
-                const llvm_ty = try o.lowerAbiType(ty, it.cc);
+                const llvm_ty = try o.lowerAbiType(ty, it.cc, .param);
                 break :single if (reg_ty == llvm_ty or (reg_ty == .i64 and llvm_ty.isPointer(&o.builder)))
                     .byval
                 else
@@ -8385,6 +8659,7 @@ const ParamTypeIterator = struct {
 pub fn iterateParamTypes(
     object: *Object,
     cc: std.lang.CallingConvention,
+    is_var_args: bool,
     param_types: []const InternPool.Index,
     ret_strat: FnReturnStrat,
 ) ParamTypeIterator {
@@ -8394,6 +8669,7 @@ pub fn iterateParamTypes(
     return .{
         .object = object,
         .cc = cc,
+        .is_var_args = is_var_args,
         .param_types = param_types,
         .zig_index = 0,
         .llvm_index = @as(u32, @intFromBool(has_sret)) + @intFromBool(has_err_ret_trace),
@@ -8401,11 +8677,18 @@ pub fn iterateParamTypes(
         .types_buffer = undefined,
         .offsets_buffer = undefined,
         .byval_attr = null,
+        .is_variadic = false,
+        .mips64_slots = @intFromBool(has_sret),
         .free_regs = switch (cc) {
             .x86_64_sysv, .x86_64_x32 => .{
                 .gpr = 6 - @as(u8, @intFromBool(has_sret)),
                 .fpr = 8,
             },
+            .riscv64_lp64, .riscv32_ilp32, .loongarch32_ilp32, .loongarch64_lp64 => .{
+                .gpr = 8 - @as(u8, @intFromBool(has_sret)),
+                .fpr = 8,
+            },
+            .hexagon_sysv, .hexagon_sysv_hvx => .{ .gpr = 6 },
             else => undefined,
         },
         .has_sret = has_sret,
@@ -8434,9 +8717,9 @@ pub const FnReturnStrat = union(enum) {
 /// In order to support the C calling convention, some return types need to be lowered
 /// completely differently in the function prototype to honor the C ABI, and then
 /// be effectively bitcasted to the actual return type.
-pub fn fnReturnStrat(o: *Object, cc: std.lang.CallingConvention, ret_ty: Type) Allocator.Error!FnReturnStrat {
+pub fn fnReturnStrat(o: *Object, cc: std.lang.CallingConvention, is_var_args: bool, ret_ty: Type) Allocator.Error!FnReturnStrat {
     const zcu = o.zcu;
-    const strat = try fnReturnStratForAbi(o, cc, ret_ty);
+    const strat = try fnReturnStratForAbi(o, cc, is_var_args, ret_ty);
     if (strat != .by_val) return strat;
     // If a vector does not fit in registers, LLVM returns it through memory, with the bugs that we avoid
     // in `load` and `store`. This only goes wrong if the length is not a power of two. C has no vectors
@@ -8446,7 +8729,7 @@ pub fn fnReturnStrat(o: *Object, cc: std.lang.CallingConvention, ret_ty: Type) A
     return if (ret_ty.abiSize(zcu) > 16) .sret else .{ .mem_cast = ints.memory };
 }
 
-fn fnReturnStratForAbi(o: *Object, cc: std.lang.CallingConvention, ret_ty: Type) Allocator.Error!FnReturnStrat {
+fn fnReturnStratForAbi(o: *Object, cc: std.lang.CallingConvention, is_var_args: bool, ret_ty: Type) Allocator.Error!FnReturnStrat {
     const zcu = o.zcu;
     ret_ty.assertHasLayout(zcu);
     if (!ret_ty.hasRuntimeBits(zcu)) return .void;
@@ -8467,28 +8750,30 @@ fn fnReturnStratForAbi(o: *Object, cc: std.lang.CallingConvention, ret_ty: Type)
         },
         .aarch64_aapcs, .aarch64_aapcs_darwin, .aarch64_aapcs_win => switch (aarch64_c_abi.classifyType(ret_ty, zcu)) {
             .memory => .sret,
-            .float_array, .byval => .forceByVal(o, ret_ty),
+            .float_array => |len| .{ .mem_cast = try floatArrayType(o, ret_ty, len) },
+            .byval => .forceByVal(o, ret_ty),
             .integer => .{ .mem_cast = .i64 },
             .double_integer => .{ .mem_cast = try o.builder.arrayType(2, .i64) },
         },
-        .arm_aapcs, .arm_aapcs_vfp => switch (arm_c_abi.classifyType(ret_ty, zcu, .ret)) {
-            .memory, .i64_array => .sret,
-            .i32_array => |len| if (len == 1) .{ .mem_cast = .i32 } else .sret,
-            .byval => .forceByVal(o, ret_ty),
+        .arm_aapcs, .arm_aapcs_vfp => {
+            if (cc == .arm_aapcs_vfp and !is_var_args) if (arm_c_abi.floatCount(ret_ty, zcu)) |len| return .{ .mem_cast = try floatArrayType(o, ret_ty, len) };
+            return switch (arm_c_abi.classifyType(ret_ty, zcu, .ret)) {
+                .memory, .i64_array => .sret,
+                .i32_array => |len| if (len == 1) .{ .mem_cast = .i32 } else .sret,
+                .byval => .forceByVal(o, ret_ty),
+            };
         },
+        .hexagon_sysv, .hexagon_sysv_hvx => if (!isAggregate(ret_ty, zcu))
+            .forceByVal(o, ret_ty)
+        else if (ret_ty.abiSize(zcu) <= 8)
+            .{ .mem_cast = try o.builder.intType(@intCast(ret_ty.abiSize(zcu) * 8)) }
+        else
+            .sret,
         .loongarch32_ilp32, .loongarch64_lp64 => switch (loongarch_c_abi.classifyType(ret_ty, zcu)) {
             .ignored => .void,
             .gar, .far => .by_val,
-            .member => |member_ty| .{ .mem_cast = try o.lowerType(member_ty, .as_value) },
-            .member_pair => |member_tys| .{ .mem_cast = try o.builder.structType(.normal, &.{
-                try o.lowerType(member_tys[0], .as_value),
-                try o.lowerType(member_tys[1], .as_value),
-            }) },
-            .memory_gar => .{ .mem_cast = switch (cc) {
-                else => unreachable,
-                .loongarch32_ilp32 => .i32,
-                .loongarch64_lp64 => .i64,
-            } },
+            .members => .{ .mem_cast = (try lowerResultMembers(o, cc, ret_ty)).? },
+            .memory_gar => .{ .mem_cast = try o.builder.intType(@intCast(ret_ty.abiSize(zcu) * 8)) },
             .memory_gar_pair => .{ .mem_cast = try o.builder.arrayType(2, switch (cc) {
                 else => unreachable,
                 .loongarch32_ilp32 => .i32,
@@ -8496,11 +8781,34 @@ fn fnReturnStratForAbi(o: *Object, cc: std.lang.CallingConvention, ret_ty: Type)
             }) },
             .address => .sret,
         },
-        .mips_o32 => switch (mips_c_abi.classifyType(ret_ty, zcu, .ret)) {
+        .mips_o32 => if (isAggregate(ret_ty, zcu)) .sret else switch (mips_c_abi.classifyType(ret_ty, zcu, .ret)) {
             .memory, .i32_array => .sret,
-            .byval => .forceByVal(o, ret_ty),
+            .byval => if (isNonBoolVector(ret_ty, zcu))
+                .{ .mem_cast = try lowerMipsRegisters(o, ret_ty.abiSize(zcu), 4) }
+            else
+                .forceByVal(o, ret_ty),
         },
-        .powerpc64_elf_v2 => if (isByRef(ret_ty, zcu)) switch (ret_ty.abiSize(zcu)) {
+        .mips64_n64, .mips64_n32 => if (!isAggregate(ret_ty, zcu) and !isNonBoolVector(ret_ty, zcu))
+            .forceByVal(o, ret_ty)
+        else if (ret_ty.abiSize(zcu) > 16)
+            .sret
+        else
+            .{ .mem_cast = try lowerResultMembers(o, cc, ret_ty) orelse try lowerMipsRegisters(o, ret_ty.abiSize(zcu), 8) },
+        .powerpc_sysv, .powerpc_sysv_altivec => if (!isAggregate(ret_ty, zcu))
+            .forceByVal(o, ret_ty)
+        else if (zcu.getTarget().os.tag != .linux and ret_ty.abiSize(zcu) <= 8)
+            .{ .mem_cast = try o.builder.intType(@intCast(ret_ty.abiSize(zcu) * 8)) }
+        else
+            .sret,
+        .powerpc64_elf, .powerpc64_elf_v2 => |_, abi| if (isNonBoolVector(ret_ty, zcu)) switch (ret_ty.abiSize(zcu)) {
+            1...15 => |size| .{ .mem_cast = try o.builder.intType(@intCast(size * 8)) },
+            16 => .forceByVal(o, ret_ty),
+            else => .sret,
+        } else if (abi == .powerpc64_elf)
+            .forceByVal(o, ret_ty) // TODO
+        else if (try powerpc64FloatArray(o, ret_ty)) |array_ty|
+            .{ .mem_cast = array_ty }
+        else if (isByRef(ret_ty, zcu)) switch (ret_ty.abiSize(zcu)) {
             1...8 => .{ .mem_cast = try o.builder.intType(@intCast(ret_ty.abiSize(zcu) * 8)) },
             9...16 => .{ .mem_cast = try o.builder.structType(.normal, &.{ .i64, .i64 }) },
             else => .sret,
@@ -8517,17 +8825,7 @@ fn fnReturnStratForAbi(o: *Object, cc: std.lang.CallingConvention, ret_ty: Type)
                 return .{ .mem_cast = try o.builder.structType(.normal, &.{ integer, integer }) };
             },
             .byval => .forceByVal(o, ret_ty),
-            .fields => {
-                var types_len: usize = 0;
-                var types: [8]Builder.Type = undefined;
-                for (0..ret_ty.structFieldCount(zcu)) |field_index| {
-                    const field_ty = ret_ty.fieldType(field_index, zcu);
-                    if (!field_ty.hasRuntimeBits(zcu)) continue;
-                    types[types_len] = try o.lowerType(field_ty, .as_value);
-                    types_len += 1;
-                }
-                return .{ .mem_cast = try o.builder.structType(.normal, types[0..types_len]) };
-            },
+            .fields => .{ .mem_cast = (try lowerResultMembers(o, cc, ret_ty)).? },
         },
         .s390x_sysv, .s390x_sysv_vx => switch (s390x_c_abi.classifyType(ret_ty, .ret, zcu)) {
             .none => .void,
@@ -8585,6 +8883,119 @@ fn fnReturnStratForAbi(o: *Object, cc: std.lang.CallingConvention, ret_ty: Type)
         // TODO investigate other callconvs
         else => .forceByVal(o, ret_ty),
     };
+}
+
+/// The members of a struct that is returned in registers for floats, or `null`. In memory, they can have
+/// other offsets than in the LLVM type.
+fn resultMembers(
+    buf: *[2]codegen.FlattenedItem,
+    cc: std.lang.CallingConvention,
+    ty: Type,
+    zcu: *Zcu,
+) ?[]codegen.FlattenedItem {
+    if (!isAggregate(ty, zcu)) return null;
+    const target = zcu.getTarget();
+    switch (cc) {
+        .riscv64_lp64, .riscv32_ilp32 => return codegen.floatMembers(buf, ty, zcu, riscv_c_abi.floatRegisterBits(target)),
+        .loongarch32_ilp32, .loongarch64_lp64 => return codegen.floatMembers(buf, ty, zcu, loongarch_c_abi.floatRegisterBits(target)),
+        .mips64_n64, .mips64_n32 => {
+            // One or two floats and nothing else.
+            if (ty.zigTypeTag(zcu) != .@"struct") return null;
+            var len: usize = 0;
+            for (0..ty.structFieldCount(zcu)) |field_index| {
+                const field_ty = ty.fieldType(field_index, zcu);
+                if (field_ty.zigTypeTag(zcu) == .void) continue; // C has no such fields.
+                if (len == buf.len or !field_ty.isRuntimeFloat()) return null;
+                switch (field_ty.floatBits(target)) {
+                    32, 64, 128 => {},
+                    else => return null,
+                }
+                buf[len] = .{ .offset = ty.structFieldOffset(field_index, zcu), .type = field_ty };
+                len += 1;
+            }
+            return buf[0..len];
+        },
+        else => return null,
+    }
+}
+
+fn lowerResultMembers(o: *Object, cc: std.lang.CallingConvention, ty: Type) Allocator.Error!?Builder.Type {
+    var buf: [2]codegen.FlattenedItem = undefined;
+    const members = resultMembers(&buf, cc, ty, o.zcu) orelse return null;
+    var types: [2]Builder.Type = undefined;
+    for (members, types[0..members.len]) |member, *llvm_ty| llvm_ty.* = try lowerResultMember(o, member.type.?);
+    return try o.builder.structType(.normal, types[0..members.len]);
+}
+
+fn lowerResultMember(o: *Object, ty: Type) Allocator.Error!Builder.Type {
+    if (ty.isRuntimeFloat() and ty.floatBits(o.zcu.getTarget()) == 128) return .fp128;
+    return o.lowerType(ty, .as_value);
+}
+
+fn isAggregate(ty: Type, zcu: *const Zcu) bool {
+    return switch (ty.zigTypeTag(zcu)) {
+        .@"struct", .@"union" => ty.containerLayout(zcu) != .@"packed",
+        .array => true,
+        else => false,
+    };
+}
+
+fn floatArrayType(o: *Object, ty: Type, len: u64) Allocator.Error!Builder.Type {
+    return o.builder.arrayType(len, try o.lowerType(codegen.homogeneousFloats(ty, o.zcu).?.ty, .memory_access));
+}
+
+fn isNonBoolVector(ty: Type, zcu: *const Zcu) bool {
+    return ty.isVector(zcu) and ty.childType(zcu).toIntern() != .bool_type;
+}
+
+/// C passes some small vectors as an integer, with the first element at the lowest address.
+fn intTypeOfSmallVector(cc: std.lang.CallingConvention, ty: Type, zcu: *const Zcu) ?Builder.Type {
+    if (!isNonBoolVector(ty, zcu)) return null;
+    const size = ty.abiSize(zcu);
+    return switch (cc) {
+        .aarch64_aapcs,
+        .aarch64_aapcs_darwin,
+        .aarch64_aapcs_win,
+        .arm_aapcs,
+        .arm_aapcs_vfp,
+        .mips_o32,
+        => if (size <= 4) .i32 else null,
+        .mips64_n64, .mips64_n32 => if (size <= 8) .i64 else null,
+        else => null,
+    };
+}
+
+/// Small results on MIPS are in the upper bits of a register on big-endian targets.
+pub fn isInRegResult(cc: std.lang.CallingConvention, ret_ty: Type, ret_strat: FnReturnStrat, zcu: *const Zcu) bool {
+    return switch (cc) {
+        .mips_o32, .mips64_n64, .mips64_n32 => ret_strat == .mem_cast and (isAggregate(ret_ty, zcu) or ret_ty.isVector(zcu)),
+        else => false,
+    };
+}
+
+fn lowerMipsRegisters(o: *Object, size: u64, register_size: u8) Allocator.Error!Builder.Type {
+    var types: [4]Builder.Type = undefined;
+    const len: usize = @intCast(@divCeil(size, register_size));
+    for (types[0..len], 0..) |*ty, i| {
+        ty.* = try o.builder.intType(@intCast(@min(size - i * register_size, register_size) * 8));
+    }
+    return o.builder.structType(.normal, types[0..len]);
+}
+
+/// A struct of floats of the same type is passed in up to 8 registers for floats.
+fn powerpc64FloatArray(o: *Object, ty: Type) Allocator.Error!?Builder.Type {
+    const zcu = o.zcu;
+    const target = zcu.getTarget();
+    if (!isAggregate(ty, zcu) or target.abi.float() == .soft) return null;
+    const floats = codegen.homogeneousFloats(ty, zcu) orelse return null;
+    if (isByRef(floats.ty, zcu)) return null;
+    const registers_per_float: u64 = switch (floats.ty.floatBits(target)) {
+        32, 64 => 1,
+        128 => 2, // like `long double` in clang
+        else => return null,
+    };
+    if (floats.count * registers_per_float > 8) return null;
+    return try floatArrayType(o, ty, floats.count);
 }
 
 fn fnReturnStrat_x86_fastcall(o: *Object, zcu: *Zcu, ty: Type) Allocator.Error!FnReturnStrat {
@@ -8687,7 +9098,7 @@ fn fnReturnStrat_x86_64_sysv(o: *Object, ret_ty: Type) Allocator.Error!FnReturnS
     };
     if (types_len > 1) return .{ .mem_cast = try o.builder.structType(.normal, types_buffer[0..types_len]) };
     if (!isByRef(ret_ty, zcu)) {
-        const llvm_ty = try o.lowerAbiType(ret_ty, zcu.getTarget().cCallingConvention().?);
+        const llvm_ty = try o.lowerAbiType(ret_ty, zcu.getTarget().cCallingConvention().?, .result);
         if (types_buffer[0] == llvm_ty) return .by_val;
         if (types_buffer[0] == .i64 and llvm_ty.isPointer(&o.builder)) return .by_val;
         if (types_buffer[0] == .double and llvm_ty.isVector(&o.builder) and

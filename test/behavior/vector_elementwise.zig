@@ -5,6 +5,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const expect = std.testing.expect;
+const expectEqual = std.testing.expectEqual;
 
 fn value(comptime T: type, i: usize) T {
     const n: u128 = @as(u128, i + 1) *% 0x9e3779b97f4a7c15f39cc0605cedc835;
@@ -462,6 +463,37 @@ test "elements at constant indices" {
     inline for (.{ u8, i8, u16, i16, u32, i32, u64, i64, u7, i24, f32, f64 }) |T| {
         inline for (.{ 1, 2, 3, 4, 8, 16, 32 }) |len| try testElements(T, len);
     }
+}
+
+test "splat, select and shuffle vectors of f80" {
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn splat(comptime len: u32, x: f80) @Vector(len, f80) {
+            return @splat(x);
+        }
+        noinline fn select(comptime len: u32, pred: @Vector(len, bool), a: @Vector(len, f80), b: @Vector(len, f80)) @Vector(len, f80) {
+            return @select(f80, pred, a, b);
+        }
+        noinline fn reverse(a: @Vector(4, f80)) @Vector(4, f80) {
+            return @shuffle(f80, a, undefined, [_]i32{ 3, 2, 1, 0 });
+        }
+        noinline fn withConstants(a: @Vector(2, f80)) @Vector(4, f80) {
+            return @shuffle(f80, a, @Vector(2, f80){ 5.5, -6.5 }, [_]i32{ ~@as(i32, 1), 1, 0, ~@as(i32, 0) });
+        }
+        noinline fn both(a: @Vector(4, f80), b: @Vector(2, f80)) @Vector(3, f80) {
+            return @shuffle(f80, a, b, [_]i32{ ~@as(i32, 1), 3, ~@as(i32, 0) });
+        }
+    };
+    const a: [4]f80 = .{ 1.5, -2.5, 3.5, std.math.floatMax(f80) };
+    const b: [4]f80 = .{ 10, 20, 30, 40 };
+    try expectEqual([_]f80{ -2.5, -2.5, -2.5 }, @as([3]f80, S.splat(3, a[1])));
+    try expectEqual([_]f80{-2.5}, @as([1]f80, S.splat(1, a[1])));
+    try expectEqual([_]f80{ 1.5, 20, 30, a[3] }, @as([4]f80, S.select(4, .{ true, false, false, true }, a, b)));
+    try expectEqual([_]f80{1.5}, @as([1]f80, S.select(1, .{true}, .{1.5}, .{10})));
+    try expectEqual([_]f80{ a[3], 3.5, -2.5, 1.5 }, @as([4]f80, S.reverse(a)));
+    try expectEqual([_]f80{ -6.5, -2.5, 1.5, 5.5 }, @as([4]f80, S.withConstants(.{ 1.5, -2.5 })));
+    try expectEqual([_]f80{ 20, a[3], 10 }, @as([3]f80, S.both(a, .{ 10, 20 })));
 }
 
 fn testInit(comptime T: type) !void {

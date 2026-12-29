@@ -3388,7 +3388,7 @@ fn airCall(cg: *CodeGen, inst: Air.Inst.Index, modifier: std.lang.CallModifier) 
         var varargs_align: Alignment = .fromByteUnits(1);
 
         for (args[fixed_arg_count..]) |arg| {
-            const arg_ty = cg.typeOf(arg);
+            const arg_ty = variadicSlotType(cg.typeOf(arg), zcu);
             if (!arg_ty.hasRuntimeBits(zcu)) continue;
 
             const arg_size = std.math.cast(u32, arg_ty.abiSize(zcu)) orelse {
@@ -3398,7 +3398,7 @@ fn airCall(cg: *CodeGen, inst: Air.Inst.Index, modifier: std.lang.CallModifier) 
 
             varargs_align = varargs_align.max(arg_align);
             varargs_size = @intCast(arg_align.forward(varargs_size));
-            varargs_size += arg_size;
+            varargs_size += std.mem.alignForward(u32, arg_size, min_variadic_slot_size);
         }
 
         if (varargs_size == 0) varargs_size = 1;
@@ -3414,11 +3414,17 @@ fn airCall(cg: *CodeGen, inst: Air.Inst.Index, modifier: std.lang.CallModifier) 
             const arg_size = std.math.cast(u32, arg_ty.abiSize(zcu)) orelse {
                 return cg.fail("argument type {f} too large for wasm varargs buffer", .{arg_ty.fmt(zcu)});
             };
-            const arg_align = arg_ty.abiAlignment(zcu);
+            const slot_ty = variadicSlotType(arg_ty, zcu);
+            const slot_val = if (slot_ty.toIntern() == arg_ty.toIntern()) arg_val else copy: {
+                // The callee owns the memory.
+                const copy = try cg.allocStackBytes(arg_size, arg_ty.abiAlignment(zcu));
+                try cg.store(copy, arg_val, arg_ty, .{});
+                break :copy copy;
+            };
 
-            offset = @intCast(arg_align.forward(offset));
-            try cg.store(buffer, arg_val, arg_ty, .{ .offset = offset });
-            offset += arg_size;
+            offset = @intCast(slot_ty.abiAlignment(zcu).forward(offset));
+            try cg.store(buffer, slot_val, slot_ty, .{ .offset = offset });
+            offset += std.mem.alignForward(u32, @intCast(slot_ty.abiSize(zcu)), min_variadic_slot_size);
         }
 
         break :buf buffer;
@@ -3913,6 +3919,17 @@ fn airVaCopy(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
     return cg.finishAir(inst, result, &.{ty_op.operand});
 }
 
+const min_variadic_slot_size = 4;
+
+/// The type of a variadic argument in the buffer. C has a pointer there for most structs and unions.
+fn variadicSlotType(ty: Type, zcu: *const Zcu) Type {
+    if (!ty.hasRuntimeBits(zcu)) return ty;
+    return switch (abi.classifyTypeForLlvm(ty, zcu)) {
+        .direct => ty,
+        .indirect => .usize,
+    };
+}
+
 fn airVaArg(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
     const zcu = cg.pt.zcu;
     const ty_op = cg.air.instructions.items(.data)[@backingInt(inst)].ty_op;
@@ -3925,9 +3942,9 @@ fn airVaArg(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
     }
 
     const is_f32_va_arg = ty.toIntern() == .f32_type;
-    const load_ty: Type = if (is_f32_va_arg) Type.f64 else ty;
+    const load_ty: Type = if (is_f32_va_arg) Type.f64 else variadicSlotType(ty, zcu);
 
-    const abi_size: u32 = @intCast(load_ty.abiSize(zcu));
+    const abi_size = std.mem.alignForward(u32, @intCast(load_ty.abiSize(zcu)), min_variadic_slot_size);
     const abi_align: u32 = @intCast(load_ty.abiAlignment(zcu).toByteUnits().?);
 
     var arg_ptr = try cg.allocLocal(.usize);
@@ -3975,6 +3992,10 @@ fn airVaArg(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
         const result_local = try cg.allocLocal(Type.f32);
         try cg.addLocal(.local_set, result_local.local);
         break :result result_local;
+    } else if (load_ty.toIntern() != ty.toIntern()) result: {
+        _ = try cg.load(arg_ptr, .usize, .{});
+        try cg.addLocal(.local_set, arg_ptr.local);
+        break :result try cg.load(arg_ptr, ty, .{});
     } else try cg.load(arg_ptr, ty, .{});
 
     return cg.finishAir(inst, result, &.{ty_op.operand});

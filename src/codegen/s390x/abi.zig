@@ -48,20 +48,13 @@ pub fn classifyType(ty: Type, context: Context, zcu: *Zcu) Class {
         .array => {},
         .@"struct", .@"union" => |tag| switch (ty.containerLayout(zcu)) {
             .auto => unreachable,
-            .@"extern" => switch (context) {
+            // A union with a float is not passed like the float.
+            .@"extern" => if (tag == .@"struct") switch (context) {
                 .ret => {},
                 .arg => {
                     var class: Class = .none;
-                    for (0..switch (tag) {
-                        else => unreachable,
-                        .@"struct" => ty.structFieldCount(zcu),
-                        .@"union" => ty.unionTagTypeHypothetical(zcu).enumFieldCount(zcu),
-                    }) |field_index| {
-                        switch (tag) {
-                            else => unreachable,
-                            .@"struct" => if (ty.structFieldIsComptime(field_index, zcu)) continue,
-                            .@"union" => {},
-                        }
+                    for (0..ty.structFieldCount(zcu)) |field_index| {
+                        if (ty.structFieldIsComptime(field_index, zcu)) continue;
                         const field_class = classifyType(ty.fieldType(field_index, zcu), context, zcu);
                         if (field_class == .none) continue;
                         if (class != .none) break :tag;

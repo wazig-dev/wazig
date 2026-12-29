@@ -230,6 +230,17 @@ pub fn classifyType(ty: Type, zcu: *const Zcu, target: *const Target) Class {
     };
 }
 
+/// Classifies a struct or union with a single field. An array with one element counts as that element.
+fn classifySingleField(aggregate_ty: Type, field_ty: Type, zcu: *const Zcu) LlvmClass {
+    var ty = field_ty;
+    while (ty.zigTypeTag(zcu) == .array and ty.arrayLenIncludingSentinel(zcu) == 1) ty = ty.childType(zcu);
+    const class = classifyTypeForLlvm(ty, zcu);
+    return switch (class) {
+        .direct => |scalar_ty| if (scalar_ty.abiSize(zcu) == aggregate_ty.abiSize(zcu)) class else .indirect,
+        .indirect => .indirect,
+    };
+}
+
 pub fn classifyTypeForLlvm(ty: Type, zcu: *const Zcu) LlvmClass {
     const ip = &zcu.intern_pool;
     assert(ty.hasRuntimeBits(zcu));
@@ -273,15 +284,7 @@ pub fn classifyTypeForLlvm(ty: Type, zcu: *const Zcu) LlvmClass {
                 }
                 opt_single_field_ty = field_ty;
             }
-            const single_field_ty = opt_single_field_ty.?;
-            if (single_field_ty.zigTypeTag(zcu) == .array) {
-                switch (single_field_ty.arrayLenIncludingSentinel(zcu)) {
-                    0 => unreachable,
-                    1 => return classifyTypeForLlvm(single_field_ty.childType(zcu), zcu),
-                    else => {},
-                }
-            }
-            return classifyTypeForLlvm(single_field_ty, zcu);
+            return classifySingleField(ty, opt_single_field_ty.?, zcu);
         },
         .@"union" => {
             const union_obj = zcu.typeToUnion(ty).?;
@@ -290,16 +293,14 @@ pub fn classifyTypeForLlvm(ty: Type, zcu: *const Zcu) LlvmClass {
             }
             const layout = ty.unionGetLayout(zcu);
             assert(layout.tag_size == 0);
-            if (union_obj.field_types.len > 1) return .indirect;
-            const first_field_ty = Type.fromInterned(union_obj.field_types.get(ip)[0]);
-            if (first_field_ty.zigTypeTag(zcu) == .array) {
-                switch (first_field_ty.arrayLenIncludingSentinel(zcu)) {
-                    0 => unreachable,
-                    1 => return classifyTypeForLlvm(first_field_ty.childType(zcu), zcu),
-                    else => {},
-                }
+            var opt_single_field_ty: ?Type = null;
+            for (union_obj.field_types.get(ip)) |field_ty_index| {
+                const field_ty: Type = .fromInterned(field_ty_index);
+                if (!field_ty.hasRuntimeBits(zcu)) continue;
+                if (opt_single_field_ty != null) return .indirect;
+                opt_single_field_ty = field_ty;
             }
-            return classifyTypeForLlvm(first_field_ty, zcu);
+            return classifySingleField(ty, opt_single_field_ty.?, zcu);
         },
         .error_union,
         .frame,
