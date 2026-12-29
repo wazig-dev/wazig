@@ -2911,30 +2911,6 @@ fn getOrPutGlobalSymbol(
     return sym_gop;
 }
 
-/// `alias` is what the weak external `si` refers to if nothing else defines it.
-fn setWeakAlias(coff: *Coff, si: Symbol.Index, alias: Symbol.Value, strat: WeakExternalStrat) !void {
-    const sym = si.get(coff);
-    switch (alias) {
-        .weak_alias_si => |alias_si| {
-            // This is only a reference. If it is the first one, it already has the flag. If not, it does not
-            // replace a weak definition.
-            const alias_sym = alias_si.get(coff);
-            if (alias_sym.section_number == .ABSOLUTE and alias_sym.rva == 0) return;
-        },
-        .weak_alias_name => {},
-        .none, .node_offset => unreachable,
-    }
-    if (sym.flags.is_weak_reference) {
-        sym.flags.is_weak_reference = false;
-        if (sym.section_number == .ABSOLUTE) {
-            sym.section_number = .UNDEFINED;
-            try coff.weak_globals.append(coff.base.comp.gpa, sym.gmi);
-        }
-    }
-    sym.setValue(alias);
-    sym.flags.weak_external_strat = strat;
-}
-
 fn getDefinedGlobal(coff: *Coff, name: []const u8) Symbol.Index {
     if (coff.globals.get(
         coff.getString(name).unwrap() orelse return .null,
@@ -5096,33 +5072,43 @@ fn loadObject(
                     continue;
                 },
                 .weak_external => |alias_index| {
-                    const global_gop = try coff.getOrPutGlobalSymbol(.{ .name = symbol.name, .is_weak_reference = true });
+                    const alias = pending_symbols.getPtr(alias_index) orelse
+                        return diags.failParse(
+                            path,
+                            "weak external 0x{x} {s}{f} targets unknown symbol index 0x{x}",
+                            .{
+                                index,
+                                symbol.name.toSlice(coff),
+                                fmtMemberNameString(member_name),
+                                alias_index,
+                            },
+                        );
+                    const strat = pending_symbols.values()[i + 1].value.weak_external_aux;
+                    // The default of a weak reference is null, unlike the one of a weak definition.
+                    const is_reference = alias.section_number == .ABSOLUTE and switch (alias.value) {
+                        .static, .external => |value| value == 0,
+                        else => false,
+                    };
+                    const global_gop = try coff.getOrPutGlobalSymbol(.{
+                        .name = symbol.name,
+                        .is_weak_reference = is_reference,
+                    });
                     symbol.si = global_gop.value_ptr.si;
-                    if (!global_gop.found_existing or symbol.si.get(coff).ni == .none) {
-                        const alias = pending_symbols.getPtr(alias_index) orelse
-                            return diags.failParse(
-                                path,
-                                "weak external 0x{x} {s}{f} targets unknown symbol index 0x{x}",
-                                .{
-                                    index,
-                                    symbol.name.toSlice(coff),
-                                    fmtMemberNameString(member_name),
-                                    alias_index,
-                                },
-                            );
-
+                    const sym = symbol.si.get(coff);
+                    if (is_reference) {
+                        if (sym.flags.is_weak_reference) sym.flags.weak_external_strat = strat;
+                    } else if (!global_gop.found_existing or sym.ni == .none) {
                         if (alias.si == .null and alias_index > index) {
                             // Resolve this once we see alias
                             alias.weak_external_psi = .wrap(@intCast(i));
-                        } else try coff.setWeakAlias(
-                            symbol.si,
-                            if (alias.si.unwrap()) |alias_si| .{
+                        } else {
+                            sym.setValue(if (alias.si.unwrap()) |alias_si| .{
                                 .weak_alias_si = alias_si,
                             } else .{
                                 .weak_alias_name = alias.name,
-                            },
-                            pending_symbols.values()[i + 1].value.weak_external_aux,
-                        );
+                            });
+                            sym.flags.weak_external_strat = strat;
+                        }
                     }
 
                     continue;
@@ -5154,11 +5140,11 @@ fn loadObject(
                 const sym = symbol.si.get(coff);
                 sym.rva = value;
                 sym.section_number = .ABSOLUTE;
-                if (symbol.weak_external_psi.unwrap()) |weak_external_i| try coff.setWeakAlias(
-                    pending_symbols.values()[weak_external_i].si,
-                    .{ .weak_alias_si = symbol.si },
-                    pending_symbols.values()[weak_external_i + 1].value.weak_external_aux,
-                );
+                if (symbol.weak_external_psi.unwrap()) |weak_external_i| {
+                    const weak_sym = pending_symbols.values()[weak_external_i].si.get(coff);
+                    weak_sym.setValue(.{ .weak_alias_si = symbol.si });
+                    weak_sym.flags.weak_external_strat = pending_symbols.values()[weak_external_i + 1].value.weak_external_aux;
+                }
                 continue;
             },
             .DEBUG => continue,
@@ -5201,11 +5187,9 @@ fn loadObject(
 
         if (symbol.weak_external_psi.unwrap()) |weak_external_i| {
             assert(symbol.si != .null);
-            try coff.setWeakAlias(
-                pending_symbols.values()[weak_external_i].si,
-                .{ .weak_alias_si = symbol.si },
-                pending_symbols.values()[weak_external_i + 1].value.weak_external_aux,
-            );
+            const weak_sym = pending_symbols.values()[weak_external_i].si.get(coff);
+            weak_sym.setValue(.{ .weak_alias_si = symbol.si });
+            weak_sym.flags.weak_external_strat = pending_symbols.values()[weak_external_i + 1].value.weak_external_aux;
         }
 
         if (section.si != symbol.si) {
@@ -7201,7 +7185,11 @@ fn flushGlobal(coff: *Coff, gmi: Node.GlobalMapIndex, stage: enum { all, weak })
                     .{name.toSlice(coff)},
                 ),
             },
-            else => if (sym.flags.is_weak_reference) .imports else .all,
+            else => if (sym.flags.is_weak_reference) switch (sym.flags.weak_external_strat) {
+                .library => .all,
+                .no_library => if (gmi.libName(coff) == .any) .none else .imports,
+                .none, .alias, .anti_dependency => .imports,
+            } else .all,
         };
 
         const opt_indices_lists: []const ?InputArchive.SearchList = if (search_libs != .none) &.{
