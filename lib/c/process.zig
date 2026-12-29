@@ -2,6 +2,7 @@ const builtin = @import("builtin");
 const std = @import("std");
 const linux = std.os.linux;
 const symbol = @import("../c.zig").symbol;
+const has_64_bit_long = @import("../c.zig").has_64_bit_long;
 const errno = @import("../c.zig").errno;
 const NSIG = linux.NSIG;
 const sigset_t = linux.sigset_t;
@@ -218,8 +219,10 @@ const atfork_locks = [_]*?*c_int{
 comptime {
     if (builtin.target.isMuslLibC()) {
         symbol(&raiseLinux, "raise");
-        symbol(&getitimerLinux, "getitimer");
-        symbol(&setitimerLinux, "setitimer");
+        if (has_64_bit_long) {
+            symbol(&getitimerLinux, "getitimer");
+            symbol(&setitimerLinux, "setitimer");
+        }
         symbol(&vforkLinux, "vfork");
         symbol(&posix_spawnattr_init, "posix_spawnattr_init");
         symbol(&posix_spawnattr_getflags, "posix_spawnattr_getflags");
@@ -243,6 +246,7 @@ comptime {
         symbol(&posix_spawn_file_actions_addfchdir_impl, "posix_spawn_file_actions_addfchdir_np");
         symbol(&posix_spawn_file_actions_destroy_impl, "posix_spawn_file_actions_destroy");
         symbol(&__execvpe, "__execvpe");
+        symbol(&__execvpe, "execvpe");
         symbol(&execvpImpl, "execvp");
         symbol(&execlImpl, "execl");
         symbol(&execleImpl, "execle");

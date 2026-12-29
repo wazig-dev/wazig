@@ -2,6 +2,8 @@ const builtin = @import("builtin");
 const std = @import("std");
 const linux = std.os.linux;
 const symbol = @import("../c.zig").symbol;
+const time64 = @import("../c.zig").time64;
+const has_64_bit_long = @import("../c.zig").has_64_bit_long;
 const errno = @import("../c.zig").errno;
 const digits = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 var l64a_buf: [7]u8 = undefined;
@@ -66,7 +68,7 @@ const empty: [*:0]const u8 = "";
 extern "c" fn strdup(s: [*:0]const u8) ?[*:0]u8;
 extern "c" fn getcwd(buf: ?[*]u8, size: usize) ?[*:0]u8;
 const Stat = @import("stat.zig").MuStat;
-extern "c" fn stat(path: [*:0]const u8, buf: *Stat) c_int;
+const stat = @extern(*const fn (path: [*:0]const u8, buf: *Stat) callconv(.c) c_int, .{ .name = time64("stat", "__stat_time64") });
 const FILE = anyopaque;
 extern "c" fn fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*FILE;
 extern "c" fn fclose(f: *FILE) c_int;
@@ -175,8 +177,8 @@ extern "c" fn __unlock(lock: *c_int) void;
 extern "c" fn socket(domain: c_int, sock_type: c_int, protocol: c_int) c_int;
 extern "c" fn connect(fd: c_int, addr: *const anyopaque, len: c_uint) c_int;
 extern "c" fn send(fd: c_int, buf: *const anyopaque, len: usize, flags: c_int) isize;
-extern "c" fn time(tloc: ?*i64) i64;
-extern "c" fn gmtime_r(timep: *const i64, result: *anyopaque) ?*anyopaque;
+const time = @extern(*const fn (tloc: ?*i64) callconv(.c) i64, .{ .name = time64("time", "__time64") });
+const gmtime_r = @extern(*const fn (timep: *const i64, result: *anyopaque) callconv(.c) ?*anyopaque, .{ .name = time64("gmtime_r", "__gmtime64_r") });
 extern "c" fn strftime(s: [*]u8, max: usize, fmt: [*:0]const u8, tm: *const anyopaque) usize;
 const CVaList = switch (builtin.cpu.arch) {
     .x86_64 => switch (builtin.os.tag) {
@@ -265,7 +267,7 @@ const FTW_MOUNT: c_int = 2;
 const FTW_DEPTH: c_int = 8;
 const FTW = extern struct { base: c_int, level: c_int };
 const nftw_fn_t = *const fn ([*:0]const u8, *const Stat, c_int, *FTW) callconv(.c) c_int;
-extern "c" fn lstat(path: [*:0]const u8, buf: *Stat) c_int;
+const lstat = @extern(*const fn (path: [*:0]const u8, buf: *Stat) callconv(.c) c_int, .{ .name = time64("lstat", "__lstat_time64") });
 extern "c" fn fdopendir(fd: c_int) ?*DIR;
 extern "c" fn readdir(d: *DIR) ?*anyopaque; // returns struct dirent*
 extern "c" fn closedir(d: *DIR) c_int;
@@ -298,14 +300,15 @@ comptime {
         symbol(&getdomainnameLinux, "getdomainname");
         symbol(&getrlimitLinux, "getrlimit");
         symbol(&setrlimitLinux, "setrlimit");
-        symbol(&getrusageLinux, "getrusage");
+        if (has_64_bit_long) symbol(&getrusageLinux, "getrusage");
         symbol(&getentropyLinux, "getentropy");
         symbol(&login_ttyLinux, "login_tty");
         symbol(&posix_openptLinux, "posix_openpt");
         symbol(&grantpt, "grantpt");
         symbol(&unlockptLinux, "unlockpt");
         symbol(&__ptsname_rLinux, "__ptsname_r");
-        symbol(&ioctlImpl, "ioctl");
+        symbol(&__ptsname_rLinux, "ptsname_r");
+        if (has_64_bit_long) symbol(&ioctlImpl, "ioctl");
         symbol(&syscall_fn, "syscall");
     }
     if (builtin.target.isWasiLibC()) {

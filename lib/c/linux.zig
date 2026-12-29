@@ -4,17 +4,9 @@ const std = @import("std");
 const linux = std.os.linux;
 
 const symbol = @import("../c.zig").symbol;
+const has_64_bit_long = @import("../c.zig").has_64_bit_long;
 const errno = @import("../c.zig").errno;
 const syscallArg = @import("../c.zig").syscallArg;
-
-const time_t = c_longlong;
-const Timespec = if (@sizeOf(c_long) >= 8)
-    extern struct { sec: time_t, nsec: c_long }
-else if (builtin.cpu.arch.endian() == .little)
-    extern struct { sec: time_t, nsec: c_long, _pad: c_long = 0 }
-else
-    extern struct { sec: time_t, _pad: c_long = 0, nsec: c_long };
-const Timeval = extern struct { sec: time_t, usec: c_long };
 
 /// Like `errno` but for syscalls that return an `isize` (ssize_t).
 fn errnoSize(v: usize) isize {
@@ -29,35 +21,6 @@ fn errnoSize(v: usize) isize {
 
 fn negativeErrno(err: linux.E) usize {
     return @bitCast(-@as(isize, @intCast(@backingInt(err))));
-}
-
-fn is32BitTime(x: time_t) bool {
-    return x >= std.math.minInt(i32) and x <= std.math.maxInt(i32);
-}
-
-fn utimensatTime64(fd: c_int, path: ?[*:0]const u8, times: ?*const [2]Timespec, flags: c_int) c_int {
-    const path_arg = if (path) |p| @intFromPtr(p) else 0;
-    if (comptime @hasField(linux.SYS, "utimensat_time64")) {
-        var kts: [2]linux.kernel_timespec = undefined;
-        const times_arg = if (times) |ts| blk: {
-            kts = .{
-                .{ .sec = ts[0].sec, .nsec = @intCast(ts[0].nsec) },
-                .{ .sec = ts[1].sec, .nsec = @intCast(ts[1].nsec) },
-            };
-            break :blk @intFromPtr(&kts);
-        } else 0;
-        const ret = linux.syscall4(.utimensat_time64, syscallArg(fd), path_arg, times_arg, syscallArg(flags));
-        if ((comptime !@hasField(linux.SYS, "utimensat")) or ret != negativeErrno(.NOSYS)) return errno(ret);
-    }
-
-    var ts32: [4]c_long = undefined;
-    var ts32_arg: usize = 0;
-    if (times) |ts| {
-        if (!is32BitTime(ts[0].sec) or !is32BitTime(ts[1].sec)) return errno(negativeErrno(.OPNOTSUPP));
-        ts32 = .{ @intCast(ts[0].sec), @intCast(ts[0].nsec), @intCast(ts[1].sec), @intCast(ts[1].nsec) };
-        ts32_arg = @intFromPtr(&ts32);
-    }
-    return errno(linux.syscall4(.utimensat, syscallArg(fd), path_arg, ts32_arg, syscallArg(flags)));
 }
 
 comptime {
@@ -82,12 +45,13 @@ comptime {
         symbol(&eventfd_writeLinux, "eventfd_write");
 
         // fanotify
-        symbol(&fanotify_initLinux, "fanotify_init");
-        symbol(&fanotify_markLinux, "fanotify_mark");
+        if (has_64_bit_long) {
+            symbol(&fanotify_initLinux, "fanotify_init");
+            symbol(&fanotify_markLinux, "fanotify_mark");
+        }
 
         // getdents
-        if (@hasField(linux.SYS, "getdents"))
-            symbol(&getdentsLinux, "getdents");
+        symbol(&getdentsLinux, "getdents");
 
         // getrandom
         symbol(&getrandomLinux, "getrandom");
@@ -143,7 +107,7 @@ comptime {
         symbol(&quotactlLinux, "quotactl");
 
         // readahead
-        symbol(&readaheadLinux, "readahead");
+        if (has_64_bit_long) symbol(&readaheadLinux, "readahead");
 
         // remap_file_pages
         symbol(&remap_file_pagesLinux, "remap_file_pages");
@@ -183,17 +147,21 @@ comptime {
         symbol(&syncfsLinux, "syncfs");
 
         // sync_file_range
-        if (@hasField(linux.SYS, "sync_file_range") or @hasField(linux.SYS, "sync_file_range2"))
+        if (has_64_bit_long)
             symbol(&sync_file_rangeLinux, "sync_file_range");
 
         // sysinfo
-        symbol(&sysinfoLinux, "__lsysinfo");
-        symbol(&sysinfoLinux, "sysinfo");
+        if (has_64_bit_long) {
+            symbol(&sysinfoLinux, "__lsysinfo");
+            symbol(&sysinfoLinux, "sysinfo");
+        }
 
         // timerfd
-        symbol(&timerfd_createLinux, "timerfd_create");
-        symbol(&timerfd_settimeLinux, "timerfd_settime");
-        symbol(&timerfd_gettimeLinux, "timerfd_gettime");
+        if (has_64_bit_long) {
+            symbol(&timerfd_createLinux, "timerfd_create");
+            symbol(&timerfd_settimeLinux, "timerfd_settime");
+            symbol(&timerfd_gettimeLinux, "timerfd_gettime");
+        }
 
         // unshare
         symbol(&unshareLinux, "unshare");
@@ -222,16 +190,16 @@ comptime {
         symbol(&pwritev2Linux, "pwritev2");
 
         // clock_adjtime / adjtimex
-        symbol(&clock_adjtimeLinux, "clock_adjtime");
-        symbol(&adjtimexLinux, "adjtimex");
+        if (has_64_bit_long) {
+            symbol(&clock_adjtimeLinux, "clock_adjtime");
+            symbol(&adjtimexLinux, "adjtimex");
+        }
 
         // settimeofday / stime
-        symbol(&settimeofdayLinux, "settimeofday");
-        symbol(&stimeLinux, "stime");
-
-        // utimes
-        symbol(&utimesLinux, "utimes");
-        symbol(&utimesLinux, "__utimes_time64");
+        if (has_64_bit_long) {
+            symbol(&settimeofdayLinux, "settimeofday");
+            symbol(&stimeLinux, "stime");
+        }
 
         // arch-specific
         if (@hasField(linux.SYS, "ioperm"))
@@ -246,12 +214,15 @@ comptime {
         // cache (arch-specific)
         if (@hasField(linux.SYS, "cacheflush")) {
             symbol(&cacheflushLinux, "_flush_cache");
+            symbol(&cacheflushLinux, "cacheflush");
         }
         if (@hasField(linux.SYS, "cachectl")) {
             symbol(&cachectlLinux, "__cachectl");
+            symbol(&cachectlLinux, "cachectl");
         }
         if (@hasField(linux.SYS, "riscv_flush_icache")) {
             symbol(&riscv_flush_icacheLinux, "__riscv_flush_icache");
+            symbol(&riscv_flush_icacheLinux, "riscv_flush_icache");
         }
     }
     // Functions that depend on other C library internals
@@ -371,7 +342,7 @@ fn fanotify_markLinux(fanotify_fd: c_int, flags: c_uint, mask: u64, dfd: c_int, 
 
 fn getdentsLinux(fd: c_int, buf: *anyopaque, len: usize) callconv(.c) c_int {
     const clamped = @min(len, @as(usize, @intCast(std.math.maxInt(c_int))));
-    return errno(linux.getdents(fd, @ptrCast(buf), clamped));
+    return errno(linux.getdents64(fd, @ptrCast(buf), clamped));
 }
 
 // ─── getrandom ──────────────────────────────────────────────────────────────
@@ -805,12 +776,17 @@ fn fremovexattrLinux(fd: c_int, name: [*:0]const u8) callconv(.c) c_int {
 
 // ─── preadv2 / pwritev2 ────────────────────────────────────────────────────
 
-fn preadv2Linux(fd: c_int, iov: *const anyopaque, count: c_int, ofs: i64, flags: c_int) callconv(.c) isize {
-    return errnoSize(linux.syscall6(.preadv2, arg(fd), arg(iov), arg(count), arg(ofs), arg(@as(u64, @bitCast(ofs)) >> 32), arg(flags)));
+fn preadv2Linux(fd: c_int, iov: [*]const std.posix.iovec, count: c_int, ofs: i64, flags: c_int) callconv(.c) isize {
+    const len: usize = @as(c_uint, @bitCast(count));
+    if (flags != 0) return errnoSize(linux.preadv2(fd, iov, len, ofs, @bitCast(flags)));
+    // This also works with kernels that don't have `preadv2`.
+    return errnoSize(if (ofs == -1) linux.readv(fd, iov, len) else linux.preadv(fd, iov, len, ofs));
 }
 
-fn pwritev2Linux(fd: c_int, iov: *const anyopaque, count: c_int, ofs: i64, flags: c_int) callconv(.c) isize {
-    return errnoSize(linux.syscall6(.pwritev2, arg(fd), arg(iov), arg(count), arg(ofs), arg(@as(u64, @bitCast(ofs)) >> 32), arg(flags)));
+fn pwritev2Linux(fd: c_int, iov: [*]const std.posix.iovec_const, count: c_int, ofs: i64, flags: c_int) callconv(.c) isize {
+    const len: usize = @as(c_uint, @bitCast(count));
+    if (flags != 0) return errnoSize(linux.pwritev2(fd, iov, len, ofs, @bitCast(flags)));
+    return errnoSize(if (ofs == -1) linux.writev(fd, iov, len) else linux.pwritev(fd, iov, len, ofs));
 }
 
 // ─── clock_adjtime / adjtimex ───────────────────────────────────────────────
@@ -842,19 +818,6 @@ fn settimeofdayLinux(tv: ?*const linux.timeval, _: ?*const anyopaque) callconv(.
 fn stimeLinux(t: *const linux.time_t) callconv(.c) c_int {
     const ts = linux.timespec{ .sec = @intCast(t.*), .nsec = 0 };
     return errno(linux.clock_settime(.REALTIME, &ts));
-}
-
-// ─── utimes ─────────────────────────────────────────────────────────────────
-
-fn utimesLinux(path: [*:0]const u8, times: ?*const [2]Timeval) callconv(.c) c_int {
-    if (times) |tv| {
-        const ts = [2]Timespec{
-            .{ .sec = tv[0].sec, .nsec = @intCast(tv[0].usec * 1000) },
-            .{ .sec = tv[1].sec, .nsec = @intCast(tv[1].usec * 1000) },
-        };
-        return utimensatTime64(linux.AT.FDCWD, path, &ts, 0);
-    }
-    return utimensatTime64(linux.AT.FDCWD, path, null, 0);
 }
 
 // ─── arch-specific ──────────────────────────────────────────────────────────

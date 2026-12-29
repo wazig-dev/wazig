@@ -2,6 +2,7 @@ const builtin = @import("builtin");
 const std = @import("std");
 const linux = std.os.linux;
 const symbol = @import("../c.zig").symbol;
+const time64 = @import("../c.zig").time64;
 const errno = @import("../c.zig").errno;
 const c = @import("../c.zig");
 
@@ -14,8 +15,7 @@ comptime {
         symbol(&sched_setparamStub, "sched_setparam");
         symbol(&sched_getschedulerStub, "sched_getscheduler");
         symbol(&sched_setschedulerStub, "sched_setscheduler");
-        symbol(&sched_rr_get_intervalLinux, "sched_rr_get_interval");
-        symbol(&sched_rr_get_intervalLinux, "__sched_rr_get_interval_time64");
+        symbol(&sched_rr_get_intervalLinux, time64("sched_rr_get_interval", "__sched_rr_get_interval_time64"));
         symbol(&__sched_cpucount, "__sched_cpucount");
         symbol(&sched_getcpuLinux, "sched_getcpu");
     }

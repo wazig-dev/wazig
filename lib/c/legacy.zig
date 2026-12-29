@@ -2,6 +2,7 @@ const builtin = @import("builtin");
 const std = @import("std");
 const linux = std.os.linux;
 const symbol = @import("../c.zig").symbol;
+const has_64_bit_long = @import("../c.zig").has_64_bit_long;
 const errno = @import("../c.zig").errno;
 const SI_LOAD_SHIFT = 16;
 const UL_SETFSIZE = 2;
@@ -131,8 +132,10 @@ var usridbuf: [L_cuserid]u8 = undefined;
 
 comptime {
     if (builtin.target.isMuslLibC()) {
-        symbol(&futimesLinux, "futimes");
-        symbol(&lutimesLinux, "lutimes");
+        if (has_64_bit_long) {
+            symbol(&futimesLinux, "futimes");
+            symbol(&lutimesLinux, "lutimes");
+        }
         symbol(&getpagesize, "getpagesize");
         symbol(&getdtablesizeLinux, "getdtablesize");
         symbol(&euidaccessLinux, "euidaccess");

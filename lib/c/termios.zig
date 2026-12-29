@@ -20,7 +20,9 @@ const CBAUD: linux.tcflag_t = if (is_ppc) 0xff else 0x100f;
 comptime {
     if (builtin.target.isMuslLibC()) {
         symbol(&cfgetospeed, "cfgetospeed");
+        symbol(&cfgetospeed, "cfgetispeed");
         symbol(&cfsetospeed, "cfsetospeed");
+        symbol(&cfsetospeed, "cfsetspeed");
         symbol(&cfsetispeedImpl, "cfsetispeed");
         symbol(&cfmakeraw, "cfmakeraw");
         symbol(&tcgetattrLinux, "tcgetattr");

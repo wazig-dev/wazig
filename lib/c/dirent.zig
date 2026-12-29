@@ -3,6 +3,7 @@ const std = @import("std");
 const linux = std.os.linux;
 
 const symbol = @import("../c.zig").symbol;
+const time64 = @import("../c.zig").time64;
 const errno = @import("../c.zig").errno;
 const Stat = @import("stat.zig").MuStat;
 
@@ -86,7 +87,7 @@ extern "c" fn free(ptr: ?*anyopaque) void;
 extern "c" fn malloc(size: usize) ?*anyopaque;
 extern "c" fn realloc(ptr: ?*anyopaque, size: usize) ?*anyopaque;
 extern "c" fn lseek(fd: c_int, offset: linux.off_t, whence: c_int) linux.off_t;
-extern "c" fn fstat(fd: c_int, buf: *Stat) c_int;
+const fstat = @extern(*const fn (fd: c_int, buf: *Stat) callconv(.c) c_int, .{ .name = time64("fstat", "__fstat_time64") });
 extern "c" fn fcntl(fd: c_int, cmd: c_int, ...) c_int;
 extern "c" fn strcoll(a: [*:0]const u8, b: [*:0]const u8) c_int;
 extern "c" fn strverscmp(a: [*:0]const u8, b: [*:0]const u8) c_int;

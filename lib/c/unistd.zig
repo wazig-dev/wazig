@@ -8,6 +8,7 @@ const p2_sockets = if (builtin.os.tag == .wasip2) @import("wasi_p2_sockets.zig")
 };
 
 const symbol = @import("../c.zig").symbol;
+const has_64_bit_long = @import("../c.zig").has_64_bit_long;
 const errno = @import("../c.zig").errno;
 const errnoSize = @import("../c.zig").errnoSize;
 
@@ -34,6 +35,7 @@ comptime {
         symbol(&dupLinux, "dup");
         symbol(&dup2Linux, "dup2");
         symbol(&dup3Linux, "__dup3");
+        symbol(&dup3Linux, "dup3");
 
         symbol(&fchdirLinux, "fchdir");
         symbol(&fchownLinux, "fchown");
@@ -68,7 +70,7 @@ comptime {
         symbol(&pwriteLinux, "pwrite");
         symbol(&pwritevLinux, "pwritev");
         symbol(&lseekLinux, "lseek");
-        symbol(&alarmLinux, "alarm");
+        if (has_64_bit_long) symbol(&alarmLinux, "alarm");
         symbol(&setsidLinux, "setsid");
         symbol(&gethostnameLinux, "gethostname");
         symbol(&setregidLinux, "setregid");
@@ -77,7 +79,7 @@ comptime {
         symbol(&readlinkatLinux, "readlinkat");
         symbol(&faccessatLinux, "faccessat");
         symbol(&getcwdLinux, "getcwd");
-        symbol(&ualarmLinux, "ualarm");
+        if (has_64_bit_long) symbol(&ualarmLinux, "ualarm");
 
         symbol(&rmdirLinux, "rmdir");
         symbol(&linkLinux, "link");

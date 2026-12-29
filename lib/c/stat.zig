@@ -3,6 +3,9 @@ const std = @import("std");
 const linux = std.os.linux;
 
 const symbol = @import("../c.zig").symbol;
+const has_time32_names = @import("../c.zig").has_time32_names;
+const time64 = @import("../c.zig").time64;
+const has_64_bit_long = @import("../c.zig").has_64_bit_long;
 const errno = @import("../c.zig").errno;
 const syscallArg = @import("../c.zig").syscallArg;
 
@@ -17,31 +20,33 @@ comptime {
         symbol(&umaskLinux, "umask");
         symbol(&chmodLinux, "chmod");
         symbol(&fchmodatLinux, "fchmodat");
-        symbol(&statfsLinux, "statfs");
-        symbol(&fstatfsLinux, "fstatfs");
-        symbol(&statvfsLinux, "statvfs");
-        symbol(&fstatvfsLinux, "fstatvfs");
+        if (has_64_bit_long) {
+            symbol(&statfsLinux, "statfs");
+            symbol(&fstatfsLinux, "fstatfs");
+            symbol(&statvfsLinux, "statvfs");
+            symbol(&fstatvfsLinux, "fstatvfs");
+        }
         symbol(&fchmodLinux, "fchmod");
         if (builtin.link_libc) {
-            symbol(&fstatatImpl, "fstatat");
-            symbol(&fstatatImpl, "__fstatat_time64");
-            symbol(&statLinux, "stat");
-            symbol(&statLinux, "__stat_time64");
-            symbol(&lstatLinux, "lstat");
-            symbol(&lstatLinux, "__lstat_time64");
+            symbol(&fstatatImpl, time64("fstatat", "__fstatat_time64"));
+            symbol(&statLinux, time64("stat", "__stat_time64"));
+            symbol(&lstatLinux, time64("lstat", "__lstat_time64"));
             symbol(&fstatLinux, "__fstat");
-            symbol(&fstatLinux, "fstat");
-            symbol(&fstatLinux, "__fstat_time64");
-            symbol(&futimensLinux, "futimens");
-            symbol(&futimensLinux, "__futimens_time64");
+            symbol(&fstatLinux, time64("fstat", "__fstat_time64"));
             symbol(&lchmodLinux, "lchmod");
-            symbol(&__futimesat, "__futimesat");
-            symbol(&utimensatLinux, "utimensat");
-            symbol(&utimensatLinux, "__utimensat_time64");
-            symbol(&__fxstat, "__fxstat");
-            symbol(&__fxstatat, "__fxstatat");
-            symbol(&__lxstat, "__lxstat");
-            symbol(&__xstat_fn, "__xstat");
+            if (has_64_bit_long) {
+                symbol(&futimensLinux, "futimens");
+                symbol(&__futimesat, "__futimesat");
+                symbol(&__futimesat, "futimesat");
+                symbol(&utimensatLinux, "utimensat");
+                symbol(&utimesLinux, "utimes");
+            }
+            if (!has_time32_names) {
+                symbol(&__fxstat, "__fxstat");
+                symbol(&__fxstatat, "__fxstatat");
+                symbol(&__lxstat, "__lxstat");
+                symbol(&__xstat_fn, "__xstat");
+            }
             symbol(&__xmknod, "__xmknod");
             symbol(&__xmknodat, "__xmknodat");
         }
@@ -104,37 +109,8 @@ fn fchmodLinux(fd: c_int, mode: linux.mode_t) callconv(.c) c_int {
     return errno(linux.fchmodat(linux.AT.FDCWD, @ptrCast(path.ptr), mode));
 }
 
-fn negativeErrno(err: linux.E) usize {
-    return @bitCast(-@as(isize, @intCast(@backingInt(err))));
-}
-
-fn is32BitTime(x: i64) bool {
-    return x >= std.math.minInt(i32) and x <= std.math.maxInt(i32);
-}
-
 fn utimensatLinux(fd: c_int, path: ?[*:0]const u8, times: ?*const [2]Ts, flags: c_int) callconv(.c) c_int {
-    const path_arg = if (path) |p| @intFromPtr(p) else 0;
-    if (comptime @hasField(linux.SYS, "utimensat_time64")) {
-        var kts: [2]linux.kernel_timespec = undefined;
-        const times_arg = if (times) |ts| blk: {
-            kts = .{
-                .{ .sec = ts[0].sec, .nsec = @intCast(ts[0].nsec) },
-                .{ .sec = ts[1].sec, .nsec = @intCast(ts[1].nsec) },
-            };
-            break :blk @intFromPtr(&kts);
-        } else 0;
-        const ret = linux.syscall4(.utimensat_time64, syscallArg(fd), path_arg, times_arg, syscallArg(flags));
-        if ((comptime !@hasField(linux.SYS, "utimensat")) or ret != negativeErrno(.NOSYS)) return errno(ret);
-    }
-
-    var ts32: [4]c_long = undefined;
-    var ts32_arg: usize = 0;
-    if (times) |ts| {
-        if (!is32BitTime(ts[0].sec) or !is32BitTime(ts[1].sec)) return errno(negativeErrno(.OPNOTSUPP));
-        ts32 = .{ @intCast(ts[0].sec), @intCast(ts[0].nsec), @intCast(ts[1].sec), @intCast(ts[1].nsec) };
-        ts32_arg = @intFromPtr(&ts32);
-    }
-    return errno(linux.syscall4(.utimensat, syscallArg(fd), path_arg, ts32_arg, syscallArg(flags)));
+    return errno(linux.syscall4(.utimensat, syscallArg(fd), @intFromPtr(path), @intFromPtr(times), syscallArg(flags)));
 }
 
 // --- fstatat implementation (replaces musl/src/stat/fstatat.c) ---
@@ -467,7 +443,7 @@ extern "c" fn utimensat(dirfd: c_int, pathname: ?[*:0]const u8, times: ?*const [
 
 fn __futimesat(dirfd: c_int, pathname: ?[*:0]const u8, times: ?*const [2]Timeval) callconv(.c) c_int {
     if (times) |tv| {
-        if (tv[0].tv_usec >= 1000000 or tv[1].tv_usec >= 1000000) {
+        if (@as(c_ulong, @bitCast(tv[0].tv_usec)) >= 1000000 or @as(c_ulong, @bitCast(tv[1].tv_usec)) >= 1000000) {
             std.c._errno().* = @backingInt(linux.E.INVAL);
             return -1;
         }
@@ -478,6 +454,10 @@ fn __futimesat(dirfd: c_int, pathname: ?[*:0]const u8, times: ?*const [2]Timeval
         return utimensatLinux(dirfd, pathname, &ts, 0);
     }
     return utimensatLinux(dirfd, pathname, null, 0);
+}
+
+fn utimesLinux(path: [*:0]const u8, times: ?*const [2]Timeval) callconv(.c) c_int {
+    return __futimesat(linux.AT.FDCWD, path, times);
 }
 
 fn futimesatWasi(dirfd: c_int, pathname: ?[*:0]const u8, times: ?*const [2]WasiTimeval) callconv(.c) c_int {
@@ -607,7 +587,33 @@ fn fchmodatLinux(fd: c_int, path: [*:0]const u8, mode: linux.mode_t, flag: c_int
 
 // --- statvfs/fstatvfs (define kernel statfs struct) ---
 
-const Statfs = extern struct {
+const Statfs = if (builtin.cpu.arch.isMIPS64()) extern struct {
+    f_type: c_ulong,
+    f_bsize: c_ulong,
+    f_frsize: c_ulong,
+    f_blocks: u64,
+    f_bfree: u64,
+    f_files: u64,
+    f_ffree: u64,
+    f_bavail: u64,
+    f_fsid: extern struct { val: [2]c_int },
+    f_namelen: c_ulong,
+    f_flags: c_ulong,
+    f_spare: [5]c_ulong,
+} else if (builtin.cpu.arch == .s390x) extern struct {
+    f_type: c_uint,
+    f_bsize: c_uint,
+    f_blocks: u64,
+    f_bfree: u64,
+    f_bavail: u64,
+    f_files: u64,
+    f_ffree: u64,
+    f_fsid: extern struct { val: [2]c_int },
+    f_namelen: c_uint,
+    f_frsize: c_uint,
+    f_flags: c_uint,
+    f_spare: [4]c_uint,
+} else extern struct {
     f_type: c_ulong,
     f_bsize: c_ulong,
     f_blocks: u64,
@@ -664,10 +670,10 @@ fn fixup(out: *Statvfs, in_buf: *const Statfs) void {
     out.f_files = in_buf.f_files;
     out.f_ffree = in_buf.f_ffree;
     out.f_favail = in_buf.f_ffree;
-    out.f_fsid = @intCast(in_buf.f_fsid.val[0]);
+    out.f_fsid = @bitCast(@as(c_long, in_buf.f_fsid.val[0]));
     out.f_flag = in_buf.f_flags;
     out.f_namemax = in_buf.f_namelen;
-    out.f_type = @intCast(in_buf.f_type);
+    out.f_type = @bitCast(@as(c_uint, @truncate(in_buf.f_type)));
 }
 
 fn statvfsLinux(path: [*:0]const u8, buf: *Statvfs) callconv(.c) c_int {

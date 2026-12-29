@@ -3,6 +3,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const symbol = @import("../c.zig").symbol;
+const time64 = @import("../c.zig").time64;
 
 comptime {
     if (builtin.target.isWasiLibC()) {
@@ -177,8 +178,8 @@ extern "c" fn closedir(dirp: *DIR) c_int;
 extern "c" fn dirfd(dirp: *DIR) c_int;
 extern "c" fn open(path: [*:0]const u8, oflag: c_int, ...) c_int;
 extern "c" fn close(fd: c_int) c_int;
-extern "c" fn stat(path: [*:0]const u8, buf: *Stat) c_int;
-extern "c" fn lstat(path: [*:0]const u8, buf: *Stat) c_int;
+const stat = @extern(*const fn (path: [*:0]const u8, buf: *Stat) callconv(.c) c_int, .{ .name = time64("stat", "__stat_time64") });
+const lstat = @extern(*const fn (path: [*:0]const u8, buf: *Stat) callconv(.c) c_int, .{ .name = time64("lstat", "__lstat_time64") });
 
 inline fn getErrno() c_int {
     return std.c._errno().*;

@@ -22,13 +22,11 @@ comptime {
         c.symbol(&mq_receiveLinux, "mq_receive");
         c.symbol(&mq_sendLinux, "mq_send");
         c.symbol(&mq_setattrLinux, "mq_setattr");
-        c.symbol(&mq_timedreceiveLinux, "mq_timedreceive");
-        c.symbol(&mq_timedreceiveLinux, "__mq_timedreceive_time64");
-        c.symbol(&mq_timedsendLinux, "mq_timedsend");
-        c.symbol(&mq_timedsendLinux, "__mq_timedsend_time64");
-        if (@sizeOf(c_long) == 4) {
-            c.symbol(&mq_timedreceive_time32, "__mq_timedreceive_time32");
-            c.symbol(&mq_timedsend_time32, "__mq_timedsend_time32");
+        c.symbol(&mq_timedreceiveLinux, c.time64("mq_timedreceive", "__mq_timedreceive_time64"));
+        c.symbol(&mq_timedsendLinux, c.time64("mq_timedsend", "__mq_timedsend_time64"));
+        if (c.has_time32_names) {
+            c.symbol(&mq_timedreceive_time32, "mq_timedreceive");
+            c.symbol(&mq_timedsend_time32, "mq_timedsend");
         }
         c.symbol(&mq_unlinkLinux, "mq_unlink");
     }

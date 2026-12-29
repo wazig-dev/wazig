@@ -1,6 +1,7 @@
 const builtin = @import("builtin");
 const linux = @import("std").os.linux;
 const symbol = @import("../c.zig").symbol;
+const time64 = @import("../c.zig").time64;
 
 comptime {
     if (builtin.link_libc and builtin.target.isMuslLibC()) {
@@ -215,7 +216,7 @@ extern "c" fn memset(s: [*]u8, c: c_int, n: usize) [*]u8;
 
 extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
 extern "c" fn close(fd: c_int) c_int;
-extern "c" fn fstat(fd: c_int, buf: *stat_t) c_int;
+const fstat = @extern(*const fn (fd: c_int, buf: *stat_t) callconv(.c) c_int, .{ .name = time64("fstat", "__fstat_time64") });
 
 extern "c" fn socket(domain: c_int, sock_type: c_int, protocol: c_int) c_int;
 extern "c" fn connect(sockfd: c_int, addr: *const sockaddr, addrlen: u32) c_int;

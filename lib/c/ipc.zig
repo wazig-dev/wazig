@@ -2,37 +2,34 @@ const builtin = @import("builtin");
 const std = @import("std");
 const linux = std.os.linux;
 const symbol = @import("../c.zig").symbol;
+const has_64_bit_long = @import("../c.zig").has_64_bit_long;
 const errno = @import("../c.zig").errno;
 const syscallArg = @import("../c.zig").syscallArg;
 
-/// musl's `IPC_STAT` has this bit on 32-bit targets, for structs with 64-bit times.
-const IPC_TIME64: c_int = if (@sizeOf(c_long) == 4 and builtin.cpu.arch != .x86_64) 0x100 else 0;
-
-/// The command for the kernel, which must not get `IPC_TIME64`. But for some targets, it wants the
-/// same bit as `IPC_64`, else it uses its old structs. The others reject it.
+/// The command for the kernel. On MIPS, it uses its old structs without the bit `IPC_64`. The other
+/// 64-bit targets reject that.
 fn kernelCommand(cmd: c_int) linux.syscall_arg_t {
-    const IPC_64: c_int = switch (builtin.cpu.arch) {
-        .arm, .armeb, .thumb, .thumbeb, .mips64, .mips64el => 0x100,
-        else => 0,
-    };
-    return syscallArg((cmd & ~IPC_TIME64) | IPC_64);
+    const IPC_64: c_int = if (builtin.cpu.arch.isMIPS64()) 0x100 else 0;
+    return syscallArg(cmd | IPC_64);
 }
 
 comptime {
     if (builtin.target.isMuslLibC()) {
         symbol(&ftokLinux, "ftok");
-        symbol(&msgctlLinux, "msgctl");
         symbol(&msggetLinux, "msgget");
         symbol(&msgrcvLinux, "msgrcv");
         symbol(&msgsndLinux, "msgsnd");
         symbol(&semgetLinux, "semget");
-        symbol(&semctlLinux, "semctl");
         symbol(&semopLinux, "semop");
-        symbol(&semtimedopLinux, "semtimedop");
         symbol(&shmatLinux, "shmat");
-        symbol(&shmctlLinux, "shmctl");
         symbol(&shmdtLinux, "shmdt");
         symbol(&shmgetLinux, "shmget");
+        if (has_64_bit_long) {
+            symbol(&msgctlLinux, "msgctl");
+            symbol(&semctlLinux, "semctl");
+            symbol(&semtimedopLinux, "semtimedop");
+            symbol(&shmctlLinux, "shmctl");
+        }
     }
 }
 
@@ -164,12 +161,11 @@ inline fn cVaArg(ap: *VaList, comptime T: type) T {
 }
 
 fn semctlLinux(id: c_int, num: c_int, cmd: c_int, ...) callconv(.c) c_int {
-    const arg: usize = switch (cmd & ~IPC_TIME64) {
+    const arg: usize = switch (cmd) {
         IPC.SET, IPC.STAT, IPC.INFO, GETALL, SETVAL, SETALL, SEM_STAT, SEM_INFO, SEM_STAT_ANY => arg: {
             var ap = @cVaStart();
             defer @cVaEnd(&ap);
-            // This is a union, and 32-bit PowerPC passes a pointer to that.
-            break :arg if (builtin.cpu.arch.isPowerPC32()) cVaArg(&ap, *const usize).* else cVaArg(&ap, usize);
+            break :arg cVaArg(&ap, usize);
         },
         else => 0,
     };

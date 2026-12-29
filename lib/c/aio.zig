@@ -666,7 +666,7 @@ const Timespec32 = extern struct {
     nsec: c_long,
 };
 
-extern "c" fn clock_gettime(clk: c_int, ts: *Timespec) c_int;
+const clock_gettime = @extern(*const fn (clk: c_int, ts: *Timespec) callconv(.c) c_int, .{ .name = c_lib.time64("clock_gettime", "__clock_gettime64") });
 extern "c" fn __timedwait_cp(addr: *volatile c_int, val: c_int, clk: c_int, at: ?*const Timespec, priv: c_int) c_int;
 
 // ─── aio_suspend ────────────────────────────────────────────────────
@@ -951,11 +951,8 @@ comptime {
         c_lib.symbol(&aio_return_impl, "aio_return");
         c_lib.symbol(&aio_error_impl, "aio_error");
         c_lib.symbol(&aio_cancel_impl, "aio_cancel");
-        c_lib.symbol(&aio_suspend_impl, "aio_suspend");
-        c_lib.symbol(&aio_suspend_impl, "__aio_suspend_time64");
-        if (@sizeOf(c_long) == 4) {
-            c_lib.symbol(&aio_suspend_time32, "__aio_suspend_time32");
-        }
+        c_lib.symbol(&aio_suspend_impl, c_lib.time64("aio_suspend", "__aio_suspend_time64"));
+        if (c_lib.has_time32_names) c_lib.symbol(&aio_suspend_time32, "aio_suspend");
         c_lib.symbol(&lio_listio_impl, "lio_listio");
         c_lib.symbol(&aio_close_impl, "__aio_close");
         c_lib.symbol(&aio_atfork_impl, "__aio_atfork");

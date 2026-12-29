@@ -2,6 +2,8 @@ const builtin = @import("builtin");
 const std = @import("std");
 const linux = std.os.linux;
 const symbol = @import("../c.zig").symbol;
+const has_64_bit_long = @import("../c.zig").has_64_bit_long;
+const time64 = @import("../c.zig").time64;
 const errno = @import("../c.zig").errno;
 const syscallArg = @import("../c.zig").syscallArg;
 
@@ -102,8 +104,8 @@ const day_abbr = [7]*const [3]u8{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat
 const mon_abbr = [12]*const [3]u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
 var asctime_buf: [26]u8 = undefined;
 // ctime/ctime_r depend on localtime which is provided by the C library
-extern "c" fn localtime(t: *const time_t) callconv(.c) ?*tm;
-extern "c" fn localtime_r(t: *const time_t, result: *tm) callconv(.c) ?*tm;
+const localtime = @extern(*const fn (t: *const time_t) callconv(.c) ?*tm, .{ .name = time64("localtime", "__localtime64") });
+const localtime_r = @extern(*const fn (t: *const time_t, result: *tm) callconv(.c) ?*tm, .{ .name = time64("localtime_r", "__localtime64_r") });
 // Internal helpers (remain as C or from other Zig PRs)
 var localtime_buf: tm = undefined;
 extern "c" fn getenv(name: [*:0]const u8) callconv(.c) ?[*:0]const u8;
@@ -117,7 +119,7 @@ extern "c" fn malloc(size: usize) callconv(.c) ?*anyopaque;
 extern "c" fn __lock(l: *volatile c_int) callconv(.c) void;
 extern "c" fn __unlock(l: *volatile c_int) callconv(.c) void;
 extern const _CLOCK_REALTIME: anyopaque;
-extern "c" fn clock_gettime(clk: *const anyopaque, ts: *Timespec) callconv(.c) c_int;
+const clock_gettime = @extern(*const fn (clk: *const anyopaque, ts: *Timespec) callconv(.c) c_int, .{ .name = time64("clock_gettime", "__clock_gettime64") });
 extern "c" fn __clock_gettime(clk: *const anyopaque, ts: *Timespec) callconv(.c) c_int;
 const PTHREAD_CANCEL_DEFERRED = 0;
 const MAP_FAILED = std.math.maxInt(usize);
@@ -126,39 +128,27 @@ var tmbuf: tm = undefined;
 
 comptime {
     if (builtin.target.isMuslLibC()) {
-        symbol(&clock_gettimeLinux, "clock_gettime");
+        symbol(&clock_gettimeLinux, time64("clock_gettime", "__clock_gettime64"));
         symbol(&clock_gettimeLinux, "__clock_gettime");
-        symbol(&clock_gettimeLinux, "__clock_gettime64");
-        symbol(&clock_settimeLinux, "clock_settime");
-        symbol(&clock_settimeLinux, "__clock_settime64");
-        symbol(&clock_getresLinux, "clock_getres");
-        symbol(&clock_getresLinux, "__clock_getres_time64");
-        symbol(&gettimeofdayLinux, "gettimeofday");
-        symbol(&gettimeofdayLinux, "__gettimeofday_time64");
-        symbol(&timeLinux, "time");
-        symbol(&timeLinux, "__time64");
+        symbol(&clock_settimeLinux, time64("clock_settime", "__clock_settime64"));
+        symbol(&clock_getresLinux, time64("clock_getres", "__clock_getres_time64"));
+        if (has_64_bit_long) symbol(&gettimeofdayLinux, "gettimeofday");
+        symbol(&timeLinux, time64("time", "__time64"));
         symbol(&clockLinux, "clock");
         symbol(&clock_getcpuclockidLinux, "clock_getcpuclockid");
         symbol(&timer_deleteLinux, "timer_delete");
         symbol(&timer_getoverrunLinux, "timer_getoverrun");
-        symbol(&timer_gettimeLinux, "timer_gettime");
-        symbol(&timer_gettimeLinux, "__timer_gettime64");
-        symbol(&timer_settimeLinux, "timer_settime");
-        symbol(&timer_settimeLinux, "__timer_settime64");
+        symbol(&timer_gettimeLinux, time64("timer_gettime", "__timer_gettime64"));
+        symbol(&timer_settimeLinux, time64("timer_settime", "__timer_settime64"));
         symbol(&timesLinux, "times");
-        symbol(&utimeLinux, "utime");
-        symbol(&utimeLinux, "__utime64");
+        symbol(&utimeLinux, time64("utime", "__utime64"));
         symbol(&__map_file, "__map_file");
     }
     if (builtin.target.isMuslLibC() or builtin.target.isWasiLibC()) {
-        symbol(&ftimeLinux, "ftime");
-        symbol(&ftimeLinux, "__ftime64");
-        symbol(&__localtime_r, "localtime_r");
-        symbol(&__localtime_r, "__localtime64_r");
-        symbol(&__gmtime_r, "gmtime_r");
-        symbol(&__gmtime_r, "__gmtime64_r");
-        symbol(&timespec_getLinux, "timespec_get");
-        symbol(&timespec_getLinux, "__timespec_get_time64");
+        symbol(&ftimeLinux, time64("ftime", "__ftime64"));
+        symbol(&__localtime_r, time64("localtime_r", "__localtime64_r"));
+        symbol(&__gmtime_r, time64("gmtime_r", "__gmtime64_r"));
+        symbol(&timespec_getLinux, time64("timespec_get", "__timespec_get_time64"));
         symbol(&strftimeFmt1, "__strftime_fmt_1");
         symbol(&__strftime_l, "__strftime_l");
         symbol(&strftimeImpl, "strftime");
@@ -177,32 +167,25 @@ comptime {
         symbol(&__tzname, "__tzname");
         symbol(&__tzname, "tzname");
         @export(&__timezone_lockptr, .{ .name = "__timezone_lockptr", .linkage = .weak, .visibility = .hidden });
-        symbol(&difftimeImpl, "difftime");
-        symbol(&difftimeImpl, "__difftime64");
+        symbol(&difftimeImpl, time64("difftime", "__difftime64"));
         symbol(&__month_to_secs, "__month_to_secs");
         symbol(&__year_to_secs, "__year_to_secs");
         symbol(&__secs_to_tm, "__secs_to_tm");
         symbol(&__tm_to_secs, "__tm_to_secs");
-        symbol(&timegmImpl, "timegm");
-        symbol(&timegmImpl, "__timegm_time64");
+        symbol(&timegmImpl, time64("timegm", "__timegm_time64"));
         symbol(&__gmtime_r, "__gmtime_r");
-        symbol(&gmtimeImpl, "gmtime");
-        symbol(&gmtimeImpl, "__gmtime64");
+        symbol(&gmtimeImpl, time64("gmtime", "__gmtime64"));
         symbol(&__utc, "__utc");
         symbol(&__asctime_r, "__asctime_r");
         symbol(&__asctime_r, "asctime_r");
         symbol(&asctimeImpl, "asctime");
     }
     if ((builtin.target.isMuslLibC() or builtin.target.isWasiLibC()) and builtin.link_libc) {
-        symbol(&ctimeImpl, "ctime");
-        symbol(&ctimeImpl, "__ctime64");
-        symbol(&ctime_rImpl, "ctime_r");
-        symbol(&ctime_rImpl, "__ctime64_r");
+        symbol(&ctimeImpl, time64("ctime", "__ctime64"));
+        symbol(&ctime_rImpl, time64("ctime_r", "__ctime64_r"));
         symbol(&__localtime_r, "__localtime_r");
-        symbol(&localtimeImpl, "localtime");
-        symbol(&localtimeImpl, "__localtime64");
-        symbol(&mktimeImpl, "mktime");
-        symbol(&mktimeImpl, "__mktime64");
+        symbol(&localtimeImpl, time64("localtime", "__localtime64"));
+        symbol(&mktimeImpl, time64("mktime", "__mktime64"));
         symbol(&strptimeImpl, "strptime");
         symbol(&getdate_err, "getdate_err");
         symbol(&getdateImpl, "getdate");

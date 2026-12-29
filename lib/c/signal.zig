@@ -148,6 +148,8 @@ comptime {
     }
     if (builtin.link_libc and builtin.os.tag == .linux) {
         symbol(&signalImpl, "signal");
+        symbol(&signalImpl, "bsd_signal");
+        symbol(&signalImpl, "__sysv_signal");
         symbol(&siginterruptImpl, "siginterrupt");
         symbol(&sigignoreImpl, "sigignore");
         symbol(&psiginfo, "psiginfo");

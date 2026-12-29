@@ -42,6 +42,24 @@ pub inline fn symbol(comptime func: *const anyopaque, comptime name: []const u8)
     });
 }
 
+/// With a shorter `long`, some functions with 64-bit times or offsets need other structs and syscalls.
+/// Then `long32_files` in `src/libs/musl.zig` has musl's C files for them.
+pub const has_64_bit_long = @sizeOf(c_long) == 8;
+
+/// On these 32-bit targets, the plain names of functions with times are for 32-bit times, which old
+/// programs and `std.c` use. Most are in `compat_time32_files` in `src/libs/musl.zig`. For C code, the
+/// headers use other names, such as `__stat_time64`.
+pub const has_time32_names = builtin.target.isMuslLibC() and switch (builtin.cpu.arch) {
+    .arm, .armeb, .thumb, .thumbeb, .m68k, .mips, .mipsel, .powerpc, .x86 => true,
+    .mips64, .mips64el => builtin.abi == .muslabin32,
+    else => false,
+};
+
+/// The name of a function with 64-bit times. `other_name` is for `has_time32_names`.
+pub fn time64(comptime name: [:0]const u8, comptime other_name: [:0]const u8) [:0]const u8 {
+    return if (has_time32_names) other_name else name;
+}
+
 /// Given a low-level syscall return value, sets errno and returns `-1`, or on
 /// success returns the result.
 pub fn errno(syscall_return_value: usize) c_int {

@@ -3,15 +3,18 @@ const std = @import("std");
 const linux = std.os.linux;
 
 const symbol = @import("../../c.zig").symbol;
+const has_64_bit_long = @import("../../c.zig").has_64_bit_long;
 const errno = @import("../../c.zig").errno;
 const syscallArg = @import("../../c.zig").syscallArg;
 
 comptime {
     if (builtin.target.isMuslLibC()) {
         symbol(&pollLinux, "poll");
-        symbol(&ppollLinux, "ppoll");
-        symbol(&pselectLinux, "pselect");
-        symbol(&selectLinux, "select");
+        if (has_64_bit_long) {
+            symbol(&ppollLinux, "ppoll");
+            symbol(&pselectLinux, "pselect");
+            symbol(&selectLinux, "select");
+        }
     }
 }
 
@@ -20,7 +23,10 @@ fn pollLinux(fds: [*]linux.pollfd, n: linux.nfds_t, timeout: c_int) callconv(.c)
 }
 
 fn ppollLinux(fds: [*]linux.pollfd, n: linux.nfds_t, timeout: ?*const linux.timespec, sigmask: ?*const linux.sigset_t) callconv(.c) c_int {
-    return errno(linux.ppoll(fds, n, @constCast(timeout), sigmask));
+    // The kernel writes the remaining time to it.
+    var copy: linux.timespec = undefined;
+    if (timeout) |t| copy = t.*;
+    return errno(linux.ppoll(fds, n, if (timeout != null) &copy else null, sigmask));
 }
 
 fn pselectLinux(
@@ -33,13 +39,16 @@ fn pselectLinux(
 ) callconv(.c) c_int {
     const sys = if (@hasField(linux.SYS, "pselect6")) linux.SYS.pselect6 else linux.SYS.pselect6_time64;
     const data = [2]linux.syscall_arg_t{ @intFromPtr(sigmask), linux.NSIG / 8 };
+    // The kernel writes the remaining time to it.
+    var copy: linux.timespec = undefined;
+    if (timeout) |t| copy = t.*;
     return errno(linux.syscall6(
         sys,
         syscallArg(nfds),
         @intFromPtr(readfds),
         @intFromPtr(writefds),
         @intFromPtr(exceptfds),
-        @intFromPtr(timeout),
+        if (timeout != null) @intFromPtr(&copy) else 0,
         @intFromPtr(&data),
     ));
 }

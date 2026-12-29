@@ -1,4 +1,5 @@
-//! Programs with musl start, their threads work, and so do functions that differ between targets.
+//! Programs with musl start, their threads work, and so do functions that differ between targets. A
+//! static program can use each public function.
 
 const std = @import("std");
 
@@ -23,6 +24,9 @@ pub fn build(b: *std.Build) void {
         addFunctionsTest(b, test_step, .mips, .musleabihf, &.{"qemu-mips-static"});
     }
 
+    addSymbolsTest(b, test_step, .x86_64, &.{ "-DPTR64", "-DARCH_x86_64", "-DFAMILY_x86" });
+    addSymbolsTest(b, test_step, .x86, &.{ "-DTIME32", "-DARCH_i386", "-DFAMILY_x86" });
+
     if (all_targets) for ([_]struct { std.Target.Cpu.Arch, std.Target.Abi }{
         .{ .aarch64, .musl },     .{ .aarch64_be, .musl },  .{ .loongarch64, .musl },
         .{ .mips, .musleabihf },  .{ .mips64, .muslabi64 }, .{ .powerpc, .musleabihf },
@@ -32,6 +36,36 @@ pub fn build(b: *std.Build) void {
     }) |target| {
         addTest(b, test_step, .{ .cpu_arch = target[0], .os_tag = .linux, .abi = target[1] }, .run);
     };
+}
+
+/// The compiler makes the shared libc of musl from the same list, with the same macros.
+fn addSymbolsTest(
+    b: *std.Build,
+    test_step: *std.Build.Step,
+    arch: std.Target.Cpu.Arch,
+    macros: []const []const u8,
+) void {
+    const preprocess = b.addSystemCommand(&.{ b.graph.zig_exe, "cc", "-target", b.fmt("{t}-linux-musl", .{arch}), "-E", "-P" });
+    preprocess.addArgs(macros);
+    const zig_lib: std.Build.LazyPath = .zig_lib;
+    preprocess.addFileArg(zig_lib.path(b, "libc/musl/libc.S"));
+
+    const generate = b.addRunArtifact(b.addExecutable(.{
+        .name = "symbols",
+        .root_module = b.createModule(.{ .root_source_file = b.path("symbols.zig"), .target = b.graph.host }),
+    }));
+    generate.addFileArg(preprocess.captureStdOut(.{}));
+
+    const program = b.addExecutable(.{
+        .name = b.fmt("symbols-{t}", .{arch}),
+        .linkage = .static,
+        .root_module = b.createModule(.{
+            .target = b.resolveTargetQuery(.{ .cpu_arch = arch, .os_tag = .linux, .abi = .musl }),
+            .link_libc = true,
+        }),
+    });
+    program.root_module.addAssemblyFile(generate.captureStdOut(.{ .basename = "symbols.s" }));
+    program.getEmittedBin().addStepDependencies(test_step);
 }
 
 fn addFunctionsTest(

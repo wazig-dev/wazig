@@ -129,6 +129,13 @@ fn shm_unlinkLinux(name: [*:0]const u8) callconv(.c) c_int {
 const MAP_FAILED: ?*anyopaque = @ptrFromInt(std.math.maxInt(usize));
 
 fn mmapLinux(addr: ?*anyopaque, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) callconv(.c) ?*anyopaque {
+    // Reject offsets that `mmap2` would round or cut off
+    const unit = 4096;
+    const max_units = std.math.maxInt(linux.syscall_arg_t);
+    if (off & (unit - 1) != 0 or @as(u64, @bitCast(off)) / unit > max_units) {
+        std.c._errno().* = @backingInt(linux.E.INVAL);
+        return MAP_FAILED;
+    }
     // Reject mappings that would overflow ptrdiff_t
     if (len >= @as(usize, @intCast(std.math.maxInt(isize)))) {
         std.c._errno().* = @backingInt(linux.E.NOMEM);

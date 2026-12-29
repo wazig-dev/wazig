@@ -8,6 +8,7 @@
 #include <glob.h>
 #include <locale.h>
 #include <mqueue.h>
+#include <poll.h>
 #include <pthread.h>
 #include <pty.h>
 #include <regex.h>
@@ -17,9 +18,19 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/select.h>
 #include <sys/sem.h>
+#include <sys/shm.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/time.h>
+#include <sys/timerfd.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
+#include <threads.h>
+#include <time.h>
 #include <unistd.h>
 
 #define CHECK(ok) \
@@ -159,6 +170,59 @@ static void test_notification(void) {
     CHECK(!"notified");
 }
 
+static volatile int alarms;
+
+static void on_alarm(int signal) {
+    alarms++;
+}
+
+// On 32-bit targets, `long` and most structs of the kernel are too short for these times.
+static void test_times(void) {
+    struct timeval value = {0, 1000};
+    struct timespec time = {0, 1000000}, now;
+    CHECK(select(0, NULL, NULL, NULL, &value) == 0);
+    CHECK(pselect(0, NULL, NULL, NULL, &time, NULL) == 0 && time.tv_nsec == 1000000);
+    CHECK(ppoll(NULL, 0, &time, NULL) == 0 && time.tv_nsec == 1000000);
+    memset(&value, 0xff, sizeof(value));
+    CHECK(gettimeofday(&value, NULL) == 0 && value.tv_usec >= 0 && value.tv_usec < 1000000);
+    CHECK(thrd_sleep(&time, NULL) == 0);
+
+    mtx_t mutex;
+    cnd_t condition;
+    CHECK(mtx_init(&mutex, mtx_timed) == thrd_success && cnd_init(&condition) == thrd_success);
+    CHECK(mtx_lock(&mutex) == thrd_success && timespec_get(&now, TIME_UTC) == TIME_UTC);
+    CHECK(mtx_timedlock(&mutex, &now) == thrd_timedout);
+    CHECK(cnd_timedwait(&condition, &mutex, &now) == thrd_timedout);
+
+    struct itimerval timer = {.it_value = {1000, 0}}, old_timer;
+    CHECK(signal(SIGALRM, on_alarm) != SIG_ERR);
+    CHECK(setitimer(ITIMER_REAL, &timer, NULL) == 0 && getitimer(ITIMER_REAL, &old_timer) == 0);
+    CHECK(old_timer.it_value.tv_sec >= 990 && old_timer.it_value.tv_sec <= 1000);
+    unsigned left = alarm(2000);
+    CHECK(left >= 990 && left <= 1000);
+    ualarm(1000, 0);
+    for (int i = 0; i < 1000 && alarms == 0; i++) usleep(10000);
+    CHECK(alarms == 1);
+
+    struct itimerspec timer_value = {.it_value = {1000, 0}}, old_value;
+    int fd = timerfd_create(CLOCK_MONOTONIC, 0);
+    CHECK(fd >= 0 && timerfd_settime(fd, 0, &timer_value, NULL) == 0 && timerfd_gettime(fd, &old_value) == 0);
+    CHECK(old_value.it_value.tv_sec >= 990 && old_value.it_value.tv_sec <= 1000 && close(fd) == 0);
+
+    struct rusage usage;
+    memset(&usage, 0xff, sizeof(usage));
+    CHECK(getrusage(RUSAGE_SELF, &usage) == 0);
+    CHECK(usage.ru_utime.tv_sec >= 0 && usage.ru_utime.tv_sec < 100 && usage.ru_utime.tv_usec < 1000000);
+    CHECK(usage.ru_maxrss > 0 && usage.ru_maxrss < 1 << 30);
+
+    struct shmid_ds info;
+    int memory = shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0600);
+    CHECK(memory >= 0);
+    int ok = shmctl(memory, IPC_STAT, &info) == 0 && info.shm_segsz == 4096 && info.shm_atime == 0 &&
+        info.shm_ctime >= now.tv_sec - 10 && info.shm_ctime <= now.tv_sec + 1000;
+    CHECK(shmctl(memory, IPC_RMID, NULL) == 0 && ok);
+}
+
 static int directories, files;
 
 static int visit(const char *path, const struct stat *info, int type, struct FTW *position) {
@@ -177,6 +241,17 @@ static void test_files(void) {
     DIR *dir = opendir("d");
     CHECK(dir != NULL && closedir(dir) == 0);
     CHECK(opendir("d/f") == NULL && errno == ENOTDIR);
+
+    _Alignas(struct dirent) char entries[1024];
+    CHECK((fd = open("d", O_RDONLY | O_DIRECTORY)) >= 0);
+    int length = getdents(fd, (struct dirent *)entries, sizeof(entries)), found = 0;
+    for (int i = 0; i < length;) {
+        const struct dirent *entry = (struct dirent *)(entries + i);
+        CHECK(entry->d_reclen > 0);
+        found += strcmp(entry->d_name, "f") == 0;
+        i += entry->d_reclen;
+    }
+    CHECK(found == 1 && close(fd) == 0);
     CHECK((fd = open("d/f", O_RDWR)) >= 0);
     CHECK(fdopendir(fd) == NULL && errno == ENOTDIR);
 
@@ -202,7 +277,33 @@ static void test_files(void) {
     CHECK(wait_for(pid) == 0);
 
     CHECK(fcntl(fd, F_SETFL, O_APPEND) == 0 && (fcntl(fd, F_GETFL) & (O_APPEND | O_DIRECT)) == O_APPEND);
-    CHECK(ftruncate(fd, 3LL << 30) == 0 && close(fd) == 0);
+    CHECK(ftruncate(fd, 3LL << 30) == 0);
+    CHECK(sync_file_range(fd, 5LL << 30, 4096, SYNC_FILE_RANGE_WRITE) == 0 && readahead(fd, 2LL << 30, 4096) == 0);
+
+    struct stat info;
+    struct timeval times[2] = {{3000000000, 0}, {3000000000, 0}};
+    CHECK(futimes(fd, times) == 0 && fstat(fd, &info) == 0 && info.st_mtime == 3000000000);
+    times[1].tv_sec++;
+    CHECK(futimesat(AT_FDCWD, "d/f", times) == 0 && fstat(fd, &info) == 0 && info.st_mtime == 3000000001);
+    times[1].tv_sec++;
+    CHECK(lutimes("d/f", times) == 0 && fstat(fd, &info) == 0 && info.st_mtime == 3000000002);
+    times[1].tv_sec++;
+    CHECK(utimes("d/f", times) == 0 && fstat(fd, &info) == 0 && info.st_mtime == 3000000003);
+
+    char letters[] = "abc";
+    struct iovec vector = {letters, 3};
+    CHECK(fcntl(fd, F_SETFL, 0) == 0 && pwritev2(fd, &vector, 1, 5LL << 30, 0) == 3);
+    memset(letters, 0, sizeof(letters));
+    CHECK(pread(fd, letters, 3, 5LL << 30) == 3 && strcmp(letters, "abc") == 0);
+    memset(letters, 0, sizeof(letters));
+    CHECK(preadv2(fd, &vector, 1, 5LL << 30, 0) == 3 && strcmp(letters, "abc") == 0);
+    CHECK(mmap(NULL, 1, PROT_READ, MAP_SHARED, fd, 1) == MAP_FAILED && errno == EINVAL);
+    if (sizeof(long) == 4) CHECK(mmap(NULL, 1, PROT_READ, MAP_SHARED, fd, 1LL << 62) == MAP_FAILED && errno == EINVAL);
+
+    struct statvfs file_system;
+    CHECK(statvfs("d/f", &file_system) == 0 && file_system.f_bsize >= 512 && file_system.f_bsize <= 1 << 24);
+    CHECK(file_system.f_blocks >= file_system.f_bfree && file_system.f_namemax > 0 && file_system.f_namemax <= 4096);
+    CHECK(close(fd) == 0);
     CHECK((fd = open("d/f", O_RDONLY)) >= 0 && close(fd) == 0);
 
     CHECK(unlink("d/f") == 0 && rmdir("d") == 0 && chdir("/") == 0 && rmdir(root) == 0);
@@ -212,6 +313,7 @@ int main(void) {
     test_terminal();
     test_patterns();
     test_processes();
+    test_times();
     test_files();
     test_notification();
     return 0;

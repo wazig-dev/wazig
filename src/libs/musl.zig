@@ -90,7 +90,7 @@ pub fn buildCrtFile(comp: *Compilation, in_crt_file: CrtFile, prog_node: std.Pro
             var source_table: std.array_hash_map.String(Ext) = .empty;
             defer source_table.deinit(gpa);
 
-            try source_table.ensureTotalCapacity(gpa, compat_time32_files.len + src_files.len);
+            try source_table.ensureTotalCapacity(gpa, compat_time32_files.len + long32_files.len + src_files.len);
 
             for (src_files) |src_file| {
                 try addSrcFile(arena, &source_table, src_file);
@@ -101,6 +101,12 @@ pub fn buildCrtFile(comp: *Compilation, in_crt_file: CrtFile, prog_node: std.Pro
                     for (compat_time32_files) |compat_time32_file| {
                         try addSrcFile(arena, &source_table, compat_time32_file);
                     }
+                }
+            }
+
+            if (target.cTypeBitSize(.long) == 32) {
+                for (long32_files) |long32_file| {
+                    try addSrcFile(arena, &source_table, long32_file);
                 }
             }
 
@@ -690,7 +696,7 @@ const src_files = [_][]const u8{
     // "musl/src/legacy/lutimes.c", // migrated to lib/c/legacy.zig
     // "musl/src/legacy/ulimit.c", // migrated to lib/c/legacy.zig
     // "musl/src/legacy/utmpx.c", // migrated to lib/c/legacy.zig; exports: endutxent,endutent,setutxent,setutent,getutxent,getutent,getutxid,getutid,getutline,getutxline,pututline,pututxline,updwtmp,updwtmpx,utmpname,utmpxname
-    // "musl/src/linux/adjtime.c",
+    "musl/src/linux/adjtime.c",
     // "musl/src/linux/adjtimex.c",
     // "musl/src/linux/arch_prctl.c",
     // "musl/src/linux/brk.c",
@@ -1782,6 +1788,47 @@ const src_files = [_][]const u8{
     // "musl/src/unistd/write.c",
     // "musl/src/unistd/writev.c",
     // "musl/src/unistd/x32/lseek.c", // migrated to lib/c/unistd.zig
+};
+
+/// These functions have structs or arguments with 64 bits even if `long` has 32 bits, and need other
+/// syscalls or conversions then. `lib/c` has them only for targets whose `long` has 64 bits.
+const long32_files = [_][]const u8{
+    "musl/src/ipc/msgctl.c",
+    "musl/src/ipc/semctl.c",
+    "musl/src/ipc/semtimedop.c",
+    "musl/src/ipc/shmctl.c",
+    "musl/src/legacy/futimes.c",
+    "musl/src/legacy/lutimes.c",
+    "musl/src/linux/adjtimex.c",
+    "musl/src/linux/clock_adjtime.c",
+    "musl/src/linux/fanotify.c",
+    "musl/src/linux/readahead.c",
+    "musl/src/linux/settimeofday.c",
+    "musl/src/linux/stime.c",
+    "musl/src/linux/sync_file_range.c",
+    "musl/src/linux/sysinfo.c",
+    "musl/src/linux/timerfd.c",
+    "musl/src/linux/utimes.c",
+    "musl/src/linux/x32/sysinfo.c",
+    "musl/src/misc/getrusage.c",
+    "musl/src/misc/ioctl.c",
+    "musl/src/select/ppoll.c",
+    "musl/src/select/pselect.c",
+    "musl/src/select/select.c",
+    "musl/src/signal/getitimer.c",
+    "musl/src/signal/setitimer.c",
+    "musl/src/signal/x32/getitimer.c",
+    "musl/src/signal/x32/setitimer.c",
+    "musl/src/stat/futimens.c",
+    "musl/src/stat/futimesat.c",
+    "musl/src/stat/statvfs.c",
+    "musl/src/stat/utimensat.c",
+    "musl/src/thread/cnd_timedwait.c",
+    "musl/src/thread/mtx_timedlock.c",
+    "musl/src/thread/thrd_sleep.c",
+    "musl/src/time/gettimeofday.c",
+    "musl/src/unistd/alarm.c",
+    "musl/src/unistd/ualarm.c",
 };
 
 const compat_time32_files = [_][]const u8{

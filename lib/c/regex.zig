@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const symbol = @import("../c.zig").symbol;
+const time64 = @import("../c.zig").time64;
 
 // Type aliases matching C types
 const wchar_t = c_int;
@@ -99,8 +100,8 @@ extern fn qsort(base: *anyopaque, nmemb: usize, size: usize, compar: *const fn (
 extern fn opendir(name: [*:0]const u8) ?*DIR;
 extern fn readdir(dirp: *DIR) ?*Dirent;
 extern fn closedir(dirp: *DIR) c_int;
-extern fn stat(path: [*:0]const u8, buf: *Stat) c_int;
-extern fn lstat(path: [*:0]const u8, buf: *Stat) c_int;
+const stat = @extern(*const fn (path: [*:0]const u8, buf: *Stat) callconv(.c) c_int, .{ .name = time64("stat", "__stat_time64") });
+const lstat = @extern(*const fn (path: [*:0]const u8, buf: *Stat) callconv(.c) c_int, .{ .name = time64("lstat", "__lstat_time64") });
 extern fn getenv(name: [*:0]const u8) ?[*:0]u8;
 extern fn getuid() u32;
 extern fn getpwnam_r(name: [*:0]const u8, pwd: *Passwd, buf: [*]u8, buflen: usize, result: *?*Passwd) c_int;

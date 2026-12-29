@@ -1,6 +1,8 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const symbol = @import("../c.zig").symbol;
+const time64 = @import("../c.zig").time64;
+const has_64_bit_long = @import("../c.zig").has_64_bit_long;
 
 const tls_module_t = opaque {};
 const LibC = extern struct {
@@ -357,6 +359,7 @@ comptime {
         symbol(&cnd_destroy, "cnd_destroy");
         symbol(&mtx_destroy, "mtx_destroy");
         symbol(&pthread_equal, "pthread_equal");
+        symbol(&pthread_equal, "thrd_equal");
         symbol(&pthread_mutexattr_init, "pthread_mutexattr_init");
         symbol(&pthread_condattr_init, "pthread_condattr_init");
         symbol(&pthread_rwlockattr_init, "pthread_rwlockattr_init");
@@ -401,7 +404,9 @@ comptime {
         symbol(&mtx_init, "mtx_init");
         symbol(&thrd_yield, "thrd_yield");
         symbol(&pthread_self_fn, "pthread_self");
+        symbol(&pthread_self_fn, "thrd_current");
         symbol(&pthread_getspecific_fn, "pthread_getspecific");
+        symbol(&pthread_getspecific_fn, "tss_get");
         symbol(&pthread_setspecific_fn, "pthread_setspecific");
         symbol(&pthread_setcancelstate_fn, "__pthread_setcancelstate");
         symbol(&pthread_setcancelstate_fn, "pthread_setcancelstate");
@@ -420,13 +425,14 @@ comptime {
             symbol(&tss_delete, "tss_delete");
             symbol(&cnd_signal, "cnd_signal");
             symbol(&cnd_broadcast, "cnd_broadcast");
-            symbol(&cnd_timedwait, "cnd_timedwait");
+            if (has_64_bit_long) symbol(&cnd_timedwait, "cnd_timedwait");
             symbol(&cnd_wait, "cnd_wait");
             symbol(&mtx_lock, "mtx_lock");
-            symbol(&mtx_timedlock, "mtx_timedlock");
+            if (has_64_bit_long) symbol(&mtx_timedlock, "mtx_timedlock");
             symbol(&mtx_trylock, "mtx_trylock");
             symbol(&mtx_unlock, "mtx_unlock");
             symbol(&pthread_detach_fn, "pthread_detach");
+            symbol(&pthread_detach_fn, "thrd_detach");
             symbol(&pthread_getschedparam_fn, "pthread_getschedparam");
             symbol(&pthread_setschedparam_fn, "pthread_setschedparam");
             symbol(&pthread_getname_np_fn, "pthread_getname_np");
@@ -434,7 +440,7 @@ comptime {
             symbol(&thrd_create_fn, "thrd_create");
             symbol(&thrd_exit_fn, "thrd_exit");
             symbol(&thrd_join_fn, "thrd_join");
-            symbol(&thrd_sleep_fn, "thrd_sleep");
+            if (has_64_bit_long) symbol(&thrd_sleep_fn, "thrd_sleep");
             symbol(&pthread_getcpuclockid_fn, "pthread_getcpuclockid");
             symbol(&pthread_kill_fn, "pthread_kill");
             symbol(&pthread_setschedprio_fn, "pthread_setschedprio");
@@ -444,8 +450,7 @@ comptime {
             symbol(&pthread_mutex_destroy_fn, "pthread_mutex_destroy");
             symbol(&sem_wait_fn, "sem_wait");
             symbol(&sem_unlink_fn, "sem_unlink");
-            symbol(&sem_timedwait_fn, "sem_timedwait");
-            symbol(&sem_timedwait_fn, "__sem_timedwait_time64");
+            symbol(&sem_timedwait_fn, time64("sem_timedwait", "__sem_timedwait_time64"));
             symbol(&__pthread_once_fn, "__pthread_once");
             symbol(&pthread_once_fn, "pthread_once");
             symbol(&barrier_destroy_fn, "pthread_barrier_destroy");
@@ -812,14 +817,14 @@ fn sem_getvalue(sem: *const sem_impl, valp: *c_int) callconv(.c) c_int {
 
 fn cnd_init(c: *pthread_cond_impl) callconv(.c) c_int {
     c.* = .{};
-    return 0; // thrd_success
+    return thrd_success;
 }
 
 fn mtx_init(m: *pthread_mutex_impl, @"type": c_int) callconv(.c) c_int {
     m.* = .{};
     // mtx_recursive (1) maps to PTHREAD_MUTEX_RECURSIVE (1)
     m._m_type = if (@"type" & 1 != 0) 1 else 0;
-    return 0; // thrd_success
+    return thrd_success;
 }
 
 fn thrd_yield() callconv(.c) void {
@@ -833,7 +838,7 @@ fn call_once(flag: *c_int, func: *const fn () callconv(.c) void) callconv(.c) vo
 
 fn tss_create(tss: *c_uint, dtor: ?*const fn (?*anyopaque) callconv(.c) void) callconv(.c) c_int {
     const __pthread_key_create = @extern(*const fn (*c_uint, ?*const fn (?*anyopaque) callconv(.c) void) callconv(.c) c_int, .{ .name = "__pthread_key_create" });
-    return if (__pthread_key_create(tss, dtor) != 0) 1 else 0; // thrd_error : thrd_success
+    return if (__pthread_key_create(tss, dtor) != 0) thrd_error else thrd_success;
 }
 
 fn tss_delete(key: c_uint) callconv(.c) void {
@@ -855,9 +860,9 @@ fn cnd_timedwait(c: ?*anyopaque, m: ?*anyopaque, ts: ?*const anyopaque) callconv
     const __pthread_cond_timedwait = @extern(*const fn (?*anyopaque, ?*anyopaque, ?*const anyopaque) callconv(.c) c_int, .{ .name = "__pthread_cond_timedwait" });
     const ret = __pthread_cond_timedwait(c, m, ts);
     return switch (ret) {
-        0 => 0, // thrd_success
-        c_ETIMEDOUT => 3, // thrd_timedout
-        else => 1, // thrd_error
+        0 => thrd_success,
+        c_ETIMEDOUT => thrd_timedout,
+        else => thrd_error,
     };
 }
 
@@ -867,7 +872,7 @@ fn cnd_wait(c: ?*anyopaque, m: ?*anyopaque) callconv(.c) c_int {
 
 fn mtx_lock(m: *pthread_mutex_impl) callconv(.c) c_int {
     if (m._m_type == 0 and @cmpxchgWeak(c_int, &m._m_lock, 0, c_EBUSY, .seq_cst, .seq_cst) == null) {
-        return 0; // thrd_success - fast path for PTHREAD_MUTEX_NORMAL
+        return thrd_success; // fast path for PTHREAD_MUTEX_NORMAL
     }
     return mtx_timedlock(@ptrCast(m), null);
 }
@@ -876,22 +881,22 @@ fn mtx_timedlock(m: ?*anyopaque, ts: ?*const anyopaque) callconv(.c) c_int {
     const __pthread_mutex_timedlock = @extern(*const fn (?*anyopaque, ?*const anyopaque) callconv(.c) c_int, .{ .name = "__pthread_mutex_timedlock" });
     const ret = __pthread_mutex_timedlock(m, ts);
     return switch (ret) {
-        0 => 0, // thrd_success
-        c_ETIMEDOUT => 3, // thrd_timedout
-        else => 1, // thrd_error
+        0 => thrd_success,
+        c_ETIMEDOUT => thrd_timedout,
+        else => thrd_error,
     };
 }
 
 fn mtx_trylock(m: *pthread_mutex_impl) callconv(.c) c_int {
     if (m._m_type == 0) {
-        return if (@cmpxchgStrong(c_int, &m._m_lock, 0, c_EBUSY, .seq_cst, .seq_cst) != null) 4 else 0;
+        return if (@cmpxchgStrong(c_int, &m._m_lock, 0, c_EBUSY, .seq_cst, .seq_cst) != null) thrd_busy else thrd_success;
     }
     const __pthread_mutex_trylock = @extern(*const fn (?*anyopaque) callconv(.c) c_int, .{ .name = "__pthread_mutex_trylock" });
     const ret = __pthread_mutex_trylock(@ptrCast(m));
     return switch (ret) {
-        0 => 0, // thrd_success
-        c_EBUSY => 4, // thrd_busy
-        else => 1, // thrd_error
+        0 => thrd_success,
+        c_EBUSY => thrd_busy,
+        else => thrd_error,
     };
 }
 
