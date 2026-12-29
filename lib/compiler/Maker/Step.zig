@@ -446,6 +446,8 @@ pub const ZigProcess = struct {
     multi_reader_buffer: Io.File.MultiReader.Buffer(2),
     multi_reader: Io.File.MultiReader,
     progress_ipc_index: ?if (std.Progress.have_ipc) std.Progress.Ipc.Index else noreturn,
+    /// Whether the process ended instead of finishing the update.
+    has_exited: bool,
 
     pub const StreamEnum = enum { stdout, stderr };
 
@@ -543,15 +545,10 @@ pub fn evalZigProcess(
         if (s.result_error_bundle.errorMessageCount() > 0)
             return s.fail(maker, "{d} compilation errors", .{s.result_error_bundle.errorMessageCount()});
 
-        if (s.result_error_msgs.items.len > 0 and result.bin == null) {
-            // Crash detected.
-            const term = zp.child.wait(io) catch |e| {
-                return s.fail(maker, "unable to wait for {s}: {t}", .{ argv[0], e });
-            };
-            s.result_peak_rss = zp.child.resource_usage_statistics.getMaxRss() orelse 0;
+        if (zp.has_exited) {
             exited = true;
-            try handleChildProcessTerm(s, maker, term);
-            return error.MakeFailed;
+            try waitForExit(step_index, maker, zp, argv[0]);
+            return s.fail(maker, "{s} ended before the update was done", .{argv[0]});
         }
 
         return result;
@@ -564,6 +561,7 @@ pub fn evalZigProcess(
     const zp = try gpa.create(ZigProcess);
     defer if (!watch) gpa.destroy(zp);
 
+    zp.has_exited = false;
     zp.argv = if (watch) try dupeArgv(gpa, argv) else &.{};
     zp.child = std.process.spawn(io, .{
         .argv = argv,
@@ -590,26 +588,15 @@ pub fn evalZigProcess(
     };
 
     if (!watch) {
-        // Send EOF to stdin.
-        zp.child.stdin.?.close(io);
-        zp.child.stdin = null;
-
-        const term = zp.child.wait(io) catch |err| {
-            return s.fail(maker, "unable to wait for {s}: {t}", .{ argv[0], err });
-        };
-        s.result_peak_rss = zp.child.resource_usage_statistics.getMaxRss() orelse 0;
-
-        // Special handling for compile step that is expecting compile errors.
-        const conf = &maker.scanned_config.configuration;
-        if (term == .exited) switch (step_index.ptr(conf).extended.get(conf.extra)) {
-            .compile => |compile| if (compile.flags4.expect_errors != .none) {
-                // Note that the exit code may be 0 in this case due to the
-                // compiler server protocol.
-                return error.NeedCompileErrorCheck;
-            },
-            else => {},
-        };
-        try handleChildProcessTerm(s, maker, term);
+        try waitForExit(step_index, maker, zp, argv[0]);
+    } else if (zp.has_exited) {
+        s.clearZigProcess();
+        defer {
+            zp.releaseIpc();
+            zp.destroy(gpa, io);
+        }
+        try waitForExit(step_index, maker, zp, argv[0]);
+        return s.fail(maker, "{s} ended before the update was done", .{argv[0]});
     }
 
     if (s.result_error_bundle.errorMessageCount() > 0) {
@@ -617,6 +604,38 @@ pub fn evalZigProcess(
     }
 
     return result;
+}
+
+/// Ends a process that gets no other update, and fails if it was not successful.
+fn waitForExit(
+    step_index: Configuration.Step.Index,
+    maker: *Maker,
+    zp: *ZigProcess,
+    exe_name: []const u8,
+) (FailError || error{NeedCompileErrorCheck})!void {
+    const s = maker.stepByIndex(step_index);
+    const io = maker.graph.io;
+
+    // Send EOF to stdin.
+    zp.child.stdin.?.close(io);
+    zp.child.stdin = null;
+
+    const term = zp.child.wait(io) catch |err| {
+        return s.fail(maker, "unable to wait for {s}: {t}", .{ exe_name, err });
+    };
+    s.result_peak_rss = zp.child.resource_usage_statistics.getMaxRss() orelse 0;
+
+    // Special handling for compile step that is expecting compile errors.
+    const conf = &maker.scanned_config.configuration;
+    if (term == .exited) switch (step_index.ptr(conf).extended.get(conf.extra)) {
+        .compile => |compile| if (compile.flags4.expect_errors != .none) {
+            // Note that the exit code may be 0 in this case due to the
+            // compiler server protocol.
+            return error.NeedCompileErrorCheck;
+        },
+        else => {},
+    };
+    try handleChildProcessTerm(s, maker, term);
 }
 
 fn dupeArgv(gpa: Allocator, argv: []const []const u8) Allocator.Error![]const []const u8 {
@@ -653,6 +672,7 @@ fn zigProcessUpdate(step_index: Configuration.Step.Index, maker: *Maker, zp: *Zi
         const header = client.receiveMessageWithMultiReader(&zp.multi_reader, .none) catch |err| switch (err) {
             error.Timeout => unreachable,
             error.EndOfStream => |e| {
+                zp.has_exited = true;
                 if (client.in.bufferedLen() == 0) break;
                 // Better to report the crash with stderr below, but we set
                 // this in case the child exits successfully while violating
