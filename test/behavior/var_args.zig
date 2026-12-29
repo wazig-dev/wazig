@@ -430,3 +430,114 @@ test "vector register count of variadic functions on x86_64" {
     try expect(S.resultInMemory(&S.sumBig, 20));
     inline for (0..16) |i| try expect(S.throughPointer(&S.LargeFrame(200000 + 16 * i).sum) == 7);
 }
+
+test "vectors and structs as variadic arguments" {
+    switch (builtin.zig_backend) {
+        .stage2_x86_64, .stage2_aarch64, .stage2_wasm => {},
+        else => return error.SkipZigTest, // TODO
+    }
+
+    const S = struct {
+        fn Reader(comptime T: type) type {
+            return struct {
+                // The integers show if the size of an argument is wrong. There are more arguments than registers.
+                fn read(expected: *const [10]T, ...) callconv(.c) c_int {
+                    var ap = @cVaStart();
+                    defer @cVaEnd(&ap);
+                    for (expected, 0..) |x, i| {
+                        if (@cVaArg(&ap, c_int) != i) return @intCast(i);
+                        const arg = @cVaArg(&ap, T);
+                        if (!std.meta.eql(asArray(arg), asArray(x))) return @intCast(100 + i);
+                    }
+                    return @cVaArg(&ap, c_int);
+                }
+                fn ignore(_: c_int, ...) callconv(.c) c_int {
+                    var ap = @cVaStart();
+                    defer @cVaEnd(&ap);
+                    _ = @cVaArg(&ap, T);
+                    _ = @cVaArg(&ap, T);
+                    return @cVaArg(&ap, c_int);
+                }
+            };
+        }
+
+        fn asArray(x: anytype) switch (@typeInfo(@TypeOf(x))) {
+            .vector => |v| [v.len]v.child,
+            else => @TypeOf(x),
+        } {
+            return x;
+        }
+
+        fn check(v: anytype) !void {
+            const R = Reader(@TypeOf(v[0]));
+            try std.testing.expectEqual(1000, R.read(
+                &v,
+                @as(c_int, 0),
+                v[0],
+                @as(c_int, 1),
+                v[1],
+                @as(c_int, 2),
+                v[2],
+                @as(c_int, 3),
+                v[3],
+                @as(c_int, 4),
+                v[4],
+                @as(c_int, 5),
+                v[5],
+                @as(c_int, 6),
+                v[6],
+                @as(c_int, 7),
+                v[7],
+                @as(c_int, 8),
+                v[8],
+                @as(c_int, 9),
+                v[9],
+                @as(c_int, 1000),
+            ));
+            try std.testing.expectEqual(77, R.ignore(0, v[0], v[1], @as(c_int, 77)));
+        }
+
+        fn checkVector(comptime len: comptime_int, comptime T: type) !void {
+            var v: [10]@Vector(len, T) = undefined;
+            for (&v, 0..) |*x, i| {
+                var array: [len]T = undefined;
+                for (&array, 1..) |*elem, j| elem.* = if (@typeInfo(T) == .float) @floatFromInt(i * len + j) else @intCast(i * len + j);
+                x.* = array;
+            }
+            try check(v);
+        }
+
+        fn checkStruct(comptime T: type) !void {
+            var v: [10]T = undefined;
+            for (&v, 0..) |*x, i| inline for (@typeInfo(T).@"struct".field_names, 1..) |name, j| {
+                @field(x, name) = if (@typeInfo(@FieldType(T, name)) == .float) @floatFromInt(i * 10 + j) else @intCast(i * 10 + j);
+            };
+            try check(v);
+        }
+    };
+
+    try S.checkVector(16, u8);
+    try S.checkVector(4, i32);
+    try S.checkVector(4, f32);
+    try S.checkVector(2, f64);
+    if (builtin.os.tag != .windows) {
+        try S.checkVector(1, u8);
+        try S.checkVector(4, u8);
+        try S.checkVector(2, i32);
+        try S.checkVector(3, u32);
+        try S.checkVector(8, f32);
+        try S.checkVector(8, u64);
+    }
+    try S.checkStruct(extern struct { a: i32, b: i32 });
+    try S.checkStruct(extern struct { a: f32 });
+    try S.checkStruct(extern struct { a: f32, b: f32, c: f32 });
+    try S.checkStruct(extern struct { a: f64, b: f64 });
+    try S.checkStruct(extern struct { a: i32, b: f64 });
+    try S.checkStruct(extern struct { a: f64, b: i32 });
+    try S.checkStruct(extern struct { a: u64, b: u64 });
+    try S.checkStruct(extern struct { a: u64, b: f64, c: u64 });
+    try S.checkStruct(extern struct { a: f64, b: f64, c: f64, d: f64 });
+    try S.checkStruct(extern struct { a: u128 });
+    try S.check(@as([10]i128, .{ -1, 2, -3, 4, 5, 6, 7, 8, 9, std.math.minInt(i128) }));
+    if (!builtin.os.tag.isDarwin()) try S.check(@as([10]f128, .{ -1, 2, -3, 4, 5, 6, 7, 8, 9, 0.5 }));
+}

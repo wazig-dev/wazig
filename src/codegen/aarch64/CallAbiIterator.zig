@@ -11,6 +11,8 @@ nsrn: Register.Alias,
 nsaa: u24,
 /// Set while classifying a variadic argument passed on the stack.
 var_arg: bool,
+/// Set while classifying a return value.
+is_ret: bool,
 /// Apple arm64: named stack arguments other than non-homogeneous
 /// composites use their natural size and alignment instead of
 /// 8-byte slots.
@@ -30,6 +32,7 @@ pub const init: CallAbiIterator = .{
     // A.3
     .nsaa = nsaa_start,
     .var_arg = false,
+    .is_ret = false,
     .stack_natural = false,
 };
 
@@ -70,33 +73,18 @@ pub fn param(it: *CallAbiIterator, isel: *Select, ty: ZigType) !?Value.Index {
             else => it.indirect(isel, wip_vi),
         },
         .vector_type => {
-            const info = isel.vectorAbi(ty) orelse {
-                // LLVM passes single-lane vectors of bool, f80 and f128 as
-                // the scalar they hold; so are the other single lanes.
-                if (ty.bitSize(zcu) <= 128 and ty.vectorLen(zcu) == 1)
-                    continue :type_key ip.indexToKey(ty.childType(zcu).toIntern());
-                // Vectors wider than 128 bits are passed in memory, as for the C ABI.
-                // Narrower ones get here when their lanes do not fit one register
-                // once promoted. LLVM splits those, so `checkVectorCallConv`
-                // rejects them for C. Here they keep their memory layout, in a
-                // register when they have the size of one, as elsewhere.
-                switch (wip_vi.size(isel)) {
-                    8, 16 => it.vector(isel, wip_vi),
-                    else => it.indirect(isel, wip_vi),
-                }
-                break :type_key;
-            };
-            if (isel.target.cpu.arch.endian() != .little)
-                return isel.fail("vector argument/return ABI on a big-endian target", .{});
-            // A stacked argument occupies a slot of the expanded register's
-            // size and natural alignment, e.g. @Vector(16, u4) as 16 x u8.
-            wip_vi.setAlignment(isel, wip_vi.alignment(isel).maxStrict(.fromByteUnits(info.register_size)));
-            it.vector(isel, wip_vi);
-            // The slot may already be padded to 8 bytes; it ends after the register size.
-            switch (wip_vi.parent(isel)) {
-                else => {},
-                .stack_slot => |stack_slot| it.nsaa = @max(it.nsaa, @as(u24, @intCast(stack_slot.offset)) + info.register_size),
+            switch (wip_vi.size(isel)) {
+                0 => unreachable,
+                // Clang passes these as an integer, but leaves how to return them to LLVM.
+                1...4 => if (it.is_ret and isel.vectorAbi(ty) != null)
+                    it.vector(isel, wip_vi)
+                else
+                    it.integer(isel, wip_vi),
+                8, 16 => it.vector(isel, wip_vi),
+                else => it.indirect(isel, wip_vi),
             }
+            if (wip_vi.isVector(isel) and isel.target.cpu.arch.endian() != .little)
+                return isel.fail("vector argument/return ABI on a big-endian target", .{});
         },
         .array_type => switch (wip_vi.size(isel)) {
             0 => unreachable,
@@ -361,6 +349,8 @@ pub fn nonSysvVarArg(it: *CallAbiIterator, isel: *Select, ty: ZigType) !?Value.I
 }
 
 pub fn ret(it: *CallAbiIterator, isel: *Select, ty: ZigType) !?Value.Index {
+    it.is_ret = true;
+    defer it.is_ret = false;
     const wip_vi = try it.param(isel, ty) orelse return null;
     switch (wip_vi.parent(isel)) {
         .unallocated, .stack_slot => {},

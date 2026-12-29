@@ -27,6 +27,22 @@ export fn zig_panic() noreturn {
     @panic("zig_panic called from C");
 }
 
+/// TODO: the aarch64 backend cannot return these types. C needs the functions, but no test calls them.
+fn unsupported() callconv(.c) noreturn {
+    @panic("unsupported");
+}
+comptime {
+    if (builtin.zig_backend == .stage2_aarch64) for ([_][]const u8{
+        "zig_ret_vector_3_u8",
+        "zig_ret_vector_32_bool",
+        "zig_vector_32_bool",
+        "zig_ret_vector_64_bool",
+        "zig_vector_64_bool",
+        "zig_ret_vector_128_bool",
+        "zig_vector_128_bool",
+    }) |name| @export(&unsupported, .{ .name = name });
+}
+
 extern fn run_c_tests() void;
 test run_c_tests {
     run_c_tests();
@@ -697,6 +713,7 @@ test "@Vector(16, bool)" {
 comptime {
     skip: {
         if (builtin.zig_backend == .stage2_wasm) break :skip;
+        if (builtin.zig_backend == .stage2_aarch64) break :skip;
         if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) break :skip;
 
         _ = struct {
@@ -780,6 +797,7 @@ extern fn c_test_vector_32_bool() void;
 
 test "@Vector(32, bool)" {
     if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const vec = c_ret_vector_32_bool();
@@ -855,6 +873,7 @@ test "@Vector(32, bool)" {
 comptime {
     skip: {
         if (builtin.zig_backend == .stage2_wasm) break :skip;
+        if (builtin.zig_backend == .stage2_aarch64) break :skip;
         if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) break :skip;
 
         _ = struct {
@@ -1002,6 +1021,7 @@ extern fn c_test_vector_64_bool() void;
 
 test "@Vector(64, bool)" {
     if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.cpu.arch == .x86) return error.SkipZigTest;
 
     const vec = c_ret_vector_64_bool();
@@ -1141,6 +1161,7 @@ test "@Vector(64, bool)" {
 comptime {
     skip: {
         if (builtin.zig_backend == .stage2_wasm) break :skip;
+        if (builtin.zig_backend == .stage2_aarch64) break :skip;
         if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) break :skip;
 
         _ = struct {
@@ -1416,6 +1437,7 @@ extern fn c_test_vector_128_bool() void;
 
 test "@Vector(128, bool)" {
     if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const vec = c_ret_vector_128_bool();
@@ -4854,8 +4876,12 @@ test "@Vector(2, u8)" {
     c_test_vector_2_u8();
 }
 
-export fn zig_ret_vector_3_u8() @Vector(3, u8) {
-    return .{ 13, 14, 15 };
+comptime {
+    if (builtin.zig_backend != .stage2_aarch64) _ = struct {
+        export fn zig_ret_vector_3_u8() @Vector(3, u8) {
+            return .{ 13, 14, 15 };
+        }
+    };
 }
 export fn zig_vector_3_u8(v: @Vector(3, u8), i: usize) void {
     expect(v[0] == 16) catch @panic("test failure");
@@ -4869,6 +4895,8 @@ extern fn c_vector_3_u8(@Vector(3, u8), usize) void;
 extern fn c_test_vector_3_u8() void;
 
 test "@Vector(3, u8)" {
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
+
     const v = c_ret_vector_3_u8();
     try expect(v[0] == 19);
     try expect(v[1] == 20);
@@ -16296,6 +16324,7 @@ extern fn c_union_f64(Union_f64, usize) void;
 extern fn c_test_union_f64() void;
 
 test "union f64" {
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     const s = c_ret_union_f64();
@@ -17412,6 +17441,33 @@ test "structs as variadic arguments" {
     );
 }
 
+test "structs read by a variadic function" {
+    if (builtin.zig_backend == .stage2_llvm) return error.SkipZigTest; // TODO
+
+    const S = variadic_structs;
+    const static = struct {
+        extern fn c_pass_variadic_structs(read: *const fn (c_int, ...) callconv(.c) void) void;
+
+        /// Reads what `c_variadic_structs` reads.
+        fn read(count: c_int, ...) callconv(.c) void {
+            var ap = @cVaStart();
+            defer @cVaEnd(&ap);
+            for (0..@intCast(count)) |_| readGroup(&ap) catch @panic("test failure");
+        }
+        fn readGroup(ap: *std.lang.VaList) !void {
+            try expectEqual(1, @cVaArg(ap, c_int));
+            try expectEqual(S.Byte{ .a = 12 }, @cVaArg(ap, S.Byte));
+            try expectEqual(S.Byte{ .a = 12 }, @cVaArg(ap, S.Byte));
+            try expectEqual(S.Big{ .a = 2, .b = 3, .c = 4 }, @cVaArg(ap, S.Big));
+            try expectEqual(S.Ints{ .a = 5, .b = -6 }, @cVaArg(ap, S.Ints));
+            try expectEqual(S.Floats{ .a = 7, .b = -8 }, @cVaArg(ap, S.Floats));
+            try expectEqual(S.Mixed{ .a = 9, .b = -10 }, @cVaArg(ap, S.Mixed));
+            try expectEqual(11, @cVaArg(ap, f64));
+        }
+    };
+    static.c_pass_variadic_structs(&static.read);
+}
+
 test "struct as the result of a variadic function" {
     const Floats = variadic_structs.Floats;
     const S = struct {
@@ -17437,6 +17493,8 @@ test "struct of a pointer and a double" {
 }
 
 test "struct of a union and a float" {
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest; // TODO
+
     const S = extern struct {
         a: extern union { a: f32, b: f32 },
         b: f32,
@@ -17486,7 +17544,7 @@ test "structs after the registers are used up" {
 }
 
 test "vectors with one element" {
-    if (builtin.zig_backend != .stage2_llvm and builtin.zig_backend != .stage2_wasm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_x86_64 and builtin.os.tag == .windows) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn check(comptime T: type, comptime name: []const u8) !void {
@@ -17536,8 +17594,8 @@ const VariadicVectors = struct {
         var v: [10]V = undefined;
         for (&v, 0..) |*x, i| x.* = in[i * len ..][0..len].*;
 
-        // Clang aligns the arguments to only 16 bytes, but aligns more to read larger vectors.
-        const llvm_can_pass = @sizeOf(V) <= 16;
+        // For WebAssembly, clang aligns the arguments to only 16 bytes, but aligns more to read larger vectors.
+        const llvm_can_pass = @sizeOf(V) <= 16 or !builtin.cpu.arch.isWasm();
 
         var out: [10 * len]T = undefined;
         if (builtin.zig_backend != .stage2_llvm or llvm_can_pass) {
@@ -17585,7 +17643,9 @@ const VariadicVectors = struct {
 };
 
 test "vectors as variadic arguments" {
-    if (!builtin.cpu.arch.isWasm()) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_llvm and !builtin.cpu.arch.isWasm()) return error.SkipZigTest; // TODO
+    // Clang passes small vectors in memory, but reads them from the argument itself.
+    if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .windows) return error.SkipZigTest;
 
     try VariadicVectors.check(1, u8);
     try VariadicVectors.check(3, u8);
@@ -17603,6 +17663,26 @@ test "vectors as variadic arguments" {
     try VariadicVectors.check(2, f64);
     try VariadicVectors.check(4, f64);
     try VariadicVectors.check(8, f64);
+}
+
+test "small vectors after the registers are used up" {
+    if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .windows) return error.SkipZigTest; // TODO
+
+    const S = struct {
+        const V = @Vector(2, u32);
+        const F = fn (V, V, V, V, V, V, V, V, V, V, c_int, V, c_int) callconv(.c) c_int;
+        extern fn c_sum_vectors(V, V, V, V, V, V, V, V, V, V, c_int, V, c_int) c_int;
+        extern fn c_call_sum_vectors(f: *const F) c_int;
+
+        fn sum(a: V, b: V, c: V, d: V, e: V, f: V, g: V, h: V, i: V, j: V, k: c_int, l: V, m: c_int) callconv(.c) c_int {
+            const weights: V = .{ 1, 10 };
+            const total = a + b + c + d + e + f + g + h + i * @as(V, @splat(2)) + j * @as(V, @splat(3)) + l * @as(V, @splat(4));
+            return @as(c_int, @intCast(@reduce(.Add, total * weights))) + k * 5 + m * 6;
+        }
+    };
+    const expected = S.sum(.{ 1, 2 }, .{ 3, 4 }, .{ 5, 6 }, .{ 7, 8 }, .{ 9, 10 }, .{ 11, 12 }, .{ 13, 14 }, .{ 15, 16 }, .{ 17, 18 }, .{ 19, 20 }, 21, .{ 22, 23 }, 24);
+    try expectEqual(expected, S.c_sum_vectors(.{ 1, 2 }, .{ 3, 4 }, .{ 5, 6 }, .{ 7, 8 }, .{ 9, 10 }, .{ 11, 12 }, .{ 13, 14 }, .{ 15, 16 }, .{ 17, 18 }, .{ 19, 20 }, 21, .{ 22, 23 }, 24));
+    try expectEqual(expected, S.c_call_sum_vectors(&S.sum));
 }
 
 const preserve_none_cc: ?std.lang.CallingConvention = if (builtin.zig_backend != .stage2_llvm)

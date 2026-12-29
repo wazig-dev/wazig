@@ -16892,6 +16892,16 @@ void c_variadic_structs(int count, ...) {
     }
     va_end(ap);
 }
+void c_pass_variadic_structs(void (*read)(int count, ...)) {
+    struct VariadicByte byte = {12};
+    struct VariadicBig big = {2, 3, 4};
+    struct VariadicInts ints = {5, -6};
+    struct VariadicFloats floats = {7, -8};
+    struct VariadicMixed mixed = {9, -10};
+    read(
+        2, 1, byte, byte, big, ints, floats, mixed, 11.0, 1, byte, byte, big, ints, floats, mixed, 11.0
+    );
+}
 struct VariadicFloats c_variadic_result(int a, ...) {
     va_list ap;
     va_start(ap, a);
@@ -17011,3 +17021,21 @@ VARIADIC_VECTORS(4, f32, float)
 VARIADIC_VECTORS(2, f64, double)
 VARIADIC_VECTORS(4, f64, double)
 VARIADIC_VECTORS(8, f64, double)
+
+typedef int SumVectors(
+    Vector_2_u32 a, Vector_2_u32 b, Vector_2_u32 c, Vector_2_u32 d, Vector_2_u32 e, Vector_2_u32 f, Vector_2_u32 g,
+    Vector_2_u32 h, Vector_2_u32 i, Vector_2_u32 j, int k, Vector_2_u32 l, int m
+);
+int c_sum_vectors(
+    Vector_2_u32 a, Vector_2_u32 b, Vector_2_u32 c, Vector_2_u32 d, Vector_2_u32 e, Vector_2_u32 f, Vector_2_u32 g,
+    Vector_2_u32 h, Vector_2_u32 i, Vector_2_u32 j, int k, Vector_2_u32 l, int m
+) {
+    Vector_2_u32 total = a + b + c + d + e + f + g + h + i * 2 + j * 3 + l * 4;
+    return total[0] + total[1] * 10 + k * 5 + m * 6;
+}
+int c_call_sum_vectors(SumVectors *sum) {
+    Vector_2_u32 v[11] = {
+        {1, 2}, {3, 4}, {5, 6}, {7, 8}, {9, 10}, {11, 12}, {13, 14}, {15, 16}, {17, 18}, {19, 20}, {22, 23},
+    };
+    return sum(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], 21, v[10], 24);
+}

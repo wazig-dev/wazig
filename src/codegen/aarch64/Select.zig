@@ -1504,11 +1504,6 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index, block_pred: ?Air.In
         .arg => {
             const arg_vi = isel.live_values.fetchRemove(air.inst_index).?.value;
             defer arg_vi.deref(isel);
-            if (isel.vectorAbi(isel.air.typeOfIndex(air.inst_index, ip))) |info| {
-                try isel.vectorAbiArgument(arg_vi, info);
-                if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
-                break :air_tag;
-            }
             switch (arg_vi.parent(isel)) {
                 .unallocated, .stack_slot => if (arg_vi.hint(isel)) |arg_ra| {
                     try arg_vi.defLiveIn(isel, arg_ra, comptime &.initFill(.free));
@@ -8925,215 +8920,169 @@ fn selectVaArg(isel: *Select, inst: Air.Inst.Index) !void {
     const ty_op = isel.air.instructions.items(.data)[@backingInt(inst)].ty_op;
     const ty = ty_op.ty;
     const promote_float = ty.toIntern() == .f32_type;
-    const passed_ty: ZigType = if (promote_float) .f64 else ty;
-    var param_it: CallAbiIterator = .init;
-    const param_vi = try param_it.param(isel, passed_ty);
-    defer param_vi.?.deref(isel);
-    const passed_vi = switch (param_vi.?.parent(isel)) {
-        .unallocated => param_vi.?,
-        .stack_slot, .value, .constant, .stack_address => unreachable,
-        .address => |address_vi| address_vi,
-    };
-    const passed_size: u5 = @intCast(passed_vi.alignment(isel).forward(passed_vi.size(isel)));
-    const passed_is_vector = passed_vi.isVector(isel);
-    const register_size: u5 = if (passed_is_vector) 16 else passed_size;
 
+    var param_it: CallAbiIterator = .init;
+    const param_vi = (try param_it.param(isel, if (promote_float) .f64 else ty)).?;
+    defer param_vi.deref(isel);
+    const passed_vi, const is_indirect = switch (param_vi.parent(isel)) {
+        .unallocated => .{ param_vi, false },
+        .stack_slot, .value, .constant, .stack_address => unreachable,
+        .address => |address_vi| .{ address_vi, true },
+    };
+    const passed_size: u12 = @intCast(std.mem.alignForward(u64, passed_vi.size(isel), 8));
+    const passed_is_aligned = passed_vi.alignment(isel) == .@"16";
+    var part_it = passed_vi.parts(isel);
+    const parts_len = part_it.remaining;
+    const part_vi = part_it.next().?;
+    const part_size = part_vi.size(isel);
+    const passed_is_vector = part_vi.isVector(isel);
+    // Each vector register has 16 bytes in the register save area.
+    const register_size: u12 = if (passed_is_vector) 16 * @as(u12, parts_len) else passed_size;
+
+    // The address of the argument.
+    try isel.values.ensureUnusedCapacity(zcu.gpa, 1);
+    const address_vi = isel.initValue(.usize).ref(isel);
+    defer address_vi.deref(isel);
+    if (maybe_arg_vi) |arg_vi| if (promote_float) {
+        if (try arg_vi.value.defReg(isel)) |arg_ra| {
+            const arg_lock = isel.tryLockReg(arg_ra);
+            defer arg_lock.unlock(isel);
+            const work_ra = if (arg_ra.isVector()) arg_ra else try isel.allocVecReg();
+            defer if (work_ra != arg_ra) isel.freeReg(work_ra);
+            if (work_ra != arg_ra) try isel.emit(.fmov(arg_ra.w(), .{ .register = work_ra.s() }));
+            try isel.emit(.fcvt(work_ra.s(), work_ra.d()));
+            const address_mat = try address_vi.matReg(isel);
+            try isel.loadReg(work_ra, 8, .unsigned, address_mat.ra, 0);
+            try address_mat.finish(isel);
+        }
+    } else try isel.loadFrom(arg_vi.value, ty, address_vi);
+    const address_ra = try address_vi.defReg(isel) orelse unused: {
+        const ra = try isel.allocIntReg();
+        isel.freeReg(ra);
+        break :unused ra;
+    };
+    const address_lock = isel.lockReg(address_ra);
+    defer address_lock.unlock(isel);
+
+    // No register can be allocated between the branches: that could move a
+    // live value on only one of the two paths.
     const va_list_ptr_vi = try isel.use(ty_op.operand);
     const va_list_ptr_mat = try va_list_ptr_vi.matReg(isel);
+    const va_list_ra = va_list_ptr_mat.ra;
     const offs_ra = try isel.allocIntReg();
     defer isel.freeReg(offs_ra);
-    const stack_ra = try isel.allocIntReg();
-    defer isel.freeReg(stack_ra);
+    const copy_ra: ?Register.Alias = if (passed_is_vector and parts_len > 1 and isel.va_list == .sysv)
+        try isel.allocVecReg()
+    else
+        null;
+    defer if (copy_ra) |ra| isel.freeReg(ra);
 
-    var promoted_ra: ?Register.Alias = null;
-    defer if (promoted_ra) |ra| isel.freeReg(ra);
-    var result_lock: RegLock = .empty;
-    defer result_lock.unlock(isel);
-    var part_vis: [2]Value.Index = undefined;
-    var arg_part_ras: [2]?Register.Alias = @splat(null);
-    const parts_len = parts_len: {
-        var parts_len: u2 = 0;
-        var part_it = passed_vi.parts(isel);
-        while (part_it.next()) |part_vi| : (parts_len += 1) {
-            part_vis[parts_len] = part_vi;
-            const arg_vi = maybe_arg_vi orelse continue;
-            const part_offset, const part_size = part_vi.position(isel);
-            var arg_part_it = arg_vi.value.field(ty, part_offset, if (promote_float) ty.abiSize(zcu) else part_size);
-            const arg_part_vi = try arg_part_it.only(isel);
-            arg_part_ras[parts_len] = try arg_part_vi.?.defReg(isel);
-            if (promote_float) if (arg_part_ras[parts_len]) |result_ra| {
-                assert(parts_len == 0);
-                result_lock = isel.tryLockReg(result_ra);
-                const work_ra = if (result_ra.isVector()) result_ra else work: {
-                    const ra = try isel.allocVecReg();
-                    promoted_ra = ra;
-                    try isel.emit(.fmov(result_ra.w(), .{ .register = ra.s() }));
-                    break :work ra;
-                };
-                try isel.emit(.fcvt(work_ra.s(), work_ra.d()));
-                arg_part_ras[parts_len] = work_ra;
-            };
-        }
-        break :parts_len parts_len;
-    };
-
-    const done_label = isel.instructions.items.len;
-    try isel.emit(.str(stack_ra.x(), .{ .unsigned_offset = .{
-        .base = va_list_ptr_mat.ra.x(),
+    if (is_indirect) try isel.emit(.ldr(address_ra.x(), .{ .unsigned_offset = .{
+        .base = address_ra.x(),
         .offset = 0,
     } }));
-    try isel.emit(switch (parts_len) {
-        else => unreachable,
-        1 => if (arg_part_ras[0]) |arg_part_ra| switch (part_vis[0].size(isel)) {
-            else => unreachable,
-            1 => if (arg_part_ra.isVector()) .ldr(arg_part_ra.b(), .{ .post_index = .{
-                .base = stack_ra.x(),
-                .index = passed_size,
-            } }) else switch (part_vis[0].signedness(isel)) {
-                .signed => .ldrsb(arg_part_ra.w(), .{ .post_index = .{
-                    .base = stack_ra.x(),
-                    .index = passed_size,
-                } }),
-                .unsigned => .ldrb(arg_part_ra.w(), .{ .post_index = .{
-                    .base = stack_ra.x(),
-                    .index = passed_size,
-                } }),
-            },
-            2 => if (arg_part_ra.isVector()) .ldr(arg_part_ra.h(), .{ .post_index = .{
-                .base = stack_ra.x(),
-                .index = passed_size,
-            } }) else switch (part_vis[0].signedness(isel)) {
-                .signed => .ldrsh(arg_part_ra.w(), .{ .post_index = .{
-                    .base = stack_ra.x(),
-                    .index = passed_size,
-                } }),
-                .unsigned => .ldrh(arg_part_ra.w(), .{ .post_index = .{
-                    .base = stack_ra.x(),
-                    .index = passed_size,
-                } }),
-            },
-            4 => .ldr(if (arg_part_ra.isVector()) arg_part_ra.s() else arg_part_ra.w(), .{ .post_index = .{
-                .base = stack_ra.x(),
-                .index = passed_size,
-            } }),
-            8 => .ldr(if (arg_part_ra.isVector()) arg_part_ra.d() else arg_part_ra.x(), .{ .post_index = .{
-                .base = stack_ra.x(),
-                .index = passed_size,
-            } }),
-            16 => .ldr(arg_part_ra.q(), .{ .post_index = .{
-                .base = stack_ra.x(),
-                .index = passed_size,
-            } }),
-        } else .add(stack_ra.x(), stack_ra.x(), .{ .immediate = passed_size }),
-        2 => if (arg_part_ras[0] != null or arg_part_ras[1] != null) .ldp(
-            @as(Register.Alias, arg_part_ras[0] orelse .zr).x(),
-            @as(Register.Alias, arg_part_ras[1] orelse .zr).x(),
-            .{ .post_index = .{
-                .base = stack_ra.x(),
-                .index = passed_size,
-            } },
-        ) else .add(stack_ra.x(), stack_ra.x(), .{ .immediate = passed_size }),
-    });
-    try isel.emit(.ldr(stack_ra.x(), .{ .unsigned_offset = .{
-        .base = va_list_ptr_mat.ra.x(),
+
+    // The argument is on the stack.
+    const done_label = isel.instructions.items.len;
+    try isel.emit(.str(offs_ra.x(), .{ .unsigned_offset = .{
+        .base = va_list_ra.x(),
+        .offset = 0,
+    } }));
+    try isel.emit(.add(offs_ra.x(), address_ra.x(), .{ .immediate = passed_size }));
+    if (passed_is_aligned) {
+        try isel.emit(.@"and"(address_ra.x(), address_ra.x(), .{ .immediate = .{
+            .N = .doubleword,
+            .immr = 64 - 4,
+            .imms = 64 - 4 - 1,
+        } }));
+        try isel.emit(.add(address_ra.x(), address_ra.x(), .{ .immediate = 15 }));
+    }
+    try isel.emit(.ldr(address_ra.x(), .{ .unsigned_offset = .{
+        .base = va_list_ra.x(),
         .offset = 0,
     } }));
     switch (isel.va_list) {
         .other => {},
         .sysv => {
+            const top_offset: u15 = if (passed_is_vector) 16 else 8;
+            const offs_offset: u14 = if (passed_is_vector) 28 else 24;
+
+            // The argument is in the register save area.
             const stack_label = isel.instructions.items.len;
-            try isel.emit(.b(
-                @intCast((isel.instructions.items.len + 1 - done_label) << 2),
-            ));
-            switch (parts_len) {
-                else => unreachable,
-                1 => if (arg_part_ras[0]) |arg_part_ra| try isel.emit(switch (part_vis[0].size(isel)) {
-                    else => unreachable,
-                    1 => if (arg_part_ra.isVector()) .ldr(arg_part_ra.b(), .{ .extended_register = .{
-                        .base = stack_ra.x(),
-                        .index = offs_ra.w(),
-                        .extend = .{ .sxtw = 0 },
-                    } }) else switch (part_vis[0].signedness(isel)) {
-                        .signed => .ldrsb(arg_part_ra.w(), .{ .extended_register = .{
-                            .base = stack_ra.x(),
-                            .index = offs_ra.w(),
-                            .extend = .{ .sxtw = 0 },
-                        } }),
-                        .unsigned => .ldrb(arg_part_ra.w(), .{ .extended_register = .{
-                            .base = stack_ra.x(),
-                            .index = offs_ra.w(),
-                            .extend = .{ .sxtw = 0 },
-                        } }),
-                    },
-                    2 => if (arg_part_ra.isVector()) .ldr(arg_part_ra.h(), .{ .extended_register = .{
-                        .base = stack_ra.x(),
-                        .index = offs_ra.w(),
-                        .extend = .{ .sxtw = 0 },
-                    } }) else switch (part_vis[0].signedness(isel)) {
-                        .signed => .ldrsh(arg_part_ra.w(), .{ .extended_register = .{
-                            .base = stack_ra.x(),
-                            .index = offs_ra.w(),
-                            .extend = .{ .sxtw = 0 },
-                        } }),
-                        .unsigned => .ldrh(arg_part_ra.w(), .{ .extended_register = .{
-                            .base = stack_ra.x(),
-                            .index = offs_ra.w(),
-                            .extend = .{ .sxtw = 0 },
-                        } }),
-                    },
-                    4 => .ldr(if (arg_part_ra.isVector()) arg_part_ra.s() else arg_part_ra.w(), .{ .extended_register = .{
-                        .base = stack_ra.x(),
-                        .index = offs_ra.w(),
-                        .extend = .{ .sxtw = 0 },
-                    } }),
-                    8 => .ldr(if (arg_part_ra.isVector()) arg_part_ra.d() else arg_part_ra.x(), .{ .extended_register = .{
-                        .base = stack_ra.x(),
-                        .index = offs_ra.w(),
-                        .extend = .{ .sxtw = 0 },
-                    } }),
-                    16 => .ldr(arg_part_ra.q(), .{ .extended_register = .{
-                        .base = stack_ra.x(),
-                        .index = offs_ra.w(),
-                        .extend = .{ .sxtw = 0 },
-                    } }),
-                }),
-                2 => if (arg_part_ras[0] != null or arg_part_ras[1] != null) {
-                    try isel.emit(.ldp(
-                        @as(Register.Alias, arg_part_ras[0] orelse .zr).x(),
-                        @as(Register.Alias, arg_part_ras[1] orelse .zr).x(),
-                        .{ .base = stack_ra.x() },
-                    ));
-                    try isel.emit(.add(stack_ra.x(), stack_ra.x(), .{ .extended_register = .{
-                        .register = offs_ra.w(),
-                        .extend = .{ .sxtw = 0 },
-                    } }));
-                },
+            try isel.emit(.b(@intCast((isel.instructions.items.len + 1 - done_label) << 2)));
+            if (copy_ra) |ra| {
+                // Its parts are not next to each other there.
+                const slot = passed_vi.allocStackSlot(isel);
+                try isel.emit(.orr(address_ra.x(), .xzr, .{ .register = offs_ra.x() }));
+                var index: u12 = parts_len;
+                while (index > 0) {
+                    index -= 1;
+                    try isel.storeReg(ra, part_size, offs_ra, index * part_size);
+                    try isel.loadReg(ra, part_size, .unsigned, address_ra, 16 * index);
+                }
+                try isel.stackAddress(offs_ra, slot);
             }
-            try isel.emit(.ldr(stack_ra.x(), .{ .unsigned_offset = .{
-                .base = va_list_ptr_mat.ra.x(),
-                .offset = if (passed_is_vector) 16 else 8,
+            try isel.emit(.add(address_ra.x(), address_ra.x(), .{ .extended_register = .{
+                .register = offs_ra.w(),
+                .extend = .{ .sxtw = 0 },
+            } }));
+            try isel.emit(.ldr(address_ra.x(), .{ .unsigned_offset = .{
+                .base = va_list_ra.x(),
+                .offset = top_offset,
             } }));
             try isel.emit(.@"b."(
                 .gt,
                 @intCast((isel.instructions.items.len + 1 - stack_label) << 2),
             ));
-            try isel.emit(.str(stack_ra.w(), .{ .unsigned_offset = .{
-                .base = va_list_ptr_mat.ra.x(),
-                .offset = if (passed_is_vector) 28 else 24,
+            try isel.emit(.str(address_ra.w(), .{ .unsigned_offset = .{
+                .base = va_list_ra.x(),
+                .offset = offs_offset,
             } }));
-            try isel.emit(.adds(stack_ra.w(), offs_ra.w(), .{ .immediate = register_size }));
+            try isel.emit(.adds(address_ra.w(), offs_ra.w(), .{ .immediate = register_size }));
+            if (passed_is_aligned and !passed_is_vector) {
+                // C.10
+                try isel.emit(.@"and"(offs_ra.w(), offs_ra.w(), .{ .immediate = .{
+                    .N = .word,
+                    .immr = 32 - 4,
+                    .imms = 32 - 4 - 1,
+                } }));
+                try isel.emit(.add(offs_ra.w(), offs_ra.w(), .{ .immediate = 15 }));
+            }
             try isel.emit(.tbz(
                 offs_ra.w(),
                 31,
                 @intCast((isel.instructions.items.len + 1 - stack_label) << 2),
             ));
             try isel.emit(.ldr(offs_ra.w(), .{ .unsigned_offset = .{
-                .base = va_list_ptr_mat.ra.x(),
-                .offset = if (passed_is_vector) 28 else 24,
+                .base = va_list_ra.x(),
+                .offset = offs_offset,
             } }));
         },
     }
     try va_list_ptr_mat.finish(isel);
+}
+
+/// Defines `dst_vi` as the value of type `ty` at the address `ptr_vi`.
+fn loadFrom(isel: *Select, dst_vi: Value.Index, ty: ZigType, ptr_vi: Value.Index) !void {
+    const zcu = isel.pt.zcu;
+    const size = dst_vi.size(isel);
+    if (ty.zigTypeTag(zcu) != .@"union" and
+        (size <= Value.max_parts or dst_vi.parent(isel) == .unallocated))
+    {
+        const ptr_mat = try ptr_vi.matReg(isel);
+        _ = try dst_vi.load(isel, ty, ptr_mat.ra, .{
+            .split = size <= Value.max_parts,
+            .wrap = if (ty.isAbiInt(zcu)) ty.intInfo(zcu) else null,
+        });
+        return ptr_mat.finish(isel);
+    }
+    try dst_vi.defAddr(isel, ty, .{}) orelse return;
+    if (try isel.copyInline(.{ .value = .{ .vi = dst_vi } }, .{ .ptr = ptr_vi }, size, false)) return;
+    try call.prepareVoidGlobal(isel, "memcpy");
+    try isel.movImmediate(.x2, size);
+    try call.paramLiveOut(isel, ptr_vi, .r1);
+    try call.paramAddress(isel, dst_vi, .r0);
+    try call.finishParams(isel);
 }
 
 /// `cond_br`, preceded by `before` in its body; `block_pred` is as for `body`.
@@ -12045,11 +11994,11 @@ fn tailCall(isel: *Select, inst: Air.Inst.Index) !void {
     try call.finishParams(isel);
 }
 
+/// How LLVM returns a vector in a register, which clang leaves to it.
 const VectorAbi = struct {
     lanes: u5,
-    bits: u7,
-    lane_bits: u7,
-    register_size: u5,
+    bits: u8,
+    lane_bits: u8,
 };
 
 pub fn vectorAbi(isel: *Select, ty: ZigType) ?VectorAbi {
@@ -12067,6 +12016,7 @@ pub fn vectorAbi(isel: *Select, ty: ZigType) ?VectorAbi {
         .bool => if (lanes == 1) return null else .{ 1, @max(8, @as(u16, @intCast(64 / register_lanes))) },
         .int => bits: {
             const bits = child_ty.intInfo(zcu).bits;
+            if (lanes == 1 and bits > 64 and bits <= 128) break :bits .{ 128, 128 };
             if (bits == 0 or bits > 64) return null;
             // A single lane is widened to a full register, never promoted.
             if (lanes == 1) break :bits switch (bits) {
@@ -12092,14 +12042,24 @@ pub fn vectorAbi(isel: *Select, ty: ZigType) ?VectorAbi {
         .lanes = @intCast(lanes),
         .bits = @intCast(bits),
         .lane_bits = @intCast(lane_bits),
-        .register_size = @intCast(register_bits / 8),
     };
 }
 
-/// LLVM's legal SIMD argument lanes can be wider than the packed memory lanes.
+/// LLVM's legal SIMD lanes can be wider than the packed memory lanes.
 /// Keep Values in their logical layout and adapt only at the ABI boundary.
 fn vectorAbiAdapt(isel: *Select, info: VectorAbi, ra: Register.Alias, comptime pack: bool) Error!void {
     assert(ra.isVector());
+    if (info.bits == 128) {
+        // LLVM returns a single 128-bit integer as the scalar it holds, in x0 and x1.
+        if (pack) {
+            try isel.emit(.ins(ra.@"d[]"(1), Register.Alias.r1.x()));
+            try isel.emit(.fmov(ra.d(), .{ .register = .x0 }));
+        } else {
+            try isel.emit(.umov(Register.Alias.r1.x(), ra.@"d[]"(1)));
+            try isel.emit(.fmov(.x0, .{ .register = ra.d() }));
+        }
+        return;
+    }
     // Lanes that are already exactly as wide as their legal ABI lanes are laid
     // out identically in memory and in the argument register.
     if (info.lane_bits == info.bits) return;
@@ -12191,30 +12151,6 @@ fn vectorAbiAdapt(isel: *Select, info: VectorAbi, ra: Register.Alias, comptime p
     segment.end(isel);
 }
 
-fn vectorAbiArgument(isel: *Select, vi: Value.Index, info: VectorAbi) Error!void {
-    const hinted_ra = vi.hint(isel);
-    const ra = hinted_ra orelse try isel.allocVecReg();
-    defer if (hinted_ra == null and isel.live_registers.get(ra) == .allocating) isel.freeReg(ra);
-    try vi.defLiveIn(isel, ra, comptime &.initFill(.free));
-    const ra_lock = isel.tryLockReg(ra);
-    defer ra_lock.unlock(isel);
-    const offset_from_parent, const parent_vi = vi.valueParent(isel);
-    if (parent_vi.parent(isel) == .stack_slot) {
-        const slot = parent_vi.parent(isel).stack_slot;
-        if (slot.base == Register.Alias.fp) {
-            // The register save area and incoming stack slot initially contain
-            // expanded ABI lanes. Publish the packed by-value representation.
-            try isel.storeReg(ra, vi.size(isel), slot.base, @as(i65, slot.offset) + offset_from_parent);
-        }
-    }
-    try isel.vectorAbiAdapt(info, ra, true);
-    if (hinted_ra == null) {
-        const slot = parent_vi.parent(isel).stack_slot;
-        assert(slot.base == Register.Alias.fp);
-        try isel.loadReg(ra, info.register_size, .unsigned, slot.base, @as(i65, slot.offset) + offset_from_parent);
-    }
-}
-
 /// A call as selection sees it: `call` and its variants, or a compiler-rt
 /// routine that Legalize calls.
 const CallInfo = struct {
@@ -12279,8 +12215,6 @@ fn callArguments(isel: *Select, call_info: CallInfo, tail: bool) !u24 {
         const arg_vi = try isel.use(arg);
         switch (param_vi.parent(isel)) {
             .unallocated => if (param_vi.hint(isel)) |param_ra| {
-                if (isel.vectorAbi(param_ty)) |info|
-                    try isel.vectorAbiAdapt(info, param_ra, false);
                 try call.paramLiveOut(isel, arg_vi, param_ra);
             } else {
                 var param_part_it = param_vi.parts(isel);
@@ -12327,16 +12261,7 @@ fn callArguments(isel: *Select, call_info: CallInfo, tail: bool) !u24 {
                     while (param_part_it.next()) |param_part_vi| call.reserveParamReg(isel, param_part_vi.hint(isel).?);
                 }
             },
-            .stack_slot => |stack_slot| if (isel.vectorAbi(param_ty)) |info| {
-                const ra = try isel.allocVecReg();
-                defer if (isel.live_registers.get(ra) == .allocating) isel.freeReg(ra);
-                const temporary_vi = isel.initValue(param_ty).ref(isel);
-                defer temporary_vi.deref(isel);
-                try isel.storeReg(ra, info.register_size, stack_slot.base, stack_slot.offset);
-                try isel.vectorAbiAdapt(info, ra, false);
-                try call.paramLiveOut(isel, temporary_vi, ra);
-                try temporary_vi.copy(isel, param_ty, arg_vi);
-            } else try arg_vi.store(isel, param_ty, stack_slot.base, .{
+            .stack_slot => |stack_slot| try arg_vi.store(isel, param_ty, stack_slot.base, .{
                 .offset = @intCast(stack_slot.offset),
             }),
             .value, .constant, .stack_address => unreachable,
@@ -15618,20 +15543,14 @@ pub fn checkSoftF128CallConv(isel: *Select, func_type: InternPool.Key.FuncType) 
     );
 }
 
-/// LLVM lowers a vector whose lane count must be widened and whose lanes must
+/// LLVM returns a vector whose lane count must be widened and whose lanes must
 /// also be promoted (e.g. u8x3 or u1x3) differently from the register layout
 /// chosen by vectorAbi. Zig-callconv code may use that layout; C calling
 /// conventions must not silently disagree with LLVM-compiled code.
 pub fn checkVectorCallConv(isel: *Select, func_type: InternPool.Key.FuncType) !void {
     if (func_type.cc == .auto) return;
-    const zcu = isel.pt.zcu;
-    const ip = &zcu.intern_pool;
-    for (func_type.param_types.get(ip)) |param_ty| if (!isel.vectorAbiMatchesLlvm(.fromInterned(param_ty)))
-        return isel.fail("unsupported vector argument/return ABI {f} in the {t} calling convention", .{
-            isel.fmtType(.fromInterned(param_ty)), func_type.cc,
-        });
     if (!isel.vectorAbiMatchesLlvm(.fromInterned(func_type.return_type)))
-        return isel.fail("unsupported vector argument/return ABI {f} in the {t} calling convention", .{
+        return isel.fail("unsupported vector return ABI {f} in the {t} calling convention", .{
             isel.fmtType(.fromInterned(func_type.return_type)), func_type.cc,
         });
 }

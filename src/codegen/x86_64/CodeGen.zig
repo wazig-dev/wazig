@@ -176963,12 +176963,28 @@ fn airArg(cg: *CodeGen, inst: Air.Inst.Index) !void {
     const result: MCValue = if (cg.mod.strip and cg.liveness.isUnused(inst)) .unreach else result: {
         const arg_ty = cg.typeOfIndex(inst);
         switch (src_mcv) {
+            .load_frame => |frame_addr| {
+                // Small vectors have less space and alignment in C.
+                if (cg.getFrameAddrAlignment(frame_addr).compare(.gte, arg_ty.abiAlignment(zcu)) or
+                    !arg_ty.isVector(zcu)) break :result src_mcv;
+                // The next arguments are still in their registers.
+                var reg_locks: [32]?RegisterLock = @splat(null);
+                var reg_locks_len: usize = 0;
+                defer for (reg_locks[0..reg_locks_len]) |reg_lock|
+                    if (reg_lock) |lock| cg.register_manager.unlockReg(lock);
+                for (cg.args) |*next_arg| for (next_arg.getRegs()) |reg| {
+                    reg_locks[reg_locks_len] = cg.register_manager.lockReg(reg);
+                    reg_locks_len += 1;
+                };
+                const dst_mcv = try cg.allocRegOrMem(inst, true);
+                try cg.genCopy(StackArg.initSystemV(cg, arg_ty).copy_ty, dst_mcv, src_mcv, .{});
+                break :result dst_mcv;
+            },
             .register,
             .register_pair,
             .register_triple,
             .register_quadruple,
             .register_mask,
-            .load_frame,
             => {
                 for (src_mcv.getRegs()) |reg| cg.register_manager.getRegAssumeFree(reg, inst);
                 break :result src_mcv;
@@ -177720,7 +177736,11 @@ fn genCall(cg: *CodeGen, info: union(enum) {
             try reg_locks.append(allocator, cg.register_manager.lockReg(reg_mask.reg));
         },
         .load_frame => {
-            try cg.genCopy(arg_ty, dst_arg, src_arg, opts);
+            const copy_ty = switch (fn_info.cc) {
+                else => arg_ty,
+                .x86_64_sysv => StackArg.initSystemV(cg, arg_ty).copy_ty,
+            };
+            try cg.genCopy(copy_ty, dst_arg, src_arg, opts);
             try cg.freeValue(src_arg, .{});
         },
         .register_tee => |regs| {
@@ -181007,7 +181027,7 @@ fn genSetReg(
                 ),
                 .x87, .mmx, .ip, .cr, .dr => unreachable,
                 .sse => if (cg.hasFeature(.sse2)) try cg.asmRegisterRegister(
-                    switch (abi_size) {
+                    switch (cg.unalignedSize(ty)) {
                         1...4 => if (cg.hasFeature(.avx)) .{ .v_d, .mov } else .{ ._d, .mov },
                         5...8 => if (cg.hasFeature(.avx)) .{ .v_q, .mov } else .{ ._q, .mov },
                         else => unreachable,
@@ -181117,7 +181137,7 @@ fn genSetReg(
             .mmx => unreachable,
             .sse => switch (src_reg.class()) {
                 .general_purpose, .gphi => if (cg.hasFeature(.sse2)) try cg.asmRegisterRegister(
-                    switch (abi_size) {
+                    switch (cg.unalignedSize(ty)) {
                         1...4 => if (cg.hasFeature(.avx)) .{ .v_d, .mov } else .{ ._d, .mov },
                         5...8 => if (cg.hasFeature(.avx)) .{ .v_q, .mov } else .{ ._q, .mov },
                         else => unreachable,
@@ -183892,7 +183912,9 @@ fn airVaArg(self: *CodeGen, inst: Air.Inst.Index) !void {
     const ptr_anyopaque_ty = try pt.singleMutPtrType(.anyopaque);
     const unused = self.liveness.isUnused(inst);
 
-    const result: MCValue = switch (self.fn_type.fnCallingConvention(zcu)) {
+    const cc = self.fn_type.fnCallingConvention(zcu);
+    // The list can also come from another function.
+    const result: MCValue = switch (if (cc == .auto) self.target.cCallingConvention().? else cc) {
         .x86_64_sysv => result: {
             try self.spillEflagsIfOccupied();
 
@@ -183920,92 +183942,105 @@ fn airVaArg(self: *CodeGen, inst: Air.Inst.Index) !void {
             const overflow_arg_area: MCValue = .{ .indirect = .{ .reg = ptr_arg_list_reg, .off = 8 } };
             const reg_save_area: MCValue = .{ .indirect = .{ .reg = ptr_arg_list_reg, .off = 16 } };
 
-            const classes = std.mem.sliceTo(&abi.classifySystemV(promote_ty, zcu, self.target, .arg), .none);
-            switch (classes[0]) {
-                .integer => {
-                    assert(classes.len == 1);
-
-                    try self.genSetReg(offset_reg, .c_uint, gp_offset, .{});
-                    try self.asmRegisterImmediate(.{ ._, .cmp }, offset_reg, .u(
-                        abi.SysV.c_abi_int_param_regs.len * 8,
-                    ));
-                    const mem_reloc = try self.asmJccReloc(.ae, undefined);
-
-                    try self.genSetReg(addr_reg, ptr_anyopaque_ty, reg_save_area, .{});
-                    if (!unused) try self.asmRegisterMemory(.{ ._, .lea }, addr_reg, .{
-                        .base = .{ .reg = addr_reg },
-                        .mod = .{ .rm = .{ .index = offset_reg.to64() } },
-                    });
-                    try self.asmRegisterMemory(.{ ._, .lea }, offset_reg, .{
-                        .base = .{ .reg = offset_reg.to64() },
-                        .mod = .{ .rm = .{ .disp = 8 } },
-                    });
-                    try self.genCopy(.c_uint, gp_offset, .{ .register = offset_reg }, .{});
-                    const done_reloc = try self.asmJmpReloc(undefined);
-
-                    self.performReloc(mem_reloc);
-                    try self.genSetReg(addr_reg, ptr_anyopaque_ty, overflow_arg_area, .{});
-                    try self.asmRegisterMemory(.{ ._, .lea }, offset_reg.to64(), .{
-                        .base = .{ .reg = addr_reg },
-                        .mod = .{ .rm = .{ .disp = @intCast(@max(promote_ty.abiSize(zcu), 8)) } },
-                    });
-                    try self.genCopy(
-                        ptr_anyopaque_ty,
-                        overflow_arg_area,
-                        .{ .register = offset_reg.to64() },
-                        .{},
-                    );
-
-                    self.performReloc(done_reloc);
-                    if (!unused) try self.genCopy(promote_ty, promote_mcv, .{
-                        .indirect = .{ .reg = addr_reg },
-                    }, .{});
-                },
-                .sse => {
-                    assert(classes.len == 1);
-
-                    try self.genSetReg(offset_reg, .c_uint, fp_offset, .{});
-                    try self.asmRegisterImmediate(.{ ._, .cmp }, offset_reg, .u(
-                        abi.SysV.c_abi_int_param_regs.len * 8 + abi.SysV.c_abi_sse_param_regs.len * 16,
-                    ));
-                    const mem_reloc = try self.asmJccReloc(.ae, undefined);
-
-                    try self.genSetReg(addr_reg, ptr_anyopaque_ty, reg_save_area, .{});
-                    if (!unused) try self.asmRegisterMemory(.{ ._, .lea }, addr_reg, .{
-                        .base = .{ .reg = addr_reg },
-                        .mod = .{ .rm = .{ .index = offset_reg.to64() } },
-                    });
-                    try self.asmRegisterMemory(.{ ._, .lea }, offset_reg, .{
-                        .base = .{ .reg = offset_reg.to64() },
-                        .mod = .{ .rm = .{ .disp = 16 } },
-                    });
-                    try self.genCopy(.c_uint, fp_offset, .{ .register = offset_reg }, .{});
-                    const done_reloc = try self.asmJmpReloc(undefined);
-
-                    self.performReloc(mem_reloc);
-                    try self.genSetReg(addr_reg, ptr_anyopaque_ty, overflow_arg_area, .{});
-                    try self.asmRegisterMemory(.{ ._, .lea }, offset_reg.to64(), .{
-                        .base = .{ .reg = addr_reg },
-                        .mod = .{ .rm = .{ .disp = @intCast(@max(promote_ty.abiSize(zcu), 8)) } },
-                    });
-                    try self.genCopy(
-                        ptr_anyopaque_ty,
-                        overflow_arg_area,
-                        .{ .register = offset_reg.to64() },
-                        .{},
-                    );
-
-                    self.performReloc(done_reloc);
-                    if (!unused) try self.genCopy(promote_ty, promote_mcv, .{
-                        .indirect = .{ .reg = addr_reg },
-                    }, .{});
-                },
-                .memory => {
-                    assert(classes.len == 1);
-                    unreachable;
-                },
+            const classes = abi.classifySystemV(promote_ty, zcu, self.target, .arg);
+            var gp_len: u31 = 0;
+            var sse_len: u31 = 0;
+            const in_regs = for (classes, 0..) |class, index| switch (class) {
+                .integer => gp_len += 1,
+                .sse, .float, .float_combine => sse_len += 1,
+                // Only named vectors of more than 16 bytes are in registers.
+                .sseup => if (index > 1) break false,
+                .memory, .x87, .x87up => break false,
+                .none => break true,
                 else => return self.fail("TODO implement c_va_arg for {f} on SysV", .{promote_ty.fmt(zcu)}),
+            } else unreachable;
+            const stack_arg: StackArg = .initSystemV(self, promote_ty);
+
+            var copy_frame_index: ?FrameIndex = null;
+            const done_reloc = if (in_regs) done_reloc: {
+                const gp_end = abi.SysV.c_abi_int_param_regs.len * 8;
+                const fp_end = gp_end + abi.SysV.c_abi_sse_param_regs.len * 16;
+
+                var mem_relocs: [2]?Mir.Inst.Index = @splat(null);
+                if (gp_len > 0) {
+                    try self.genSetReg(offset_reg, .c_uint, gp_offset, .{});
+                    try self.asmRegisterImmediate(.{ ._, .cmp }, offset_reg, .u(gp_end - gp_len * 8));
+                    mem_relocs[0] = try self.asmJccReloc(.a, undefined);
+                }
+                if (sse_len > 0) {
+                    try self.genSetReg(offset_reg, .c_uint, fp_offset, .{});
+                    try self.asmRegisterImmediate(.{ ._, .cmp }, offset_reg, .u(fp_end - sse_len * 16));
+                    mem_relocs[1] = try self.asmJccReloc(.a, undefined);
+                }
+
+                if (sse_len == 0 or (sse_len == 1 and gp_len == 0)) {
+                    try self.genSetReg(addr_reg, ptr_anyopaque_ty, reg_save_area, .{});
+                    if (!unused) try self.asmRegisterMemory(.{ ._, .lea }, addr_reg, .{
+                        .base = .{ .reg = addr_reg },
+                        .mod = .{ .rm = .{ .index = offset_reg.to64() } },
+                    });
+                    try self.asmRegisterMemory(.{ ._, .lea }, offset_reg, .{
+                        .base = .{ .reg = offset_reg.to64() },
+                        .mod = .{ .rm = .{ .disp = gp_len * 8 + sse_len * 16 } },
+                    });
+                    try self.genCopy(
+                        .c_uint,
+                        if (sse_len == 0) gp_offset else fp_offset,
+                        .{ .register = offset_reg },
+                        .{},
+                    );
+                } else {
+                    // The two halves are not next to each other in the register save area.
+                    const frame_index = try self.allocFrameIndex(.init(.{ .size = 16, .alignment = .@"16" }));
+                    copy_frame_index = frame_index;
+                    for (classes[0..2], 0..) |class, index| {
+                        const reg_offset: MCValue, const reg_size: u31 = switch (class) {
+                            .integer => .{ gp_offset, 8 },
+                            else => .{ fp_offset, 16 },
+                        };
+                        try self.genSetReg(offset_reg, .c_uint, reg_offset, .{});
+                        try self.genSetReg(addr_reg, ptr_anyopaque_ty, reg_save_area, .{});
+                        try self.asmRegisterMemory(.{ ._, .mov }, addr_reg, .{
+                            .base = .{ .reg = addr_reg },
+                            .mod = .{ .rm = .{ .size = .qword, .index = offset_reg.to64() } },
+                        });
+                        try self.genSetMem(
+                            .{ .frame = frame_index },
+                            @intCast(index * 8),
+                            .u64,
+                            .{ .register = addr_reg },
+                            .{},
+                        );
+                        try self.asmRegisterMemory(.{ ._, .lea }, offset_reg, .{
+                            .base = .{ .reg = offset_reg.to64() },
+                            .mod = .{ .rm = .{ .disp = reg_size } },
+                        });
+                        try self.genCopy(.c_uint, reg_offset, .{ .register = offset_reg }, .{});
+                    }
+                    try self.genSetReg(addr_reg, ptr_anyopaque_ty, .{ .lea_frame = .{ .index = frame_index } }, .{});
+                }
+                const done_reloc = try self.asmJmpReloc(undefined);
+                for (mem_relocs) |maybe_reloc| if (maybe_reloc) |reloc| self.performReloc(reloc);
+                break :done_reloc done_reloc;
+            } else null;
+
+            try self.genSetReg(addr_reg, ptr_anyopaque_ty, overflow_arg_area, .{});
+            if (stack_arg.alignment.compare(.gt, .@"8")) {
+                const alignment: i32 = @intCast(stack_arg.alignment.toByteUnits().?);
+                try self.asmRegisterImmediate(.{ ._, .add }, addr_reg, .s(alignment - 1));
+                try self.asmRegisterImmediate(.{ ._, .@"and" }, addr_reg, .s(-alignment));
             }
+            try self.asmRegisterMemory(.{ ._, .lea }, offset_reg.to64(), .{
+                .base = .{ .reg = addr_reg },
+                .mod = .{ .rm = .{ .disp = @intCast(stack_arg.size) } },
+            });
+            try self.genCopy(ptr_anyopaque_ty, overflow_arg_area, .{ .register = offset_reg.to64() }, .{});
+
+            if (done_reloc) |reloc| self.performReloc(reloc);
+            if (!unused) try self.genCopy(stack_arg.copy_ty, promote_mcv, .{
+                .indirect = .{ .reg = addr_reg },
+            }, .{});
+            if (copy_frame_index) |frame_index| try self.freeValue(.{ .load_frame = .{ .index = frame_index } }, .{});
 
             if (unused) break :result .unreach;
             if (ty.toIntern() == promote_ty.toIntern()) break :result promote_mcv;
@@ -184049,7 +184084,24 @@ fn airVaArg(self: *CodeGen, inst: Air.Inst.Index) !void {
                     });
                     try self.genCopy(.usize, next_arg_ptr, .{ .register = next_arg_ptr_reg }, .{});
                 },
-                .memory => unreachable,
+                .memory, .win_i128 => {
+                    const next_arg_ptr_reg = try self.copyToTmpRegister(.usize, next_arg_ptr);
+                    if (!unused) {
+                        const next_arg_ptr_lock = self.register_manager.lockRegAssumeUnused(next_arg_ptr_reg);
+                        defer self.register_manager.unlockReg(next_arg_ptr_lock);
+                        const arg_ptr_reg = try self.copyToTmpRegister(.usize, .{
+                            .indirect = .{ .reg = next_arg_ptr_reg },
+                        });
+                        const arg_ptr_lock = self.register_manager.lockRegAssumeUnused(arg_ptr_reg);
+                        defer self.register_manager.unlockReg(arg_ptr_lock);
+                        try self.genCopy(promote_ty, promote_mcv, .{ .indirect = .{ .reg = arg_ptr_reg } }, .{});
+                    }
+                    try self.asmRegisterMemory(.{ ._, .lea }, next_arg_ptr_reg, .{
+                        .base = .{ .reg = next_arg_ptr_reg.to64() },
+                        .mod = .{ .rm = .{ .disp = 8 } },
+                    });
+                    try self.genCopy(.usize, next_arg_ptr, .{ .register = next_arg_ptr_reg }, .{});
+                },
                 else => return self.fail("TODO implement c_va_arg for {f} on Win64", .{promote_ty.fmt(zcu)}),
             }
 
@@ -184065,7 +184117,7 @@ fn airVaArg(self: *CodeGen, inst: Air.Inst.Index) !void {
             try self.convertFloatVarArg(inst, ty, promote_ty, promote_mcv);
             break :result promote_mcv;
         },
-        else => |cc| return self.fail("{s} does not support var args", .{@tagName(cc)}),
+        else => return self.fail("{s} does not support var args", .{@tagName(cc)}),
     };
     return self.finishAir(inst, result, .{ ty_op.operand, .none, .none });
 }
@@ -184182,6 +184234,30 @@ const CallMCValues = struct {
 };
 
 const win64_shadow_space = 8 * 4;
+
+/// An argument in memory.
+const StackArg = struct {
+    size: u64,
+    alignment: InternPool.Alignment,
+    /// Copies only bytes that belong to the argument.
+    copy_ty: Type,
+
+    fn initSystemV(cg: *CodeGen, ty: Type) StackArg {
+        const zcu = cg.pt.zcu;
+        if (!ty.isVector(zcu)) return .{
+            .size = std.mem.alignForward(u64, ty.abiSize(zcu), 8),
+            .alignment = ty.abiAlignment(zcu).max(.@"8"),
+            .copy_ty = ty,
+        };
+        // In C, the size of a vector is a power of two, and the alignment is the same.
+        const size = @max(std.math.ceilPowerOfTwoAssert(u64, cg.unalignedSize(ty)), 8);
+        return .{
+            .size = size,
+            .alignment = .fromByteUnits(size),
+            .copy_ty = if (size == 8) .u64 else ty,
+        };
+    }
+};
 
 /// Caller must call `CallMCValues.deinit`.
 fn resolveCallingConventionValues(
@@ -184413,6 +184489,9 @@ fn resolveCallingConventionValues(
                     else => unreachable,
                     .x86_64_sysv => {
                         classes_buf = abi.classifySystemV(ty, zcu, cg.target, .arg);
+                        // Only named vectors of more than 16 bytes are in registers.
+                        if (param_index >= fn_info.param_types.len and classes_buf[2] == .sseup)
+                            classes_buf = abi.Class.stack;
                         break :classes &classes_buf;
                     },
                     .x86_64_win => {
@@ -184591,14 +184670,22 @@ fn resolveCallingConventionValues(
                 param_gpr_index = save_param_gpr_index;
                 param_sse_index = save_param_sse_index;
 
-                const param_align = ty.abiAlignment(zcu).max(.@"8");
-                result.stack_byte_count = @intCast(param_align.forward(result.stack_byte_count));
-                result.stack_align = result.stack_align.max(param_align);
+                const stack_arg: StackArg = switch (cc) {
+                    else => unreachable,
+                    .x86_64_sysv => .initSystemV(cg, ty),
+                    .x86_64_win => .{
+                        .size = ty.abiSize(zcu),
+                        .alignment = ty.abiAlignment(zcu).max(.@"8"),
+                        .copy_ty = ty,
+                    },
+                };
+                result.stack_byte_count = @intCast(stack_arg.alignment.forward(result.stack_byte_count));
+                result.stack_align = result.stack_align.max(stack_arg.alignment);
                 arg.* = .{ .load_frame = .{
                     .index = stack_frame_base,
                     .off = result.stack_byte_count,
                 } };
-                result.stack_byte_count += @intCast(ty.abiSize(zcu));
+                result.stack_byte_count += @intCast(stack_arg.size);
             }
             assert(param_gpr_index <= 6);
             result.gp_count = param_gpr_index;
@@ -184986,10 +185073,7 @@ fn promoteVarArg(self: *CodeGen, ty: Type) Type {
     if (!ty.isRuntimeFloat()) return self.promoteInt(ty);
     switch (ty.floatBits(self.target)) {
         32, 64 => return .f64,
-        else => |float_bits| {
-            assert(float_bits == self.target.cTypeBitSize(.longdouble));
-            return .c_longdouble;
-        },
+        else => return ty,
     }
 }
 
