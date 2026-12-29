@@ -16,6 +16,9 @@ pub const Class = union(enum) {
     direct: Type,
     double_i64,
     indirect,
+    /// A vector of less than 16 bytes, in the low lanes of a `v128`.
+    small_vector,
+    /// Several values of the same type. A result with more than one value is in memory.
     unrolled: struct {
         elem_type: Type,
         len: u32,
@@ -45,6 +48,7 @@ pub const MultiValueParamClass = union(enum) {
         items: [max_multivalue_param_wasm_vals]MultiValueField,
     },
     indirect,
+    small_vector,
     unrolled: struct {
         elem_type: Type,
         len: u32,
@@ -58,6 +62,7 @@ pub const MultiValueReturnClass = union(enum) {
         items: [max_multivalue_return_wasm_vals]MultiValueField,
     },
     indirect,
+    small_vector,
     unrolled: struct {
         elem_type: Type,
         len: u32,
@@ -117,7 +122,7 @@ fn collectMultiValueStructFields(
                     wasm_count.* += 1;
                 }
             },
-            .indirect => return false,
+            .small_vector, .indirect => return false,
         }
     }
     return true;
@@ -127,6 +132,7 @@ pub fn classifyParamMultiValue(ty: Type, zcu: *const Zcu, target: *const Target)
     switch (classifyType(ty, zcu, target)) {
         .direct => |scalar_ty| return .{ .direct = scalar_ty },
         .double_i64 => return .double_i64,
+        .small_vector => return .small_vector,
         .unrolled => |vec| return .{ .unrolled = .{ .elem_type = vec.elem_type, .len = vec.len } },
         .indirect => {},
     }
@@ -171,6 +177,7 @@ pub fn classifyReturnMultiValue(ty: Type, zcu: *const Zcu, target: *const Target
                 .items = items,
             } };
         },
+        .small_vector => return .small_vector,
         .unrolled => |vec| return .{ .unrolled = .{ .elem_type = vec.elem_type, .len = vec.len } },
         .indirect => {},
     }
@@ -202,22 +209,7 @@ pub fn classifyReturnMultiValue(ty: Type, zcu: *const Zcu, target: *const Target
 }
 
 pub fn classifyType(ty: Type, zcu: *const Zcu, target: *const Target) Class {
-    if (ty.zigTypeTag(zcu) == .vector) {
-        const elem_type = ty.childType(zcu);
-        const is_v128 = (target.cpu.has(.wasm, .simd128) or target.cpu.has(.wasm, .relaxed_simd)) and
-            ty.bitSize(zcu) == 128 and ty.abiSize(zcu) == 16 and
-            switch (elem_type.bitSize(zcu)) {
-                8, 16, 32, 64 => true,
-                else => false,
-            };
-        if (!is_v128) {
-            return .{ .unrolled = .{
-                .elem_type = elem_type,
-                .len = ty.vectorLen(zcu),
-            } };
-        }
-        return .{ .direct = ty };
-    }
+    if (ty.zigTypeTag(zcu) == .vector) return classifyVector(ty, zcu, target);
 
     return switch (classifyTypeForLlvm(ty, zcu)) {
         .direct => |scalar_ty| if (scalar_ty.zigTypeTag(zcu) == .vector)
@@ -228,6 +220,28 @@ pub fn classifyType(ty: Type, zcu: *const Zcu, target: *const Target) Class {
             .{ .direct = scalar_ty },
         .indirect => .indirect,
     };
+}
+
+/// Clang passes vectors to LLVM as they are, so this follows how LLVM splits or widens them.
+fn classifyVector(ty: Type, zcu: *const Zcu, target: *const Target) Class {
+    const elem_type = ty.childType(zcu);
+    const elem_bits = elem_type.bitSize(zcu);
+    const len = ty.vectorLen(zcu);
+    switch (elem_bits) {
+        8, 16, 32, 64 => if (target.cpu.has(.wasm, .simd128)) {
+            const widened_bits = std.math.ceilPowerOfTwoAssert(u64, len) * elem_bits;
+            if (std.math.isPowerOfTwo(len) and widened_bits > 128) return .{ .unrolled = .{
+                .elem_type = .vector_16_u8,
+                .len = @intCast(@divExact(widened_bits, 128)),
+            } };
+            if (ty.bitSize(zcu) == 128) return .{ .direct = ty };
+            // LLVM widens other lengths only once, to the next power of two.
+            if (std.math.isPowerOfTwo(len) or widened_bits == 128) return .small_vector;
+        },
+        128 => return .{ .unrolled = .{ .elem_type = .u64, .len = len * 2 } },
+        else => {},
+    }
+    return .{ .unrolled = .{ .elem_type = elem_type, .len = len } };
 }
 
 /// Classifies a struct or union with a single field. An array with one element counts as that element.

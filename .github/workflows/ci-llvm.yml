@@ -24,6 +24,7 @@ on:
       - src/**
       - test/behavior.zig
       - test/behavior/**
+      - test/c_abi/**
       - test/incremental/**
       - test/standalone/musl_start/**
       - test/standalone/wasi_libc/**
@@ -47,6 +48,7 @@ on:
       - test/standalone/wasm_table_base/**
       - test/standalone/windows_link_inputs/**
       - test/standalone/windows_resources/**
+      - test/tests.zig
   pull_request:
     paths: *paths
 
@@ -226,6 +228,18 @@ jobs:
           ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/stage3/bin/zig" build test-incremental \
             -Dversion-string="$VERSION" \
             -Dtest-target-filter=wasm32-wasi-none-incremental-llvm \
+            -fwasmtime
+
+      # With and without `simd128`, which changes how vectors are passed. Debug takes much longer.
+      - name: Run the C ABI tests for WebAssembly with both backends
+        if: *after-setup
+        run: |
+          ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/stage3/bin/zig" build test-c-abi \
+            -Dversion-string="$VERSION" \
+            -Dtest-target-filter=wasm32-wasi \
+            -Dskip-debug \
+            -Dskip-release-small \
+            -Dskip-release-safe \
             -fwasmtime
 
       - name: Run programs with musl

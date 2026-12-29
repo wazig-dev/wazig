@@ -1455,7 +1455,7 @@ fn resolveCallingConventionValues(
                 }
 
                 switch (abi.classifyType(param_ty, zcu, target)) {
-                    .direct, .indirect => {
+                    .direct, .indirect, .small_vector => {
                         try args.append(.{ .local = result.local_index });
                         result.local_index += 1;
                     },
@@ -1481,7 +1481,7 @@ fn resolveCallingConventionValues(
                 }
 
                 switch (abi.classifyParamMultiValue(param_ty, zcu, target)) {
-                    .direct, .indirect => {
+                    .direct, .indirect, .small_vector => {
                         try args.append(.{ .local = result.local_index });
                         result.local_index += 1;
                     },
@@ -1780,12 +1780,12 @@ pub fn firstParamSRet(
         .@"inline" => unreachable,
         .auto => return classifyAutoReturn(return_type, zcu, target) == .sret,
         .wasm_mvp => switch (abi.classifyType(return_type, zcu, target)) {
-            .direct => return false,
+            .direct, .small_vector => return false,
             .double_i64, .indirect => return true,
             .unrolled => |vector| return vector.len > 1,
         },
         .wasm_multivalue => switch (abi.classifyReturnMultiValue(return_type, zcu, target)) {
-            .direct, .fields => return false,
+            .direct, .fields, .small_vector => return false,
             .indirect => return true,
             .unrolled => |vector| return vector.len > 1,
         },
@@ -1840,12 +1840,8 @@ fn lowerArg(cg: *CodeGen, cc: std.lang.CallingConvention, ty: Type, value: WValu
                 try cg.store(stack_copy, value, ty, .{});
                 return cg.emitWValue(stack_copy);
             },
-            .unrolled => |vector| {
-                const elem_size = vector.elem_type.abiSize(zcu);
-                for (0..vector.len) |index| {
-                    _ = try cg.load(value, vector.elem_type, .{ .offset = index * elem_size });
-                }
-            },
+            .small_vector => try cg.loadSmallVector(value, ty),
+            .unrolled => |vector| try cg.loadUnrolledVector(value, ty, vector.elem_type, vector.len),
         }
         return;
     }
@@ -1876,13 +1872,48 @@ fn lowerArg(cg: *CodeGen, cc: std.lang.CallingConvention, ty: Type, value: WValu
             try cg.store(stack_copy, value, ty, .{});
             return cg.emitWValue(stack_copy);
         },
-        .unrolled => |vector| {
-            const elem_size = vector.elem_type.abiSize(zcu);
-            for (0..vector.len) |index| {
-                _ = try cg.load(value, vector.elem_type, .{ .offset = index * elem_size });
-            }
-        },
+        .small_vector => try cg.loadSmallVector(value, ty),
+        .unrolled => |vector| try cg.loadUnrolledVector(value, ty, vector.elem_type, vector.len),
     }
+}
+
+/// Leaves the parts of a vector on the stack.
+fn loadUnrolledVector(cg: *CodeGen, value: WValue, ty: Type, part_ty: Type, len: u32) InnerError!void {
+    const zcu = cg.pt.zcu;
+    const is_by_ref = isByRef(ty, zcu, cg.target);
+    for (0..len) |index| {
+        _ = if (is_by_ref)
+            try cg.load(value, part_ty, .{ .offset = index * part_ty.abiSize(zcu) })
+        else
+            try cg.extractSimdLane(value, ty, @intCast(index));
+    }
+}
+
+/// Leaves a `v128` with a vector of less than 16 bytes in its low lanes on the stack. The other lanes are undefined.
+fn loadSmallVector(cg: *CodeGen, value: WValue, ty: Type) InnerError!void {
+    const zcu = cg.pt.zcu;
+    const opcode: std.wasm.SimdOpcode = switch (ty.abiSize(zcu)) {
+        1 => .v128_load8_splat,
+        2 => .v128_load16_splat,
+        4 => .v128_load32_splat,
+        8 => .v128_load64_splat,
+        else => |size| {
+            const copy = try cg.allocStackBytes(16, .@"16");
+            try cg.memcpy(copy, value, cg.usizeImm(size));
+            _ = try cg.load(copy, .vector_16_u8, .{});
+            return;
+        },
+    };
+    try cg.emitMemBase(value);
+    try cg.addSimdMemArg(opcode, .{ .offset = value.memOffset(), .alignment = ty.abiAlignment(zcu) });
+}
+
+/// Returns a pointer to the vector in the low lanes of the `v128` in `local`.
+fn storeSmallVector(cg: *CodeGen, local: WValue) InnerError!WValue {
+    // This stores all lanes, so it needs more memory than the vector.
+    const result = try cg.allocStackBytes(16, .@"16");
+    try cg.store(result, local, .vector_16_u8, .{});
+    return result;
 }
 
 /// Reads the stack pointer from `Context.initial_stack_value` and writes it
@@ -3144,6 +3175,7 @@ fn airRet(cg: *CodeGen, inst: Air.Inst.Index, safety: bool) InnerError!void {
                 }
             },
             .double_i64, .indirect => unreachable,
+            .small_vector => try cg.loadSmallVector(operand, ret_ty),
             .unrolled => |vector| {
                 assert(vector.len == 1);
                 _ = try cg.load(operand, vector.elem_type, .{});
@@ -3164,6 +3196,7 @@ fn airRet(cg: *CodeGen, inst: Air.Inst.Index, safety: bool) InnerError!void {
                 }
             },
             .indirect => unreachable,
+            .small_vector => try cg.loadSmallVector(operand, ret_ty),
             .unrolled => |vector| {
                 assert(vector.len == 1);
                 _ = try cg.load(operand, vector.elem_type, .{});
@@ -3230,6 +3263,7 @@ fn airRetLoad(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
             switch (abi.classifyType(ret_ty, zcu, cg.target)) {
                 .direct => |scalar_type| _ = try cg.load(operand, scalar_type, .{}),
                 .double_i64, .indirect => unreachable,
+                .small_vector => try cg.loadSmallVector(operand, ret_ty),
                 .unrolled => |vector| {
                     assert(vector.len == 1);
                     _ = try cg.load(operand, vector.elem_type, .{});
@@ -3244,6 +3278,7 @@ fn airRetLoad(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
                     }
                 },
                 .indirect => unreachable,
+                .small_vector => try cg.loadSmallVector(operand, ret_ty),
                 .unrolled => |vector| {
                     assert(vector.len == 1);
                     _ = try cg.load(operand, vector.elem_type, .{});
@@ -3388,17 +3423,13 @@ fn airCall(cg: *CodeGen, inst: Air.Inst.Index, modifier: std.lang.CallModifier) 
         var varargs_align: Alignment = .fromByteUnits(1);
 
         for (args[fixed_arg_count..]) |arg| {
-            const arg_ty = variadicSlotType(cg.typeOf(arg), zcu);
+            const arg_ty = cg.typeOf(arg);
             if (!arg_ty.hasRuntimeBits(zcu)) continue;
 
-            const arg_size = std.math.cast(u32, arg_ty.abiSize(zcu)) orelse {
-                return cg.fail("argument type {f} too large for wasm varargs buffer", .{arg_ty.fmt(zcu)});
-            };
-            const arg_align = arg_ty.abiAlignment(zcu);
-
-            varargs_align = varargs_align.max(arg_align);
-            varargs_size = @intCast(arg_align.forward(varargs_size));
-            varargs_size += std.mem.alignForward(u32, arg_size, min_variadic_slot_size);
+            const slot = try cg.variadicSlot(arg_ty);
+            varargs_align = varargs_align.max(slot.alignment);
+            varargs_size = @intCast(slot.alignment.forward(varargs_size));
+            varargs_size += slot.size;
         }
 
         if (varargs_size == 0) varargs_size = 1;
@@ -3411,20 +3442,20 @@ fn airCall(cg: *CodeGen, inst: Air.Inst.Index, modifier: std.lang.CallModifier) 
             if (!arg_ty.hasRuntimeBits(zcu)) continue;
 
             const arg_val = try cg.resolveInst(arg);
-            const arg_size = std.math.cast(u32, arg_ty.abiSize(zcu)) orelse {
-                return cg.fail("argument type {f} too large for wasm varargs buffer", .{arg_ty.fmt(zcu)});
-            };
-            const slot_ty = variadicSlotType(arg_ty, zcu);
-            const slot_val = if (slot_ty.toIntern() == arg_ty.toIntern()) arg_val else copy: {
+            const slot = try cg.variadicSlot(arg_ty);
+            const slot_val = if (slot.ty.toIntern() == arg_ty.toIntern()) arg_val else copy: {
                 // The callee owns the memory.
+                const arg_size = std.math.cast(u32, arg_ty.abiSize(zcu)) orelse {
+                    return cg.fail("argument type {f} too large for wasm varargs buffer", .{arg_ty.fmt(zcu)});
+                };
                 const copy = try cg.allocStackBytes(arg_size, arg_ty.abiAlignment(zcu));
                 try cg.store(copy, arg_val, arg_ty, .{});
                 break :copy copy;
             };
 
-            offset = @intCast(slot_ty.abiAlignment(zcu).forward(offset));
-            try cg.store(buffer, slot_val, slot_ty, .{ .offset = offset });
-            offset += std.mem.alignForward(u32, @intCast(slot_ty.abiSize(zcu)), min_variadic_slot_size);
+            offset = @intCast(slot.alignment.forward(offset));
+            try cg.store(buffer, slot_val, slot.ty, .{ .offset = offset });
+            offset += slot.size;
         }
 
         break :buf buffer;
@@ -3549,7 +3580,8 @@ fn airCall(cg: *CodeGen, inst: Air.Inst.Index, modifier: std.lang.CallModifier) 
         } else if (!ret_ty.hasRuntimeBits(zcu) and !ret_ty.isError(zcu)) {
             break :result_value .none;
         } else if (first_param_sret) {
-            break :result_value sret;
+            if (isByRef(ret_ty, zcu, cg.target)) break :result_value sret;
+            break :result_value try cg.load(sret, ret_ty, .{});
         } else if (zcu.typeToFunc(fn_ty).?.cc == .wasm_mvp) {
             switch (abi.classifyType(ret_ty, zcu, cg.target)) {
                 .direct => |scalar_type| {
@@ -3567,6 +3599,12 @@ fn airCall(cg: *CodeGen, inst: Air.Inst.Index, modifier: std.lang.CallModifier) 
                     }
                 },
                 .double_i64, .indirect => unreachable,
+                .small_vector => {
+                    var result_local = try cg.allocLocal(.vector_16_u8);
+                    defer result_local.free(cg);
+                    try cg.addLocal(.local_set, result_local.local);
+                    break :result_value try cg.storeSmallVector(result_local);
+                },
                 .unrolled => |vector| {
                     assert(vector.len == 1);
                     var result_local = try cg.allocLocal(vector.elem_type);
@@ -3617,6 +3655,12 @@ fn airCall(cg: *CodeGen, inst: Air.Inst.Index, modifier: std.lang.CallModifier) 
                     break :result_value result;
                 },
                 .indirect => unreachable,
+                .small_vector => {
+                    var result_local = try cg.allocLocal(.vector_16_u8);
+                    defer result_local.free(cg);
+                    try cg.addLocal(.local_set, result_local.local);
+                    break :result_value try cg.storeSmallVector(result_local);
+                },
                 .unrolled => |vector| {
                     assert(vector.len == 1);
                     var result_local = try cg.allocLocal(vector.elem_type);
@@ -3720,7 +3764,7 @@ fn callerIndirectSlotForArg(cg: *const CodeGen, target_indirect_idx: usize, arg_
         if (!param_ty.hasRuntimeBits(zcu)) continue;
         if (caller_fn_info.cc == .wasm_mvp) {
             switch (abi.classifyType(param_ty, zcu, cg.target)) {
-                .direct => slot += 1,
+                .direct, .small_vector => slot += 1,
                 .double_i64 => slot += 2,
                 .unrolled => |vector| slot += vector.len,
                 .indirect => {
@@ -3739,7 +3783,7 @@ fn callerIndirectSlotForArg(cg: *const CodeGen, target_indirect_idx: usize, arg_
             }
         } else {
             switch (abi.classifyParamMultiValue(param_ty, zcu, cg.target)) {
-                .direct => slot += 1,
+                .direct, .small_vector => slot += 1,
                 .double_i64 => slot += 2,
                 .fields => |fields| slot += fields.len,
                 .unrolled => |vector| slot += vector.len,
@@ -3919,15 +3963,30 @@ fn airVaCopy(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
     return cg.finishAir(inst, result, &.{ty_op.operand});
 }
 
-const min_variadic_slot_size = 4;
+/// The part of the buffer for one variadic argument.
+const VariadicSlot = struct {
+    /// C has a pointer in the buffer for most structs and unions.
+    ty: Type,
+    size: u32,
+    alignment: Alignment,
+};
 
-/// The type of a variadic argument in the buffer. C has a pointer there for most structs and unions.
-fn variadicSlotType(ty: Type, zcu: *const Zcu) Type {
-    if (!ty.hasRuntimeBits(zcu)) return ty;
-    return switch (abi.classifyTypeForLlvm(ty, zcu)) {
-        .direct => ty,
+fn variadicSlot(cg: *CodeGen, arg_ty: Type) InnerError!VariadicSlot {
+    const zcu = cg.pt.zcu;
+    const ty: Type = switch (abi.classifyTypeForLlvm(arg_ty, zcu)) {
+        .direct => arg_ty,
         .indirect => .usize,
     };
+    var size = std.math.cast(u32, ty.abiSize(zcu)) orelse
+        return cg.fail("argument type {f} too large for wasm varargs buffer", .{ty.fmt(zcu)});
+    var alignment = ty.abiAlignment(zcu);
+    if (ty.zigTypeTag(zcu) == .vector) {
+        // In C, the size of a vector is a power of two, and the alignment is the same.
+        size = std.math.ceilPowerOfTwo(u32, size) catch
+            return cg.fail("argument type {f} too large for wasm varargs buffer", .{ty.fmt(zcu)});
+        alignment = .fromByteUnits(size);
+    }
+    return .{ .ty = ty, .size = std.mem.alignForward(u32, size, 4), .alignment = alignment };
 }
 
 fn airVaArg(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
@@ -3942,10 +4001,8 @@ fn airVaArg(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
     }
 
     const is_f32_va_arg = ty.toIntern() == .f32_type;
-    const load_ty: Type = if (is_f32_va_arg) Type.f64 else variadicSlotType(ty, zcu);
-
-    const abi_size = std.mem.alignForward(u32, @intCast(load_ty.abiSize(zcu)), min_variadic_slot_size);
-    const abi_align: u32 = @intCast(load_ty.abiAlignment(zcu).toByteUnits().?);
+    const slot = try cg.variadicSlot(if (is_f32_va_arg) .f64 else ty);
+    const abi_align: u32 = @intCast(slot.alignment.toByteUnits().?);
 
     var arg_ptr = try cg.allocLocal(.usize);
     defer arg_ptr.free(cg);
@@ -3974,11 +4031,11 @@ fn airVaArg(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
     try cg.emitWValue(arg_ptr);
     switch (cg.ptr_size) {
         .wasm32 => {
-            try cg.addImm32(abi_size);
+            try cg.addImm32(slot.size);
             try cg.addTag(.i32_add);
         },
         .wasm64 => {
-            try cg.addImm64(abi_size);
+            try cg.addImm64(slot.size);
             try cg.addTag(.i64_add);
         },
     }
@@ -3992,7 +4049,7 @@ fn airVaArg(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
         const result_local = try cg.allocLocal(Type.f32);
         try cg.addLocal(.local_set, result_local.local);
         break :result result_local;
-    } else if (load_ty.toIntern() != ty.toIntern()) result: {
+    } else if (slot.ty.toIntern() != ty.toIntern()) result: {
         _ = try cg.load(arg_ptr, .usize, .{});
         try cg.addLocal(.local_set, arg_ptr.local);
         break :result try cg.load(arg_ptr, ty, .{});
@@ -4390,6 +4447,10 @@ fn airArg(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
                 try cg.store(result, cg.args[arg_index + 1], .u64, .{ .offset = 8 });
                 return cg.finishAir(inst, result, &.{});
             },
+            .small_vector => {
+                cg.arg_index += 1;
+                return cg.finishAir(inst, try cg.storeSmallVector(arg), &.{});
+            },
             .unrolled => |vector| {
                 const result = try cg.allocStack(arg_ty);
                 const elem_size = vector.elem_type.abiSize(zcu);
@@ -4397,7 +4458,8 @@ fn airArg(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
                     try cg.store(result, cg.args[cg.arg_index], vector.elem_type, .{ .offset = index * elem_size });
                     cg.arg_index += 1;
                 }
-                return cg.finishAir(inst, result, &.{});
+                if (isByRef(arg_ty, zcu, cg.target)) return cg.finishAir(inst, result, &.{});
+                return cg.finishAir(inst, try cg.load(result, arg_ty, .{}), &.{});
             },
         }
     } else if (cc == .wasm_multivalue) {
@@ -4426,6 +4488,10 @@ fn airArg(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
                 }
                 return cg.finishAir(inst, result, &.{});
             },
+            .small_vector => {
+                cg.arg_index += 1;
+                return cg.finishAir(inst, try cg.storeSmallVector(arg), &.{});
+            },
             .unrolled => |vector| {
                 const result = try cg.allocStack(arg_ty);
                 const elem_size = vector.elem_type.abiSize(zcu);
@@ -4433,7 +4499,8 @@ fn airArg(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
                     try cg.store(result, cg.args[cg.arg_index], vector.elem_type, .{ .offset = index * elem_size });
                     cg.arg_index += 1;
                 }
-                return cg.finishAir(inst, result, &.{});
+                if (isByRef(arg_ty, zcu, cg.target)) return cg.finishAir(inst, result, &.{});
+                return cg.finishAir(inst, try cg.load(result, arg_ty, .{}), &.{});
             },
         }
     } else if (cc == .auto and isByRef(arg_ty, zcu, cg.target)) {
@@ -14874,6 +14941,7 @@ const SroaAnalysis = struct {
                             const scalar_ty = switch (abi.classifyType(ret_ty, zcu, self.cg.target)) {
                                 .direct => |scalar_type| scalar_type,
                                 .double_i64, .indirect => unreachable,
+                                .small_vector => ret_ty,
                                 .unrolled => |vector| vector.elem_type,
                             };
                             if (!isByRef(scalar_ty, zcu, self.cg.target) and
@@ -14893,6 +14961,7 @@ const SroaAnalysis = struct {
                                     break :blk true;
                                 },
                                 .indirect => unreachable,
+                                .small_vector => false,
                                 .unrolled => |vector| !isByRef(vector.elem_type, zcu, self.cg.target) and
                                     self.checkScalarAccess(ref.root_id, ref.offset, vector.elem_type),
                             };
@@ -14949,6 +15018,7 @@ const SroaAnalysis = struct {
                             const scalar_ty = switch (abi.classifyType(ret_ty, zcu, self.cg.target)) {
                                 .direct => |scalar_type| scalar_type,
                                 .double_i64, .indirect => unreachable,
+                                .small_vector => ret_ty,
                                 .unrolled => |vector| vector.elem_type,
                             };
                             if (!isByRef(scalar_ty, zcu, self.cg.target) and
@@ -14968,6 +15038,7 @@ const SroaAnalysis = struct {
                                     break :blk true;
                                 },
                                 .indirect => unreachable,
+                                .small_vector => false,
                                 .unrolled => |vector| !isByRef(vector.elem_type, zcu, self.cg.target) and
                                     self.checkScalarAccess(ref.root_id, ref.offset, vector.elem_type),
                             };

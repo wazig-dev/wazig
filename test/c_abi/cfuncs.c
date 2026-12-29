@@ -16984,3 +16984,38 @@ SECOND_VECTOR_1(double, double)
 #ifdef __SIZEOF_INT128__
 SECOND_VECTOR_1(i128, __int128)
 #endif
+
+/* The integers show if the size of a vector is wrong. There are more vectors than registers for them. */
+#define VARIADIC_VECTORS(len, name, type) \
+    void c_read_variadic_vectors_##len##_##name(type *out, ...) { \
+        va_list ap; \
+        va_start(ap, out); \
+        for (int i = 0; i < 10; i++) { \
+            assert_or_panic(va_arg(ap, int) == i); \
+            Vector_##len##_##name v = va_arg(ap, Vector_##len##_##name); \
+            memcpy(out + i * len, &v, len * sizeof(type)); \
+        } \
+        assert_or_panic(va_arg(ap, int) == 10); \
+        va_end(ap); \
+    } \
+    void c_pass_variadic_vectors_##len##_##name(void (*read)(type *out, ...), type *out, const type *in) { \
+        Vector_##len##_##name v[10]; \
+        for (int i = 0; i < 10; i++) memcpy(&v[i], in + i * len, len * sizeof(type)); \
+        read(out, 0, v[0], 1, v[1], 2, v[2], 3, v[3], 4, v[4], 5, v[5], 6, v[6], 7, v[7], 8, v[8], 9, v[9], 10); \
+    }
+VARIADIC_VECTORS(1, u8, uint8_t)
+VARIADIC_VECTORS(3, u8, uint8_t)
+VARIADIC_VECTORS(4, u8, uint8_t)
+VARIADIC_VECTORS(8, u8, uint8_t)
+VARIADIC_VECTORS(16, u8, uint8_t)
+VARIADIC_VECTORS(32, u8, uint8_t)
+VARIADIC_VECTORS(6, u16, uint16_t)
+VARIADIC_VECTORS(2, u32, uint32_t)
+VARIADIC_VECTORS(3, u32, uint32_t)
+VARIADIC_VECTORS(4, u32, uint32_t)
+VARIADIC_VECTORS(1, u64, uint64_t)
+VARIADIC_VECTORS(2, f32, float)
+VARIADIC_VECTORS(4, f32, float)
+VARIADIC_VECTORS(2, f64, double)
+VARIADIC_VECTORS(4, f64, double)
+VARIADIC_VECTORS(8, f64, double)

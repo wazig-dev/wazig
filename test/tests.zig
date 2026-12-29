@@ -2082,6 +2082,25 @@ const c_abi_targets = blk: {
             .use_llvm = false,
             .use_lld = false,
         },
+        .{
+            .target = .{
+                .cpu_arch = .wasm32,
+                .cpu_features_add = std.Target.wasm.featureSet(&.{.simd128}),
+                .os_tag = .wasi,
+                .abi = .musl,
+            },
+            .use_llvm = true,
+        },
+        .{
+            .target = .{
+                .cpu_arch = .wasm32,
+                .cpu_features_add = std.Target.wasm.featureSet(&.{.simd128}),
+                .os_tag = .wasi,
+                .abi = .musl,
+            },
+            .use_llvm = false,
+            .use_lld = false,
+        },
 
         // Windows Targets
 
@@ -3262,6 +3281,7 @@ pub fn addCAbiTests(b: *std.Build, options: CAbiTestOptions) *Step {
 
         const resolved_target = b.resolveTargetQuery(c_abi_target.target);
         const triple_txt = resolved_target.query.zigTriple(b.allocator) catch @panic("OOM");
+        const cpu_txt = resolved_target.query.serializeCpuAlloc(b.allocator) catch @panic("OOM");
         const target = &resolved_target.result;
 
         if (options.skip_non_native and !isNative(&resolved_target, &b.graph.host.result))
@@ -3294,7 +3314,7 @@ pub fn addCAbiTests(b: *std.Build, options: CAbiTestOptions) *Step {
             const test_step = b.addTest(.{
                 .name = b.fmt("test-c-abi-{s}-{s}-{s}{s}{s}{s}", .{
                     triple_txt,
-                    target.cpu.model.name,
+                    cpu_txt,
                     @tagName(optimize_mode),
                     if (c_abi_target.use_llvm == true)
                         "-llvm"

@@ -17559,7 +17559,7 @@ test "structs after the registers are used up" {
 }
 
 test "vectors with one element" {
-    if (builtin.zig_backend != .stage2_llvm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend != .stage2_llvm and builtin.zig_backend != .stage2_wasm) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn check(comptime T: type, comptime name: []const u8) !void {
@@ -17577,6 +17577,105 @@ test "vectors with one element" {
     try S.check(f32, "float");
     try S.check(f64, "double");
     if (have_i128) try S.check(i128, "i128");
+}
+
+const VariadicVectors = struct {
+    /// Reads 10 vectors, each after an integer that shows if the size of a vector is wrong.
+    fn read(comptime len: comptime_int, comptime T: type) fn ([*]T, ...) callconv(.c) void {
+        return struct {
+            fn read(out: [*]T, ...) callconv(.c) void {
+                var ap = @cVaStart();
+                defer @cVaEnd(&ap);
+                for (0..10) |i| {
+                    expectEqual(@as(c_int, @intCast(i)), @cVaArg(&ap, c_int)) catch @panic("test failure");
+                    out[i * len ..][0..len].* = @cVaArg(&ap, @Vector(len, T));
+                }
+                expectEqual(10, @cVaArg(&ap, c_int)) catch @panic("test failure");
+            }
+        }.read;
+    }
+
+    fn check(comptime len: comptime_int, comptime T: type) !void {
+        const V = @Vector(len, T);
+        const Read = @TypeOf(read(len, T));
+        const name = std.fmt.comptimePrint("{d}_{s}", .{ len, @typeName(T) });
+        const c_read = @extern(*const Read, .{ .name = "c_read_variadic_vectors_" ++ name });
+        const c_pass = @extern(*const fn (*const Read, [*]T, [*]const T) callconv(.c) void, .{
+            .name = "c_pass_variadic_vectors_" ++ name,
+        });
+
+        var in: [10 * len]T = undefined;
+        for (&in, 1..) |*x, i| x.* = if (@typeInfo(T) == .float) @floatFromInt(i) else @truncate(i);
+        var v: [10]V = undefined;
+        for (&v, 0..) |*x, i| x.* = in[i * len ..][0..len].*;
+
+        // Clang aligns the arguments to only 16 bytes, but aligns more to read larger vectors.
+        const llvm_can_pass = @sizeOf(V) <= 16;
+
+        var out: [10 * len]T = undefined;
+        if (builtin.zig_backend != .stage2_llvm or llvm_can_pass) {
+            pass(c_read, &out, v);
+            try expectEqual(in, out);
+        }
+        if (builtin.zig_backend == .stage2_llvm) return; // TODO
+
+        out = undefined;
+        pass(&read(len, T), &out, v);
+        try expectEqual(in, out);
+        if (llvm_can_pass) {
+            out = undefined;
+            c_pass(&read(len, T), &out, &in);
+            try expectEqual(in, out);
+        }
+    }
+
+    fn pass(f: anytype, out: anytype, v: anytype) void {
+        f(
+            out,
+            @as(c_int, 0),
+            v[0],
+            @as(c_int, 1),
+            v[1],
+            @as(c_int, 2),
+            v[2],
+            @as(c_int, 3),
+            v[3],
+            @as(c_int, 4),
+            v[4],
+            @as(c_int, 5),
+            v[5],
+            @as(c_int, 6),
+            v[6],
+            @as(c_int, 7),
+            v[7],
+            @as(c_int, 8),
+            v[8],
+            @as(c_int, 9),
+            v[9],
+            @as(c_int, 10),
+        );
+    }
+};
+
+test "vectors as variadic arguments" {
+    if (!builtin.cpu.arch.isWasm()) return error.SkipZigTest; // TODO
+
+    try VariadicVectors.check(1, u8);
+    try VariadicVectors.check(3, u8);
+    try VariadicVectors.check(4, u8);
+    try VariadicVectors.check(8, u8);
+    try VariadicVectors.check(16, u8);
+    try VariadicVectors.check(32, u8);
+    try VariadicVectors.check(6, u16);
+    try VariadicVectors.check(2, u32);
+    try VariadicVectors.check(3, u32);
+    try VariadicVectors.check(4, u32);
+    try VariadicVectors.check(1, u64);
+    try VariadicVectors.check(2, f32);
+    try VariadicVectors.check(4, f32);
+    try VariadicVectors.check(2, f64);
+    try VariadicVectors.check(4, f64);
+    try VariadicVectors.check(8, f64);
 }
 
 const preserve_none_cc: ?std.lang.CallingConvention = if (builtin.zig_backend != .stage2_llvm)
