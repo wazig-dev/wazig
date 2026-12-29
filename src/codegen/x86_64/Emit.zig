@@ -107,6 +107,15 @@ pub fn emitMir(emit: *Emit) Error!void {
                     .inst => |inst| .{ .inst = inst },
                     .table => .table,
                     .nav => |nav| {
+                        if (emit.bin_file.cast(.coff) != null) if (ip.getNav(nav).getExtern(ip)) |@"extern"| {
+                            // It can be null, which is too far away for an address relative to the code. So
+                            // load it from a constant, like an address in the import table.
+                            if (@"extern".linkage == .weak and !@"extern".is_dll_import) break :target .{ .symbol = .{
+                                .symbol = try emit.weakExternPointer(nav),
+                                .is_extern = true,
+                                .is_dll_import = true,
+                            } };
+                        };
                         const symbol_id = try emit.bin_file.navSymbol(nav);
                         const target_symbol: RelocInfo.Target.Symbol = if (ip.getNav(nav).getExtern(ip)) |@"extern"| .{
                             .symbol = symbol_id,
@@ -746,6 +755,18 @@ pub fn emitMir(emit: *Emit) Error!void {
             try emit.w.splatByteAll(0, table_offset - emit.w.end);
         } else unreachable;
     }
+}
+
+/// Returns the symbol of a constant that has the address of an extern.
+fn weakExternPointer(emit: *Emit, nav: InternPool.Nav.Index) !link.File.SymbolId {
+    const pt = emit.pt;
+    const ptr_ty = try pt.singleConstPtrType(.fromInterned(pt.zcu.intern_pool.getNav(nav).resolved.?.type));
+    const ptr_val = try pt.intern(.{ .ptr = .{
+        .ty = ptr_ty.toIntern(),
+        .base_addr = .{ .nav = nav },
+        .byte_offset = 0,
+    } });
+    return emit.bin_file.uavSymbol(pt, ptr_val, ptr_ty.abiAlignment(pt.zcu));
 }
 
 pub fn deinit(emit: *Emit) void {

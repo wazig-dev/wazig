@@ -1,5 +1,5 @@
 //! Prints the resources of a Windows program, and what it imports from one DLL. Or prints what a DLL exports,
-//! and checks its tables of base relocations and exceptions.
+//! and checks its tables of base relocations and exceptions. Or prints whether a DLL has an import table.
 
 const std = @import("std");
 const coff = std.coff;
@@ -113,6 +113,14 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, args[1], "library")) {
         try printLibrary(image, w);
+        return w.flush();
+    }
+
+    if (std.mem.eql(u8, args[1], "imports")) {
+        const imports = directories[@backingInt(coff.IMAGE.DIRECTORY_ENTRY.IMPORT)];
+        // An empty table only has the entry that ends it.
+        if (imports.size != 0) _ = image.loaded(imports.virtual_address)[0..@sizeOf(coff.ImportDirectoryEntry)];
+        try w.print("import table: {s}\n", .{if (imports.size != 0) "yes" else "no"});
         return w.flush();
     }
 

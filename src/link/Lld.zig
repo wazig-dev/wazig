@@ -821,8 +821,33 @@ fn coffLink(lld: *Lld, arena: Allocator) !void {
             return error.DllImportLibraryNotFound;
         }
 
+        // Windows only sets up the thread-local variables of a DLL if the DLL has an import table.
+        // With libc, it always has one.
+        if (is_dyn_lib and !comp.config.link_libc and target.os.tag == .windows and hasThreadLocals(comp)) {
+            const lib_name = "ntdll";
+            if (!comp.windows_libs.contains(lib_name)) {
+                const path = if (comp.crt_files.get(lib_name ++ ".lib")) |crt_file|
+                    crt_file.full_object_path
+                else
+                    try mingw.buildImportLib(comp, lib_name, comp.link_prog_node);
+                try argv.append(try path.toString(arena));
+            }
+            try argv.append(if (target.cpu.arch == .x86) "-INCLUDE:__imp__NtClose@4" else "-INCLUDE:__imp_NtClose");
+        }
+
         try spawnLld(comp, arena, argv.items);
     }
+}
+
+fn hasThreadLocals(comp: *Compilation) bool {
+    const zcu = comp.zcu orelse return false;
+    if (!comp.config.any_non_single_threaded) return false;
+    var it = zcu.llvm_object.?.nav_map.keyIterator();
+    while (it.next()) |nav_index| {
+        const resolved = zcu.intern_pool.getNav(nav_index.*).resolved orelse continue;
+        if (resolved.@"threadlocal" and !resolved.is_extern_decl) return true;
+    }
+    return false;
 }
 
 fn zcuExports(zcu: *Zcu, name: []const u8) Allocator.Error!bool {
@@ -2442,6 +2467,7 @@ const Zcu = @import("../Zcu.zig");
 const dev = @import("../dev.zig");
 const freebsd = @import("../libs/freebsd.zig");
 const glibc = @import("../libs/glibc.zig");
+const mingw = @import("../libs/mingw.zig");
 const netbsd = @import("../libs/netbsd.zig");
 const openbsd = @import("../libs/openbsd.zig");
 const wasm_component = @import("Wasm/component/root.zig");

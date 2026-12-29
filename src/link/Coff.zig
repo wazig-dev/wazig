@@ -72,6 +72,9 @@ section_merge_pending_index: u32,
 symbols: std.ArrayList(Symbol),
 globals: std.array_hash_map.Auto(String, Global),
 global_pending_index: u32,
+/// These use their weak definition if nothing else defines them, so they wait for all other globals.
+weak_globals: std.ArrayList(Node.GlobalMapIndex),
+weak_global_pending_index: u32,
 navs: std.array_hash_map.Auto(InternPool.Nav.Index, Symbol.Index),
 uavs: std.array_hash_map.Auto(InternPool.Index, struct {
     si: Symbol.Index,
@@ -799,6 +802,7 @@ pub const String = enum(u32) {
     @".rsrc" = 102,
     @".pdata" = 108,
     @".reloc" = 115,
+    @".CRT" = 122,
     _,
 
     pub const Optional = enum(u32) {
@@ -819,6 +823,7 @@ pub const String = enum(u32) {
         @".rsrc" = @backingInt(String.@".rsrc"),
         @".pdata" = @backingInt(String.@".pdata"),
         @".reloc" = @backingInt(String.@".reloc"),
+        @".CRT" = @backingInt(String.@".CRT"),
         none = std.math.maxInt(u32),
         _,
 
@@ -912,7 +917,9 @@ pub const Symbol = struct {
         type: Symbol.Type,
         dll_storage_class: DllStorageClass,
         weak_external_strat: WeakExternalStrat,
-        _: u5 = 0,
+        /// Only weak externs of Zig code refer to this global, so its address is null if nothing defines it.
+        is_weak_reference: bool,
+        _: u4 = 0,
     },
     /// The first index of the contiguous range of location relocs for this symbol.
     /// The list is terminated by a reloc with a different .target than this symbol.
@@ -1695,6 +1702,8 @@ fn create(
         .symbols = .empty,
         .globals = .empty,
         .global_pending_index = 0,
+        .weak_globals = .empty,
+        .weak_global_pending_index = 0,
         .navs = .empty,
         .uavs = .empty,
         .lazy = comptime .initFill(.{
@@ -1775,6 +1784,7 @@ pub fn deinit(coff: *Coff) void {
     coff.symbols.deinit(gpa);
     coff.exported_symbols.deinit(gpa);
     coff.globals.deinit(gpa);
+    coff.weak_globals.deinit(gpa);
     coff.navs.deinit(gpa);
     coff.uavs.deinit(gpa);
     for (&coff.lazy.values) |*lazy| lazy.map.deinit(gpa);
@@ -2289,6 +2299,8 @@ pub fn initBuiltins(coff: *Coff) !void {
     if (coff.isImage()) {
         // In images, the .tls section is a read-only template
         try coff.section_merges.put(gpa, .@".tls", .@".rdata");
+        // Some objects have writable pointers in these lists of functions, but nothing writes to them.
+        try coff.section_merges.put(gpa, .@".CRT", .@".rdata");
     }
 
     if (coff.isImage() and target.isMinGW() and comp.config.link_libc) {
@@ -2717,6 +2729,7 @@ fn addSymbolAssumeCapacity(coff: *Coff) Symbol.Index {
             .type = .unknown,
             .dll_storage_class = .default,
             .weak_external_strat = .none,
+            .is_weak_reference = false,
         },
         .loc_relocs = .none,
         .target_relocs = .none,
@@ -2846,6 +2859,7 @@ fn getOrPutGlobalSymbol(
         lib_name: ExternLibName = .any,
         type: Symbol.Type = .unknown,
         dll_storage_class: Symbol.DllStorageClass = .default,
+        is_weak_reference: bool = false,
     },
 ) !std.array_hash_map.Auto(String, Global).GetOrPutResult {
     const comp = coff.base.comp;
@@ -2859,6 +2873,7 @@ fn getOrPutGlobalSymbol(
         sym.gmi = .wrap(@intCast(sym_gop.index));
         sym.flags.type = opts.type;
         sym.flags.dll_storage_class = opts.dll_storage_class;
+        sym.flags.is_weak_reference = opts.is_weak_reference;
         sym_gop.value_ptr.* = .{
             .si = si,
             .lib_name = opts.lib_name,
@@ -2866,6 +2881,24 @@ fn getOrPutGlobalSymbol(
         coff.synth_prog_node.increaseEstimatedTotalItems(1);
 
         log.debug("globalSymbol({s}, {f}) = {d}", .{ opts.name.toSlice(coff), fmtExternLibName(coff, opts.lib_name), si });
+    } else {
+        const sym = sym_gop.value_ptr.si.get(coff);
+        if (sym.flags.is_weak_reference and !opts.is_weak_reference) {
+            sym.flags.is_weak_reference = false;
+            if (sym.section_number == .ABSOLUTE) {
+                // It is null already, so look for it again.
+                sym.section_number = .UNDEFINED;
+                try coff.weak_globals.append(gpa, sym.gmi);
+            }
+        }
+        // An input object does not know which DLL has the symbol, but Zig code does.
+        if (sym_gop.value_ptr.lib_name == .any and sym.ni == .none) switch (opts.lib_name) {
+            .explicit => |lib_name| {
+                sym_gop.value_ptr.lib_name = .{ .fallback = lib_name };
+                sym.flags.type = opts.type;
+            },
+            .any, .lib_c, .fallback => {},
+        };
     }
 
     return sym_gop;
@@ -2883,6 +2916,7 @@ pub fn globalSymbol(coff: *Coff, opts: struct {
     lib_name: ?[]const u8 = null,
     type: Symbol.Type = .unknown,
     dll_storage_class: Symbol.DllStorageClass = .default,
+    is_weak_reference: bool = false,
 }) !Symbol.Index {
     const comp = coff.base.comp;
     const lib_name: ExternLibName = if (opts.lib_name) |lib_name| lib_name: {
@@ -2907,6 +2941,7 @@ pub fn globalSymbol(coff: *Coff, opts: struct {
         .lib_name = lib_name,
         .type = opts.type,
         .dll_storage_class = opts.dll_storage_class,
+        .is_weak_reference = opts.is_weak_reference,
     });
     return gop.value_ptr.si;
 }
@@ -3002,13 +3037,24 @@ pub fn navSymbol(coff: *Coff, nav_index: InternPool.Nav.Index) link.Error!link.F
     const zcu = coff.base.comp.zcu.?;
     const ip = &zcu.intern_pool;
     const nav = ip.getNav(nav_index);
-    if (nav.getExtern(ip)) |@"extern"| return @bitCast(try coff.globalSymbol(.{
-        .name = @"extern".name.toSlice(ip),
-        .lib_name = @"extern".lib_name.toSlice(ip),
-        // TODO: Threadlocal as well?
-        .type = if (ip.isFunctionType(nav.resolved.?.type)) .code else .data,
-        .dll_storage_class = if (@"extern".is_dll_import) .dllimport else .default,
-    }));
+    if (nav.getExtern(ip)) |@"extern"| {
+        const gpa = zcu.gpa;
+        // The code that uses an import needs the address in the import table, which is another symbol
+        // than the function that jumps there.
+        const imp_name: ?[]const u8 = if (@"extern".is_dll_import)
+            try gpa.print(imp_prefix ++ "{s}", .{@"extern".name.toSlice(ip)})
+        else
+            null;
+        defer if (imp_name) |name| gpa.free(name);
+        return @bitCast(try coff.globalSymbol(.{
+            .name = imp_name orelse @"extern".name.toSlice(ip),
+            .lib_name = @"extern".lib_name.toSlice(ip),
+            // TODO: Threadlocal as well?
+            .type = if (ip.isFunctionType(nav.resolved.?.type)) .code else .data,
+            .dll_storage_class = if (@"extern".is_dll_import) .dllimport else .default,
+            .is_weak_reference = @"extern".linkage == .weak and !@"extern".is_dll_import,
+        }));
+    }
     const nmi = try coff.navMapIndex(zcu, nav_index);
     return @bitCast(nmi.symbol(coff));
 }
@@ -3300,7 +3346,9 @@ fn flushSymbolTableEntry(coff: *Coff, index: u32) !void {
             .base_type = .NULL,
         };
 
-        entry.storage_class = if (sym.gmi != .none)
+        entry.storage_class = if (sym.section_number == .ABSOLUTE)
+            .STATIC
+        else if (sym.gmi != .none)
             .EXTERNAL
         else if (sym.flags.extra_tag == .next_alias_si) storage: {
             var alias_sym = sym;
@@ -3379,9 +3427,8 @@ fn flushSymbolTableEntry(coff: *Coff, index: u32) !void {
 
     coff.targetStore(&entry.value, if (is_weak_external) 0 else switch (sym.section_number) {
         .UNDEFINED => sym.size(coff),
-        .ABSOLUTE,
-        .DEBUG,
-        => unreachable,
+        .ABSOLUTE => sym.rva,
+        .DEBUG => unreachable,
         else => switch (coff.getNode(sym.ni.unwrap().?)) {
             .image_section => 0,
             else => coff.computeSymbolSectionOffset(sym, .image),
@@ -4313,7 +4360,15 @@ fn loadObject(
 
                 break :name std.mem.sliceTo(string_table[name_offset..], 0);
             } else std.mem.sliceTo(&section.header.name, 0);
-            section.name = coff.getOrPutStringAssumeCapacity(section_name_slice);
+            section.name = if (std.mem.startsWith(u8, section_name_slice, ".ctors.") or
+                std.mem.startsWith(u8, section_name_slice, ".dtors."))
+            name: {
+                // The number is a priority. Like what is after a `$`, it sorts the functions in the list.
+                const name = try gpa.dupe(u8, section_name_slice);
+                defer gpa.free(name);
+                name[".ctors".len] = '$';
+                break :name coff.getOrPutStringAssumeCapacity(name);
+            } else coff.getOrPutStringAssumeCapacity(section_name_slice);
 
             if (section.header.pointer_to_linenumbers +
                 @as(u32, section.header.number_of_linenumbers) * std.coff.LineNumber.sizeOf() > fl.size)
@@ -6230,6 +6285,13 @@ pub fn flush(
     const comp = coff.base.comp;
 
     while (try coff.resolve()) {}
+    coff.ensureTlsImportTable() catch |err| switch (err) {
+        else => |e| return e,
+        error.MappedFileIo => return comp.link_diags.fail(
+            "linker failed to write import table: {t}",
+            .{coff.mf.io_err.?},
+        ),
+    };
     while (try coff.idle()) {}
 
     try coff.checkAlignments();
@@ -6445,6 +6507,23 @@ fn flushExceptionTable(coff: *Coff) !void {
     @memset(table_slice[w.end..], 0);
     coff.targetStore(&directory.virtual_address, table_si.get(coff).rva);
     coff.targetStore(&directory.size, @intCast(w.end));
+}
+
+/// Windows only sets up the thread-local variables of a DLL if the DLL has an import table. An empty one
+/// is enough.
+fn ensureTlsImportTable(coff: *Coff) !void {
+    if (!coff.isImage() or coff.isExe() or coff.import_table.entries.count() > 0) return;
+    const tls_index_sym = (coff.getDefinedGlobal("_tls_index").unwrap() orelse return).get(coff);
+    var ri = tls_index_sym.target_relocs;
+    while (ri != .none) : (ri = ri.get(coff).prev) switch (ri.get(coff).type.AMD64) {
+        .REL32, .REL32_1, .REL32_2, .REL32_3, .REL32_4, .REL32_5 => break,
+        // The TLS directory and the export table, which are also in DLLs without such variables.
+        else => {},
+    } else return;
+
+    const ni = coff.import_table.ni;
+    try ni.resizeLeaf(coff.base.comp.gpa, &coff.mf, @sizeOf(std.coff.ImportDirectoryEntry));
+    @memset(ni.slice(&coff.mf), 0);
 }
 
 /// Windows aligns the thread-local variables of each thread to the alignment in the TLS directory.
@@ -6692,13 +6771,29 @@ fn resolve(coff: *Coff) !bool {
                 0,
             );
             defer sub_prog_node.end();
-            if (coff.flushGlobal(gmi) catch |err| switch (err) {
+            if (coff.flushGlobal(gmi, .all) catch |err| switch (err) {
                 else => |e| return e,
                 error.MappedFileIo => return comp.link_diags.fail(
                     "linker failed to lower constant: {t}",
                     .{coff.mf.io_err.?},
                 ),
             }) coff.global_pending_index += 1;
+            break :task;
+        }
+        if (coff.exports_complete and coff.weak_global_pending_index < coff.weak_globals.items.len) {
+            const gmi = coff.weak_globals.items[coff.weak_global_pending_index];
+            const sub_prog_node = coff.synth_prog_node.start(
+                gmi.name(coff).toSlice(coff),
+                0,
+            );
+            defer sub_prog_node.end();
+            if (coff.flushGlobal(gmi, .weak) catch |err| switch (err) {
+                else => |e| return e,
+                error.MappedFileIo => return comp.link_diags.fail(
+                    "linker failed to lower constant: {t}",
+                    .{coff.mf.io_err.?},
+                ),
+            }) coff.weak_global_pending_index += 1;
             break :task;
         }
         if (coff.exports_complete and coff.pending_special_symbol != .none) {
@@ -6740,6 +6835,7 @@ fn resolve(coff: *Coff) !bool {
     if (coff.section_merge_pending_index < coff.section_merges.count()) return true;
     if (coff.pending_input != null) return true;
     if (coff.exports_complete and coff.globals.count() > coff.global_pending_index) return true;
+    if (coff.exports_complete and coff.weak_globals.items.len > coff.weak_global_pending_index) return true;
     assert(!coff.exports_complete or coff.inputs_complete);
     if (coff.exports_complete and coff.pending_special_symbol != .none) return true;
     if (coff.symbol_table.pending_symbol_index < coff.symbol_table.symbols.count()) return true;
@@ -6981,7 +7077,7 @@ fn failDataImport(coff: *Coff, name: String, lib_name: String) link.Error {
     );
 }
 
-fn flushGlobal(coff: *Coff, gmi: Node.GlobalMapIndex) !bool {
+fn flushGlobal(coff: *Coff, gmi: Node.GlobalMapIndex, stage: enum { all, weak }) !bool {
     const comp = coff.base.comp;
     const gpa = comp.gpa;
     const name = gmi.name(coff);
@@ -6999,6 +7095,18 @@ fn flushGlobal(coff: *Coff, gmi: Node.GlobalMapIndex) !bool {
     );
 
     if (!coff.isImage()) {
+        if (si.get(coff).flags.is_weak_reference and si.get(coff).ni == .none) {
+            // As LLVM does, but the default does not need a unique name if it is not external.
+            const default_name = try gpa.print(".weak.{s}.default", .{name.toSlice(coff)});
+            defer gpa.free(default_name);
+            const default_si = try coff.globalSymbol(.{ .name = default_name });
+            default_si.get(coff).section_number = .ABSOLUTE;
+            // It needs an index in the symbol table before the entry which refers to it is written.
+            try coff.pendingSymbolTableEntry(default_si);
+            const sym = si.get(coff);
+            sym.setValue(.{ .weak_alias_si = default_si });
+            sym.flags.weak_external_strat = .alias;
+        }
         try coff.pendingSymbolTableEntry(si);
         if (coff.isArchive() and si.get(coff).ni != .none)
             try coff.ensureMemberSymbol(
@@ -7011,6 +7119,17 @@ fn flushGlobal(coff: *Coff, gmi: Node.GlobalMapIndex) !bool {
 
     if (si.get(coff).ni != .none)
         return true;
+
+    if (stage == .all) switch (si.get(coff).flags.value_tag) {
+        .weak_alias_si, .weak_alias_name => {
+            try coff.weak_globals.append(gpa, gmi);
+            return true;
+        },
+        else => if (si.get(coff).flags.is_weak_reference) {
+            try coff.weak_globals.append(gpa, gmi);
+            return true;
+        },
+    };
 
     const Import = struct {
         lib_name: String,
@@ -7029,36 +7148,27 @@ fn flushGlobal(coff: *Coff, gmi: Node.GlobalMapIndex) !bool {
             break :blk .{ std.mem.startsWith(u8, name_slice, imp_prefix), name_slice.len };
         };
 
-        // Globals may have the __imp_ prefix already if they are undef externals from another input.
         assert(sym.flags.dll_storage_class != .dllexport);
-        const search_name, const is_imp = if (imp_match or sym.flags.dll_storage_class != .dllimport)
-            .{ name, imp_match }
-        else name: {
-            try coff.ensureUnusedStringCapacity(imp_prefix.len + name_len);
-            const imp_name = try gpa.print(imp_prefix ++ "{s}", .{name.toSlice(coff)});
-            defer gpa.free(imp_name);
-            break :name .{ coff.getOrPutStringAssumeCapacity(imp_name), true };
-        };
 
-        const opt_alt_search_name = coff.alternate_names.get(search_name);
-        const search_libs = switch (sym.flags.value_tag) {
+        const opt_alt_search_name = coff.alternate_names.get(name);
+        const search_libs: enum { none, imports, all } = switch (sym.flags.value_tag) {
             .weak_alias_si, .weak_alias_name => switch (sym.flags.weak_external_strat) {
                 .none => unreachable,
-                .no_library => false,
-                .library,
-                .alias,
-                => true,
+                .no_library => .none,
+                .library => .all,
+                // There is a definition already, so like LLD, don't load an object for another one.
+                .alias => .imports,
                 .anti_dependency => return comp.link_diags.fail(
                     // TODO: Figure out what the purpose of this is
                     "TODO support anti_dependency weak external: {s}",
                     .{name.toSlice(coff)},
                 ),
             },
-            else => true,
+            else => if (sym.flags.is_weak_reference) .imports else .all,
         };
 
-        const opt_indices_lists: []const ?InputArchive.SearchList = if (search_libs) &.{
-            coff.input_archive_symbol_indices.get(search_name),
+        const opt_indices_lists: []const ?InputArchive.SearchList = if (search_libs != .none) &.{
+            coff.input_archive_symbol_indices.get(name),
             if (opt_alt_search_name) |alt| coff.input_archive_symbol_indices.get(alt) else null,
         } else &.{};
 
@@ -7084,7 +7194,7 @@ fn flushGlobal(coff: *Coff, gmi: Node.GlobalMapIndex) !bool {
 
                 if (lib_name_matches) {
                     switch (member.content) {
-                        .object => if (!member.flags.is_loaded) {
+                        .object => if (search_libs == .all and !member.flags.is_loaded) {
                             // Try loading the input member and then retry.
                             // This could still be a member containing imports
                             // that use the older non-IMPORT_HEADER method.
@@ -7092,7 +7202,7 @@ fn flushGlobal(coff: *Coff, gmi: Node.GlobalMapIndex) !bool {
                             return false;
                         },
                         .import => |import| {
-                            if (import.type == .DATA and !is_imp) return coff.failDataImport(name, import.lib_name);
+                            if (import.type == .DATA and !imp_match) return coff.failDataImport(name, import.lib_name);
                             const imp_name: String.Optional = name: switch (import.name_type) {
                                 .NAME,
                                 .NAME_NOPREFIX,
@@ -7132,7 +7242,7 @@ fn flushGlobal(coff: *Coff, gmi: Node.GlobalMapIndex) !bool {
                                 .lib_name = import.lib_name,
                                 .name = imp_name,
                                 .ordinal_hint = import.import_ordinal_hint,
-                                .kind = if (import.type == .CODE and !is_imp) .thunk else .iat_ptr,
+                                .kind = if (import.type == .CODE and !imp_match) .thunk else .iat_ptr,
                             };
                         },
                     }
@@ -7168,15 +7278,38 @@ fn flushGlobal(coff: *Coff, gmi: Node.GlobalMapIndex) !bool {
             }
         }
 
+        if (sym.flags.is_weak_reference) {
+            // Only its import library shows whether the DLL has the symbol. Semantic analysis found the DLL
+            // after the other inputs were loaded.
+            switch (gmi.libName(coff)) {
+                .explicit, .fallback => |lib_name| if (try coff.findImportLib(lib_name.toSlice(coff))) |path| {
+                    if (!coff.inputs.contains(path)) {
+                        const archive = link.openObject(comp.io, path, false, false) catch |err| switch (err) {
+                            error.Canceled => |e| return e,
+                            else => |e| return comp.link_diags.failParse(path, "failed to open archive: {t}", .{e}),
+                        };
+                        errdefer archive.file.close(comp.io);
+                        try coff.loadInput(.{ .archive = archive });
+                        return false;
+                    }
+                },
+                .any, .lib_c => {},
+            }
+            sym.section_number = .ABSOLUTE;
+            try si.applyTargetRelocs(coff, .none);
+            return true;
+        }
+
         // Allow importing symbols with no implib entry, if a lib_name was specified.
         // This is necessary for certain ntdll symbols, such as LdrRegisterDllNotification,
         // which are not in the implib.
         if (sym.flags.type != .unknown) {
             switch (gmi.libName(coff)) {
                 inline .explicit, .fallback => |lib_name, tag| {
-                    if (sym.flags.type == .data and !is_imp) return coff.failDataImport(name, lib_name);
-                    // LLVM adds the prefix to the name of the declaration.
-                    const imported_name = if (tag == .fallback and imp_match) imported_name: {
+                    if (sym.flags.type == .data and !imp_match) return coff.failDataImport(name, lib_name);
+                    // `navSymbol` and LLVM add the prefix to the name of the declaration.
+                    const has_added_prefix = tag == .fallback or sym.flags.dll_storage_class == .dllimport;
+                    const imported_name = if (has_added_prefix and imp_match) imported_name: {
                         try coff.ensureUnusedStringCapacity(name_len);
                         break :imported_name coff.getOrPutStringAssumeCapacity(name.toSlice(coff)[imp_prefix.len..]);
                     } else name;
@@ -7184,7 +7317,7 @@ fn flushGlobal(coff: *Coff, gmi: Node.GlobalMapIndex) !bool {
                         .lib_name = lib_name,
                         .name = imported_name.toOptional(),
                         .ordinal_hint = 0,
-                        .kind = if (is_imp) .iat_ptr else .thunk,
+                        .kind = if (imp_match) .iat_ptr else .thunk,
                     };
                 },
                 .any, .lib_c => {},

@@ -1,5 +1,5 @@
-//! Links Windows resources and a DLL without its import library. `dump.zig` shows what is in the program
-//! and in the DLL, and on Windows the program also runs.
+//! Links Windows resources, a DLL without its import library, and static libraries. `dump.zig` shows what is
+//! in the programs and in the DLLs, and on Windows the programs also run.
 
 const std = @import("std");
 
@@ -88,15 +88,56 @@ pub fn build(b: *std.Build) void {
             );
             test_step.dependOn(&run_dump.step);
 
-            const host = &b.graph.host.result;
-            if (host.os.tag != .windows or host.cpu.arch != .x86_64) continue;
-            const files = b.addWriteFiles();
-            _ = files.addCopyFile(library.getEmittedBin(), "numbers.dll");
-            const run = std.Build.Step.Run.create(b, b.fmt("run {t}", .{linker}));
-            run.addFileArg(files.addCopyFile(exe.getEmittedBin(), "main.exe"));
-            run.expectStdOutEqual(if (with_resources) "42 7 2 0 typed foo second third\n" else "42 7 2 0\n");
-            test_step.dependOn(&run.step);
+            addRun(b, test_step, exe, library, "numbers.dll", if (with_resources)
+                "42 7 2 0 typed foo second third\n"
+            else
+                "42 7 2 0\n");
         }
+
+        // Windows only sets up thread-local variables of a DLL that has an import table. Without safety
+        // checks, these DLLs don't import anything.
+        const counter = addCounter(b, target, "thread_local.zig", use_llvm, use_lld);
+        for ([_]*std.Build.Step.Compile{ counter, addCounter(b, target, "constant.zig", use_llvm, use_lld) }, 0..) |dll, i| {
+            const run_dump = b.addRunArtifact(dump);
+            run_dump.addArg("imports");
+            run_dump.addFileArg(dll.getEmittedBin());
+            run_dump.expectStdOutEqual(if (i == 0) "import table: yes\n" else "import table: no\n");
+            test_step.dependOn(&run_dump.step);
+        }
+
+        const externs = b.addExecutable(.{
+            .name = b.fmt("externs_{t}", .{linker}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("externs.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+            .use_llvm = use_llvm,
+            .use_lld = use_lld,
+        });
+        for ([_][]const u8{ "first", "second" }) |name| {
+            const static = b.addLibrary(.{
+                .name = name,
+                .linkage = .static,
+                .root_module = b.createModule(.{ .target = target, .optimize = optimize }),
+                .use_lld = true,
+            });
+            static.root_module.addCSourceFile(.{
+                .file = b.path("library.c"),
+                .flags = &.{ "-ffunction-sections", b.fmt("-DNAME={s}", .{name}) },
+            });
+            externs.root_module.linkLibrary(static);
+        }
+        externs.root_module.addObjectFile(counter.getEmittedBin());
+        _ = externs.getEmittedBin();
+        test_step.dependOn(&externs.step);
+        addRun(b, test_step, externs, counter, "counter.dll",
+            \\libraries 2 2
+            \\weak 5 true
+            \\import true
+            \\thread-local 4 5
+            \\
+        );
 
         if (use_lld) continue;
         const direct = b.addExecutable(.{
@@ -157,4 +198,39 @@ pub fn build(b: *std.Build) void {
         invalid.expectStdErrMatch(case[1]);
         test_step.dependOn(&invalid.step);
     }
+}
+
+fn addCounter(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    path: []const u8,
+    use_llvm: bool,
+    use_lld: bool,
+) *std.Build.Step.Compile {
+    return b.addLibrary(.{
+        .name = "counter",
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{ .root_source_file = b.path(path), .target = target, .optimize = .fast }),
+        .use_llvm = use_llvm,
+        .use_lld = use_lld,
+    });
+}
+
+/// Runs a program next to the DLL that it needs, if the host can.
+fn addRun(
+    b: *std.Build,
+    test_step: *std.Build.Step,
+    exe: *std.Build.Step.Compile,
+    dll: *std.Build.Step.Compile,
+    dll_name: []const u8,
+    expected: []const u8,
+) void {
+    const host = &b.graph.host.result;
+    if (host.os.tag != .windows or host.cpu.arch != .x86_64) return;
+    const files = b.addWriteFiles();
+    _ = files.addCopyFile(dll.getEmittedBin(), dll_name);
+    const run = std.Build.Step.Run.create(b, b.fmt("run {s}", .{exe.name}));
+    run.addFileArg(files.addCopyFile(exe.getEmittedBin(), "main.exe"));
+    run.expectStdOutEqual(expected);
+    test_step.dependOn(&run.step);
 }
