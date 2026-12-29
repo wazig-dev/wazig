@@ -636,7 +636,9 @@ ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitToFile(LLVMTargetMachineRef targ_machi
             module_pm.addPass(GlobalDCEPass());
         }
 
-        if (!options->is_debug) {
+        // Binaryen cannot read line tables with discriminators, and .NET runs it on programs. Only profilers
+        // use them, and Clang does not add them by default either.
+        if (!options->is_debug && !target_triple.isWasm()) {
             module_pm.addPass(createModuleToFunctionPassAdaptor(AddDiscriminatorsPass()));
         }
     });

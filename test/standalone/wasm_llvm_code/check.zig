@@ -2,6 +2,7 @@
 //! check names <file> <name>...                   The `name` section has these functions.
 //! check size <own file> <file of wasm-ld>        No calls have padding in the file of wasm-ld, and ours is at
 //!                                                most 1% larger.
+//! check lines <file>                             Binaryen can read the line numbers.
 
 const std = @import("std");
 const Reader = std.Io.Reader;
@@ -27,6 +28,8 @@ pub fn main(init: std.process.Init) !void {
                 if (std.mem.eql(u8, name, other)) break;
             } else fail("no function has the name {s}", .{name});
         }
+    } else if (std.mem.eql(u8, args[1], "lines")) {
+        try checkLines(bytes);
     } else {
         const other = try std.Io.Dir.cwd().readFileAlloc(init.io, args[3], arena, .unlimited);
         for (0..other.len - 6) |i| {
@@ -73,6 +76,40 @@ fn exportedCode(arena: std.mem.Allocator, bytes: []const u8, name: []const u8) !
     const bodies = try arena.alloc([]const u8, try code.takeLeb128(u32));
     for (bodies) |*body| body.* = try code.take(try code.takeLeb128(u32));
     return bodies[function]; // The programs import no functions.
+}
+
+/// Binaryen reads the operand of `DW_LNE_set_discriminator` as an address, and everything after it at the
+/// wrong place.
+fn checkLines(bytes: []const u8) !void {
+    const LNS = std.dwarf.LNS;
+    const LNE = std.dwarf.LNE;
+    var tables = (try findSection(bytes, .custom, ".debug_line")) orelse return error.NoLines;
+    var rows: usize = 0;
+    while (tables.seek < tables.end) {
+        var r: Reader = .fixed(try tables.take(try tables.takeInt(u32, .little)));
+        const version = try r.takeInt(u16, .little);
+        if (version != 4) fail("line numbers of DWARF {d}", .{version});
+        const header_len = try r.takeInt(u32, .little);
+        const program_start = r.seek + header_len;
+        try r.discardAll(5); // up to `line_range`
+        const opcode_base = try r.takeByte();
+        const operand_counts = try r.take(opcode_base - 1);
+        r.seek = program_start;
+        while (r.seek < r.end) {
+            const opcode = try r.takeByte();
+            if (opcode >= opcode_base) {
+                rows += 1;
+            } else if (opcode == LNS.extended_op) {
+                const extended = try r.take(try r.takeLeb128(u32));
+                if (extended[0] == LNE.set_discriminator) fail("a line has a discriminator", .{});
+            } else if (opcode == LNS.fixed_advance_pc) {
+                try r.discardAll(2);
+            } else for (0..operand_counts[opcode - 1]) |_| {
+                while (try r.takeByte() >= 0x80) {}
+            }
+        }
+    }
+    if (rows == 0) return error.NoLines;
 }
 
 fn functionNames(arena: std.mem.Allocator, bytes: []const u8) ![]const []const u8 {

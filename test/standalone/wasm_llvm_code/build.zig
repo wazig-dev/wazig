@@ -138,6 +138,22 @@ pub fn build(b: *std.Build) void {
         }
     }
 
+    // .NET runs Binaryen on programs with debug information. The code of libc comes from LLVM too.
+    for ([_][]const []const u8{ &.{}, &.{"-flto"} }) |lto| {
+        const link = b.addSystemCommand(&.{
+            b.graph.zig_exe, "build-exe",  "-fllvm", "-target",                   "wasm32-wasi",
+            "-fno-entry",    "-fno-strip", "-lc",    b.fmt("-O{t}", .{optimize}), "--export=mask",
+        });
+        link.addArgs(lto);
+        link.addFileArg(b.path("simd.zig"));
+        link.addFileArg(b.path("hello.c"));
+        const run = b.addRunArtifact(check);
+        run.addArg("lines");
+        run.addFileArg(link.addPrefixedOutputFileArg("-femit-bin=", "lines.wasm"));
+        run.expectExitCode(0);
+        link_step.dependOn(&run.step);
+    }
+
     // Both linkers leave out the padding of numbers in stripped programs.
     const size = b.addRunArtifact(check);
     size.addArg("size");
