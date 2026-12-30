@@ -911,10 +911,14 @@ pub const Manifest = struct {
 
         var input_digest: BinDigest = undefined;
         man.hash.hasher.final(&input_digest);
-        const input_hex_digest = binToHex(input_digest);
-        man.manifest_hex_digest = input_hex_digest;
+        man.manifest_hex_digest = binToHex(input_digest);
+        try man.openManifest(diag);
+        return man.checkOpened(diag, &input_digest);
+    }
 
-        const manifest_file_path = &input_hex_digest;
+    /// Creates the manifest file if there is none.
+    fn openManifest(man: *Manifest, diag: *CheckDiagnostic) CheckError!void {
+        const manifest_file_path = &man.manifest_hex_digest;
         const io = man.cache.io;
 
         // We'll try to open the cache with an exclusive lock, but if that would block
@@ -971,7 +975,9 @@ pub const Manifest = struct {
                 else => |e| return fail(diag, .{ .manifest_create = e }),
             }
         }
+    }
 
+    fn checkOpened(man: *Manifest, diag: *CheckDiagnostic, input_digest: *const BinDigest) CheckError!CheckResult {
         man.want_refresh_timestamp = true;
 
         // We're going to construct a second hash. Its input will begin with the digest we've already computed
@@ -986,28 +992,16 @@ pub const Manifest = struct {
         // through calls to `addDiscoveredPath` etc, which will update the hasher. After all files are added, the user
         // can use `final`, and will at some point `finalize` the file list to disk.
         man.hash.hasher = hasher_init;
-        man.hash.hasher.update(&input_digest);
+        man.hash.hasher.update(input_digest);
 
-        hit: {
-            const miss_result = miss: {
-                const result = try man.checkLocked(diag);
-                if (result == .hit) {
-                    break :hit;
-                } else if (!try man.upgradeToExclusiveLock(diag)) {
-                    break :miss result;
-                }
-                // Missed with the shared lock, and upgraded to an exclusive lock. However, another process may have
-                // modified the cache directory, so we need to check again before deciding to miss.
-                man.shrinkFilesToInput();
-                const refreshed_result = try man.checkLocked(diag);
-                if (refreshed_result == .hit) break :hit;
-                break :miss refreshed_result;
-            };
-
+        var result = try man.checkLocked(diag);
+        if (result != .hit and man.want_shared_lock) result = try man.checkOtherManifests(diag, input_digest, result);
+        if (result != .hit) {
+            assert(man.have_exclusive_lock);
             // Cache miss, but `checkLocked` guarantees that all input files have their digests computed, even on a
             // cache miss, which is needed because they will be used in the manifest digest.
             man.state = .miss;
-            return miss_result;
+            return result;
         }
 
         if (man.want_shared_lock) {
@@ -1016,6 +1010,73 @@ pub const Manifest = struct {
 
         man.state = .hit;
         return .hit;
+    }
+
+    /// Called after a miss. Normally, there is one manifest for the same inputs. But other processes can keep a
+    /// shared lock on it for as long as they run, because they use it for files with other contents, for example of
+    /// another library folder. Waiting for them could be a deadlock: they can wait for a manifest that this process
+    /// keeps. Instead, there are more manifests with other names then, and this looks for the right one. After
+    /// another miss, it has an exclusive lock on the first one that nobody uses.
+    ///
+    /// The lock of a manifest is only released when the next one is locked, so that two processes cannot miss each
+    /// other and make the same artifacts.
+    fn checkOtherManifests(
+        man: *Manifest,
+        diag: *CheckDiagnostic,
+        input_digest: *const BinDigest,
+        first_result: CheckResult,
+    ) CheckError!CheckResult {
+        const io = man.cache.io;
+        var result = first_result;
+        var number: u32 = 0;
+        var unused: ?struct { Lock, HexDigest } = null;
+        defer if (unused) |*u| u[0].release(io);
+        while (true) {
+            var previous: ?Lock = man.toOwnedLock();
+            defer if (previous) |*lock| lock.release(io);
+            if (man.have_exclusive_lock) {
+                unused = .{ previous.?, man.manifest_hex_digest };
+                previous = null;
+                man.have_exclusive_lock = false;
+            }
+
+            if (unused == null and result == .incomplete_manifest) {
+                // Another process failed before it wrote the manifest. Nobody keeps a lock on it, but others that
+                // waited can check it at the same time. So this tries again, at another time than the others.
+                previous.?.release(io);
+                previous = null;
+                var random: u8 = undefined;
+                io.random(@ptrCast(&random));
+                try io.sleep(.fromMicroseconds(@as(u32, random) * 64), .awake);
+                try man.openManifest(diag);
+            } else {
+                number += 1;
+                var hasher = hasher_init;
+                hasher.update(input_digest);
+                hasher.update(&mem.toBytes(mem.nativeToLittle(u32, number)));
+                var digest: BinDigest = undefined;
+                hasher.final(&digest);
+                man.manifest_hex_digest = binToHex(digest);
+                if (unused) |u| {
+                    man.manifest_file = man.cache.manifest_dir.openFile(io, &man.manifest_hex_digest, .{
+                        .lock = .shared,
+                    }) catch |err| switch (err) {
+                        error.FileNotFound => {
+                            man.manifest_file = u[0].manifest_file;
+                            man.manifest_hex_digest = u[1];
+                            man.have_exclusive_lock = true;
+                            unused = null;
+                            return result;
+                        },
+                        error.Canceled => |e| return e,
+                        else => |e| return fail(diag, .{ .manifest_create = e }),
+                    };
+                } else try man.openManifest(diag);
+            }
+            man.shrinkFilesToInput();
+            result = try man.checkLocked(diag);
+            if (result == .hit) return .hit;
+        }
     }
 
     /// Continues as after a miss, to do the work again. Asserts that `want_shared_lock` was `false`
@@ -1043,7 +1104,16 @@ pub const Manifest = struct {
     }
 
     fn shrinkFilesToInput(m: *Manifest) void {
-        if (m.files.count() <= m.input_paths.items.len) return;
+        const inputs_len = m.input_paths.items.len;
+        if (m.files.count() <= inputs_len) {
+            // After a damaged manifest, `contents` can still have the original inputs behind their updated copy.
+            const end = if (inputs_len == 0) 0 else end: {
+                const last = m.files.keys()[inputs_len - 1];
+                break :end @backingInt(last) + File.sizeOf(last.path(m.contents.items).len);
+            };
+            m.contents.shrinkRetainingCapacity(end);
+            return;
+        }
         // Reads from files hash map whose data is destroyed on the next line.
         const off = m.files.keys()[m.input_paths.items.len];
         // Reads from the unshrunken contents whose data is destroyed on the next line.
@@ -2073,22 +2143,6 @@ pub const Manifest = struct {
         self.have_exclusive_lock = false;
     }
 
-    fn upgradeToExclusiveLock(m: *Manifest, diag: *CheckDiagnostic) error{CacheCheckFailed}!bool {
-        if (m.have_exclusive_lock) return false;
-        assert(m.manifest_file != null);
-        const io = m.cache.io;
-
-        if (std.process.can_spawn or !builtin.single_threaded) {
-            const manifest_file = m.manifest_file.?;
-            // Here we intentionally have a period where the lock is released, in case there are
-            // other processes holding a shared lock.
-            manifest_file.unlock(io);
-            manifest_file.lock(io, .exclusive) catch |err| return fail(diag, .{ .manifest_lock = err });
-        }
-        m.have_exclusive_lock = true;
-        return true;
-    }
-
     /// Obtain only the data needed to maintain a lock on the manifest file.
     /// The `Manifest` remains safe to deinit.
     ///
@@ -2509,6 +2563,131 @@ test "check that changing a file causes cache miss" {
         }
 
         try testing.expect(!mem.eql(u8, &digest1, &digest2));
+    }
+}
+
+test "files with other contents than those that a process uses" {
+    if (builtin.os.tag == .wasi) return error.SkipZigTest; // It has no locks.
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const cwd = try std.process.currentPathAlloc(io, testing.allocator);
+    defer testing.allocator.free(cwd);
+
+    var cache: Cache = .{
+        .io = io,
+        .gpa = testing.allocator,
+        .manifest_dir = try tmp.dir.createDirPathOpen(io, "manifests", .{ .open_options = .{ .iterate = true } }),
+        .cwd = cwd,
+    };
+    defer cache.manifest_dir.close(io);
+    cache.addPrefix(.{ .path = null, .handle = Io.Dir.cwd() });
+    const root: Directory = .{ .path = std.testing.TmpDir.parent_dir_path, .handle = tmp.dir };
+    cache.addPrefix(root);
+
+    const S = struct {
+        /// Keeps the lock, as a compiler does until it ends.
+        fn use(c: *Cache, dir: Directory, contents: []const u8, is_hit: bool) !struct { HexDigest, Lock } {
+            try dir.handle.writeFile(c.io, .{ .sub_path = "input", .data = "always the same" });
+            try dir.handle.writeFile(c.io, .{ .sub_path = "discovered", .data = contents });
+            var man = c.obtain();
+            defer man.deinit();
+            _ = try man.addInputPath(.{ .root_dir = dir, .sub_path = "input" }, .{});
+            var diag: Manifest.CheckDiagnostic = undefined;
+            const result = try man.check(&diag, .none);
+            try testing.expectEqual(is_hit, result == .hit);
+            if (is_hit) return .{ man.hitDigestHex(), man.toOwnedLock() };
+            try man.addDiscoveredPath(.{ .discovered_path = .{
+                .unresolved = .{ .root_dir = dir, .sub_path = "discovered" },
+            } });
+            const digest = man.missDigestHex();
+            try man.finalize();
+            return .{ digest, man.toOwnedLock() };
+        }
+
+        fn expectManifests(c: *Cache, expected: usize) !void {
+            var count: usize = 0;
+            var it = c.manifest_dir.iterate();
+            while (try it.next(c.io)) |entry| {
+                if (entry.name.len == hex_digest_len) count += 1;
+            }
+            try testing.expectEqual(expected, count);
+        }
+    };
+
+    const contents = [_][]const u8{ "1", "of the second", "of the third one" };
+    var digests: [contents.len]HexDigest = undefined;
+    {
+        var locks: [2 * contents.len]Lock = undefined;
+        for (0..2) |round| for (contents, &digests, locks[round * contents.len ..][0..contents.len]) |c, *digest, *lock| {
+            const previous = digest.*;
+            digest.*, lock.* = try S.use(&cache, root, c, round > 0);
+            if (round > 0) try testing.expectEqualStrings(&previous, &digest.*);
+        };
+        for (&locks) |*lock| lock.release(io);
+    }
+    try S.expectManifests(&cache, contents.len);
+
+    // If no process uses it any more, the first manifest is replaced, and the others are still found.
+    for ([_]struct { []const u8, bool }{
+        .{ contents[1], true },
+        .{ contents[2], true },
+        .{ contents[0], true },
+        .{ "new", false },
+        .{ contents[1], true },
+        .{ contents[0], false },
+    }) |case| {
+        _, var lock = try S.use(&cache, root, case[0], case[1]);
+        lock.release(io);
+    }
+    try S.expectManifests(&cache, contents.len);
+}
+
+test "a damaged manifest is replaced" {
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cwd = try std.process.currentPathAlloc(io, testing.allocator);
+    defer testing.allocator.free(cwd);
+
+    var cache: Cache = .{
+        .io = io,
+        .gpa = testing.allocator,
+        .manifest_dir = try tmp.dir.createDirPathOpen(io, "manifests", .{}),
+        .cwd = cwd,
+    };
+    defer cache.manifest_dir.close(io);
+    cache.addPrefix(.{ .path = null, .handle = Io.Dir.cwd() });
+    const root: Directory = .{ .path = std.testing.TmpDir.parent_dir_path, .handle = tmp.dir };
+    cache.addPrefix(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "input", .data = "contents" });
+
+    var len: u64 = 0;
+    var digest: HexDigest = undefined;
+    for ([_]Manifest.CheckResult{ .incomplete_manifest, .incomplete_manifest, .hit }, 0..) |expected, i| {
+        var man = cache.obtain();
+        defer man.deinit();
+        _ = try man.addInputPath(.{ .root_dir = root, .sub_path = "input" }, .{});
+        var diag: Manifest.CheckDiagnostic = undefined;
+        try testing.expectEqual(expected, try man.check(&diag, .none));
+        if (expected == .hit) {
+            try testing.expectEqualStrings(&digest, &man.hitDigestHex());
+            continue;
+        }
+        digest = man.missDigestHex();
+        try man.finalize();
+        const manifest_len = (try man.manifest_file.?.stat(io)).size;
+        if (i == 0) {
+            len = manifest_len;
+            // Without the byte that ends it.
+            const file = try cache.manifest_dir.openFile(io, &man.manifest_hex_digest, .{ .mode = .read_write });
+            defer file.close(io);
+            try file.setLength(io, len - 1);
+        } else try testing.expectEqual(len, manifest_len);
     }
 }
 
