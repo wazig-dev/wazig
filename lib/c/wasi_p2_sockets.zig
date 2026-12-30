@@ -27,6 +27,8 @@ pub fn install() void {
         .poll = &socketPoll,
         .pollable = &socketPollable,
         .ioctl = &ioctl,
+        .renumber = &renumber,
+        .renumber_file = &renumberFile,
     };
     installed = &ops_storage;
 }
@@ -67,8 +69,8 @@ fn socketPollable(fd: wasi.fd_t, event: i16) callconv(.c) i32 {
     return p2.socketPollable(fd, event) orelse -1;
 }
 
-/// `poll` for all descriptors. The adapter has the files, but it cannot wait for descriptors, so sockets
-/// and standard input are waited for with `wasi:io/poll`. Files are always ready.
+/// `poll` for all descriptors. The adapter has the files, but it does not know the sockets, so they and
+/// standard input are waited for with `wasi:io/poll`. Files are always ready.
 ///
 /// This uses sockets only through `installed`, so that programs without sockets do not import them.
 pub fn poll(fds_opt: ?[*]p2.SocketPollFd, nfds: usize, timeout: c_int) c_int {
@@ -147,6 +149,25 @@ fn ioctl(fd: wasi.fd_t, request: c_int, result: *c_int) callconv(.c) c_int {
         },
         else => return fail(.INVAL),
     }
+}
+
+/// `fd_renumber` if one of the descriptors is a socket. The adapter does not know the sockets.
+fn renumber(from: wasi.fd_t, to: wasi.fd_t) callconv(.c) wasi.errno_t {
+    // The descriptors of files and standard streams are too low for the table of the sockets.
+    if (p2.isSocketFd(from)) return if (from == to) .SUCCESS else .OPNOTSUPP;
+    const err = wasi.fd_renumber(from, to);
+    if (err == .SUCCESS) _ = p2.socketClose(to);
+    return err;
+}
+
+fn renumberFile(fd: *wasi.fd_t) callconv(.c) wasi.errno_t {
+    const from = fd.*;
+    fd.* += 1;
+    while (p2.isSocketFd(fd.*) or p2.isAdapterFd(fd.*)) fd.* += 1;
+    if (wasi.fd_renumber(from, fd.*) == .SUCCESS) return .SUCCESS;
+    // The adapter cannot have more files.
+    _ = wasi.fd_close(from);
+    return .MFILE;
 }
 
 fn fail(err: wasi.errno_t) c_int {

@@ -643,13 +643,15 @@ fn openatWasi(fd: c_int, path: [*]const u8, oflag: c_int) callconv(.c) c_int {
     const oflags: wasi.oflags_t = @bitCast(@as(u16, @truncate((@as(u32, @bitCast(oflag)) >> 12) & 0xfff)));
 
     var newfd: wasi.fd_t = 0;
-    switch (wasi.path_open(@intCast(fd), lookup_flags, path, path_len, oflags, fs_rights_base, fsb_cur.fs_rights_inheriting, fs_flags, &newfd)) {
-        .SUCCESS => return @intCast(newfd),
-        else => |e| {
-            setErrno(e);
-            return -1;
-        },
+    var err = wasi.path_open(@intCast(fd), lookup_flags, path, path_len, oflags, fs_rights_base, fsb_cur.fs_rights_inheriting, fs_flags, &newfd);
+    if (err == .SUCCESS) {
+        if (socketOps(newfd)) |ops| err = ops.renumber_file(&newfd);
     }
+    if (err != .SUCCESS) {
+        setErrno(err);
+        return -1;
+    }
+    return @intCast(newfd);
 }
 
 fn posixFadviseWasi(fd: c_int, offset: i64, len: i64, advice: c_int) callconv(.c) c_int {
@@ -981,6 +983,11 @@ fn clockNanosleepImpl(clock_id: wasi.clockid_t, flags_arg: c_int, rqtp: *const s
     if (builtin.os.tag == .wasip3) {
         wasi.p3.waitClock(clock_id, timeout, flags_arg != 0);
         return 0;
+    }
+    if (builtin.os.tag == .wasip2) {
+        // This needs less code than `poll_oneoff`.
+        const err = p2.waitClock(.{ .id = clock_id, .timeout = timeout, .precision = 0, .flags = @intCast(flags_arg) });
+        return if (err == .SUCCESS) 0 else @backingInt(E.OPNOTSUPP);
     }
 
     var sub = std.mem.zeroes(wasi.subscription_t);

@@ -7,9 +7,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#include <wasi/api.h>
 #include <wasi/libc.h>
 
 // Standard output can be a file, so this prints to standard error.
@@ -271,6 +273,106 @@ static void test_error_codes(void) {
     CHECK(remove("/files/folder/inner") == 0 && remove("/files/folder") == 0 && remove("/files/other") == 0);
 }
 
+static void test_access_modes(void) {
+    const char *path = "/files/mode";
+    char byte;
+    int fd = open(path, O_WRONLY | O_CREAT, 0666);
+    CHECK(fd >= 0);
+    check_write(fd, "12345");
+    CHECK_FAILS(read(fd, &byte, 1), EBADF);
+    CHECK_FAILS(pread(fd, &byte, 1, 0), EBADF);
+    CHECK(close(fd) == 0);
+    for (int i = 0; i < 2; i++) {
+        fd = open(path, i == 0 ? O_RDONLY : O_RDONLY | O_APPEND);
+        CHECK(fd >= 0);
+        CHECK_FAILS(write(fd, "x", 1), EBADF);
+        CHECK_FAILS(pwrite(fd, "x", 1, 0), EBADF);
+        CHECK(read(fd, &byte, 1) == 1 && byte == '1' && close(fd) == 0);
+    }
+    check_file(path, "12345");
+}
+
+/// `build.zig` gives the folder these names, too.
+static void test_folders(void) {
+    write_file("/files/shared", "x");
+    for (int i = 1; i <= 40; i++) {
+        char path[32];
+        snprintf(path, sizeof(path), "/folder%d/shared", i);
+        check_file(path, "x");
+    }
+}
+
+#ifndef __wasip3__
+/// Preview 3 only has 128 descriptors.
+static void test_many_files(void) {
+    int fds[300];
+    write_file("/files/many", "12345");
+    for (int i = 0; i < 300; i++) {
+        fds[i] = open("/files/many", O_RDWR);
+        CHECK(fds[i] >= 0);
+    }
+    for (int i = 0; i < 300; i++) CHECK(lseek(fds[i], i, SEEK_SET) == i);
+    CHECK(lseek(fds[299], 1, SEEK_SET) == 1);
+    check_write(fds[299], "x");
+    check_file("/files/many", "1x345");
+    CHECK(position(fds[299]) == 2);
+    for (int i = 0; i < 300; i++) CHECK((i == 299 || position(fds[i]) == i) && close(fds[i]) == 0);
+    CHECK_FAILS(close(fds[299]), EBADF);
+}
+
+static __wasi_subscription_t clock_subscription(__wasi_clockid_t clock, uint64_t timeout) {
+    return (__wasi_subscription_t){
+        .userdata = 1,
+        .u = {.tag = __WASI_EVENTTYPE_CLOCK, .u.clock = {.id = clock, .timeout = timeout}},
+    };
+}
+
+static __wasi_subscription_t fd_subscription(__wasi_eventtype_t type, int fd) {
+    return (__wasi_subscription_t){.userdata = 2, .u = {.tag = type, .u.fd_read.file_descriptor = fd}};
+}
+
+/// Only the second subscription is ready.
+static __wasi_event_t poll_second(__wasi_subscription_t second) {
+    __wasi_subscription_t subscriptions[] = {
+        clock_subscription(__WASI_CLOCKID_MONOTONIC, 3600000000000), // an hour
+        second,
+    };
+    __wasi_event_t events[2];
+    __wasi_size_t count;
+    subscriptions[1].userdata = 2;
+    CHECK(__wasi_poll_oneoff(subscriptions, events, 2, &count) == 0 && count == 1);
+    CHECK(events[0].userdata == 2 && events[0].error == 0 && events[0].type == second.u.tag);
+    return events[0];
+}
+
+/// `poll` does not use this function on Preview 2.
+static void test_poll_oneoff(void) {
+    write_file("/files/poll", "12345");
+    int fd = open("/files/poll", O_RDWR), available = -1;
+    CHECK(fd >= 0 && lseek(fd, 2, SEEK_SET) == 2);
+    poll_second(clock_subscription(__WASI_CLOCKID_REALTIME, 20000000));
+    CHECK(poll_second(fd_subscription(__WASI_EVENTTYPE_FD_READ, STDIN_FILENO)).fd_readwrite.nbytes > 0);
+    poll_second(fd_subscription(__WASI_EVENTTYPE_FD_WRITE, STDOUT_FILENO));
+    poll_second(fd_subscription(__WASI_EVENTTYPE_FD_WRITE, fd));
+    __wasi_event_t event = poll_second(fd_subscription(__WASI_EVENTTYPE_FD_READ, fd));
+    CHECK(event.fd_readwrite.nbytes > 0 && event.fd_readwrite.flags == 0);
+    CHECK(ioctl(fd, FIONREAD, &available) == 0);
+#ifdef __wasip2__
+    // Wasmtime's Preview 1 does not know how much there is.
+    CHECK(event.fd_readwrite.nbytes == 3 && available == 3);
+#endif
+    CHECK(lseek(fd, 0, SEEK_END) == 5);
+    event = poll_second(fd_subscription(__WASI_EVENTTYPE_FD_READ, fd));
+    CHECK(event.fd_readwrite.flags == __WASI_EVENTRWFLAGS_FD_READWRITE_HANGUP);
+
+    CHECK(close(fd) == 0);
+    __wasi_subscription_t closed = fd_subscription(__WASI_EVENTTYPE_FD_READ, fd);
+    __wasi_size_t count;
+    CHECK(__wasi_poll_oneoff(&closed, &event, 1, &count) == __WASI_ERRNO_BADF);
+    CHECK(__wasi_poll_oneoff(&closed, &event, 0, &count) == __WASI_ERRNO_INVAL);
+}
+#endif
+
 static void test_arguments(int argc, char **argv) {
     // `build.zig` passes more than fits into the adapter's memory: 150 long arguments, and the numbers from 1 to
     // 40000.
@@ -327,6 +429,12 @@ int test_files(void) {
     test_large_writes();
     test_paths();
     test_error_codes();
+    test_access_modes();
+    test_folders();
+#ifndef __wasip3__
+    test_many_files();
+    test_poll_oneoff();
+#endif
     puts("ok");
     fflush(stdout);
     test_standard_streams();

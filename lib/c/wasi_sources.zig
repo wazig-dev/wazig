@@ -443,12 +443,17 @@ fn wasiFdClose(fd: c_int) c_int {
 // =========================================================================
 fn wasilibcFdRenumberImpl(fd: c_int, newfd: c_int) callconv(.c) c_int {
     wasilibcPopulatePreopensImpl();
-    const rc = wasi.fd_renumber(fd, newfd);
+    const rc = fdRenumber(fd, newfd);
     if (rc != .SUCCESS) {
         std.c._errno().* = @backingInt(rc);
         return -1;
     }
     return 0;
+}
+
+fn fdRenumber(fd: wasi.fd_t, to: wasi.fd_t) wasi.errno_t {
+    if (socketOps(fd) orelse socketOps(to)) |ops| return ops.renumber(fd, to);
+    return wasi.fd_renumber(fd, to);
 }
 
 // =========================================================================
@@ -542,7 +547,7 @@ fn wasiFdReaddir(fd: wasi.fd_t, buf: [*]u8, buf_len: usize, cookie: wasi.dircook
     return @backingInt(wasi.fd_readdir(fd, buf, buf_len, cookie, bufused));
 }
 fn wasiFdRenumber(fd: wasi.fd_t, to: wasi.fd_t) callconv(.c) u16 {
-    return @backingInt(wasi.fd_renumber(fd, to));
+    return @backingInt(fdRenumber(fd, to));
 }
 fn wasiFdSeek(fd: wasi.fd_t, offset: wasi.filedelta_t, whence: wasi.whence_t, newoffset: *wasi.filesize_t) callconv(.c) u16 {
     if (socketOps(fd) != null) return @backingInt(wasi.errno_t.SPIPE);
@@ -599,7 +604,10 @@ fn wasiPathLink(old_fd: wasi.fd_t, old_flags: wasi.lookupflags_t, old_path: [*:0
     return @backingInt(wasi.path_link(old_fd, old_flags, old_path, strlen(old_path), new_fd, new_path, strlen(new_path)));
 }
 fn wasiPathOpen(fd: wasi.fd_t, dirflags: wasi.lookupflags_t, path: [*:0]const u8, oflags: wasi.oflags_t, base: wasi.rights_t, inheriting: wasi.rights_t, fdflags: wasi.fdflags_t, result: *wasi.fd_t) callconv(.c) u16 {
-    return @backingInt(wasi.path_open(fd, dirflags, path, strlen(path), oflags, base, inheriting, fdflags, result));
+    const err = wasi.path_open(fd, dirflags, path, strlen(path), oflags, base, inheriting, fdflags, result);
+    if (err != .SUCCESS) return @backingInt(err);
+    const ops = socketOps(result.*) orelse return @backingInt(err);
+    return @backingInt(ops.renumber_file(result));
 }
 fn wasiPathReadlink(fd: wasi.fd_t, path: [*:0]const u8, buf: [*]u8, buf_len: usize, bufused: *usize) callconv(.c) u16 {
     return @backingInt(wasi.path_readlink(fd, path, strlen(path), buf, buf_len, bufused));

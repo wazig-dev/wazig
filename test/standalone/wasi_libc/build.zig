@@ -565,11 +565,14 @@ fn addFilesTests(
     }
 }
 
-/// Runs the program with an empty folder, and with the arguments that `files.c` expects unless `$2` is empty.
+/// Runs the program with an empty folder, which has 41 names, and with the arguments that `files.c` expects unless
+/// `$2` is empty.
 const run_with_folder =
     \\exe=$1; arguments=$2; shift 2
     \\dir=$(mktemp -d) || exit 1
-    \\set -- "$@" --dir "$dir::/files" "$exe"
+    \\set -- "$@" --dir "$dir::/files"
+    \\for i in $(seq 40); do set -- "$@" --dir "$dir::/folder$i"; done
+    \\set -- "$@" "$exe"
     \\if [ "$arguments" ]; then
     \\    long=$(printf %01000d 0)
     \\    for i in $(seq 150); do set -- "$@" "$long"; done

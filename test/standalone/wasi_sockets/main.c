@@ -15,6 +15,8 @@
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
+#include <wasi/api.h>
+#include <wasi/libc.h>
 
 static void fail(const char *what) {
     fprintf(stderr, "%s: errno=%d (%s)\n", what, errno, strerror(errno));
@@ -568,24 +570,103 @@ static void test_dns(void) {
 
 static void test_file_socket_descriptor_ranges(void) {
 #ifdef __wasip2__
-    int files[256];
+    static int files[600];
+    int first_socket = socket(AF_INET, SOCK_DGRAM, 0);
     size_t count = 0;
     while (count < sizeof(files) / sizeof(files[0])) {
         int fd = open("/files/regular.txt", O_RDONLY);
         if (fd < 0) break;
         files[count++] = fd;
     }
-    check(count >= 128, "adapter descriptor capacity");
+    check(count == sizeof(files) / sizeof(files[0]), "adapter descriptor capacity");
     int socket_fd = socket(AF_INET, SOCK_DGRAM, 0);
     check(socket_fd >= 0 && socket_fd < FD_SETSIZE, "socket descriptor range");
-    for (size_t i = 0; i < count; ++i) check(files[i] != socket_fd, "different descriptors");
+    check(first_socket >= 0 && first_socket != socket_fd, "different sockets");
+    for (size_t i = 0; i < count; ++i) {
+        check(files[i] != first_socket && files[i] != socket_fd, "different descriptors");
+        struct stat info;
+        check(fstat(files[i], &info) == 0 && S_ISREG(info.st_mode), "file descriptor");
+        for (size_t j = 0; j < i; ++j) check(files[i] != files[j], "different files");
+    }
+    check(socket_error(first_socket) == 0 && socket_error(socket_fd) == 0, "socket descriptors");
     char first = 0;
     char last = 0;
     check(read(files[0], &first, 1) == 1 && first == 'r', "read first adapter descriptor");
     check(read(files[count - 1], &last, 1) == 1 && last == 'r', "read last adapter descriptor");
     check(close(socket_fd) == 0, "close high socket descriptor");
+    check(close(first_socket) == 0, "close low socket descriptor");
     for (size_t i = 0; i < count; ++i) check(close(files[i]) == 0, "close adapter descriptor");
 #endif
+}
+
+static int bound_socket(struct sockaddr_in *address) {
+    socklen_t length = sizeof(*address);
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    check(fd >= 0 && bind(fd, (struct sockaddr *)address, length) == 0, "bind socket");
+    check(getsockname(fd, (struct sockaddr *)address, &length) == 0, "bound address");
+    return fd;
+}
+
+/// The descriptor was a socket with this address, and is `regular.txt` now.
+static void check_replaced_socket(int fd, struct sockaddr_in *address) {
+    char text[8] = {0};
+    int type;
+    socklen_t length = sizeof(type);
+    errno = 0;
+    check(getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) == -1 && errno == ENOTSOCK, "replaced socket");
+    check(lseek(fd, 0, SEEK_SET) == 0 && read(fd, text, 7) == 7 && strcmp(text, "regular") == 0, "read replaced socket");
+    // The address is free, so the socket is closed.
+    int other = bound_socket(address);
+    check(other != fd && close(other) == 0, "other socket");
+}
+
+static void test_replace_socket(void) {
+    for (int i = 0; i < 3; ++i) {
+        struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+        int fd = bound_socket(&address);
+        if (i == 2) {
+            FILE *stream = fdopen(fd, "r");
+            check(stream && freopen("/files/regular.txt", "r", stream) == stream && fileno(stream) == fd, "freopen socket");
+            check_replaced_socket(fd, &address);
+            check(fclose(stream) == 0, "close stream");
+        } else {
+            int file = open("/files/regular.txt", O_RDONLY);
+            check(file >= 0, "open file for socket");
+            check((i ? __wasi_fd_renumber(file, fd) : __wasilibc_fd_renumber(file, fd)) == 0, "file replaces socket");
+            errno = 0;
+            check(close(file) == -1 && errno == EBADF, "old descriptor of file");
+            check_replaced_socket(fd, &address);
+            check(close(fd) == 0, "close replaced socket");
+        }
+        errno = 0;
+        check(close(fd) == -1 && errno == EBADF, "replaced socket is closed");
+    }
+
+    // These change nothing.
+    struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    int fd = bound_socket(&address), other = socket(AF_INET, SOCK_DGRAM, 0);
+    int file = open("/files/regular.txt", O_RDONLY), closed = open("/files/regular.txt", O_RDONLY);
+    check(other >= 0 && file >= 0 && closed >= 0 && close(closed) == 0, "descriptors");
+    errno = 0;
+    check(__wasilibc_fd_renumber(closed, fd) == -1 && errno == EBADF, "closed descriptor for socket");
+    check(__wasilibc_fd_renumber(fd, fd) == 0, "socket for itself");
+#ifdef __wasip2__
+    const int targets[] = {STDIN_FILENO, file, closed, other};
+    for (int i = 0; i < 4; ++i) {
+        errno = 0;
+        check(__wasilibc_fd_renumber(fd, targets[i]) == -1 && errno == ENOTSUP, "socket for another descriptor");
+    }
+    char byte;
+    check(read(file, &byte, 1) == 1 && byte == 'r' && socket_error(other) == 0, "other descriptors");
+#else
+    check(__wasilibc_fd_renumber(fd, file) == 0, "socket for a file");
+    fd = file;
+    file = -1;
+#endif
+    struct sockaddr_in name;
+    socklen_t length = sizeof(name);
+    check(getsockname(fd, (struct sockaddr *)&name, &length) == 0 && name.sin_port == address.sin_port, "same socket");
+    check(close(fd) == 0 && close(other) == 0 && (file < 0 || close(file) == 0), "close descriptors");
 }
 
 static void test_socket_errors(void) {
@@ -1067,7 +1148,12 @@ int main(int argc, char **argv) {
 #ifdef __wasip2__
     test_mixed_poll();
 #endif
+    test_replace_socket();
     test_file_socket_descriptor_ranges();
+#ifdef __wasip2__
+    // The adapter has a larger table for files now.
+    test_replace_socket();
+#endif
     test_socket_errors();
     test_reply_after_shutdown();
     test_peek();

@@ -12233,11 +12233,11 @@ fn sleepWasi(t: *Threaded, timeout: Io.Timeout) Io.Cancelable!void {
     var event: w.event_t = undefined;
     var nevents: usize = undefined;
     const syscall: Syscall = try .start();
-    if (native_os == .wasip3) {
-        // This needs less code than `poll_oneoff`.
-        w.p3.waitClock(clock.id, clock.timeout, false);
-    } else {
-        _ = w.poll_oneoff(&in, &event, 1, &nevents);
+    switch (native_os) {
+        // These need less code than `poll_oneoff`.
+        .wasip2 => _ = w.p2.waitClock(clock),
+        .wasip3 => w.p3.waitClock(clock.id, clock.timeout, false),
+        else => _ = w.poll_oneoff(&in, &event, 1, &nevents),
     }
     syscall.finish();
 }

@@ -9,7 +9,7 @@ You may obtain a copy of the License at
 Source provenance:
 - Upstream repository: https://github.com/wazig-dev/zabt (named cataggar/wabt at this commit)
 - Commit: d5c506a7195a1c5b59679ed0f0b0640e3a69f2df
-- The adapters are built from commit a795b3f766a6fb483459a60f1a9c024c54d7968a
+- The adapters are built from commit 2ec7b22d14b05746a6758b1c980aa5cd97d93541
 - Original paths:
   - src/component/**
   - src/tools/component_new.zig (as build_component.zig)

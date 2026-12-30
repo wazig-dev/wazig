@@ -599,9 +599,10 @@ const SocketState = struct {
     nodelay: bool = false,
 };
 
-/// With libc, files belong to the Preview 1 adapter. It uses descriptors up to about 134: the
-/// standard streams, the preopened directories, and 128 files. Many programs do not accept
-/// descriptors from 1024 (`FD_SETSIZE`) on for `select`, so sockets start well below that.
+/// With libc, files belong to the Preview 1 adapter. It uses the lowest free descriptor, after the
+/// standard streams and the preopened directories. Many programs do not accept descriptors from 1024
+/// (`FD_SETSIZE`) on for `select`, so sockets start well below that. If there are so many files that
+/// both would get the same descriptor, `allocSocketFdAtLeast` and `SocketOps.renumber_file` avoid that.
 pub const first_socket_fd: wasi.fd_t = 512;
 const socket_fd_base = first_socket_fd;
 const max_socket_descriptors = 4096;
@@ -622,6 +623,9 @@ pub const SocketOps = extern struct {
     poll: *const fn (wasi.fd_t, i16) callconv(.c) i16,
     pollable: *const fn (wasi.fd_t, i16) callconv(.c) i32,
     ioctl: *const fn (wasi.fd_t, c_int, *c_int) callconv(.c) c_int,
+    renumber: *const fn (wasi.fd_t, wasi.fd_t) callconv(.c) wasi.errno_t,
+    /// Gives a file that was just opened another descriptor, because a socket has the same one.
+    renumber_file: *const fn (*wasi.fd_t) callconv(.c) wasi.errno_t,
 };
 
 pub const SocketPollFd = extern struct {
@@ -701,11 +705,18 @@ fn allocSocketFdAtLeast(sock: *SocketState, min_fd: wasi.fd_t) ?wasi.fd_t {
     if (start >= slots.len) return null;
     for (slots[start..], start..) |slot, i| {
         if (slot == null) {
+            const fd = socket_fd_base + @as(wasi.fd_t, @intCast(i));
+            if (builtin.link_libc and isAdapterFd(fd)) continue;
             slots[i] = sock;
-            return socket_fd_base + @as(wasi.fd_t, @intCast(i));
+            return fd;
         }
     }
     return null;
+}
+
+/// Whether the Preview 1 adapter has a file or directory with this descriptor.
+pub fn isAdapterFd(fd: wasi.fd_t) bool {
+    return wasi.fd_renumber(fd, fd) == .SUCCESS;
 }
 
 fn allocSocketFd(sock: *SocketState) ?wasi.fd_t {
