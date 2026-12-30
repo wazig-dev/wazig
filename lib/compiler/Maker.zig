@@ -881,7 +881,7 @@ pub fn main(init: process.Init.Minimal) !void {
                 defer if (is_fs_watching) @panic("(zig build system) TODO file watching cannot be canceled without blocking");
 
                 const first_event: Event = if (pending_message) |header| .{ .message = header } else e: {
-                    try select.concurrent(.message, Server.receiveMessage, .{s});
+                    try select.concurrent(.message, receiveMessage, .{s});
                     break :e try select.await();
                 };
                 pending_message = null;
@@ -908,7 +908,7 @@ pub fn main(init: process.Init.Minimal) !void {
                                 defer gpa.free(steps);
                                 if (body.flags.watch and !Watch.have_impl) fatal("file watching is unavailable", .{});
 
-                                try select.concurrent(.message, Server.receiveMessage, .{s});
+                                try select.concurrent(.message, receiveMessage, .{s});
 
                                 maker.watch = body.flags.watch;
                                 maker.prepare(steps, &configure_source_files) catch |err| switch (err) {
@@ -4072,6 +4072,12 @@ fn installSymLinksInner(
     // libfoo.so to libfoo.so.1
     name_only_path.root_dir.handle.symLinkAtomic(io, filename_major_only, name_only_path.sub_path, .{}) catch |err|
         return step.fail(maker, "failed symlinking {f} to {s}: {t}", .{ name_only_path, filename_major_only, err });
+}
+
+fn receiveMessage(s: *Server) Reader.Error!Client.Message.Header {
+    // If this gets canceled, the part of the header that has arrived stays in the buffer.
+    try s.in.fill(@sizeOf(Client.Message.Header));
+    return s.receiveMessage();
 }
 
 fn cleanExit(io: Io, scanned_config: *const ScannedConfig) void {

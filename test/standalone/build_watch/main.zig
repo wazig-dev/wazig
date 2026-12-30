@@ -3,6 +3,7 @@
 //! writes its result there. The test `refused` checks what `zig build` shows.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 
 const build_zig =
@@ -159,16 +160,21 @@ fn testCompiler(init: std.process.Init, maker: []const u8, compiler: []const u8,
     try change(io, arena, "input", "11");
 
     if (mode == .server) {
-        // A new configuration needs a new request.
-        for (0..10) |_| {
+        // A new configuration needs a new request. A change can be too early, like in `changeUntil`.
+        for (0..5) |_| {
             try cwd.writeFile(io, .{ .sub_path = "build.zig", .data = build_zig ++ "\n// changed" });
-            if (try waitForMessage(io, arena, .bsp_configuration, 2, 100) != null) break;
+            if (try waitForMessage(io, arena, .bsp_configuration, 2, 600) != null) break;
         } else return fail(io, arena, "no new configuration");
         try requestBuild(io, arena, child.stdin.?, 2);
     } else {
         try change(io, arena, "src/main.zig", import ++ "// 12 many files");
     }
     try change(io, arena, "src/main.zig", import ++ "// 13");
+
+    if (builtin.os.tag == .windows and mode == .watch) {
+        const log = try cwd.readFileAlloc(io, "log", arena, .unlimited);
+        if (std.mem.find(u8, log, "overflowed") == null) return fail(io, arena, "the test wrote too few files");
+    }
 }
 
 /// The server waits for more changes before it runs `build.zig` again. It must not lose the message of
@@ -285,7 +291,7 @@ fn change(io: Io, arena: std.mem.Allocator, path: []const u8, data: []const u8) 
 
 fn changeUntil(io: Io, arena: std.mem.Allocator, path: []const u8, data: []const u8, result: []const u8) !void {
     // `zig build` only notices changes after the last update is done. So if nothing happens, try again.
-    for (0..30) |_| {
+    for (0..100) |_| {
         try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data });
         if (try wasSeen(io, arena, result, 10)) return;
     }
