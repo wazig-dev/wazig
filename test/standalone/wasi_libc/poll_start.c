@@ -9,6 +9,7 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+#include <wasi/libc.h>
 #include <wasi/poll-waitables.h>
 
 #define CHECK(ok) \
@@ -409,6 +410,34 @@ static void test_stdin(void) {
     end(&other);
 }
 
+/// The host reuses the numbers of dropped handles, the last one first. After many new handles there are no gaps,
+/// so the last number shows how many handles there are.
+static int count_handles(void) {
+    int32_t sets[100];
+    for (int i = 0; i < 100; i++) sets[i] = waitable_set_new();
+    for (int i = 99; i >= 0; i--) waitable_set_drop(sets[i]);
+    return sets[99] - 100;
+}
+
+/// Something that replaces standard input ends the wait for it.
+static void test_replaced_stdin(void) {
+    struct pair pair = connect_pair();
+    START(wait, 0, POLLIN);
+    int handles = count_handles();
+    CHECK(__wasilibc_fd_renumber(pair.server, 0) == 0);
+    CHECK(finish(&wait) == 0);
+    // The stream and the future of standard input.
+    CHECK(count_handles() == handles - 2);
+    start(&wait);
+    CHECK(!wait.ready && write(2, "in", 2) == 2 && send(pair.client, "socket", 6, 0) == 6);
+    CHECK(finish(&wait) == 1 && wait.fds[0].revents == POLLIN);
+    CHECK(has_input(0, "socket"));
+    CHECK(close(0) == 0 && close(pair.client) == 0);
+    start(&wait);
+    CHECK(wait.ready && finish_now(&wait) == 1 && wait.fds[0].revents == POLLNVAL);
+    end(&wait);
+}
+
 static void test_no_wait(void) {
     int32_t set = waitable_set_new();
     int ready = -1;
@@ -449,6 +478,7 @@ int main(void) {
     test_udp();
     test_stdin();
     test_no_wait();
+    test_replaced_stdin();
     puts("ok");
     return 0;
 }

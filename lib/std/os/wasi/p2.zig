@@ -879,6 +879,9 @@ var stdout_handle: i32 = -1;
 var stderr_handle: i32 = -1;
 
 var fd_table: [max_fds]FdEntry = @splat(.{});
+/// Whether `fd_renumber` has replaced standard input, output, or error. If so, only `fd_table` counts for this
+/// descriptor, also after it has been closed.
+var replaced_streams: [3]bool = @splat(false);
 var preopens_initialized: bool = false;
 var preopens_count: usize = 0;
 
@@ -932,9 +935,15 @@ fn initPreopens() void {
     }
 }
 
+/// Whether this is standard input, output, or error, and not a descriptor that has replaced it.
+fn isStdStream(fd: wasi.fd_t) bool {
+    return fd >= 0 and fd <= 2 and !replaced_streams[@intCast(fd)];
+}
+
+/// Returns null for the standard streams too.
 fn getFdEntry(fd: wasi.fd_t) ?*FdEntry {
     initPreopens();
-    if (fd < 3) return null;
+    if (fd < 0) return null;
     const idx: usize = @intCast(fd);
     if (idx >= max_fds) return null;
     if (!fd_table[idx].in_use) return null;
@@ -1200,8 +1209,7 @@ pub fn fd_allocate(fd: wasi.fd_t, offset: wasi.filesize_t, len: wasi.filesize_t)
 }
 
 pub fn fd_close(fd: wasi.fd_t) callconv(.c) wasi.errno_t {
-    if (fd < 0) return .BADF;
-    if (fd <= 2) return .SUCCESS;
+    if (isStdStream(fd)) return .SUCCESS;
     if (getSocket(fd) != null) return socketClose(fd);
     const entry = getFdEntry(fd) orelse return .BADF;
     invalidateStreams(entry);
@@ -1221,8 +1229,7 @@ pub fn fd_datasync(fd: wasi.fd_t) callconv(.c) wasi.errno_t {
 }
 
 pub fn fd_fdstat_get(fd: wasi.fd_t, buf: *wasi.fdstat_t) callconv(.c) wasi.errno_t {
-    if (fd < 0) return .BADF;
-    if (fd <= 2) {
+    if (isStdStream(fd)) {
         buf.* = .{
             .fs_filetype = .CHARACTER_DEVICE,
             .fs_flags = .{},
@@ -1295,14 +1302,13 @@ pub fn fd_fdstat_set_flags(fd: wasi.fd_t, flags: wasi.fdflags_t) callconv(.c) wa
 pub fn fd_fdstat_set_rights(fd: wasi.fd_t, fs_rights_base: wasi.rights_t, fs_rights_inheriting: wasi.rights_t) callconv(.c) wasi.errno_t {
     _ = fs_rights_base;
     _ = fs_rights_inheriting;
-    if (fd >= 0 and fd <= 2) return .SUCCESS;
+    if (isStdStream(fd)) return .SUCCESS;
     _ = getFdEntry(fd) orelse return .BADF;
     return .SUCCESS;
 }
 
 pub fn fd_filestat_get(fd: wasi.fd_t, buf: *wasi.filestat_t) callconv(.c) wasi.errno_t {
-    if (fd < 0) return .BADF;
-    if (fd <= 2) {
+    if (isStdStream(fd)) {
         buf.* = .{
             .dev = 0,
             .ino = 0,
@@ -1386,7 +1392,7 @@ pub fn fd_pread(
     nread: *usize,
 ) callconv(.c) wasi.errno_t {
     nread.* = 0;
-    if (fd >= 0 and fd <= 2) return .SPIPE;
+    if (isStdStream(fd)) return .SPIPE;
     const entry = getFdEntry(fd) orelse return .BADF;
 
     var stream_ret: [8]u8 align(4) = @splat(0);
@@ -1537,7 +1543,7 @@ pub fn fd_pwrite(
     nwritten: *usize,
 ) callconv(.c) wasi.errno_t {
     nwritten.* = 0;
-    if (fd >= 0 and fd <= 2) return .SPIPE;
+    if (isStdStream(fd)) return .SPIPE;
     const entry = getFdEntry(fd) orelse return .BADF;
     invalidateReadStreamsForEntry(entry);
 
@@ -1589,8 +1595,7 @@ pub fn fd_read(
     nread: *usize,
 ) callconv(.c) wasi.errno_t {
     nread.* = 0;
-    if (fd == 0) return readStdin(iovs, iovs_len, nread);
-    if (fd == 1 or fd == 2) return .BADF;
+    if (fd == 0 and isStdStream(fd)) return readStdin(iovs, iovs_len, nread);
 
     if (getSocket(fd)) |sock| {
         var flags: SockMsgFlags = .{};
@@ -1724,12 +1729,12 @@ pub fn fd_readdir(
 
 pub fn fd_renumber(from: wasi.fd_t, to: wasi.fd_t) callconv(.c) wasi.errno_t {
     if (from == to) {
-        if (from >= 0 and from <= 2) return .SUCCESS;
+        if (isStdStream(from)) return .SUCCESS;
         _ = getFdEntry(from) orelse return .BADF;
         return .SUCCESS;
     }
     const from_entry = getFdEntry(from) orelse return .BADF;
-    if (to < 3) return .BADF;
+    if (to < 0) return .BADF;
     const to_idx: usize = @intCast(to);
     if (to_idx >= max_fds) return .BADF;
     if (from_entry.is_preopen or fd_table[to_idx].is_preopen) return .OPNOTSUPP;
@@ -1742,6 +1747,7 @@ pub fn fd_renumber(from: wasi.fd_t, to: wasi.fd_t) callconv(.c) wasi.errno_t {
 
     fd_table[to_idx] = from_entry.*;
     from_entry.* = .{};
+    if (to_idx < replaced_streams.len) replaced_streams[to_idx] = true;
     return .SUCCESS;
 }
 
@@ -1751,7 +1757,7 @@ pub fn fd_seek(
     whence: wasi.whence_t,
     newoffset: *wasi.filesize_t,
 ) callconv(.c) wasi.errno_t {
-    if (fd >= 0 and fd <= 2) return .SPIPE;
+    if (isStdStream(fd)) return .SPIPE;
     const entry = getFdEntry(fd) orelse return .BADF;
 
     const base: i64 = switch (whence) {
@@ -1787,7 +1793,7 @@ pub fn fd_sync(fd: wasi.fd_t) callconv(.c) wasi.errno_t {
 }
 
 pub fn fd_tell(fd: wasi.fd_t, newoffset: *wasi.filesize_t) callconv(.c) wasi.errno_t {
-    if (fd >= 0 and fd <= 2) return .SPIPE;
+    if (isStdStream(fd)) return .SPIPE;
     const entry = getFdEntry(fd) orelse return .BADF;
     newoffset.* = entry.position;
     return .SUCCESS;
@@ -1800,8 +1806,7 @@ pub fn fd_write(
     nwritten: *usize,
 ) callconv(.c) wasi.errno_t {
     nwritten.* = 0;
-    if (fd == 0) return .BADF;
-    if (fd == 1 or fd == 2) {
+    if (fd != 0 and isStdStream(fd)) {
         const stream = if (fd == 1) getStdoutHandle() else getStderrHandle();
         return writeOutputStreamIovs(stream, iovs, iovs_len, nwritten);
     }

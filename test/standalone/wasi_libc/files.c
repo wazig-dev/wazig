@@ -289,7 +289,6 @@ static int test_closed_pipe(void) {
     return 0;
 }
 
-#ifndef __wasip3__
 /// The input is "standard input\n".
 static void test_standard_streams(void) {
     char line[32];
@@ -311,8 +310,11 @@ static void test_standard_streams(void) {
     CHECK(freopen("/files/out", "a", stdout) == stdout && puts("three") >= 0 && fclose(stdout) == 0);
     CHECK_FAILS(write(STDOUT_FILENO, "x", 1), EBADF);
     check_file("/files/out", "one\ntwo\nthree\n");
+
+    CHECK(freopen("/files/err", "w", stderr) == stderr && !isatty(STDERR_FILENO));
+    CHECK(fputs("four\n", stderr) >= 0);
+    check_file("/files/err", "four\n");
 }
-#endif
 
 #ifdef REACTOR
 __attribute__((export_name("test-files")))
@@ -327,9 +329,7 @@ int test_files(void) {
     test_error_codes();
     puts("ok");
     fflush(stdout);
-#ifndef __wasip3__
     test_standard_streams();
-#endif
     return 0;
 }
 

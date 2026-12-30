@@ -182,6 +182,38 @@ fn verifyFilesystem(io: Io) !void {
     try testing.expectError(error.FileNotFound, cwd.statFile(io, base_dir, .{}));
 }
 
+/// A file replaces standard input. Nothing can restore it, so this has to be the last test.
+fn verifyReplacedStdin(io: Io) !void {
+    const wasi = std.os.wasi;
+    const stdin = Io.File.stdin().handle;
+    const path = "wasip2_e2e_stdin.txt";
+    const cwd = Io.Dir.cwd();
+    defer cwd.deleteFile(io, path) catch {};
+
+    var buffer: [16]u8 = undefined;
+    const iovs = [_]wasi.iovec_t{.{ .base = &buffer, .len = buffer.len }};
+    const text = [_]wasi.ciovec_t{.{ .base = "text", .len = 4 }};
+    var len: usize = undefined;
+    var position: wasi.filesize_t = undefined;
+    var fdstat: wasi.fdstat_t = undefined;
+
+    const file = try cwd.createFile(io, path, .{ .read = true });
+    try testing.expectEqual(.SPIPE, wasi.fd_tell(stdin, &position));
+    try testing.expectEqual(.SUCCESS, wasi.fd_renumber(file.handle, stdin));
+    try testing.expectEqual(.SUCCESS, wasi.fd_write(stdin, &text, text.len, &len));
+    try testing.expectEqual(.SUCCESS, wasi.fd_tell(stdin, &position));
+    try testing.expectEqual(4, position);
+    try testing.expectEqual(.SUCCESS, wasi.fd_seek(stdin, 1, .SET, &position));
+    try testing.expectEqual(.SUCCESS, wasi.fd_read(stdin, &iovs, iovs.len, &len));
+    try testing.expectEqualStrings("ext", buffer[0..len]);
+    try testing.expectEqual(.SUCCESS, wasi.fd_fdstat_get(stdin, &fdstat));
+    try testing.expectEqual(.REGULAR_FILE, fdstat.fs_filetype);
+
+    try testing.expectEqual(.SUCCESS, wasi.fd_close(stdin));
+    try testing.expectEqual(.BADF, wasi.fd_read(stdin, &iovs, iovs.len, &len));
+    try testing.expectEqual(.BADF, wasi.fd_fdstat_get(stdin, &fdstat));
+}
+
 fn verifyWasmAllocator() !void {
     const gpa = std.heap.wasm_allocator;
 
@@ -239,6 +271,7 @@ pub fn main(init: std.process.Init) !void {
     try verifyRandom(io);
     try verifyFilesystem(io);
     try verifyWasmAllocator();
+    try verifyReplacedStdin(io);
 }
 
 test "wasip2 target tags" {
@@ -281,4 +314,8 @@ test "wasip2 filesystem operations" {
 
 test "wasip2 dynamic memory allocation" {
     try verifyWasmAllocator();
+}
+
+test "wasip2 replaced standard input" {
+    try verifyReplacedStdin(testing.io);
 }

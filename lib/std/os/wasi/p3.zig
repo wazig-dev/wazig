@@ -2309,6 +2309,9 @@ pub const State = extern struct {
     async_polls: ?*AsyncPoll = null,
     async_poll_lock: u32 = 0,
     stdin_peek: StdinPeek = .{},
+    /// Whether `fd_renumber` has replaced standard input, output, or error. If so, only `fd_table` counts for
+    /// this descriptor, also after it has been closed.
+    replaced_streams: [3]bool = @splat(false),
 };
 
 /// A read from standard input that `poll` started. If the time is over before there is input, it
@@ -2326,8 +2329,9 @@ const StdinPeek = extern struct {
     start: usize = 0,
     end: usize = 0,
     buffer: [*]u8 = undefined,
-    /// Not null after the first `poll`, so that programs without `poll` do not need `read`.
+    /// Not null after the first `poll`, so that programs without `poll` do not need these functions.
     read_fn: ?*const fn (*StdinPeek, []u8, *usize) ?wasi.errno_t = null,
+    discard_fn: ?*const fn (*StdinPeek) void = null,
 
     var static_buffer: [1024]u8 = undefined;
 
@@ -2340,6 +2344,7 @@ const StdinPeek = extern struct {
             peek.future = pair[1];
             peek.buffer = &static_buffer;
             peek.read_fn = &read;
+            peek.discard_fn = &discard;
             peek.state = .pending;
             const rc: u32 = @truncate(stream_u8.@"read-async"(peek.stream, peek.buffer, static_buffer.len));
             if (rc != BLOCKED) peek.finish(rc);
@@ -2371,6 +2376,15 @@ const StdinPeek = extern struct {
         if (count == input.len) peek.state = if (peek.is_last) .ended else .none;
         nread.* = count;
         return if (count != 0) .SUCCESS else null;
+    }
+
+    /// Cancels the read, and drops its result. The stream must not be in a waitable set.
+    fn discard(peek: *StdinPeek) void {
+        // This also returns the result of a read that has completed without an event so far.
+        if (peek.state == .pending) peek.finish(streamU8CancelRead(peek.stream));
+        // If the input is not at its end, `finish` has already dropped the future.
+        if (peek.state != .none and peek.is_last) future_stdin.@"drop-readable"(peek.future);
+        peek.state = .none;
     }
 
     fn event(peek: *const StdinPeek, userdata: wasi.userdata_t) wasi.event_t {
@@ -2418,9 +2432,15 @@ fn initPreopens() void {
     }
 }
 
+/// Whether this is standard input, output, or error, and not a descriptor that has replaced it.
+fn isStdStream(fd: wasi.fd_t) bool {
+    return fd >= 0 and fd <= 2 and !globalState().replaced_streams[@intCast(fd)];
+}
+
+/// Returns null for the standard streams too.
 fn getFdEntry(fd: wasi.fd_t) ?*FdEntry {
     initPreopens();
-    if (fd < 3) return null;
+    if (fd < 0) return null;
     const idx: usize = @intCast(fd);
     if (idx >= max_fds) return null;
     const s = globalState();
@@ -2500,8 +2520,7 @@ fn clearFdEntryFields(entry: *FdEntry) void {
 }
 
 fn acquireSocket(fd: wasi.fd_t) struct { sock: ?*SocketState, err: wasi.errno_t } {
-    if (fd < 0) return .{ .sock = null, .err = .BADF };
-    if (fd <= 2) return .{ .sock = null, .err = .NOTSOCK };
+    if (isStdStream(fd)) return .{ .sock = null, .err = .NOTSOCK };
     const entry = lockFd(fd) orelse return .{ .sock = null, .err = .BADF };
     if (entry.kind == .file) {
         unlockFdEntry(entry);
@@ -2768,8 +2787,7 @@ pub fn fd_allocate(fd: wasi.fd_t, offset: wasi.filesize_t, len: wasi.filesize_t)
 }
 
 pub fn fd_close(fd: wasi.fd_t) callconv(.c) wasi.errno_t {
-    if (fd < 0) return .BADF;
-    if (fd <= 2) return .SUCCESS;
+    if (isStdStream(fd)) return .SUCCESS;
     const entry = lockFd(fd) orelse return .BADF;
     if (entry.kind != .file) {
         const sock = entry.sock;
@@ -2800,8 +2818,7 @@ pub fn fd_datasync(fd: wasi.fd_t) callconv(.c) wasi.errno_t {
 }
 
 pub fn fd_fdstat_get(fd: wasi.fd_t, buf: *wasi.fdstat_t) callconv(.c) wasi.errno_t {
-    if (fd < 0) return .BADF;
-    if (fd <= 2) {
+    if (isStdStream(fd)) {
         buf.* = .{
             .fs_filetype = .CHARACTER_DEVICE,
             .fs_flags = .{},
@@ -2877,14 +2894,13 @@ pub fn fd_fdstat_set_flags(fd: wasi.fd_t, flags: wasi.fdflags_t) callconv(.c) wa
 pub fn fd_fdstat_set_rights(fd: wasi.fd_t, fs_rights_base: wasi.rights_t, fs_rights_inheriting: wasi.rights_t) callconv(.c) wasi.errno_t {
     _ = fs_rights_base;
     _ = fs_rights_inheriting;
-    if (fd >= 0 and fd <= 2) return .SUCCESS;
+    if (isStdStream(fd)) return .SUCCESS;
     _ = getFdEntry(fd) orelse return .BADF;
     return .SUCCESS;
 }
 
 pub fn fd_filestat_get(fd: wasi.fd_t, buf: *wasi.filestat_t) callconv(.c) wasi.errno_t {
-    if (fd < 0) return .BADF;
-    if (fd <= 2) {
+    if (isStdStream(fd)) {
         buf.* = .{
             .dev = 0,
             .ino = 0,
@@ -2961,7 +2977,7 @@ pub fn fd_pread(
     nread: *usize,
 ) callconv(.c) wasi.errno_t {
     nread.* = 0;
-    if (fd >= 0 and fd <= 2) return .SPIPE;
+    if (isStdStream(fd)) return .SPIPE;
     const entry = getFdEntry(fd) orelse return .BADF;
     if (entry.kind != .file) return .SPIPE;
 
@@ -3061,7 +3077,7 @@ pub fn fd_pwrite(
     nwritten: *usize,
 ) callconv(.c) wasi.errno_t {
     nwritten.* = 0;
-    if (fd >= 0 and fd <= 2) return .SPIPE;
+    if (isStdStream(fd)) return .SPIPE;
     const entry = lockFd(fd) orelse return .BADF;
     defer unlockFdEntry(entry);
     if (entry.kind != .file) return .SPIPE;
@@ -3075,7 +3091,7 @@ pub fn fd_read(
     nread: *usize,
 ) callconv(.c) wasi.errno_t {
     nread.* = 0;
-    if (fd == 0) {
+    if (fd == 0 and isStdStream(fd)) {
         for (0..iovs_len) |i| {
             const iov = iovs[i];
             if (iov.len == 0) continue;
@@ -3113,8 +3129,6 @@ pub fn fd_read(
         }
         return .SUCCESS;
     }
-
-    if (fd == 1 or fd == 2) return .BADF;
 
     const entry = lockFd(fd) orelse return .BADF;
     if (entry.kind != .file) {
@@ -3286,11 +3300,11 @@ pub fn fd_readdir(
 
 pub fn fd_renumber(from: wasi.fd_t, to: wasi.fd_t) callconv(.c) wasi.errno_t {
     if (from == to) {
-        if (from >= 0 and from <= 2) return .SUCCESS;
+        if (isStdStream(from)) return .SUCCESS;
         _ = getFdEntry(from) orelse return .BADF;
         return .SUCCESS;
     }
-    if (from < 3 or to < 3) return .BADF;
+    if (from < 0 or to < 0) return .BADF;
     const from_idx: usize = @intCast(from);
     const to_idx: usize = @intCast(to);
     if (from_idx >= max_fds or to_idx >= max_fds) return .BADF;
@@ -3300,6 +3314,7 @@ pub fn fd_renumber(from: wasi.fd_t, to: wasi.fd_t) callconv(.c) wasi.errno_t {
     const first_idx = @min(from_idx, to_idx);
     const second_idx = @max(from_idx, to_idx);
     var replaced_sock: ?*SocketState = null;
+    var replaced_stdin = false;
     {
         lockFdEntry(&s.fd_table[first_idx]);
         defer unlockFdEntry(&s.fd_table[first_idx]);
@@ -3325,9 +3340,21 @@ pub fn fd_renumber(from: wasi.fd_t, to: wasi.fd_t) callconv(.c) wasi.errno_t {
         to_entry.* = from_entry.*;
         to_entry.lock = saved_to_lock;
         clearFdEntryFields(from_entry);
+        if (isStdStream(to)) {
+            s.replaced_streams[to_idx] = true;
+            replaced_stdin = to == 0;
+        }
     }
     if (replaced_sock) |sk| {
         if (s.sock_ops) |o| o.close(sk);
+    }
+    // If another thread has the lock, it reads or polls. As on Linux, it still does that with standard input, so
+    // this must not wait for it.
+    const peek = &s.stdin_peek;
+    if (replaced_stdin and tryLockWord(&peek.lock)) {
+        defer unlockWord(&peek.lock);
+        endAsyncPoll(&peek.poll);
+        if (peek.discard_fn) |discard| discard(peek);
     }
     return .SUCCESS;
 }
@@ -3338,7 +3365,7 @@ pub fn fd_seek(
     whence: wasi.whence_t,
     newoffset: *wasi.filesize_t,
 ) callconv(.c) wasi.errno_t {
-    if (fd >= 0 and fd <= 2) return .SPIPE;
+    if (isStdStream(fd)) return .SPIPE;
     const entry = lockFd(fd) orelse return .BADF;
     defer unlockFdEntry(entry);
     if (entry.kind != .file) return .SPIPE;
@@ -3377,7 +3404,7 @@ pub fn fd_sync(fd: wasi.fd_t) callconv(.c) wasi.errno_t {
 }
 
 pub fn fd_tell(fd: wasi.fd_t, newoffset: *wasi.filesize_t) callconv(.c) wasi.errno_t {
-    if (fd >= 0 and fd <= 2) return .SPIPE;
+    if (isStdStream(fd)) return .SPIPE;
     const entry = getFdEntry(fd) orelse return .BADF;
     if (entry.kind != .file) return .SPIPE;
     newoffset.* = entry.position;
@@ -3391,8 +3418,7 @@ pub fn fd_write(
     nwritten: *usize,
 ) callconv(.c) wasi.errno_t {
     nwritten.* = 0;
-    if (fd == 0) return .BADF;
-    if (fd == 1 or fd == 2) {
+    if (fd != 0 and isStdStream(fd)) {
         const pair = stream_u8.new();
         const rx: i32 = @bitCast(@as(u32, @truncate(pair)));
         const tx: i32 = @bitCast(@as(u32, @truncate(pair >> 32)));
@@ -3736,7 +3762,7 @@ fn pollOneoffNoSockets(
                 }
             },
             .FD_READ, .FD_WRITE => {
-                if (isStdinRead(sub)) {
+                if (isStdinRead(sub) and isStdStream(0)) {
                     has_stdin = true;
                     continue;
                 }
@@ -3828,6 +3854,8 @@ fn pollOneoffNoSockets(
     return .SUCCESS;
 }
 
+/// Whether this is for standard input, unless `isStdStream` says that something has replaced it. Another thread can
+/// do that during a poll.
 fn isStdinRead(sub: wasi.subscription_t) bool {
     return sub.u.tag == .FD_READ and sub.u.u.fd_read.fd == 0;
 }
@@ -3877,10 +3905,7 @@ fn clockRelativeTimeoutNs(clock_id: wasi.clockid_t, timeout: u64, is_abstime: bo
 
 /// Returns null if the descriptor can never become ready.
 fn evalNonSocketFdPoll(userdata: wasi.userdata_t, tag: wasi.eventtype_t, fd: wasi.fd_t) ?wasi.event_t {
-    if (fd < 0) {
-        return .{ .userdata = userdata, .@"error" = .BADF, .type = tag, .fd_readwrite = .{ .nbytes = 0, .flags = 0 } };
-    }
-    if (fd <= 2) {
+    if (isStdStream(fd)) {
         // Reading from standard input is handled by the caller.
         if (fd == 0 or tag == .FD_READ) return null;
         return .{ .userdata = userdata, .@"error" = .SUCCESS, .type = tag, .fd_readwrite = .{ .nbytes = 4096, .flags = 0 } };
@@ -5739,7 +5764,7 @@ inline fn startPoll(
                         num_wr_locked += 1;
                     }
                 }
-            } else if (isStdinRead(sub)) {
+            } else if (isStdinRead(sub) and isStdStream(0)) {
                 has_stdin = true;
             } else if (evalNonSocketFdPoll(sub.userdata, sub.u.tag, fd) != null) {
                 has_ready_file = true;
@@ -5859,7 +5884,7 @@ inline fn startPoll(
                 }
             },
             .FD_READ => {
-                if (isStdinRead(sub)) {
+                if (isStdinRead(sub) and isStdStream(0)) {
                     if (!has_stdin_lock) {
                         slots[i].kind = .inactive;
                     } else if (peek.poll) |other| {
@@ -7615,8 +7640,7 @@ pub const PollErrorStatus = struct {
 /// Non-intrusive fd validity / error / hangup check for `poll(events == 0)` and
 /// `select(errorfds)` without pulling socket imports into non-socket binaries.
 pub fn fdPollErrorStatus(fd: wasi.fd_t) PollErrorStatus {
-    if (fd < 0) return .{ .valid = false, .has_err = false, .has_hup = false };
-    if (fd <= 2) return .{ .valid = true, .has_err = false, .has_hup = false };
+    if (isStdStream(fd)) return .{ .valid = true, .has_err = false, .has_hup = false };
     const entry = getFdEntry(fd) orelse return .{ .valid = false, .has_err = false, .has_hup = false };
     if (entry.kind == .file) return .{ .valid = true, .has_err = false, .has_hup = false };
     const sk = entry.sock orelse return .{ .valid = false, .has_err = false, .has_hup = false };

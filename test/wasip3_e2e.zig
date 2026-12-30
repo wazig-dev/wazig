@@ -300,6 +300,78 @@ fn verifyFilesystem(io: Io) !void {
     try testing.expectError(error.FileNotFound, cwd.statFile(io, base_dir, .{}));
 }
 
+/// Files replace standard input, twice. Nothing can restore it, so this has to be the last test.
+fn verifyReplacedStdin(io: Io) !void {
+    const wasi = std.os.wasi;
+    const stdin = Io.File.stdin().handle;
+    const path = "wasip3_e2e_stdin.txt";
+    const cwd = Io.Dir.cwd();
+    defer cwd.deleteFile(io, path) catch {};
+
+    var buffer: [16]u8 = undefined;
+    const iovs = [_]wasi.iovec_t{.{ .base = &buffer, .len = buffer.len }};
+    var len: usize = undefined;
+    var position: wasi.filesize_t = undefined;
+    var filestat: wasi.filestat_t = undefined;
+    var fdstat: wasi.fdstat_t = undefined;
+
+    try testing.expectEqual(.SPIPE, wasi.fd_tell(stdin, &position));
+    try testing.expectEqual(.BADF, wasi.fd_renumber(9999, stdin));
+    try testing.expectEqual(.SPIPE, wasi.fd_tell(stdin, &position));
+    for ([_][]const u8{ "first", "second" }) |content| {
+        const file = try cwd.createFile(io, path, .{ .read = true });
+        try file.writeStreamingAll(io, content);
+        try testing.expectEqual(.SUCCESS, wasi.fd_renumber(file.handle, stdin));
+        try testing.expectEqual(.BADF, wasi.fd_tell(file.handle, &position));
+
+        try testing.expectEqual(.SUCCESS, wasi.fd_tell(stdin, &position));
+        try testing.expectEqual(content.len, position);
+        try testing.expectEqual(.SUCCESS, wasi.fd_seek(stdin, 1, .SET, &position));
+        try testing.expectEqual(.SUCCESS, wasi.fd_read(stdin, &iovs, iovs.len, &len));
+        try testing.expectEqualStrings(content[1..], buffer[0..len]);
+        const written = [_]wasi.ciovec_t{.{ .base = "+", .len = 1 }};
+        try testing.expectEqual(.SUCCESS, wasi.fd_write(stdin, &written, written.len, &len));
+        try testing.expectEqual(.SUCCESS, wasi.fd_pwrite(stdin, &written, written.len, 0, &len));
+        try testing.expectEqual(.SUCCESS, wasi.fd_pread(stdin, &iovs, iovs.len, content.len - 1, &len));
+        try testing.expectEqualStrings(&.{ content[content.len - 1], '+' }, buffer[0..len]);
+        try testing.expectEqual(.SUCCESS, wasi.fd_sync(stdin));
+
+        try testing.expectEqual(.SUCCESS, wasi.fd_filestat_get(stdin, &filestat));
+        try testing.expectEqual(.REGULAR_FILE, filestat.filetype);
+        try testing.expectEqual(content.len + 1, filestat.size);
+        try testing.expectEqual(.SUCCESS, wasi.fd_fdstat_set_flags(stdin, .{ .APPEND = true }));
+        try testing.expectEqual(.SUCCESS, wasi.fd_fdstat_get(stdin, &fdstat));
+        try testing.expectEqual(.REGULAR_FILE, fdstat.fs_filetype);
+        try testing.expect(fdstat.fs_flags.APPEND);
+        try testing.expectEqual(.NOTSOCK, wasi.sock_shutdown(stdin, .{ .RD = true }));
+        try testing.expectEqual(.SUCCESS, try pollInput(stdin));
+    }
+
+    try testing.expectEqual(.SUCCESS, wasi.fd_close(stdin));
+    try testing.expectEqual(.BADF, wasi.fd_close(stdin));
+    try testing.expectEqual(.BADF, wasi.fd_read(stdin, &iovs, iovs.len, &len));
+    try testing.expectEqual(.BADF, wasi.fd_pread(stdin, &iovs, iovs.len, 0, &len));
+    try testing.expectEqual(.BADF, wasi.fd_tell(stdin, &position));
+    try testing.expectEqual(.BADF, wasi.fd_filestat_get(stdin, &filestat));
+    try testing.expectEqual(.BADF, wasi.fd_fdstat_get(stdin, &fdstat));
+    try testing.expectEqual(.BADF, wasi.fd_renumber(stdin, stdin));
+    try testing.expectEqual(.BADF, wasi.sock_shutdown(stdin, .{ .RD = true }));
+    try testing.expectEqual(.BADF, try pollInput(stdin));
+}
+
+/// Waits for input without a limit, and returns the error of the event.
+fn pollInput(fd: std.os.wasi.fd_t) !std.os.wasi.errno_t {
+    const wasi = std.os.wasi;
+    var subscription = std.mem.zeroes(wasi.subscription_t);
+    subscription.u.tag = .FD_READ;
+    subscription.u.u.fd_read.fd = fd;
+    var event: wasi.event_t = undefined;
+    var count: usize = undefined;
+    try testing.expectEqual(.SUCCESS, wasi.poll_oneoff(&subscription, &event, 1, &count));
+    try testing.expectEqual(1, count);
+    return event.@"error";
+}
+
 fn verifyWasmAllocator() !void {
     const gpa = std.heap.wasm_allocator;
 
@@ -365,6 +437,7 @@ pub fn main(init: std.process.Init) !void {
         try verifyLibcCoopPthreads();
         try verifyLibcSockets();
     }
+    try verifyReplacedStdin(io);
 }
 
 threadlocal var e2e_tls_counter: u32 = 100;
@@ -1087,6 +1160,10 @@ test "wasip3 sockets and DNS (Zig std.Io.net & p3)" {
 test "wasip3 sockets and DNS (POSIX libc)" {
     if (!builtin.link_libc) return error.SkipZigTest;
     try verifyLibcSockets();
+}
+
+test "wasip3 replaced standard input" {
+    try verifyReplacedStdin(testing.io);
 }
 
 fn verifySocketsZig(io: Io) !void {
