@@ -17229,3 +17229,33 @@ LAST(vector_5_bool, Vector_5_bool)
 typedef __float128 Vector_2_f128 __attribute__((ext_vector_type(2)));
 LAST(vector_2_f128, Vector_2_f128)
 #endif
+#if defined __x86_64__
+typedef unsigned __int128 Vector_1_u128 __attribute__((ext_vector_type(1)));
+typedef unsigned __int128 Vector_2_u128 __attribute__((ext_vector_type(2)));
+typedef unsigned __int128 Vector_3_u128 __attribute__((ext_vector_type(3)));
+LAST(vector_1_u128, Vector_1_u128)
+LAST(vector_2_u128, Vector_2_u128)
+LAST(vector_3_u128, Vector_3_u128)
+LAST(vector_32_bool, Vector_32_bool)
+LAST(vector_64_bool, Vector_64_bool)
+
+// On Windows, the arguments after the fourth are on the stack.
+#define FIFTH(name, type) \
+    type c_fifth_##name(int a, int b, int c, int d, type e) { \
+        if (a + b + c + d == 10) return e; \
+        return ~e; \
+    } \
+    type c_call_fifth_##name(type (*fifth)(int, int, int, int, type), type e) { \
+        return fifth(1, 2, 3, 4, e); \
+    }
+FIFTH(vector_8_bool, Vector_8_bool)
+FIFTH(vector_16_bool, Vector_16_bool)
+FIFTH(vector_32_bool, Vector_32_bool)
+FIFTH(vector_64_bool, Vector_64_bool)
+#if !defined _MSC_VER
+typedef long double Vector_2_f80 __attribute__((ext_vector_type(2)));
+typedef long double Vector_4_f80 __attribute__((ext_vector_type(4)));
+LAST(vector_2_f80, Vector_2_f80)
+LAST(vector_4_f80, Vector_4_f80)
+#endif
+#endif

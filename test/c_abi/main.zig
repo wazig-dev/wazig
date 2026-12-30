@@ -17944,9 +17944,34 @@ test "vectors of bool as variadic arguments" {
     };
 }
 
-test "structs with padding or f80, and vectors of f128 or an odd number of bools" {
+test "vectors of bools after other arguments" {
+    if (builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+
+    inline for (.{ u8, u16, u32, u64 }, .{ 0x9d, 0x9abc, 0x89abcdef, 0x0123456789abcdef }) |Bits, bits| {
+        const V = @Vector(@bitSizeOf(Bits), bool);
+        const Fifth = fn (c_int, c_int, c_int, c_int, V) callconv(.c) V;
+        const name = std.fmt.comptimePrint("vector_{d}_bool", .{@bitSizeOf(Bits)});
+        const c_fifth = @extern(*const Fifth, .{ .name = "c_fifth_" ++ name });
+        const c_call_fifth = @extern(*const fn (*const Fifth, V) callconv(.c) V, .{ .name = "c_call_fifth_" ++ name });
+        const S = struct {
+            fn fifth(a: c_int, b: c_int, c: c_int, d: c_int, e: V) callconv(.c) V {
+                return if (a + b + c + d == 10) e else ~e;
+            }
+            fn last(_: V, _: V, _: V, _: V, _: V, _: V, _: V, _: V, i: V) callconv(.c) V {
+                return i;
+            }
+        };
+        const expected: Bits = bits;
+        const other: V = @splat(false);
+        try expectEqual(expected, @as(Bits, @bitCast(S.last(other, other, other, other, other, other, other, other, @bitCast(expected)))));
+        try expectEqual(expected, @as(Bits, @bitCast(c_fifth(1, 2, 3, 4, @bitCast(expected)))));
+        try expectEqual(expected, @as(Bits, @bitCast(c_call_fifth(&S.fifth, @bitCast(expected)))));
+    }
+}
+
+test "structs with padding or f80, and vectors of large elements or bools" {
     const S = struct {
-        fn check(comptime T: type, comptime name: []const u8, a: T, b: T, c: T) !void {
+        fn check(comptime T: type, comptime name: []const u8, a: T, b: T, comptime c: T) !void {
             const Last = fn (T, T, T) callconv(.c) T;
             const c_last = @extern(*const Last, .{ .name = "c_last_" ++ name });
             const c_call_last = @extern(*const fn (*const Last, T, T, T) callconv(.c) T, .{ .name = "c_call_last_" ++ name });
@@ -17954,7 +17979,11 @@ test "structs with padding or f80, and vectors of f128 or an odd number of bools
                 fn last(_: T, _: T, x: T) callconv(.c) T {
                     return x;
                 }
+                fn constant() callconv(.c) T {
+                    return c;
+                }
             };
+            try expectEqual(c, static.constant());
             try expectEqual(c, c_last(a, b, c));
             try expectEqual(c, c_call_last(&static.last, a, b, c));
         }
@@ -17974,6 +18003,65 @@ test "structs with padding or f80, and vectors of f128 or an odd number of bools
     }
     if (builtin.cpu.arch == .x86_64 and builtin.os.tag != .windows and have_f128)
         try S.check(@Vector(2, f128), "vector_2_f128", .{ 1, 2 }, .{ 3, 4 }, .{ 5, 6 });
+    if (builtin.cpu.arch == .x86_64) {
+        const x: u128 = 0x0123456789abcdef_fedcba9876543210;
+        try S.check(@Vector(1, u128), "vector_1_u128", .{x}, .{x + 1}, .{x + 2});
+        try S.check(@Vector(2, u128), "vector_2_u128", .{ x, x + 1 }, .{ x + 2, x + 3 }, .{ x + 4, x + 5 });
+        try S.check(@Vector(3, u128), "vector_3_u128", @splat(x), @splat(x + 1), .{ x + 2, x + 3, x + 4 });
+        try S.check(@Vector(32, bool), "vector_32_bool", @splat(true), @splat(false), @bitCast(@as(u32, 0x89abcdef)));
+        try S.check(@Vector(64, bool), "vector_64_bool", @splat(true), @splat(false), @bitCast(@as(u64, 0x0123456789abcdef)));
+        if (have_f80) {
+            if (builtin.zig_backend != .stage2_llvm or builtin.os.tag == .windows) // https://github.com/wazig-dev/wazig/issues/383
+                try S.check(@Vector(2, f80), "vector_2_f80", .{ 1, 2 }, .{ 3, 4 }, .{ 5, 6 });
+            try S.check(@Vector(4, f80), "vector_4_f80", @splat(1), @splat(2), .{ 3, 4, 5, 6 });
+        }
+    }
+}
+
+test "vector of f80 as the result" {
+    if (builtin.cpu.arch != .x86_64 or !have_f80) return error.SkipZigTest;
+
+    const S = struct {
+        fn elements(a: f80, b: f80) callconv(.c) @Vector(2, f80) {
+            return .{ b, a };
+        }
+    };
+    try expectEqual(@Vector(2, f80){ 2, 1 }, S.elements(1, 2));
+}
+
+test "the first variadic argument" {
+    if (builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+
+    const S = struct {
+        const Big = extern struct { a: [3]u64 };
+
+        fn afterVector(_: @Vector(1, u128), ...) callconv(.c) u64 {
+            var ap = @cVaStart();
+            defer @cVaEnd(&ap);
+            return @cVaArg(&ap, u64);
+        }
+        fn afterFive(_: c_int, _: c_int, _: c_int, _: c_int, _: c_int, ...) callconv(.c) u64 {
+            var ap = @cVaStart();
+            defer @cVaEnd(&ap);
+            return @cVaArg(&ap, u64);
+        }
+        fn withPointerForResult(_: c_int, ...) callconv(.c) Big {
+            var ap = @cVaStart();
+            defer @cVaEnd(&ap);
+            return .{ .a = @splat(@cVaArg(&ap, u64)) };
+        }
+        fn floats(_: c_int, ...) callconv(.c) @Vector(4, f80) {
+            var ap = @cVaStart();
+            defer @cVaEnd(&ap);
+            return @cVaArg(&ap, @Vector(4, f80));
+        }
+    };
+    const x: u64 = 0x0123_4567_89ab_cdef;
+    try expectEqual(x, S.afterVector(.{1}, x));
+    try expectEqual(x, S.afterFive(1, 2, 3, 4, 5, x));
+    try expectEqual(S.Big{ .a = @splat(x) }, S.withPointerForResult(1, x));
+    if (builtin.zig_backend != .stage2_llvm and builtin.os.tag != .windows)
+        try expectEqual(@Vector(4, f80){ 1, 2, 3, 4 }, S.floats(1, @Vector(4, f80){ 1, 2, 3, 4 }));
 }
 
 const preserve_none_cc: ?std.lang.CallingConvention = if (builtin.zig_backend != .stage2_llvm)

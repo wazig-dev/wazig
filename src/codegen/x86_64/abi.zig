@@ -143,10 +143,16 @@ pub fn classifyWindows(init_ty: Type, zcu: *Zcu, target: *const std.Target, ctx:
             const len = ty.vectorLen(zcu);
             if (len == 0) return .none;
             const elem_ty = ty.childType(zcu);
+            // Unlike the integer itself, `@Vector(1, u128)` is in two registers.
+            if (elem_ty.isAbiInt(zcu) and elem_ty.abiSize(zcu) > 8)
+                return if (ctx == .ret and elem_ty.abiSize(zcu) * len > 16) .memory else .integer_per_element;
             if (len == 1) {
                 ty = elem_ty;
                 continue;
             }
+            // Each element is in memory, like the float itself.
+            if (elem_ty.isRuntimeFloat() and elem_ty.floatBits(target) == 80)
+                return if (ctx == .ret) .memory else .sse_per_xword;
             const reg_size: u64, const split_class: Class = if (target.cpu.has(.x86, .avx512f))
                 .{ 64, .sse_per_zword }
             else if (target.cpu.has(.x86, .avx))
@@ -157,7 +163,13 @@ pub fn classifyWindows(init_ty: Type, zcu: *Zcu, target: *const std.Target, ctx:
                 if (len > reg_size) return if (ctx == .arg) .integer_per_element else .memory;
                 if (!std.math.isPowerOfTwo(len))
                     return if (ctx == .ret and len > Win64.c_abi_int_return_regs.len) .memory else .integer_per_element;
-                return .bool_vector_mask;
+                // From 16 elements on, the mask has a byte for each. For some processors, clang splits it.
+                if (len == 64 and target.cpu.has(.x86, .prefer_256_bit)) return .sse_per_yword;
+                return if (ctx == .ret) .bool_vector_mask else switch (len) {
+                    else => .sse_per_xword,
+                    32 => .sse_per_yword,
+                    64 => .sse_per_zword,
+                };
             }
             const elem_size = elem_ty.abiSize(zcu);
             const unaligned_size = elem_size * len;
