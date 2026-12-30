@@ -661,14 +661,12 @@ pub fn claimUnresolved(self: *Object, elf_file: *Elf) void {
         const esym_index = @as(u32, @intCast(first_global + i));
         const esym = self.symtab.items[esym_index];
         if (esym.st_shndx != elf.SHN_UNDEF) continue;
-        if (elf_file.symbol(self.resolveSymbol(esym_index, elf_file)) != null) continue;
+        if (elf_file.symbol(self.resolveSymbol(esym_index, elf_file))) |other| {
+            other.mergeUndefined(esym, elf_file);
+            continue;
+        }
 
-        const is_import = blk: {
-            if (!elf_file.isEffectivelyDynLib()) break :blk false;
-            const vis: elf.STV = @fromBackingInt(@intCast(@as(u3, @truncate(esym.st_other))));
-            if (vis == .HIDDEN) break :blk false;
-            break :blk true;
-        };
+        const is_import = elf_file.importsUndefined(esym);
 
         sym.value = 0;
         sym.ref = .{ .index = 0, .file = 0 };
@@ -688,7 +686,10 @@ pub fn claimUnresolvedRelocatable(self: *Object, elf_file: *Elf) void {
         const esym_index = @as(u32, @intCast(first_global + i));
         const esym = self.symtab.items[esym_index];
         if (esym.st_shndx != elf.SHN_UNDEF) continue;
-        if (elf_file.symbol(self.resolveSymbol(esym_index, elf_file)) != null) continue;
+        if (elf_file.symbol(self.resolveSymbol(esym_index, elf_file))) |other| {
+            other.mergeUndefined(esym, elf_file);
+            continue;
+        }
 
         sym.value = 0;
         sym.ref = .{ .index = 0, .file = 0 };
@@ -740,7 +741,7 @@ pub fn markImportsExports(self: *Object, elf_file: *Elf) void {
         const vis: elf.STV = @fromBackingInt(@intCast(@as(u3, @truncate(sym.elfSym(elf_file).st_other))));
         if (vis == .HIDDEN) continue;
         if (file == .shared_object and !sym.isAbs(elf_file)) {
-            sym.flags.import = true;
+            sym.markImported(self.symtab.items[idx]);
             continue;
         }
         if (file.index() == self.index) {

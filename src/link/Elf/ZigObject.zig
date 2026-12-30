@@ -610,15 +610,16 @@ pub fn claimUnresolved(self: *ZigObject, elf_file: *Elf) void {
         const global = &self.symbols.items[index];
         const esym = self.symtab.items(.elf_sym)[index];
         if (esym.st_shndx != elf.SHN_UNDEF) continue;
-        if (elf_file.symbol(self.resolveSymbol(@intCast(i | global_symbol_bit), elf_file)) != null) continue;
+        if (elf_file.symbol(self.resolveSymbol(@intCast(i | global_symbol_bit), elf_file))) |sym| {
+            // A hidden symbol cannot be in a shared library, even if one has a symbol with the name.
+            const is_hidden = esym.st_other == @backingInt(elf.STV.HIDDEN);
+            if (!is_hidden or sym.file(elf_file).? != .shared_object) {
+                sym.mergeUndefined(esym, elf_file);
+                continue;
+            }
+        }
 
-        const is_import = blk: {
-            if (!elf_file.isEffectivelyDynLib()) break :blk false;
-            const vis: elf.STV = @fromBackingInt(@intCast(@as(u3, @truncate(esym.st_other))));
-            if (vis == .HIDDEN) break :blk false;
-            break :blk true;
-        };
-
+        const is_import = elf_file.importsUndefined(esym);
         global.value = 0;
         global.ref = .{ .index = 0, .file = 0 };
         global.esym_index = @intCast(index);
@@ -636,7 +637,10 @@ pub fn claimUnresolvedRelocatable(self: ZigObject, elf_file: *Elf) void {
         const global = &self.symbols.items[index];
         const esym = self.symtab.items(.elf_sym)[index];
         if (esym.st_shndx != elf.SHN_UNDEF) continue;
-        if (elf_file.symbol(self.resolveSymbol(@intCast(i | global_symbol_bit), elf_file)) != null) continue;
+        if (elf_file.symbol(self.resolveSymbol(@intCast(i | global_symbol_bit), elf_file))) |sym| {
+            sym.mergeUndefined(esym, elf_file);
+            continue;
+        }
 
         global.value = 0;
         global.ref = .{ .index = 0, .file = 0 };
@@ -671,11 +675,12 @@ pub fn markLive(self: *ZigObject, elf_file: *Elf) void {
     for (self.global_symbols.items, 0..) |index, i| {
         const global = self.symbols.items[index];
         const esym = self.symtab.items(.elf_sym)[index];
-        if (esym.st_bind() == elf.STB_WEAK) continue;
 
         const ref = self.resolveSymbol(@intCast(i | global_symbol_bit), elf_file);
         const sym = elf_file.symbol(ref) orelse continue;
         const file = sym.file(elf_file).?;
+        // A weak use does not add a member of a static library.
+        if (esym.st_bind() == elf.STB_WEAK and file != .shared_object) continue;
         const should_keep = esym.st_shndx == elf.SHN_UNDEF or
             (esym.st_shndx == elf.SHN_COMMON and global.elfSym(elf_file).st_shndx != elf.SHN_COMMON);
         if (should_keep and !file.isAlive()) {
@@ -686,7 +691,7 @@ pub fn markLive(self: *ZigObject, elf_file: *Elf) void {
 }
 
 pub fn markImportsExports(self: *ZigObject, elf_file: *Elf) void {
-    for (0..self.global_symbols.items.len) |i| {
+    for (self.global_symbols.items, 0..) |index, i| {
         const ref = self.resolveSymbol(@intCast(i | global_symbol_bit), elf_file);
         const sym = elf_file.symbol(ref) orelse continue;
         const file = sym.file(elf_file).?;
@@ -694,7 +699,7 @@ pub fn markImportsExports(self: *ZigObject, elf_file: *Elf) void {
         const vis: elf.STV = @fromBackingInt(@intCast(@as(u3, @truncate(sym.elfSym(elf_file).st_other))));
         if (vis == .HIDDEN) continue;
         if (file == .shared_object and !sym.isAbs(elf_file)) {
-            sym.flags.import = true;
+            sym.markImported(self.symtab.items(.elf_sym)[index]);
             continue;
         }
         if (file.index() == self.index) {
@@ -949,14 +954,7 @@ pub fn navSymbol(
     const ip = &zcu.intern_pool;
     const nav = ip.getNav(nav_index);
     if (nav.getExtern(ip)) |@"extern"| {
-        const sym_index = try zo.getGlobalSymbol(
-            elf_file,
-            nav.name.toSlice(ip),
-            @"extern".lib_name.toSlice(ip),
-        );
-        if (@"extern".linkage == .weak) {
-            zo.symbol(sym_index).flags.weak = true;
-        }
+        const sym_index = try zo.getExternSymbol(elf_file, nav.name.toSlice(ip), @"extern");
         if (nav.resolved.?.@"threadlocal") {
             zo.symbol(sym_index).flags.is_tls = true;
         }
@@ -1658,11 +1656,7 @@ pub fn updateNav(
     switch (ip.indexToKey(nav.resolved.?.value)) {
         else => {},
         .@"extern" => |@"extern"| {
-            const sym_index = try self.getGlobalSymbol(
-                elf_file,
-                nav.name.toSlice(ip),
-                @"extern".lib_name.toSlice(ip),
-            );
+            const sym_index = try self.getExternSymbol(elf_file, nav.name.toSlice(ip), @"extern");
             if (nav.resolved.?.@"threadlocal" and elf_file.base.comp.config.any_non_single_threaded) {
                 self.symbol(sym_index).flags.is_tls = true;
             }
@@ -1977,11 +1971,40 @@ pub fn updateLineNumber(self: *ZigObject, pt: Zcu.PerThread, ti_id: InternPool.T
 
 pub fn getGlobalSymbol(self: *ZigObject, elf_file: *Elf, name: []const u8, lib_name: ?[]const u8) !u32 {
     _ = lib_name;
+    return self.getGlobalSymbolLinkage(elf_file, name, .strong);
+}
+
+fn getExternSymbol(self: *ZigObject, elf_file: *Elf, name: []const u8, @"extern": InternPool.Key.Extern) !u32 {
+    // The address of a thread-local variable is never null, so it needs a definition.
+    const linkage = if (@"extern".is_threadlocal) .strong else @"extern".linkage;
+    const sym_index = try self.getGlobalSymbolLinkage(elf_file, name, linkage);
+    if (linkage == .weak and @"extern".visibility == .hidden) {
+        // Then it is null without a definition. The dynamic linker must not look for one.
+        const esym = &self.symtab.items(.elf_sym)[self.symbol(sym_index).esym_index];
+        if (esym.st_shndx == elf.SHN_UNDEF) esym.st_other = @backingInt(elf.STV.HIDDEN);
+    }
+    return sym_index;
+}
+
+/// A symbol without a definition is only weak if all of its uses are.
+fn getGlobalSymbolLinkage(
+    self: *ZigObject,
+    elf_file: *Elf,
+    name: []const u8,
+    linkage: std.lang.GlobalLinkage,
+) !u32 {
     const gpa = elf_file.base.comp.gpa;
     const off = try self.strtab.insert(gpa, name);
     const lookup_gop = try self.globals_lookup.getOrPut(gpa, off);
     if (!lookup_gop.found_existing) {
         lookup_gop.value_ptr.* = try self.newGlobalSymbol(gpa, off);
+    }
+    const sym = self.symbol(lookup_gop.value_ptr.*);
+    const esym = &self.symtab.items(.elf_sym)[sym.esym_index];
+    if (esym.st_shndx == elf.SHN_UNDEF and (linkage == .strong or !lookup_gop.found_existing)) {
+        sym.flags.weak = linkage == .weak;
+        const bind: u8 = if (linkage == .weak) elf.STB_WEAK else elf.STB_GLOBAL;
+        esym.st_info = bind << 4 | esym.st_type();
     }
     return lookup_gop.value_ptr.*;
 }

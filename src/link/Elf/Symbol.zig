@@ -37,6 +37,29 @@ pub fn isAbs(symbol: Symbol, elf_file: *Elf) bool {
         file_ptr != .linker_defined;
 }
 
+/// Whether this is a weak symbol of an executable that nothing defines, neither the executable nor the
+/// shared libraries it is linked with. The dynamic linker may still find one. Without it, it is null.
+pub fn isUndefinedWeakImport(symbol: Symbol, elf_file: *Elf) bool {
+    return symbol.flags.import and !elf_file.isEffectivelyDynLib() and
+        symbol.file(elf_file).? != .shared_object;
+}
+
+/// For a symbol which a shared library defines. `use` is the symbol of the file which uses it.
+/// If all uses are weak, the output also works with a version of the library that does not define it.
+pub fn markImported(symbol: *Symbol, use: elf.Elf64_Sym) void {
+    symbol.flags.weak = use.st_bind() == elf.STB_WEAK and (symbol.flags.weak or !symbol.flags.import);
+    symbol.flags.import = true;
+}
+
+/// For another use of a symbol that already belongs to a file. Without a definition, it is only weak if
+/// all uses are weak.
+pub fn mergeUndefined(symbol: *Symbol, use: elf.Elf64_Sym, elf_file: *Elf) void {
+    // In an executable, a strong use is an error, unless it is in a section that is not in the output.
+    if (elf_file.base.isExe()) return;
+    if (use.st_bind() == elf.STB_WEAK or symbol.file(elf_file).? == .shared_object) return;
+    if (symbol.elfSym(elf_file).st_shndx == elf.SHN_UNDEF) symbol.flags.weak = false;
+}
+
 pub fn outputShndx(symbol: Symbol, elf_file: *Elf) ?u32 {
     if (symbol.mergeSubsection(elf_file)) |msub|
         return if (msub.alive) msub.mergeSection(elf_file).output_section_index else null;
@@ -155,6 +178,12 @@ pub fn address(symbol: Symbol, opts: struct { plt: bool = true, trampoline: bool
         return atom_ptr.address(elf_file) + symbol.value;
     }
     return symbol.value;
+}
+
+/// The address for code and data that need to know it before the program starts. A stub for calls of a
+/// symbol that may be null does not count.
+pub fn staticAddress(symbol: Symbol, elf_file: *Elf) i64 {
+    return symbol.address(.{ .plt = !symbol.isUndefinedWeakImport(elf_file) }, elf_file);
 }
 
 pub fn outputSymtabIndex(symbol: Symbol, elf_file: *Elf) ?u32 {
@@ -286,7 +315,7 @@ pub fn setOutputSym(symbol: Symbol, elf_file: *Elf, out: *elf.Elf64_Sym) void {
     const st_bind: u8 = blk: {
         if (symbol.isLocal(elf_file)) break :blk 0;
         if (symbol.flags.weak) break :blk elf.STB_WEAK;
-        if (file_ptr == .shared_object) break :blk elf.STB_GLOBAL;
+        if (file_ptr == .shared_object or esym.st_shndx == elf.SHN_UNDEF) break :blk elf.STB_GLOBAL;
         break :blk esym.st_bind();
     };
     const st_shndx: u16 = blk: {

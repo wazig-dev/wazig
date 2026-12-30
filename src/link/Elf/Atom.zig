@@ -481,8 +481,10 @@ fn absRelocAction(symbol: *const Symbol, elf_file: *Elf) RelocAction {
     return table[output][data];
 }
 
-fn dynAbsRelocAction(symbol: *const Symbol, elf_file: *Elf) RelocAction {
+fn dynAbsRelocAction(self: Atom, symbol: *const Symbol, elf_file: *Elf) RelocAction {
     if (symbol.isIFunc(elf_file)) return .ifunc;
+    if (symbol.isUndefinedWeakImport(elf_file) and
+        self.inputShdr(elf_file).sh_flags & elf.SHF_WRITE != 0) return .dynrel;
     // zig fmt: off
     const table: [3][4]RelocAction = .{
         //  Abs    Local       Import data   Import func
@@ -510,7 +512,7 @@ fn outputType(elf_file: *Elf) u2 {
 }
 
 fn dataType(symbol: *const Symbol, elf_file: *Elf) u2 {
-    if (symbol.isAbs(elf_file)) return 0;
+    if (symbol.isAbs(elf_file) or symbol.isUndefinedWeakImport(elf_file)) return 0;
     if (!symbol.flags.import) return 1;
     if (symbol.type(elf_file) != elf.STT_FUNC) return 2;
     return 3;
@@ -597,7 +599,8 @@ fn reportUndefined(
     if (rel_esym.st_shndx == elf.SHN_UNDEF and
         rel_esym.st_bind() == elf.STB_GLOBAL and
         sym.esym_index > 0 and
-        !sym.flags.import and
+        // Another file can have a weak use of the same symbol.
+        (!sym.flags.import or sym.isUndefinedWeakImport(elf_file)) and
         esym.st_shndx == elf.SHN_UNDEF)
     {
         const idx = switch (file_ptr) {
@@ -704,7 +707,7 @@ fn resolveDynAbsReloc(
     const cpu_arch = elf_file.getTarget().cpu.arch;
     const P: u64 = @intCast(self.address(elf_file) + @as(i64, @intCast(rel.r_offset)));
     const A = rel.r_addend;
-    const S = target.address(.{}, elf_file);
+    const S = target.staticAddress(elf_file);
     const is_writeable = self.inputShdr(elf_file).sh_flags & elf.SHF_WRITE != 0;
 
     const num_dynrelocs = switch (self.file(elf_file).?) {
@@ -955,7 +958,7 @@ const x86_64 = struct {
 
         switch (r_type) {
             .@"64" => {
-                try atom.scanReloc(symbol, rel, dynAbsRelocAction(symbol, elf_file), elf_file);
+                try atom.scanReloc(symbol, rel, atom.dynAbsRelocAction(symbol, elf_file), elf_file);
             },
 
             .@"32",
@@ -1074,7 +1077,7 @@ const x86_64 = struct {
                 try atom.resolveDynAbsReloc(
                     target,
                     rel,
-                    dynAbsRelocAction(target, elf_file),
+                    atom.dynAbsRelocAction(target, elf_file),
                     elf_file,
                     code,
                     r_offset,
@@ -1082,8 +1085,13 @@ const x86_64 = struct {
             },
 
             .PLT32 => mem.writeInt(i32, code[r_offset..][0..4], @as(i32, @intCast(S + A - P)), .little),
-            .PC32 => mem.writeInt(i32, code[r_offset..][0..4], @as(i32, @intCast(S + A - P)), .little),
-            .PC64 => mem.writeInt(i64, code[r_offset..][0..8], S + A - P, .little),
+            .PC32 => mem.writeInt(
+                i32,
+                code[r_offset..][0..4],
+                @as(i32, @intCast(target.staticAddress(elf_file) + A - P)),
+                .little,
+            ),
+            .PC64 => mem.writeInt(i64, code[r_offset..][0..8], target.staticAddress(elf_file) + A - P, .little),
 
             .GOTPCREL => mem.writeInt(i32, code[r_offset..][0..4], @as(i32, @intCast(G + GOT + A - P)), .little),
             .GOTPC32 => mem.writeInt(i32, code[r_offset..][0..4], @as(i32, @intCast(GOT + A - P)), .little),
@@ -1107,8 +1115,18 @@ const x86_64 = struct {
                 mem.writeInt(i32, code[r_offset..][0..4], @as(i32, @intCast(G + GOT + A - P)), .little);
             },
 
-            .@"32" => mem.writeInt(u32, code[r_offset..][0..4], @as(u32, @truncate(@as(u64, @intCast(S + A)))), .little),
-            .@"32S" => mem.writeInt(i32, code[r_offset..][0..4], @as(i32, @truncate(S + A)), .little),
+            .@"32" => mem.writeInt(
+                u32,
+                code[r_offset..][0..4],
+                @as(u32, @truncate(@as(u64, @intCast(target.staticAddress(elf_file) + A)))),
+                .little,
+            ),
+            .@"32S" => mem.writeInt(
+                i32,
+                code[r_offset..][0..4],
+                @as(i32, @truncate(target.staticAddress(elf_file) + A)),
+                .little,
+            ),
 
             .TPOFF32 => mem.writeInt(i32, code[r_offset..][0..4], @as(i32, @truncate(S + A - TP)), .little),
             .TPOFF64 => mem.writeInt(i64, code[r_offset..][0..8], S + A - TP, .little),
@@ -1499,7 +1517,7 @@ const aarch64 = struct {
 
         switch (r_type) {
             .ABS64 => {
-                try atom.scanReloc(symbol, rel, dynAbsRelocAction(symbol, elf_file), elf_file);
+                try atom.scanReloc(symbol, rel, atom.dynAbsRelocAction(symbol, elf_file), elf_file);
             },
             .ADR_PREL_PG_HI21 => {
                 try atom.scanReloc(symbol, rel, pcRelocAction(symbol, elf_file), elf_file);
@@ -1587,7 +1605,7 @@ const aarch64 = struct {
                 try atom.resolveDynAbsReloc(
                     target,
                     rel,
-                    dynAbsRelocAction(target, elf_file),
+                    atom.dynAbsRelocAction(target, elf_file),
                     elf_file,
                     code_buffer,
                     r_offset,
@@ -1781,7 +1799,7 @@ const riscv = struct {
 
         switch (r_type) {
             .@"32" => try atom.scanReloc(symbol, rel, absRelocAction(symbol, elf_file), elf_file),
-            .@"64" => try atom.scanReloc(symbol, rel, dynAbsRelocAction(symbol, elf_file), elf_file),
+            .@"64" => try atom.scanReloc(symbol, rel, atom.dynAbsRelocAction(symbol, elf_file), elf_file),
             .HI20 => try atom.scanReloc(symbol, rel, absRelocAction(symbol, elf_file), elf_file),
 
             .CALL_PLT => if (symbol.flags.import) {
@@ -1837,7 +1855,7 @@ const riscv = struct {
                 try atom.resolveDynAbsReloc(
                     target,
                     rel,
-                    dynAbsRelocAction(target, elf_file),
+                    atom.dynAbsRelocAction(target, elf_file),
                     elf_file,
                     code,
                     r_offset,

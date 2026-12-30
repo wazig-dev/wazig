@@ -86,6 +86,9 @@ default_version_globals: std.array_hash_map.Custom(Symbol.Global.Index, void, vo
 /// Set of all strong undef globals which we have also not yet seen defined in any input DSO. We
 /// maintain this set to allow efficient reporting of "undefined global symbol" errors.
 unknown_globals: std.array_hash_map.Auto(Symbol.Global.Index, void),
+/// Global symbols without a type which something calls, and which had no definition when it was added.
+/// `flush` gives them a PLT entry if they still have none, and then empties this.
+untyped_calls: std.array_hash_map.Auto(Symbol.Global.Index, void),
 /// Key is a global which has multiple definitions, one an actual definition for that global, and
 /// the other because it is an alias for another global (see `Symbol.Global.Index.resolveAlias`).
 defined_alias_globals: std.array_hash_map.Auto(Symbol.Global.Index, void),
@@ -3329,6 +3332,16 @@ fn updateGlobalDynamic(elf: *Elf, orig_gsi: Symbol.Global.Index, force_apply_rel
     const need_plt_entry: bool = plt: {
         switch (sym_type) {
             .FUNC, .GNU_IFUNC => {},
+            .NOTYPE => {
+                if (gsi.defined(elf)) break :plt false;
+                if (maybe_alias_gsi) |alias_gsi| {
+                    if (alias_gsi.ptr(elf).status.is_called) gsi.ptr(elf).status.is_called = true;
+                }
+                if (!gsi.ptr(elf).status.is_untyped_call) {
+                    if (gsi.ptr(elf).status.is_called) try elf.untyped_calls.put(gpa, gsi, {});
+                    break :plt false;
+                }
+            },
             else => {
                 // Only functions can have PLT entries.
                 break :plt false;
@@ -4014,7 +4027,12 @@ const Symbol = struct {
             defined_by_input: bool = false,
             /// Whether there has ever been a weak use, for which it matters if the symbol is defined.
             has_weak_use: bool = false,
-            _: u7 = 0,
+            /// Whether there has ever been a relocation for the PLT, which only calls and jumps have.
+            is_called: bool = false,
+            /// Whether the symbol needs a PLT entry if it is undefined, even if it has no type. An input
+            /// does not know the type of a symbol that it does not define. See `Elf.untyped_calls`.
+            is_untyped_call: bool = false,
+            _: u5 = 0,
         },
 
         dynsym_index: u32,
@@ -5142,6 +5160,7 @@ fn create(
         .globals_by_name = .empty,
         .default_version_globals = .empty,
         .unknown_globals = .empty,
+        .untyped_calls = .empty,
         .defined_alias_globals = .empty,
         .copied_globals = .empty,
         .versioned_dynsym_owners = .empty,
@@ -5243,6 +5262,7 @@ pub fn deinit(elf: *Elf) void {
     elf.globals_by_name.deinit(gpa);
     elf.default_version_globals.deinit(gpa);
     elf.unknown_globals.deinit(gpa);
+    elf.untyped_calls.deinit(gpa);
     elf.defined_alias_globals.deinit(gpa);
     elf.copied_globals.deinit(gpa);
     elf.versioned_dynsym_owners.deinit(gpa);
@@ -10691,6 +10711,25 @@ fn addSymbolRelocAssumeCapacityInner(
                 try elf.updateGlobalDynamic(gsi, false);
             },
         };
+        const is_call = switch (@"type".target) {
+            .pltrel, .pltabs => true,
+            .rel, .abs, .dtpoff, .tpoff, .size => false,
+            .special => switch (@"type".action.special) {
+                .larch_b21, .larch_b26, .larch_call36 => true,
+                .sparc_wdisp10, .sparc_wdisp16 => true,
+                .larch_pcala_hi20, .larch_pcala64_lo20, .larch_pcala64_hi12 => false,
+                .sparc_olo10, .sparc_hix22, .sparc_le_hix22 => false,
+            },
+        };
+        if (is_call) switch (target.unwrap()) {
+            .local => {},
+            .global => |unresolved_gsi| if (!unresolved_gsi.ptr(elf).status.is_called) {
+                const gsi = unresolved_gsi.resolveAlias(elf);
+                unresolved_gsi.ptr(elf).status.is_called = true;
+                gsi.ptr(elf).status.is_called = true;
+                if (!gsi.defined(elf)) try elf.untyped_calls.put(elf.base.comp.gpa, gsi, {});
+            },
+        };
 
         break :r elf.addDsoRelocAssumeCapacity(node, offset, target, addend, @"type");
     };
@@ -11750,6 +11789,25 @@ fn isGlobalUsed(
     }
     return false;
 }
+/// Now that all inputs are loaded, only the dynamic linker can still find a definition of these symbols.
+fn addUntypedCalls(elf: *Elf) Error!void {
+    switch (elf.ehdrMachine()) {
+        .X86_64, .SPARCV9 => {},
+        else => return, // TODO: `ensurePltEntry` does not work for these yet
+    }
+    var i: usize = 0;
+    while (i < elf.untyped_calls.count()) : (i += 1) {
+        const gsi = elf.untyped_calls.keys()[i].resolveAlias(elf);
+        if (gsi.defined(elf)) continue;
+        const sym_type = switch (elf.symPtr(gsi.ptr(elf).symtab_index)) {
+            inline else => |sym| elf.targetLoad(&sym.info).type,
+        };
+        if (sym_type != .NOTYPE) continue;
+        gsi.ptr(elf).status.is_untyped_call = true;
+        try elf.updateGlobalDynamic(gsi, false);
+    }
+    elf.untyped_calls.clearRetainingCapacity();
+}
 /// Code which is not part of the program any more can still refer to an unknown global. With a weak bind,
 /// nobody who links or loads the output requires a definition because of that.
 fn setUnknownGlobalBind(elf: *Elf, gsi: Symbol.Global.Index, bind: std.elf.STB) void {
@@ -11825,6 +11883,7 @@ fn flushInner(
     defer plan.deinit(comp.gpa);
     try elf.loadNeededMembers(&plan, &got_uses);
     if (!plan.any_failed) try elf.defineCommonGlobals(&plan);
+    try elf.addUntypedCalls();
 
     var any_undefined = plan.any_failed;
     for (elf.unknown_globals.keys()) |gsi| {

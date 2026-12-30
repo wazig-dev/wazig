@@ -121,13 +121,15 @@ pub fn emitMir(emit: *Emit) Error!void {
                             .symbol = symbol_id,
                             .is_extern = switch (@"extern".visibility) {
                                 .default => true,
-                                .hidden, .protected => false,
+                                // It can be null, which is too far away for an address relative to the code.
+                                .hidden, .protected => @"extern".linkage == .weak and @"extern".relocation == .any,
                             },
                             .is_dll_import = @"extern".is_dll_import,
                             .force_pcrel_direct = switch (@"extern".relocation) {
                                 .any => false,
                                 .pcrel => true,
                             },
+                            .is_weak = @"extern".linkage == .weak,
                         } else .{ .symbol = symbol_id, .is_extern = false };
                         if (ip.getNav(nav).resolved.?.@"threadlocal" and comp.config.any_non_single_threaded) {
                             break :target .{ .tlv = target_symbol };
@@ -195,7 +197,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                         else => {},
                     }
                     if (emit.bin_file.cast(.elf) != null or emit.bin_file.cast(.elf2) != null) {
-                        if (!emit.pic) switch (lowered_inst.encoding.mnemonic) {
+                        if (emit.isAbsolute(target)) switch (lowered_inst.encoding.mnemonic) {
                             .lea => try emit.encodeInst(try .new(.none, .mov, &.{
                                 lowered_inst.ops[0],
                                 .{ .imm = .s(0) },
@@ -795,9 +797,16 @@ const RelocInfo = struct {
             is_extern: bool,
             is_dll_import: bool = false,
             force_pcrel_direct: bool = false,
+            is_weak: bool = false,
         };
     };
 };
+
+/// Whether an instruction for ELF contains the address of `symbol`. Without PIC, all do, except for
+/// weak symbols: only the dynamic linker may know whether there is one, and it fills in the GOT.
+fn isAbsolute(emit: *const Emit, symbol: RelocInfo.Target.Symbol) bool {
+    return !emit.pic and !(symbol.is_weak and symbol.is_extern);
+}
 
 fn encodeInst(emit: *Emit, lowered_inst: Instruction, reloc_info: []const RelocInfo) Error!void {
     const comp = emit.bin_file.comp;
@@ -844,7 +853,8 @@ fn encodeInst(emit: *Emit, lowered_inst: Instruction, reloc_info: []const RelocI
         .symbol => |target| if (emit.bin_file.cast(.elf)) |elf_file| {
             const zo = elf_file.zigObjectPtr().?;
             const atom = zo.symbol(@backingInt(emit.atom_id)).atom(elf_file).?;
-            const r_type: std.elf.R_X86_64 = if (!emit.pic)
+            const is_absolute = emit.isAbsolute(target);
+            const r_type: std.elf.R_X86_64 = if (is_absolute)
                 .@"32S"
             else if (target.is_extern and !target.force_pcrel_direct)
                 .GOTPCREL
@@ -853,7 +863,7 @@ fn encodeInst(emit: *Emit, lowered_inst: Instruction, reloc_info: []const RelocI
             try atom.addReloc(gpa, .{
                 .r_offset = end_offset - 4,
                 .r_info = @as(u64, @backingInt(target.symbol)) << 32 | @backingInt(r_type),
-                .r_addend = if (emit.pic) reloc.off - 4 else reloc.off,
+                .r_addend = if (is_absolute) reloc.off else reloc.off - 4,
             }, zo);
         } else if (emit.bin_file.cast(.macho)) |macho_file| {
             const zo = macho_file.getZigObject().?;
@@ -875,9 +885,9 @@ fn encodeInst(emit: *Emit, lowered_inst: Instruction, reloc_info: []const RelocI
             emit.atom_id,
             end_offset - 4,
             target.symbol,
-            if (emit.pic) reloc.off - 4 else reloc.off,
+            if (emit.isAbsolute(target)) reloc.off else reloc.off - 4,
             .{ .X86_64 = rt: {
-                if (!emit.pic) break :rt .@"32S";
+                if (emit.isAbsolute(target)) break :rt .@"32S";
                 if (target.is_extern and !target.force_pcrel_direct) break :rt .GOTPCREL;
                 break :rt .PC32;
             } },

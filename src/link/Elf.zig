@@ -1304,6 +1304,14 @@ fn claimUnresolved(self: *Elf) void {
     }
 }
 
+/// Whether the dynamic linker looks for a symbol that has no definition.
+pub fn importsUndefined(self: *Elf, esym: elf.Elf64_Sym) bool {
+    const vis: elf.STV = @fromBackingInt(@intCast(@as(u3, @truncate(esym.st_other))));
+    if (self.isEffectivelyDynLib()) return vis != .HIDDEN;
+    // In an executable, it is an error if the symbol is not weak.
+    return esym.st_bind() == elf.STB_WEAK and vis == .DEFAULT and !self.base.isStatic();
+}
+
 /// In scanRelocs we will go over all live atoms and scan their relocs.
 /// This will help us work out what synthetics to emit, GOT indirection, etc.
 /// This is also the point where we will report undefined symbols for any

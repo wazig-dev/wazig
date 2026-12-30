@@ -1,5 +1,5 @@
 pub fn build(b: *Build) void {
-    const test_step = b.step("test", "Test the new ELF linker");
+    const test_step = b.step("test", "Test our own ELF linkers");
     b.default_step = test_step;
 
     if (b.graph.host.result.cpu.arch == .x86_64 and b.graph.host.result.os.tag == .linux) {
@@ -23,6 +23,73 @@ pub fn build(b: *Build) void {
     addOne(b, test_step, x86_64_linux_target, true, .static, false, true, "elf2-hello-llvm-static-libc");
 
     addArchives(b, test_step, x86_64_linux_target);
+
+    for ([_]bool{ false, true }) |use_new_linker| for ([_]bool{ false, true }) |pie| {
+        addWeakExterns(b, test_step, x86_64_linux_target, .static, use_new_linker, pie);
+        if (b.graph.host.result.cpu.arch == .x86_64 and b.graph.host.result.os.tag == .linux)
+            addWeakExterns(b, test_step, b.graph.host, .dynamic, use_new_linker, pie);
+    };
+}
+
+/// A weak extern is null if nothing defines it. Only the dynamic linker knows about all shared libraries.
+fn addWeakExterns(
+    b: *Build,
+    test_step: *Build.Step,
+    target: Build.ResolvedTarget,
+    link_mode: std.lang.LinkMode,
+    use_new_linker: bool,
+    pie: bool,
+) void {
+    const Definitions = enum { none, in_library_of_library, in_library };
+    for (std.enums.values(Definitions)) |definitions| {
+        const has_definitions = definitions != .none;
+        if (has_definitions and link_mode == .static) continue;
+        const exe = b.addExecutable(.{
+            .name = b.fmt("elf-weak-{t}{s}{s}-{t}", .{
+                link_mode,
+                if (pie) "-pie" else "",
+                if (use_new_linker) "-new" else "",
+                definitions,
+            }),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("weak/main.zig"),
+                .target = target,
+                .optimize = .debug,
+                .link_libc = true,
+            }),
+            .linkage = link_mode,
+        });
+        exe.use_llvm = false;
+        exe.use_new_linker = use_new_linker;
+        exe.pie = pie;
+        exe.root_module.addCSourceFile(.{
+            .file = b.path("weak/use.c"),
+            // Optimized code calls the function without a pointer to it.
+            .flags = if (has_definitions) &.{ "-O2", "-DHAS_LIBRARY" } else &.{"-O2"},
+        });
+        if (has_definitions) {
+            const defining_library = addSharedLibrary(b, target, "definitions");
+            const library = addSharedLibrary(b, target, "library");
+            library.root_module.linkLibrary(defining_library);
+            exe.root_module.linkLibrary(library);
+            if (definitions == .in_library) exe.root_module.linkLibrary(defining_library);
+        }
+        const run = b.addRunArtifact(exe);
+        run.expectExitCode(0);
+        run.expectStdOutEqual(if (has_definitions) "7 8 null 7 8 10\n" else "null null null null null -1\n");
+        run.skip_foreign_checks = true;
+        test_step.dependOn(&run.step);
+    }
+}
+
+fn addSharedLibrary(b: *Build, target: Build.ResolvedTarget, name: []const u8) *Build.Step.Compile {
+    const lib = b.addLibrary(.{
+        .name = name,
+        .root_module = b.createModule(.{ .target = target, .optimize = .debug, .link_libc = true }),
+        .linkage = .dynamic,
+    });
+    lib.root_module.addCSourceFile(.{ .file = b.path(b.fmt("weak/{s}.c", .{name})) });
+    return lib;
 }
 
 /// Of a static library, a program only contains what it needs.
