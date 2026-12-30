@@ -374,6 +374,70 @@ test "equality compare optionals of vectors" {
     try expect(array[0..len :sentinel].len == 1);
 }
 
+test "equality compare nested optionals" {
+    if (builtin.zig_backend == .stage2_x86_64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn eql(comptime T: type, x: T, y: T) bool {
+            return x == y;
+        }
+        noinline fn differ(comptime T: type, x: T, y: T) bool {
+            return x != y;
+        }
+        fn checkOne(comptime T: type, x: T, y: T, expected: bool) !void {
+            try expect(eql(T, x, y) == expected);
+            try expect(differ(T, x, y) == !expected);
+        }
+        noinline fn checkSame(comptime T: type, x: T, expected: bool) !void {
+            try expect((x == x) == expected);
+            try expect((x != x) == !expected);
+        }
+        /// All of `values` are different.
+        fn check(comptime T: type, values: []const T) !void {
+            for (values, 0..) |x, i| {
+                try checkSame(T, x, true);
+                for (values, 0..) |y, j| try checkOne(T, x, y, i == j);
+            }
+        }
+        fn checkPadding(comptime T: type, zero: T) !void {
+            var x = zero;
+            for (std.mem.asBytes(&x)[10..@sizeOf(f80)]) |*byte| byte.* = 0xaa;
+            try checkOne(T, x, zero, true);
+        }
+        const Packed = packed struct { a: u3, b: u4 };
+        var one: u8 = 1;
+        var two: u8 = 2;
+    };
+    try S.check(??u8, &.{ null, @as(?u8, null), 0, 1 });
+    try S.check(???u32, &.{ null, @as(??u32, null), @as(??u32, @as(?u32, null)), 0, 7 });
+    try S.check(??*u8, &.{ null, @as(?*u8, null), &S.one, &S.two });
+    try S.check(???*u8, &.{ null, @as(??*u8, null), @as(??*u8, @as(?*u8, null)), &S.one, &S.two });
+    try S.check(??void, &.{ null, @as(?void, null), {} });
+    try S.check(??f64, &.{ null, @as(?f64, null), 0, 1.5 });
+    try S.check(??u200, &.{ null, @as(?u200, null), 0, 1 << 150 });
+    try S.check(??error{ A, B }, &.{ null, @as(?error{ A, B }, null), error.A, error.B });
+    try S.check(??S.Packed, &.{ null, @as(?S.Packed, null), .{ .a = 1, .b = 2 }, .{ .a = 1, .b = 3 } });
+
+    const nan = std.math.nan(f64);
+    try S.checkOne(??f64, 0.0, -0.0, true);
+    try S.checkOne(??f64, nan, nan, false);
+    try S.checkSame(??f64, nan, false);
+    try S.checkSame(?f64, nan, false);
+
+    // An `f80` only writes the first 10 bytes, so the bytes after a `u80` at the same address can be different.
+    if (builtin.zig_backend == .stage2_c and builtin.cpu.arch.isX86()) {
+        try S.checkPadding(?u80, 0);
+        try S.checkPadding(??i80, 0);
+        try S.checkPadding(??i80, -1);
+    }
+}
+
 test "compare optionals with modified payloads" {
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
 

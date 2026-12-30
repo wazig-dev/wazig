@@ -3377,12 +3377,26 @@ fn airArg(f: *Function, inst: Air.Inst.Index) !CValue {
     return result;
 }
 
-/// Only 10 of the 16 bytes of a `zig_f80` are stored. An integer at the same address, such as another field of
+/// Only 10 of the 12 or 16 bytes of a `zig_f80` are stored. An integer at the same address, such as another field of
 /// a packed union, can have any bits after them.
 fn wrapLoaded(f: *Function, local: CValue, ty: Type) !void {
     const zcu = f.dg.pt.zcu;
     if (!ty.isAbiInt(zcu) or ty.intInfo(zcu).bits != 80) return;
     const w = &f.code.writer;
+    if (lowersToBigInt(ty, zcu)) {
+        const loaded = try f.allocLocal(null, ty);
+        try f.writeCValue(w, loaded, .other);
+        try w.writeAll(" = ");
+        try f.writeCValue(w, local, .other);
+        try w.writeAll("; zig_big_truncate_big(&");
+        try f.writeCValue(w, local, .other);
+        try w.writeAll(", &");
+        try f.writeCValue(w, loaded, .other);
+        for (0..2) |_| try f.dg.renderBuiltinInfo(w, ty, .none);
+        try w.writeAll(");");
+        try f.newline();
+        return f.freeCValue(null, loaded);
+    }
     try f.writeCValue(w, local, .other);
     try w.print(" = zig_{0s}_truncate_{0s}(", .{switch (ty.intInfo(zcu).signedness) {
         .signed => "i128",
@@ -3822,11 +3836,11 @@ fn normalizeBitpack(f: *Function, inst: Air.Inst.Index, ty: Type, value: CValue)
         else => value,
     };
     const local = try f.allocLocal(inst, ty);
-    try writeNormalizedBitpack(f, ty, local, value, null);
+    try writeNormalizedBitpack(f, ty, local, value);
     return local;
 }
 
-fn writeNormalizedBitpack(f: *Function, ty: Type, dest: CValue, value: CValue, member: ?[]const u8) !void {
+fn writeNormalizedBitpack(f: *Function, ty: Type, dest: CValue, value: CValue) !void {
     const w = &f.code.writer;
     const is_big = lowersToBigInt(ty, f.dg.pt.zcu);
     if (!is_big) {
@@ -3843,9 +3857,7 @@ fn writeNormalizedBitpack(f: *Function, ty: Type, dest: CValue, value: CValue, m
         try f.writeCValue(w, dest, .other);
         try w.writeAll(", &");
     }
-    if (member) |name| {
-        try f.writeCValueMember(w, value, .{ .identifier = name });
-    } else switch (value) {
+    switch (value) {
         .constant => |val| if (is_big) try f.dg.renderValueAsLvalue(w, val) else try f.writeCValue(w, value, .other),
         else => try f.writeCValue(w, value, .other),
     }
@@ -3941,7 +3953,7 @@ fn airEquality(
 
     const orig_lhs = try f.resolveInst(bin_op.lhs);
     const orig_rhs = try f.resolveInst(bin_op.rhs);
-    if (orig_lhs.eql(orig_rhs)) {
+    if (orig_lhs.eql(orig_rhs) and !canBeNan(operand_ty, zcu)) {
         try reap(f, inst, &.{ bin_op.lhs, bin_op.rhs });
         // Avoid emitting a tautological comparison.
         return .{ .constant = .makeBool(switch (operator) {
@@ -3950,88 +3962,41 @@ fn airEquality(
         }) };
     }
 
+    const w = &f.code.writer;
+    if (operand_ty.zigTypeTag(zcu) == .optional) switch (CType.classifyOptional(operand_ty, zcu)) {
+        .npv_payload => unreachable, // opv optional
+        .slice_like => unreachable, // equality is not defined on slices
+        .error_set, .ptr_like => {},
+        .opv_payload, .@"struct" => {
+            const local = try f.allocLocal(inst, .bool);
+            try writeEquality(f, inst, local, operand_ty, orig_lhs, orig_rhs);
+            // Not earlier, because the operands are still in use after the first write to a local.
+            try reap(f, inst, &.{ bin_op.lhs, bin_op.rhs });
+            if (operator == .neq) {
+                try f.writeCValue(w, local, .other);
+                try w.writeAll(" = !");
+                try f.writeCValue(w, local, .other);
+                try w.writeByte(';');
+                try f.newline();
+            }
+            return local;
+        },
+    };
+
     const lhs = try normalizeBitpack(f, inst, operand_ty, orig_lhs);
     const rhs = try normalizeBitpack(f, inst, operand_ty, orig_rhs);
-    const payloads: ?[2]CValue = payloads: {
-        if (operand_ty.zigTypeTag(zcu) != .optional) break :payloads null;
-        const payload_ty = operand_ty.optionalChild(zcu);
-        if (!hasUndefinedBits(payload_ty, zcu)) break :payloads null;
-        var payloads: [2]CValue = undefined;
-        for (&payloads, [2]CValue{ lhs, rhs }) |*payload, optional| {
-            payload.* = try f.allocLocal(inst, payload_ty);
-            try writeNormalizedBitpack(f, payload_ty, payload.*, optional, "payload");
-        }
-        break :payloads payloads;
-    };
     try reap(f, inst, &.{ bin_op.lhs, bin_op.rhs });
     for ([2]CValue{ lhs, rhs }) |value| try f.freeCValue(inst, value);
-    if (payloads) |values| for (values) |value| try f.freeCValue(inst, value);
-
-    const w = &f.code.writer;
-    const local = try f.allocLocal(inst, .bool);
-    try f.writeCValue(w, local, .other);
-    try w.writeAll(" = ");
 
     switch (operand_ty.zigTypeTag(zcu)) {
-        .optional => switch (CType.classifyOptional(operand_ty, zcu)) {
-            .npv_payload => unreachable, // opv optional
-
-            .error_set, .ptr_like => {},
-
-            .slice_like => unreachable, // equality is not defined on slices
-
-            .opv_payload => {
-                try f.writeCValueMember(w, lhs, .{ .identifier = "is_null" });
-                try w.writeAll(compareOperatorC(operator));
-                try f.writeCValueMember(w, rhs, .{ .identifier = "is_null" });
-                try w.writeByte(';');
-                try f.newline();
-                return local;
-            },
-
-            .@"struct" => {
-                // `lhs.is_null || rhs.is_null ? lhs.is_null == rhs.is_null : lhs.payload == rhs.payload`
-                try f.writeCValueMember(w, lhs, .{ .identifier = "is_null" });
-                try w.writeAll(" || ");
-                try f.writeCValueMember(w, rhs, .{ .identifier = "is_null" });
-                try w.writeAll(" ? ");
-                try f.writeCValueMember(w, lhs, .{ .identifier = "is_null" });
-                try w.writeAll(compareOperatorC(operator));
-                try f.writeCValueMember(w, rhs, .{ .identifier = "is_null" });
-                try w.writeAll(" : ");
-                // C cannot compare some of the types that numbers are lowered to.
-                const payload_ty = operand_ty.optionalChild(zcu);
-                const is_float = payload_ty.isRuntimeFloat();
-                const is_big = !is_float and lowersToBigInt(payload_ty, zcu);
-                const use_builtin = is_float or is_big or
-                    (payload_ty.isAbiInt(zcu) and payload_ty.intInfo(zcu).bits > 64);
-                if (use_builtin) {
-                    try w.print("zig_{s}_", .{if (is_float) compareOperatorAbbrev(operator) else "cmp"});
-                    try f.dg.renderTypeForBuiltinFnName(w, payload_ty);
-                    try w.writeByte('(');
-                }
-                for ([2]CValue{ lhs, rhs }, 0..) |optional, i| {
-                    if (i == 1) try w.writeAll(if (use_builtin) ", " else compareOperatorC(operator));
-                    if (is_big) try w.writeByte('&');
-                    if (payloads) |p|
-                        try f.writeCValue(w, p[i], .other)
-                    else
-                        try f.writeCValueMember(w, optional, .{ .identifier = "payload" });
-                }
-                if (use_builtin) {
-                    try f.dg.renderBuiltinInfo(w, payload_ty, .none);
-                    try w.print("){s}0", .{compareOperatorC(operator)});
-                }
-                try w.writeByte(';');
-                try f.newline();
-                return local;
-            },
-        },
-        .bool, .int, .pointer, .@"enum", .error_set => {},
+        .optional, .bool, .int, .pointer, .@"enum", .error_set => {},
         .@"struct", .@"union" => assert(operand_ty.containerLayout(zcu) == .@"packed"),
         else => unreachable,
     }
 
+    const local = try f.allocLocal(inst, .bool);
+    try f.writeCValue(w, local, .other);
+    try w.writeAll(" = ");
     try f.writeCValue(w, lhs, .other);
     try w.writeAll(compareOperatorC(operator));
     try f.writeCValue(w, rhs, .other);
@@ -4039,6 +4004,102 @@ fn airEquality(
     try f.newline();
 
     return local;
+}
+
+/// Whether a value of `ty` can be different from itself.
+fn canBeNan(ty: Type, zcu: *const Zcu) bool {
+    return switch (ty.zigTypeTag(zcu)) {
+        .float => true,
+        .optional => canBeNan(ty.optionalChild(zcu), zcu),
+        else => false,
+    };
+}
+
+/// Sets `result` to whether two values are equal. C has no operator for optionals and some of the types that numbers are
+/// lowered to, and optionals can contain all of these, also other optionals.
+fn writeEquality(f: *Function, inst: Air.Inst.Index, result: CValue, ty: Type, lhs: CValue, rhs: CValue) !void {
+    const zcu = f.dg.pt.zcu;
+    const w = &f.code.writer;
+    const values: [2]CValue = .{ lhs, rhs };
+
+    switch (ty.zigTypeTag(zcu)) {
+        .optional => switch (CType.classifyOptional(ty, zcu)) {
+            .slice_like => unreachable, // equality is not defined on slices
+            .error_set, .ptr_like => {},
+            .npv_payload => {
+                try f.writeCValue(w, result, .other);
+                try w.writeAll(" = true;");
+                return f.newline();
+            },
+            .opv_payload, .@"struct" => |class| {
+                try f.writeCValue(w, result, .other);
+                try w.writeAll(" = ");
+                if (lhs.eql(rhs)) {
+                    // C compilers warn about comparisons that are always true.
+                    try w.writeAll("true");
+                } else {
+                    try f.writeCValueMember(w, lhs, .{ .identifier = "is_null" });
+                    try w.writeAll(" == ");
+                    try f.writeCValueMember(w, rhs, .{ .identifier = "is_null" });
+                }
+                try w.writeByte(';');
+                try f.newline();
+                if (class == .opv_payload) return;
+
+                try w.writeAll("if (");
+                try f.writeCValue(w, result, .other);
+                try w.writeAll(" && !");
+                try f.writeCValueMember(w, lhs, .{ .identifier = "is_null" });
+                try w.writeAll(") {");
+                f.indent();
+                try f.newline();
+                const payload_ty = ty.optionalChild(zcu);
+                var payloads: [2]CValue = undefined;
+                for (&payloads, values) |*payload, value| {
+                    payload.* = try f.allocLocal(inst, payload_ty);
+                    try f.writeCValue(w, payload.*, .other);
+                    try w.writeAll(" = ");
+                    try f.writeCValueMember(w, value, .{ .identifier = "payload" });
+                    try w.writeByte(';');
+                    try f.newline();
+                    try wrapLoaded(f, payload.*, payload_ty);
+                }
+                try writeEquality(f, inst, result, payload_ty, payloads[0], payloads[1]);
+                for (payloads) |payload| try f.freeCValue(inst, payload);
+                try f.outdent();
+                try w.writeByte('}');
+                return f.newline();
+            },
+        },
+        .vector => unreachable, // `Sema` compares the elements
+        else => {},
+    }
+
+    var normalized: [2]CValue = undefined;
+    for (&normalized, values) |*dest, value| dest.* = try normalizeBitpack(f, inst, ty, value);
+
+    try f.writeCValue(w, result, .other);
+    try w.writeAll(" = ");
+    const is_float = ty.isRuntimeFloat();
+    const is_big = !is_float and lowersToBigInt(ty, zcu);
+    const use_builtin = is_float or is_big or (ty.isAbiInt(zcu) and ty.intInfo(zcu).bits > 64);
+    if (use_builtin) {
+        try w.print("zig_{s}_", .{if (is_float) compareOperatorAbbrev(.eq) else "cmp"});
+        try f.dg.renderTypeForBuiltinFnName(w, ty);
+        try w.writeByte('(');
+    }
+    for (normalized, 0..) |value, i| {
+        if (i == 1) try w.writeAll(if (use_builtin) ", " else " == ");
+        if (is_big) try w.writeByte('&');
+        try f.writeCValue(w, value, .other);
+    }
+    if (use_builtin) {
+        try f.dg.renderBuiltinInfo(w, ty, .none);
+        try w.writeAll(") == 0");
+    }
+    try w.writeByte(';');
+    try f.newline();
+    for (normalized) |value| try f.freeCValue(inst, value);
 }
 
 fn airCmpLteErrorsLen(f: *Function, inst: Air.Inst.Index) !CValue {
