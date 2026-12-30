@@ -17969,6 +17969,56 @@ test "vectors of bools after other arguments" {
     }
 }
 
+test "structs of a function that returns a large vector" {
+    if (builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+
+    const S = struct {
+        const V = @Vector(32, u64);
+        const Small = extern struct { a: [3]u8 };
+
+        fn check(comptime T: type, comptime name: []const u8, x: T) !void {
+            const F = fn (u64, u64, u64, u64, T, Small, u64) callconv(.c) V;
+            const c_f = @extern(*const F, .{ .name = "c_large_result_" ++ name });
+            const c_call = @extern(*const fn (*const F, T) callconv(.c) V, .{ .name = "c_call_large_result_" ++ name });
+            const static = struct {
+                fn f(a: u64, b: u64, c: u64, d: u64, e: T, small: Small, g: u64) callconv(.c) V {
+                    var v: [32]u64 = @splat(0);
+                    v[0..4].* = .{ a, b, c, d };
+                    v[4..6].* = @bitCast(@as([16]u8, std.mem.asBytes(&e).*));
+                    v[6..10].* = .{ small.a[0], small.a[1], small.a[2], g };
+                    return v;
+                }
+            };
+            var expected: [32]u64 = @splat(0);
+            expected[0..4].* = .{ 1, 2, 3, 4 };
+            expected[4..6].* = @bitCast(@as([16]u8, std.mem.asBytes(&x).*));
+            expected[6..10].* = .{ 5, 6, 7, 8 };
+            try expectEqual(expected, @as([32]u64, c_f(1, 2, 3, 4, x, .{ .a = .{ 5, 6, 7 } }, 8)));
+            try expectEqual(expected, @as([32]u64, c_call(&static.f, x)));
+        }
+    };
+    try S.check(extern struct { a: u64, b: u64 }, "2_u64", .{ .a = 0x1234_5678_9abc_def0, .b = 11 });
+    try S.check(extern struct { a: f64, b: u64 }, "f64_u64", .{ .a = 1.5, .b = 0x1234_5678_9abc_def0 });
+    try S.check(extern struct { a: u64, b: f64 }, "u64_f64", .{ .a = 0x1234_5678_9abc_def0, .b = 2.5 });
+    if (builtin.zig_backend == .stage2_llvm) return; // https://github.com/wazig-dev/wazig/issues/422
+    try S.check(extern struct { a: u128 }, "u128", .{ .a = 0x0123456789abcdef_fedcba9876543210 });
+
+    // `@cVaArg` needs the whole struct in one place.
+    const Pair = extern struct { a: u64, b: u64 };
+    const variadic = struct {
+        fn read(_: u64, _: u64, _: u64, _: u64, ...) callconv(.c) S.V {
+            var ap = @cVaStart();
+            defer @cVaEnd(&ap);
+            const pair = @cVaArg(&ap, Pair);
+            var v: [32]u64 = @splat(0);
+            v[0..3].* = .{ pair.a, pair.b, @cVaArg(&ap, u64) };
+            return v;
+        }
+    };
+    const v: [32]u64 = variadic.read(1, 2, 3, 4, Pair{ .a = 5, .b = 6 }, @as(u64, 7));
+    try expectEqual([3]u64{ 5, 6, 7 }, v[0..3].*);
+}
+
 test "structs with padding or f80, and vectors of large elements or bools" {
     const S = struct {
         fn check(comptime T: type, comptime name: []const u8, a: T, b: T, comptime c: T) !void {
@@ -18079,7 +18129,6 @@ comptime {
 // The caller passes a pointer for the result, but clang does not know that.
 test "struct argument of a function whose result does not fit in registers" {
     if (builtin.cpu.arch != .x86_64) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_x86_64) return error.SkipZigTest; // TODO
     const static = struct {
         extern fn c_struct_and_large_vector_result(a: u64, b: u64, c: u64, d: u64, s: Struct_u64_u64) @Vector(32, u64);
         extern fn c_check_struct_and_large_vector_result() void;

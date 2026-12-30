@@ -218,6 +218,14 @@ const ArgsInfo = struct {
     frame_index: FrameIndex,
 };
 
+const Eightbytes = struct {
+    /// `.none` for a part that is on the stack.
+    regs: [2]Register,
+    len: u8,
+    /// Where the first part on the stack is.
+    frame_addr: bits.FrameAddr,
+};
+
 pub const MCValue = union(enum) {
     /// No runtime bits. `void` types, empty structs, u0, enums with 1 tag, etc.
     /// TODO Look into deleting this tag and using `dead` instead, since every use
@@ -283,6 +291,8 @@ pub const MCValue = union(enum) {
     ywordwise_sse: ArgsInfo,
     /// Supports `sse_per_zword` abi.
     zwordwise_sse: ArgsInfo,
+    /// A struct in a C function for System V, partly or completely on the stack. There, each part has 8 bytes.
+    eightbytes: Eightbytes,
     /// This indicates that we have already allocated a frame index for this instruction,
     /// but it has not been spilled there yet in the current control flow.
     /// Payload is a frame index.
@@ -318,6 +328,7 @@ pub const MCValue = union(enum) {
             .xwordwise_sse,
             .ywordwise_sse,
             .zwordwise_sse,
+            .eightbytes,
             .reserved_frame,
             .air_ref,
             => false,
@@ -447,6 +458,7 @@ pub const MCValue = union(enum) {
             .xwordwise_sse,
             .ywordwise_sse,
             .zwordwise_sse,
+            .eightbytes,
             .reserved_frame,
             .air_ref,
             => unreachable, // not in memory
@@ -490,6 +502,7 @@ pub const MCValue = union(enum) {
             .xwordwise_sse,
             .ywordwise_sse,
             .zwordwise_sse,
+            .eightbytes,
             .reserved_frame,
             .air_ref,
             => unreachable, // not dereferenceable
@@ -517,6 +530,7 @@ pub const MCValue = union(enum) {
             .xwordwise_sse,
             .ywordwise_sse,
             .zwordwise_sse,
+            .eightbytes,
             .reserved_frame,
             .air_ref,
             => unreachable, // not valid
@@ -578,6 +592,7 @@ pub const MCValue = union(enum) {
             .xwordwise_sse,
             .ywordwise_sse,
             .zwordwise_sse,
+            .eightbytes,
             .reserved_frame,
             .lea_nav,
             .lea_uav,
@@ -679,6 +694,9 @@ pub const MCValue = union(enum) {
             .zwordwise_sse => |pl| try w.print("zwordwise:sse{d}:[{f} + 0x{x}]", .{
                 pl.info.reg_index, pl.frame_index, pl.info.frame_off,
             }),
+            .eightbytes => |pl| try w.print("eightbytes:{s}:{s}:[{f} + 0x{x}]", .{
+                @tagName(pl.regs[0]), @tagName(pl.regs[1]), pl.frame_addr.index, pl.frame_addr.off,
+            }),
             .reserved_frame => |pl| try w.print("(dead:{f})", .{pl}),
             .air_ref => |pl| try w.print("(air:0x{x})", .{@backingInt(pl)}),
         }
@@ -717,6 +735,7 @@ const InstTracking = struct {
             .xwordwise_sse,
             .ywordwise_sse,
             .zwordwise_sse,
+            .eightbytes,
             .reserved_frame,
             .air_ref,
             => unreachable,
@@ -841,6 +860,7 @@ const InstTracking = struct {
             .xwordwise_sse,
             .ywordwise_sse,
             .zwordwise_sse,
+            .eightbytes,
             .air_ref,
             => unreachable,
         }
@@ -173247,6 +173267,7 @@ fn load(self: *CodeGen, dst_mcv: MCValue, ptr_ty: Type, ptr_mcv: MCValue) InnerE
         .xwordwise_sse,
         .ywordwise_sse,
         .zwordwise_sse,
+        .eightbytes,
         .reserved_frame,
         => unreachable, // not a valid pointer
         .immediate,
@@ -173306,6 +173327,7 @@ fn store(
         .xwordwise_sse,
         .ywordwise_sse,
         .zwordwise_sse,
+        .eightbytes,
         .reserved_frame,
         => unreachable, // not a valid pointer
         .immediate,
@@ -173362,6 +173384,7 @@ fn genUnOpMir(self: *CodeGen, mir_tag: Mir.Inst.FixedTag, dst_ty: Type, dst_mcv:
         .xwordwise_sse,
         .ywordwise_sse,
         .zwordwise_sse,
+        .eightbytes,
         .reserved_frame,
         .air_ref,
         => unreachable, // unmodifiable destination
@@ -174058,6 +174081,7 @@ fn genBinOpMir(
         .xwordwise_sse,
         .ywordwise_sse,
         .zwordwise_sse,
+        .eightbytes,
         .reserved_frame,
         .air_ref,
         => unreachable, // unmodifiable destination
@@ -174101,6 +174125,7 @@ fn genBinOpMir(
                     .xwordwise_sse,
                     .ywordwise_sse,
                     .zwordwise_sse,
+                    .eightbytes,
                     .reserved_frame,
                     => unreachable,
                     .register,
@@ -174279,6 +174304,7 @@ fn genBinOpMir(
                 .xwordwise_sse,
                 .ywordwise_sse,
                 .zwordwise_sse,
+                .eightbytes,
                 .reserved_frame,
                 .air_ref,
                 => unreachable,
@@ -174389,6 +174415,7 @@ fn genBinOpMir(
                     .xwordwise_sse,
                     .ywordwise_sse,
                     .zwordwise_sse,
+                    .eightbytes,
                     .reserved_frame,
                     .air_ref,
                     => unreachable,
@@ -174674,12 +174701,16 @@ fn airArg(cg: *CodeGen, inst: Air.Inst.Index) !void {
                             );
                         }
                         const clear_len = arg_ty.abiSize(zcu) - @intFromBool(param_reg_len > 0);
-                        if (clear_len > 0) try cg.genInlineMemset(
-                            dst_mcv.address().offset(@intFromBool(param_reg_len > 0)),
-                            .{ .immediate = 0 },
-                            .{ .immediate = clear_len },
-                            .{},
-                        );
+                        if (clear_len > 0) {
+                            const reg_locks = cg.lockParamRegs();
+                            defer cg.unlockRegs(&reg_locks);
+                            try cg.genInlineMemset(
+                                dst_mcv.address().offset(@intFromBool(param_reg_len > 0)),
+                                .{ .immediate = 0 },
+                                .{ .immediate = clear_len },
+                                .{},
+                            );
+                        }
                     }
                 }
                 if (len - param_reg_len > 0) {
@@ -174833,6 +174864,25 @@ fn airArg(cg: *CodeGen, inst: Air.Inst.Index) !void {
                 );
                 break :result try cg.copyArg(inst, arg_ty, .{ .register_mask = .{ .reg = mask_reg, .info = mask_info } });
             },
+            .eightbytes => |parts| {
+                const reg_locks = cg.lockParamRegs();
+                defer cg.unlockRegs(&reg_locks);
+                const frame_index = try cg.allocFrameIndex(.init(.{
+                    .size = 16,
+                    .alignment = arg_ty.abiAlignment(zcu).max(.@"8"),
+                }));
+                var stack_off = parts.frame_addr.off;
+                for (parts.regs[0..parts.len], 0..) |reg, part_index| {
+                    const part_mcv: MCValue = if (reg != .none) .{ .register = reg } else part_mcv: {
+                        defer stack_off += 8;
+                        break :part_mcv .{ .load_frame = .{ .index = parts.frame_addr.index, .off = stack_off } };
+                    };
+                    try cg.genSetMem(.{ .frame = frame_index }, @intCast(part_index * 8), eightbyteType(reg), part_mcv, .{});
+                }
+                const dst_mcv = try cg.allocRegOrMem(inst, true);
+                try cg.genCopy(arg_ty, dst_mcv, .{ .load_frame = .{ .index = frame_index } }, .{});
+                break :result dst_mcv;
+            },
             else => return cg.fail("TODO implement arg for {f}", .{src_mcv}),
         }
     };
@@ -174895,6 +174945,7 @@ fn genLocalDebugInfo(
             .xwordwise_sse,
             .ywordwise_sse,
             .zwordwise_sse,
+            .eightbytes,
             .reserved_frame,
             .air_ref,
             => unreachable,
@@ -174953,6 +175004,7 @@ fn genLocalDebugInfo(
             .xwordwise_sse,
             .ywordwise_sse,
             .zwordwise_sse,
+            .eightbytes,
             .reserved_frame,
             .air_ref,
             => unreachable,
@@ -175255,6 +175307,11 @@ fn integerPerElementType(cg: *CodeGen, vector_ty: Type) !Type {
     });
 }
 
+/// Returns the type of a part of `MCValue.eightbytes`.
+fn eightbyteType(reg: Register) Type {
+    return if (reg != .none and reg.isClass(.sse)) .f64 else .u64;
+}
+
 fn elementwiseArgMem(cg: *CodeGen, ty: Type, arg: MCValue, opts: CopyOptions) !Memory {
     if (arg.isBase()) return arg.mem(cg, .{ .size = .dword });
     const src_mcv = switch (arg) {
@@ -175539,6 +175596,27 @@ fn genCall(cg: *CodeGen, info: union(enum) {
                 try reg_locks.append(allocator, cg.register_manager.lockReg(dst_reg));
             }
         },
+        .eightbytes => |parts| {
+            frame_index.* = try cg.allocFrameIndex(.init(.{
+                .size = 16,
+                .alignment = arg_ty.abiAlignment(zcu).max(.@"8"),
+            }));
+            try cg.genSetMem(.{ .frame = frame_index.* }, 0, arg_ty, src_arg, opts);
+            var stack_off = parts.frame_addr.off;
+            for (parts.regs[0..parts.len], 0..) |dst_reg, part_index| if (dst_reg != .none) {
+                try cg.register_manager.getReg(dst_reg, null);
+                try reg_locks.append(allocator, cg.register_manager.lockReg(dst_reg));
+            } else {
+                try cg.genSetMem(
+                    .{ .frame = parts.frame_addr.index },
+                    stack_off,
+                    .u64,
+                    .{ .load_frame = .{ .index = frame_index.*, .off = @intCast(part_index * 8) } },
+                    opts,
+                );
+                stack_off += 8;
+            };
+        },
         else => unreachable,
     };
 
@@ -175690,6 +175768,10 @@ fn genCall(cg: *CodeGen, info: union(enum) {
                 arg_offset += elem_size;
             }
         },
+        .eightbytes => |parts| for (parts.regs[0..parts.len], 0..) |dst_reg, part_index| if (dst_reg != .none)
+            try cg.genSetReg(dst_reg, eightbyteType(dst_reg), .{
+                .load_frame = .{ .index = frame_index, .off = @intCast(part_index * 8) },
+            }, opts),
         else => unreachable,
     };
 
@@ -178439,6 +178521,7 @@ fn genCopy(self: *CodeGen, ty: Type, dst_mcv: MCValue, src_mcv: MCValue, opts: C
         .xwordwise_sse,
         .ywordwise_sse,
         .zwordwise_sse,
+        .eightbytes,
         .reserved_frame,
         .air_ref,
         => unreachable, // unmodifiable destination
@@ -178456,6 +178539,7 @@ fn genCopy(self: *CodeGen, ty: Type, dst_mcv: MCValue, src_mcv: MCValue, opts: C
             .xwordwise_sse,
             .ywordwise_sse,
             .zwordwise_sse,
+            .eightbytes,
             .reserved_frame,
             => unreachable,
             .immediate,
@@ -178659,6 +178743,7 @@ fn genSetReg(
         .xwordwise_sse,
         .ywordwise_sse,
         .zwordwise_sse,
+        .eightbytes,
         .reserved_frame,
         .register_pair_overflow,
         => unreachable,
@@ -179459,6 +179544,7 @@ fn genSetMem(
         .xwordwise_sse,
         .ywordwise_sse,
         .zwordwise_sse,
+        .eightbytes,
         .reserved_frame,
         => unreachable,
         .undef => if (opts.safety) try cg.genInlineMemset(
@@ -182088,6 +182174,27 @@ const StackArg = struct {
     }
 };
 
+/// Whether `ty`, which has at most 16 bytes, is a 128-bit integer or contains one.
+fn containsInt128(ty: Type, zcu: *Zcu) bool {
+    if (ty.abiSize(zcu) != 16) return false;
+    switch (ty.zigTypeTag(zcu)) {
+        else => return false,
+        .int, .@"enum" => return true,
+        .array => return containsInt128(ty.childType(zcu), zcu),
+        .@"struct" => {
+            if (ty.containerLayout(zcu) == .@"packed") return true;
+            for (0..ty.structFieldCount(zcu)) |field_index| if (containsInt128(ty.fieldType(field_index, zcu), zcu)) return true;
+            return false;
+        },
+        .@"union" => {
+            if (ty.containerLayout(zcu) == .@"packed") return true;
+            for (0..zcu.typeToUnion(ty).?.field_types.len) |field_index|
+                if (containsInt128(ty.fieldType(field_index, zcu), zcu)) return true;
+            return false;
+        },
+    }
+}
+
 /// Caller must call `CallMCValues.deinit`.
 fn resolveCallingConventionValues(
     cg: *CodeGen,
@@ -182295,6 +182402,11 @@ fn resolveCallingConventionValues(
                 .fully_comptime => unreachable,
             };
 
+            // Clang decides if a struct is in registers. It does not count a pointer for the result that only LLVM
+            // adds, and some vectors are in other registers than it expects.
+            var clang_gpr_index = if (ret_ty.isVector(zcu)) 0 else param_gpr_index;
+            var clang_sse_index: u32 = 0;
+
             params: for (0.., param_types, result.args) |param_index, ty, *arg| {
                 result.air_arg_count += 1;
                 switch (cc) {
@@ -182327,6 +182439,73 @@ fn resolveCallingConventionValues(
                         break :classes classes_buf[0..1];
                     },
                 };
+                var is_128_bit_value = false;
+                // `va_arg` only finds a struct that is completely in registers or completely on the stack.
+                if (cc == .x86_64_sysv and param_index < fn_info.param_types.len) struct_arg: {
+                    const is_vector = ty.isVector(zcu);
+                    var gpr_len: u32 = 0;
+                    var sse_len: u32 = 0;
+                    for (classes) |class| switch (class) {
+                        .integer => gpr_len += 1,
+                        .sse, .float, .float_combine => sse_len += @intFromBool(!is_vector or sse_len == 0),
+                        .integer_per_element => sse_len += 1,
+                        else => {},
+                    };
+                    if (is_vector and ty.vectorLen(zcu) > 0 and !cg.isPackedSystemVArg(ty)) {
+                        const elem_ty = ty.childType(zcu);
+                        if (elem_ty.isRuntimeFloat() and elem_ty.floatBits(cg.target) == 80) sse_len = 1;
+                    }
+                    const fits = clang_gpr_index + gpr_len <= param_gpr.len and clang_sse_index + sse_len <= param_sse.len;
+                    if (fits) {
+                        clang_gpr_index += gpr_len;
+                        clang_sse_index += sse_len;
+                    }
+                    switch (ty.zigTypeTag(zcu)) {
+                        else => {},
+                        .@"struct", .@"union" => if (ty.containerLayout(zcu) != .@"extern") {
+                            // This is an integer in C.
+                        } else if (!fits or classes[0] == .memory) {
+                            // Without a register, clang makes an integer of a small struct. LLVM can have one that
+                            // was not enough for a 128-bit integer.
+                            if (clang_gpr_index == param_gpr.len and param_gpr_index < param_gpr.len and ty.abiSize(zcu) <= 8) {
+                                arg.* = .{ .eightbytes = .{
+                                    .regs = .{ param_gpr[param_gpr_index].to64(), .none },
+                                    .len = 1,
+                                    .frame_addr = .{ .index = stack_frame_base },
+                                } };
+                                param_gpr_index += 1;
+                                continue :params;
+                            }
+                            classes_buf = abi.Class.stack;
+                        } else if (param_gpr_index + gpr_len > param_gpr.len or param_sse_index + sse_len > param_sse.len) {
+                            // LLVM gets the parts as arguments of their own, but not those of a 128-bit integer or float.
+                            if (classes[1] == .sseup or containsInt128(ty, zcu)) {
+                                is_128_bit_value = true;
+                                classes_buf = abi.Class.stack;
+                                break :struct_arg;
+                            }
+                            var parts: Eightbytes = .{ .regs = @splat(.none), .len = 0, .frame_addr = .{
+                                .index = stack_frame_base,
+                                .off = std.mem.alignForward(u31, result.stack_byte_count, 8),
+                            } };
+                            var next_off: u31 = @intCast(parts.frame_addr.off);
+                            for (std.mem.sliceTo(classes[0..2], .none)) |class| {
+                                const param_regs, const param_reg_index = if (class == .integer)
+                                    .{ param_gpr, &param_gpr_index }
+                                else
+                                    .{ param_sse, &param_sse_index };
+                                if (param_reg_index.* < param_regs.len) {
+                                    parts.regs[parts.len] = registerAlias(param_regs[param_reg_index.*], 8);
+                                    param_reg_index.* += 1;
+                                } else next_off += 8;
+                                parts.len += 1;
+                            }
+                            result.stack_byte_count = next_off;
+                            arg.* = .{ .eightbytes = parts };
+                            continue :params;
+                        },
+                    }
+                }
                 const is_sse_per_f128 = cc == .x86_64_sysv and ty.isVector(zcu) and classes[2] == .sse;
                 classes: for (classes, 0..) |class, class_index| switch (class) {
                     .integer => {
@@ -182507,7 +182686,7 @@ fn resolveCallingConventionValues(
                     else => unreachable,
                     .x86_64_sysv => stack_arg: {
                         var stack_arg: StackArg = .initSystemV(cg, ty);
-                        if (is_sse_per_f128) stack_arg.alignment = .@"16";
+                        if (is_sse_per_f128 or is_128_bit_value) stack_arg.alignment = .@"16";
                         break :stack_arg stack_arg;
                     },
                     .x86_64_win => .{
@@ -183076,6 +183255,7 @@ const Temp = struct {
                 .xwordwise_sse,
                 .ywordwise_sse,
                 .zwordwise_sse,
+                .eightbytes,
                 .reserved_frame,
                 .air_ref,
                 => false,
@@ -183657,6 +183837,7 @@ const Temp = struct {
             .xwordwise_sse,
             .ywordwise_sse,
             .zwordwise_sse,
+            .eightbytes,
             .reserved_frame,
             .air_ref,
             => unreachable, // not a valid pointer
@@ -190225,6 +190406,7 @@ const Temp = struct {
                         .xwordwise_sse,
                         .ywordwise_sse,
                         .zwordwise_sse,
+                        .eightbytes,
                         .reserved_frame,
                         .air_ref,
                         => unreachable,
@@ -193069,6 +193251,7 @@ const Select = struct {
                         .xwordwise_sse,
                         .ywordwise_sse,
                         .zwordwise_sse,
+                        .eightbytes,
                         .reserved_frame,
                         .air_ref,
                         => unreachable,

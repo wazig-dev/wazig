@@ -17252,6 +17252,30 @@ FIFTH(vector_8_bool, Vector_8_bool)
 FIFTH(vector_16_bool, Vector_16_bool)
 FIFTH(vector_32_bool, Vector_32_bool)
 FIFTH(vector_64_bool, Vector_64_bool)
+
+// LLVM adds a pointer for the result, and clang does not count it when it decides where the structs are.
+typedef struct {
+    uint8_t a[3];
+} Small;
+#define LARGE_RESULT(name, ...) \
+    typedef struct { \
+        __VA_ARGS__ \
+    } Arg_##name; \
+    Vector_32_u64 c_large_result_##name(uint64_t a, uint64_t b, uint64_t c, uint64_t d, Arg_##name e, Small f, uint64_t g) { \
+        uint64_t parts[2]; \
+        memcpy(parts, &e, sizeof(parts)); \
+        return (Vector_32_u64){a, b, c, d, parts[0], parts[1], f.a[0], f.a[1], f.a[2], g}; \
+    } \
+    Vector_32_u64 c_call_large_result_##name( \
+        Vector_32_u64 (*f)(uint64_t, uint64_t, uint64_t, uint64_t, Arg_##name, Small, uint64_t), \
+        Arg_##name x \
+    ) { \
+        return f(1, 2, 3, 4, x, (Small){{5, 6, 7}}, 8); \
+    }
+LARGE_RESULT(2_u64, uint64_t a; uint64_t b;)
+LARGE_RESULT(f64_u64, double a; uint64_t b;)
+LARGE_RESULT(u64_f64, uint64_t a; double b;)
+LARGE_RESULT(u128, unsigned __int128 a;)
 #if !defined _MSC_VER
 typedef long double Vector_2_f80 __attribute__((ext_vector_type(2)));
 typedef long double Vector_4_f80 __attribute__((ext_vector_type(4)));
