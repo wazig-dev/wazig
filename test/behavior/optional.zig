@@ -260,7 +260,6 @@ test "equality compare optionals and non-optionals" {
 }
 
 test "equality compare optionals of numbers of many sizes" {
-    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
@@ -286,6 +285,67 @@ test "equality compare optionals of numbers of many sizes" {
         try S.check(T, null, 0, false);
         try S.check(T, null, null, true);
     }
+}
+
+test "equality compare optionals while many values are live" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        /// Loads `count` values, does the comparison, and then adds the values.
+        inline fn sumAround(
+            comptime count: comptime_int,
+            values: anytype,
+            comptime op: std.math.CompareOperator,
+            x: anytype,
+            y: @TypeOf(x),
+            result: *bool,
+        ) @TypeOf(values[0]) {
+            if (count == 0) {
+                result.* = if (op == .eq) x.* == y.* else x.* != y.*;
+                return 0;
+            }
+            const value = values[count - 1];
+            return sumAround(count - 1, values, op, x, y, result) + value;
+        }
+        noinline fn checkOne(
+            comptime count: comptime_int,
+            values: anytype,
+            comptime op: std.math.CompareOperator,
+            x: anytype,
+            y: @TypeOf(x),
+            expected: bool,
+        ) !void {
+            var result: bool = undefined;
+            const sum = sumAround(count, values, op, x, y, &result);
+            try expect(sum == (1 << count) - 1);
+            try expect(result == expected);
+        }
+        fn check(comptime T: type) !void {
+            const bits: [40]u64 = comptime bits: {
+                var bits: [40]u64 = undefined;
+                for (&bits, 0..) |*bit, i| bit.* = 1 << i;
+                break :bits bits;
+            };
+            const floats: [40]f64 = comptime floats: {
+                var floats: [40]f64 = undefined;
+                for (&floats, bits) |*float, bit| float.* = @floatFromInt(bit);
+                break :floats floats;
+            };
+            const optionals: [3]?T = if (T == bool) .{ null, false, true } else .{ null, 1, 2 };
+            inline for (.{ 1, 40 }) |count| {
+                for (&optionals, 0..) |*x, i| for (&optionals, 0..) |*y, j| {
+                    try checkOne(count, &bits, .eq, x, y, i == j);
+                    try checkOne(count, &bits, .neq, x, y, i != j);
+                    try checkOne(count, &floats, .eq, x, y, i == j);
+                    try checkOne(count, &floats, .neq, x, y, i != j);
+                };
+            }
+        }
+    };
+    inline for (.{ bool, u8, u64, u128, u200, u2000, f32, f64, f80, f128 }) |T| try S.check(T);
 }
 
 test "equality compare optionals of vectors" {
@@ -442,8 +502,7 @@ test "equality compare nested optionals" {
     try S.checkOne(??f64, 0.0, -0.0, true);
     try S.checkOne(??f64, nan, nan, false);
     try S.checkSame(??f64, nan, false);
-    // TODO: the aarch64 backend crashes on some comparisons of `?f64` parameters.
-    if (builtin.zig_backend != .stage2_aarch64) try S.checkSame(?f64, nan, false);
+    try S.checkSame(?f64, nan, false);
 
     // An operand with fewer levels is not null at the ones that it does not have.
     var x: ??u32 = 5;

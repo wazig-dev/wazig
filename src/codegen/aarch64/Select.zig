@@ -2512,10 +2512,17 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index, block_pred: ?Air.In
                             var rhs_payload_part_it = rhs_vi.field(ty, 0, payload_size);
                             const rhs_payload_part_vi = try rhs_payload_part_it.only(isel);
                             var cset_label: usize = undefined;
+                            var cset_live_registers: LiveRegisters = undefined;
                             try isel.cmpUse(.{ .reg_labeled = .{
                                 .ra = try res_vi.value.defReg(isel) orelse break :unused,
                                 .label = &cset_label,
+                                .live_registers = &cset_live_registers,
                             } }, .fromInterned(payload_ty), lhs_payload_part_vi.?, air_tag.toCmpOp().?, rhs_payload_part_vi.?);
+                            // The branch also skips what restores the live
+                            // values that the comparison of the payloads
+                            // displaces. So, as at a `cond_br`, these are in
+                            // their registers before the branch.
+                            try isel.merge(&cset_live_registers, .{});
                             try isel.emit(.@"b."(
                                 .vc,
                                 @intCast((isel.instructions.items.len + 1 - cset_label) << 2),
@@ -12889,8 +12896,9 @@ const CondUse = union(enum) {
     /// Materialize the condition as a bool in this register.
     reg: Register.Alias,
     /// Like `reg`, also storing the label of the instruction that sets the
-    /// register, which a branch can skip to.
-    reg_labeled: struct { ra: Register.Alias, label: *usize },
+    /// register, which a branch can skip to, and the live registers at the
+    /// label, to `merge` before that branch is emitted.
+    reg_labeled: struct { ra: Register.Alias, label: *usize, live_registers: *LiveRegisters },
     /// Branch to this label when the condition holds. Instructions are
     /// emitted backwards, so everything emitted after the branch is placed
     /// before it and executes on both paths.
@@ -12902,6 +12910,12 @@ const CondUse = union(enum) {
             .reg_labeled => |reg| {
                 try isel.emit(.csinc(reg.ra.w(), .wzr, .wzr, cond.invert()));
                 reg.label.* = isel.instructions.items.len;
+                reg.live_registers.* = isel.live_registers;
+                // Registers that are reserved for the call of a soft float
+                // comparison are free on the path that skips it.
+                for (&reg.live_registers.values) |*live_vi| if (live_vi.* == .allocating) {
+                    live_vi.* = .free;
+                };
             },
             .branch => |label| try isel.emitBranch(.{ .flags = cond }, label),
         }
@@ -13325,6 +13339,13 @@ fn cmpCanBranch(isel: *Select, ty: ZigType) bool {
     return ty.isAbiInt(zcu) and ty.intInfo(zcu).bits <= Value.max_parts * 64;
 }
 
+/// `matReg` of a float, always in a vector register: the payload of a `?f64`
+/// that is passed or returned in general registers is not marked as a vector.
+fn matFloatReg(isel: *Select, vi: Value.Index) !Value.Materialize {
+    const is_vector = if (vi.register(isel)) |ra| ra.isVector() else vi.isVector(isel);
+    return if (is_vector) vi.matReg(isel) else .{ .vi = vi, .ra = try isel.allocVecReg() };
+}
+
 fn cmpUse(
     isel: *Select,
     res: CondUse,
@@ -13541,7 +13562,7 @@ fn cmpUse(
             });
 
             if (!need_fcvt and isel.isFloatZeroConstant(rhs_vi)) {
-                const lhs_mat = try lhs_vi.matReg(isel);
+                const lhs_mat = try isel.matFloatReg(lhs_vi);
                 try isel.emit(switch (bits) {
                     else => unreachable,
                     16 => .fcmp(lhs_mat.ra.h(), .zero),
@@ -13551,8 +13572,8 @@ fn cmpUse(
                 try lhs_mat.finish(isel);
                 return;
             }
-            const lhs_mat = try lhs_vi.matReg(isel);
-            const rhs_mat = try rhs_vi.matReg(isel);
+            const lhs_mat = try isel.matFloatReg(lhs_vi);
+            const rhs_mat = try isel.matFloatReg(rhs_vi);
             const lhs_ra = if (need_fcvt) try isel.allocVecReg() else lhs_mat.ra;
             defer if (need_fcvt) isel.freeReg(lhs_ra);
             const rhs_ra = if (need_fcvt) try isel.allocVecReg() else rhs_mat.ra;
