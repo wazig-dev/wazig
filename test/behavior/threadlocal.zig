@@ -99,3 +99,22 @@ test "threadlocal variables are distinct in each thread" {
     }
     try expect(tls_initialized == 0xfedcba9876543210 and tls_zero == 999 and S.member().* == 99);
 }
+
+export threadlocal var exported_threadlocal: i32 = 5;
+
+test "extern of an exported threadlocal variable" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        extern threadlocal var exported_threadlocal: i32;
+    };
+    const ptr = @extern(*i32, .{ .name = "exported_threadlocal", .is_thread_local = true });
+    try expect(ptr == &exported_threadlocal);
+    try expect(&S.exported_threadlocal == &exported_threadlocal);
+    ptr.* += 1;
+    S.exported_threadlocal += 1;
+    try expect(exported_threadlocal == 7);
+}

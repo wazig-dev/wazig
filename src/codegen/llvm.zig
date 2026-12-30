@@ -1575,6 +1575,10 @@ pub const Object = struct {
         }
 
         const llvm_global_ty = llvm_global.typeOf(&o.builder);
+        const thread_local: Builder.ThreadLocal = switch (llvm_global.ptrConst(&o.builder).kind) {
+            .variable => |variable| variable.ptrConst(&o.builder).thread_local,
+            else => .default,
+        };
 
         // All exports are represented as aliases to the original global.
         //
@@ -1604,6 +1608,7 @@ pub const Object = struct {
                     llvm_global.ptrConst(&o.builder).addr_space,
                     llvm_global.toConst(),
                 );
+                alias.ptr(&o.builder).thread_local = thread_local;
                 o.export_changes.appendAssumeCapacity(.{ .alias = alias });
                 break :global alias.ptrConst(&o.builder).global;
             };
@@ -1617,6 +1622,7 @@ pub const Object = struct {
             const alias = try existing_global.toNewAlias(&o.builder);
             o.export_changes.appendAssumeCapacity(change);
             alias.setAliasee(llvm_global.toConst(), &o.builder);
+            alias.ptr(&o.builder).thread_local = thread_local;
             existing_global.ptr(&o.builder).type = llvm_global_ty;
             existing_global.ptr(&o.builder).addr_space = llvm_global.ptrConst(&o.builder).addr_space;
             break :global existing_global;
