@@ -1262,7 +1262,8 @@ test "return a struct argument on the stack that is also read as an integer" {
     };
     var bits: u64 = undefined;
     const floats = S.read(1, 2, 3, 4, 5, 6, 7, 8, .{ .a = .{ 9, 10 }, .b = .{ 11, 12 } }, &bits);
-    try expect(bits == @as(u64, @bitCast([2]f32{ 9, 10 })));
+    // The first element is in the lowest bits of the result of `@bitCast`.
+    try expect(bits == @as(u64, @bitCast(if (builtin.cpu.arch.endian() == .little) [2]f32{ 9, 10 } else [2]f32{ 10, 9 })));
     try expect(floats.a[0] == 9 and floats.a[1] == 10 and floats.b[0] == 11 and floats.b[1] == 12);
 }
 test "tail call with arguments on the stack keeps the variables of the caller" {
@@ -1287,6 +1288,30 @@ test "tail call with arguments on the stack keeps the variables of the caller" {
     try expect(S.call(50) == 56);
 }
 
+test "return a struct argument that is in other registers than the result" {
+    const S = struct {
+        fn check(comptime A: type, comptime B: type) !void {
+            const Pair = extern struct { a: A, b: B };
+            const functions = struct {
+                noinline fn afterFloat(_: f64, x: Pair) callconv(.c) Pair {
+                    return x;
+                }
+                noinline fn afterBoth(_: f64, _: u64, x: Pair) callconv(.c) Pair {
+                    return x;
+                }
+            };
+            const x = functions.afterFloat(1, .{ .a = 2, .b = 3 });
+            try expect(x.a == 2 and x.b == 3);
+            const y = functions.afterBoth(1, 2, .{ .a = 3, .b = 4 });
+            try expect(y.a == 3 and y.b == 4);
+        }
+    };
+    try S.check(f64, f64);
+    try S.check(f64, u64);
+    try S.check(u64, f64);
+    try S.check(u64, u64);
+    try S.check(f32, f64);
+}
 test "read a part of a float in a struct or union argument" {
     const S = struct {
         const Struct = extern struct { a: f64 };
@@ -1313,8 +1338,9 @@ test "read a part of a float in a struct or union argument" {
     const a: f64 = 1.1;
     const b: f64 = 2.3;
     const result: [2]u32 = @bitCast(S.first(.{ .a = a }, .{ .a = b }));
-    try expect(result[0] == @as([2]u32, @bitCast(a))[0]);
-    try expect(result[1] == @as([2]u32, @bitCast(b))[0]);
+    const first_index: usize = if (builtin.cpu.arch.endian() == .little) 0 else 1;
+    try expect(result[0] == @as([2]u32, @bitCast(a))[first_index]);
+    try expect(result[1] == @as([2]u32, @bitCast(b))[first_index]);
 
     var int: u32 = undefined;
     const copy = S.copy(&int, 1, 2, 3, 4, 5, 6, 7, .{ .a = 3, .b = 4.5 });
@@ -1341,7 +1367,7 @@ test "read a part of a computed or selected value" {
         }
         fn first(x: anytype) u32 {
             const array: [@divExact(@sizeOf(@TypeOf(x)), 4)]u32 = @bitCast(x);
-            return array[0] ^ 1;
+            return array[if (builtin.cpu.arch.endian() == .little) 0 else array.len - 1] ^ 1;
         }
         // The float is in two registers.
         noinline fn make(a: f64, b: f64) callconv(.c) Unaligned {

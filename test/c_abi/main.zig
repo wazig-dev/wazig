@@ -18129,7 +18129,6 @@ test "vector of f80 as the result" {
 
 test "struct after a vector of f80 and other floats" {
     if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_x86_64) return error.SkipZigTest; // https://github.com/wazig-dev/wazig/issues/419
 
     const S = struct {
         const Two = extern struct { a: f64, b: f64 };
