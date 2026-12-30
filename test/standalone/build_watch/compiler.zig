@@ -1,5 +1,6 @@
 //! In place of the compiler. For `app`, it only writes the source files to `seen`, and then does what
 //! `src/main.zig` says. It runs the real compiler for the build script. It is also the generator.
+//! For `many files`, it writes more files than Windows can report at once.
 //! It refuses a program with the name `refused` at once.
 
 const std = @import("std");
@@ -37,7 +38,12 @@ pub fn main(init: std.process.Init) !void {
             else => |e| return e,
         };
         if (header.tag != .update) return;
-        if (std.mem.find(u8, try readSources(io, arena), "crash") != null) std.process.abort();
+        const sources = try readSources(io, arena);
+        if (std.mem.find(u8, sources, "crash") != null) std.process.abort();
+        if (std.mem.find(u8, sources, "many files") != null) for (0..1000) |i| {
+            const path = try arena.print("src/{s}{d}", .{ @as([100]u8, @splat('x')), i });
+            try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "" });
+        };
         var inputs: std.ArrayList(u8) = .empty;
         // The compiler also sends imports that do not exist.
         for (source_paths ++ .{ "src/main.zig/missing.zig", "src/missing/missing.zig" }, 0..) |path, i| {

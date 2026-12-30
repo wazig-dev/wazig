@@ -6,6 +6,8 @@
 //!
 //! In the test `refused`, `zig build` shows the message of a compiler that refuses its arguments, also
 //! if the compiler ends before `zig build` has written to it.
+//!
+//! In the test `exit`, the client of the build server ends it while it is about to run `build.zig` again.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -22,7 +24,7 @@ pub fn build(b: *std.Build) void {
     const main = addProgram(b, "main", b.path("main.zig"));
     const maker = addProgram(b, "maker", std.Build.LazyPath.zig_lib.path(b, "compiler/Maker.zig"));
     const compiler = addProgram(b, "compiler", b.path("compiler.zig"));
-    for ([_][]const u8{ "watch", "server", "library", "refused" }) |test_name| {
+    for ([_][]const u8{ "watch", "server", "library", "refused", "exit" }) |test_name| {
         const run = b.addRunArtifact(main);
         run.addArtifactArg(maker);
         run.addArtifactArg(compiler);

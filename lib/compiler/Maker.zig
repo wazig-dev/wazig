@@ -758,6 +758,8 @@ pub fn main(init: process.Init.Minimal) !void {
         try serveBspHandshake(&protocol_server_allocation);
         break :s &protocol_server_allocation;
     } else null;
+    // Received while the server was about to configure again.
+    var pending_message: ?Client.Message.Header = null;
 
     configure: while (true) {
         // Set of files that, if modified, imply that recompiling and rerunning
@@ -878,10 +880,14 @@ pub fn main(init: process.Init.Minimal) !void {
                 var is_fs_watching = false;
                 defer if (is_fs_watching) @panic("(zig build system) TODO file watching cannot be canceled without blocking");
 
-                try select.concurrent(.message, Server.receiveMessage, .{s});
+                const first_event: Event = if (pending_message) |header| .{ .message = header } else e: {
+                    try select.concurrent(.message, Server.receiveMessage, .{s});
+                    break :e try select.await();
+                };
+                pending_message = null;
 
                 var in_debounce = false;
-                loop: switch (try select.await()) {
+                loop: switch (first_event) {
                     .message => |payload| {
                         const header: Client.Message.Header = try payload;
                         switch (header.tag) {
@@ -944,6 +950,14 @@ pub fn main(init: process.Init.Minimal) !void {
                         switch (payload catch |err| switch (err) {
                             error.MustReconfigure => {
                                 try io.sleep(.fromMilliseconds(debounce_interval_ms), .awake);
+                                // The header of a message that was already received is not in `s.in` anymore.
+                                while (select.cancel()) |event| switch (event) {
+                                    .message => |message| pending_message = message catch continue,
+                                    .fs_event => {},
+                                };
+                                if (pending_message) |header| {
+                                    if (header.tag == .exit) return cleanExit(io, &scanned_config);
+                                }
                                 continue :configure;
                             },
                             else => |e| fatal("file watching failed: {t}", .{e}),

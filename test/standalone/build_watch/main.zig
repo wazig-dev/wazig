@@ -71,6 +71,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, test_name, "library")) return testLibrary(init, maker, real_compiler, zig_lib);
     try init.environ_map.put("REAL_COMPILER", real_compiler);
+    if (std.mem.eql(u8, test_name, "exit")) return testExit(init, maker, compiler, zig_lib);
     if (std.mem.eql(u8, test_name, "refused")) {
         try testRefused(init, maker, compiler, zig_lib, .build);
         try testRefused(init, maker, compiler, zig_lib, .watch);
@@ -90,7 +91,7 @@ fn testRefused(init: std.process.Init, maker: []const u8, compiler: []const u8, 
     try cwd.writeFile(io, .{ .sub_path = "build.zig", .data = refused_build_zig });
     try cwd.writeFile(io, .{ .sub_path = "src/main.zig", .data = "" });
 
-    var child = try start(init, maker, compiler, zig_lib, mode);
+    var child = try start(init, maker, compiler, zig_lib, mode, &.{});
     defer child.kill(io);
     for (0..3000) |_| {
         try io.sleep(.fromMilliseconds(100), .awake);
@@ -114,7 +115,7 @@ fn testLibrary(init: std.process.Init, maker: []const u8, compiler: []const u8, 
     try cwd.writeFile(io, .{ .sub_path = "src/library.zig", .data = "export fn library() u32 { return 1; }" });
     try cwd.writeFile(io, .{ .sub_path = "src/object.zig", .data = "export fn object() u32 { return 1; }" });
 
-    var child = try start(init, maker, compiler, zig_lib, .watch);
+    var child = try start(init, maker, compiler, zig_lib, .watch, &.{});
     defer child.kill(io);
     if (!try wasSeen(io, arena, "library 1, object 1", 3000)) return fail(io, arena, "the first update failed");
     try changeUntil(io, arena, "src/library.zig", "export fn library() u32 { return 2; }", "library 2, object 1");
@@ -125,17 +126,10 @@ fn testLibrary(init: std.process.Init, maker: []const u8, compiler: []const u8, 
 fn testCompiler(init: std.process.Init, maker: []const u8, compiler: []const u8, zig_lib: []const u8, mode: Mode) !void {
     const io = init.io;
     const arena = init.arena.allocator();
-
     const cwd: Io.Dir = .cwd();
-    try cwd.createDirPath(io, "src");
-    try cwd.writeFile(io, .{ .sub_path = "build.zig", .data = build_zig });
-    try cwd.writeFile(io, .{ .sub_path = "src/imported.zig", .data = "" });
-    try cwd.writeFile(io, .{ .sub_path = "src/other", .data = "" });
-    try cwd.writeFile(io, .{ .sub_path = "input", .data = "" });
-    try cwd.writeFile(io, .{ .sub_path = "runs", .data = "" });
-    try cwd.writeFile(io, .{ .sub_path = "src/main.zig", .data = "// 1 refuse" });
 
-    var child = try start(init, maker, compiler, zig_lib, mode);
+    try writeSources(io, "// 1 refuse");
+    var child = try start(init, maker, compiler, zig_lib, mode, &.{});
     defer child.kill(io);
 
     // The compiler has not sent any files yet.
@@ -163,6 +157,52 @@ fn testCompiler(init: std.process.Init, maker: []const u8, compiler: []const u8,
         if (std.mem.eql(u8, runs, old_runs)) break;
     } else return fail(io, arena, "updates without a change");
     try change(io, arena, "input", "11");
+
+    if (mode == .server) {
+        // A new configuration needs a new request.
+        for (0..10) |_| {
+            try cwd.writeFile(io, .{ .sub_path = "build.zig", .data = build_zig ++ "\n// changed" });
+            if (try waitForMessage(io, arena, .bsp_configuration, 2, 100) != null) break;
+        } else return fail(io, arena, "no new configuration");
+        try requestBuild(io, arena, child.stdin.?, 2);
+    } else {
+        try change(io, arena, "src/main.zig", import ++ "// 12 many files");
+    }
+    try change(io, arena, "src/main.zig", import ++ "// 13");
+}
+
+/// The server waits for more changes before it runs `build.zig` again. It must not lose the message of
+/// the client in that time.
+fn testExit(init: std.process.Init, maker: []const u8, compiler: []const u8, zig_lib: []const u8) !void {
+    const io = init.io;
+    const arena = init.arena.allocator();
+
+    try writeSources(io, "// 1");
+    var child = try start(init, maker, compiler, zig_lib, .server, &.{ "--debounce", "3000" });
+    defer child.kill(io);
+    if (try waitForMessage(io, arena, .bsp_build_completed, 1, 3000) == null) return fail(io, arena, "no build");
+    try io.sleep(.fromSeconds(1), .awake);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = "build.zig", .data = build_zig ++ "\n// changed" });
+    try io.sleep(.fromSeconds(1), .awake);
+
+    var writer = child.stdin.?.writerStreaming(io, &.{});
+    const client: std.zig.Client = .{ .in = undefined, .out = &writer.interface };
+    try client.serveBodylessMessage(.exit);
+    child.stdin.?.close(io);
+    child.stdin = null;
+    const term = try child.wait(io);
+    if (!term.success()) return fail(io, arena, "the server lost the message to end");
+}
+
+fn writeSources(io: Io, main_zig: []const u8) !void {
+    const cwd: Io.Dir = .cwd();
+    try cwd.createDirPath(io, "src");
+    try cwd.writeFile(io, .{ .sub_path = "build.zig", .data = build_zig });
+    try cwd.writeFile(io, .{ .sub_path = "src/imported.zig", .data = "" });
+    try cwd.writeFile(io, .{ .sub_path = "src/other", .data = "" });
+    try cwd.writeFile(io, .{ .sub_path = "input", .data = "" });
+    try cwd.writeFile(io, .{ .sub_path = "runs", .data = "" });
+    try cwd.writeFile(io, .{ .sub_path = "src/main.zig", .data = main_zig });
 }
 
 fn start(
@@ -171,6 +211,7 @@ fn start(
     compiler: []const u8,
     zig_lib: []const u8,
     mode: Mode,
+    options: []const []const u8,
 ) !std.process.Child {
     const io = init.io;
     const arena = init.arena.allocator();
@@ -195,6 +236,7 @@ fn start(
         .server => try argv.append(arena, "--listen=-"),
     }
     try argv.append(arena, "-fincremental"); // The compiler stays alive for the next update.
+    try argv.appendSlice(arena, options);
     var child = try std.process.spawn(io, .{
         .argv = argv.items,
         .environ_map = init.environ_map,
@@ -203,17 +245,14 @@ fn start(
         .stderr = .{ .file = log },
     });
     errdefer child.kill(io);
-    if (mode == .server) try requestBuild(io, arena, child.stdin.?);
+    if (mode == .server) try requestBuild(io, arena, child.stdin.?, 1);
     return child;
 }
 
-/// Asks the build server for the default step, and to watch its files.
-fn requestBuild(io: Io, arena: std.mem.Allocator, stdin: Io.File) !void {
-    const configuration_path = for (0..3000) |_| {
-        try io.sleep(.fromMilliseconds(100), .awake);
-        const messages = try Io.Dir.cwd().readFileAlloc(io, "messages", arena, .unlimited);
-        if (findMessage(messages, .bsp_configuration)) |path| break path;
-    } else return fail(io, arena, "no configuration");
+/// Asks the build server for the default step of its nth configuration, and to watch its files.
+fn requestBuild(io: Io, arena: std.mem.Allocator, stdin: Io.File, nth: usize) !void {
+    const configuration_path = try waitForMessage(io, arena, .bsp_configuration, nth, 3000) orelse
+        return fail(io, arena, "no configuration");
     const file = try Io.Dir.cwd().openFile(io, configuration_path, .{});
     defer file.close(io);
     const configuration = try std.Build.Configuration.loadFile(arena, io, file);
@@ -223,13 +262,21 @@ fn requestBuild(io: Io, arena: std.mem.Allocator, stdin: Io.File) !void {
     try client.serveBuildSteps(&.{configuration.default_step}, .{ .watch = true });
 }
 
-fn findMessage(messages: []const u8, tag: std.zig.Server.Message.Tag) ?[]const u8 {
-    var reader: Io.Reader = .fixed(messages);
-    while (true) {
-        const header = reader.takeStruct(std.zig.Server.Message.Header, .little) catch return null;
-        const body = reader.take(header.bytes_len) catch return null;
-        if (header.tag == tag) return body;
+/// Returns the body of the nth message with this tag.
+fn waitForMessage(io: Io, arena: std.mem.Allocator, tag: std.zig.Server.Message.Tag, nth: usize, tenths: usize) !?[]const u8 {
+    for (0..tenths) |_| {
+        try io.sleep(.fromMilliseconds(100), .awake);
+        var reader: Io.Reader = .fixed(try Io.Dir.cwd().readFileAlloc(io, "messages", arena, .unlimited));
+        var count: usize = 0;
+        while (true) {
+            const header = reader.takeStruct(std.zig.Server.Message.Header, .little) catch break;
+            const body = reader.take(header.bytes_len) catch break;
+            if (header.tag != tag) continue;
+            count += 1;
+            if (count == nth) return body;
+        }
     }
+    return null;
 }
 
 fn change(io: Io, arena: std.mem.Allocator, path: []const u8, data: []const u8) !void {

@@ -35,6 +35,11 @@ const StepSet = std.array_hash_map.Auto(Configuration.Step.Index, Generation);
 
 const Generation = u8;
 
+fn deinitReactionSet(reaction_set: *ReactionSet, gpa: Allocator) void {
+    for (reaction_set.values()) |*step_set| step_set.deinit(gpa);
+    reaction_set.deinit(gpa);
+}
+
 const Hash = std.hash.Wyhash;
 const Cache = std.Build.Cache;
 
@@ -129,7 +134,7 @@ const Os = switch (builtin.os.tag) {
 
             for (w.os.handle_table.keys(), w.os.handle_table.values()) |fh, *reaction| {
                 fh.destroy(gpa);
-                reaction.reaction_set.deinit(gpa);
+                deinitReactionSet(&reaction.reaction_set, gpa);
             }
             w.os.handle_table.deinit(gpa);
 
@@ -247,6 +252,7 @@ const Os = switch (builtin.os.tag) {
                             // the additions to the step set.
                             const dh_gop = try w.os.handle_table.getOrPut(gpa, dir_handle);
                             if (dh_gop.found_existing) {
+                                dir_handle.destroy(gpa);
                                 _ = w.dir_table.pop();
                             } else {
                                 assert(dh_gop.index == gop.index);
@@ -291,6 +297,7 @@ const Os = switch (builtin.os.tag) {
                                 step_set_i += 1;
                                 continue;
                             }
+                            step_set.deinit(gpa);
                             reaction_set.swapRemoveAt(step_set_i);
                         }
                         if (reaction_set.entries.len > 0) {
@@ -311,8 +318,11 @@ const Os = switch (builtin.os.tag) {
                         else => |e| std.log.warn("unable to unwatch {f}: {t}", .{ path, e }),
                     };
 
+                    const dir_handle = w.os.handle_table.keys()[i];
+                    deinitReactionSet(&w.os.handle_table.values()[i].reaction_set, gpa);
                     w.dir_table.swapRemoveAt(i);
                     w.os.handle_table.swapRemoveAt(i);
+                    dir_handle.destroy(gpa);
                 }
                 w.generation +%= 1;
             }
@@ -383,6 +393,7 @@ const Os = switch (builtin.os.tag) {
                     .Notify,
                 )) {
                     .SUCCESS, .PENDING => {},
+                    .NOTIFY_ENUM_DIR => |rc| dir.iosb.u.Status = rc,
                     else => |rc| {
                         dir.iosb.u.Status = rc;
                         if (rc == .ILLEGAL_FUNCTION) return error.ReadDirectoryChangesUnsupported;
@@ -464,6 +475,7 @@ const Os = switch (builtin.os.tag) {
                     while (dir.status() == .PENDING) _ = windows.ntdll.NtWaitForSingleObject(w.os.event, .FALSE, null);
                 }
                 windows.CloseHandle(dir.file.handle);
+                deinitReactionSet(&dir.reaction_set, gpa);
                 gpa.destroy(dir);
             }
 
@@ -558,8 +570,8 @@ const Os = switch (builtin.os.tag) {
             const maker = w.maker;
 
             var any_dirty = false;
-            const bytes_returned = dir.iosb.Information;
-            if (bytes_returned == 0) {
+            // There were more changes than fit in the buffer.
+            if (dir.status() == .NOTIFY_ENUM_DIR or dir.iosb.Information == 0) {
                 std.log.warn("file system watch queue overflowed; reconfiguring", .{});
                 return error.MustReconfigure;
             }
@@ -615,7 +627,8 @@ const Os = switch (builtin.os.tag) {
                                 break :dir w.os.handle_table.keys()[dh_gop.index];
                             } else {
                                 assert(dh_gop.index == gop.index);
-                                try dir.startListening(w);
+                                dir.startListening(w) catch |err|
+                                    fatal("unable to watch {f}: {t}", .{ path, err });
                                 break :dir dir;
                             }
                         }
@@ -651,6 +664,7 @@ const Os = switch (builtin.os.tag) {
                                 step_set_i += 1;
                                 continue;
                             }
+                            step_set.deinit(gpa);
                             dir.reaction_set.swapRemoveAt(step_set_i);
                         }
                         if (dir.reaction_set.entries.len > 0) {
@@ -681,7 +695,7 @@ const Os = switch (builtin.os.tag) {
                 for (w.os.handle_table.keys()) |dir| {
                     switch (dir.status()) {
                         .PENDING, .CANCELLED => {},
-                        .SUCCESS => return if (try markDirtySteps(w, dir)) .dirty else .clean,
+                        .SUCCESS, .NOTIFY_ENUM_DIR => return if (try markDirtySteps(w, dir)) .dirty else .clean,
                         else => |status| return windows.unexpectedStatus(status),
                     }
                 }
@@ -745,8 +759,8 @@ const Os = switch (builtin.os.tag) {
             const gpa = w.maker.gpa;
 
             for (w.os.handles.items(.rs), w.os.handles.items(.dir_fd)) |*rs, dir_fd| {
-                rs.deinit(gpa);
-                Io.Threaded.closeFd(dir_fd);
+                deinitReactionSet(rs, gpa);
+                if (dir_fd != -1) Io.Threaded.closeFd(dir_fd);
             }
             w.os.handles.deinit(gpa);
 
@@ -828,6 +842,7 @@ const Os = switch (builtin.os.tag) {
                                 step_set_i += 1;
                                 continue;
                             }
+                            step_set.deinit(gpa);
                             reaction_set.swapRemoveAt(step_set_i);
                         }
                         if (reaction_set.entries.len > 0) {
@@ -881,6 +896,7 @@ const Os = switch (builtin.os.tag) {
                     _ = try Io.Kqueue.kevent(w.os.kq_fd, filtered_changes, &.{}, null);
                     if (path.sub_path.len != 0) Io.Threaded.closeFd(dir_fd);
 
+                    deinitReactionSet(&handles.items(.rs)[i], gpa);
                     w.dir_table.swapRemoveAt(i);
                     handles.swapRemove(i);
                 }
