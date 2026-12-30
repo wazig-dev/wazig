@@ -133,20 +133,19 @@ pub fn initStartStopSymbols(self: *LinkerDefined, elf_file: *Elf) !void {
 
     var nsyms: usize = 0;
     for (slice.items(.shdr)) |shdr| {
-        if (elf_file.getStartStopBasename(shdr)) |_| {
-            nsyms += 2; // __start_, __stop_
-        }
+        const name = elf_file.getStartStopBasename(shdr) orelse continue;
+        if (!self.hasStartStopSymbols(name)) nsyms += 2; // __start_, __stop_
     }
 
-    try self.start_stop_indexes.ensureTotalCapacityPrecise(gpa, nsyms);
+    try self.start_stop_indexes.ensureUnusedCapacity(gpa, nsyms);
     try self.symtab.ensureUnusedCapacity(gpa, nsyms);
     try self.symbols.ensureUnusedCapacity(gpa, nsyms);
     try self.symbols_extra.ensureUnusedCapacity(gpa, nsyms * @sizeOf(Symbol.Extra));
     try self.symbols_resolver.ensureUnusedCapacity(gpa, nsyms);
 
     for (slice.items(.shdr)) |shdr| {
-        // TODO use getOrPut for incremental so that we don't create duplicates
         if (elf_file.getStartStopBasename(shdr)) |name| {
+            if (self.hasStartStopSymbols(name)) continue; // from the last update
             const start_name = try std.fmt.allocPrintSentinel(gpa, "__start_{s}", .{name}, 0);
             defer gpa.free(start_name);
             const stop_name = try std.fmt.allocPrintSentinel(gpa, "__stop_{s}", .{name}, 0);
@@ -159,11 +158,24 @@ pub fn initStartStopSymbols(self: *LinkerDefined, elf_file: *Elf) !void {
                     .index = index,
                     .file = self.index,
                 }, elf_file);
-                gop.ref.* = .{ .index = index, .file = self.index };
                 self.symbols_resolver.appendAssumeCapacity(gop.index);
+                // The program can define the symbols itself.
+                if (gop.found_existing) if (elf_file.symbol(gop.ref.*)) |other| {
+                    if (self.asFile().symbolRank(self.symtab.items[index], false) >= other.symbolRank(elf_file)) continue;
+                };
+                gop.ref.* = .{ .index = index, .file = self.index };
             }
         }
     }
+}
+
+fn hasStartStopSymbols(self: LinkerDefined, section_name: []const u8) bool {
+    var index: usize = 0;
+    while (index < self.start_stop_indexes.items.len) : (index += 2) {
+        const start = self.symbols.items[self.start_stop_indexes.items[index]];
+        if (mem.eql(u8, self.getString(start.name_offset)["__start_".len..], section_name)) return true;
+    }
+    return false;
 }
 
 pub fn resolveSymbols(self: *LinkerDefined, elf_file: *Elf) !void {
@@ -310,10 +322,14 @@ pub fn allocateSymbols(self: *LinkerDefined, elf_file: *Elf) void {
             const stop = elf_file.symbol(stop_ref).?;
             const shndx = elf_file.sectionByName(name["__start_".len..]).?;
             const shdr = shdrs[shndx];
-            start.value = @intCast(shdr.sh_addr);
-            start.output_section_index = shndx;
-            stop.value = @intCast(shdr.sh_addr + shdr.sh_size);
-            stop.output_section_index = shndx;
+            if (start_ref.file == self.index) {
+                start.value = @intCast(shdr.sh_addr);
+                start.output_section_index = shndx;
+            }
+            if (stop_ref.file == self.index) {
+                stop.value = @intCast(shdr.sh_addr + shdr.sh_size);
+                stop.output_section_index = shndx;
+            }
         }
     }
 }

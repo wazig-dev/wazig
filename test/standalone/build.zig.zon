@@ -267,6 +267,9 @@
         .elf2 = .{
             .path = "elf2",
         },
+        .elf_section_arrays = .{
+            .path = "elf_section_arrays",
+        },
         .run_args = .{
             .path = "run_args",
         },

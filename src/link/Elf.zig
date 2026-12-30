@@ -653,7 +653,7 @@ pub fn allocateChunk(self: *Elf, args: struct {
             const ideal_capacity = if (args.requires_padding) padToIdeal(cap) else cap;
             const ideal_capacity_end_vaddr = std.math.add(u64, @intCast(big_atom.value), ideal_capacity) catch ideal_capacity;
             const capacity_end_vaddr = @as(u64, @intCast(big_atom.value)) + cap;
-            const new_start_vaddr_unaligned = capacity_end_vaddr - new_atom_ideal_capacity;
+            const new_start_vaddr_unaligned = capacity_end_vaddr -| new_atom_ideal_capacity;
             const new_start_vaddr = args.alignment.backward(new_start_vaddr_unaligned);
             if (new_start_vaddr < ideal_capacity_end_vaddr) {
                 // Additional bookkeeping here to notice if this free list node
@@ -771,7 +771,14 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
     const gpa = comp.gpa;
     const diags = &comp.link_diags;
 
-    if (self.zigObjectPtr()) |zig_object| try zig_object.flush(self, tid);
+    if (self.zigObjectPtr()) |zig_object| {
+        // `packSections` uses the space of atoms that are not alive, but they can be needed again now.
+        if (self.base.gc_sections and zig_object.has_packed_sections and comp.zcu.?.generation > 0) {
+            comp.restart_required = true;
+            return;
+        }
+        try zig_object.flush(self, tid);
+    }
 
     switch (comp.config.output_mode) {
         .Obj => return relocatable.flushObject(self, comp),
@@ -1414,17 +1421,22 @@ pub fn initOutputSection(self: *Elf, args: struct {
         if (!self.base.isRelocatable()) {
             flags &= ~@as(u64, elf.SHF_COMPRESSED | elf.SHF_GROUP | elf.SHF_GNU_RETAIN);
         }
+        if (isCIdentifier(name)) flags &= ~@as(u64, elf.SHF_MERGE | elf.SHF_STRINGS);
         break :blk switch (@"type") {
             elf.SHT_INIT_ARRAY, elf.SHT_FINI_ARRAY => flags | elf.SHF_WRITE,
             else => flags,
         };
     };
-    const out_shndx = self.sectionByName(name) orelse try self.addSection(.{
+    if (self.sectionByName(name)) |out_shndx| {
+        // The entries of an array can be constant in one object and variable in another one.
+        if (isCIdentifier(name)) self.sections.items(.shdr)[out_shndx].sh_flags |= flags & elf.SHF_WRITE;
+        return out_shndx;
+    }
+    return self.addSection(.{
         .type = @"type",
         .flags = flags,
         .name = try self.insertShString(name),
     });
-    return out_shndx;
 }
 
 pub fn writeShdrTable(self: *Elf) !void {
@@ -2550,6 +2562,8 @@ fn updateSectionSizes(self: *Elf) !void {
         }
     }
 
+    try self.packSections();
+
     const shdrs = slice.items(.shdr);
     if (self.section_indexes.eh_frame) |index| {
         shdrs[index].sh_size = try eh_frame.calcEhFrameSize(self);
@@ -2628,6 +2642,131 @@ fn updateSectionSizes(self: *Elf) !void {
 
     try self.updateSymtabSize();
     self.updateShStrtabSize();
+}
+
+fn canPackSection(self: *Elf, shndx: u32) bool {
+    if (!self.sections.items(.is_packed)[shndx]) return false;
+    // Unused space between functions does no harm. And the thunks are already planned.
+    if (self.sections.items(.shdr)[shndx].sh_flags & elf.SHF_EXECINSTR != 0) return false;
+    for (self.merge_sections.items) |msec| {
+        if (msec.output_section_index == shndx and msec.finalized_subsections.items.len != 0) return false;
+    }
+    return true;
+}
+
+/// Removes the unused space between the atoms of sections that are named in the program. The next update can
+/// add unused space again.
+///
+/// Like with LLD, the input objects come first, and then the declarations in the order in which the compiler
+/// found them.
+pub fn packSections(self: *Elf) !void {
+    const zo = self.zigObjectPtr() orelse return;
+    if (!zo.has_packed_sections) return;
+    // The running program has the old addresses.
+    if (self.base.child_pid != null) return;
+
+    const comp = self.base.comp;
+    const gpa = comp.gpa;
+    const slice = self.sections.slice();
+    const is_update = comp.zcu.?.generation > 0;
+
+    const Entry = struct {
+        shndx: u32,
+        nav: InternPool.Nav.Index,
+        atom_index: Atom.Index,
+
+        fn lessThan(_: void, lhs: @This(), rhs: @This()) bool {
+            if (lhs.shndx != rhs.shndx) return lhs.shndx < rhs.shndx;
+            return @backingInt(lhs.nav) < @backingInt(rhs.nav);
+        }
+    };
+    var entries: std.ArrayList(Entry) = .empty;
+    defer entries.deinit(gpa);
+    for (zo.navs.keys(), zo.navs.values()) |nav, *metadata| {
+        const atom_index = zo.symbol(metadata.symbol_index).ref.index;
+        const atom_ptr = zo.atom(atom_index) orelse continue;
+        if (!self.canPackSection(atom_ptr.output_section_index)) continue;
+        if (!atom_ptr.alive) {
+            // Something else gets its space.
+            atom_ptr.size = 0;
+            atom_ptr.prev_atom_ref = .{};
+            atom_ptr.next_atom_ref = .{};
+            continue;
+        }
+        // The declaration can come back without a new `updateNav`, so it can't be freed.
+        if (is_update and !try comp.zcu.?.isReachable(.wrap(.{ .nav_val = nav }))) comp.restart_required = true;
+        try entries.append(gpa, .{ .shndx = atom_ptr.output_section_index, .nav = nav, .atom_index = atom_index });
+    }
+    mem.sortUnstable(Entry, entries.items, {}, Entry.lessThan);
+
+    var code: std.ArrayList(u8) = .empty;
+    defer code.deinit(gpa);
+
+    var remaining = entries.items;
+    for (0..slice.len) |shndx| {
+        const len = for (remaining, 0..) |entry, i| {
+            if (entry.shndx != shndx) break i;
+        } else remaining.len;
+        const section_entries = remaining[0..len];
+        remaining = remaining[len..];
+        if (!self.canPackSection(@intCast(shndx))) continue;
+
+        const shdr = &slice.items(.shdr)[shndx];
+        const atom_list = &slice.items(.atom_list_2)[shndx];
+        var last_atom: Ref = .{};
+        var size: u64 = 0;
+
+        if (atom_list.atoms.keys().len != 0) {
+            const old_value = atom_list.value;
+            atom_list.value = 0;
+            for (atom_list.atoms.keys()) |ref| self.atom(ref).?.value -= old_value;
+            for (self.thunks.items) |*th| {
+                if (th.output_section_index == shndx) th.value -= old_value;
+            }
+            atom_list.firstAtom(self).prev_atom_ref = .{};
+            last_atom = atom_list.lastAtom(self).ref();
+            size = atom_list.size;
+        }
+
+        // Then the symbols for the start and end have to be undefined, like after a full link.
+        if (is_update and last_atom.eql(.{}) and section_entries.len == 0) comp.restart_required = true;
+
+        const zig_start = size;
+        const is_moved = for (section_entries) |entry| {
+            const atom_ptr = zo.atom(entry.atom_index).?;
+            const value = atom_ptr.alignment.forward(size);
+            if (atom_ptr.value != value) break true;
+            size = value + atom_ptr.size;
+        } else false;
+
+        size = zig_start;
+        code.clearRetainingCapacity();
+        for (section_entries) |entry| {
+            const atom_ptr = zo.atom(entry.atom_index).?;
+            const value = atom_ptr.alignment.forward(size);
+            size = value + atom_ptr.size;
+            if (is_moved and shdr.sh_type != elf.SHT_NOBITS) {
+                const atom_code = try zo.codeAlloc(self, entry.atom_index);
+                defer gpa.free(atom_code);
+                try code.appendNTimes(gpa, 0, math.cast(usize, value - zig_start - code.items.len) orelse return error.Overflow);
+                try code.appendSlice(gpa, atom_code);
+            }
+            atom_ptr.value = @intCast(value);
+            atom_ptr.prev_atom_ref = last_atom;
+            if (self.atom(last_atom)) |prev| prev.next_atom_ref = atom_ptr.ref();
+            last_atom = atom_ptr.ref();
+        }
+        if (self.atom(last_atom)) |atom_ptr| atom_ptr.next_atom_ref = .{};
+        slice.items(.last_atom)[shndx] = last_atom;
+        slice.items(.free_list)[shndx].clearRetainingCapacity();
+
+        if (size > shdr.sh_size) {
+            try self.growSection(@intCast(shndx), size, shdr.sh_addralign);
+        } else {
+            shdr.sh_size = size;
+        }
+        if (code.items.len != 0) try self.pwriteAll(code.items, shdr.sh_offset + zig_start);
+    }
 }
 
 pub fn updateShStrtabSize(self: *Elf) void {
@@ -2828,7 +2967,12 @@ pub fn allocateAllocSections(self: *Elf) !void {
         const phndx = self.getPhdr(.{ .type = @backingInt(elf.PT.LOAD), .flags = shdrToPhdrFlags(first.sh_flags) }).unwrap().?;
         const phdr = &self.phdrs.items[phndx.int()];
         const allocated_size = self.allocatedSize(phdr.offset);
-        if (filesz > allocated_size) {
+        // After a section got smaller, the next ones have another address.
+        const has_moved = !mem.isAligned(phdr.offset, @"align") or for (cover.items) |shndx| {
+            const shdr = slice.items(.shdr)[shndx];
+            if (shdr.sh_type != elf.SHT_NOBITS and shdr.sh_offset -% phdr.offset != shdr.sh_addr -% first.sh_addr) break true;
+        } else false;
+        if (filesz > allocated_size or has_moved) {
             const old_offset = phdr.offset;
             phdr.offset = 0;
             var new_offset = try self.findFreeSpace(filesz, @"align");
@@ -4283,6 +4427,9 @@ const Section = struct {
     /// allocate a fresh text block, which will have ideal capacity, and then grow it
     /// by 1 byte. It will then have -1 overcapacity.
     free_list: std.ArrayList(Ref) = .empty,
+
+    /// Programs can use the section as an array, so `packSections` removes the unused space between the atoms.
+    is_packed: bool = false,
 };
 
 pub fn sectionSize(self: *Elf, shndx: u32) u64 {

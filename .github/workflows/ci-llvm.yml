@@ -28,6 +28,7 @@ on:
       - test/incremental/**
       - test/standalone/build_watch/**
       - test/standalone/elf2/**
+      - test/standalone/elf_section_arrays/**
       - test/standalone/musl_start/**
       - test/standalone/tsan/**
       - test/standalone/wasi_libc/**
@@ -259,11 +260,15 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -q -y -o Acquire::Retries=3 --no-install-recommends qemu-user-static
 
-      - name: Run programs that the new ELF linker links
+      - name: Run programs that our own ELF linkers link
         if: *after-setup
         run: |
-          cd test/standalone/elf2
-          ZIG_LIB_DIR="$GITHUB_WORKSPACE/lib" "$RUNNER_TEMP/stage3/bin/zig" build test
+          for name in elf2 elf_section_arrays; do
+            (
+              cd "test/standalone/$name"
+              ZIG_LIB_DIR="$GITHUB_WORKSPACE/lib" "$RUNNER_TEMP/stage3/bin/zig" build test
+            )
+          done
 
       - name: Run programs with musl
         if: *after-setup

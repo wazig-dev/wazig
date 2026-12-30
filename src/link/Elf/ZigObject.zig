@@ -68,6 +68,9 @@ debug_line_str_index: ?Symbol.Index = null,
 debug_loclists_index: ?Symbol.Index = null,
 debug_rnglists_index: ?Symbol.Index = null,
 
+/// Whether there is any section for `Elf.packSections`.
+has_packed_sections: bool = false,
+
 pub const global_symbol_bit: u32 = 0x80000000;
 pub const symbol_mask: u32 = 0x7fffffff;
 pub const SHN_ATOM: u16 = 0x100;
@@ -1134,6 +1137,14 @@ fn addSectionSymbol(self: *ZigObject, allocator: Allocator, name_off: u32, shndx
     return index;
 }
 
+/// Returns whether the linker also uses the section for things without `linksection`.
+fn isDefaultSection(name: []const u8) bool {
+    for ([_][]const u8{ ".text", ".rodata", ".data.rel.ro", ".data", ".bss", ".tdata", ".tbss", ".eh_frame" }) |default| {
+        if (std.mem.eql(u8, name, default)) return true;
+    }
+    return std.mem.startsWith(u8, name, ".debug");
+}
+
 fn getNavShdrIndex(
     self: *ZigObject,
     elf_file: *Elf,
@@ -1150,7 +1161,10 @@ fn getNavShdrIndex(
     const is_func = ip.isFunctionType(nav_val.typeOf(zcu).toIntern());
     if (ip.getNav(nav_index).resolved.?.@"linksection".unwrap()) |@"linksection"| {
         const section_name = @"linksection".toSlice(ip);
+        const is_packed = !isDefaultSection(section_name);
+        if (is_packed) self.has_packed_sections = true;
         if (elf_file.sectionByName(section_name)) |osec| {
+            if (is_packed) elf_file.sections.items(.is_packed)[osec] = true;
             if (is_func) {
                 elf_file.sections.items(.shdr)[osec].sh_flags |= elf.SHF_EXECINSTR;
             } else {
@@ -1164,6 +1178,7 @@ fn getNavShdrIndex(
             .name = try elf_file.insertShString(section_name),
             .addralign = 1,
         });
+        elf_file.sections.items(.is_packed)[osec] = is_packed;
         const section_index = try self.addSectionSymbol(gpa, try self.addString(gpa, section_name), osec);
         if (std.mem.eql(u8, section_name, ".text")) {
             elf_file.sections.items(.shdr)[osec].sh_flags = elf.SHF_ALLOC | elf.SHF_EXECINSTR;
@@ -1381,7 +1396,8 @@ fn updateNavCode(
 
     const mod = zcu.navFileScope(nav_index).mod.?;
     const target = &mod.resolved_target.result;
-    const required_alignment = switch (nav.resolved.?.@"align") {
+    const is_array_entry = stt_bits != elf.STT_FUNC and elf_file.sections.items(.is_packed)[shdr_index];
+    const required_alignment = if (is_array_entry) zcu.navAlignment(nav_index) else switch (nav.resolved.?.@"align") {
         .none => switch (mod.optimize_mode) {
             .debug, .safe, .fast => target_util.defaultFunctionAlignment(target),
             .small => target_util.minFunctionAlignment(target),
@@ -1394,6 +1410,9 @@ fn updateNavCode(
     const atom_ptr = sym.atom(elf_file).?;
     const name_offset = try self.strtab.insert(gpa, nav.fqn.toSlice(ip));
 
+    const is_other_section = atom_ptr.size > 0 and atom_ptr.output_section_index != shdr_index;
+    if (is_other_section) atom_ptr.removeFromSection(elf_file);
+
     atom_ptr.alive = true;
     atom_ptr.name_offset = name_offset;
     atom_ptr.output_section_index = shdr_index;
@@ -1403,7 +1422,7 @@ fn updateNavCode(
     esym.st_info |= stt_bits;
     esym.st_size = code.len;
 
-    const old_size = atom_ptr.size;
+    const old_size = if (is_other_section) 0 else atom_ptr.size;
     const old_vaddr = atom_ptr.value;
     atom_ptr.alignment = required_alignment;
     atom_ptr.size = code.len;
@@ -1422,7 +1441,14 @@ fn updateNavCode(
             }
         } else if (code.len < old_size) {
             // TODO shrink section size
+        } else if (code.len > old_size and atom_ptr.nextAtom(elf_file) == null) {
+            // Something else can follow the section in the file.
+            const end = @as(u64, @intCast(atom_ptr.value)) + code.len;
+            elf_file.growSection(shdr_index, end, required_alignment.toByteUnits().?) catch |err|
+                return elf_file.base.cgFail(nav_index, "failed to grow section: {s}", .{@errorName(err)});
         }
+        const shdr = &elf_file.sections.items(.shdr)[shdr_index];
+        shdr.sh_addralign = @max(shdr.sh_addralign, required_alignment.toByteUnits().?);
     } else {
         self.allocateAtom(atom_ptr, true, elf_file) catch |err|
             return elf_file.base.cgFail(nav_index, "failed to allocate atom: {s}", .{@errorName(err)});
@@ -1574,9 +1600,13 @@ pub fn updateFunc(
         elf_file.getShString(elf_file.sections.items(.shdr)[shndx].sh_name),
         ip.getNav(func.owner_nav).fqn.fmt(ip),
     });
-    const old_rva, const old_alignment = blk: {
+    const old_rva, const old_alignment, const was_in_text = blk: {
         const atom_ptr = self.atom(self.symbol(sym_index).ref.index).?;
-        break :blk .{ atom_ptr.value, atom_ptr.alignment };
+        const was_in_text = if (self.text_index) |text_index|
+            atom_ptr.output_section_index == self.symbol(text_index).outputShndx(elf_file).?
+        else
+            false;
+        break :blk .{ atom_ptr.value, atom_ptr.alignment, was_in_text };
     };
     try self.updateNavCode(elf_file, pt, func.owner_nav, sym_index, shndx, code, elf.STT_FUNC, mir.alignment(zcu));
     const new_rva, const new_alignment = blk: {
@@ -1589,7 +1619,11 @@ pub fn updateFunc(
 
     // Exports will be updated by `Zcu.processExports` after the update.
 
-    if (old_rva != new_rva and old_rva > 0) {
+    // All trampolines are in `.text`, and a jump to another section would need a relocation.
+    const is_in_text = if (self.text_index) |text_index| shndx == self.symbol(text_index).outputShndx(elf_file).? else false;
+    if (!was_in_text or !is_in_text) {
+        self.symbol(sym_index).flags.has_trampoline = false;
+    } else if (old_rva != new_rva and old_rva > 0) {
         // If we had to reallocate the function, we re-use the existing slot for a trampoline.
         // In the rare case that the function has been further overaligned we skip creating a
         // trampoline and update all symbols referring this function.

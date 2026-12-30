@@ -57,6 +57,8 @@ fn collectRoots(roots: *std.array_list.Managed(*Atom), elf_file: *Elf) !void {
                     if (mem.startsWith(u8, name, ".init")) break :blk true;
                     if (mem.startsWith(u8, name, ".fini")) break :blk true;
                     if (Elf.isCIdentifier(name)) break :blk true;
+                    // Atoms of Zig code have the name of the declaration.
+                    if (file == .zig_object and Elf.isCIdentifier(ef.getShString(shdr.sh_name))) break :blk true;
                     break :blk false;
                 };
                 if (is_gc_root and markAtom(atom)) try rs.append(atom);

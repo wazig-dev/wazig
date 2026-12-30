@@ -24,8 +24,8 @@ pub fn build(b: *Build) void {
     addOne(b, test_step, x86_64_linux_target, true, .static, false, true, "elf2-hello-llvm-static-libc");
 
     addArchives(b, test_step, x86_64_linux_target);
-    for ([_]bool{ false, true }) |use_llvm| for ([_]bool{ false, true }) |pie|
-        addSections(b, test_step, x86_64_linux_target, use_llvm, pie);
+    for ([_]bool{ false, true }) |use_new_linker| for ([_]bool{ false, true }) |use_llvm| for ([_]bool{ false, true }) |pie|
+        addSections(b, test_step, x86_64_linux_target, use_new_linker, use_llvm, pie);
     addObjects(b, test_step, x86_64_linux_target);
 
     for ([_]bool{ false, true }) |use_new_linker| for ([_]bool{ false, true }) |pie| {
@@ -76,9 +76,20 @@ fn addObjects(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget) v
 }
 
 /// A program can use a section as an array, so it must not contain anything else.
-fn addSections(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget, use_llvm: bool, pie: bool) void {
+fn addSections(
+    b: *Build,
+    test_step: *Build.Step,
+    target: Build.ResolvedTarget,
+    use_new_linker: bool,
+    use_llvm: bool,
+    pie: bool,
+) void {
     const exe = b.addExecutable(.{
-        .name = b.fmt("elf2-sections-{s}{s}", .{ if (use_llvm) "llvm" else "selfhosted", if (pie) "-pie" else "" }),
+        .name = b.fmt("{s}-sections-{s}{s}", .{
+            if (use_new_linker) "elf2" else "elf",
+            if (use_llvm) "llvm" else "selfhosted",
+            if (pie) "-pie" else "",
+        }),
         .root_module = b.createModule(.{
             .root_source_file = b.path("sections/main.zig"),
             .target = target,
@@ -88,7 +99,8 @@ fn addSections(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget, 
         .linkage = .static,
     });
     exe.use_llvm = use_llvm;
-    exe.use_new_linker = true;
+    exe.use_lld = false;
+    exe.use_new_linker = use_new_linker;
     exe.pie = pie;
     exe.root_module.addCSourceFiles(.{ .files = &.{ "sections/first.c", "sections/second.c" } });
 

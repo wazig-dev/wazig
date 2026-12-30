@@ -793,6 +793,8 @@ pub fn initInputMergeSections(self: *Object, elf_file: *Elf) !void {
 
     for (self.shdrs.items, 0..) |shdr, shndx| {
         if (shdr.sh_flags & elf.SHF_MERGE == 0) continue;
+        // Programs can use the section as an array, also with equal entries.
+        if (Elf.isCIdentifier(self.getString(shdr.sh_name))) continue;
 
         const atom_index = self.atoms_indexes.items[shndx];
         const atom_ptr = self.atom(atom_index) orelse continue;

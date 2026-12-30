@@ -298,6 +298,8 @@ fn updateSectionSizes(elf_file: *Elf) !void {
         atom_list.dirty = false;
     }
 
+    try elf_file.packSections();
+
     for (slice.items(.shdr), 0..) |*shdr, shndx| {
         const atom_list = slice.items(.atom_list)[shndx];
         if (shdr.sh_type != elf.SHT_RELA) continue;

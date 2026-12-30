@@ -144,6 +144,23 @@ pub fn freeListEligible(self: Atom, elf_file: *Elf) bool {
 pub fn free(self: *Atom, elf_file: *Elf) void {
     log.debug("freeAtom atom({f}) ({s})", .{ self.ref(), self.name(elf_file) });
 
+    self.removeFromSection(elf_file);
+
+    switch (self.file(elf_file).?) {
+        .zig_object => |zo| {
+            // TODO create relocs free list
+            self.freeRelocs(zo);
+            // TODO figure out how to free input section mappind in ZigModule
+            // const zig_object = elf_file.zigObjectPtr().?
+            // assert(zig_object.atoms.swapRemove(self.atom_index));
+        },
+        else => {},
+    }
+    self.* = .{};
+}
+
+/// The space of the atom becomes unused.
+pub fn removeFromSection(self: *Atom, elf_file: *Elf) void {
     const comp = elf_file.base.comp;
     const gpa = comp.gpa;
     const shndx = self.output_section_index;
@@ -186,27 +203,14 @@ pub fn free(self: *Atom, elf_file: *Elf) void {
             // ignore the OOM here.
             free_list.append(gpa, prev_atom.ref()) catch {};
         }
-    } else {
-        self.prev_atom_ref = .{};
     }
 
     if (self.nextAtom(elf_file)) |next_atom| {
         next_atom.prev_atom_ref = self.prev_atom_ref;
-    } else {
-        self.next_atom_ref = .{};
     }
 
-    switch (self.file(elf_file).?) {
-        .zig_object => |zo| {
-            // TODO create relocs free list
-            self.freeRelocs(zo);
-            // TODO figure out how to free input section mappind in ZigModule
-            // const zig_object = elf_file.zigObjectPtr().?
-            // assert(zig_object.atoms.swapRemove(self.atom_index));
-        },
-        else => {},
-    }
-    self.* = .{};
+    self.prev_atom_ref = .{};
+    self.next_atom_ref = .{};
 }
 
 pub fn relocs(self: Atom, elf_file: *Elf) []const elf.Elf64_Rela {
