@@ -160,11 +160,8 @@ fn testCompiler(init: std.process.Init, maker: []const u8, compiler: []const u8,
     try change(io, arena, "input", "11");
 
     if (mode == .server) {
-        // A new configuration needs a new request. A change can be too early, like in `changeUntil`.
-        for (0..5) |_| {
-            try cwd.writeFile(io, .{ .sub_path = "build.zig", .data = build_zig ++ "\n// changed" });
-            if (try waitForMessage(io, arena, .bsp_configuration, 2, 600) != null) break;
-        } else return fail(io, arena, "no new configuration");
+        // A new configuration needs a new request.
+        try cwd.writeFile(io, .{ .sub_path = "build.zig", .data = build_zig ++ "\n// changed" });
         try requestBuild(io, arena, child.stdin.?, 2);
     } else {
         try change(io, arena, "src/main.zig", import ++ "// 12 many files");
