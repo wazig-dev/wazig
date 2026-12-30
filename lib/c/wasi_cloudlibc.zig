@@ -152,7 +152,11 @@ comptime {
         symbol(&readdirWasi, "readdir");
         symbol(&scandiratWasi, "__wasilibc_nocwd_scandirat");
         symbol(&pollWasi, "poll");
-        if (builtin.os.tag == .wasip3) symbol(&pollWaitablesWasi, "__wasip3_poll_waitables");
+        if (builtin.os.tag == .wasip3) {
+            symbol(&pollWaitablesWasi, "__wasip3_poll_waitables");
+            symbol(&pollStartWasi, "__wasip3_poll_start");
+            symbol(&pollFinishWasi, "__wasip3_poll_finish");
+        }
         symbol(&pselectWasi, "pselect");
         symbol(&selectWasi, "select");
         symbol(&ioctlWasi, "ioctl");
@@ -1478,6 +1482,90 @@ fn pollWaitablesWasi(
     return ready;
 }
 
+/// Declared in `wasi/poll-waitables.h`.
+fn pollStartWasi(fds: ?[*]PollFd, nfds: usize, waitable_set: i32, ready: *c_int) callconv(.c) ?*wasi.p3.AsyncPoll {
+    const poll = wasi.p3.AsyncPoll.create(2 *| nfds) catch {
+        setErrno(.NOMEM);
+        return null;
+    };
+    poll.len = pollSubscriptions(fds, nfds, poll.subs) orelse {
+        poll.destroy();
+        return null;
+    };
+    poll.context = @ptrCast(fds);
+    poll.context_len = nfds;
+    ready.* = @intFromBool(poll.start(waitable_set, countReadyFds(fds, nfds) != 0));
+    return poll;
+}
+
+/// Declared in `wasi/poll-waitables.h`.
+fn pollFinishWasi(
+    poll: *wasi.p3.AsyncPoll,
+    event: i32,
+    waitable: i32,
+    payload: u32,
+    handled: ?*c_int,
+) callconv(.c) c_int {
+    defer poll.destroy();
+    var events: []const wasi.event_t = undefined;
+    const is_own = poll.finish(event, .{ waitable, @bitCast(payload) }, &events);
+    if (handled) |ptr| ptr.* = @intFromBool(is_own);
+    return pollResults(@ptrCast(@alignCast(poll.context)), poll.context_len, events);
+}
+
+/// Fills `subs`, which has space for two items for each descriptor, and returns their number. Also sets
+/// `revents` for descriptors that do not wait for an event. Returns null with `errno` if that is not possible.
+fn pollSubscriptions(fds: ?[*]PollFd, nfds: usize, subs: [*]wasi.subscription_t) ?usize {
+    var nsubs: usize = 0;
+    const fds_ptr = fds orelse return 0;
+    for (fds_ptr[0..nfds]) |*pollfd| {
+        pollfd.revents = 0;
+        if (pollfd.fd < 0) continue;
+        var created = false;
+        if (pollfd.events & POLLRDNORM != 0) {
+            subs[nsubs] = std.mem.zeroes(wasi.subscription_t);
+            subs[nsubs].userdata = @intFromPtr(pollfd);
+            subs[nsubs].u.tag = .FD_READ;
+            subs[nsubs].u.u.fd_read.fd = pollfd.fd;
+            nsubs += 1;
+            created = true;
+        }
+        if (pollfd.events & POLLWRNORM != 0) {
+            subs[nsubs] = std.mem.zeroes(wasi.subscription_t);
+            subs[nsubs].userdata = @intFromPtr(pollfd);
+            subs[nsubs].u.tag = .FD_WRITE;
+            subs[nsubs].u.u.fd_write.fd = pollfd.fd;
+            nsubs += 1;
+            created = true;
+        }
+        if (!created) {
+            // WASI has no out-of-band data. Together with other events, this one is ignored.
+            if (builtin.os.tag == .wasip3 and pollfd.events & POLLPRI == 0) {
+                // POSIX poll with events == 0 reports POLLNVAL, POLLERR, and POLLHUP.
+                const st = wasi.p3.fdPollErrorStatus(pollfd.fd);
+                if (!st.valid) {
+                    pollfd.revents |= POLLNVAL;
+                } else {
+                    if (st.has_err) pollfd.revents |= POLLERR;
+                    if (st.has_hup) pollfd.revents |= POLLHUP;
+                }
+            } else {
+                setErrno(.NOSYS);
+                return null;
+            }
+        }
+    }
+    return nsubs;
+}
+
+fn countReadyFds(fds: ?[*]PollFd, nfds: usize) c_int {
+    var count: c_int = 0;
+    if (fds) |fds_ptr| {
+        for (fds_ptr[0..nfds]) |pollfd| count += @intFromBool(pollfd.revents != 0);
+    }
+    return count;
+}
+
 fn pollWasiP1(fds: ?[*]PollFd, nfds: usize, timeout: c_int) c_int {
     const max_subs = 2 * nfds + 1;
     if (max_subs == 0) {
@@ -1494,61 +1582,14 @@ fn pollWasiP1(fds: ?[*]PollFd, nfds: usize, timeout: c_int) c_int {
     const subs: [*]wasi.subscription_t = @ptrCast(subs_mem);
     defer c_free(@ptrCast(subs_mem));
 
-    var nsubs: usize = 0;
-
-    if (fds) |fds_ptr| {
-        for (fds_ptr[0..nfds]) |*pollfd| {
-            pollfd.revents = 0;
-            if (pollfd.fd < 0) continue;
-            var created = false;
-            if (pollfd.events & POLLRDNORM != 0) {
-                subs[nsubs] = std.mem.zeroes(wasi.subscription_t);
-                subs[nsubs].userdata = @intFromPtr(pollfd);
-                subs[nsubs].u.tag = .FD_READ;
-                subs[nsubs].u.u.fd_read.fd = pollfd.fd;
-                nsubs += 1;
-                created = true;
-            }
-            if (pollfd.events & POLLWRNORM != 0) {
-                subs[nsubs] = std.mem.zeroes(wasi.subscription_t);
-                subs[nsubs].userdata = @intFromPtr(pollfd);
-                subs[nsubs].u.tag = .FD_WRITE;
-                subs[nsubs].u.u.fd_write.fd = pollfd.fd;
-                nsubs += 1;
-                created = true;
-            }
-            if (!created) {
-                // WASI has no out-of-band data. Together with other events, this one is ignored.
-                if (builtin.os.tag == .wasip3 and pollfd.events & POLLPRI == 0) {
-                    // POSIX poll with events == 0 reports POLLNVAL, POLLERR, and POLLHUP.
-                    const st = wasi.p3.fdPollErrorStatus(pollfd.fd);
-                    if (!st.valid) {
-                        pollfd.revents |= POLLNVAL;
-                    } else {
-                        if (st.has_err) pollfd.revents |= POLLERR;
-                        if (st.has_hup) pollfd.revents |= POLLHUP;
-                    }
-                } else {
-                    setErrno(.NOSYS);
-                    return -1;
-                }
-            }
-        }
-    }
+    var nsubs = pollSubscriptions(fds, nfds, subs) orelse return -1;
 
     // Check if any events == 0 fd already produced POLLNVAL on wasip3.
     var effective_timeout = timeout;
-    if (builtin.os.tag == .wasip3) {
-        if (fds) |fds_ptr| {
-            var nval_count: c_int = 0;
-            for (fds_ptr[0..nfds]) |*pollfd| {
-                if (pollfd.revents != 0) nval_count += 1;
-            }
-            if (nval_count > 0) {
-                if (nsubs == 0) return nval_count;
-                effective_timeout = 0;
-            }
-        }
+    const ready_count = countReadyFds(fds, nfds);
+    if (ready_count > 0) {
+        if (nsubs == 0) return ready_count;
+        effective_timeout = 0;
     }
 
     // Create timeout subscription if applicable.
@@ -1584,8 +1625,12 @@ fn pollWasiP1(fds: ?[*]PollFd, nfds: usize, timeout: c_int) c_int {
             return -1;
         },
     }
+    return pollResults(fds, nfds, events[0..nevents]);
+}
 
-    // Clear revents for polled fds (preserve POLLNVAL set above for events == 0).
+/// Sets `revents`, and returns the number of descriptors that are ready.
+fn pollResults(fds: ?[*]PollFd, nfds: usize, events: []const wasi.event_t) c_int {
+    // Clear revents for polled fds (preserve POLLNVAL set by `pollSubscriptions` for events == 0).
     if (fds) |fds_ptr| {
         for (fds_ptr[0..nfds]) |*pollfd| {
             if (pollfd.events & (POLLRDNORM | POLLWRNORM) != 0) pollfd.revents = 0;
@@ -1593,7 +1638,7 @@ fn pollWasiP1(fds: ?[*]PollFd, nfds: usize, timeout: c_int) c_int {
     }
 
     // Set revents from events.
-    for (events[0..nevents]) |*event| {
+    for (events) |*event| {
         if (event.type == .FD_READ or event.type == .FD_WRITE) {
             const pollfd: *PollFd = @ptrFromInt(@as(usize, @intCast(event.userdata)));
             if (event.@"error" == .BADF) {

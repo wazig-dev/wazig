@@ -99,6 +99,8 @@ pub fn build(b: *std.Build) void {
     run_waitables.expectStdOutEqual("ok\n");
     run_step.dependOn(&run_waitables.step);
 
+    addPollStartTests(b, optimize, link_step, run_step);
+
     for ([_]std.Target.Os.Tag{ .wasip2, .wasip3 }) |os_tag| {
         const getsockopt = b.addExecutable(.{
             .name = b.fmt("getsockopt-{t}", .{os_tag}),
@@ -179,6 +181,42 @@ fn addPollReadTests(
         run.expectStdOutEqual("ok\n");
         run_step.dependOn(&run.step);
     }
+}
+
+fn addPollStartTests(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    link_step: *std.Build.Step,
+    run_step: *std.Build.Step,
+) void {
+    const target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasip3 });
+    const start = b.addExecutable(.{
+        .name = "poll-start",
+        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
+    });
+    start.root_module.addCSourceFile(.{ .file = b.path("poll_start.c") });
+    link_step.dependOn(&start.step);
+
+    const run_start = b.addSystemCommand(&([_][]const u8{ "sh", "-c", run_with_pipe, "sh" } ++ wasmtime_preview3));
+    run_start.addArtifactArg(start);
+    run_start.expectStdOutEqual("ok\n");
+    run_step.dependOn(&run_start.step);
+
+    // Between the start and the end of its waits, this one returns to the host.
+    const callback = b.addExecutable(.{
+        .name = "poll-callback",
+        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
+    });
+    callback.wasi_exec_model = .reactor;
+    callback.wit_path = b.path("poll_callback.wit");
+    callback.wit_world = "poll-callback";
+    callback.root_module.addCSourceFile(.{ .file = b.path("poll_callback.c") });
+    link_step.dependOn(&callback.step);
+
+    const run_callback = b.addSystemCommand(&(wasmtime_preview3 ++ [_][]const u8{ "--invoke", "wait()" }));
+    run_callback.addArtifactArg(callback);
+    run_callback.expectStdOutEqual(b.fmt("{d}\n", .{'x'}));
+    run_step.dependOn(&run_callback.step);
 }
 
 fn addErrnoTests(

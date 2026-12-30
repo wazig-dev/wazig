@@ -174,6 +174,8 @@ Functions that the world exports directly can only use numbers, `bool`, and `cha
 
 An `[async-lift]` function returns `i32`, and its callback has the core signature `(i32, i32, i32) -> i32`. An `[async-lift-stackful]` function returns nothing. An async WIT function that uses the plain core name is synchronous and must return its result normally; if it imports `task.return`, the build fails and tells you to use `[async-lift-stackful]`.
 
+While an export waits in `poll`, the host cannot start other calls in the instance. An `[async-lift]` export in C can return to the host instead: `__wasip3_poll_start` in `<wasi/poll-waitables.h>` adds what has to be waited for to the export's waitable set, and `__wasip3_poll_finish` gets the event in the callback. These functions are experimental too.
+
 Experimental targets ship so that you can try them. Their interfaces and flags can change in any release.
 
 ## Verifying a download

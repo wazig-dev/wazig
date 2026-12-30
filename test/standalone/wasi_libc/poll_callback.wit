@@ -1,0 +1,5 @@
+package test:poll;
+
+world poll-callback {
+  export wait: async func() -> u32;
+}

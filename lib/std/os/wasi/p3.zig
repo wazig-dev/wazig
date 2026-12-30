@@ -2172,6 +2172,10 @@ pub const SocketState = extern struct {
     conn_lock: u32 = 0,
     rd_wake_tx: i32 = -1,
     wr_wake_tx: i32 = -1,
+    /// Waits that use the socket without a lock, see `endAsyncPoll`.
+    rd_poll: ?*AsyncPoll = null,
+    wr_poll: ?*AsyncPoll = null,
+    conn_poll: ?*AsyncPoll = null,
     rd_err: u16 = 0,
     wr_err: u16 = 0,
     pending_error: u16 = 0,
@@ -2301,6 +2305,9 @@ pub const State = extern struct {
     /// For the next `poll_oneoff`, see `pollWaitables`.
     poll_waitables: ?[*]PollWaitable = null,
     poll_waitables_len: usize = 0,
+    /// All waits that have not been destroyed.
+    async_polls: ?*AsyncPoll = null,
+    async_poll_lock: u32 = 0,
     stdin_peek: StdinPeek = .{},
 };
 
@@ -2312,6 +2319,8 @@ const StdinPeek = extern struct {
     is_last: bool = false,
     /// Held during every read, so that a thread that polls does not take input from one that reads.
     lock: u32 = 0,
+    /// A wait that uses the stream without the lock, see `endAsyncPoll`.
+    poll: ?*AsyncPoll = null,
     stream: i32 = 0,
     future: i32 = 0,
     start: usize = 0,
@@ -3074,6 +3083,7 @@ pub fn fd_read(
             const peek = &globalState().stdin_peek;
             lockWord(&peek.lock);
             defer unlockWord(&peek.lock);
+            endAsyncPoll(&peek.poll);
             if (peek.read_fn) |read| {
                 if (read(peek, iov.base[0..iov.len], nread)) |err| return err;
             }
@@ -3743,6 +3753,7 @@ fn pollOneoffNoSockets(
     const poll_now = has_fd_ready or has_zero_clock;
     const has_stdin_lock = has_stdin and lockForPoll(&peek.lock, has_clock or poll_now);
     defer if (has_stdin_lock) unlockWord(&peek.lock);
+    if (has_stdin_lock) endAsyncPoll(&peek.poll);
     var stdin_ready = has_stdin_lock and peek.ready();
     if (has_stdin_lock and !stdin_ready and poll_now) {
         const polled = pollWaitableOnce(peek.stream);
@@ -4062,6 +4073,8 @@ fn sockRelease(sock: *SocketState) callconv(.c) void {
 
 fn sockClose(sock: *SocketState) callconv(.c) void {
     sock.closing = true;
+    endAsyncPoll(&sock.rd_poll);
+    endAsyncPoll(&sock.wr_poll);
     sockRelease(sock);
 }
 
@@ -4351,6 +4364,7 @@ fn finishPendingTcpConnect(sock: *SocketState, block: bool) wasi.errno_t {
             else => .SUCCESS,
         };
     }
+    endAsyncPoll(&sock.conn_poll);
     if (sock.conn_waiting) {
         if (!block) return .INPROGRESS;
         // Another cooperative thread owns the connect subtask; wait for it to finish.
@@ -4386,6 +4400,7 @@ fn finishPendingTcpConnect(sock: *SocketState, block: bool) wasi.errno_t {
             sock.connect_subtask = -1;
             sock.state = .closed;
             sock.pending_error = @backingInt(wasi.errno_t.TIMEDOUT);
+            endInactivePolls(sock);
             return .TIMEDOUT;
         }
     } else {
@@ -4402,7 +4417,14 @@ fn finishPendingTcpConnect(sock: *SocketState, block: bool) wasi.errno_t {
         sock.state = .closed;
         sock.pending_error = @backingInt(err);
     }
+    endInactivePolls(sock);
     return err;
+}
+
+/// Ends waits that began while another thread owned the pending connection, so they have no operation.
+fn endInactivePolls(sock: *SocketState) void {
+    endAsyncPoll(&sock.rd_poll);
+    endAsyncPoll(&sock.wr_poll);
 }
 
 fn finishTcpRecvStream(sock: *SocketState) void {
@@ -4588,6 +4610,7 @@ fn sockAcceptState(
         lockWord(&sock.rd_lock);
     }
     defer unlockWord(&sock.rd_lock);
+    endAsyncPoll(&sock.rd_poll);
 
     if (sock.state != .listening or sock.listen_stream < 0) return .INVAL;
 
@@ -4698,6 +4721,7 @@ fn sockRecvState(
             lockWord(&sock.rd_lock);
         }
         defer unlockWord(&sock.rd_lock);
+        endAsyncPoll(&sock.rd_poll);
 
         if (sock.rd_closed) return .SUCCESS;
 
@@ -4762,6 +4786,7 @@ fn sockRecvState(
         lockWord(&sock.rd_lock);
     }
     defer unlockWord(&sock.rd_lock);
+    endAsyncPoll(&sock.rd_poll);
 
     if (sock.rd_closed) {
         if (sock.recv_stream >= 0) {
@@ -5139,7 +5164,10 @@ fn sockSendState(
             }
             return socketErrorCodeToErrnoCtx(raw_code, .udp_send, sock.state);
         }
-        sock.udp_bound = true;
+        if (!sock.udp_bound) {
+            sock.udp_bound = true;
+            endAsyncPoll(&sock.rd_poll);
+        }
         out_written.* = total_len;
         return .SUCCESS;
     }
@@ -5159,6 +5187,7 @@ fn sockSendState(
         lockWord(&sock.wr_lock);
     }
     defer unlockWord(&sock.wr_lock);
+    endAsyncPoll(&sock.wr_poll);
 
     if (sock.wr_closed) {
         return if (sock.wr_err != 0) @fromBackingInt(sock.wr_err) else .PIPE;
@@ -5332,6 +5361,7 @@ fn sockShutdownState(sock: *SocketState, how: wasi.sdflags_t) callconv(.c) wasi.
             sock.rd_closed = true;
             if (tryLockWord(&sock.rd_lock)) {
                 defer unlockWord(&sock.rd_lock);
+                endAsyncPoll(&sock.rd_poll);
                 if (sock.has_pending_udp) {
                     if (sock.pending_udp_len > 0) freeGuestSlice(@ptrFromInt(sock.pending_udp_ptr), sock.pending_udp_len);
                     sock.has_pending_udp = false;
@@ -5355,6 +5385,7 @@ fn sockShutdownState(sock: *SocketState, how: wasi.sdflags_t) callconv(.c) wasi.
     var res_err: wasi.errno_t = .SUCCESS;
     if (how.WR) {
         if (!sock.wr_closed) {
+            endAsyncPoll(&sock.wr_poll);
             sock.wr_closed = true;
             if (tryLockWord(&sock.wr_lock)) {
                 defer unlockWord(&sock.wr_lock);
@@ -5370,6 +5401,7 @@ fn sockShutdownState(sock: *SocketState, how: wasi.sdflags_t) callconv(.c) wasi.
         sock.rd_eof = true;
         if (tryLockWord(&sock.rd_lock)) {
             defer unlockWord(&sock.rd_lock);
+            endAsyncPoll(&sock.rd_poll);
             ensureTcpRecvStream(sock);
             if (sock.recv_stream >= 0) {
                 stream_u8.@"drop-readable"(sock.recv_stream);
@@ -5400,6 +5432,8 @@ const PollSlotKind = enum(u8) {
     tcp_write_probe,
     udp_recv,
     stdin,
+    /// An `AsyncPoll` already waits for the same thing, and wakes this one when it ends.
+    other_poll,
     inactive,
 };
 
@@ -5466,6 +5500,7 @@ pub fn endPollWaitables() void {
 const PollSlot = struct {
     kind: PollSlotKind = .immediate,
     sock: ?*SocketState = null,
+    other_poll: ?*AsyncPoll = null,
     waitable: i32 = -1,
     owns_waitable: bool = false,
     ready: bool = false,
@@ -5478,6 +5513,11 @@ const PollSlot = struct {
     wake_byte: u8 = 0,
     wake_slot: ?*i32 = null,
     woke: bool = false,
+
+    fn waitForOther(slot: *PollSlot, other: *AsyncPoll) void {
+        slot.kind = .other_poll;
+        slot.other_poll = other;
+    }
 };
 
 fn attachPollWakeFuture(slot: *PollSlot, ws: i32, wake_slot: *i32) void {
@@ -5526,6 +5566,38 @@ fn detachAndCleanupPollWakeFutures(slots: []PollSlot) void {
     }
 }
 
+/// The state that `poll_oneoff` and `AsyncPoll` have in common.
+const StartedPoll = struct {
+    subs: []const wasi.subscription_t,
+    slots: []PollSlot,
+    /// Unique sockets whose `rd_lock`, `wr_lock`, or `conn_lock` is held.
+    locked: []*SocketState,
+    wr_locked: []*SocketState,
+    conn_owned: []*SocketState,
+    has_stdin_lock: bool,
+    has_clock: bool,
+    /// Whether something is ready, or the poll must not wait.
+    is_done: bool,
+    num_pending_fd: usize,
+
+    fn unlock(started: *const StartedPoll) void {
+        for (started.conn_owned) |sk| {
+            sk.conn_waiting = false;
+            unlockWord(&sk.conn_lock);
+            if (sk.state != .connecting) endInactivePolls(sk);
+        }
+        for (started.wr_locked) |sk| unlockWord(&sk.wr_lock);
+        for (started.locked) |sk| unlockWord(&sk.rd_lock);
+        if (started.has_stdin_lock) unlockWord(&globalState().stdin_peek.lock);
+    }
+};
+
+fn releasePollSockets(slots: []const PollSlot) void {
+    for (slots) |slot| {
+        if (slot.sock) |sk| sockRelease(sk);
+    }
+}
+
 fn sockPollOneoff(
     in: *const wasi.subscription_t,
     out: *wasi.event_t,
@@ -5542,6 +5614,7 @@ fn sockPollOneoff(
     const subs: [*]const wasi.subscription_t = @ptrCast(in);
     const events: [*]wasi.event_t = @ptrCast(out);
 
+    // Almost every `poll` is small, so it does not allocate memory.
     var stack_slots: [64]PollSlot = undefined;
     var heap_slots: ?[]PollSlot = null;
     defer if (heap_slots) |hs| std.heap.wasm_allocator.free(hs);
@@ -5564,7 +5637,6 @@ fn sockPollOneoff(
         heap_locked = hl;
         break :blk hl;
     };
-    var num_locked: usize = 0;
 
     var stack_wr_locked: [64]*SocketState = undefined;
     var heap_wr_locked: ?[]*SocketState = null;
@@ -5576,7 +5648,6 @@ fn sockPollOneoff(
         heap_wr_locked = hw;
         break :blk hw;
     };
-    var num_wr_locked: usize = 0;
 
     var stack_conn_owned: [64]*SocketState = undefined;
     var heap_conn_owned: ?[]*SocketState = null;
@@ -5588,25 +5659,46 @@ fn sockPollOneoff(
         heap_conn_owned = hc;
         break :blk hc;
     };
-    var num_conn_owned: usize = 0;
 
+    const started = startPoll(subs[0..nsubscriptions], slots, locked_buf, wr_locked_buf, conn_owned_buf, .blocking, false);
+    defer {
+        started.unlock();
+        releasePollSockets(slots);
+    }
+    if (!started.is_done) return waitStartedPoll(&started, extra, events, nevents);
+    nevents.* = emitReadyPollEvents(subs, slots, events);
+    return .SUCCESS;
+}
+
+const PollMode = enum {
+    /// Ends every `AsyncPoll` for the same descriptors.
+    blocking,
+    /// If an `AsyncPoll` already waits for a descriptor, the slot refers to it.
+    async,
+};
+
+/// Locks the descriptors, and starts an operation for each one that is not ready. If something is ready, the
+/// other operations are cancelled. This is inline so that `poll` does not pay for `AsyncPoll`.
+inline fn startPoll(
+    all_subs: []const wasi.subscription_t,
+    slots: []PollSlot,
+    locked_buf: []*SocketState,
+    wr_locked_buf: []*SocketState,
+    conn_owned_buf: []*SocketState,
+    comptime mode: PollMode,
+    /// Whether the poll must not wait, as with a clock of 0 ns.
+    poll_now: bool,
+) StartedPoll {
+    const subs = all_subs.ptr;
+    const nsubscriptions = all_subs.len;
+    var num_locked: usize = 0;
+    var num_wr_locked: usize = 0;
+    var num_conn_owned: usize = 0;
     for (0..nsubscriptions) |i| slots[i] = .{};
 
     // Acquire socket refs and collect unique sockets requiring rd_lock / wr_lock.
-    defer {
-        for (0..num_conn_owned) |i| {
-            conn_owned_buf[i].conn_waiting = false;
-            unlockWord(&conn_owned_buf[i].conn_lock);
-        }
-        for (0..num_wr_locked) |i| unlockWord(&wr_locked_buf[i].wr_lock);
-        for (0..num_locked) |i| unlockWord(&locked_buf[i].rd_lock);
-        for (slots) |slot| {
-            if (slot.sock) |sk| sockRelease(sk);
-        }
-    }
-
-    var has_clock = false;
-    var has_zero_clock = false;
+    var has_clock = poll_now;
+    var has_zero_clock = poll_now;
     var has_stdin = false;
     var has_ready_file = false;
     for (0..nsubscriptions) |i| {
@@ -5656,7 +5748,7 @@ fn sockPollOneoff(
     }
 
     // If this may have to wait for standard input, do that before locking sockets. If not, lock it last.
-    const peek = &gs.stdin_peek;
+    const peek = &globalState().stdin_peek;
     const has_limit = has_clock or has_ready_file;
     if (has_stdin and !has_limit) lockWord(&peek.lock);
 
@@ -5716,7 +5808,12 @@ fn sockPollOneoff(
     num_wr_locked = actual_wr_locked;
 
     const has_stdin_lock = has_stdin and (!has_limit or tryLockWord(&peek.lock));
-    defer if (has_stdin_lock) unlockWord(&peek.lock);
+
+    if (mode == .blocking) {
+        for (locked_buf[0..num_locked]) |sk| endAsyncPoll(&sk.rd_poll);
+        for (wr_locked_buf[0..num_wr_locked]) |sk| endAsyncPoll(&sk.wr_poll);
+        if (has_stdin_lock) endAsyncPoll(&peek.poll);
+    }
 
     // Pre-probe each unique `.connecting` TCP socket ONCE before evaluating any slots,
     // so POLLIN|POLLOUT or duplicate subscriptions never drop a connect_subtask while
@@ -5725,6 +5822,7 @@ fn sockPollOneoff(
     for (0..nsubscriptions) |i| {
         const sk = slots[i].sock orelse continue;
         if (sk.kind != .tcp_socket or sk.state != .connecting or sk.connect_subtask < 0) continue;
+        if (mode != .blocking and sk.conn_poll != null) continue;
         var seen = false;
         for (0..i) |prev| {
             if (slots[prev].sock == sk) {
@@ -5764,6 +5862,8 @@ fn sockPollOneoff(
                 if (isStdinRead(sub)) {
                     if (!has_stdin_lock) {
                         slots[i].kind = .inactive;
+                    } else if (peek.poll) |other| {
+                        slots[i].waitForOther(other);
                     } else if (peek.ready()) {
                         slots[i].kind = .immediate;
                         slots[i].ready = true;
@@ -5802,6 +5902,10 @@ fn sockPollOneoff(
                 }
                 if (!have_rd_lock) {
                     slots[i].kind = .inactive;
+                    continue;
+                }
+                if (if (sk.state == .connecting) sk.conn_poll else sk.rd_poll) |other| {
+                    slots[i].waitForOther(other);
                     continue;
                 }
 
@@ -6006,7 +6110,9 @@ fn sockPollOneoff(
                     any_fd_ready = true;
                     continue;
                 };
-                if (sk.kind == .udp_socket) {
+                if (if (sk.state == .connecting) sk.conn_poll else sk.wr_poll) |other| {
+                    slots[i].waitForOther(other);
+                } else if (sk.kind == .udp_socket) {
                     slots[i].kind = .immediate;
                     slots[i].ready = true;
                     if (sk.wr_closed) {
@@ -6139,7 +6245,8 @@ fn sockPollOneoff(
     // If an immediate fd is ready or a 0ms timeout was requested, do one non-blocking
     // waitableSetPoll sweep on any started socket waitables so already-queued host data
     // is observed before cancelling.
-    if (any_fd_ready or has_zero_clock) {
+    const is_done = any_fd_ready or has_zero_clock;
+    if (is_done) {
         if (num_pending_fd > 0) {
             const ws = waitable_set.new();
             joinPendingPollWaitables(slots, ws);
@@ -6153,12 +6260,32 @@ fn sockPollOneoff(
             waitable_set.drop(ws);
         }
         cancelUnfinishedPollWaitables(slots);
-        nevents.* = emitReadyPollEvents(subs, slots, events);
-        return .SUCCESS;
     }
+    return .{
+        .subs = all_subs,
+        .slots = slots,
+        .locked = locked_buf[0..num_locked],
+        .wr_locked = wr_locked_buf[0..num_wr_locked],
+        .conn_owned = conn_owned_buf[0..num_conn_owned],
+        .has_stdin_lock = has_stdin_lock,
+        .has_clock = has_clock,
+        .is_done = is_done,
+        .num_pending_fd = num_pending_fd,
+    };
+}
+
+fn waitStartedPoll(
+    started: *const StartedPoll,
+    extra: []PollWaitable,
+    events: [*]wasi.event_t,
+    nevents: *usize,
+) wasi.errno_t {
+    const subs = started.subs.ptr;
+    const nsubscriptions = started.subs.len;
+    const slots = started.slots;
 
     // Check if there are only inactive sockets (e.g. unbound UDP or listening FD_WRITE) and no clocks.
-    if (num_pending_fd == 0 and !has_clock and extra.len == 0)
+    if (started.num_pending_fd == 0 and !started.has_clock and extra.len == 0)
         return pollNothing(subs, nsubscriptions, events, nevents);
 
     // Pass 2: Block on waitable_set combining socket waitables and clock deadlines.
@@ -6238,6 +6365,213 @@ fn sockPollOneoff(
 
     nevents.* = emitReadyPollEvents(subs, slots, events);
     return .SUCCESS;
+}
+
+/// A wait for descriptors that does not block. Between `start` and `finish`, the component can return to
+/// the host, and other tasks can run. Its operations have no locks, so everything else that uses one of its
+/// descriptors calls `endAsyncPoll` first.
+pub const AsyncPoll = extern struct {
+    /// Called through a pointer, so that programs without such waits do not contain the code.
+    end_fn: *const fn (*?*AsyncPoll) callconv(.c) void = &endByOther,
+    next: ?*AsyncPoll = null,
+    len: usize,
+    capacity: usize,
+    subs: [*]wasi.subscription_t,
+    slots: [*]PollSlot,
+    events: [*]wasi.event_t,
+    /// For the caller of `create`.
+    context: ?*anyopaque = null,
+    context_len: usize = 0,
+    waitable_set: i32 = 0,
+    /// An event of an operation of this wait that was delivered, or 0.
+    event: i32 = 0,
+    payload: [2]i32 = .{ 0, 0 },
+    /// A future that gives the waiting task an event, or -1.
+    wake_rx: i32 = -1,
+    wake_byte: u8 = 0,
+    has_ended: bool = false,
+
+    const alignment: std.mem.Alignment = .@"8";
+    comptime {
+        for ([_]type{ AsyncPoll, wasi.subscription_t, PollSlot, wasi.event_t }) |T| {
+            std.debug.assert(@alignOf(T) <= alignment.toByteUnits());
+        }
+        for ([_]type{ wasi.subscription_t, PollSlot, wasi.event_t }) |T| {
+            std.debug.assert(@sizeOf(T) % alignment.toByteUnits() == 0);
+        }
+    }
+    const header_size = alignment.forward(@sizeOf(AsyncPoll));
+    const item_size = @sizeOf(wasi.subscription_t) + @sizeOf(PollSlot) + @sizeOf(wasi.event_t) +
+        3 * @sizeOf(*SocketState);
+
+    /// The caller has to set `subs` and `len`. The subscriptions must not have clocks.
+    pub fn create(capacity: usize) error{OutOfMemory}!*AsyncPoll {
+        const size = std.math.mul(usize, capacity, item_size) catch return error.OutOfMemory;
+        const memory = try std.heap.wasm_allocator.alignedAlloc(
+            u8,
+            alignment,
+            std.math.add(usize, header_size, size) catch return error.OutOfMemory,
+        );
+        const poll: *AsyncPoll = @ptrCast(memory.ptr);
+        const subs: [*]wasi.subscription_t = @ptrCast(@alignCast(memory.ptr + header_size));
+        const slots: [*]PollSlot = @ptrCast(@alignCast(subs + capacity));
+        poll.* = .{
+            .len = 0,
+            .capacity = capacity,
+            .subs = subs,
+            .slots = slots,
+            .events = @ptrCast(@alignCast(slots + capacity)),
+        };
+        return poll;
+    }
+
+    pub fn destroy(poll: *AsyncPoll) void {
+        const memory: [*]align(alignment.toByteUnits()) u8 = @ptrCast(@alignCast(poll));
+        std.heap.wasm_allocator.free(memory[0 .. header_size + poll.capacity * item_size]);
+    }
+
+    /// Starts to wait, and adds what has to be waited for to `set`. If this returns true, something is
+    /// ready already, so there is nothing to wait for.
+    pub fn start(poll: *AsyncPoll, set: i32, poll_now: bool) bool {
+        const slots = poll.slots[0..poll.len];
+        const sockets: [*]*SocketState = @ptrCast(@alignCast(poll.events + poll.capacity));
+        poll.waitable_set = set;
+        poll.has_ended = false;
+        // `startPoll` can switch to another thread that ends a wait which a slot already refers to, so that
+        // has to find this one. `startPoll` initializes the slots before it can do that.
+        const gs = globalState();
+        poll.next = gs.async_polls;
+        gs.async_polls = poll;
+        const started = startPoll(
+            poll.subs[0..poll.len],
+            slots,
+            sockets[0..poll.capacity],
+            sockets[poll.capacity..][0..poll.capacity],
+            sockets[2 * poll.capacity ..][0..poll.capacity],
+            .async,
+            poll_now,
+        );
+        if (started.is_done) {
+            poll.has_ended = true;
+        } else {
+            joinPendingPollWaitables(slots, set);
+            poll.setOwner(null, poll);
+        }
+        started.unlock();
+        return started.is_done;
+    }
+
+    /// Ends the wait. `event` is an event of the waitable set, or 0. Returns whether it was for this wait.
+    /// The caller has to call `destroy` after it has used the events.
+    pub fn finish(poll: *AsyncPoll, event: i32, payload: [2]i32, events: *[]const wasi.event_t) bool {
+        const gs = globalState();
+        const slots = poll.slots[0..poll.len];
+        const woke = event != 0 and payload[0] == poll.wake_rx;
+        var is_own = woke;
+        if (event != 0 and !woke and !poll.has_ended) {
+            for (slots) |slot| {
+                if (slot.waitable == payload[0]) is_own = true;
+            }
+            if (is_own) {
+                // While this waits for the lock, another thread can call `end`, which must not cancel the
+                // operation that has completed.
+                poll.event = event;
+                poll.payload = payload;
+            }
+        }
+        lockWord(&gs.async_poll_lock);
+        poll.end();
+        if (poll.wake_rx >= 0) {
+            waitable.join(poll.wake_rx, 0);
+            if (!woke) _ = futureU8CancelRead(poll.wake_rx);
+            future_u8.@"drop-readable"(poll.wake_rx);
+            poll.wake_rx = -1;
+        }
+        var link = &gs.async_polls;
+        while (link.* != poll) link = &link.*.?.next;
+        link.* = poll.next;
+        unlockWord(&gs.async_poll_lock);
+
+        events.* = poll.events[0..emitReadyPollEvents(poll.subs, slots, poll.events)];
+        releasePollSockets(slots);
+        return is_own;
+    }
+
+    /// Sets the owner of everything that this wait uses, if it is `old`. That includes sockets that can't
+    /// become ready, because something else can change that.
+    fn setOwner(poll: *AsyncPoll, old: ?*AsyncPoll, new: ?*AsyncPoll) void {
+        for (poll.subs[0..poll.len], poll.slots[0..poll.len]) |sub, slot| {
+            switch (slot.kind) {
+                .stdin => replaceOwner(&globalState().stdin_peek.poll, old, new),
+                .tcp_recv, .tcp_accept, .udp_recv, .tcp_write_probe, .tcp_connect_read, .tcp_connect_write, .inactive => {
+                    const sk = slot.sock orelse continue;
+                    replaceOwner(if (sub.u.tag == .FD_READ) &sk.rd_poll else &sk.wr_poll, old, new);
+                    // The kind changes when a connection is ready.
+                    if (new == null or slot.kind == .tcp_connect_read or slot.kind == .tcp_connect_write)
+                        replaceOwner(&sk.conn_poll, old, new);
+                },
+                .clock, .immediate, .other_poll => {},
+            }
+        }
+    }
+
+    fn replaceOwner(owner: *?*AsyncPoll, old: ?*AsyncPoll, new: ?*AsyncPoll) void {
+        if (owner.* == old) owner.* = new;
+    }
+
+    /// Completes or cancels the operations. What they have read already stays in the sockets. Requires
+    /// `async_poll_lock`.
+    fn end(poll: *AsyncPoll) void {
+        if (poll.has_ended) return;
+        poll.has_ended = true;
+        const slots = poll.slots[0..poll.len];
+        if (poll.event != 0) _ = dispatchPollWaitableEvent(slots, poll.waitable_set, poll.event, poll.payload);
+        detachPollWaitables(slots);
+        detachAndCleanupPollWakeFutures(slots);
+        cancelUnfinishedPollWaitables(slots);
+        poll.setOwner(poll, null);
+
+        var it = globalState().async_polls;
+        while (it) |other| : (it = other.next) {
+            for (other.slots[0..other.len]) |slot| {
+                if (slot.other_poll == poll) {
+                    other.wake();
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Gives the task that waits an event.
+    fn wake(poll: *AsyncPoll) void {
+        if (poll.has_ended or poll.wake_rx >= 0) return;
+        const pair = future_u8.new();
+        poll.wake_rx = @bitCast(@as(u32, @truncate(pair)));
+        const tx: i32 = @bitCast(@as(u32, @truncate(pair >> 32)));
+        _ = future_u8.@"read-async"(poll.wake_rx, &poll.wake_byte);
+        waitable.join(poll.wake_rx, poll.waitable_set);
+        const dummy: u8 = 0;
+        _ = future_u8.@"write-async"(tx, &dummy);
+        future_u8.@"drop-writable"(tx);
+    }
+
+    fn endByOther(owner: *?*AsyncPoll) callconv(.c) void {
+        const lock = &globalState().async_poll_lock;
+        lockWord(lock);
+        defer unlockWord(lock);
+        // Another thread can have ended it while this one waited for the lock.
+        const poll = owner.* orelse return;
+        poll.wake();
+        poll.end();
+        // The caller is about to change what these say.
+        for (poll.slots[0..poll.len]) |*slot| slot.ready = false;
+    }
+};
+
+/// Has to be called with the lock, before an operation on the same direction of a socket or on standard
+/// input, because a waitable can only have one operation. The task that waits gets an event.
+fn endAsyncPoll(owner: *?*AsyncPoll) void {
+    if (owner.*) |poll| poll.end_fn(owner);
 }
 
 fn applyTcpRecvCompletion(sk: *SocketState, rc: u32) void {
@@ -6497,7 +6831,7 @@ fn dispatchPollWaitableEvent(slots: []PollSlot, ws: i32, ev: i32, payload: [2]i3
                     }
                 }
             },
-            .immediate, .inactive => {},
+            .immediate, .other_poll, .inactive => {},
         }
     }
     return any_ready;
@@ -6632,7 +6966,7 @@ fn cancelUnfinishedPollWaitables(slots: []PollSlot) void {
                     }
                 }
             },
-            .tcp_connect_read, .tcp_connect_write, .stdin, .immediate, .inactive => {},
+            .tcp_connect_read, .tcp_connect_write, .stdin, .immediate, .other_poll, .inactive => {},
         }
     }
 }
@@ -6766,6 +7100,7 @@ pub fn sockBind(fd: wasi.fd_t, addr: IpSocketAddress) wasi.errno_t {
         if (err == .SUCCESS) {
             sock.state = .bound;
             sock.udp_bound = true;
+            endAsyncPoll(&sock.rd_poll);
         }
         return err;
     }
@@ -6793,6 +7128,7 @@ pub fn sockConnect(fd: wasi.fd_t, addr: IpSocketAddress) wasi.errno_t {
     if (sock.kind == .udp_socket) {
         lockWord(&sock.rd_lock);
         defer unlockWord(&sock.rd_lock);
+        endAsyncPoll(&sock.rd_poll);
 
         const flat = flatIpSocketAddress(addr);
         var ret: [20]u8 align(4) = @splat(0);
@@ -6880,6 +7216,7 @@ pub fn sockDisconnect(fd: wasi.fd_t) wasi.errno_t {
     if (!sock.udp_connected) return .SUCCESS;
     lockWord(&sock.rd_lock);
     defer unlockWord(&sock.rd_lock);
+    endAsyncPoll(&sock.rd_poll);
 
     var ret: [20]u8 align(4) = @splat(0);
     sockets_types.@"[method]udp-socket.disconnect"(sock.handle, &ret);

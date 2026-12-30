@@ -236,6 +236,8 @@ const undefined_in_wazig = [_][]const u8{
 
 const undefined_on_preview1 = [_][]const u8{
     "__wasilibc_random",
+    "__wasip3_poll_finish",
+    "__wasip3_poll_start",
     "__wasip3_poll_waitables",
     "pthread_getname_np",
     "pthread_setname_np",
@@ -247,6 +249,8 @@ const undefined_on_preview2 = [_][]const u8{
     "__wasi_fd_fdstat_set_rights",
 
     "__wasilibc_random",
+    "__wasip3_poll_finish",
+    "__wasip3_poll_start",
     "__wasip3_poll_waitables",
     "pthread_getname_np",
     "pthread_setname_np",
