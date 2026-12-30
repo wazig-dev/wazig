@@ -2841,7 +2841,7 @@ fn fuzzOneNodeOperations(_: void, smith: *std.testing.Smith) anyerror!void {
                 try ni.realign(gpa, &mf, new_alignment);
                 if (ni.first(&mf) == .none and nodes.get(ni).?.initialized) {
                     const slice = ni.slice(&mf);
-                    @memmove(slice[slice.len - 4 ..][0..4], slice[old_size - 4 ..][0..4]);
+                    @memmove(slice[slice.len - 4 ..][0..4], slice[@intCast(old_size - 4)..][0..4]);
                 }
             }
         },

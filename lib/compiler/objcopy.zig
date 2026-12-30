@@ -357,7 +357,7 @@ fn emitElf(
 const BinaryElfSection = struct {
     elfOffset: u64,
     binaryOffset: u64,
-    fileSize: usize,
+    fileSize: u64,
     name: ?[]const u8,
     segment: ?*BinaryElfSegment,
 };
@@ -409,7 +409,7 @@ const BinaryElfOutput = struct {
             const shstrtab_shdr = (try section_headers.next()).?;
 
             try in.seekTo(shstrtab_shdr.sh_offset);
-            break :blk try in.interface.readAllocAll(allocator, shstrtab_shdr.sh_size);
+            break :blk try in.interface.readAllocAll(allocator, std.math.cast(usize, shstrtab_shdr.sh_size) orelse return error.FileTooBig);
         };
 
         errdefer if (self.shstrtab) |shstrtab| allocator.free(shstrtab);
@@ -421,7 +421,7 @@ const BinaryElfOutput = struct {
 
                 newSection.binaryOffset = 0;
                 newSection.elfOffset = section.sh_offset;
-                newSection.fileSize = @intCast(section.sh_size);
+                newSection.fileSize = section.sh_size;
                 newSection.segment = null;
 
                 newSection.name = if (self.shstrtab) |shstrtab|
@@ -523,7 +523,7 @@ const BinaryElfOutput = struct {
 
 fn writeBinaryElfSection(in: *File.Reader, out: *File.Writer, section: *BinaryElfSection) !void {
     try in.seekTo(section.elfOffset);
-    _ = try out.interface.sendFileAll(in, .limited(section.fileSize));
+    _ = try out.interface.sendFileAll(in, .limited(std.math.cast(usize, section.fileSize) orelse return error.FileTooBig));
 }
 
 const HexWriter = struct {

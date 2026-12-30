@@ -549,7 +549,7 @@ const coff = struct {
                 .longnames => {
                     // This member is optional
                     if (std.mem.eql(u8, header.name, "//")) {
-                        opt_longnames = try r.readAllocAll(gpa, header.size);
+                        opt_longnames = try r.readAllocAll(gpa, std.math.cast(usize, header.size) orelse return error.FileTooBig);
                         if (dump_header)
                             try w.print("{t: >16} type\n", .{expected_kind});
 
@@ -1267,7 +1267,7 @@ const coff = struct {
                 // Read it entirely to avoid needing to seek per-name when iterating.
                 const dir = image_info.?.data_dirs[@backingInt(DIRECTORY_ENTRY.EXPORT)];
                 const dir_end_rva = dir.virtual_address + dir.size;
-                const dir_loc = fr.logicalPos();
+                const dir_loc = std.math.cast(u32, fr.logicalPos()) orelse return error.FileTooBig;
                 const dir_slice = try r.readAllocAll(gpa, dir.size);
                 defer gpa.free(dir_slice);
 
