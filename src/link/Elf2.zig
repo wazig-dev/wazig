@@ -754,6 +754,12 @@ const Section = struct {
             };
         }
 
+        fn @"type"(shndx: Index, elf: *Elf) std.elf.SHT {
+            return switch (elf.shdrPtr(shndx)) {
+                inline else => |shdr| elf.targetLoad(&shdr.type),
+            };
+        }
+
         fn setSize(shndx: Index, elf: *Elf, new_size: u64) void {
             return switch (elf.shdrPtr(shndx)) {
                 inline else => |shdr| {
@@ -4134,9 +4140,14 @@ const Symbol = struct {
 
             /// Does not traverse aliases: if 'foo' is an alias for 'foo@@version', then `false`
             /// will be returned for 'foo', even thought 'foo@@version' is defined.
+            ///
+            /// A common symbol, which only a relocatable output has, does not count.
             fn defined(gsi: Symbol.Global.Index, elf: *Elf) bool {
                 return switch (elf.symPtr(gsi.ptr(elf).symtab_index)) {
-                    inline else => |sym| elf.targetLoad(&sym.shndx) != std.elf.SHN_UNDEF,
+                    inline else => |sym| switch (elf.targetLoad(&sym.shndx)) {
+                        std.elf.SHN_UNDEF, std.elf.SHN_COMMON => false,
+                        else => true,
+                    },
                 };
             }
 
@@ -7501,9 +7512,11 @@ fn mapInputSection(elf: *Elf, opts: struct {
             .name = name,
             .type = .NULL, // because initial size is 0
             .flags = flags: {
-                // We need to decompress the section for linking.
                 var flags = opts.flags;
+                // We need to decompress the section for linking.
                 flags.COMPRESSED = false;
+                // The output does not have `SHT_GROUP` sections.
+                flags.GROUP = false;
                 break :flags flags;
             },
             .entsize = std.math.lossyCast(u32, opts.entsize),
@@ -7523,7 +7536,9 @@ fn mapInputSection(elf: *Elf, opts: struct {
             }
 
             switch (elf.targetLoad(&shdr.type)) {
-                .NULL, .PROGBITS, .X86_64_UNWIND => {},
+                // See `flushSectionEnds`.
+                .NULL => if (elf.ehdrType() == .REL) elf.targetStore(&shdr.type, .PROGBITS),
+                .PROGBITS, .X86_64_UNWIND => {},
                 else => return error.SectionTypeConflict,
             }
 
@@ -8640,7 +8655,15 @@ fn flushSectionEnds(elf: *Elf) std.mem.Allocator.Error!void {
                 else => size,
             };
         };
+        const @"type" = shndx.type(elf);
         shndx.setSize(elf, end);
+        switch (elf.shdrPtr(shndx)) {
+            inline else => |shdr| elf.targetStore(&shdr.type, switch (@"type") {
+                // In an object file, even an empty section matters, because symbols can refer to it.
+                .NULL, .PROGBITS => if (elf.ehdrType() == .REL or end != 0) .PROGBITS else .NULL,
+                else => @"type",
+            }),
+        }
         if (section.contents != .array or elf.ehdrType() == .REL) continue;
         const stop_gsi = try elf.arraySectionGlobal(shndx, "__stop_") orelse continue;
         // Otherwise something else defines it.
@@ -8700,6 +8723,19 @@ fn defineCommonGlobals(elf: *Elf, plan: *const MemberPlan) Error!void {
     for (elf.common_globals.keys(), elf.common_globals.values()) |gsi, *common| {
         const definition = gsi.resolveAlias(elf);
         if (definition.defined(elf) and definition.ptr(elf).status.bind == .strong) continue;
+        if (elf.ehdrType() == .REL) {
+            // What links the output has to merge it with the common symbols of other objects.
+            elf.setGlobalSymbolBind(gsi, .strong);
+            try elf.setGlobalSymbolValue(gsi, .{
+                .node = .none,
+                .value = common.alignment.toByteUnits(),
+                .size = common.size,
+                .type = .OBJECT,
+                .shndx = .COMMON,
+            });
+            try elf.updateGlobalDynamic(gsi, true);
+            continue;
+        }
         if (!elf.isCommonNeeded(gsi, plan)) continue;
 
         // This is like an input section without contents.
@@ -9053,6 +9089,30 @@ fn loadObject(
                             if (section.shdr.addralign != need_addralign) {
                                 return diags.failParse(path, "bad addralign on {t} shdr", .{@"type"});
                             }
+                            if (elf.ehdrType() == .REL) {
+                                // The name can have a priority, which matters for what links the output.
+                                const section_name = try elf.string(.shstrtab, name);
+                                const gop = try elf.section_by_name.getOrPut(gpa, section_name);
+                                if (gop.found_existing) {
+                                    const existing: Section.Index = @fromBackingInt(@intCast(gop.index + 1));
+                                    if (existing.type(elf) != @"type") return diags.failParse(
+                                        path,
+                                        "type of section '{s}' conflicts with other inputs",
+                                        .{name},
+                                    );
+                                    break :shndx existing;
+                                }
+                                errdefer assert(elf.section_by_name.pop().?.key == section_name);
+                                const new = try elf.addSection(elf.ni.elf, .{
+                                    .name = name,
+                                    .type = @"type",
+                                    .flags = .{ .WRITE = true, .ALLOC = true },
+                                    .node_align = .fromByteUnits(need_addralign),
+                                    .manual_size = true,
+                                });
+                                new.get(elf).contents = .custom;
+                                break :shndx new;
+                            }
                             if (shndx.* == .UNDEF) {
                                 const section_name = try elf.string(.shstrtab, "." ++ init_fini_section_name);
                                 // A `linksection` of the ZCU has already created a normal section.
@@ -9143,8 +9203,7 @@ fn loadObject(
                         si.* = .null;
                         const input_sym = try r.peekStruct(ElfN.Sym, target_endian);
                         try r.discardAll64(symtab.shdr.entsize);
-                        // TODO: a relocatable output has to keep common symbols.
-                        const is_common = input_sym.shndx == std.elf.SHN_COMMON and elf.ehdrType() != .REL;
+                        const is_common = input_sym.shndx == std.elf.SHN_COMMON;
                         if (input_sym.name >= strtab.len or
                             (input_sym.shndx >= ehdr.shnum and !is_common)) continue;
 
@@ -13510,6 +13569,7 @@ fn flushPadding(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!vo
                                         error.WriteFailed => break :slice slice,
                                     };
                                     elf.dwarf.updateUnitLength(fw.buffer, fw.buffer.len);
+                                    elf.finishFramePadding(&fw);
                                     break :slice slice[0..@intCast(size)];
                                 },
                             }
@@ -13624,8 +13684,11 @@ fn flushPadding(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!vo
                 },
                 .unit_padding => {
                     elf.dwarf.updateUnitLength(slice, slice.len);
-                    if (elf.getNodeShndx(ni) == elf.shndx.debug_info)
-                        elf.dwarf.finishDebugInfoUnitPadding(&fw) catch unreachable;
+                    const shndx = elf.getNodeShndx(ni);
+                    if (shndx == elf.shndx.debug_info)
+                        elf.dwarf.finishDebugInfoUnitPadding(&fw) catch unreachable
+                    else if (shndx.debugFrameFormat(elf) != null)
+                        elf.finishFramePadding(&fw);
                 },
                 .unit_frame_cie, .func_frame_fde => {
                     elf.dwarf.updateUnitLength(slice, slice.len);
@@ -13649,6 +13712,12 @@ fn flushPadding(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!vo
             try last_ni.nextMoved(elf.base.comp.gpa, &elf.mf);
         },
     }
+}
+
+/// The rest of a CIE which only fills unused space. Nothing executes it, but what links an object file
+/// reads the instructions in it.
+fn finishFramePadding(elf: *Elf, w: *Io.Writer) void {
+    if (elf.ehdrType() == .REL) @memset(w.unusedCapacitySlice(), std.dwarf.CFA.nop);
 }
 
 /// If `gsi` does not have a PLT entry, adds one and returns `true`. If `gsi` already has a PLT

@@ -1843,11 +1843,21 @@ pub fn genDebugFrameCie(
             .@"64" => try df_w.writeInt(u64, std.math.maxInt(u64), dwarf.endian),
         },
     }
-    try df_w.writeByte(if (arch) |_| switch (format) {
+    try df_w.writeByte(switch (format) {
         .eh_frame => 1,
         .debug_frame => 4,
-    } else 0);
-    switch (arch orelse return) {
+    });
+    switch (arch orelse {
+        // No FDE uses it, but other linkers still read it.
+        switch (format) {
+            .eh_frame => try df_w.writeAll("\x00"),
+            .debug_frame => try df_w.writeAll("\x00" ++ .{ @backingInt(dwarf.address_size), 0 }),
+        }
+        try df_w.writeUleb128(1); // code alignment
+        try df_w.writeSleb128(-1); // data alignment
+        try df_w.writeByte(0); // return address register
+        return;
+    }) {
         else => unreachable,
         .x86_64 => {
             dev.checkAny(&.{ .llvm_backend, .x86_64_backend });

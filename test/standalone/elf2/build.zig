@@ -25,6 +25,7 @@ pub fn build(b: *Build) void {
     addArchives(b, test_step, x86_64_linux_target);
     for ([_]bool{ false, true }) |use_llvm| for ([_]bool{ false, true }) |pie|
         addSections(b, test_step, x86_64_linux_target, use_llvm, pie);
+    addObjects(b, test_step, x86_64_linux_target);
 
     for ([_]bool{ false, true }) |use_new_linker| for ([_]bool{ false, true }) |pie| {
         addWeakExterns(b, test_step, x86_64_linux_target, .static, use_new_linker, pie);
@@ -32,6 +33,45 @@ pub fn build(b: *Build) void {
             addWeakExterns(b, test_step, b.graph.host, .dynamic, use_new_linker, pie);
     };
     for ([_]bool{ false, true }) |use_llvm| addStackTrace(b, test_step, x86_64_linux_target, use_llvm);
+}
+
+/// Object files of the new linker are for other linkers, too.
+fn addObjects(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget) void {
+    const c_object = b.addObject(.{
+        .name = "object-c",
+        .root_module = b.createModule(.{ .target = target, .optimize = .debug, .link_libc = true }),
+    });
+    c_object.use_new_linker = true;
+    c_object.root_module.addCSourceFile(.{ .file = b.path("objects/object.c"), .flags = &.{"-fcommon"} });
+
+    const zig_object = b.addObject(.{
+        .name = "object-zig",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("objects/object.zig"),
+            .target = target,
+            .optimize = .debug,
+        }),
+    });
+    zig_object.use_llvm = false;
+    zig_object.use_new_linker = true;
+
+    for ([_]bool{ false, true }) |use_lld| {
+        const exe = b.addExecutable(.{
+            .name = if (use_lld) "elf2-objects-lld" else "elf2-objects",
+            .root_module = b.createModule(.{ .target = target, .optimize = .debug, .link_libc = true }),
+            .linkage = .static,
+        });
+        if (use_lld) exe.use_lld = true else exe.use_new_linker = true;
+        exe.root_module.addCSourceFile(.{ .file = b.path("objects/main.c"), .flags = &.{"-fcommon"} });
+        exe.root_module.addObject(c_object);
+        exe.root_module.addObject(zig_object);
+
+        const run = b.addRunArtifact(exe);
+        run.expectExitCode(0);
+        run.expectStdOutEqual("order 1 2, common 5, sum 7\n");
+        run.skip_foreign_checks = true;
+        test_step.dependOn(&run.step);
+    }
 }
 
 /// A program can use a section as an array, so it must not contain anything else.
