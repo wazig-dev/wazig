@@ -2337,15 +2337,15 @@ fn allocateSections(self: *MachO) !void {
         prev_seg_id = curr_seg_id;
     }
 
-    // The Zig segments follow. They keep their distances, but the first one starts later if the other
-    // segments need its place. Each link resolves all relocations after this.
+    // The Zig segments follow. If the other segments need their place, all of them move by the same
+    // distance, which keeps the alignment of their contents. Each link resolves all relocations after this.
     if (last_index < slice.len) {
         var alignment: u64 = page_size;
         for (slice.items(.header)[last_index..]) |header| {
             alignment = @max(alignment, try self.alignPow(header.@"align"));
         }
         const old_vmaddr = slice.items(.header)[last_index].addr;
-        const new_vmaddr = mem.alignForward(u64, @max(vmaddr, min_zig_vmaddr), alignment);
+        const new_vmaddr = min_zig_vmaddr + mem.alignForward(u64, vmaddr -| min_zig_vmaddr, alignment);
         for (slice.items(.header)[last_index..], slice.items(.segment_id)[last_index..]) |*header, seg_id| {
             header.addr = header.addr - old_vmaddr + new_vmaddr;
             self.segments.items[seg_id].vmaddr = header.addr;
