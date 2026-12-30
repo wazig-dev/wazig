@@ -4246,22 +4246,25 @@ pub const AtomicPtrAlignmentDiagnostics = struct {
 /// Returns the alignment required for the target to perform atomic operations on type `ty` (that
 /// is, the required align attribute on the pointer). If the ABI alignment of `ty` is sufficient,
 /// returns `.none`.
+///
+/// `target` is that of the module with the function, because modules can have different CPU features.
 // TODO this function does not take into account CPU features, which can affect
 // this value. Audit this!
 pub fn atomicPtrAlignment(
     zcu: *Zcu,
     ty: Type,
+    target: *const std.Target,
     diags: *AtomicPtrAlignmentDiagnostics,
 ) AtomicPtrAlignmentError!Alignment {
-    const target = zcu.getTarget();
     const max_atomic_bits: u16 = switch (target.cpu.arch) {
         .ez80,
         .spork8,
         => 8,
 
-        .aarch64,
-        .aarch64_be,
-        => 128,
+        .aarch64 => 128,
+
+        // Without the instructions of LSE, LLVM swaps the two halves of 128-bit values. C has the same bug.
+        .aarch64_be => if (target.cpu.has(.aarch64, .lse)) 128 else 64,
 
         .mips64,
         .mips64el,

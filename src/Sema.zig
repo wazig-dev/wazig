@@ -23062,6 +23062,20 @@ fn checkNumericType(
     }
 }
 
+/// The target that the backend uses for the code in `block`. If this is an inline function of another module, it is
+/// the target of its caller, except at comptime.
+fn blockTarget(sema: *const Sema, block: *const Block) *const std.Target {
+    const zcu = sema.pt.zcu;
+    const mod = switch (sema.owner.unwrap()) {
+        .func => |func| if (block.isComptime())
+            block.ownerModule()
+        else
+            zcu.navFileScope(zcu.funcInfo(func).owner_nav).mod.?,
+        else => block.ownerModule(),
+    };
+    return &mod.resolved_target.result;
+}
+
 /// Returns the casted pointer. For a run time instruction, use `runtimeAtomicPtr` too.
 fn checkAtomicPtrOperand(
     sema: *Sema,
@@ -23076,7 +23090,7 @@ fn checkAtomicPtrOperand(
     const zcu = pt.zcu;
     try sema.ensureLayoutResolved(elem_ty, elem_ty_src, .ptr_access);
     var diag: Zcu.AtomicPtrAlignmentDiagnostics = .{};
-    _ = zcu.atomicPtrAlignment(elem_ty, &diag) catch |err| switch (err) {
+    _ = zcu.atomicPtrAlignment(elem_ty, sema.blockTarget(block), &diag) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         error.FloatTooBig => return sema.fail(
             block,
@@ -23137,7 +23151,7 @@ fn runtimeAtomicPtr(
     const zcu = pt.zcu;
     var wanted_ptr_data = sema.typeOf(ptr).ptrInfo(zcu);
     var diag: Zcu.AtomicPtrAlignmentDiagnostics = .{};
-    const alignment = zcu.atomicPtrAlignment(.fromInterned(wanted_ptr_data.child), &diag) catch |err| switch (err) {
+    const alignment = zcu.atomicPtrAlignment(.fromInterned(wanted_ptr_data.child), sema.blockTarget(block), &diag) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         error.FloatTooBig, error.IntTooBig, error.BadType => unreachable, // checked by `checkAtomicPtrOperand`
     };
