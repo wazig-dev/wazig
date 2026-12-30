@@ -1608,6 +1608,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         wasm.globals.putAssumeCapacity(.__tls_base, {});
         wasm.globals.putAssumeCapacity(.__tls_size, {});
         wasm.globals.putAssumeCapacity(.__tls_align, {});
+        if (wasm.hasCooperativeTls()) checkSharedTlsGlobals(wasm);
     }
 
     if (wasm.pic != .none and f.needsStart(wasm)) try wasm.addFunction(.__wasm_start, &.{}, &.{});
@@ -4741,11 +4742,9 @@ fn applyRelocs(
             .global_data_index_i32 => reloc_u32_global(sliced_code, gotGlobalIndex(wasm, .{
                 .data = pointee.data,
             })),
-            .global_data_index_leb => reloc_leb_global(sliced_code, gotGlobalIndex(wasm, .{
-                .data = pointee.data,
-            })),
+            .global_data_index_leb => reloc_leb_got_data(code, offset - code_offset, .{ .data = pointee.data }, code_addr == null, wasm),
             .global_data_import_index_i32 => reloc_u32_global(sliced_code, gotGlobalIndex(wasm, .{ .data_import = pointee.symbol_name })),
-            .global_data_import_index_leb => reloc_leb_global(sliced_code, gotGlobalIndex(wasm, .{ .data_import = pointee.symbol_name })),
+            .global_data_import_index_leb => reloc_leb_got_data(code, offset - code_offset, .{ .data_import = pointee.symbol_name }, code_addr == null, wasm),
             .global_function_index_i32 => reloc_u32_global(sliced_code, gotGlobalIndex(wasm, .{
                 .function = pointee.function.chaseWeak(wasm),
             })),
@@ -4825,7 +4824,7 @@ fn compactLastFunction(
 fn shortenRelocs(code: []u8, code_offset: u32, relocs: Wasm.ObjectRelocation.IterableSlice, wasm: *const Wasm) usize {
     var read: usize = 0;
     var write: usize = 0;
-    for (relocs.slice.tags(wasm), relocs.slice.offsets(wasm)) |tag, offset| {
+    for (relocs.slice.tags(wasm), relocs.slice.pointees(wasm), relocs.slice.offsets(wasm)) |tag, pointee, offset| {
         if (offset >= relocs.end) break;
         const start = offset - code_offset;
         if (start < read) continue; // Two relocations for the same number, in a malformed object.
@@ -4834,8 +4833,6 @@ fn shortenRelocs(code: []u8, code_offset: u32, relocs: Wasm.ObjectRelocation.Ite
             .function_import_index_leb,
             .global_index_leb,
             .global_import_index_leb,
-            .global_data_index_leb,
-            .global_data_import_index_leb,
             .global_function_index_leb,
             .global_function_import_index_leb,
             .tag_index_leb,
@@ -4845,6 +4842,14 @@ fn shortenRelocs(code: []u8, code_offset: u32, relocs: Wasm.ObjectRelocation.Ite
             .table_number_leb,
             .table_import_number_leb,
             => .{ 5, .unsigned },
+            .global_data_index_leb, .global_data_import_index_leb => number: {
+                const got: Wasm.GotGlobal = if (tag == .global_data_index_leb)
+                    .{ .data = pointee.data }
+                else
+                    .{ .data_import = pointee.symbol_name };
+                if (sharedTlsOffset(wasm, got, code, start) != null) continue; // `writeTlsAddress` has no padding.
+                break :number .{ 5, .unsigned };
+            },
             .memory_addr_leb64,
             .memory_addr_import_leb64,
             => .{ 10, .unsigned },
@@ -4924,6 +4929,13 @@ pub fn gotGlobalIndex(wasm: *const Wasm, got: Wasm.GotGlobal) Wasm.GlobalIndex {
     return Wasm.GlobalIndex.fromResolution(wasm, Wasm.GlobalImport.Resolution.pack(wasm, .{
         .got_global = @fromBackingInt(@intCast(wasm.got_globals.getIndex(got).?)),
     })).?;
+}
+
+fn reloc_leb_got_data(code: []u8, start: usize, got: Wasm.GotGlobal, is_code: bool, wasm: *const Wasm) void {
+    if (is_code) if (sharedTlsOffset(wasm, got, code, start)) |offset| {
+        return writeTlsAddress(code[start - 1 ..][0..6], offset, wasm);
+    };
+    reloc_leb_global(code[start..], gotGlobalIndex(wasm, got));
 }
 
 fn reloc_u32_table_index(code: []u8, i: IndirectFunctionTableIndex, wasm: *const Wasm) void {
@@ -5171,11 +5183,14 @@ fn needsBase(wasm: *const Wasm, resolution: Wasm.GlobalImport.Resolution) bool {
 /// If the global holds the address of a thread-local variable, and each thread has its own one,
 /// returns the offset of the variable from `__tls_base`.
 fn tlsGlobalOffset(wasm: *const Wasm, resolution: Wasm.GlobalImport.Resolution) ?u64 {
-    if (!wasm.base.comp.config.shared_memory and !wasm.hasCooperativeTls()) return null;
-    const got = switch (resolution.unpack(wasm)) {
-        .got_global => |i| i.value(wasm),
-        else => return null,
+    return switch (resolution.unpack(wasm)) {
+        .got_global => |i| tlsGotOffset(wasm, i.value(wasm)),
+        else => null,
     };
+}
+
+fn tlsGotOffset(wasm: *const Wasm, got: Wasm.GotGlobal) ?u64 {
+    if (!wasm.base.comp.config.shared_memory and !wasm.hasCooperativeTls()) return null;
     const data: Wasm.ObjectDataImport.Resolution = switch (got) {
         .data => |data| .fromObjectDataIndex(wasm, data),
         .data_import => |name| wasm.dataResolutionByName(name) orelse return null,
@@ -5183,6 +5198,51 @@ fn tlsGlobalOffset(wasm: *const Wasm, resolution: Wasm.GlobalImport.Resolution) 
     };
     if (data.isSynthetic() or !data.dataLoc(wasm).segment.isTls(wasm)) return null;
     return wasm.tlsOffset(dataAddress(wasm, data));
+}
+
+/// The threads of WASI 0.3 share the globals, so one with the address of a thread-local variable can have that of
+/// another thread. If there is a `global.get` of such a global, whose number is at `start`, `writeTlsAddress`
+/// replaces it, and this returns the offset of the variable from `__tls_base`.
+fn sharedTlsOffset(wasm: *const Wasm, got: Wasm.GotGlobal, code: []const u8, start: usize) ?u64 {
+    if (!wasm.hasCooperativeTls()) return null;
+    if (start == 0 or code[start - 1] != @backingInt(std.wasm.Opcode.global_get)) return null;
+    return tlsGotOffset(wasm, got);
+}
+
+/// The largest values that `writeTlsAddress` has room for.
+const max_shared_tls_base = 0x7f;
+const max_shared_tls_offset = 0x1fff;
+
+/// Replaces `global.get`, whose number has 5 bytes, by an addition of the same length.
+fn writeTlsAddress(code: *[6]u8, offset: u64, wasm: *const Wasm) void {
+    const tls_base = @backingInt(Wasm.GlobalIndex.fromResolution(wasm, .__tls_base).?);
+    if (tls_base > max_shared_tls_base or offset > max_shared_tls_offset) return; // See `checkSharedTlsGlobals`.
+    const @"const": std.wasm.Opcode, const add: std.wasm.Opcode = if (wasm.pointerSize() == 8)
+        .{ .i64_const, .i64_add }
+    else
+        .{ .i32_const, .i32_add };
+    code.* = .{
+        @backingInt(std.wasm.Opcode.global_get), @intCast(tls_base),
+        @backingInt(@"const"),                   0x80 | @as(u8, @truncate(offset)),
+        @intCast(offset >> 7),                   @backingInt(add),
+    };
+}
+
+fn checkSharedTlsGlobals(wasm: *Wasm) void {
+    const tls_base = Wasm.GlobalIndex.fromResolution(wasm, .__tls_base).?;
+    for (wasm.globals.keys()) |resolution| {
+        const offset = tlsGlobalOffset(wasm, resolution) orelse continue;
+        if (@backingInt(tls_base) <= max_shared_tls_base and offset <= max_shared_tls_offset) continue;
+        const name = switch (resolution.unpack(wasm).got_global.value(wasm)) {
+            .data => |data| data.ptr(wasm).name,
+            .data_import => |name| name,
+            else => unreachable,
+        };
+        wasm.base.comp.link_diags.addError(
+            "an object needs a global with the address of thread-local variable '{f}', but threads would share the global; compile it with -ftls-model=local-exec",
+            .{name.fmtSymbol(wasm)},
+        );
+    }
 }
 
 fn emitApplyGlobalTlsRelocsFunction(f: *const Flush, wasm: *const Wasm, bytes: *ArrayList(u8)) Allocator.Error!void {

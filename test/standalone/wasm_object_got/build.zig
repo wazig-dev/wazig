@@ -168,6 +168,7 @@ pub fn build(b: *std.Build) void {
     const run_weak = b.addSystemCommand(&.{ "wasmtime", "run" });
     run_weak.addFileArg(weak);
     const run_tls_got = runTlsGot(b, optimize, tls_got, tls_data);
+    const run_tls_threads = runTlsThreads(b, optimize, tls_got);
     const weak_undefined_wasm = linkWeakUndefined(b, optimize, weak_undefined);
     const run_weak_data = invokeWeakUndefined(b, weak_undefined_wasm, "data_address", false);
     const run_weak_function = invokeWeakUndefined(b, weak_undefined_wasm, "function_address", false);
@@ -263,6 +264,7 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&run_missing_pic.step);
     run_step.dependOn(&run_weak.step);
     run_step.dependOn(&run_tls_got.step);
+    run_step.dependOn(&run_tls_threads.step);
     run_step.dependOn(&run_weak_data.step);
     run_step.dependOn(&run_weak_function.step);
     run_step.dependOn(&run_weak_call.step);
@@ -1092,6 +1094,27 @@ fn runTlsGot(
     run.addFileArg(program);
     run.expectStdErrMatch("warning: using `--invoke`");
     run.expectStdOutEqual("7\n");
+    return run;
+}
+
+/// The threads of WASI 0.3 share the globals, so the linker replaces those with thread-local addresses.
+fn runTlsThreads(b: *std.Build, optimize: std.builtin.OptimizeMode, got: std.Build.LazyPath) *std.Build.Step.Run {
+    const command = b.addSystemCommand(&.{
+        b.graph.zig_exe,        "build-exe",
+        "-target",              "wasm32-wasip3",
+        "-O",                   @tagName(optimize),
+        "-fno-single-threaded", "-lc",
+    });
+    command.addFileArg(b.path("tls_threads.c"));
+    command.addFileArg(got);
+    const program = command.addPrefixedOutputFileArg("-femit-bin=", "tls-threads.wasm");
+
+    const run = b.addSystemCommand(&.{
+        "wasmtime",                                                                                    "run",
+        "-Wcomponent-model-async=y,component-model-more-async-builtins=y,component-model-threading=y", "-Sp3=y",
+    });
+    run.addFileArg(program);
+    run.expectStdOutEqual("0 wrong\n");
     return run;
 }
 
