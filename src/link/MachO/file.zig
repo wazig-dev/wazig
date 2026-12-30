@@ -216,12 +216,7 @@ pub const File = union(enum) {
         }
     }
 
-    /// `needed` limits which undefined symbols get into the output.
-    pub fn claimUnresolvedRelocatable(
-        file: File,
-        macho_file: *MachO,
-        needed: ?*const std.array_hash_map.Auto(Symbol.Index, void),
-    ) void {
+    pub fn claimUnresolvedRelocatable(file: File, macho_file: *MachO) error{OutOfMemory}!void {
         const tracy = trace(@src());
         defer tracy.end();
 
@@ -231,7 +226,7 @@ pub const File = union(enum) {
             if (!nlist.n_type.bits.ext) continue;
             if (nlist.n_type.bits.type != .undf) continue;
             if (file.getSymbolRef(@intCast(i), macho_file).getFile(macho_file) != null) continue;
-            if (needed) |set| if (!set.contains(@intCast(i))) continue;
+            if (file == .zig_object and !try file.zig_object.needsUndef(macho_file, @intCast(i))) continue;
 
             sym.value = 0;
             sym.atom_ref = .{ .index = 0, .file = 0 };

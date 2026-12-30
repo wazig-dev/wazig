@@ -1,4 +1,4 @@
-pub fn flushObject(macho_file: *MachO, comp: *Compilation, is_relink: bool) link.Error!void {
+pub fn flushObject(macho_file: *MachO, comp: *Compilation) link.Error!void {
     const io = comp.io;
     const diags = &comp.link_diags;
 
@@ -50,7 +50,7 @@ pub fn flushObject(macho_file: *MachO, comp: *Compilation, is_relink: bool) link
         else => |e| return diags.fail("failed to update ar size: {s}", .{@errorName(e)}),
     };
     markExports(macho_file);
-    try claimUnresolved(macho_file, is_relink);
+    try claimUnresolved(macho_file);
     try initOutputSections(macho_file);
     try macho_file.sortSections();
     try macho_file.addAtomsToSections();
@@ -74,6 +74,7 @@ pub fn flushObject(macho_file: *MachO, comp: *Compilation, is_relink: bool) link
     // In order to please Apple ld (and possibly other MachO linkers in the wild),
     // we will now sanitize segment names of Zig-specific segments.
     sanitizeZigSections(macho_file);
+    defer unsanitizeZigSections(macho_file);
 
     const ncmds, const sizeofcmds = try writeLoadCommands(macho_file);
     try writeHeader(macho_file, ncmds, sizeofcmds);
@@ -83,7 +84,7 @@ pub fn flushObject(macho_file: *MachO, comp: *Compilation, is_relink: bool) link
     try macho_file.setLength(macho_file.symtab_cmd.stroff + macho_file.symtab_cmd.strsize);
 }
 
-pub fn flushStaticLib(macho_file: *MachO, comp: *Compilation, is_relink: bool) link.Error!void {
+pub fn flushStaticLib(macho_file: *MachO, comp: *Compilation) link.Error!void {
     const gpa = comp.gpa;
     const diags = &macho_file.base.comp.link_diags;
 
@@ -104,7 +105,7 @@ pub fn flushStaticLib(macho_file: *MachO, comp: *Compilation, is_relink: bool) l
     if (macho_file.getZigObject()) |zo| {
         try zo.resolveSymbols(macho_file);
         zo.asFile().markExportsRelocatable(macho_file);
-        try zo.claimUnresolvedRelocatable(macho_file, is_relink);
+        try zo.asFile().claimUnresolvedRelocatable(macho_file);
         try macho_file.sortSections();
         try macho_file.addAtomsToSections();
         try calcSectionSizes(macho_file);
@@ -124,6 +125,7 @@ pub fn flushStaticLib(macho_file: *MachO, comp: *Compilation, is_relink: bool) l
         // In order to please Apple ld (and possibly other MachO linkers in the wild),
         // we will now sanitize segment names of Zig-specific segments.
         sanitizeZigSections(macho_file);
+        defer unsanitizeZigSections(macho_file);
 
         const ncmds, const sizeofcmds = try writeLoadCommands(macho_file);
         try writeHeader(macho_file, ncmds, sizeofcmds);
@@ -249,12 +251,12 @@ fn markExports(macho_file: *MachO) void {
     }
 }
 
-fn claimUnresolved(macho_file: *MachO, is_relink: bool) error{OutOfMemory}!void {
+pub fn claimUnresolved(macho_file: *MachO) error{OutOfMemory}!void {
     if (macho_file.getZigObject()) |zo| {
-        try zo.claimUnresolvedRelocatable(macho_file, is_relink);
+        try zo.asFile().claimUnresolvedRelocatable(macho_file);
     }
     for (macho_file.objects.items) |index| {
-        macho_file.getFile(index).?.claimUnresolvedRelocatable(macho_file, null);
+        try macho_file.getFile(index).?.claimUnresolvedRelocatable(macho_file);
     }
 }
 
@@ -528,6 +530,15 @@ fn sanitizeZigSections(macho_file: *MachO) void {
         const header = &macho_file.sections.items(.header)[index];
         header.segname = MachO.makeStaticString("__DATA");
     }
+}
+
+/// So that the next update does not take them for the sections of the same names that inputs have.
+fn unsanitizeZigSections(macho_file: *MachO) void {
+    const headers = macho_file.sections.items(.header);
+    if (macho_file.zig_text_sect_index) |index| headers[index].segname = MachO.makeStaticString("__TEXT_ZIG");
+    if (macho_file.zig_const_sect_index) |index| headers[index].segname = MachO.makeStaticString("__CONST_ZIG");
+    if (macho_file.zig_data_sect_index) |index| headers[index].segname = MachO.makeStaticString("__DATA_ZIG");
+    if (macho_file.zig_bss_sect_index) |index| headers[index].segname = MachO.makeStaticString("__BSS_ZIG");
 }
 
 fn createSegment(macho_file: *MachO) !void {

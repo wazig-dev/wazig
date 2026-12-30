@@ -50,6 +50,8 @@ extended_file_len: u64 = 0,
 /// Set by the first `flush`: each later one (an incremental update) first undoes what the
 /// last one built from the link inputs (`resetLinkState`).
 linked_once: bool = false,
+/// Whether the current `flush` is not the first one.
+is_relink: bool = false,
 /// The output file of a static library contains the archive, and not the Zig object that the next
 /// update changes in place (`restoreZigObject`).
 zig_object_overwritten: bool = false,
@@ -352,6 +354,8 @@ fn resetLinkState(self: *MachO) void {
         zo.output_symtab_ctx = .{};
         // The places of its symbols in `resolver`.
         @memset(zo.globals.items, 0);
+        if (zo.needed_undefs) |*needed| needed.deinit(gpa);
+        zo.needed_undefs = null;
         // `gcAtoms` follows the references of an atom only at its first visit.
         for (zo.atoms.items) |*atom| atom.visited.store(false, .seq_cst);
         // What the last link decided about its symbols, which can have other definitions now.
@@ -537,8 +541,8 @@ pub fn flush(
     // --verbose-link
     if (comp.verbose_link) try self.dumpArgv(comp);
 
-    const is_relink = self.linked_once;
-    if (is_relink) self.resetLinkState();
+    self.is_relink = self.linked_once;
+    if (self.is_relink) self.resetLinkState();
     self.linked_once = true;
 
     if (self.getZigObject()) |zo| try zo.flush(self, tid);
@@ -549,8 +553,8 @@ pub fn flush(
         msg.until_next_update = true;
     };
 
-    if (self.base.isStaticLib()) return relocatable.flushStaticLib(self, comp, is_relink);
-    if (self.base.isObject()) return relocatable.flushObject(self, comp, is_relink);
+    if (self.base.isStaticLib()) return relocatable.flushStaticLib(self, comp);
+    if (self.base.isObject()) return relocatable.flushObject(self, comp);
 
     for (self.all_inputs.items) |input| {
         self.classifyInputFile(input) catch |err|
@@ -691,7 +695,7 @@ pub fn flush(
     };
     try self.writeHeader(ncmds, sizeofcmds);
     // The UUID and the code signature cover these bytes too. In the first link they are zero already.
-    if (is_relink) try self.clearUnusedRanges(sizeofcmds);
+    if (self.is_relink) try self.clearUnusedRanges(sizeofcmds);
     self.writeUuid(uuid_cmd_offset, self.requiresCodeSig()) catch |err| switch (err) {
         error.OutOfMemory, error.AlreadyReported => |e| return e,
         else => |e| return diags.fail("failed to calculate and write uuid: {s}", .{@errorName(e)}),
@@ -1372,7 +1376,7 @@ pub fn resolveSymbols(self: *MachO) !void {
     if (self.getInternalObject()) |obj| try obj.resolveSymbols(self);
 
     // Mark live objects.
-    self.markLive();
+    try self.markLive();
 
     // Reset state of all globals after marking live objects.
     self.resolver.reset();
@@ -1399,11 +1403,11 @@ pub fn resolveSymbols(self: *MachO) !void {
     for (self.objects.items) |index| self.getFile(index).?.object.mergeSymbolVisibility(self);
 }
 
-fn markLive(self: *MachO) void {
+fn markLive(self: *MachO) error{OutOfMemory}!void {
     const tracy = trace(@src());
     defer tracy.end();
 
-    if (self.getZigObject()) |zo| zo.markLive(self);
+    if (self.getZigObject()) |zo| try zo.markLive(self);
     for (self.objects.items) |index| {
         const object = self.getFile(index).?.object;
         if (object.alive) object.markLive(self);

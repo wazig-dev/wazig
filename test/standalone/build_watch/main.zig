@@ -56,8 +56,10 @@ const macho_build_zig =
     \\        const app = b.addExecutable(.{ .name = "app", .use_llvm = false, .root_module = module(b, target, "main") });
     \\        const library = b.addLibrary(.{ .name = "library", .use_llvm = false, .root_module = module(b, target, "library") });
     \\        const object = b.addObject(.{ .name = "object", .use_llvm = false, .root_module = module(b, target, "object") });
+    \\        const extra = b.addLibrary(.{ .name = "extra", .use_llvm = false, .root_module = module(b, target, "extra") });
     \\        app.root_module.linkLibrary(library);
     \\        app.root_module.addObject(object);
+    \\        object.root_module.addObjectFile(extra.getEmittedBin());
     \\        for ([_]*std.Build.Step.Compile{ app, library, object }) |compile| install(b, arch, compile);
     \\        // The compiler does not support an incremental dynamic library for aarch64.
     \\        if (arch == .x86_64) install(b, arch, b.addLibrary(.{
@@ -154,6 +156,7 @@ fn testLibrary(init: std.process.Init, maker: []const u8, compiler: []const u8, 
     try changeUntil(io, arena, "src/library.zig", "export fn library() u32 { return 2; }", "library 2, object 1");
     try changeUntil(io, arena, "src/object.zig", "export fn object() u32 { return 2; }", "library 2, object 2");
     try changeUntil(io, arena, "src/library.zig", "export fn library() u32 { return 3; }", "library 3, object 2");
+    try checkCompiler(io, arena);
 }
 
 fn testMachO(init: std.process.Init, maker: []const u8, compiler: []const u8, zig_lib: []const u8) !void {
@@ -163,6 +166,7 @@ fn testMachO(init: std.process.Init, maker: []const u8, compiler: []const u8, zi
     const cwd: Io.Dir = .cwd();
     try cwd.createDirPath(io, "src");
     try cwd.writeFile(io, .{ .sub_path = "build.zig", .data = macho_build_zig });
+    try cwd.writeFile(io, .{ .sub_path = "src/extra.zig", .data = "export fn extra() void {}" });
     try writeMachOSources(io, arena, 1);
     var child = try start(init, maker, compiler, zig_lib, .watch, &.{});
     defer child.kill(io);
@@ -173,14 +177,24 @@ fn testMachO(init: std.process.Init, maker: []const u8, compiler: []const u8, zi
             if (try wasInstalled(io, arena, version, 300)) break;
         } else return fail(io, arena, try arena.print("no result of version {d}", .{version}));
     }
+    try checkCompiler(io, arena);
+}
+
+/// A new compiler replaces one that ended, so the results are also right if it crashed.
+fn checkCompiler(io: Io, arena: std.mem.Allocator) !void {
+    const log = try Io.Dir.cwd().readFileAlloc(io, "log", arena, .unlimited);
+    for ([_][]const u8{ "panic", "process terminated", "process exited" }) |text| {
+        if (std.mem.find(u8, log, text) != null) return fail(io, arena, "the compiler crashed");
+    }
 }
 
 /// The library and the object of each version use a function that only this version of the program has,
-/// and also export something else than before.
+/// and also export something else than before. The object needs `extra.zig` from version 3 on.
 fn writeMachOSources(io: Io, arena: std.mem.Allocator, version: usize) !void {
     const cwd: Io.Dir = .cwd();
     for ([_][]const u8{ "library", "object", "dynamic" }) |name| {
         const has_helper = !std.mem.eql(u8, name, "dynamic");
+        const has_extra = std.mem.eql(u8, name, "object") and version >= 3;
         try cwd.writeFile(io, .{ .sub_path = try arena.print("src/{s}.zig", .{name}), .data = try arena.print(
             \\{2s}fn helper{1d}() {3s}
             \\export fn {0s}() [*:0]const u8 {{
@@ -188,7 +202,14 @@ fn writeMachOSources(io: Io, arena: std.mem.Allocator, version: usize) !void {
             \\    return "{0s} version {1d}";
             \\}}
             \\export const {0s}{1d}: [{1d}000]u8 = @splat({1d});
-        , .{ name, version, if (has_helper) "extern " else "", if (has_helper) "void;" else "void {}" }) });
+            \\{4s}
+        , .{
+            name,
+            version,
+            if (has_helper) "extern " else "",
+            if (has_helper) "void;" else "void {}",
+            if (has_extra) "extern fn extra() void; export fn use_extra() void { extra(); }" else "",
+        }) });
     }
     try cwd.writeFile(io, .{ .sub_path = "src/main.zig", .data = try arena.print(
         \\extern fn library() [*:0]const u8;
@@ -200,24 +221,31 @@ fn writeMachOSources(io: Io, arena: std.mem.Allocator, version: usize) !void {
     , .{version}) });
 }
 
-/// Whether all files in `zig-out` have the text of this version.
+/// Whether all files in `zig-out` have the texts of this version. The library and the object also need
+/// the name of the function that they call.
 fn wasInstalled(io: Io, arena: std.mem.Allocator, version: usize, tenths: usize) !bool {
-    var buffer: [32]u8 = undefined;
+    const library = try arena.print("library version {d}", .{version});
+    const object = try arena.print("object version {d}", .{version});
+    const dynamic = try arena.print("dynamic version {d}", .{version});
+    const helper = try arena.print("_helper{d}\x00", .{version});
     next: for (0..tenths) |_| {
         try io.sleep(.fromMilliseconds(100), .awake);
-        for ([_]struct { []const u8, []const u8 }{
-            .{ "x86_64-library", "library" }, .{ "x86_64-object", "object" },   .{ "x86_64-app", "library" },
-            .{ "x86_64-app", "object" },      .{ "x86_64-dynamic", "dynamic" }, .{ "aarch64-library", "library" },
-            .{ "aarch64-object", "object" },  .{ "aarch64-app", "library" },    .{ "aarch64-app", "object" },
-        }) |file| {
-            const path = try arena.print("zig-out/{s}", .{file[0]});
-            const text = try std.mem.print(&buffer, "{s} version {d}", .{ file[1], version });
+        for ([_]struct { []const u8, []const []const u8 }{
+            .{ "zig-out/x86_64-library", &.{ library, helper } },
+            .{ "zig-out/x86_64-object", &.{ object, helper } },
+            .{ "zig-out/x86_64-app", &.{ library, object } },
+            .{ "zig-out/x86_64-dynamic", &.{dynamic} },
+            .{ "zig-out/aarch64-library", &.{ library, helper } },
+            .{ "zig-out/aarch64-object", &.{ object, helper } },
+            .{ "zig-out/aarch64-app", &.{ library, object } },
+        }) |expected| {
+            const path, const texts = expected;
             const data = Io.Dir.cwd().readFileAlloc(io, path, std.heap.page_allocator, .unlimited) catch |err| switch (err) {
                 error.FileNotFound => continue :next,
                 else => |e| return e,
             };
             defer std.heap.page_allocator.free(data);
-            if (std.mem.find(u8, data, text) == null) continue :next;
+            for (texts) |text| if (std.mem.find(u8, data, text) == null) continue :next;
         }
         return true;
     }

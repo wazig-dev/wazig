@@ -28,6 +28,9 @@ uavs: UavTable = .{},
 /// TLV initializers indexed by Atom.Index.
 tlv_initializers: TlvInitializerTable = .{},
 
+/// For `needsUndef`.
+needed_undefs: ?std.array_hash_map.Auto(Symbol.Index, void) = null,
+
 /// A table of relocations.
 relocs: RelocationTable = .empty,
 
@@ -99,6 +102,8 @@ pub fn deinit(self: *ZigObject, allocator: Allocator) void {
         tlv_init.deinit(allocator);
     }
     self.tlv_initializers.deinit(allocator);
+
+    if (self.needed_undefs) |*needed| needed.deinit(allocator);
 
     if (self.dwarf) |*dwarf| {
         dwarf.deinit();
@@ -242,7 +247,7 @@ pub fn resolveSymbols(self: *ZigObject, macho_file: *MachO) !void {
     }
 }
 
-pub fn markLive(self: *ZigObject, macho_file: *MachO) void {
+pub fn markLive(self: *ZigObject, macho_file: *MachO) error{OutOfMemory}!void {
     const tracy = trace(@src());
     defer tracy.end();
 
@@ -255,6 +260,7 @@ pub fn markLive(self: *ZigObject, macho_file: *MachO) void {
         const sym = ref.getSymbol(macho_file).?;
         const should_keep = nlist.n_type.bits.type == .undf or (nlist.tentative() and !sym.flags.tentative);
         if (should_keep and file == .object and !file.object.alive) {
+            if (nlist.n_type.bits.type == .undf and !try self.needsUndef(macho_file, @intCast(i))) continue;
             file.object.alive = true;
             file.object.markLive(macho_file);
         }
@@ -362,23 +368,25 @@ pub fn claimUnresolved(self: *ZigObject, macho_file: *MachO) void {
     }
 }
 
-/// For a relocatable. An incremental update can leave undefined symbols that nothing needs: removed
-/// exports, and what only removed code uses. The output must not require definitions of them.
-pub fn claimUnresolvedRelocatable(self: *ZigObject, macho_file: *MachO, is_relink: bool) error{OutOfMemory}!void {
-    if (!is_relink) return self.asFile().claimUnresolvedRelocatable(macho_file, null);
+/// An incremental update can leave undefined symbols that nothing needs: removed exports, and what only
+/// removed code uses. The output must not require definitions of them.
+pub fn needsUndef(self: *ZigObject, macho_file: *MachO, sym_index: Symbol.Index) error{OutOfMemory}!bool {
+    if (!macho_file.is_relink) return true;
+    if (self.needed_undefs) |needed| return needed.contains(sym_index);
 
     const gpa = macho_file.base.comp.gpa;
     var used = try self.usedAtoms(macho_file);
     defer used.deinit(gpa);
     var needed: std.array_hash_map.Auto(Symbol.Index, void) = .empty;
-    defer needed.deinit(gpa);
+    errdefer needed.deinit(gpa);
     for (used.keys()) |atom_index| {
         const atom = self.getAtom(atom_index) orelse continue;
         for (atom.getRelocs(macho_file)) |rel| {
             if (rel.tag == .@"extern") try needed.put(gpa, rel.target, {});
         }
     }
-    self.asFile().claimUnresolvedRelocatable(macho_file, &needed);
+    self.needed_undefs = needed;
+    return needed.contains(sym_index);
 }
 
 /// After an incremental update, code and data which is not part of the program any more is still in the

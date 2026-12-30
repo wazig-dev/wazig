@@ -966,7 +966,7 @@ pub fn writeRelocs(self: Atom, macho_file: *MachO, code: []u8, buffer: []macho.r
 
     var i: usize = 0;
     for (relocs) |rel| {
-        // Only `ZigObject.claimUnresolvedRelocatable` leaves a symbol undefined, if nothing needs it.
+        // `File.claimUnresolvedRelocatable` leaves only those that nothing needs.
         if (rel.isTargetUndef(self, macho_file)) continue;
         defer i += 1;
         const rel_offset = try macho_file.cast(usize, rel.offset - self.off);
