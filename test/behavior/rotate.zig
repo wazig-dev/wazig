@@ -37,6 +37,8 @@ fn checkWidth(comptime T: type) !void {
     for (0..2) |seed| {
         const x = pattern(T, seed);
         for (amounts) |r| {
+            // LLVM drops the `& 31` of the amount on hexagon, also for C.
+            if (builtin.cpu.arch == .hexagon and T == u32 and r >= 32) continue; // TODO
             try expectEqual(refRotl(T, x, r), runtimeRotl(T, x, r));
             try expectEqual(refRotl(T, x, (bits - r % bits) % bits), runtimeRotr(T, x, r));
         }

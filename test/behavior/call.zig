@@ -772,6 +772,26 @@ test "tail call with a result in memory" {
     }
 }
 
+test "tail calls of a function that returns a vector of bool" {
+    if (builtin.zig_backend != .stage2_llvm) return error.SkipZigTest;
+    if (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64 and builtin.cpu.arch != .hexagon) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn countDown(n: u32, v: anytype) @TypeOf(v) {
+            if (n == 0) return v;
+            return @call(.always_tail, countDown, .{ n - 1, v });
+        }
+    };
+    // More calls than frames fit on the stack.
+    const lens = if (builtin.cpu.arch == .hexagon) .{ 2, 4, 5, 8, 12, 16, 33 } else .{ 2, 4, 8 };
+    inline for (lens) |len| {
+        var v: @Vector(len, bool) = @splat(true);
+        v[1] = false;
+        const result: [len]bool = S.countDown(2_000_000, v);
+        for (result, 0..) |x, i| try expect(x == (i != 1));
+    }
+}
+
 test "tail call that passes on a parameter in memory" {
     if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO

@@ -4541,15 +4541,7 @@ fn airSafeArithmetic(
         try fg.wip.callIntrinsic(.normal, .none, intrinsic, &.{llvm_inst_ty}, &.{ lhs, rhs }, "");
 
     const overflow_bits = try fg.wip.extractValue(results, &.{1}, "");
-    const overflow_bits_ty = overflow_bits.typeOfWip(&fg.wip);
-    const overflow_bit = if (elementCount(inst_ty, zcu) != null) try fg.wip.callIntrinsic(
-        .normal,
-        .none,
-        .@"vector.reduce.or",
-        &.{overflow_bits_ty},
-        &.{overflow_bits},
-        "",
-    ) else overflow_bits;
+    const overflow_bit = if (elementCount(inst_ty, zcu)) |len| try fg.reduceBools(.Or, overflow_bits, len) else overflow_bits;
 
     const fail_block = try fg.wip.block(1, "OverflowFail");
     const ok_block = try fg.wip.block(1, "OverflowOk");
@@ -5719,10 +5711,7 @@ fn airIntCast(fg: *FuncGen, inst: Air.Inst.Index, safety: bool) Allocator.Error!
             const min_const_scalar = try minIntConst(&o.builder, dest_scalar, operand_scalar_llvm_ty, zcu);
             const min_val = if (is_vector) try o.builder.splatValue(operand_llvm_ty, min_const_scalar) else min_const_scalar.toValue();
             const ok_maybe_vec = try fg.cmp(.normal, .gte, operand_ty, operand, min_val);
-            const ok = if (is_vector) ok: {
-                const vec_ty = ok_maybe_vec.typeOfWip(&fg.wip);
-                break :ok try fg.wip.callIntrinsic(.normal, .none, .@"vector.reduce.and", &.{vec_ty}, &.{ok_maybe_vec}, "");
-            } else ok_maybe_vec;
+            const ok = if (is_vector) try fg.reduceBools(.And, ok_maybe_vec, operand_ty.vectorLen(zcu)) else ok_maybe_vec;
             if (safety) {
                 const fail_block = try fg.wip.block(1, "IntMinFail");
                 const ok_block = try fg.wip.block(1, "IntMinOk");
@@ -5739,10 +5728,7 @@ fn airIntCast(fg: *FuncGen, inst: Air.Inst.Index, safety: bool) Allocator.Error!
             const max_const_scalar = try maxIntConst(&o.builder, dest_scalar, operand_scalar_llvm_ty, zcu);
             const max_val = if (is_vector) try o.builder.splatValue(operand_llvm_ty, max_const_scalar) else max_const_scalar.toValue();
             const ok_maybe_vec = try fg.cmp(.normal, .lte, operand_ty, operand, max_val);
-            const ok = if (is_vector) ok: {
-                const vec_ty = ok_maybe_vec.typeOfWip(&fg.wip);
-                break :ok try fg.wip.callIntrinsic(.normal, .none, .@"vector.reduce.and", &.{vec_ty}, &.{ok_maybe_vec}, "");
-            } else ok_maybe_vec;
+            const ok = if (is_vector) try fg.reduceBools(.And, ok_maybe_vec, operand_ty.vectorLen(zcu)) else ok_maybe_vec;
             if (safety) {
                 const fail_block = try fg.wip.block(1, "IntMaxFail");
                 const ok_block = try fg.wip.block(1, "IntMaxOk");
@@ -5872,7 +5858,12 @@ fn airBitCast(fg: *FuncGen, inst: Air.Inst.Index, safety: bool) Allocator.Error!
     if (isByRef(dest_ty, zcu)) return fg.softFloatFromBits(operand, dest_ty);
 
     const llvm_dest_ty = try o.lowerType(dest_ty, .as_value);
-    const result = try fg.wip.cast(.bitcast, operand, llvm_dest_ty, "");
+    const result = if (hasWrongBits(operand_ty, zcu) or hasWrongBits(dest_ty, zcu)) result: {
+        if (operand.typeOfWip(&fg.wip) == llvm_dest_ty) break :result operand;
+        const int_ty = try o.builder.intType(@intCast(dest_ty.bitSize(zcu)));
+        const as_int = if (operand_ty.isVector(zcu)) try fg.vectorToInt(operand, operand_ty, int_ty) else operand;
+        break :result if (dest_ty.isVector(zcu)) try fg.intToVector(as_int, int_ty, dest_ty) else as_int;
+    } else try fg.wip.cast(.bitcast, operand, llvm_dest_ty, "");
     if (safety and dest_ty.zigTypeTag(zcu) == .@"enum" and !dest_ty.isNonexhaustiveEnum(zcu)) {
         const llvm_fn = try o.getIsNamedEnumValueFunction(dest_ty);
         const is_valid_enum_val = try fg.wip.call(
@@ -7562,6 +7553,8 @@ fn airReduce(fg: *FuncGen, inst: Air.Inst.Index, fast: Builder.FastMathKind) All
 
     if (operand_ty.vectorLen(zcu) == 1) return operand;
 
+    if (hasWrongBits(operand_ty, zcu)) return fg.reduceWrongBits(reduce.operation, operand, operand_ty);
+
     switch (reduce.operation) {
         .And, .Or, .Xor => return fg.wip.callIntrinsic(.normal, .none, switch (reduce.operation) {
             .And => .@"vector.reduce.and",
@@ -8121,7 +8114,7 @@ fn load(
 /// optimization a store like `<2 x i5>` is too. Clang never emits these.
 ///
 /// Elements of 1, 2 and 4 bits are only affected on big-endian: there, optimizations turn a store and a
-/// load like `<7 x i1>` into a `bitcast` that `intToVector` avoids.
+/// load like `<7 x i1>` into a `bitcast` that `intToVector` avoids. For hexagon, see `hasWrongLoads`.
 ///
 /// So we access such a vector as an integer with the size of the whole vector, and convert it with
 /// `intToVector` and `vectorToInt`. Returns null for all other vectors and types.
@@ -8134,7 +8127,7 @@ fn vectorAccessInts(o: *Object, ty: Type) Allocator.Error!?VectorInts {
     if (elem_bits % 8 == 0) return null;
     const value_bits = ty.bitSize(zcu);
     const endian = zcu.getTarget().cpu.arch.endian();
-    if (std.math.isPowerOfTwo(elem_bits) and (endian == .little or value_bits % 8 == 0)) return null;
+    if (std.math.isPowerOfTwo(elem_bits) and (endian == .little or value_bits % 8 == 0) and !hasWrongLoads(ty, zcu)) return null;
     const memory_bits = ty.abiSize(zcu) * 8;
     // LLVM has no larger integers.
     if (memory_bits >= 1 << 23) return null;
@@ -8146,6 +8139,55 @@ fn vectorAccessInts(o: *Object, ty: Type) Allocator.Error!?VectorInts {
             .big => @intCast(memory_bits - std.mem.alignForward(u64, value_bits, 8)),
         },
     };
+}
+
+/// LLVM has many bugs with these vectors on hexagon, see below. It also passes and returns most of them in memory,
+/// with the same bugs, and tail calls don't work then. So we pass them as integers.
+fn isHexagonBitVector(ty: Type, zcu: *const Zcu) bool {
+    return zcu.getTarget().cpu.arch == .hexagon and elementCount(ty, zcu) != null and ty.childType(zcu).bitSize(zcu) == 1;
+}
+
+/// On hexagon, LLVM loads, stores, casts and reduces vectors of 2 to 4 single bits with the wrong bits, because
+/// their elements have more than one bit each in a register.
+fn hasWrongBits(ty: Type, zcu: *const Zcu) bool {
+    return isHexagonBitVector(ty, zcu) and ty.vectorLen(zcu) <= 4;
+}
+
+/// Whether loads of `ty` are wrong on hexagon: also with more than 4 single bits if they don't fill whole bytes,
+/// because the last element can get bits of the padding then.
+fn hasWrongLoads(ty: Type, zcu: *const Zcu) bool {
+    return isHexagonBitVector(ty, zcu) and ty.vectorLen(zcu) % 8 != 0;
+}
+
+/// `@reduce` of a vector for which `hasWrongBits` is true. LLVM casts it to an integer for its own reductions.
+fn reduceWrongBits(fg: *FuncGen, op: std.lang.ReduceOp, vector: Builder.Value, vector_ty: Type) Allocator.Error!Builder.Value {
+    const o = fg.object;
+    const zcu = o.zcu;
+    const elem_ty = vector_ty.childType(zcu);
+    const int_ty = try o.builder.intType(@intCast(vector_ty.vectorLen(zcu)));
+    const int = try fg.vectorToInt(vector, vector_ty, int_ty);
+    // The value of a single bit is 0 or -1 if it is signed.
+    const is_signed = elem_ty.zigTypeTag(zcu) == .int and elem_ty.isSignedInt(zcu);
+    return switch (op) {
+        .And, .Mul => fg.wip.icmp(.eq, int, try o.builder.intValue(int_ty, -1), ""),
+        .Or => fg.wip.icmp(.ne, int, try o.builder.intValue(int_ty, 0), ""),
+        .Min => fg.reduceWrongBits(if (is_signed) .Or else .And, vector, vector_ty),
+        .Max => fg.reduceWrongBits(if (is_signed) .And else .Or, vector, vector_ty),
+        .Xor, .Add => fg.wip.cast(.trunc, try fg.wip.callIntrinsic(.normal, .none, .ctpop, &.{int_ty}, &.{int}, ""), .i1, ""),
+    };
+}
+
+/// Whether all or any elements of an LLVM vector of `i1` are true.
+fn reduceBools(fg: *FuncGen, op: enum { And, Or }, vector: Builder.Value, len: u32) Allocator.Error!Builder.Value {
+    const vector_ty = try fg.pt.vectorType(.{ .len = len, .child = .bool_type });
+    if (hasWrongBits(vector_ty, fg.object.zcu)) return fg.reduceWrongBits(switch (op) {
+        .And => .And,
+        .Or => .Or,
+    }, vector, vector_ty);
+    return fg.wip.callIntrinsic(.normal, .none, switch (op) {
+        .And => .@"vector.reduce.and",
+        .Or => .@"vector.reduce.or",
+    }, &.{vector.typeOfWip(&fg.wip)}, &.{vector}, "");
 }
 
 /// The integers for `vectorAccessInts`.
@@ -8189,19 +8231,21 @@ fn storeInts(
     _ = try fg.wip.store(access_kind, extended, ptr, ptr_align);
 }
 
-/// Same as a `bitcast`, but LLVM has bugs with that on big-endian if the bits don't fill whole bytes.
+/// Same as a `bitcast`, but LLVM has bugs with that on big-endian if the bits don't fill whole bytes, and on
+/// hexagon, see `hasWrongLoads`.
 fn intToVector(fg: *FuncGen, int: Builder.Value, int_ty: Builder.Type, vector_ty: Type) Allocator.Error!Builder.Value {
     const o = fg.object;
     const zcu = o.zcu;
     const llvm_vector_ty = try o.lowerType(vector_ty, .as_value);
-    if (zcu.getTarget().cpu.arch.endian() == .little) return fg.wip.cast(.bitcast, int, llvm_vector_ty, "");
+    const endian = zcu.getTarget().cpu.arch.endian();
+    if (endian == .little and !hasWrongLoads(vector_ty, zcu)) return fg.wip.cast(.bitcast, int, llvm_vector_ty, "");
 
     const elem_ty = vector_ty.childType(zcu);
     const llvm_elem_ty = try o.lowerType(elem_ty, .as_value);
     const len = vector_ty.vectorLen(zcu);
     var vector = try o.builder.poisonValue(llvm_vector_ty);
     for (0..len) |index| {
-        const shift = try o.builder.intValue(int_ty, (len - 1 - index) * elem_ty.bitSize(zcu));
+        const shift = try o.builder.intValue(int_ty, (if (endian == .big) len - 1 - index else index) * elem_ty.bitSize(zcu));
         const elem = try fg.wip.cast(.trunc, try fg.wip.bin(.lshr, int, shift, ""), llvm_elem_ty, "");
         vector = try fg.wip.insertElement(vector, elem, try o.builder.intValue(.i32, index), "");
     }
@@ -8212,14 +8256,15 @@ fn intToVector(fg: *FuncGen, int: Builder.Value, int_ty: Builder.Type, vector_ty
 fn vectorToInt(fg: *FuncGen, vector: Builder.Value, vector_ty: Type, int_ty: Builder.Type) Allocator.Error!Builder.Value {
     const o = fg.object;
     const zcu = o.zcu;
-    if (zcu.getTarget().cpu.arch.endian() == .little) return fg.wip.cast(.bitcast, vector, int_ty, "");
+    const endian = zcu.getTarget().cpu.arch.endian();
+    if (endian == .little and !hasWrongLoads(vector_ty, zcu)) return fg.wip.cast(.bitcast, vector, int_ty, "");
 
     const elem_ty = vector_ty.childType(zcu);
     const len = vector_ty.vectorLen(zcu);
     var int = try o.builder.intValue(int_ty, 0);
     for (0..len) |index| {
         const elem = try fg.wip.extractElement(vector, try o.builder.intValue(.i32, index), "");
-        const shift = try o.builder.intValue(int_ty, (len - 1 - index) * elem_ty.bitSize(zcu));
+        const shift = try o.builder.intValue(int_ty, (if (endian == .big) len - 1 - index else index) * elem_ty.bitSize(zcu));
         int = try fg.wip.bin(.@"or", int, try fg.wip.bin(.@"shl nuw", try fg.wip.cast(.zext, elem, int_ty, ""), shift, ""), "");
     }
     return int;
@@ -8599,6 +8644,8 @@ const ParamTypeIterator = struct {
                     },
                     else => .byval,
                 };
+
+                if (isHexagonBitVector(ty, zcu)) return if (ty.abiSize(zcu) <= 8) .abi_sized_int else .byref;
 
                 if (ty.isSlice(zcu) or
                     (ty.zigTypeTag(zcu) == .optional and ty.optionalChild(zcu).isSlice(zcu) and !ty.ptrAllowsZero(zcu)))
@@ -9269,6 +9316,10 @@ pub fn fnReturnStrat(o: *Object, cc: std.lang.CallingConvention, is_var_args: bo
     const zcu = o.zcu;
     var strat = try fnReturnStratForAbi(o, cc, is_var_args, ret_ty);
     if (strat != .by_val) return strat;
+    if (cc == .auto and isHexagonBitVector(ret_ty, zcu)) {
+        const size = ret_ty.abiSize(zcu);
+        return if (size > 8) .sret else .{ .mem_cast = try o.builder.intType(@intCast(size * 8)) };
+    }
     // LLVM would use memory by itself, in the same way. But then it can't do tail calls, because it does not
     // know that the caller and the callee have the same pointer to that memory.
     if (!fitsInReturnRegisters(zcu, cc, ret_ty)) strat = .sret;

@@ -775,7 +775,6 @@ test "vector division operators" {
     };
 
     try comptime S.doTheTest();
-    if (builtin.cpu.arch == .hexagon and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest;
     try S.doTheTest();
 }
 
@@ -897,7 +896,6 @@ test "vector shift operators" {
     };
 
     try comptime S.doTheTest();
-    if (builtin.cpu.arch == .hexagon and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest;
     try S.doTheTest();
 }
 
@@ -1496,7 +1494,6 @@ test "byte vector initialized in inline function" {
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
-    if (builtin.cpu.arch == .hexagon and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest;
 
     const S = struct {
         fn boolx4(e0: bool, e1: bool, e2: bool, e3: bool) @Vector(4, bool) {
@@ -1558,7 +1555,6 @@ test "@intCast to u0" {
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
-    if (builtin.cpu.arch == .hexagon and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest;
 
     var zeros = @Vector(2, u32){ 0, 0 };
     _ = &zeros;
@@ -2611,6 +2607,73 @@ test "runtime index into comptime-known array of aggregates holding a vector" {
     try comptime S.doTheTest();
 }
 
+fn testBits(comptime T: type, comptime len: usize) !void {
+    const Int = @Int(.unsigned, len);
+    const Vector = @Vector(len, T);
+    const S = struct {
+        noinline fn toInt(v: Vector) Int {
+            return @bitCast(v);
+        }
+        noinline fn fromInt(int: Int) Vector {
+            return @bitCast(int);
+        }
+        noinline fn load(p: *const Vector) Vector {
+            return p.*;
+        }
+        noinline fn reduce(comptime op: std.lang.ReduceOp, v: Vector) T {
+            return @reduce(op, v);
+        }
+        fn elem(x: bool) T {
+            return if (T == bool) x else if (x) @bitCast(@as(u1, 1)) else 0;
+        }
+    };
+    for (0..if (len <= 8) 1 << len else 2 * len + 50) |n| {
+        // All values, or if there are many: one bit set, one bit clear, and some others.
+        const int: Int = if (len <= 8)
+            @intCast(n)
+        else if (n < 2 * len)
+            (@as(Int, 1) << @intCast(n % len)) ^ (if (n < len) @as(Int, 0) else math.maxInt(Int))
+        else
+            @truncate(@as(u64, n) *% 0x9e3779b97f4a7c15 >> 20);
+        var array: [len]T = undefined;
+        for (&array, 0..) |*x, i| x.* = S.elem(int >> @intCast(i) & 1 != 0);
+        try expect(S.toInt(array) == int);
+        const vector = S.fromInt(int);
+        try expect(std.mem.eql(T, &@as([len]T, vector), &array));
+        var memory = vector;
+        try expect(std.mem.eql(T, &@as([len]T, S.load(&memory)), &array));
+        if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch == .hexagon) {
+            // LLVM can set bits of the padding there.
+            var used: Vector = @bitCast(@as(Int, math.maxInt(Int)));
+            for (std.mem.asBytes(&memory), std.mem.asBytes(&used)) |*byte, mask| byte.* |= ~mask;
+            try expect(std.mem.eql(T, &@as([len]T, S.load(&memory)), &array));
+        }
+
+        const all = S.elem(int == math.maxInt(Int));
+        const any = S.elem(int != 0);
+        const odd = S.elem(@popCount(int) % 2 != 0);
+        try expect(S.reduce(.And, vector) == all);
+        try expect(S.reduce(.Or, vector) == any);
+        try expect(S.reduce(.Xor, vector) == odd);
+        if (T != bool) {
+            // The bit is -1 in an `i1`.
+            try expect(S.reduce(.Min, vector) == if (T == i1) any else all);
+            try expect(S.reduce(.Max, vector) == if (T == i1) all else any);
+        }
+    }
+}
+
+test "casts, loads and reductions of vectors of single bits" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    inline for (.{ bool, u1, i1 }) |T| {
+        inline for (.{ 2, 3, 4, 5, 7, 8, 9, 12, 16, 17 }) |len| try testBits(T, len);
+    }
+}
+
 test "small lanes that need more than one register as arguments and results" {
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
@@ -2633,7 +2696,7 @@ test "small lanes that need more than one register as arguments and results" {
                     return if (before == 1.5 and after == 9) array[index] else array[0];
                 }
                 fn check(a: [len]Lane, b: [len]Lane) !void {
-                    // LLVM crashes on hexagon for a `select` between vectors of more than 8 single bits.
+                    // LLVM crashes on hexagon for a `select` between vectors of single bits.
                     if (builtin.zig_backend != .stage2_llvm or builtin.cpu.arch != .hexagon or @bitSizeOf(Lane) > 1) { // TODO
                         try expect(std.mem.eql(Lane, &a, &@as([len]Lane, select(true, a, 7, b))));
                         try expect(std.mem.eql(Lane, &b, &@as([len]Lane, select(false, a, 7, b))));

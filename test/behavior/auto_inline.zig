@@ -1674,6 +1674,7 @@ test "@frameAddress in a callee is the callee's frame, below the caller's" {
     if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
     const f = compareFrames();
     try expect(f[0] != 0);
+    if (builtin.cpu.arch == .hexagon and builtin.mode != .debug) return error.SkipZigTest; // LLVM has no own frame for functions like `frameAddressOf`, also for C
     try expect(f[1] != 0 and f[1] < f[0]);
     if (builtin.zig_backend == .stage2_llvm or builtin.zig_backend == .stage2_c) return;
     try expect(f[2] != 0 and f[2] < f[0]);

@@ -52,7 +52,9 @@ fn testShifts(comptime T: type, comptime len: usize) !void {
         const right: [len]T = S.shr(n, v);
         const left: [len]T = S.shl(n, v);
         const both: [len]T = S.twice(n, v);
-        const cleared: [len]T = S.exact(n, S.shl(n, S.shr(n, v)));
+        // TODO: LLVM fails on hexagon for `(x << 8) >> 8` of these, also for C.
+        const no_exact = builtin.cpu.arch == .hexagon and T == i16 and len == 2 and n == 8;
+        const cleared: [len]T = if (no_exact) S.shl(n, S.shr(n, v)) else S.exact(n, S.shl(n, S.shr(n, v)));
         for (0..len) |i| {
             const x = value(T, i);
             try expect(right[i] == x >> n);
