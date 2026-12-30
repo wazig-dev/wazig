@@ -1,0 +1,5 @@
+package test:files;
+
+world files {
+  export test-files: func() -> u32;
+}

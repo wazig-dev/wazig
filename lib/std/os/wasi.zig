@@ -146,7 +146,14 @@ fn fdReadPreview2Libc(
 ) callconv(.c) errno_t {
     const result = preview1.fd_read(fd, iovs, iovs_len, nread);
     if (fd != 0 or result != .BADF) return result;
-    return p2.readStdin(iovs, iovs_len, nread);
+    // `freopen` can have replaced standard input with a file, which can be closed.
+    var fdstat: fdstat_t = undefined;
+    const fdstat_result = preview1.fd_fdstat_get(fd, &fdstat);
+    if (fdstat_result != .SUCCESS) return fdstat_result;
+    return switch (fdstat.fs_filetype) {
+        .UNKNOWN, .CHARACTER_DEVICE => p2.readStdin(iovs, iovs_len, nread),
+        else => result,
+    };
 }
 
 pub const fd_advise = if (use_p3) p3.fd_advise else if (use_p2) p2.fd_advise else preview1.fd_advise;

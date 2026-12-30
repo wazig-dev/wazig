@@ -65,6 +65,7 @@ pub fn build(b: *std.Build) void {
     addMetadataTests(b, optimize, link_step, run_step);
     addPollReadTests(b, optimize, .wasip2, link_step, run_step);
     addStdinTests(b, optimize, link_step, run_step);
+    addFilesTests(b, optimize, link_step, run_step);
 
     @import("headers.zig").addTests(b, link_step);
     run_step.dependOn(link_step);
@@ -511,6 +512,72 @@ fn addStdinTests(
         run_step.dependOn(&run.step);
     }
 }
+
+fn addFilesTests(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    link_step: *std.Build.Step,
+    run_step: *std.Build.Step,
+) void {
+    for ([_]struct { os_tag: std.Target.Os.Tag, reactor: bool = false }{
+        .{ .os_tag = .wasi },
+        .{ .os_tag = .wasip2 },
+        // Preview 2 has another adapter for these.
+        .{ .os_tag = .wasip2, .reactor = true },
+        .{ .os_tag = .wasip3 },
+    }) |case| {
+        const exe = b.addExecutable(.{
+            .name = b.fmt("files-{t}{s}", .{ case.os_tag, if (case.reactor) "-reactor" else "" }),
+            .root_module = b.createModule(.{
+                .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = case.os_tag }),
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        });
+        exe.root_module.addCSourceFile(.{
+            .file = b.path("files.c"),
+            .flags = if (case.reactor) &.{"-DREACTOR"} else &.{},
+        });
+        if (case.reactor) {
+            exe.wasi_exec_model = .reactor;
+            exe.wit_path = b.path("files.wit");
+            exe.wit_world = "files";
+        }
+        link_step.dependOn(&exe.step);
+
+        const run = b.addSystemCommand(&.{ "sh", "-c", run_with_folder, "sh" });
+        run.addArtifactArg(exe);
+        run.addArg(if (case.reactor) "" else "many arguments");
+        run.addArgs(if (case.os_tag == .wasip3) &wasmtime_preview3 else &.{ "wasmtime", "run" });
+        if (case.reactor) run.addArgs(&.{ "--invoke", "test-files()" });
+        run.expectStdOutEqual(if (case.reactor) "ok\n0\n" else "ok\n");
+        run_step.dependOn(&run.step);
+
+        // Wasmtime's Preview 1 does not say how much it has written before an error.
+        if (case.os_tag == .wasip2 and !case.reactor) {
+            const run_closed_pipe = b.addSystemCommand(&.{
+                "sh", "-c", "{ wasmtime run \"$1\" 2>&3 | head -c 6000 >/dev/null; } 3>&1", "sh",
+            });
+            run_closed_pipe.addArtifactArg(exe);
+            run_closed_pipe.expectStdOutEqual("ok\n");
+            run_step.dependOn(&run_closed_pipe.step);
+        }
+    }
+}
+
+/// Runs the program with an empty folder, and with the arguments that `files.c` expects unless `$2` is empty.
+const run_with_folder =
+    \\exe=$1; arguments=$2; shift 2
+    \\dir=$(mktemp -d) || exit 1
+    \\set -- "$@" --dir "$dir::/files" "$exe"
+    \\if [ "$arguments" ]; then
+    \\    long=$(printf %01000d 0)
+    \\    for i in $(seq 150); do set -- "$@" "$long"; done
+    \\    set -- "$@" $(seq 40000)
+    \\fi
+    \\echo "standard input" | "$@"
+    \\status=$?; rm -r "$dir"; exit $status
+;
 
 fn addSetjmpTests(
     b: *std.Build,
