@@ -1986,6 +1986,9 @@ or
       {#syntax#}@bitCast{#endsyntax#}.</p>
       <p>Arrays have well-defined byte layout, but vectors do not, making {#link|@ptrCast#} between
       them {#link|Illegal Behavior#}.</p>
+      <p>On big-endian targets, a vector of fewer than 8 {#syntax#}bool{#endsyntax#} also has another byte layout than
+      in C: Zig stores the elements in the low bits of the byte, and C in the high bits. To share such a value with C
+      through a pointer, use an integer instead of the vector.</p>
       {#header_close#}
 
       {#header_open|Destructuring Vectors#}

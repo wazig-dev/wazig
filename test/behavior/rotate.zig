@@ -1,4 +1,3 @@
-const builtin = @import("builtin");
 const std = @import("std");
 const expectEqual = std.testing.expectEqual;
 
@@ -37,8 +36,6 @@ fn checkWidth(comptime T: type) !void {
     for (0..2) |seed| {
         const x = pattern(T, seed);
         for (amounts) |r| {
-            // LLVM drops the `& 31` of the amount on hexagon, also for C.
-            if (builtin.cpu.arch == .hexagon and T == u32 and r >= 32) continue; // TODO
             try expectEqual(refRotl(T, x, r), runtimeRotl(T, x, r));
             try expectEqual(refRotl(T, x, (bits - r % bits) % bits), runtimeRotr(T, x, r));
         }
@@ -78,6 +75,11 @@ noinline fn rotrBy(x: u32, r: u5) u32 {
     return x >> r | x << (1 +% ~r);
 }
 
+noinline fn funnelShift(high: u32, low: u32, amount: u32) u32 {
+    const r: u5 = @truncate(amount);
+    return high << r | (low >> 1) >> ~r;
+}
+
 noinline fn shiftReused(x: u64, out: *u64) u64 {
     const hi = x << 13;
     out.* = hi;
@@ -101,6 +103,10 @@ test "rotate idioms written out" {
     }
     for (0..32) |r| {
         try expectEqual(refRotl(u32, 0xdeadbeef, (32 - r) % 32), rotrBy(0xdeadbeef, @intCast(r)));
+    }
+    for (0..130) |r| {
+        const expected: u32 = @truncate(x << @intCast(r % 32) >> 32);
+        try expectEqual(expected, funnelShift(@truncate(x >> 32), @truncate(x), @intCast(r)));
     }
     var out: u64 = 0;
     try expectEqual(refRotl(u64, x, 13), shiftReused(x, &out));

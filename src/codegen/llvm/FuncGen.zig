@@ -8110,20 +8110,6 @@ fn load(
     const llvm_access_ty = try o.lowerType(load_ty, .memory_access);
     const llvm_value_ty = try o.lowerType(load_ty, .as_value);
 
-    // LLVM splits these loads if the length is not a power of two, and crashes for some of the parts.
-    if (zcu.getTarget().cpu.arch == .s390x and load_ty.isVector(zcu) and
-        load_ty.childType(zcu).toIntern() == .f16_type and !std.math.isPowerOfTwo(load_ty.vectorLen(zcu)))
-    {
-        const elem_align: InternPool.Alignment = if (ptr_align == .@"1") .@"1" else .@"2";
-        var result = try o.builder.poisonValue(llvm_value_ty);
-        for (0..load_ty.vectorLen(zcu)) |i| {
-            const elem_ptr = try fg.ptraddConst(ptr, i * 2);
-            const elem = try fg.wip.load(access_kind, .half, elem_ptr, elem_align.toLlvm(), "");
-            result = try fg.wip.insertElement(result, elem, try o.builder.intValue(.i32, i), "");
-        }
-        return result;
-    }
-
     if (llvm_access_ty != llvm_value_ty) {
         const signedness = paddedIntSignedness(load_ty, zcu);
         // `load_ty` is an integer type with padding bits. In theory, we shouldn't need any special

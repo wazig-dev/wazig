@@ -58,9 +58,7 @@ fn testShifts(comptime T: type, comptime len: usize) !void {
         const right: [len]T = S.shr(n, v);
         const left: [len]T = S.shl(n, v);
         const both: [len]T = S.twice(n, v);
-        // TODO: LLVM fails on hexagon for `(x << 8) >> 8` of these, also for C.
-        const no_exact = builtin.cpu.arch == .hexagon and T == i16 and len == 2 and n == 8;
-        const cleared: [len]T = if (no_exact) S.shl(n, S.shr(n, v)) else S.exact(n, S.shl(n, S.shr(n, v)));
+        const cleared: [len]T = S.exact(n, S.shl(n, S.shr(n, v)));
         for (0..len) |i| {
             const x = value(T, i);
             try expect(right[i] == x >> n);
@@ -75,6 +73,54 @@ test "shift all elements by a constant" {
     inline for (.{ u8, i8, u16, i16, u32, i32, u64, i64, u24, i5 }) |T| {
         inline for (.{ 1, 2, 3, 4, 5, 8, 16, 32 }) |len| try testShifts(T, len);
     }
+}
+
+test "rotate all elements" {
+    inline for (.{ u16, u32, u64 }) |T| inline for (.{ 1, 2, 3, 4 }) |len| {
+        const Amount = std.math.Log2Int(T);
+        const S = struct {
+            noinline fn all(v: @Vector(len, T), n: usize) @Vector(len, T) {
+                return std.math.rotl(@Vector(len, T), v, n);
+            }
+            noinline fn last(v: @Vector(len, T), n: usize) T {
+                return std.math.rotl(@Vector(len, T), v, n)[len - 1];
+            }
+            noinline fn each(v: @Vector(len, T), n: @Vector(len, T)) @Vector(len, T) {
+                const amount: @Vector(len, Amount) = @truncate(n);
+                return v << amount | v >> -%amount;
+            }
+        };
+        const v = vector(T, len, 0);
+        for (0..2 * @bitSizeOf(T) + 2) |n| {
+            const all: [len]T = S.all(v, n);
+            for (all, 0..) |x, i| try expect(x == std.math.rotl(T, value(T, i), n % @bitSizeOf(T)));
+            try expect(S.last(v, n) == all[len - 1]);
+            var amounts: [len]T = undefined;
+            for (&amounts, n..) |*amount, i| amount.* = @intCast(i);
+            const each: [len]T = S.each(v, amounts);
+            for (each, amounts, 0..) |x, amount, i| try expect(x == std.math.rotl(T, value(T, i), amount % @bitSizeOf(T)));
+        }
+    };
+}
+
+test "sign extension of the lower half of each element" {
+    inline for (.{ i16, i32, i64 }, .{ i8, i16, i32 }) |T, Half| inline for (.{ 1, 2, 3, 4, 8 }) |len| {
+        const S = struct {
+            noinline fn extend(v: @Vector(len, T)) @Vector(len, T) {
+                return @as(@Vector(len, Half), @truncate(v));
+            }
+            noinline fn shift(v: @Vector(len, T)) @Vector(len, T) {
+                const amount: @Vector(len, std.math.Log2Int(T)) = @splat(@bitSizeOf(Half));
+                return (v << amount) >> amount;
+            }
+        };
+        const extended: [len]T = S.extend(vector(T, len, 0));
+        const shifted: [len]T = S.shift(vector(T, len, 0));
+        for (extended, shifted, 0..) |x, y, i| {
+            const low: Half = @truncate(value(T, i));
+            try expect(x == low and y == low);
+        }
+    };
 }
 
 fn testSingleElement(comptime T: type) !void {

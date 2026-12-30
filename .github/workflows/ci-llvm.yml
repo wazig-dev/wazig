@@ -344,6 +344,9 @@ jobs:
             --test-cmd qemu-aarch64_be-static --test-cmd-bin test/behavior/atomics.zig
           "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target s390x-linux \
             --test-cmd qemu-s390x-static --test-cmd-bin test/behavior/floatop.zig
+          # Only newer CPUs have vector registers.
+          "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target s390x-linux -mcpu=z13 \
+            --test-cmd qemu-s390x-static --test-cmd-bin test/behavior/array_vector.zig
 
       # The LLVM backend had bugs that only show up with optimizations.
       - name: Run the C ABI tests for x86_64 and aarch64

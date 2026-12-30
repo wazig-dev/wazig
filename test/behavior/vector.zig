@@ -2623,6 +2623,9 @@ fn testBits(comptime T: type, comptime len: usize) !void {
         noinline fn reduce(comptime op: std.lang.ReduceOp, v: Vector) T {
             return @reduce(op, v);
         }
+        noinline fn choose(first: bool, a: Vector, b: Vector) Vector {
+            return if (first) a else b;
+        }
         fn elem(x: bool) T {
             return if (T == bool) x else if (x) @bitCast(@as(u1, 1)) else 0;
         }
@@ -2640,6 +2643,9 @@ fn testBits(comptime T: type, comptime len: usize) !void {
         try expect(S.toInt(array) == int);
         const vector = S.fromInt(int);
         try expect(std.mem.eql(T, &@as([len]T, vector), &array));
+        const inverted = S.fromInt(~int);
+        try expect(std.mem.eql(T, &@as([len]T, S.choose(true, vector, inverted)), &array));
+        try expect(std.mem.eql(T, &@as([len]T, S.choose(false, inverted, vector)), &array));
         var memory = vector;
         try expect(std.mem.eql(T, &@as([len]T, S.load(&memory)), &array));
         if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch == .hexagon) {
@@ -2663,7 +2669,7 @@ fn testBits(comptime T: type, comptime len: usize) !void {
     }
 }
 
-test "casts, loads and reductions of vectors of single bits" {
+test "casts, loads, reductions and `if` with vectors of single bits" {
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -2671,6 +2677,45 @@ test "casts, loads and reductions of vectors of single bits" {
 
     inline for (.{ bool, u1, i1 }) |T| {
         inline for (.{ 2, 3, 4, 5, 7, 8, 9, 12, 16, 17 }) |len| try testBits(T, len);
+    }
+}
+
+test "vectors of f16 in loops and branches" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn next(comptime T: type, x: T, y: T) T {
+            return x - y;
+        }
+        noinline fn run(comptime T: type, a: T, b: T, count: u32) T {
+            var x = a;
+            var y = b;
+            for (0..count) |i| {
+                const sum = x + y;
+                x = switch (i % 4) {
+                    0, 2 => y,
+                    1 => next(T, sum, a),
+                    else => sum,
+                };
+                y = sum;
+            }
+            return if (count > 2) x else y;
+        }
+    };
+    inline for (3..10) |len| {
+        var a: [len]f16 = undefined;
+        var b: [len]f16 = undefined;
+        for (&a, &b, 0..) |*x, *y, i| {
+            x.* = @as(f16, @floatFromInt(i)) + 0.5;
+            y.* = 3 - @as(f16, @floatFromInt(i));
+        }
+        for (0..6) |count| {
+            const result: [len]f16 = S.run(@Vector(len, f16), a, b, @intCast(count));
+            for (a, b, result) |x, y, z| try expectEqual(S.run(f16, x, y, @intCast(count)), z);
+        }
     }
 }
 
@@ -2696,11 +2741,8 @@ test "small lanes that need more than one register as arguments and results" {
                     return if (before == 1.5 and after == 9) array[index] else array[0];
                 }
                 fn check(a: [len]Lane, b: [len]Lane) !void {
-                    // LLVM crashes on hexagon for a `select` between vectors of single bits.
-                    if (builtin.zig_backend != .stage2_llvm or builtin.cpu.arch != .hexagon or @bitSizeOf(Lane) > 1) { // TODO
-                        try expect(std.mem.eql(Lane, &a, &@as([len]Lane, select(true, a, 7, b))));
-                        try expect(std.mem.eql(Lane, &b, &@as([len]Lane, select(false, a, 7, b))));
-                    }
+                    try expect(std.mem.eql(Lane, &a, &@as([len]Lane, select(true, a, 7, b))));
+                    try expect(std.mem.eql(Lane, &b, &@as([len]Lane, select(false, a, 7, b))));
                     try expect(std.mem.eql(Lane, &a, &@as([len]Lane, flip(b, a, b))));
                     for (a, 0..) |expected, index| try expect(lane(1.5, a, index, 9) == expected);
                 }

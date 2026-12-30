@@ -40,11 +40,13 @@
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/IntrinsicsHexagon.h>
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Operator.h>
 #include <llvm/IR/OptBisect.h>
 #include <llvm/IR/PassManager.h>
+#include <llvm/IR/PatternMatch.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/InitializePasses.h>
 #include <llvm/LTO/LTO.h>
@@ -391,13 +393,250 @@ private:
 char WasmVectorWorkarounds::ID = 0;
 } // end anonymous namespace
 
+namespace {
+// Avoids bugs of LLVM 22 for hexagon:
+//
+// * Rotates and funnel shifts of 32 bits need the amount modulo 32, but LLVM does not add an instruction for
+//   that. It also makes them of two shifts, and then drops the `& 31` of the amounts. So we mask the amount
+//   with an intrinsic, because LLVM does not look into it.
+//
+// * LLVM has no instruction for the sign extension of the lower 8 bits of each element of `<2 x i16>`, but it
+//   makes that of two shifts, and of a truncation and an extension. So we do it in another way.
+//
+// * LLVM crashes for a `select` between vectors of `i1` with a condition that is not a vector.
+class HexagonWorkarounds : public FunctionPass {
+public:
+    static char ID;
+
+    HexagonWorkarounds() : FunctionPass(ID) {}
+
+    StringRef getPassName() const override {
+        return "Avoid bugs for hexagon";
+    }
+
+    void getAnalysisUsage(AnalysisUsage &AU) const override {
+        AU.setPreservesCFG();
+    }
+
+    bool runOnFunction(Function &F) override {
+        using namespace PatternMatch;
+
+        bool Changed = false;
+        for (Instruction &I : make_early_inc_range(instructions(F))) {
+            IRBuilder<> B(&I);
+            Instruction *Shift;
+            if (match(&I, m_FShl(m_Value(), m_Value(), m_Value())) || match(&I, m_FShr(m_Value(), m_Value(), m_Value()))) {
+                Changed |= maskAmount(I, 2);
+            } else if (match(&I, m_c_Or(m_TruncOrSelf(m_CombineAnd(m_Shl(m_Value(), m_Value()), m_Instruction(Shift))),
+                                        m_TruncOrSelf(m_LShr(m_Value(), m_Value())))))
+            {
+                Changed |= maskAmount(*Shift, 1);
+            } else if (auto *Select = dyn_cast<SelectInst>(&I)) {
+                auto *VectorTy = dyn_cast<FixedVectorType>(I.getType());
+                Value *Condition = Select->getCondition();
+                if (!VectorTy || !VectorTy->getElementType()->isIntegerTy(1) || Condition->getType()->isVectorTy()) continue;
+                Select->setCondition(B.CreateVectorSplat(VectorTy->getNumElements(), Condition));
+                Changed = true;
+            } else if (I.getType() == FixedVectorType::get(B.getInt16Ty(), 2)) {
+                auto Eight = m_ZExtOrSelf(m_SpecificInt(8));
+                Value *V;
+                Value *Low;
+                if (match(&I, m_AShr(m_Shl(m_Value(V), Eight), Eight))) {
+                    Low = B.CreateAnd(V, 0xff);
+                } else if (match(&I, m_SExt(m_CombineAnd(m_Trunc(m_Value()), m_Value(V)))) &&
+                           V->getType()->getScalarSizeInBits() == 8)
+                {
+                    Low = B.CreateZExt(V, I.getType());
+                } else {
+                    continue;
+                }
+                Constant *SignBit = ConstantInt::get(I.getType(), 0x80);
+                I.replaceAllUsesWith(B.CreateSub(B.CreateXor(Low, SignBit), SignBit));
+                I.eraseFromParent();
+                Changed = true;
+            }
+        }
+        return Changed;
+    }
+
+private:
+    static bool maskAmount(Instruction &I, unsigned Operand) {
+        Value *Amount = I.getOperand(Operand);
+        if (!Amount->getType()->isIntOrIntVectorTy(32) || isa<Constant>(Amount)) return false;
+        IRBuilder<> B(&I);
+        auto Mask = [&](Value *V) { return B.CreateIntrinsic(Intrinsic::hexagon_A2_andir, {V, B.getInt32(31)}); };
+        // LLVM can do the operation for each element.
+        if (auto *VectorTy = dyn_cast<FixedVectorType>(Amount->getType())) {
+            const unsigned Len = VectorTy->getNumElements();
+            if (Value *Splat = getSplatValue(Amount)) {
+                Amount = B.CreateVectorSplat(Len, Mask(Splat));
+            } else {
+                for (unsigned Index = 0; Index != Len; Index += 1)
+                    Amount = B.CreateInsertElement(Amount, Mask(B.CreateExtractElement(Amount, Index)), Index);
+            }
+        } else {
+            Amount = Mask(Amount);
+        }
+        I.setOperand(Operand, Amount);
+        return true;
+    }
+};
+
+char HexagonWorkarounds::ID = 0;
+
+// Avoids bugs of LLVM 22 with vectors of `half` for s390x with vector registers:
+//
+// * LLVM splits a load if the length is not a power of two, and crashes for some of the parts. So we load each
+//   element on its own.
+//
+// * LLVM crashes if a vector of 5 to 7 elements is used in another block than the one where it is made. So we
+//   use a vector of 8 elements between blocks.
+class SystemZHalfVectorWorkarounds : public FunctionPass {
+public:
+    static char ID;
+
+    SystemZHalfVectorWorkarounds(TargetMachine &TM) : FunctionPass(ID), TM(TM) {}
+
+    StringRef getPassName() const override {
+        return "Avoid bugs with vectors of half for SystemZ";
+    }
+
+    void getAnalysisUsage(AnalysisUsage &AU) const override {
+        AU.setPreservesCFG();
+    }
+
+    bool doInitialization(Module &M) override {
+        for (Function &F : M) {
+            for (Argument &Arg : F.args()) {
+                if (!isAffected(Arg.getType())) continue;
+                // Without optimization, LLVM treats all parameters as used in another block, because of `FastISel`.
+                // But it has no `FastISel` for this CPU.
+                TM.setO0WantsFastISel(false);
+                TM.setFastISel(false);
+                return false;
+            }
+        }
+        return false;
+    }
+
+    bool runOnFunction(Function &F) override {
+        if (!TM.getSubtargetImpl(F)->checkFeatures("+vector")) return false;
+
+        bool Changed = false;
+        for (Instruction &I : make_early_inc_range(instructions(F))) {
+            if (auto *Load = dyn_cast<LoadInst>(&I)) Changed |= splitLoad(*Load);
+        }
+        for (Instruction &I : make_early_inc_range(instructions(F))) {
+            if (auto *Phi = dyn_cast<PHINode>(&I); Phi && isAffected(Phi->getType())) Changed |= widenPhi(*Phi);
+        }
+        for (Argument &Arg : F.args()) {
+            if (isAffected(Arg.getType()))
+                Changed |= widenUses(Arg, F.getEntryBlock(), F.getEntryBlock().getFirstInsertionPt());
+        }
+        for (Instruction &I : make_early_inc_range(instructions(F))) {
+            // The result of an `invoke` is always used in another block, so this does not help there.
+            if (isAffected(I.getType()) && !isa<PHINode>(I) && !I.isTerminator())
+                Changed |= widenUses(I, *I.getParent(), std::next(I.getIterator()));
+        }
+        return Changed;
+    }
+
+private:
+    TargetMachine &TM;
+
+    static bool splitLoad(LoadInst &Load) {
+        auto *VectorTy = dyn_cast<FixedVectorType>(Load.getType());
+        if (!VectorTy || !VectorTy->getElementType()->isHalfTy() || Load.isAtomic()) return false;
+        const unsigned Len = VectorTy->getNumElements();
+        if (isPowerOf2_32(Len)) return false;
+        IRBuilder<> B(&Load);
+        Type *ElementTy = VectorTy->getElementType();
+        Value *Result = PoisonValue::get(VectorTy);
+        for (unsigned Index = 0; Index != Len; Index += 1) {
+            Value *Ptr = B.CreateConstInBoundsGEP1_64(ElementTy, Load.getPointerOperand(), Index);
+            const Align Alignment = commonAlignment(Load.getAlign(), Index * 2);
+            Result = B.CreateInsertElement(Result, B.CreateAlignedLoad(ElementTy, Ptr, Alignment, Load.isVolatile()), Index);
+        }
+        Load.replaceAllUsesWith(Result);
+        Load.eraseFromParent();
+        return true;
+    }
+
+    static bool isAffected(Type *T) {
+        auto *VectorTy = dyn_cast<FixedVectorType>(T);
+        if (!VectorTy || !VectorTy->getElementType()->isHalfTy()) return false;
+        return VectorTy->getNumElements() >= 5 && VectorTy->getNumElements() <= 7;
+    }
+
+    static Value *widen(Value *V, IRBuilder<> &B) {
+        const unsigned Len = cast<FixedVectorType>(V->getType())->getNumElements();
+        return B.CreateShuffleVector(V, createSequentialMask(0, Len, 8 - Len));
+    }
+
+    static Value *narrow(Value *V, Type *T, IRBuilder<> &B) {
+        return B.CreateShuffleVector(V, createSequentialMask(0, cast<FixedVectorType>(T)->getNumElements(), 0));
+    }
+
+    static bool widenPhi(PHINode &Phi) {
+        for (Value *V : Phi.incoming_values()) {
+            if (auto *I = dyn_cast<Instruction>(V); I && I->isTerminator()) return false;
+        }
+        IRBuilder<> B(&Phi);
+        PHINode *Wide = B.CreatePHI(FixedVectorType::get(B.getHalfTy(), 8), Phi.getNumIncomingValues());
+        for (unsigned Index = 0; Index != Phi.getNumIncomingValues(); Index += 1) {
+            BasicBlock *Block = Phi.getIncomingBlock(Index);
+            // A block can be there more than once, but only with the same value.
+            const int Same = Wide->getBasicBlockIndex(Block);
+            if (Same != -1) {
+                Wide->addIncoming(Wide->getIncomingValue(Same), Block);
+                continue;
+            }
+            B.SetInsertPoint(Block->getTerminator());
+            Wide->addIncoming(widen(Phi.getIncomingValue(Index), B), Block);
+        }
+        B.SetInsertPoint(&*Phi.getParent()->getFirstInsertionPt());
+        Phi.replaceAllUsesWith(narrow(Wide, Phi.getType(), B));
+        Phi.eraseFromParent();
+        return true;
+    }
+
+    static bool widenUses(Value &V, BasicBlock &Block, BasicBlock::iterator AfterV) {
+        Value *Wide = nullptr;
+        for (Use &U : make_early_inc_range(V.uses())) {
+            auto *User = cast<Instruction>(U.getUser());
+            // `widenPhi` leaves a `phi` with the result of an `invoke` as it is.
+            if (User->getParent() == &Block || isa<PHINode>(User)) continue;
+            if (!Wide) {
+                IRBuilder<> B(&Block, AfterV);
+                Wide = widen(&V, B);
+            }
+            IRBuilder<> B(User);
+            U.set(narrow(Wide, V.getType(), B));
+        }
+        return Wide != nullptr;
+    }
+};
+
+char SystemZHalfVectorWorkarounds::ID = 0;
+} // end anonymous namespace
+
 void ZigLLVMRegisterWorkarounds() {
     // This can't be a global object, because LLVM's list of callbacks is one too.
     static RegisterTargetPassConfigCallback Callback([](TargetMachine &TM, PassManagerBase &, TargetPassConfig *PassConfig) {
-        if (!TM.getTargetTriple().isWasm()) return;
-        // This pass creates bitcasts of vectors of `i1`.
-        std::unique_ptr<Pass> ExpandReductions(createExpandReductionsPass());
-        PassConfig->insertPass(ExpandReductions->getPassID(), new WasmVectorWorkarounds());
+        const Triple &T = TM.getTargetTriple();
+        if (T.isWasm()) {
+            // This pass creates bitcasts of vectors of `i1`.
+            std::unique_ptr<Pass> ExpandReductions(createExpandReductionsPass());
+            PassConfig->insertPass(ExpandReductions->getPassID(), new WasmVectorWorkarounds());
+            return;
+        }
+        // After this one, no pass before instruction selection makes such code again.
+        std::unique_ptr<Pass> Last(createCallBrPass());
+        if (T.getArch() == Triple::hexagon) {
+            PassConfig->insertPass(Last->getPassID(), new HexagonWorkarounds());
+        } else if (T.isSystemZ()) {
+            PassConfig->insertPass(Last->getPassID(), new SystemZHalfVectorWorkarounds(TM));
+        }
     });
 }
 
@@ -1102,6 +1341,7 @@ bool ZigLLDLinkCOFF(int argc, const char **argv, bool can_exit_early, bool disab
 }
 
 bool ZigLLDLinkELF(int argc, const char **argv, bool can_exit_early, bool disable_output) {
+    ZigLLVMRegisterWorkarounds();
     std::vector<const char *> args(argv, argv + argc);
     return lld::elf::link(args, llvm::outs(), llvm::errs(), can_exit_early, disable_output);
 }
