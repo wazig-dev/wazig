@@ -5,11 +5,19 @@
 
 hidden long __cancel(), __syscall_cp_asm(), __syscall_cp_c();
 
+/* Most programs never cancel a thread, but each cancellation point refers to
+ * __cancel. So that the linker can drop pthread_exit from these programs,
+ * only pthread_cancel refers to it, and sets this before it sets cancel.
+ * Without volatile, the compiler could make the call direct again. */
+static void (*volatile exit_thread)(void *);
+
 long __cancel()
 {
 	pthread_t self = __pthread_self();
-	if (self->canceldisable == PTHREAD_CANCEL_ENABLE || self->cancelasync)
-		pthread_exit(PTHREAD_CANCELED);
+	if (self->canceldisable == PTHREAD_CANCEL_ENABLE || self->cancelasync) {
+		a_barrier();
+		exit_thread(PTHREAD_CANCELED);
+	}
 	self->canceldisable = PTHREAD_CANCEL_DISABLE;
 	return -ECANCELED;
 }
@@ -96,6 +104,7 @@ int pthread_cancel(pthread_t t)
 		init_cancellation();
 		init = 1;
 	}
+	exit_thread = pthread_exit;
 	a_store(&t->cancel, 1);
 	if (t == pthread_self()) {
 		if (t->canceldisable == PTHREAD_CANCEL_ENABLE && t->cancelasync)

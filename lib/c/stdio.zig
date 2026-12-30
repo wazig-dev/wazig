@@ -1,6 +1,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const symbol = @import("../c.zig").symbol;
+const Hook = @import("../c.zig").Hook;
 
 /// Musl internal FILE struct layout (struct _IO_FILE from stdio_impl.h).
 /// Field order MUST match musl's struct _IO_FILE exactly.
@@ -232,7 +233,10 @@ const memchr_fn = @extern(*const fn (?[*]const u8, c_int, usize) callconv(.c) ?[
 const lseek_fn = @extern(*const fn (c_int, i64, c_int) callconv(.c) i64, .{ .name = "__lseek" });
 const malloc_fn = @extern(*const fn (usize) callconv(.c) ?*anyopaque, .{ .name = "malloc" });
 const realloc_fn = @extern(*const fn (?*anyopaque, usize) callconv(.c) ?*anyopaque, .{ .name = "realloc" });
-const aio_close_fn = @extern(*const fn (c_int) callconv(.c) c_int, .{ .name = "__aio_close" });
+const aio_close = &@import("aio.zig").close_hook;
+const stdio_exit_fn = @extern(*const fn () callconv(.c) void, .{ .name = "__stdio_exit" });
+/// For `__stdio_exit`. Before a stream has something in its buffer, it needs `__toread` or `__towrite`.
+pub var exit_hook: Hook(fn () callconv(.c) void) = .{};
 const mbtowc_fn = @extern(*const fn (?*wchar_t, ?[*]const u8, usize) callconv(.c) c_int, .{ .name = "mbtowc" });
 const wcsrtombs_fn = @extern(*const fn (?[*]u8, *?[*:0]const wchar_t, usize, ?*anyopaque) callconv(.c) usize, .{ .name = "wcsrtombs" });
 const shlim_fn = @extern(*const fn (*FILE, i64) callconv(.c) void, .{ .name = "__shlim" });
@@ -1061,6 +1065,7 @@ fn fputc_impl(c: c_int, f: *FILE) callconv(.c) c_int {
 /// __toread.c: int __toread(FILE *f)
 /// Transition FILE from write mode to read mode.
 fn toread_impl(f: *FILE) callconv(.c) c_int {
+    exit_hook.set(stdio_exit_fn);
     f.mode |= @bitCast(@as(c_uint, @bitCast(f.mode)) -% 1);
     if (f.wpos != f.wbase) {
         _ = f.write_fn.?(f, @ptrCast(&[0]u8{}), 0);
@@ -1081,6 +1086,7 @@ fn toread_impl(f: *FILE) callconv(.c) c_int {
 /// __towrite.c: int __towrite(FILE *f)
 /// Transition FILE from read mode to write mode.
 fn towrite_impl(f: *FILE) callconv(.c) c_int {
+    exit_hook.set(stdio_exit_fn);
     f.mode |= @bitCast(@as(c_uint, @bitCast(f.mode)) -% 1);
     if (f.flags & F_NOWR != 0) {
         f.flags |= F_ERR;
@@ -1278,7 +1284,7 @@ fn stdio_close_impl(f: *FILE) callconv(.c) c_int {
     if (builtin.target.isWasiLibC()) {
         return posix_close_fn(f.fd);
     }
-    const fd = aio_close_fn(f.fd);
+    const fd = if (aio_close.get()) |cancel| cancel(f.fd) else f.fd;
     return c_errno(linux.close(@bitCast(fd)));
 }
 

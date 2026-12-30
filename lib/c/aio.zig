@@ -186,6 +186,9 @@ var aio_fut: c_int = 0;
 
 var io_thread_stack_size: usize = 0;
 
+/// For `__aio_close`.
+pub var close_hook: c_lib.Hook(fn (fd: c_int) callconv(.c) c_int) = .{};
+
 // ─── Atomic helpers ─────────────────────────────────────────────────
 
 inline fn atomicLoad(ptr: *c_int) c_int {
@@ -521,6 +524,7 @@ fn submit(cb: *aiocb, op: c_int) c_int {
     var a: pthread_attr_t = undefined;
     var origmask: std.c.sigset_t = undefined;
     var td: pthread_t = undefined;
+    close_hook.set(aio_close_impl);
     const q = getQueue(cb.aio_fildes, 1) orelse {
         if (std.c._errno().* != @backingInt(linux.E.BADF))
             std.c._errno().* = @backingInt(linux.E.AGAIN);

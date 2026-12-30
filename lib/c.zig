@@ -42,6 +42,30 @@ pub inline fn symbol(comptime func: *const anyopaque, comptime name: []const u8)
     });
 }
 
+/// A function that another one only has to call if the program uses some part of the libc. For example,
+/// `exit` calls `__stdio_exit` only if there can be a stream to flush. In musl, that is a weak reference.
+/// Here, almost the whole libc is one object file, in which such a reference always finds its function.
+/// Then the linker would keep that function in each program, and everything that it needs. So a function
+/// that belongs to such a part, and that the program calls before the other one, sets the hook.
+pub fn Hook(comptime Function: type) type {
+    return struct {
+        function: ?*const Function = null,
+
+        const Self = @This();
+
+        // Another thread can call the other function at the same time.
+        // Without `volatile`, LLVM would see that there is only one function, and refer to it directly.
+
+        pub inline fn set(hook: *Self, function: *const Function) void {
+            @atomicStore(?*const Function, @as(*volatile ?*const Function, &hook.function), function, .release);
+        }
+
+        pub inline fn get(hook: *const Self) ?*const Function {
+            return @atomicLoad(?*const Function, @as(*const volatile ?*const Function, &hook.function), .acquire);
+        }
+    };
+}
+
 /// With a shorter `long`, some functions with 64-bit times or offsets need other structs and syscalls.
 /// Then `long32_files` in `src/libs/musl.zig` has musl's C files for them.
 pub const has_64_bit_long = @sizeOf(c_long) == 8;

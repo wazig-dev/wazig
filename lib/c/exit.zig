@@ -2,10 +2,11 @@ const builtin = @import("builtin");
 const std = @import("std");
 const linux = std.os.linux;
 const symbol = @import("../c.zig").symbol;
+const Hook = @import("../c.zig").Hook;
+const stdio_exit = &@import("stdio.zig").exit_hook;
 fn _ExitImpl(code: c_int) callconv(.c) noreturn {
     std.os.linux.exit_group(@intCast(code));
 }
-extern "c" fn __stdio_exit() void;
 extern "c" fn abort() noreturn;
 extern "c" fn _Exit(code: c_int) noreturn;
 fn _finiStub() callconv(.c) void {}
@@ -37,6 +38,8 @@ var ae_builtin: FuncList = std.mem.zeroes(FuncList);
 var ae_head: ?*FuncList = null;
 var ae_slot: c_int = 0;
 var ae_lock: c_int = 0;
+/// For `__funcs_on_exit`.
+var ae_hook: Hook(fn () callconv(.c) void) = .{};
 const ae_lockptr: *c_int = &ae_lock;
 extern "c" fn raise(sig: c_int) c_int;
 extern "c" fn __block_all_sigs(set: ?*anyopaque) void;
@@ -76,8 +79,8 @@ comptime {
 }
 
 fn __wasm_call_dtors() callconv(.c) void {
-    __funcs_on_exit();
-    __stdio_exit();
+    if (ae_hook.get()) |call_functions| call_functions();
+    if (stdio_exit.get()) |flush| flush();
 }
 
 fn _ExitLinux(exit_code: c_int) callconv(.c) noreturn {
@@ -162,7 +165,10 @@ fn __cxa_atexit(
     defer unlock(&ae_lock);
 
     // Defer initialization of head so it can be in BSS.
-    if (ae_head == null) ae_head = &ae_builtin;
+    if (ae_head == null) {
+        ae_head = &ae_builtin;
+        ae_hook.set(__funcs_on_exit);
+    }
 
     // If the current function list is full, add a new one.
     if (ae_slot == COUNT) {
@@ -254,9 +260,9 @@ fn exitImpl(code: c_int) callconv(.c) noreturn {
         __wasm_call_dtors();
         _Exit(code);
     } else {
-        __funcs_on_exit();
+        if (ae_hook.get()) |call_functions| call_functions();
         libc_exit_fini();
-        __stdio_exit();
+        if (stdio_exit.get()) |flush| flush();
         _ExitImpl(code);
     }
 }

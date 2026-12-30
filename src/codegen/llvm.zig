@@ -678,6 +678,11 @@ pub const Object = struct {
         else
             .Soft;
 
+        // This compilation unit can have the whole libc. The linker removes what the program doesn't need,
+        // but only whole sections, and by default not in Debug.
+        const need_sections = comp.zigc_strat == .zcu and optimize_mode != .debug and
+            comp.root_mod.resolved_target.result.isMuslLibC();
+
         var target_machine = bindings.TargetMachine.create(
             target,
             target_triple_sentinel,
@@ -686,8 +691,8 @@ pub const Object = struct {
             opt_level,
             reloc_mode,
             code_model,
-            comp.function_sections,
-            comp.data_sections,
+            comp.function_sections or need_sections,
+            comp.data_sections or need_sections,
             float_abi,
             if (target_util.llvmMachineAbi(&comp.root_mod.resolved_target.result)) |s| s.ptr else null,
             target_util.useEmulatedTls(&comp.root_mod.resolved_target.result),
