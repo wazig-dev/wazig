@@ -2469,7 +2469,19 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index, block_pred: ?Air.In
             }
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
-        .cmp_lt, .cmp_lte, .cmp_eq, .cmp_gte, .cmp_gt, .cmp_neq => |air_tag| {
+        .cmp_lt,
+        .cmp_lt_optimized,
+        .cmp_lte,
+        .cmp_lte_optimized,
+        .cmp_eq,
+        .cmp_eq_optimized,
+        .cmp_gte,
+        .cmp_gte_optimized,
+        .cmp_gt,
+        .cmp_gt_optimized,
+        .cmp_neq,
+        .cmp_neq_optimized,
+        => |air_tag| {
             if (isel.live_values.fetchRemove(air.inst_index)) |res_vi| unused: {
                 defer res_vi.value.deref(isel);
 
@@ -2479,7 +2491,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index, block_pred: ?Air.In
                     else => {},
                     .opt_type => |payload_ty| switch (air_tag) {
                         else => unreachable,
-                        .cmp_eq, .cmp_neq => if (!ty.optionalReprIsPayload(zcu)) {
+                        .cmp_eq, .cmp_eq_optimized, .cmp_neq, .cmp_neq_optimized => if (!ty.optionalReprIsPayload(zcu)) {
                             const lhs_vi = try isel.use(bin_op.lhs);
                             const rhs_vi = try isel.use(bin_op.rhs);
                             const payload_size = ZigType.abiSize(.fromInterned(payload_ty), zcu);
@@ -6710,198 +6722,14 @@ fn selectRemMod(isel: *Select, inst: Air.Inst.Index, air_tag: Air.Inst.Tag) !voi
             try rhs_mat.finish(isel);
             try lhs_mat.finish(isel);
         } else {
-            const bits = ty.floatBits(isel.target);
             switch (air_tag) {
                 else => unreachable,
-                .rem, .rem_optimized => {
-                    if (!res_vi.value.isUsed(isel)) break :unused;
-                    try call.compilerRtReturn(isel, res_vi.value, ty);
-                },
-                .mod, .mod_optimized => switch (bits) {
-                    else => unreachable,
-                    16, 32, 64 => {
-                        const res_ra = try res_vi.value.defReg(isel) orelse break :unused;
-                        try call.prepareReturn(isel);
-                        const result_lock = isel.tryLockReg(res_ra);
-                        defer result_lock.unlock(isel);
-                        const rem_ra: Register.Alias = .v0;
-                        const temp1_ra: Register.Alias = .v1;
-                        const temp2_ra: Register.Alias = switch (res_ra) {
-                            rem_ra, temp1_ra => .v2,
-                            else => res_ra,
-                        };
-                        // These fixed scratch registers can hold live
-                        // continuation values. Restore them after the
-                        // correction has finished using the registers.
-                        try call.returnFill(isel, rem_ra);
-                        try call.returnFill(isel, temp1_ra);
-                        if (temp2_ra != res_ra) try call.returnFill(isel, temp2_ra);
-                        const need_fcvt = switch (bits) {
-                            else => unreachable,
-                            16 => !isel.target.cpu.has(.aarch64, .fullfp16),
-                            32, 64 => false,
-                        };
-                        const rhs_vi = try isel.use(bin_op.rhs);
-                        const rhs_mat = try rhs_vi.matReg(isel);
-                        const rhs_work_ra = if (need_fcvt) try isel.allocVecReg() else rhs_mat.ra;
-                        defer if (rhs_work_ra != rhs_mat.ra) isel.freeReg(rhs_work_ra);
-                        if (need_fcvt) try isel.emit(.fcvt(res_ra.h(), res_ra.s()));
-                        try isel.emit(switch (res_ra) {
-                            rem_ra => .bif(res_ra.@"8b"(), temp2_ra.@"8b"(), temp1_ra.@"8b"()),
-                            temp1_ra => .bsl(res_ra.@"8b"(), rem_ra.@"8b"(), temp2_ra.@"8b"()),
-                            else => .bit(res_ra.@"8b"(), rem_ra.@"8b"(), temp1_ra.@"8b"()),
-                        });
-                        try isel.emit(bits: switch (bits) {
-                            else => unreachable,
-                            16 => if (need_fcvt)
-                                continue :bits 32
-                            else
-                                .fadd(temp2_ra.h(), rem_ra.h(), rhs_work_ra.h()),
-                            32 => .fadd(temp2_ra.s(), rem_ra.s(), rhs_work_ra.s()),
-                            64 => .fadd(temp2_ra.d(), rem_ra.d(), rhs_work_ra.d()),
-                        });
-                        try isel.emit(.orr(temp1_ra.@"8b"(), temp1_ra.@"8b"(), .{
-                            .register = temp2_ra.@"8b"(),
-                        }));
-                        try isel.emit(switch (bits) {
-                            else => unreachable,
-                            16 => if (need_fcvt)
-                                .cmge(temp1_ra.@"2s"(), temp1_ra.@"2s"(), .zero)
-                            else
-                                .cmge(temp1_ra.@"4h"(), temp1_ra.@"4h"(), .zero),
-                            32 => .cmge(temp1_ra.@"2s"(), temp1_ra.@"2s"(), .zero),
-                            64 => .cmge(temp1_ra.d(), temp1_ra.d(), .zero),
-                        });
-                        try isel.emit(switch (bits) {
-                            else => unreachable,
-                            16 => if (need_fcvt)
-                                .fcmeq(temp2_ra.s(), rem_ra.s(), .zero)
-                            else
-                                .fcmeq(temp2_ra.h(), rem_ra.h(), .zero),
-                            32 => .fcmeq(temp2_ra.s(), rem_ra.s(), .zero),
-                            64 => .fcmeq(temp2_ra.d(), rem_ra.d(), .zero),
-                        });
-                        try isel.emit(.eor(temp1_ra.@"8b"(), rem_ra.@"8b"(), .{
-                            .register = rhs_work_ra.@"8b"(),
-                        }));
-                        if (need_fcvt) {
-                            try isel.emit(.fcvt(rhs_work_ra.s(), rhs_mat.ra.h()));
-                            try isel.emit(.fcvt(rem_ra.s(), rem_ra.h()));
-                        }
-                        try rhs_mat.finish(isel);
-                        try call.finishReturn(isel);
-                    },
-                    80, 128 => {
-                        if (!res_vi.value.isUsed(isel)) break :unused;
-                        // The optional add clobbers all caller registers.
-                        // Both paths must reach its continuation restores.
-                        try call.compilerRtReturn(isel, res_vi.value, ty);
-                        const skip_label = isel.instructions.items.len;
-                        try call.global(isel, switch (bits) {
-                            else => unreachable,
-                            16 => "__addhf3",
-                            32 => "__addsf3",
-                            64 => "__adddf3",
-                            80 => "__addxf3",
-                            128 => "__addtf3",
-                        });
-                        const rhs_vi = try isel.use(bin_op.rhs);
-                        switch (bits) {
-                            else => unreachable,
-                            80 => {
-                                const lhs_lo64_ra: Register.Alias = .r0;
-                                const lhs_hi16_ra: Register.Alias = .r1;
-                                const rhs_lo64_ra: Register.Alias = .r2;
-                                const rhs_hi16_ra: Register.Alias = .r3;
-                                const temp_ra: Register.Alias = .r4;
-                                var rhs_hi16_it = rhs_vi.field(ty, 8, 8);
-                                const rhs_hi16_vi = try rhs_hi16_it.only(isel);
-                                var rhs_lo64_it = rhs_vi.field(ty, 0, 8);
-                                const rhs_lo64_vi = try rhs_lo64_it.only(isel);
-                                try isel.emit(.cbz(
-                                    temp_ra.x(),
-                                    @intCast((isel.instructions.items.len + 1 - skip_label) << 2),
-                                ));
-                                try isel.emit(.orr(temp_ra.x(), lhs_lo64_ra.x(), .{ .shifted_register = .{
-                                    .register = lhs_hi16_ra.x(),
-                                    .shift = .{ .lsl = 64 - 15 },
-                                } }));
-                                try isel.emit(.tbz(
-                                    temp_ra.w(),
-                                    15,
-                                    @intCast((isel.instructions.items.len + 1 - skip_label) << 2),
-                                ));
-                                try isel.emit(.eor(temp_ra.w(), lhs_hi16_ra.w(), .{
-                                    .register = rhs_hi16_ra.w(),
-                                }));
-                                try call.paramLiveOut(isel, rhs_hi16_vi.?, rhs_hi16_ra);
-                                try call.paramLiveOut(isel, rhs_lo64_vi.?, rhs_lo64_ra);
-                            },
-                            128 => if (call.softF128(isel, bits)) {
-                                // fmodf128 returned the remainder in x0/x1 and
-                                // __addtf3 takes the divisor in x2/x3.
-                                const lhs_lo64_ra: Register.Alias = .r0;
-                                const lhs_hi64_ra: Register.Alias = .r1;
-                                const rhs_ra: Register.Alias = .v1;
-                                const rhs_lo64_ra: Register.Alias = .r2;
-                                const rhs_hi64_ra: Register.Alias = .r3;
-                                const temp_ra: Register.Alias = .r4;
-                                try isel.emit(.tbz(
-                                    temp_ra.x(),
-                                    63,
-                                    @intCast((isel.instructions.items.len + 1 - skip_label) << 2),
-                                ));
-                                try isel.emit(.eor(temp_ra.x(), lhs_hi64_ra.x(), .{
-                                    .register = rhs_hi64_ra.x(),
-                                }));
-                                try isel.emit(.cbz(
-                                    temp_ra.x(),
-                                    @intCast((isel.instructions.items.len + 1 - skip_label) << 2),
-                                ));
-                                try isel.emit(.orr(temp_ra.x(), lhs_lo64_ra.x(), .{ .shifted_register = .{
-                                    .register = lhs_hi64_ra.x(),
-                                    .shift = .{ .lsl = 1 },
-                                } }));
-                                try call.paramSoftF128(isel, rhs_ra, rhs_lo64_ra);
-                                try call.paramLiveOut(isel, rhs_vi, rhs_ra);
-                            } else {
-                                const lhs_ra: Register.Alias = .v0;
-                                const rhs_ra: Register.Alias = .v1;
-                                const temp1_ra: Register.Alias = .r0;
-                                const temp2_ra: Register.Alias = .r1;
-                                try isel.emit(.tbz(
-                                    temp1_ra.x(),
-                                    63,
-                                    @intCast((isel.instructions.items.len + 1 - skip_label) << 2),
-                                ));
-                                try isel.emit(.eor(temp1_ra.x(), temp1_ra.x(), .{
-                                    .register = temp2_ra.x(),
-                                }));
-                                try isel.emit(.fmov(temp1_ra.x(), .{
-                                    .register = rhs_ra.@"d[]"(1),
-                                }));
-                                try isel.emit(.cbz(
-                                    temp1_ra.x(),
-                                    @intCast((isel.instructions.items.len + 1 - skip_label) << 2),
-                                ));
-                                try isel.emit(.orr(temp1_ra.x(), temp1_ra.x(), .{ .shifted_register = .{
-                                    .register = temp2_ra.x(),
-                                    .shift = .{ .lsl = 1 },
-                                } }));
-                                try isel.emit(.fmov(temp2_ra.x(), .{
-                                    .register = lhs_ra.@"d[]"(1),
-                                }));
-                                try isel.emit(.fmov(temp1_ra.x(), .{
-                                    .register = lhs_ra.d(),
-                                }));
-                                try call.paramLiveOut(isel, rhs_vi, rhs_ra);
-                            },
-                        }
-                        try call.finishReturn(isel);
-                    },
-                },
+                .rem, .rem_optimized => {},
+                .mod, .mod_optimized => unreachable, // legalize .expand_float_mod
             }
-
+            if (!res_vi.value.isUsed(isel)) break :unused;
+            const bits = ty.floatBits(isel.target);
+            try call.compilerRtReturn(isel, res_vi.value, ty);
             try call.prepareCallee(isel);
             try call.global(isel, switch (bits) {
                 else => unreachable,
@@ -9127,7 +8955,19 @@ fn canFuseCondition(
     const tags = isel.air.instructions.items(.tag);
     switch (tags[@backingInt(cond_inst)]) {
         else => return false,
-        .cmp_lt, .cmp_lte, .cmp_eq, .cmp_gte, .cmp_gt, .cmp_neq => {
+        .cmp_lt,
+        .cmp_lt_optimized,
+        .cmp_lte,
+        .cmp_lte_optimized,
+        .cmp_eq,
+        .cmp_eq_optimized,
+        .cmp_gte,
+        .cmp_gte_optimized,
+        .cmp_gt,
+        .cmp_gt_optimized,
+        .cmp_neq,
+        .cmp_neq_optimized,
+        => {
             const cmp_ty = isel.air.typeOf(isel.air.instructions.items(.data)[@backingInt(cond_inst)].bin_op.lhs, ip);
             if (!isel.cmpCanBranch(cmp_ty)) return false;
             if (ip.indexToKey(cmp_ty.toIntern()) == .opt_type and !cmp_ty.optionalReprIsPayload(zcu)) return false;
@@ -9176,7 +9016,19 @@ fn condBrFused(isel: *Select, cond_inst: Air.Inst.Index, else_body: []const Air.
     try isel.merge(&else_live_registers, .{});
     switch (cond_tag) {
         else => unreachable,
-        .cmp_lt, .cmp_lte, .cmp_eq, .cmp_gte, .cmp_gt, .cmp_neq => try isel.cmpUse(
+        .cmp_lt,
+        .cmp_lt_optimized,
+        .cmp_lte,
+        .cmp_lte_optimized,
+        .cmp_eq,
+        .cmp_eq_optimized,
+        .cmp_gte,
+        .cmp_gte_optimized,
+        .cmp_gt,
+        .cmp_gt_optimized,
+        .cmp_neq,
+        .cmp_neq_optimized,
+        => try isel.cmpUse(
             .{ .branch = then_label },
             isel.air.typeOf(cond_data.bin_op.lhs, ip),
             try isel.use(cond_data.bin_op.lhs),
@@ -9669,6 +9521,8 @@ fn atomicRmw128(isel: *Select, ptr_ref: Air.Inst.Ref, extra: Air.AtomicRmw, dst:
     const old_hi = old.hi.x();
     const segment: ForwardSegment = .begin(isel);
     try isel.emit(.ldxp(old_lo, old_hi, ptr_mat.ra.x(), acquire));
+    // The bits above the integer can be undefined in memory.
+    if (info.bits < 128) try isel.normalizeIntReg(old.hi, old.hi, .{ .signedness = info.signedness, .bits = info.bits - 64 });
     switch (extra.op()) {
         .Xchg => {
             try isel.emit(.orr(new_lo, .xzr, .{ .register = op_lo }));
@@ -13109,7 +12963,7 @@ fn zeroTestOperand(isel: *Select, cond_inst: Air.Inst.Index) !?struct { Value.In
     const air_data = isel.air.instructions.items(.data)[@backingInt(cond_inst)];
     switch (air_tag) {
         else => return null,
-        .cmp_eq, .cmp_neq => {
+        .cmp_eq, .cmp_eq_optimized, .cmp_neq, .cmp_neq_optimized => {
             const bin_op = air_data.bin_op;
             const ty = isel.air.typeOf(bin_op.lhs, ip);
             if (ty.isRuntimeFloat()) return null;
@@ -13128,7 +12982,7 @@ fn zeroTestOperand(isel: *Select, cond_inst: Air.Inst.Index) !?struct { Value.In
             const constant_val: Constant = .fromInterned(constant);
             if (constant_val.isUndef(zcu)) return null;
             if ((constant_val.getUnsignedInt(zcu) orelse return null) != 0) return null;
-            return .{ try isel.use(operand), ty, 0, size, air_tag == .cmp_eq };
+            return .{ try isel.use(operand), ty, 0, size, air_tag.toCmpOp().? == .eq };
         },
         .is_null, .is_non_null => {
             const opt_ty = isel.air.typeOf(air_data.un_op, ip);

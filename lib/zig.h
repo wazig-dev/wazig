@@ -6281,9 +6281,10 @@ zig_float_negate_builtin(128, UINT64_C(1) << 63)
     static inline zig_f##w zig_mod_f##w(zig_f##w lhs, zig_f##w rhs) { \
         zig_f##w rem = zig_fmod_f##w(lhs, rhs); \
         zig_f##w zero = zig_sub_f##w(rem, rem); \
-        if (zig_eq_f##w(rem, zero) == 0) return zig_eq_f##w(lhs, zero) == 0 ? lhs : zero; \
-        if ((zig_lt_f##w(rem, zero) < 0) == (zig_lt_f##w(rhs, zero) < 0)) return rem; \
-        return zig_fmod_f##w(zig_add_f##w(rem, rhs), rhs); \
+        zig_f##w sum; \
+        if ((zig_lt_f##w(lhs, zero) < 0) == (zig_lt_f##w(rhs, zero) < 0) || zig_eq_f##w(lhs, zero) == 0) return rem; \
+        sum = zig_add_f##w(rem, rhs); \
+        return zig_eq_f##w(sum, rhs) == 0 ? zig_sub_f##w(sum, rhs) : sum; \
     }
 zig_float_builtins(16)
 zig_float_builtins(32)

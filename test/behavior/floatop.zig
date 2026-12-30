@@ -197,19 +197,72 @@ test "f128 operands and results of compiler-rt helpers" {
     try expect(@as(f128, @floatFromInt(i)) == -42.0);
 }
 
-test "@mod keeps the sign of zero" {
-    if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest; // https://github.com/wazig-dev/wazig/issues/293
+test "@mod of floats" {
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
 
-    inline for (.{ f16, f32, f64, f80, f128 }) |T| {
-        var a: T = -0.0;
-        var b: T = 1.5;
-        _ = .{ &a, &b };
-        try expect(math.signbit(@mod(a, b)));
-        try expect(!math.signbit(@mod(-a, b)));
-    }
+    const S = struct {
+        noinline fn mod(comptime T: type, a: T, b: T) T {
+            return @mod(a, b);
+        }
+        noinline fn modOptimized(comptime T: type, a: T, b: T) T {
+            @setFloatMode(.optimized);
+            return @mod(a, b);
+        }
+        noinline fn modVector(comptime T: type, a: @Vector(3, T), b: @Vector(3, T)) @Vector(3, T) {
+            return @mod(a, b);
+        }
+        noinline fn modConstant(comptime T: type, a: T, comptime b: T) T {
+            return @mod(a, b);
+        }
+        fn same(a: anytype, b: @TypeOf(a)) bool {
+            return a == b and math.signbit(a) == math.signbit(b);
+        }
+        fn check(comptime T: type) !void {
+            const huge = 0x1p15;
+            const tiny = math.floatTrueMin(T);
+            inline for ([_][3]T{
+                .{ 5, 3, 2 },
+                .{ -5, 3, 1 },
+                .{ 5, -3, -1 },
+                .{ -5, -3, -2 },
+                // A zero is positive if the dividend is not zero and the signs are different.
+                .{ 3, 1.5, 0.0 },
+                .{ -3, 1.5, 0.0 },
+                .{ 3, -1.5, 0.0 },
+                .{ -3, -1.5, -0.0 },
+                .{ 0.0, 1.5, 0.0 },
+                .{ -0.0, 1.5, -0.0 },
+                .{ 0.0, -1.5, 0.0 },
+                .{ -0.0, -1.5, -0.0 },
+                // The sum of the operands is rounded to the divisor.
+                .{ tiny, huge, tiny },
+                .{ -tiny, -huge, -tiny },
+                .{ -tiny, huge, 0.0 },
+                .{ tiny, -huge, 0.0 },
+            }) |case| {
+                const a, const b, const expected = case;
+                try expect(same(mod(T, a, b), expected));
+                try expect(same(modConstant(T, a, b), expected));
+                try expect(same(comptime @mod(a, b), expected));
+                // The vectors of ARM treat numbers like `tiny` as zero.
+                if (T == f32 and builtin.cpu.arch.isArm() and @abs(a) == tiny) continue;
+                const vector: [3]T = modVector(T, .{ a, 5, -5 }, .{ b, 3, 3 });
+                try expect(same(vector[0], expected) and vector[1] == 2 and vector[2] == 1);
+            }
+            try expect(math.isNan(mod(T, math.nan(T), 1)) and math.isNan(mod(T, 1, math.nan(T))));
+            const inf = math.inf(T);
+            try expect(mod(T, 5, inf) == 5 and mod(T, -5, -inf) == -5);
+            try expect(math.isNan(mod(T, -5, inf)) and math.isNan(mod(T, 5, -inf)));
+            try expect(modOptimized(T, -tiny, huge) == 0 and modOptimized(T, 5, -3) == -1);
+        }
+    };
+    try S.check(f16);
+    try S.check(f32);
+    try S.check(f64);
+    try S.check(f80);
+    try S.check(f128);
 }
 
 // The LLVM backend stores these types as a struct if LLVM or C does not have them on the target.
@@ -257,9 +310,7 @@ test "f80 and f128 in packed structs, and results of @mod and @reduce of vectors
 
         // `@mod` computes two results for each element. For the second one, the other result would be 0.
         const r: [3]T = S.mod(.{ -3.5, 1, -2 }, .{ 2, 0x1p120, 3 });
-        try expect(r[0] == 0.5 and r[2] == 1);
-        // https://github.com/wazig-dev/wazig/issues/293
-        if (builtin.zig_backend != .stage2_wasm) try expect(r[1] == 1);
+        try expect(r[0] == 0.5 and r[1] == 1 and r[2] == 1);
         try expect(S.sum(1, .{-3}) == -3);
         try expect(S.sum(3, .{ -3, 0.5, 10 }) == 7.5);
 

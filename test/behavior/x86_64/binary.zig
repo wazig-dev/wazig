@@ -15,7 +15,6 @@ const math = @import("math.zig");
 const nan = math.nan;
 const Scalar = math.Scalar;
 const select = math.select;
-const sign = math.sign;
 const splat = math.splat;
 const Sse = math.Sse;
 const tmin = math.tmin;
@@ -5312,23 +5311,6 @@ test rem {
 }
 
 inline fn mod(comptime Type: type, lhs: Type, rhs: Type) Type {
-    // workaround llvm backend bugs
-    if (@inComptime() and @typeInfo(Scalar(Type)) == .float) {
-        const scalarMod = struct {
-            fn scalarMod(scalar_lhs: Scalar(Type), scalar_rhs: Scalar(Type)) Scalar(Type) {
-                const scalar_rem = @rem(scalar_lhs, scalar_rhs);
-                return if (scalar_rem == 0 or sign(scalar_rem) == sign(scalar_rhs)) scalar_rem else scalar_rem + scalar_rhs;
-            }
-        }.scalarMod;
-        switch (@typeInfo(Type)) {
-            else => return scalarMod(lhs, rhs),
-            .vector => |info| {
-                var res: Type = undefined;
-                inline for (0..info.len) |i| res[i] = scalarMod(lhs[i], rhs[i]);
-                return res;
-            },
-        }
-    }
     return @mod(lhs, rhs);
 }
 test mod {

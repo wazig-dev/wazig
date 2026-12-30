@@ -42,6 +42,7 @@ pub fn legalizeFeatures(target: *const std.Target) *const Air.Legalize.Features 
             .expand_packed_aggregate_init,
             .expand_array_splat,
             .expand_array_to_vector,
+            .expand_float_mod,
 
             .scalarize_mul_sat,
             .scalarize_div_trunc,
@@ -104,6 +105,7 @@ pub fn legalizeFeatures(target: *const std.Target) *const Air.Legalize.Features 
         .expand_packed_aggregate_init,
         .expand_array_splat,
         .expand_array_to_vector,
+        .expand_float_mod,
 
         .scalarize_add,
         .scalarize_add_optimized,
@@ -2676,7 +2678,7 @@ fn genInst(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
                     .sub, .sub_optimized => try cg.floatSub(float_ty, lhs, rhs),
                     .mul, .mul_optimized => try cg.floatMul(float_ty, lhs, rhs),
                     .rem, .rem_optimized => try cg.floatRem(float_ty, lhs, rhs),
-                    .mod, .mod_optimized => try cg.floatMod(float_ty, lhs, rhs),
+                    .mod, .mod_optimized => unreachable, // legalize .expand_float_mod
                     .max => try cg.floatMax(float_ty, lhs, rhs, cg.isKnownNonNanFloat(bin_op.lhs), cg.isKnownNonNanFloat(bin_op.rhs)),
                     .min => try cg.floatMin(float_ty, lhs, rhs, cg.isKnownNonNanFloat(bin_op.lhs), cg.isKnownNonNanFloat(bin_op.rhs)),
                     .div_exact, .div_exact_optimized => try cg.floatDiv(float_ty, lhs, rhs),
@@ -4443,7 +4445,9 @@ fn airLoad(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
         },
         else => |index| @backingInt(index) * elem_ty.abiSize(zcu),
     };
-    if (operand != .promoted and (cg.bitcast_load_aligns.contains(inst) or cg.elided_readonly_loads.contains(inst))) {
+    if (operand != .promoted and !loadNeedsWrap(elem_ty, zcu) and
+        (cg.bitcast_load_aligns.contains(inst) or cg.elided_readonly_loads.contains(inst)))
+    {
         const result = try cg.offsetPointer(operand, offset);
         return cg.finishAir(inst, result, &.{ty_op.operand});
     }
@@ -4452,6 +4456,18 @@ fn airLoad(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
         .alignment = ptr_ty.ptrAlignment(zcu),
     });
     return cg.finishAir(inst, result, &.{ty_op.operand});
+}
+
+/// Only 10 of the 16 bytes of an `f80` are defined. An integer at the same address, such as another field of a
+/// packed union, can have any bits after them.
+fn loadNeedsWrap(ty: Type, zcu: *const Zcu) bool {
+    return ty.isAbiInt(zcu) and ty.intInfo(zcu).bits == 80;
+}
+
+/// Returns a value with a by-ref type that is a part of `operand`.
+fn byRefPart(cg: *CodeGen, operand: WValue, offset: u64, ty: Type) InnerError!WValue {
+    if (operand != .promoted and loadNeedsWrap(ty, cg.pt.zcu)) return cg.load(operand, ty, .{ .offset = offset });
+    return cg.offsetPointer(operand, offset);
 }
 
 /// Loads an operand from the linear memory section.
@@ -4472,6 +4488,7 @@ fn load(cg: *CodeGen, operand: WValue, ty: Type, memarg: MemArg) InnerError!WVal
         if (owns_src_ptr) src_ptr = try src_ptr.toLocal(cg, .usize);
         defer if (owns_src_ptr) src_ptr.free(cg);
 
+        if (loadNeedsWrap(ty, zcu)) return cg.intWrap(.fromType(cg, ty), src_ptr);
         const new_ptr = try cg.allocStack(ty);
         try cg.memcpy(new_ptr, src_ptr, cg.usizeImm(ty.abiSize(zcu)));
         return new_ptr;
@@ -7248,13 +7265,6 @@ fn floatDivCeil(cg: *CodeGen, ty: FloatType, lhs: WValue, rhs: WValue) InnerErro
     return cg.floatCeil(ty, div_result);
 }
 
-// mod(a, b) = fmod(fmod(a, b) + b, b)
-fn floatMod(cg: *CodeGen, ty: FloatType, lhs: WValue, rhs: WValue) InnerError!WValue {
-    const r = try cg.floatRem(ty, lhs, rhs);
-    const s = try cg.floatAdd(ty, r, rhs);
-    return cg.floatRem(ty, s, rhs);
-}
-
 fn isKnownNonNanFloat(cg: *const CodeGen, ref: Air.Inst.Ref) bool {
     return cg.isKnownNonNanFloatDepth(ref, 4);
 }
@@ -9454,7 +9464,7 @@ fn airAggFieldVal(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
                 return cg.fail("Field type '{f}' too big to fit into stack frame", .{field_ty.fmt(zcu)});
             };
             if (isByRef(field_ty, zcu, cg.target)) {
-                break :result try cg.offsetPointer(operand, offset);
+                break :result try cg.byRefPart(operand, offset, field_ty);
             }
             break :result try cg.load(operand, field_ty, .{ .offset = offset });
         },
@@ -9796,8 +9806,10 @@ fn airUnwrapErrUnionPayload(cg: *CodeGen, inst: Air.Inst.Index, op_is_ptr: bool)
         }
 
         const pl_offset = errUnionPayloadOffset(payload_ty, zcu);
-        if (op_is_ptr or isByRef(payload_ty, zcu, cg.target)) {
+        if (op_is_ptr) {
             break :result try cg.offsetPointer(operand, pl_offset);
+        } else if (isByRef(payload_ty, zcu, cg.target)) {
+            break :result try cg.byRefPart(operand, pl_offset, payload_ty);
         } else {
             assert(isByRef(eu_ty, zcu, cg.target));
             break :result try cg.load(operand, payload_ty, .{ .offset = pl_offset });
@@ -10038,7 +10050,7 @@ fn airOptionalPayload(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
         if (opt_ty.optionalReprIsPayload(zcu)) break :result operand;
 
         if (isByRef(payload_ty, zcu, cg.target)) {
-            break :result operand;
+            break :result try cg.byRefPart(operand, 0, payload_ty);
         }
 
         break :result try cg.load(operand, payload_ty, .{});
@@ -10232,7 +10244,7 @@ fn airSliceElemVal(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
     // calculate index into slice
     try cg.emitScaledPointerOffset(index, elem_size, .add);
 
-    const elem_result = if (cg.elided_readonly_loads.contains(inst))
+    const elem_result = if (cg.elided_readonly_loads.contains(inst) and !loadNeedsWrap(elem_ty, zcu))
         try WValue.toLocal(.stack, cg, .usize)
     else
         try cg.load(.stack, elem_ty, .{});
@@ -10325,7 +10337,7 @@ fn airPtrElemVal(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
     // calculate index into slice
     try cg.emitScaledPointerOffset(index, elem_size, .add);
 
-    const elem_result = if (cg.elided_readonly_loads.contains(inst))
+    const elem_result = if (cg.elided_readonly_loads.contains(inst) and !loadNeedsWrap(elem_ty, zcu))
         try WValue.toLocal(.stack, cg, .usize)
     else
         try cg.load(.stack, elem_ty, .{});
@@ -10658,7 +10670,7 @@ fn airArrayElemVal(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
     }
 
     const result = if (isByRef(elem_ty, zcu, cg.target))
-        .stack
+        try cg.byRefPart(.stack, 0, elem_ty)
     else
         try cg.load(.stack, elem_ty, .{});
     return cg.finishAir(inst, result, &.{ bin_op.lhs, bin_op.rhs });
@@ -11017,7 +11029,7 @@ fn scalarizeVecBinOp(
                 .div_floor, .div_floor_optimized => try cg.floatDivFloor(float_ty, lhs_elem_val, rhs_elem_val),
                 .div_ceil, .div_ceil_optimized => try cg.floatDivCeil(float_ty, lhs_elem_val, rhs_elem_val),
                 .rem, .rem_optimized => try cg.floatRem(float_ty, lhs_elem_val, rhs_elem_val),
-                .mod, .mod_optimized => try cg.floatMod(float_ty, lhs_elem_val, rhs_elem_val),
+                .mod, .mod_optimized => unreachable, // legalize .expand_float_mod
                 .max => try cg.floatMax(float_ty, lhs_elem_val, rhs_elem_val, false, false),
                 .min => try cg.floatMin(float_ty, lhs_elem_val, rhs_elem_val, false, false),
                 else => unreachable,

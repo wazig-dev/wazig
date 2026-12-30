@@ -37,6 +37,7 @@ pub fn legalizeFeatures(_: *const std.Target) *const Air.Legalize.Features {
         .scalarize_rem_optimized,
         .scalarize_mod,
         .scalarize_mod_optimized,
+        .expand_float_mod,
         .scalarize_max,
         .scalarize_min,
         .scalarize_add_with_overflow,

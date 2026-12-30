@@ -253,6 +253,78 @@ test "equality with wide backing integer" {
     try comptime U.doTheTest(.{ .x = (1 << 200) - 1 }, -1);
 }
 
+test "integer in the same packed union as an f80" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.endian() == .big) return error.SkipZigTest; // https://github.com/wazig-dev/wazig/issues/308
+
+    const S = struct {
+        noinline fn fillStack(byte: u8) void {
+            var buffer: [4096]u8 = @splat(byte);
+            std.mem.doNotOptimizeAway(&buffer);
+        }
+        fn Test(comptime Int: type) type {
+            return struct {
+                const Union = packed union { float: f80, int: Int };
+                const Struct = struct { int: Int, other: u8 };
+
+                noinline fn multiply(a: f80, b: f80) Union {
+                    return .{ .float = a * b };
+                }
+                noinline fn extend(a: f80, b: f80) @Int(@typeInfo(Int).int.signedness, 128) {
+                    return multiply(a, b).int;
+                }
+                noinline fn load(ptr: *align(16) const f80) Int {
+                    return @as(*const Int, @ptrCast(ptr)).*;
+                }
+                noinline fn getField(s: Struct) Int {
+                    return s.int;
+                }
+                noinline fn getElement(array: [2]Int, index: usize) Int {
+                    return array[index];
+                }
+                noinline fn getPayload(optional: ?Int) Int {
+                    return optional.?;
+                }
+                fn write(int: *align(1) Int, padding: u8, value: f80) void {
+                    @memset(std.mem.asBytes(int), padding);
+                    @as(*align(1) f80, @ptrCast(int)).* = value;
+                }
+                fn check() !void {
+                    for ([_]f80{ -2.5, 2.5 }, [_]f80{ -7.5, 7.5 }) |float, product| {
+                        const expected: Int = @bitCast(product);
+                        for ([_]u8{ 0, 0xff }) |padding| {
+                            fillStack(padding);
+                            try expect(multiply(float, 3).int == expected);
+                            fillStack(padding);
+                            try expect(extend(float, 3) == expected);
+
+                            var int: Int align(16) = undefined;
+                            write(&int, padding, product);
+                            try expect(load(@ptrCast(&int)) == expected);
+
+                            var s: Struct = .{ .int = 1, .other = 2 };
+                            write(&s.int, padding, product);
+                            try expect(getField(s) == expected);
+
+                            var array: [2]Int = undefined;
+                            write(&array[1], padding, product);
+                            try expect(getElement(array, 1) == expected);
+
+                            var optional: ?Int = 1;
+                            write(&optional.?, padding, product);
+                            try expect(getPayload(optional) == expected);
+                        }
+                    }
+                }
+            };
+        }
+    };
+    try S.Test(u80).check();
+    try S.Test(i80).check();
+}
+
 test "undefined bits above the fields are ignored" {
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;

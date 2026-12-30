@@ -4855,17 +4855,24 @@ fn airMod(self: *FuncGen, inst: Air.Inst.Index, fast: Builder.FastMathKind) Allo
     const scalar_ty = inst_ty.scalarType(zcu);
 
     if (scalar_ty.isRuntimeFloat()) {
-        const a = try self.buildFloatOp(.fmod, fast, inst_ty, 2, .{ lhs, rhs });
-        const b = try self.buildFloatOp(.add, fast, inst_ty, 2, .{ a, rhs });
-        const c = try self.buildFloatOp(.fmod, fast, inst_ty, 2, .{ b, rhs });
+        // See `floatModBlockPayload` of `Air.Legalize`.
+        const rem = try self.buildFloatOp(.fmod, fast, inst_ty, 2, .{ lhs, rhs });
         const zero = if (isByRef(inst_ty, zcu)) zero: {
             const zero = try o.builder.zeroInitConst(try o.lowerType(inst_ty, .in_memory));
             break :zero try o.lowerConstRef(zero, inst_ty.abiAlignment(zcu).toLlvm());
         } else try o.builder.zeroInitConst(try o.lowerType(inst_ty, .as_value));
-        const ltz = try self.buildFloatCmp(fast, .lt, inst_ty, .{ lhs, zero.toValue() });
-        if (!isByRef(inst_ty, zcu)) return self.wip.select(fast, ltz, c, a, "");
-        if (elementCount(inst_ty, zcu) != null) return self.selectByRef(ltz, c, a, inst_ty);
-        return self.wip.select(.normal, ltz, c, a, "");
+        const lhs_negative = try self.buildFloatCmp(fast, .lt, inst_ty, .{ lhs, zero.toValue() });
+        const rhs_negative = try self.buildFloatCmp(fast, .lt, inst_ty, .{ rhs, zero.toValue() });
+        const lhs_nonzero = try self.buildFloatCmp(fast, .neq, inst_ty, .{ lhs, zero.toValue() });
+        const signs_differ = try self.wip.bin(.xor, lhs_negative, rhs_negative, "");
+        const adjust = try self.wip.bin(.@"and", signs_differ, lhs_nonzero, "");
+
+        // With fast-math flags, LLVM would replace `sum - rhs` by `rem`, which has the wrong sign.
+        const sum = try self.buildFloatOp(.add, .normal, inst_ty, 2, .{ rem, rhs });
+        const is_rhs = try self.buildFloatCmp(.normal, .eq, inst_ty, .{ sum, rhs });
+        const wrapped = try self.buildFloatOp(.sub, .normal, inst_ty, 2, .{ sum, rhs });
+        const adjusted = try self.selectFloats(fast, is_rhs, wrapped, sum, inst_ty);
+        return self.selectFloats(fast, adjust, adjusted, rem, inst_ty);
     }
     if (scalar_ty.isSignedInt(zcu)) {
         const ExpectedContents = [std.math.big.int.calcTwosCompLimbCount(256)]std.math.big.Limb;
@@ -6498,11 +6505,11 @@ fn airCmpxchg(
 
     self.maybeMarkAllowZeroAccess(ptr_ty.ptrInfo(zcu));
 
-    // The bits above the fields of a packed struct or union can be undefined in memory. If only they
-    // are different, try again with those that memory has.
+    // The bits above the fields of a packed struct or union can be undefined in memory, and those above an
+    // integer of 80 bits, see `load`. If only they are different, try again with those that memory has.
     const ignores_padding = llvm_abi_ty != .none and switch (operand_ty.zigTypeTag(zcu)) {
         .@"struct", .@"union" => true,
-        else => false,
+        else => operand_ty.bitSize(zcu) == 80,
     };
     const entry_block = self.wip.cursor.block;
     const loop_block = if (ignores_padding) try self.wip.block(2, "CmpxchgLoop") else undefined;
@@ -7193,6 +7200,21 @@ fn airSelect(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Value
     const result_ty = self.typeOfIndex(inst);
     if (isByRef(result_ty, self.object.zcu)) return self.selectByRef(pred, a, b, result_ty);
 
+    return self.wip.select(.normal, pred, a, b, "");
+}
+
+/// Selects floats, or the elements of vectors of floats.
+fn selectFloats(
+    self: *FuncGen,
+    fast: Builder.FastMathKind,
+    pred: Builder.Value,
+    a: Builder.Value,
+    b: Builder.Value,
+    ty: Type,
+) Allocator.Error!Builder.Value {
+    const zcu = self.object.zcu;
+    if (!isByRef(ty, zcu)) return self.wip.select(fast, pred, a, b, "");
+    if (elementCount(ty, zcu) != null) return self.selectByRef(pred, a, b, ty);
     return self.wip.select(.normal, pred, a, b, "");
 }
 
@@ -8035,7 +8057,9 @@ fn load(
         // elements of a vector are not well-defined either.
         return fg.wip.cast(switch (load_ty.zigTypeTag(zcu)) {
             .@"struct", .@"union", .vector => .trunc,
-            else => switch (signedness) {
+            // Only 10 of the 16 bytes of an `f80` are stored. An integer at the same address, such as another field
+            // of a packed union, can have any bits after them.
+            else => if (load_ty.bitSize(zcu) == 80) .trunc else switch (signedness) {
                 .unsigned => .@"trunc nuw",
                 .signed => .@"trunc nsw",
             },

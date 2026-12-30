@@ -193,6 +193,9 @@ pub const Feature = enum {
     /// or division followed by ceil for floats.
     /// Not compatible with `scalarize_div_ceil_optimized`.
     expand_div_ceil_optimized,
+    /// Replace `mod` and `mod_optimized` of floats and vectors of floats with `rem`, comparisons, `add` and `sub`
+    /// of the scalars.
+    expand_float_mod,
 
     /// Replace `load` from a packed pointer with a non-packed `load`, `shr`, `truncate`.
     /// Currently assumes little endian and a specific integer layout where the lsb of every integer is the lsb of the
@@ -501,14 +504,13 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
                 if (air_tag == .mod and l.wantSoftBigInt(ty, 128)) {
                     continue :inst l.replaceInst(inst, .block, try l.softBigIntFloorModBlockPayload(inst));
                 }
+                const expand = l.features.has(.expand_float_mod) and ty.scalarType(zcu).isRuntimeFloat();
                 switch (l.wantScalarizeOrSoftFloat(air_tag, ty)) {
-                    .none => {},
+                    .none => if (!expand) {} else if (ty.isVector(zcu)) {
+                        continue :inst l.replaceInst(inst, .block, try l.scalarizeBlockPayload(inst, .bin_op));
+                    } else continue :inst l.replaceInst(inst, .block, try l.floatModBlockPayload(inst, air_tag)),
                     .scalarize => continue :inst l.replaceInst(inst, .block, try l.scalarizeBlockPayload(inst, .bin_op)),
-                    .soft_float => continue :inst l.replaceInst(inst, .block, try l.softFloatModBlockPayload(
-                        inst,
-                        bin_op.lhs,
-                        bin_op.rhs,
-                    )),
+                    .soft_float => continue :inst l.replaceInst(inst, .block, try l.floatModBlockPayload(inst, air_tag)),
                 }
             },
             inline .add_wrap,
@@ -4314,56 +4316,78 @@ fn softFloatDivTruncFloorCeilBlockPayload(
         .payload = try l.addBlockBody(main_block.body()),
     } };
 }
-fn softFloatModBlockPayload(
-    l: *Legalize,
-    orig_inst: Air.Inst.Index,
-    lhs: Air.Inst.Ref,
-    rhs: Air.Inst.Ref,
-) Error!Air.Inst.Data {
-    const pt = l.pt;
-    const zcu = pt.zcu;
-    const gpa = zcu.gpa;
-
-    const float_ty = l.typeOfIndex(orig_inst);
-
-    const int_ty: Type, const sign_bit: Value = switch (float_ty.floatBits(zcu.getTarget())) {
-        16 => .{ .u16, try pt.intValue(.u16, @as(u16, 1) << 15) },
-        32 => .{ .u32, try pt.intValue(.u32, @as(u32, 1) << 31) },
-        64 => .{ .u64, try pt.intValue(.u64, @as(u64, 1) << 63) },
-        80 => .{ .u80, try pt.intValue(.u80, @as(u80, 1) << 79) },
-        128 => .{ .u128, try pt.intValue(.u128, @as(u128, 1) << 127) },
+/// The result has the sign of `rhs`, except that a zero is what `rem` returns if the operands have the same sign or
+/// `lhs` is zero. It is less than `rhs` in magnitude, also if the sum was rounded to `rhs`:
+///
+///     const rem = @rem(lhs, rhs);
+///     if ((lhs < 0) == (rhs < 0) or lhs == 0) return rem;
+///     const sum = rem + rhs;
+///     return if (sum == rhs) sum - rhs else sum;
+fn floatModBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index, air_tag: Air.Inst.Tag) Error!Air.Inst.Data {
+    const zcu = l.pt.zcu;
+    const optimized = switch (air_tag) {
         else => unreachable,
+        .mod => false,
+        .mod_optimized => true,
     };
+    const lhs, const rhs = operands: {
+        const bin_op = l.air_instructions.items(.data)[@backingInt(orig_inst)].bin_op;
+        break :operands .{ bin_op.lhs, bin_op.rhs };
+    };
+    const float_ty = l.typeOf(lhs);
+    const zero: Air.Inst.Ref = .fromValue(try l.pt.floatValue(float_ty, 0.0));
 
-    const sign_bit_ref: Air.Inst.Ref = .fromValue(sign_bit);
-
-    var inst_buf: [14]Air.Inst.Index = undefined;
+    var inst_buf: [15]Air.Inst.Index = undefined;
     var main_block: Block = .init(&inst_buf);
-    try l.air_instructions.ensureUnusedCapacity(gpa, inst_buf.len);
+    try l.air_instructions.ensureUnusedCapacity(zcu.gpa, inst_buf.len);
 
-    const rem = try main_block.addCompilerRtCall(l, softFloatFunc(.rem, float_ty, zcu), &.{ lhs, rhs });
-    const rem_as_int = main_block.addBitCast(l, int_ty, rem.toRef());
-    const rhs_as_int = main_block.addBitCast(l, int_ty, rhs);
-    const rhs_sign = main_block.addBinOp(l, .bit_and, rhs_as_int, sign_bit_ref).toRef();
-    const rem_xor_rhs_sign_as_int = main_block.addBinOp(l, .xor, rem_as_int, rhs_sign).toRef();
-    const rem_xor_rhs_sign = main_block.addBitCast(l, float_ty, rem_xor_rhs_sign_as_int);
-    const need_correction = try main_block.addSoftFloatCmp(l, float_ty, .lt, rem_xor_rhs_sign, .fromValue(try pt.floatValue(float_ty, 0.0)));
+    const rem = main_block.addBinOp(l, if (optimized) .rem_optimized else .rem, lhs, rhs).toRef();
+    // The most common divisors are positive constants.
+    const positive_rhs = if (rhs.toInterned()) |rhs_val|
+        !Value.fromInterned(rhs_val).isUndef(zcu) and Value.fromInterned(rhs_val).compareHetero(.gt, .zero_comptime_int, zcu)
+    else
+        false;
+    const lhs_negative = main_block.addCmpScalar(l, .lt, lhs, zero, false).toRef();
+    const signs_differ = if (positive_rhs) lhs_negative else main_block.addCmpScalar(
+        l,
+        .neq,
+        lhs_negative,
+        main_block.addCmpScalar(l, .lt, rhs, zero, false).toRef(),
+        false,
+    ).toRef();
 
-    var condbr: CondBr = .init(l, need_correction, &main_block, .{});
-    condbr.then_block = .init(main_block.stealRemainingCapacity());
-    {
-        const add = try condbr.then_block.addCompilerRtCall(l, softFloatFunc(.add, float_ty, zcu), &.{ rem.toRef(), rhs });
-        const casted_result = condbr.then_block.addBitCast(l, float_ty, add.toRef());
-        condbr.then_block.addBr(l, orig_inst, casted_result);
+    var sign_br: CondBr = .init(l, signs_differ, &main_block, .{});
+    sign_br.else_block = .init(main_block.stealRemainingCapacity());
+    sign_br.else_block.addBr(l, orig_inst, rem);
+    sign_br.then_block = .init(sign_br.else_block.stealRemainingCapacity());
+
+    const adjust_block = &sign_br.then_block;
+    var zero_br: ?CondBr = null;
+    if (!positive_rhs) {
+        const lhs_nonzero = adjust_block.addCmpScalar(l, .neq, lhs, zero, false).toRef();
+        zero_br = .init(l, lhs_nonzero, adjust_block, .{ .false = .unlikely });
+        zero_br.?.else_block = .init(adjust_block.stealRemainingCapacity());
+        zero_br.?.else_block.addBr(l, orig_inst, rem);
+        zero_br.?.then_block = .init(zero_br.?.else_block.stealRemainingCapacity());
     }
-    condbr.else_block = .init(condbr.then_block.stealRemainingCapacity());
-    {
-        const casted_result = condbr.else_block.addBitCast(l, float_ty, rem.toRef());
-        condbr.else_block.addBr(l, orig_inst, casted_result);
-    }
+    const b = if (zero_br) |*br| &br.then_block else adjust_block;
+    const sum = b.addBinOp(l, if (optimized) .add_optimized else .add, rem, rhs).toRef();
+    const is_rhs = b.addCmpScalar(l, .eq, sum, rhs, false).toRef();
+    var rhs_br: CondBr = .init(l, is_rhs, b, .{ .true = .unlikely });
+    rhs_br.then_block = .init(b.stealRemainingCapacity());
+    rhs_br.then_block.addBr(l, orig_inst, rhs_br.then_block.addBinOp(
+        l,
+        if (optimized) .sub_optimized else .sub,
+        sum,
+        rhs,
+    ).toRef());
+    rhs_br.else_block = .init(rhs_br.then_block.stealRemainingCapacity());
+    rhs_br.else_block.addBr(l, orig_inst, sum);
+    _ = rhs_br.else_block.stealRemainingCapacity();
 
-    try condbr.finish(l);
-
+    try rhs_br.finish(l);
+    if (zero_br) |br| try br.finish(l);
+    try sign_br.finish(l);
     return .{ .ty_pl = .{
         .ty = float_ty,
         .payload = try l.addBlockBody(main_block.body()),

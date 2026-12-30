@@ -3140,6 +3140,7 @@ fn airPtrElemVal(f: *Function, inst: Air.Inst.Index) !CValue {
     try f.writeCValue(w, index, .other);
     try w.writeAll("];");
     try f.newline();
+    try wrapLoaded(f, local, inst_ty);
     return local;
 }
 
@@ -3194,6 +3195,7 @@ fn airSliceElemVal(f: *Function, inst: Air.Inst.Index) !CValue {
     try f.writeCValue(w, index, .other);
     try w.writeAll("];");
     try f.newline();
+    try wrapLoaded(f, local, inst_ty);
     return local;
 }
 
@@ -3244,6 +3246,7 @@ fn airArrayElemVal(f: *Function, inst: Air.Inst.Index) !CValue {
     try f.writeCValue(w, index, .other);
     try w.writeAll("];");
     try f.newline();
+    try wrapLoaded(f, local, inst_ty);
     return local;
 }
 
@@ -3365,6 +3368,22 @@ fn airArg(f: *Function, inst: Air.Inst.Index) !CValue {
     return result;
 }
 
+/// Only 10 of the 16 bytes of a `zig_f80` are stored. An integer at the same address, such as another field of
+/// a packed union, can have any bits after them.
+fn wrapLoaded(f: *Function, local: CValue, ty: Type) !void {
+    const zcu = f.dg.pt.zcu;
+    if (!ty.isAbiInt(zcu) or ty.intInfo(zcu).bits != 80) return;
+    const w = &f.code.writer;
+    try f.writeCValue(w, local, .other);
+    try w.print(" = zig_{0s}_truncate_{0s}(", .{switch (ty.intInfo(zcu).signedness) {
+        .signed => "i128",
+        .unsigned => "u128",
+    }});
+    try f.writeCValue(w, local, .other);
+    try w.writeAll(", UINT8_C(80));");
+    try f.newline();
+}
+
 fn airLoad(f: *Function, inst: Air.Inst.Index) !CValue {
     const pt = f.dg.pt;
     const zcu = pt.zcu;
@@ -3421,6 +3440,7 @@ fn airLoad(f: *Function, inst: Air.Inst.Index) !CValue {
     }
     try w.writeByte(';');
     try f.newline();
+    try wrapLoaded(f, local, src_ty);
 
     return local;
 }
@@ -5473,6 +5493,7 @@ fn airOptionalPayload(f: *Function, inst: Air.Inst.Index, is_ptr: bool) !CValue 
             } else try f.writeCValueMember(w, operand, .{ .identifier = "payload" });
             try w.writeByte(';');
             try f.newline();
+            try wrapLoaded(f, local, inst_ty);
             return local;
         },
     }
@@ -5739,6 +5760,7 @@ fn airAggFieldVal(f: *Function, inst: Air.Inst.Index) !CValue {
     try f.writeCValueMember(w, struct_byval, field_name);
     try w.writeByte(';');
     try f.newline();
+    try wrapLoaded(f, local, inst_ty);
     return local;
 }
 
@@ -5804,6 +5826,7 @@ fn airUnwrapErrUnionPay(f: *Function, inst: Air.Inst.Index, is_ptr: bool) !CValu
     } else try f.writeCValueMember(w, operand, .{ .identifier = "payload" });
     try w.writeByte(';');
     try f.newline();
+    try wrapLoaded(f, local, inst_ty);
     return local;
 }
 

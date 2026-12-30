@@ -22,6 +22,7 @@ pub fn legalizeFeatures(_: *const std.Target) ?*const Air.Legalize.Features {
         .expand_packed_store,
         .expand_packed_agg_field_val,
         .expand_packed_aggregate_init,
+        .expand_float_mod,
         .soft_f16,
         .soft_f32,
         .soft_f64,
