@@ -316,6 +316,59 @@ static void test_standard_streams(void) {
     check_file("/files/err", "four\n");
 }
 
+static void check_not_free(const void *used) {
+    for (size_t size = 1; size <= 65536; size *= 2) {
+        char *memory = malloc(size);
+        CHECK(memory != NULL && ((const char *)used < memory || (const char *)used >= memory + size));
+    }
+}
+
+/// `stdin` and `stdout` are closed already. They are static variables, so programs can still use them.
+static void test_closed_standard_streams(void) {
+    char line[8];
+    CHECK_FAILS(fclose(stdin), EBADF);
+    CHECK_FAILS(fclose(stdout), EBADF);
+    CHECK(fgetc(stdin) == EOF && ferror(stdin));
+    CHECK(fputs("lost", stdout) >= 0);
+    CHECK_FAILS(fflush(NULL), EBADF);
+    CHECK(freopen(NULL, "r", stdin) == NULL && errno == EBADF);
+
+    write_file("/files/in", "one\ntwo");
+#ifdef __wasip1__
+    // Here, Wasmtime can't move a file to a descriptor that is closed, so the next file must get it.
+    int fd;
+    do CHECK((fd = open("/files/in", O_RDONLY)) >= 0);
+    while (fd != STDIN_FILENO);
+    CHECK(close(STDIN_FILENO) == 0);
+#endif
+    CHECK(freopen("/files/in", "r", stdin) == stdin && fileno(stdin) == STDIN_FILENO);
+    CHECK(fgets(line, sizeof(line), stdin) == line && strcmp(line, "one\n") == 0);
+    // This allocates memory, which the stream keeps.
+    size_t len;
+    char *last = fgetln(stdin, &len);
+    CHECK(last != NULL && len == 3 && memcmp(last, "two", 3) == 0);
+    CHECK(fclose(stdin) == 0);
+    check_not_free(stdin);
+    check_not_free(last);
+
+    // This closes the stream, too.
+    CHECK(freopen("/files/in", "r", stdin) == stdin);
+    CHECK(freopen("/files/missing", "r", stdin) == NULL && errno == ENOENT);
+    CHECK_FAILS(read(STDIN_FILENO, line, 1), EBADF);
+    check_not_free(stdin);
+    check_not_free(last);
+    CHECK(freopen("/files/in", "r", stdin) == stdin);
+    CHECK(fgets(line, sizeof(line), stdin) == line && strcmp(line, "one\n") == 0);
+
+#ifdef __wasip1__
+    CHECK(close(STDOUT_FILENO) == 0);
+#endif
+    CHECK(freopen("/files/out", "w", stdout) == stdout && fileno(stdout) == STDOUT_FILENO);
+    CHECK(puts("five") >= 0 && fclose(stdout) == 0);
+    check_file("/files/out", "five\n");
+    CHECK(fflush(NULL) == 0);
+}
+
 #ifdef REACTOR
 __attribute__((export_name("test-files")))
 #endif
@@ -330,6 +383,7 @@ int test_files(void) {
     puts("ok");
     fflush(stdout);
     test_standard_streams();
+    test_closed_standard_streams();
     return 0;
 }
 

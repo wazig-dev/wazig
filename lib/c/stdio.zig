@@ -5622,9 +5622,16 @@ fn fclose_dummy(_: *FILE) callconv(.c) void {}
 
 /// fclose.c: int fclose(FILE *f)
 fn fclose_impl(f: *FILE) callconv(.c) c_int {
-    _ = flock(f);
+    const need_unlock = flock(f);
     var r = fflush_fn(f);
     r |= f.close_fn.?(f);
+    funlock(f, need_unlock);
+
+    // The standard streams are static variables, which programs can still use, for example with `freopen`.
+    if (f.flags & F_PERM != 0) return r;
+
+    if (builtin.os.tag == .wasip3) unlist_locked_file_impl(f);
+
     const head = ofl_lock_impl();
     if (f.prev) |prev| prev.next = f.next;
     if (f.next) |next| next.prev = f.prev;

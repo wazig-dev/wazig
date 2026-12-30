@@ -66,6 +66,7 @@ pub fn build(b: *std.Build) void {
     addPollReadTests(b, optimize, .wasip2, link_step, run_step);
     addStdinTests(b, optimize, link_step, run_step);
     addFilesTests(b, optimize, link_step, run_step);
+    addFcloseThreadsTest(b, optimize, link_step, run_step);
 
     @import("headers.zig").addTests(b, link_step);
     run_step.dependOn(link_step);
@@ -578,6 +579,29 @@ const run_with_folder =
     \\echo "standard input" | "$@"
     \\status=$?; rm -r "$dir"; exit $status
 ;
+
+fn addFcloseThreadsTest(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    link_step: *std.Build.Step,
+    run_step: *std.Build.Step,
+) void {
+    const exe = b.addExecutable(.{
+        .name = "fclose-threads",
+        .root_module = b.createModule(.{
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasip3 }),
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    exe.root_module.addCSourceFile(.{ .file = b.path("fclose_threads.c") });
+    link_step.dependOn(&exe.step);
+
+    const run = b.addSystemCommand(&(wasmtime_preview3 ++ [_][]const u8{ "-W", "component-model-threading=y" }));
+    run.addArtifactArg(exe);
+    run.expectStdOutEqual("ok\n");
+    run_step.dependOn(&run.step);
+}
 
 fn addSetjmpTests(
     b: *std.Build,
