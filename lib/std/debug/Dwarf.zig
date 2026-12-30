@@ -404,6 +404,12 @@ fn scanAllFunctions(di: *Dwarf, gpa: Allocator, endian: Endian) ScanError!void {
             this_unit_offset += next_offset;
             continue;
         }
+        if (try fr.peekByte() == 0) {
+            // Unused space, which has the form of a unit with no content. What follows can use another
+            // abbreviation table than the unit says.
+            this_unit_offset += next_offset;
+            continue;
+        }
 
         const abbrev_table = try di.getAbbrevTable(gpa, debug_abbrev_offset);
 
