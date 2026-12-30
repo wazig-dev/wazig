@@ -6507,12 +6507,10 @@ fn airCmpxchg(
 
     self.maybeMarkAllowZeroAccess(ptr_ty.ptrInfo(zcu));
 
-    // The bits above the fields of a packed struct or union can be undefined in memory, and those above an
-    // integer of 80 bits, see `load`. If only they are different, try again with those that memory has.
-    const ignores_padding = llvm_abi_ty != .none and switch (operand_ty.zigTypeTag(zcu)) {
-        .@"struct", .@"union" => true,
-        else => operand_ty.bitSize(zcu) == 80,
-    };
+    // The padding in memory can have any value: the bits above the fields of a packed struct can be undefined, and
+    // the memory can have been written as another type, like an `f80`. If only the padding is different, try again
+    // with the one that memory has.
+    const ignores_padding = llvm_abi_ty != .none;
     const entry_block = self.wip.cursor.block;
     const loop_block = if (ignores_padding) try self.wip.block(2, "CmpxchgLoop") else undefined;
     const done_block = if (ignores_padding) try self.wip.block(1, "CmpxchgDone") else undefined;
@@ -6598,10 +6596,14 @@ fn airAtomicRmw(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Va
 
     self.maybeMarkAllowZeroAccess(ptr_ty.ptrInfo(zcu));
 
-    if (is_float and op != .xchg and
-        (llvm_abi_ty != .none or !intrinsicsAllowed(.libc, operand_ty, zcu.getTarget())))
-    {
-        return self.buildAtomicRmwFloatLoop(extra.op(), access_kind, ptr, ptr_alignment, operand, operand_ty, ordering);
+    const needs_loop = switch (extra.op()) {
+        .Xchg, .And, .Or, .Xor => false,
+        // These would change the padding of an integer, or compare it.
+        .Add, .Sub, .Nand, .Max, .Min => llvm_abi_ty != .none or
+            (is_float and !intrinsicsAllowed(.libc, operand_ty, zcu.getTarget())),
+    };
+    if (needs_loop) {
+        return self.buildAtomicRmwLoop(extra.op(), access_kind, ptr, ptr_alignment, operand, operand_ty, ordering);
     }
 
     if (llvm_abi_ty != .none) {
@@ -6642,8 +6644,12 @@ fn airAtomicRmw(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Va
     }
 }
 
-/// For floats that LLVM cannot calculate with on this target, so `atomicrmw` doesn't support them.
-fn buildAtomicRmwFloatLoop(
+/// For integers with padding, and for floats that LLVM cannot calculate with on this target, so `atomicrmw`
+/// doesn't support them.
+///
+/// The padding in memory can have any value, so this compares all bits that memory has. It stores the padding
+/// like `store`.
+fn buildAtomicRmwLoop(
     fg: *FuncGen,
     op: std.lang.AtomicRmwOp,
     access_kind: Builder.MemoryAccessKind,
@@ -6653,6 +6659,8 @@ fn buildAtomicRmwFloatLoop(
     ty: Type,
     ordering: Builder.AtomicOrdering,
 ) Allocator.Error!Builder.Value {
+    const o = fg.object;
+    const zcu = o.zcu;
     const llvm_abi_ty = try fg.getAtomicAbiType(ty, true);
     const first = try fg.wip.loadAtomic(access_kind, llvm_abi_ty, ptr, fg.sync_scope, .monotonic, ptr_alignment, "");
     const entry_block = fg.wip.cursor.block;
@@ -6663,12 +6671,28 @@ fn buildAtomicRmwFloatLoop(
     fg.wip.cursor = .{ .block = loop_block };
     const expected = try fg.wip.phi(llvm_abi_ty, "");
     const old = try fg.fromAtomicAbiType(expected.toValue(), ty);
-    const new = switch (op) {
+    const new = if (ty.isRuntimeFloat()) switch (op) {
         .Add => try fg.buildFloatOp(.add, .normal, ty, 2, .{ old, operand }),
         .Sub => try fg.buildFloatOp(.sub, .normal, ty, 2, .{ old, operand }),
         .Max => try fg.buildFloatOp(.fmax, .normal, ty, 2, .{ old, operand }),
         .Min => try fg.buildFloatOp(.fmin, .normal, ty, 2, .{ old, operand }),
         .Xchg, .And, .Nand, .Or, .Xor => unreachable,
+    } else switch (op) {
+        .Add => try fg.wip.bin(.add, old, operand, ""),
+        .Sub => try fg.wip.bin(.sub, old, operand, ""),
+        .Nand => try fg.wip.not(try fg.wip.bin(.@"and", old, operand, ""), ""),
+        .Max, .Min => try fg.wip.callIntrinsic(
+            .normal,
+            .none,
+            switch (ty.intInfo(zcu).signedness) {
+                .signed => if (op == .Max) .smax else .smin,
+                .unsigned => if (op == .Max) .umax else .umin,
+            },
+            &.{try o.lowerType(ty, .as_value)},
+            &.{ old, operand },
+            "",
+        ),
+        .Xchg, .And, .Or, .Xor => unreachable,
     };
     const result = try fg.wip.cmpxchg(
         .weak,

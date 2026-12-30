@@ -226,9 +226,6 @@ pub const Feature = enum {
     expand_ptr_elem_val,
     /// Replace `array_to_slice` with a `ptr_cast` followed by a `slice`.
     expand_array_to_slice,
-    /// Replace `atomic_rmw` with `.Add`, `.Sub` and `.Nand` of types with padding bits with a loop of
-    /// `cmpxchg_weak`. For backends whose operation on all bits in memory can change the padding.
-    expand_padded_atomic_rmw,
     /// Replace `atomic_rmw` with `.Max` and `.Min` of packed structs with a loop of `cmpxchg_weak`.
     /// For backends that would compare the bits above the fields, which can be undefined, or ignore
     /// that the backing integer can be signed.
@@ -1092,10 +1089,8 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
                     80, 128 => l.features.has(.expand_wide_float_atomics),
                 }) continue :inst l.replaceInst(inst, .block, try l.floatAtomicBlockPayload(inst, .atomic_rmw));
                 const expand = switch (op) {
-                    .Add, .Sub, .Nand => l.features.has(.expand_padded_atomic_rmw) and
-                        ty.isAbiInt(zcu) and ty.bitSize(zcu) != 8 * ty.abiSize(zcu),
                     .Max, .Min => l.features.has(.expand_packed_atomic_min_max) and ty.zigTypeTag(zcu) == .@"struct",
-                    .Xchg, .And, .Or, .Xor => false,
+                    .Xchg, .Add, .Sub, .And, .Nand, .Or, .Xor => false,
                 };
                 if (expand) continue :inst l.replaceInst(inst, .block, try l.atomicRmwBlockPayload(inst));
             },
@@ -3346,20 +3341,19 @@ fn atomicRmwBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index) Error!Air.Inst
     //     %7 = load(%2)
     //     %8 = bit_cast(Int, %7)
     //     %9 = <operation>(%8, %5)
-    //     %10 = not(%9) // only for .Nand
-    //     %11 = bit_cast(T, %10)
-    //     %12 = cmpxchg_weak(ptr, %7, %11)
-    //     %13 = is_null(%12)
-    //     %14 = cond_br(%13, {
-    //       %15 = br(%1, %7)
+    //     %10 = bit_cast(T, %9)
+    //     %11 = cmpxchg_weak(ptr, %7, %10)
+    //     %12 = is_null(%11)
+    //     %13 = cond_br(%12, {
+    //       %14 = br(%1, %7)
     //     }, {
-    //       %16 = optional_payload(%12)
-    //       %17 = store(%2, %16)
-    //       %18 = repeat(%6)
+    //       %15 = optional_payload(%11)
+    //       %16 = store(%2, %15)
+    //       %17 = repeat(%6)
     //     })
     //   })
     // })
-    var inst_buf: [17]Air.Inst.Index = undefined;
+    var inst_buf: [16]Air.Inst.Index = undefined;
     try l.air_instructions.ensureUnusedCapacity(zcu.gpa, inst_buf.len);
     var main_block: Block = .init(&inst_buf);
 
@@ -3376,18 +3370,11 @@ fn atomicRmwBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index) Error!Air.Inst
 
     const old_val = loop.block.addTyOp(l, .load, ty, old_ptr).toRef();
     const old_int = loop.block.addBitCast(l, int_ty, old_val);
-    const result_int = loop.block.addBinOp(l, switch (extra.op()) {
-        .Add => .add_wrap,
-        .Sub => .sub_wrap,
-        .Nand => .bit_and,
+    const new_int = loop.block.addBinOp(l, switch (extra.op()) {
         .Max => .max,
         .Min => .min,
-        .Xchg, .And, .Or, .Xor => unreachable,
+        .Xchg, .Add, .Sub, .And, .Nand, .Or, .Xor => unreachable,
     }, old_int, operand_int).toRef();
-    const new_int = if (extra.op() == .Nand) loop.block.addTyOp(l, .not, int_ty, result_int).toRef() else new_int: {
-        _ = loop.block.stealCapacity(1);
-        break :new_int result_int;
-    };
     const new_val = loop.block.addBitCast(l, ty, new_int);
     const result = loop.block.add(l, .{
         .tag = .cmpxchg_weak,

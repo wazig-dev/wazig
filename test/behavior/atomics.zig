@@ -608,32 +608,77 @@ test "atomic operations with floats of 80 and 128 bits" {
     }
 }
 
-test "atomic operations with u80 ignore the padding" {
+test "atomic operations with integers of 65 to 127 bits ignore the padding" {
     if (!supports_128_bit_atomics) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_c) return error.SkipZigTest; // C compilers have no atomics of this size.
-    if (builtin.zig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/wazig-dev/wazig/issues/434
 
-    const S = struct {
-        fn check(comptime T: type) !void {
-            var memory: u128 align(16) = 5 | 0xabcd << 80;
-            const ptr: *align(16) T = @ptrCast(&memory);
-            try expect(@atomicLoad(T, ptr, .seq_cst) == 5);
-            try expect(@cmpxchgStrong(T, ptr, 5, 6, .seq_cst, .seq_cst) == null);
-            memory |= 0x1234 << 90;
-            const results = [2]?T{ @cmpxchgStrong(T, ptr, 5, 7, .seq_cst, .seq_cst), null };
-            try expect(results[0].? == 6 and results[1] == null);
-            try expect(@atomicRmw(T, ptr, .Xchg, 7, .seq_cst) == 6);
-            memory |= 0xffff << 100;
-            try expect(@atomicRmw(T, ptr, .Add, 1, .seq_cst) == 7);
-            memory |= 0xffff << 100;
-            try expect(@atomicRmw(T, ptr, .Max, 9, .seq_cst) == 8);
-            memory |= 0xffff << 100;
-            try expect(@atomicRmw(T, ptr, .Min, 10, .seq_cst) == 9);
-            try expect(@atomicLoad(T, ptr, .monotonic) == 9);
-        }
-    };
-    try S.check(u80);
-    try S.check(i80);
+    inline for (.{ u65, i65, u80, i80, u96, i96, i100, u127 }) |T| try testAtomicsIgnorePadding(T);
+}
+
+test "atomic operations with small integers, enums and bool ignore the padding" {
+    switch (builtin.zig_backend) {
+        .stage2_llvm, .stage2_aarch64 => {},
+        else => return error.SkipZigTest, // TODO
+    }
+
+    inline for (.{ u7, i7, u12, i12, u24, i24 }) |T| try testAtomicsIgnorePadding(T);
+    if (@bitSizeOf(usize) == 64) inline for (.{ u33, i33, u48, i48 }) |T| try testAtomicsIgnorePadding(T);
+
+    const E = enum(u7) { a, b, c };
+    var memory: u8 = 0x80;
+    const e: *E = @ptrCast(&memory);
+    try expect(@cmpxchgStrong(E, e, .a, .b, .seq_cst, .seq_cst) == null);
+    memory |= 0x80;
+    try expect(@atomicRmw(E, e, .Xchg, .c, .seq_cst) == .b);
+    try expect(e.* == .c);
+
+    if (builtin.zig_backend == .stage2_aarch64) return; // TODO
+    memory = 0xfe;
+    const b: *bool = @ptrCast(&memory);
+    try expect(@cmpxchgStrong(bool, b, false, true, .seq_cst, .seq_cst) == null);
+    try expect(b.*);
+}
+
+fn testAtomicsIgnorePadding(comptime T: type) !void {
+    const Memory = @Int(.unsigned, 8 * @sizeOf(T));
+    const all_padding = ~@as(Memory, std.math.maxInt(@Int(.unsigned, @bitSizeOf(T))));
+
+    // All bits, all without the highest, and only the lowest. An `i80` with the first one could look negative.
+    for ([_]Memory{ all_padding, all_padding & std.math.maxInt(Memory) >> 1, all_padding & -%all_padding }) |padding| {
+        var memory: Memory = 5 | padding;
+        const ptr: *T = @ptrCast(&memory);
+        try expect(@atomicLoad(T, ptr, .seq_cst) == 5);
+        try expect(@cmpxchgStrong(T, ptr, 5, 6, .seq_cst, .seq_cst) == null);
+        memory |= padding;
+        const results = [2]?T{ @cmpxchgStrong(T, ptr, 5, 7, .seq_cst, .seq_cst), null };
+        try expect(results[0].? == 6 and results[1] == null);
+        memory |= padding;
+        var old: T = 5;
+        while (@cmpxchgWeak(T, ptr, old, 8, .seq_cst, .seq_cst)) |actual| old = actual;
+        try expect(old == 6);
+        memory |= padding;
+        try expect(@atomicRmw(T, ptr, .Xchg, 7, .seq_cst) == 8);
+        memory |= padding;
+        try expect(@atomicRmw(T, ptr, .Add, 1, .seq_cst) == 7);
+        // A normal load can use the padding, so the operation must not have changed it.
+        try expect(ptr.* == 8);
+        memory |= padding;
+        try expect(@atomicRmw(T, ptr, .Max, 9, .seq_cst) == 8);
+        memory |= padding;
+        try expect(@atomicRmw(T, ptr, .Max, 3, .seq_cst) == 9);
+        memory |= padding;
+        try expect(@atomicRmw(T, ptr, .Min, 10, .seq_cst) == 9);
+        try expect(ptr.* == 9);
+        memory |= padding;
+        try expect(@atomicRmw(T, ptr, .Sub, 4, .seq_cst) == 9);
+        memory |= padding;
+        try expect(@atomicRmw(T, ptr, .Or, 2, .seq_cst) == 5);
+        try expect(@atomicRmw(T, ptr, .And, 6, .seq_cst) == 7);
+        memory |= padding;
+        try expect(@atomicRmw(T, ptr, .Xor, 1, .seq_cst) == 6);
+        try expect(@atomicRmw(T, ptr, .Nand, 5, .seq_cst) == 7);
+        try expect(ptr.* == ~@as(T, 5));
+    }
 }
 
 fn testAtomicWideFloat(comptime T: type) !void {
