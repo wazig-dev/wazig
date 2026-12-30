@@ -6051,7 +6051,17 @@ pub fn updateExports(
     wasm.nav_exports.clearRetainingCapacity();
     wasm.uav_exports.clearRetainingCapacity();
 
+    // A strong export wins over weak ones with the same name. Otherwise, the first one wins.
+    var definitions: std.array_hash_map.Auto(InternPool.NullTerminatedString, Zcu.Export.Index) = .empty;
+    defer definitions.deinit(gpa);
     for (export_indices) |export_idx| {
+        const opts = &export_idx.ptr(zcu).opts;
+        const gop = try definitions.getOrPut(gpa, opts.name);
+        if (!gop.found_existing or (opts.linkage == .strong and gop.value_ptr.ptr(zcu).opts.linkage == .weak))
+            gop.value_ptr.* = export_idx;
+    }
+
+    for (definitions.values()) |export_idx| {
         const exp = export_idx.ptr(zcu);
         const name_slice = exp.opts.name.toSlice(ip);
         const name = try wasm.internString(name_slice);

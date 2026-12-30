@@ -265,6 +265,7 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&run_weak.step);
     run_step.dependOn(&run_tls_got.step);
     run_step.dependOn(&run_tls_threads.step);
+    for ([_]bool{ false, true }) |use_llvm| run_step.dependOn(&runWeakExports(b, optimize, use_llvm).step);
     run_step.dependOn(&run_weak_data.step);
     run_step.dependOn(&run_weak_function.step);
     run_step.dependOn(&run_weak_call.step);
@@ -1094,6 +1095,22 @@ fn runTlsGot(
     run.addFileArg(program);
     run.expectStdErrMatch("warning: using `--invoke`");
     run.expectStdOutEqual("7\n");
+    return run;
+}
+
+fn runWeakExports(b: *std.Build, optimize: std.builtin.OptimizeMode, use_llvm: bool) *std.Build.Step.Run {
+    const exe = b.addExecutable(.{
+        .name = "weak-exports",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("weak_exports.zig"),
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi }),
+            .optimize = optimize,
+        }),
+        .use_llvm = use_llvm,
+    });
+    const run = b.addSystemCommand(&.{ "wasmtime", "run" });
+    run.addArtifactArg(exe);
+    run.expectStdErrEqual("2 2 2\n");
     return run;
 }
 
