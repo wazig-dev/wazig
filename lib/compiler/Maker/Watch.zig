@@ -201,6 +201,28 @@ const Os = switch (builtin.os.tag) {
             }
         }
 
+        /// Whether the watched directory still is at its path. One that replaced it has another handle.
+        fn isCurrent(w: *Watch, index: usize) bool {
+            const gpa = w.maker.gpa;
+            var mount_id: MountId = undefined;
+            const dir_handle = getDirHandle(gpa, w.dir_table.keys()[index], &mount_id) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir => return false,
+                else => return true, // unknown
+            };
+            defer dir_handle.destroy(gpa);
+            return mount_id == w.os.handle_table.values()[index].mount_id and
+                w.os.handle_table.getIndex(dir_handle) == index;
+        }
+
+        fn forget(w: *Watch, index: usize) void {
+            const gpa = w.maker.gpa;
+            const dir_handle = w.os.handle_table.keys()[index];
+            deinitReactionSet(&w.os.handle_table.values()[index].reaction_set, gpa);
+            w.dir_table.swapRemoveAt(index);
+            w.os.handle_table.swapRemoveAt(index);
+            dir_handle.destroy(gpa);
+        }
+
         fn update(w: *Watch, steps: []const Configuration.Step.Index) !void {
             const maker = w.maker;
             const gpa = maker.gpa;
@@ -260,8 +282,10 @@ const Os = switch (builtin.os.tag) {
                                 posix.fanotify_mark(fan_fd, .{
                                     .ADD = true,
                                     .ONLYDIR = true,
-                                }, fan_mask, path.root_dir.handle.handle, path.subPathOrDot()) catch |err|
-                                    fatal("unable to watch {f}: {t}", .{ path, err });
+                                }, fan_mask, path.root_dir.handle.handle, path.subPathOrDot()) catch |err| switch (err) {
+                                    error.FileNotFound, error.NotDir => {}, // Just deleted. `wait` notices it.
+                                    else => fatal("unable to watch {f}: {t}", .{ path, err }),
+                                };
                             }
                             break :rs &dh_gop.value_ptr.reaction_set;
                         }
@@ -318,11 +342,7 @@ const Os = switch (builtin.os.tag) {
                         else => |e| std.log.warn("unable to unwatch {f}: {t}", .{ path, e }),
                     };
 
-                    const dir_handle = w.os.handle_table.keys()[i];
-                    deinitReactionSet(&w.os.handle_table.values()[i].reaction_set, gpa);
-                    w.dir_table.swapRemoveAt(i);
-                    w.os.handle_table.swapRemoveAt(i);
-                    dir_handle.destroy(gpa);
+                    forget(w, i);
                 }
                 w.generation +%= 1;
             }
@@ -330,6 +350,13 @@ const Os = switch (builtin.os.tag) {
         }
 
         fn wait(w: *Watch, timeout: Timeout) !WaitResult {
+            // The next `update` watches what is at the path then. A deletion wakes up `poll` below.
+            for (w.os.handle_table.values(), 0..) |*watched, index| if (!isCurrent(w, index)) {
+                const any_dirty = try markAllDirty(w.maker, &watched.reaction_set);
+                forget(w, index);
+                return if (any_dirty) .dirty else .clean;
+            };
+
             const events_len = try std.posix.poll(w.os.poll_fds.values(), timeout.to_i32_ms());
             if (events_len == 0)
                 return .timeout;
@@ -393,7 +420,7 @@ const Os = switch (builtin.os.tag) {
                     .Notify,
                 )) {
                     .SUCCESS, .PENDING => {},
-                    .NOTIFY_ENUM_DIR => |rc| dir.iosb.u.Status = rc,
+                    .NOTIFY_ENUM_DIR, .DELETE_PENDING => |rc| dir.iosb.u.Status = rc, // for `wait`
                     else => |rc| {
                         dir.iosb.u.Status = rc;
                         if (rc == .ILLEGAL_FUNCTION) return error.ReadDirectoryChangesUnsupported;
@@ -443,7 +470,7 @@ const Os = switch (builtin.os.tag) {
                 )) {
                     .SUCCESS => {},
                     .OBJECT_NAME_INVALID => return error.BadPathName,
-                    .OBJECT_NAME_NOT_FOUND => return error.FileNotFound,
+                    .OBJECT_NAME_NOT_FOUND, .DELETE_PENDING => return error.FileNotFound,
                     .OBJECT_NAME_COLLISION => return error.PathAlreadyExists,
                     .OBJECT_PATH_NOT_FOUND => return error.FileNotFound,
                     .NOT_A_DIRECTORY => return error.NotDir,
@@ -692,9 +719,17 @@ const Os = switch (builtin.os.tag) {
             };
             var timed_out = false;
             while (true) {
-                for (w.os.handle_table.keys()) |dir| {
+                for (w.os.handle_table.keys(), 0..) |dir, i| {
                     switch (dir.status()) {
                         .PENDING, .CANCELLED => {},
+                        .DELETE_PENDING => {
+                            // The next `update` watches what is at the path then.
+                            const any_dirty = try markAllDirty(maker, &dir.reaction_set);
+                            w.dir_table.swapRemoveAt(i);
+                            w.os.handle_table.swapRemoveAt(i);
+                            dir.deinit(maker.gpa, w);
+                            return if (any_dirty) .dirty else .clean;
+                        },
                         .SUCCESS, .NOTIFY_ENUM_DIR => return if (try markDirtySteps(w, dir)) .dirty else .clean,
                         else => |status| return windows.unexpectedStatus(status),
                     }
@@ -1012,6 +1047,12 @@ fn markStepSetDirty(maker: *Maker, step_set: *StepSet, any_dirty: bool) error{Mu
         if (try maker.invalidateResult(step)) this_any_dirty = true;
     }
     return any_dirty or this_any_dirty;
+}
+
+fn markAllDirty(maker: *Maker, reaction_set: *ReactionSet) error{MustReconfigure}!bool {
+    var any_dirty = false;
+    for (reaction_set.values()) |*step_set| any_dirty = try markStepSetDirty(maker, step_set, any_dirty);
+    return any_dirty;
 }
 
 pub fn update(w: *Watch, steps: []const Configuration.Step.Index) !void {

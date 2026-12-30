@@ -6,7 +6,7 @@
 const std = @import("std");
 const Io = std.Io;
 
-const source_paths = [_][]const u8{ "src/main.zig", "src/imported.zig", "src/generated", "src/other" };
+const source_paths = [_][]const u8{ "src/main.zig", "src/imported.zig", "src/generated", "src/other", "src/folder/file" };
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
@@ -70,7 +70,10 @@ fn readSources(io: Io, arena: std.mem.Allocator) ![]const u8 {
     const cwd: Io.Dir = .cwd();
     var contents: [source_paths.len][]const u8 = undefined;
     for (&contents, source_paths) |*content, path| {
-        content.* = try cwd.readFileAlloc(io, path, arena, .unlimited);
+        content.* = cwd.readFileAlloc(io, path, arena, .unlimited) catch |err| switch (err) {
+            error.FileNotFound => try arena.print("no {s}", .{path}),
+            else => |e| return e,
+        };
     }
     const all = try std.mem.join(arena, "\n", &contents);
     try cwd.writeFile(io, .{ .sub_path = "seen", .data = all });

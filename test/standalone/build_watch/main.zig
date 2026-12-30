@@ -322,6 +322,20 @@ fn testCompiler(init: std.process.Init, maker: []const u8, compiler: []const u8,
     }
     try change(io, arena, "src/main.zig", import ++ "// 13");
 
+    // A deleted folder is noticed, and another folder with the same path is watched again. On macOS, the
+    // deletion could be lost while no `wait` is running.
+    if (builtin.os.tag != .macos) for (0..3) |i| {
+        // An update that was already running can find the first change, but not the second.
+        try change(io, arena, "src/folder/file", try arena.print("// 14.{d}", .{i}));
+        try change(io, arena, "src/folder/file", try arena.print("// 15.{d}", .{i}));
+        if (i == 2) break;
+        try cwd.deleteTree(io, "src/folder");
+        if (!try wasSeen(io, arena, "no src/folder/file", 300)) return fail(io, arena, "no result after deleting a folder");
+        try cwd.createDirPath(io, "src/folder");
+        try cwd.writeFile(io, .{ .sub_path = "src/folder/file", .data = "" });
+        try change(io, arena, "src/main.zig", try arena.print("{s}// 16.{d}", .{ import, i }));
+    };
+
     if (builtin.os.tag == .windows and mode == .watch) {
         const log = try cwd.readFileAlloc(io, "log", arena, .unlimited);
         if (std.mem.find(u8, log, "overflowed") == null) return fail(io, arena, "the test wrote too few files");
@@ -353,7 +367,8 @@ fn testExit(init: std.process.Init, maker: []const u8, compiler: []const u8, zig
 
 fn writeSources(io: Io, main_zig: []const u8) !void {
     const cwd: Io.Dir = .cwd();
-    try cwd.createDirPath(io, "src");
+    try cwd.createDirPath(io, "src/folder");
+    try cwd.writeFile(io, .{ .sub_path = "src/folder/file", .data = "" });
     try cwd.writeFile(io, .{ .sub_path = "build.zig", .data = build_zig });
     try cwd.writeFile(io, .{ .sub_path = "src/imported.zig", .data = "" });
     try cwd.writeFile(io, .{ .sub_path = "src/other", .data = "" });
