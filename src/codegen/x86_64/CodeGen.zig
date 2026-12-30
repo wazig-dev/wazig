@@ -92,6 +92,7 @@ fn legalizeFeaturesBase() *const Air.Legalize.Features {
         .expand_div_ceil,
         .expand_div_ceil_optimized,
         .expand_float_mod,
+        .expand_nested_optional_cmp,
 
         .expand_packed_load,
         .expand_packed_store,

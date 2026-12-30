@@ -43,6 +43,7 @@ pub fn legalizeFeatures(target: *const std.Target) *const Air.Legalize.Features 
             .expand_array_splat,
             .expand_array_to_vector,
             .expand_float_mod,
+            .expand_nested_optional_cmp,
 
             .scalarize_mul_sat,
             .scalarize_div_trunc,
@@ -106,6 +107,7 @@ pub fn legalizeFeatures(target: *const std.Target) *const Air.Legalize.Features 
         .expand_array_splat,
         .expand_array_to_vector,
         .expand_float_mod,
+        .expand_nested_optional_cmp,
 
         .scalarize_add,
         .scalarize_add_optimized,

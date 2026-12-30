@@ -375,9 +375,6 @@ test "equality compare optionals of vectors" {
 }
 
 test "equality compare nested optionals" {
-    if (builtin.zig_backend == .stage2_x86_64) return error.SkipZigTest; // TODO
-    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest; // TODO
-    if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
@@ -399,10 +396,21 @@ test "equality compare nested optionals" {
             try expect((x != x) == !expected);
         }
         /// All of `values` are different.
-        fn check(comptime T: type, values: []const T) !void {
+        fn check(comptime T: type, comptime values: []const T) !void {
             for (values, 0..) |x, i| {
                 try checkSame(T, x, true);
                 for (values, 0..) |y, j| try checkOne(T, x, y, i == j);
+            }
+            inline for (values, 0..) |known, i| {
+                comptime for (values, 0..) |x, j| assert((x == known) == (i == j) and (x != known) == (i != j));
+                try checkKnown(T, known, values, i);
+            }
+        }
+        /// One operand is comptime-known.
+        noinline fn checkKnown(comptime T: type, comptime known: T, values: []const T, index: usize) !void {
+            for (values, 0..) |x, i| {
+                try expect((x == known) == (i == index) and (x != known) == (i != index));
+                try expect((known == x) == (i == index) and (known != x) == (i != index));
             }
         }
         fn checkPadding(comptime T: type, zero: T) !void {
@@ -411,14 +419,20 @@ test "equality compare nested optionals" {
             try checkOne(T, x, zero, true);
         }
         const Packed = packed struct { a: u3, b: u4 };
+        const Enum = enum { a, b };
         var one: u8 = 1;
         var two: u8 = 2;
     };
     try S.check(??u8, &.{ null, @as(?u8, null), 0, 1 });
+    try S.check(??bool, &.{ null, @as(?bool, null), false, true });
+    try S.check(??S.Enum, &.{ null, @as(?S.Enum, null), .a, .b });
+    try S.check(????i64, &.{ null, @as(???i64, null), @as(???i64, @as(??i64, null)), @as(???i64, @as(??i64, @as(?i64, null))), 0, -1 });
     try S.check(???u32, &.{ null, @as(??u32, null), @as(??u32, @as(?u32, null)), 0, 7 });
     try S.check(??*u8, &.{ null, @as(?*u8, null), &S.one, &S.two });
     try S.check(???*u8, &.{ null, @as(??*u8, null), @as(??*u8, @as(?*u8, null)), &S.one, &S.two });
+    try S.check(??*allowzero u8, &.{ null, @as(?*allowzero u8, null), @as(*allowzero u8, @ptrFromInt(0)), &S.one });
     try S.check(??void, &.{ null, @as(?void, null), {} });
+    try S.check(???void, &.{ null, @as(??void, null), @as(??void, @as(?void, null)), {} });
     try S.check(??f64, &.{ null, @as(?f64, null), 0, 1.5 });
     try S.check(??u200, &.{ null, @as(?u200, null), 0, 1 << 150 });
     try S.check(??error{ A, B }, &.{ null, @as(?error{ A, B }, null), error.A, error.B });
@@ -428,7 +442,39 @@ test "equality compare nested optionals" {
     try S.checkOne(??f64, 0.0, -0.0, true);
     try S.checkOne(??f64, nan, nan, false);
     try S.checkSame(??f64, nan, false);
-    try S.checkSame(?f64, nan, false);
+    // TODO: the aarch64 backend crashes on some comparisons of `?f64` parameters.
+    if (builtin.zig_backend != .stage2_aarch64) try S.checkSame(?f64, nan, false);
+
+    // An operand with fewer levels is not null at the ones that it does not have.
+    var x: ??u32 = 5;
+    var y: ?u32 = 5;
+    var five: u32 = 5;
+    _ = .{ &x, &y, &five };
+    try expect(x == y and y == x and x == five and five == x and x == 5 and x != 6 and x != null);
+    y = null;
+    try expect(x != y and y != x);
+    x = y;
+    try expect(x == y and y == x and x != five and x != 5 and x != null);
+    x = null;
+    try expect(x != y and y != x and x != five and x != 5 and x == null);
+
+    // The payload of a null optional does not matter.
+    var z: ??u32 = 1;
+    x = 2;
+    const x_payload = &x.?;
+    const z_payload = &z.?;
+    x = null;
+    x_payload.* = 1;
+    try expect(x != z and !(x == z));
+    z = null;
+    z_payload.* = 2;
+    try expect(x == z and !(x != z));
+
+    var array: [2]??u32 = .{ 5, @as(?u32, null) };
+    var len: usize = 1;
+    _ = .{ &array, &len };
+    const sentinel: ??u32 = @as(?u32, null);
+    try expect(array[0..len :sentinel].len == 1);
 
     // An `f80` only writes the first 10 bytes, so the bytes after a `u80` at the same address can be different.
     if (builtin.zig_backend == .stage2_c and builtin.cpu.arch.isX86()) {

@@ -196,6 +196,10 @@ pub const Feature = enum {
     /// Replace `mod` and `mod_optimized` of floats and vectors of floats with `rem`, comparisons, `add` and `sub`
     /// of the scalars.
     expand_float_mod,
+    /// Replace `cmp_eq`, `cmp_neq` and their `_optimized` variants of optionals like `??u32` with checks for null at
+    /// each level and a comparison of the innermost payloads. This does not include optionals like `??*T`, because
+    /// `?*T` is compared like a pointer.
+    expand_nested_optional_cmp,
 
     /// Replace `load` from a packed pointer with a non-packed `load`, `shr`, `truncate`.
     /// Currently assumes little endian and a specific integer layout where the lsb of every integer is the lsb of the
@@ -935,6 +939,9 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
                         .block,
                         try l.softFloatCmpBlockPayload(inst, ty, air_tag.toCmpOp().?, bin_op.lhs, bin_op.rhs),
                     );
+                }
+                if (l.features.has(.expand_nested_optional_cmp) and isNestedOptional(ty, zcu)) {
+                    continue :inst l.replaceInst(inst, .block, try l.optionalCmpBlockPayload(inst, air_tag));
                 }
             },
             inline .cmp_vector, .cmp_vector_optimized => |air_tag| {
@@ -4572,6 +4579,104 @@ fn softFloatCmpBlockPayload(
     const result = try main_block.addSoftFloatCmp(l, float_ty, op, lhs, rhs);
     main_block.addBr(l, orig_inst, result);
 
+    return .{ .ty_pl = .{
+        .ty = .bool,
+        .payload = try l.addBlockBody(main_block.body()),
+    } };
+}
+
+/// Whether the payload of the optional `ty` is an optional that has a flag for null.
+fn isNestedOptional(ty: Type, zcu: *const Zcu) bool {
+    if (ty.zigTypeTag(zcu) != .optional) return false;
+    const payload_ty = ty.optionalChild(zcu);
+    return payload_ty.zigTypeTag(zcu) == .optional and !payload_ty.optionalReprIsPayload(zcu) and payload_ty.hasRuntimeBits(zcu);
+}
+
+/// The operands are optionals that have a payload and a flag for null. If that is also true for the payloads, their
+/// comparison is replaced as well.
+fn optionalCmpBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index, air_tag: Air.Inst.Tag) Error!Air.Inst.Data {
+    const zcu = l.pt.zcu;
+    const lhs, const rhs = operands: {
+        const bin_op = l.air_instructions.items(.data)[@backingInt(orig_inst)].bin_op;
+        // If only one is comptime-known, it is `rhs`.
+        break :operands if (bin_op.lhs.toInterned() == null) .{ bin_op.lhs, bin_op.rhs } else .{ bin_op.rhs, bin_op.lhs };
+    };
+    const payload_ty = l.typeOf(lhs).optionalChild(zcu);
+    const one_is_null: Air.Inst.Ref, const compare_with_null: Air.Inst.Tag = switch (air_tag.toCmpOp().?) {
+        else => unreachable,
+        .eq => .{ .bool_false, .is_null },
+        .neq => .{ .bool_true, .is_non_null },
+    };
+
+    // %orig = block({
+    //   %1 = is_non_null(%lhs)
+    //   %2 = cond_br(%1, {
+    //     %3 = is_non_null(%rhs)
+    //     %4 = cond_br(%3, {
+    //       %5 = optional_payload(%lhs)
+    //       %6 = optional_payload(%rhs)
+    //       %7 = cmp_eq(%5, %6)
+    //       %8 = br(%orig, %7)
+    //     }, {
+    //       %9 = br(%orig, @bool_false)
+    //     })
+    //   }, {
+    //     %10 = is_null(%rhs)
+    //     %11 = br(%orig, %10)
+    //   })
+    // })
+    var inst_buf: [11]Air.Inst.Index = undefined;
+    var main_block: Block = .init(&inst_buf);
+    try l.air_instructions.ensureUnusedCapacity(zcu.gpa, inst_buf.len);
+
+    const known_rhs_payload: ?Air.Inst.Ref = known: {
+        const rhs_val: Value = .fromInterned(rhs.toInterned() orelse break :known null);
+        const result: Air.Inst.Ref = if (rhs_val.isUndef(zcu))
+            .undef_bool
+        else if (rhs_val.optionalValue(zcu)) |payload|
+            break :known .fromValue(payload)
+        else
+            main_block.addUnOp(l, compare_with_null, lhs).toRef();
+        main_block.addBr(l, orig_inst, result);
+        _ = main_block.stealRemainingCapacity();
+        return .{ .ty_pl = .{
+            .ty = .bool,
+            .payload = try l.addBlockBody(main_block.body()),
+        } };
+    };
+
+    const lhs_has_payload = main_block.addUnOp(l, .is_non_null, lhs).toRef();
+    var lhs_br: CondBr = .init(l, lhs_has_payload, &main_block, .{});
+    lhs_br.else_block = .init(main_block.stealRemainingCapacity());
+    lhs_br.else_block.addBr(l, orig_inst, if (known_rhs_payload == null)
+        lhs_br.else_block.addUnOp(l, compare_with_null, rhs).toRef()
+    else
+        one_is_null);
+    lhs_br.then_block = .init(lhs_br.else_block.stealRemainingCapacity());
+
+    var rhs_br: ?CondBr = null;
+    if (known_rhs_payload == null) {
+        const rhs_has_payload = lhs_br.then_block.addUnOp(l, .is_non_null, rhs).toRef();
+        rhs_br = .init(l, rhs_has_payload, &lhs_br.then_block, .{});
+        rhs_br.?.else_block = .init(lhs_br.then_block.stealRemainingCapacity());
+        rhs_br.?.else_block.addBr(l, orig_inst, one_is_null);
+        rhs_br.?.then_block = .init(rhs_br.?.else_block.stealRemainingCapacity());
+    }
+
+    const payload_block = if (rhs_br) |*br| &br.then_block else &lhs_br.then_block;
+    const lhs_payload = payload_block.addTyOp(l, .optional_payload, payload_ty, lhs).toRef();
+    const rhs_payload = known_rhs_payload orelse payload_block.addTyOp(l, .optional_payload, payload_ty, rhs).toRef();
+    const payload_cmp = payload_block.addBinOp(l, air_tag, lhs_payload, rhs_payload);
+    payload_block.addBr(l, orig_inst, payload_cmp.toRef());
+    _ = payload_block.stealRemainingCapacity();
+
+    if (rhs_br) |br| try br.finish(l);
+    try lhs_br.finish(l);
+    if (payload_ty.zigTypeTag(zcu) == .optional and !payload_ty.optionalReprIsPayload(zcu) and
+        payload_ty.optionalChild(zcu).hasRuntimeBits(zcu))
+    {
+        _ = l.replaceInst(payload_cmp, .block, try l.optionalCmpBlockPayload(payload_cmp, air_tag));
+    }
     return .{ .ty_pl = .{
         .ty = .bool,
         .payload = try l.addBlockBody(main_block.body()),
