@@ -288,6 +288,92 @@ test "equality compare optionals of numbers of many sizes" {
     }
 }
 
+test "equality compare optionals of vectors" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn eql(comptime T: type, x: *const ?T, y: *const ?T) bool {
+            return x.* == y.*;
+        }
+        noinline fn differ(comptime T: type, x: *const ?T, y: *const ?T) bool {
+            return x.* != y.*;
+        }
+        fn check(comptime T: type, comptime x: ?T, comptime y: ?T, comptime equal: bool) !void {
+            comptime assert((x == y) == equal and (x != y) == !equal);
+            var runtime_x = x;
+            var runtime_y = y;
+            _ = .{ &runtime_x, &runtime_y };
+            try expect(eql(T, &runtime_x, &runtime_y) == equal);
+            try expect(differ(T, &runtime_x, &runtime_y) == !equal);
+            // One operand is comptime-known.
+            try expect((runtime_x == y) == equal and (runtime_x != y) == !equal);
+            try expect((x == runtime_y) == equal and (x != runtime_y) == !equal);
+        }
+        fn checkLen(comptime len: comptime_int, comptime T: type, comptime one: T, comptime two: T) !void {
+            const V = @Vector(len, T);
+            const x: V = @splat(one);
+            comptime var elems: [len]T = @splat(one);
+            elems[len - 1] = two;
+            const last_differs: V = elems;
+            try check(V, x, x, true);
+            try check(V, x, last_differs, false);
+            try check(V, x, @as(V, @splat(two)), false);
+            try check(V, x, null, false);
+            try check(V, null, x, false);
+            try check(V, null, null, true);
+            // `null` and an optional that is null are different.
+            try check(?V, x, x, true);
+            try check(?V, x, last_differs, false);
+            try check(?V, @as(?V, null), null, false);
+            try check(?V, @as(?V, null), @as(?V, null), true);
+            try check(?V, @as(?V, null), x, false);
+        }
+    };
+    try S.checkLen(1, u32, 1, 2);
+    try S.checkLen(2, u32, 1, 2);
+    try S.checkLen(3, u8, 1, 2);
+    try S.checkLen(4, i64, -1, 2);
+    try S.checkLen(5, bool, true, false);
+    try S.checkLen(16, u8, 1, 129);
+    try S.checkLen(2, u128, 1, 1 << 100);
+    try S.checkLen(4, f32, 1.5, 2);
+    try S.checkLen(3, f64, 1.5, 2);
+    try S.checkLen(2, *const u8, &1, &2);
+    try S.checkLen(3, ?*const u8, &1, null);
+
+    const V = @Vector(2, f32);
+    const nan = std.math.nan(f32);
+    try S.check(V, .{ 0.0, 1 }, .{ -0.0, 1 }, true);
+    try S.check(V, .{ nan, 1 }, .{ nan, 1 }, false);
+    try S.check(f32, 0.0, -0.0, true);
+    try S.check(f32, nan, nan, false);
+
+    const Empty = @Vector(0, u32);
+    try S.check(Empty, .{}, .{}, true);
+    try S.check(Empty, .{}, null, false);
+
+    // The payload of a null optional does not matter.
+    var x: ?@Vector(2, u32) = .{ 1, 2 };
+    var y: ?@Vector(2, u32) = .{ 3, 4 };
+    const x_payload = &x.?;
+    const y_payload = &y.?;
+    x = null;
+    x_payload.* = .{ 1, 2 };
+    try expect(x != y and !(x == y));
+    y = null;
+    y_payload.* = .{ 3, 4 };
+    try expect(x == y and !(x != y));
+
+    var array: [2]?@Vector(2, u32) = .{ null, .{ 1, 2 } };
+    var len: usize = 1;
+    _ = .{ &array, &len };
+    const sentinel: ?@Vector(2, u32) = .{ 1, 2 };
+    try expect(array[0..len :sentinel].len == 1);
+}
+
 test "compare optionals with modified payloads" {
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
 

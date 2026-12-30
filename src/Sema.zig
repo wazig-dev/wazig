@@ -15909,8 +15909,107 @@ fn cmpSelf(
     if (resolved_type.zigTypeTag(zcu) == .vector) {
         return block.addCmpVector(casted_lhs, casted_rhs, op);
     }
+    if (isOptionalVector(resolved_type, zcu)) {
+        const is_equal = try sema.optionalVectorsEqual(block, src, casted_lhs, casted_rhs);
+        return if (op == .eq) is_equal else block.addTyOp(.not, .bool, is_equal);
+    }
     const tag = Air.Inst.Tag.fromCmpOp(op, block.float_mode == .optimized);
     return block.addBinOp(tag, casted_lhs, casted_rhs);
+}
+
+fn isOptionalVector(ty: Type, zcu: *const Zcu) bool {
+    if (ty.zigTypeTag(zcu) != .optional) return false;
+    const payload_ty = ty.optionalChild(zcu);
+    return payload_ty.zigTypeTag(zcu) == .vector or isOptionalVector(payload_ty, zcu);
+}
+
+/// Backends can only compare vectors element by element. Optionals with a vector are equal if both are null, or
+/// if all elements are equal. At least one operand is runtime-known.
+fn optionalVectorsEqual(
+    sema: *Sema,
+    parent_block: *Block,
+    src: LazySrcLoc,
+    lhs: Air.Inst.Ref,
+    rhs: Air.Inst.Ref,
+) CompileError!Air.Inst.Ref {
+    const pt = sema.pt;
+    const zcu = pt.zcu;
+    const gpa = sema.gpa;
+    const payload_ty = sema.typeOf(lhs).optionalChild(zcu);
+
+    var known_lhs: ?Value = null;
+    if (sema.resolveValue(lhs)) |val| {
+        if (val.isUndef(zcu)) return .undef_bool;
+        known_lhs = val.optionalValue(zcu) orelse return sema.analyzeIsNull(parent_block, src, rhs, false);
+    }
+    var known_rhs: ?Value = null;
+    if (sema.resolveValue(rhs)) |val| {
+        if (val.isUndef(zcu)) return .undef_bool;
+        known_rhs = val.optionalValue(zcu) orelse return sema.analyzeIsNull(parent_block, src, lhs, false);
+    }
+
+    const block_inst: Air.Inst.Index = @fromBackingInt(@intCast(sema.air_instructions.len));
+    try sema.air_instructions.append(gpa, .{
+        .tag = .block,
+        .data = .{ .ty_pl = .{
+            .ty = .bool,
+            .payload = undefined,
+        } },
+    });
+
+    var child_block = parent_block.makeSubBlock();
+    child_block.runtime_loop = null;
+    child_block.runtime_cond = src;
+    child_block.runtime_index.increment();
+    defer child_block.instructions.deinit(gpa);
+
+    var payload_block = child_block.makeSubBlock();
+    defer payload_block.instructions.deinit(gpa);
+
+    var null_block = child_block.makeSubBlock();
+    defer null_block.instructions.deinit(gpa);
+
+    const lhs_has_payload = try sema.analyzeIsNull(&child_block, src, lhs, true);
+    const rhs_has_payload = try sema.analyzeIsNull(&child_block, src, rhs, true);
+    const have_payloads = if (known_lhs != null)
+        rhs_has_payload
+    else if (known_rhs != null)
+        lhs_has_payload
+    else
+        try child_block.addBinOp(.bit_and, lhs_has_payload, rhs_has_payload);
+
+    const are_both_null: Air.Inst.Ref = if (known_lhs != null or known_rhs != null)
+        .bool_false
+    else
+        try null_block.addBinOp(.cmp_eq, lhs_has_payload, rhs_has_payload);
+    _ = try null_block.addBr(block_inst, are_both_null);
+
+    const are_payloads_equal: Air.Inst.Ref = if (try payload_ty.onePossibleValue(pt)) |_| .bool_true else equal: {
+        const lhs_payload: Air.Inst.Ref = if (known_lhs) |val|
+            .fromValue(val)
+        else
+            try payload_block.addTyOp(.optional_payload, payload_ty, lhs);
+        const rhs_payload: Air.Inst.Ref = if (known_rhs) |val|
+            .fromValue(val)
+        else
+            try payload_block.addTyOp(.optional_payload, payload_ty, rhs);
+        if (payload_ty.zigTypeTag(zcu) == .optional) {
+            break :equal try sema.optionalVectorsEqual(&payload_block, src, lhs_payload, rhs_payload);
+        }
+        const are_elems_equal = try payload_block.addCmpVector(lhs_payload, rhs_payload, .eq);
+        break :equal try payload_block.addReduce(are_elems_equal, .And);
+    };
+    _ = try payload_block.addBr(block_inst, are_payloads_equal);
+
+    return sema.finishCondBr(
+        parent_block,
+        &child_block,
+        &payload_block,
+        &null_block,
+        have_payloads,
+        block_inst,
+        .{ .true = .none, .false = .none, .then_cov = .none, .else_cov = .none },
+    );
 }
 
 /// cmp_eq (x, false) => not(x)
@@ -26268,7 +26367,10 @@ fn addSafetyCheckSentinelMismatch(
     const ok: Air.Inst.Ref = if (sentinel_ty.zigTypeTag(zcu) == .vector) ok: {
         const elementwise = try parent_block.addCmpVector(expected_sentinel, actual_sentinel, .eq);
         break :ok try parent_block.addReduce(elementwise, .And);
-    } else try parent_block.addBinOp(.cmp_eq, expected_sentinel, actual_sentinel);
+    } else if (isOptionalVector(sentinel_ty, zcu))
+        try sema.optionalVectorsEqual(parent_block, src, expected_sentinel, actual_sentinel)
+    else
+        try parent_block.addBinOp(.cmp_eq, expected_sentinel, actual_sentinel);
 
     return addSafetyCheckCall(sema, parent_block, src, ok, .@"panic.sentinelMismatch", &.{
         expected_sentinel, actual_sentinel,
@@ -34795,11 +34897,38 @@ fn compareScalar(
     if (coerced_lhs.isFloat(zcu) or coerced_rhs.isFloat(zcu))
         return Value.compareHetero(coerced_lhs, op, coerced_rhs, zcu);
 
+    if (ty.zigTypeTag(zcu) == .optional) switch (op) {
+        .eq => return sema.optionalValuesEqual(coerced_lhs, coerced_rhs, ty),
+        .neq => return !try sema.optionalValuesEqual(coerced_lhs, coerced_rhs, ty),
+        else => {}, // optional pointers in vectors
+    };
+
     switch (op) {
         .eq => return Value.eql(coerced_lhs, coerced_rhs, ty, zcu),
         .neq => return !Value.eql(coerced_lhs, coerced_rhs, ty, zcu),
         else => return Value.compareHetero(coerced_lhs, op, coerced_rhs, zcu),
     }
+}
+
+/// Like at runtime, the payloads are compared with `==`, which matters for floats.
+fn optionalValuesEqual(sema: *Sema, lhs: Value, rhs: Value, optional_ty: Type) CompileError!bool {
+    const pt = sema.pt;
+    const zcu = pt.zcu;
+    const lhs_payload = lhs.optionalValue(zcu) orelse return rhs.optionalValue(zcu) == null;
+    const rhs_payload = rhs.optionalValue(zcu) orelse return false;
+    const payload_ty = optional_ty.optionalChild(zcu);
+    if (payload_ty.zigTypeTag(zcu) != .vector) return sema.payloadsEqual(lhs_payload, rhs_payload, payload_ty);
+    for (0..payload_ty.vectorLen(zcu)) |i| {
+        const lhs_elem = try lhs_payload.elemValue(pt, i);
+        const rhs_elem = try rhs_payload.elemValue(pt, i);
+        if (!try sema.payloadsEqual(lhs_elem, rhs_elem, payload_ty.childType(zcu))) return false;
+    }
+    return true;
+}
+
+fn payloadsEqual(sema: *Sema, lhs: Value, rhs: Value, ty: Type) CompileError!bool {
+    if (lhs.isUndef(sema.pt.zcu) or rhs.isUndef(sema.pt.zcu)) return lhs.eql(rhs, ty, sema.pt.zcu);
+    return sema.compareScalar(lhs, .eq, rhs, ty);
 }
 
 fn valuesEqual(
