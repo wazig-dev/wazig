@@ -98,6 +98,8 @@ fn legalizeFeaturesBase() *const Air.Legalize.Features {
         .expand_packed_agg_field_val,
         .expand_packed_aggregate_init,
         .expand_packed_atomic_min_max,
+        .expand_wide_float_atomics,
+        .expand_f16_atomic_rmw,
         .expand_array_splat,
         .expand_array_to_vector,
         .array_vector_to_bit_cast,
@@ -169112,7 +169114,9 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 var ops = try cg.tempsFromOperands(inst, .{ extra.ptr, extra.expected_value, extra.new_value });
                 var res: [2]Temp = undefined;
                 const elem_ty = ty_pl.ty.childType(zcu);
-                const has_undefined_bits = switch (elem_ty.zigTypeTag(zcu)) {
+                // The same bytes can also be an `f80`, whose padding has any value.
+                const is_padded_wide_int = elem_ty.isAbiInt(zcu) and elem_ty.bitSize(zcu) > 64 and elem_ty.bitSize(zcu) < 128;
+                const has_undefined_bits = is_padded_wide_int or switch (elem_ty.zigTypeTag(zcu)) {
                     .@"struct", .@"union" => elem_ty.bitSize(zcu) != elem_ty.abiSize(zcu) * 8,
                     else => false,
                 };
@@ -169376,6 +169380,21 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     }),
                     else => |e| return e,
                 };
+                if (is_padded_wide_int) {
+                    const pair = res[0].tracking(cg).short.register_pair;
+                    const pair_locks = cg.register_manager.lockRegs(2, pair);
+                    defer for (pair_locks) |pair_lock| if (pair_lock) |lock| cg.register_manager.unlockReg(lock);
+                    // The shifts change the flags, which are a part of the result.
+                    const flag_reg = (try cg.register_manager.allocReg(null, abi.RegisterClass.gp)).to8();
+                    const shift: Immediate = .u(128 - elem_ty.bitSize(zcu));
+                    try cg.asmSetccRegister(.ne, flag_reg, .none);
+                    try cg.asmRegisterImmediate(.{ ._l, .sh }, pair[1].to64(), shift);
+                    try cg.asmRegisterImmediate(.{ ._r, switch (elem_ty.intInfo(zcu).signedness) {
+                        .signed => .sa,
+                        .unsigned => .sh,
+                    } }, pair[1].to64(), shift);
+                    try cg.asmRegisterRegister(.{ ._, .@"test" }, flag_reg, flag_reg);
+                }
                 if (!ty_pl.ty.optionalReprIsPayload(zcu))
                     try res[0].withOverflow(&res[1], ty_pl.ty, cg);
                 try res[0].finish(inst, &.{ extra.ptr, extra.expected_value, extra.new_value }, &ops, cg);
@@ -180133,11 +180152,11 @@ fn airBitCast(self: *CodeGen, inst: Air.Inst.Index) !void {
 fn atomicWrap(self: *CodeGen, ty: Type, reg: Register) !void {
     const int_info = ty.intInfo(self.pt.zcu);
     const shift: MCValue = .{ .immediate = 64 - int_info.bits % 64 };
-    try self.genShiftBinOpMir(.{ ._l, .sh }, .usize, .{ .register = reg }, .u8, shift);
+    try self.genShiftBinOpMir(.{ ._l, .sh }, .u64, .{ .register = reg }, .u8, shift);
     try self.genShiftBinOpMir(.{ ._r, switch (int_info.signedness) {
         .signed => .sa,
         .unsigned => .sh,
-    } }, .usize, .{ .register = reg }, .u8, shift);
+    } }, .u64, .{ .register = reg }, .u8, shift);
 }
 
 fn atomicOp(
@@ -180413,6 +180432,11 @@ fn atomicOp(
                     .reg = try self.copyToTmpRegister(.usize, val_mcv.address()),
                 } },
             };
+            const val_mem_lock = switch (val_mem_mcv) {
+                .indirect => |reg_off| self.register_manager.lockReg(reg_off.reg),
+                else => null,
+            };
+            defer if (val_mem_lock) |lock| self.register_manager.unlockReg(lock);
             const val_lo_mem = try val_mem_mcv.mem(self, .{ .size = .qword });
             const val_hi_mem = try val_mem_mcv.address().offset(8).deref().mem(self, .{ .size = .qword });
             if (rmw_op orelse .Xchg != .Xchg) {
@@ -180468,6 +180492,8 @@ fn atomicOp(
                         },
                     };
 
+                    // The padding in memory can have any value.
+                    if (val_ty.isAbiInt(zcu) and val_ty.intInfo(zcu).bits % 64 != 0) try self.atomicWrap(val_ty, .rcx);
                     const tmp_reg = try self.copyToTmpRegister(.usize, .{ .register = .rcx });
                     const tmp_lock = self.register_manager.lockRegAssumeUnused(tmp_reg);
                     defer self.register_manager.unlockReg(tmp_lock);
@@ -180483,6 +180509,8 @@ fn atomicOp(
             _ = try self.asmJccReloc(.ne, loop);
 
             if (unused) return .unreach;
+            // The padding in memory can have any value.
+            if (val_ty.isAbiInt(zcu) and val_ty.intInfo(zcu).bits % 64 != 0) try self.atomicWrap(val_ty, .rdx);
             const dst_mcv = try self.allocTempRegOrMem(val_ty, false);
             try self.asmMemoryRegister(.{ ._, .mov }, .{
                 .base = .{ .frame = dst_mcv.load_frame.index },
@@ -180529,6 +180557,7 @@ fn airAtomicLoad(self: *CodeGen, inst: Air.Inst.Index) !void {
     const atomic_load = self.air.instructions.items(.data)[@backingInt(inst)].atomic_load;
     const result: MCValue = result: {
         const ptr_ty = self.typeOf(atomic_load.ptr);
+        if (ptr_ty.childType(self.pt.zcu).abiSize(self.pt.zcu) > 8) break :result try self.atomicLoad128(inst, atomic_load.ptr);
         const ptr_mcv = try self.resolveInst(atomic_load.ptr);
         const ptr_lock = switch (ptr_mcv) {
             .register => |reg| self.register_manager.lockRegAssumeUnused(reg),
@@ -180550,6 +180579,44 @@ fn airAtomicLoad(self: *CodeGen, inst: Air.Inst.Index) !void {
         break :result if (unused) .unreach else dst_mcv;
     };
     return self.finishAir(inst, result, .{ atomic_load.ptr, .none, .none });
+}
+
+fn atomicLoad128(self: *CodeGen, inst: Air.Inst.Index, ptr_ref: Air.Inst.Ref) !MCValue {
+    const zcu = self.pt.zcu;
+    const ptr_ty = self.typeOf(ptr_ref);
+    const val_ty = ptr_ty.childType(zcu);
+    const needs_wrap = val_ty.isAbiInt(zcu) and val_ty.intInfo(zcu).bits % 64 != 0;
+
+    try self.spillEflagsIfOccupied();
+    try self.spillRegisters(&.{ .rax, .rdx, .rbx, .rcx });
+    const reg_locks = self.register_manager.lockRegsAssumeUnused(4, .{ .rax, .rdx, .rbx, .rcx });
+    defer for (reg_locks) |lock| self.register_manager.unlockReg(lock);
+
+    const ptr_reg = try self.copyToTmpRegister(ptr_ty, try self.resolveInst(ptr_ref));
+    const ptr_lock = self.register_manager.lockReg(ptr_reg);
+    defer if (ptr_lock) |lock| self.register_manager.unlockReg(lock);
+    const ptr_mem: Memory = .{ .base = .{ .reg = ptr_reg.to64() }, .mod = .{ .rm = .{ .size = .xword } } };
+
+    if (self.hasFeature(.avx)) {
+        // With AVX, an aligned load of 16 bytes is atomic.
+        const val_reg = (try self.register_manager.allocReg(null, abi.RegisterClass.sse)).to128();
+        try self.asmRegisterMemory(.{ .v_dqa, .mov }, val_reg, ptr_mem);
+        try self.asmRegisterRegister(.{ .v_q, .mov }, .rax, val_reg);
+        try self.asmRegisterRegisterImmediate(.{ .vp_q, .extr }, .rdx, val_reg, .u(1));
+    } else {
+        // This stores the value again if it is zero, and otherwise only loads it.
+        for ([_]Register{ .eax, .edx, .ebx, .ecx }) |reg| try self.asmRegisterRegister(.{ ._, .xor }, reg, reg);
+        try self.asmMemory(.{ .@"lock _16b", .cmpxchg }, ptr_mem);
+    }
+    if (self.liveness.isUnused(inst)) return .unreach;
+    if (needs_wrap) try self.atomicWrap(val_ty, .rdx);
+
+    const dst_mcv = try self.allocRegOrMem(inst, false);
+    for ([_]Register{ .rax, .rdx }, 0..) |reg, limb_index| try self.asmMemoryRegister(.{ ._, .mov }, .{
+        .base = .{ .frame = dst_mcv.load_frame.index },
+        .mod = .{ .rm = .{ .size = .qword, .disp = dst_mcv.load_frame.off + @as(i32, @intCast(8 * limb_index)) } },
+    }, reg);
+    return dst_mcv;
 }
 
 fn airAtomicStore(self: *CodeGen, inst: Air.Inst.Index, order: std.lang.AtomicOrder) !void {
@@ -184061,6 +184128,19 @@ const Temp = struct {
                         try dst.tracking(cg).short.mem(cg, .{
                             .size = .byte,
                             .disp = opts.disp + first_size,
+                        }),
+                        .none,
+                    );
+                },
+                .register_pair_overflow => |val_rpo| {
+                    assert(!val_ty.optionalReprIsPayload(zcu));
+                    const payload_ty = val_ty.optionalChild(zcu);
+                    try dst.writeRegs(opts.disp, payload_ty, &val_rpo.pair, cg);
+                    try cg.asmSetccMemory(
+                        val_rpo.eflags,
+                        try dst.tracking(cg).short.mem(cg, .{
+                            .size = .byte,
+                            .disp = opts.disp + @as(i32, @intCast(payload_ty.abiSize(zcu))),
                         }),
                         .none,
                     );

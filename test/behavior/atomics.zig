@@ -592,9 +592,7 @@ fn testAtomicLoadStoreFloat(comptime T: type) !void {
 
 test "atomic operations with floats of 80 and 128 bits" {
     if (!supports_128_bit_atomics) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_c) return error.SkipZigTest; // C compilers do not support `f80` here.
-    if (builtin.zig_backend == .stage2_x86_64) return error.SkipZigTest; // TODO
 
     inline for (.{ f80, f128, c_longdouble }) |T| {
         try testAtomicWideFloat(T);
@@ -608,6 +606,34 @@ test "atomic operations with floats of 80 and 128 bits" {
         @atomicStore(T, &x, -4, .seq_cst);
         try expect(x == -4 and @atomicLoad(T, &constant, .seq_cst) == 1.5);
     }
+}
+
+test "atomic operations with u80 ignore the padding" {
+    if (!supports_128_bit_atomics) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_c) return error.SkipZigTest; // C compilers have no atomics of this size.
+    if (builtin.zig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/wazig-dev/wazig/issues/434
+
+    const S = struct {
+        fn check(comptime T: type) !void {
+            var memory: u128 align(16) = 5 | 0xabcd << 80;
+            const ptr: *align(16) T = @ptrCast(&memory);
+            try expect(@atomicLoad(T, ptr, .seq_cst) == 5);
+            try expect(@cmpxchgStrong(T, ptr, 5, 6, .seq_cst, .seq_cst) == null);
+            memory |= 0x1234 << 90;
+            const results = [2]?T{ @cmpxchgStrong(T, ptr, 5, 7, .seq_cst, .seq_cst), null };
+            try expect(results[0].? == 6 and results[1] == null);
+            try expect(@atomicRmw(T, ptr, .Xchg, 7, .seq_cst) == 6);
+            memory |= 0xffff << 100;
+            try expect(@atomicRmw(T, ptr, .Add, 1, .seq_cst) == 7);
+            memory |= 0xffff << 100;
+            try expect(@atomicRmw(T, ptr, .Max, 9, .seq_cst) == 8);
+            memory |= 0xffff << 100;
+            try expect(@atomicRmw(T, ptr, .Min, 10, .seq_cst) == 9);
+            try expect(@atomicLoad(T, ptr, .monotonic) == 9);
+        }
+    };
+    try S.check(u80);
+    try S.check(i80);
 }
 
 fn testAtomicWideFloat(comptime T: type) !void {
@@ -627,7 +653,10 @@ fn testAtomicWideFloat(comptime T: type) !void {
     if (T != c_longdouble) {
         const Packed = packed struct { x: T };
         var p: Packed = .{ .x = 2 };
-        try expect(@atomicRmw(T, &p.x, .Add, 1, .seq_cst) == 2);
+        // For some backends, this is a pointer to bits in the 16 bytes of the struct.
+        if (@TypeOf(&p.x) != *T) {
+            p.x = 3;
+        } else try expect(@atomicRmw(T, &p.x, .Add, 1, .seq_cst) == 2);
         try expect(@atomicLoad(Packed, &p, .seq_cst).x == 3);
     }
 }

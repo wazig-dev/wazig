@@ -9462,15 +9462,23 @@ fn atomicCmpxchg128(isel: *Select, result_ty: ZigType, extra: Air.Cmpxchg, dst: 
     const ptr = ptr_mat.ra.x();
     const segment: ForwardSegment = .begin(isel);
     try isel.emit(.ldxp(old.lo.x(), old.hi.x(), ptr, acquire));
+    const int_info = ty.intInfo(zcu);
+    // The bits above the integer can be undefined in memory.
+    if (int_info.bits < 128) {
+        const hi_info: std.lang.Type.Int = .{ .signedness = int_info.signedness, .bits = int_info.bits - 64 };
+        try isel.normalizeIntReg(old.hi, old.hi, hi_info);
+        try isel.normalizeIntReg(status, expected_hi.ra, hi_info);
+    }
+    const compared_hi = if (int_info.bits < 128) status else expected_hi.ra;
     try isel.emit(.subs(.xzr, old.lo.x(), .{ .register = expected_lo.ra.x() }));
-    try isel.emit(.ccmp(old.hi.x(), .{ .register = expected_hi.ra.x() }, .{ .n = false, .z = false, .c = false, .v = false }, .eq));
+    try isel.emit(.ccmp(old.hi.x(), .{ .register = compared_hi.x() }, .{ .n = false, .z = false, .c = false, .v = false }, .eq));
     try isel.emit(.@"b."(.ne, 5 << 2));
     try isel.emit(.stxp(status.w(), new_lo.ra.x(), new_hi.ra.x(), ptr, release));
-    try isel.emit(.cbnz(status.w(), -5 << 2));
+    try isel.emit(.cbnz(status.w(), @intCast(segment.offsetTo(isel, segment.start))));
     try isel.emit(.orr(flag.w(), .wzr, .{ .register = .wzr }));
     try isel.emit(.b(4 << 2));
     try isel.emit(.stxp(status.w(), old.lo.x(), old.hi.x(), ptr, release));
-    try isel.emit(.cbnz(status.w(), -9 << 2));
+    try isel.emit(.cbnz(status.w(), @intCast(segment.offsetTo(isel, segment.start))));
     try isel.emit(.movz(flag.w(), 1, .{ .lsl = .@"0" }));
     segment.end(isel);
     try new_hi.finish(isel);

@@ -229,6 +229,11 @@ pub const Feature = enum {
     /// For backends that would compare the bits above the fields, which can be undefined, or ignore
     /// that the backing integer can be signed.
     expand_packed_atomic_min_max,
+    /// Replace atomic operations with floats of 80 and 128 bits with the ones of a 128-bit integer. The
+    /// arithmetic ones become a loop of `cmpxchg_weak`.
+    expand_wide_float_atomics,
+    /// Replace `atomic_rmw` with `.Add`, `.Sub`, `.Max` and `.Min` of `f16` with a loop of `cmpxchg_weak`.
+    expand_f16_atomic_rmw,
 
     /// Replace all arithmetic operations on 16-bit floating-point types with calls to soft-float
     /// routines in compiler_rt, including `fptrunc`/`fpext`/`float_from_int`/`int_from_float`
@@ -1059,10 +1064,27 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
             } else if (l.features.has(.expand_array_to_vector)) {
                 continue :inst l.replaceInst(inst, .block, try l.arrayToVectorBlockPayload(inst));
             },
+            .atomic_load,
+            .atomic_store_unordered,
+            .atomic_store_monotonic,
+            .atomic_store_release,
+            .atomic_store_seq_cst,
+            => |air_tag| if (l.features.has(.expand_wide_float_atomics)) {
+                const data = l.air_instructions.items(.data)[@backingInt(inst)];
+                const ty = if (air_tag == .atomic_load) l.typeOfIndex(inst) else l.typeOf(data.bin_op.rhs);
+                if (ty.isRuntimeFloat() and ty.floatBits(zcu.getTarget()) > 64)
+                    continue :inst l.replaceInst(inst, .block, try l.floatAtomicBlockPayload(inst, air_tag));
+            },
             .atomic_rmw => {
                 const pl_op = l.air_instructions.items(.data)[@backingInt(inst)].pl_op;
                 const ty = l.typeOfIndex(inst);
-                const expand = switch (l.extraData(Air.AtomicRmw, pl_op.payload).data.op()) {
+                const op = l.extraData(Air.AtomicRmw, pl_op.payload).data.op();
+                if (ty.isRuntimeFloat() and switch (ty.floatBits(zcu.getTarget())) {
+                    else => false,
+                    16 => op != .Xchg and l.features.has(.expand_f16_atomic_rmw),
+                    80, 128 => l.features.has(.expand_wide_float_atomics),
+                }) continue :inst l.replaceInst(inst, .block, try l.floatAtomicBlockPayload(inst, .atomic_rmw));
+                const expand = switch (op) {
                     .Add, .Sub, .Nand => l.features.has(.expand_padded_atomic_rmw) and
                         ty.isAbiInt(zcu) and ty.bitSize(zcu) != 8 * ty.abiSize(zcu),
                     .Max, .Min => l.features.has(.expand_packed_atomic_min_max) and ty.zigTypeTag(zcu) == .@"struct",
@@ -1150,11 +1172,6 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
             .memmove,
             .cmpxchg_weak,
             .cmpxchg_strong,
-            .atomic_load,
-            .atomic_store_unordered,
-            .atomic_store_monotonic,
-            .atomic_store_release,
-            .atomic_store_seq_cst,
             .is_named_enum_value,
             .tag_name,
             .error_name,
@@ -3397,6 +3414,150 @@ fn atomicRmwBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index) Error!Air.Inst
         .payload = try l.addBlockBody(main_block.body()),
     } };
 }
+
+/// Does the atomic operation with an integer that has all bits of the float in memory.
+fn floatAtomicBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index, air_tag: Air.Inst.Tag) Error!Air.Inst.Data {
+    const pt = l.pt;
+    const zcu = pt.zcu;
+
+    const orig = l.air_instructions.items(.data)[@backingInt(orig_inst)];
+    const ptr, const operand: ?Air.Inst.Ref = switch (air_tag) {
+        else => .{ orig.bin_op.lhs, orig.bin_op.rhs },
+        .atomic_load => .{ orig.atomic_load.ptr, null },
+        .atomic_rmw => .{ orig.pl_op.operand, l.extraData(Air.AtomicRmw, orig.pl_op.payload).data.operand },
+    };
+    const float_ty = if (operand) |ref| l.typeOf(ref) else l.typeOfIndex(orig_inst);
+    const float: AtomicFloat = .{ .float_ty = float_ty, .bits_ty = switch (float_ty.floatBits(zcu.getTarget())) {
+        else => unreachable,
+        16 => .u16,
+        80 => .u80,
+        128 => .u128,
+    }, .mem_ty = if (float_ty.floatBits(zcu.getTarget()) == 16) .u16 else .u128 };
+    var ptr_info = l.typeOf(ptr).ptrInfo(zcu);
+    ptr_info.child = float.mem_ty.toIntern();
+    ptr_info.flags.size = .one;
+    ptr_info.flags.is_allowzero = false;
+    ptr_info.sentinel = .none;
+
+    var inst_buf: [21]Air.Inst.Index = undefined;
+    try l.air_instructions.ensureUnusedCapacity(zcu.gpa, inst_buf.len);
+    var main_block: Block = .init(&inst_buf);
+    const mem_ptr = main_block.addPtrCast(l, try pt.ptrType(ptr_info), ptr);
+
+    if (air_tag != .atomic_rmw) {
+        const result_ty: Type = if (operand) |ref| result_ty: {
+            _ = main_block.addBinOp(l, air_tag, mem_ptr, float.toMem(l, &main_block, ref));
+            main_block.addBr(l, orig_inst, .void_value);
+            break :result_ty .void;
+        } else result_ty: {
+            const val = main_block.add(l, .{
+                .tag = .atomic_load,
+                .data = .{ .atomic_load = .{ .ptr = mem_ptr, .order = orig.atomic_load.order } },
+            }).toRef();
+            main_block.addBr(l, orig_inst, float.fromMem(l, &main_block, val));
+            break :result_ty float_ty;
+        };
+        _ = main_block.stealRemainingCapacity();
+        return .{ .ty_pl = .{ .ty = result_ty, .payload = try l.addBlockBody(main_block.body()) } };
+    }
+
+    const extra = l.extraData(Air.AtomicRmw, orig.pl_op.payload).data;
+    const success_order = extra.ordering();
+    const op_tag: Air.Inst.Tag = switch (extra.op()) {
+        .Add => .add,
+        .Sub => .sub,
+        .Max => .max,
+        .Min => .min,
+        .Nand, .And, .Or, .Xor => unreachable, // not for floats
+        .Xchg => {
+            const operand_mem = float.toMem(l, &main_block, operand.?);
+            const old_mem = main_block.add(l, .{
+                .tag = .atomic_rmw,
+                .data = .{ .pl_op = .{
+                    .operand = mem_ptr,
+                    .payload = try l.addExtra(Air.AtomicRmw, .{ .operand = operand_mem, .flags = extra.flags }),
+                } },
+            }).toRef();
+            main_block.addBr(l, orig_inst, float.fromMem(l, &main_block, old_mem));
+            _ = main_block.stealRemainingCapacity();
+            return .{ .ty_pl = .{ .ty = float_ty, .payload = try l.addBlockBody(main_block.body()) } };
+        },
+    };
+    const failure_order: std.lang.AtomicOrder = switch (success_order) {
+        .release => .monotonic,
+        .acq_rel => .acquire,
+        else => |order| order,
+    };
+
+    // The same loop as in `atomicRmwBlockPayload`, but `cmpxchg_weak` compares the integers.
+    const old_ptr = main_block.addTy(l, .alloc, try pt.singleMutPtrType(float.mem_ty)).toRef();
+    const first_mem = main_block.add(l, .{
+        .tag = .atomic_load,
+        .data = .{ .atomic_load = .{ .ptr = mem_ptr, .order = .monotonic } },
+    }).toRef();
+    _ = main_block.addBinOp(l, .store, old_ptr, first_mem);
+
+    var loop: Loop = .init(l, &main_block);
+    loop.block = .init(main_block.stealRemainingCapacity());
+
+    const old_mem = loop.block.addTyOp(l, .load, float.mem_ty, old_ptr).toRef();
+    const old_float = float.fromMem(l, &loop.block, old_mem);
+    const new_float = loop.block.addBinOp(l, op_tag, old_float, operand.?).toRef();
+    const new_mem = float.toMem(l, &loop.block, new_float);
+    const result = loop.block.add(l, .{
+        .tag = .cmpxchg_weak,
+        .data = .{ .ty_pl = .{
+            .ty = try pt.optionalType(float.mem_ty.toIntern()),
+            .payload = try l.addExtra(Air.Cmpxchg, .{
+                .ptr = mem_ptr,
+                .expected_value = old_mem,
+                .new_value = new_mem,
+                .flags = @as(u32, @backingInt(success_order)) | @as(u32, @backingInt(failure_order)) << 3,
+            }),
+        } },
+    }).toRef();
+    const is_done = loop.block.addUnOp(l, .is_null, result).toRef();
+
+    var cond_br: CondBr = .init(l, is_done, &loop.block, .{});
+    cond_br.then_block = .init(loop.block.stealRemainingCapacity());
+    cond_br.then_block.addBr(l, orig_inst, old_float);
+    cond_br.else_block = .init(cond_br.then_block.stealRemainingCapacity());
+    const actual_mem = cond_br.else_block.addTyOp(l, .optional_payload, float.mem_ty, result).toRef();
+    _ = cond_br.else_block.addBinOp(l, .store, old_ptr, actual_mem);
+    _ = cond_br.else_block.add(l, .{
+        .tag = .repeat,
+        .data = .{ .repeat = .{ .loop_inst = loop.inst } },
+    });
+    _ = cond_br.else_block.stealRemainingCapacity();
+
+    try cond_br.finish(l);
+    try loop.finish(l);
+    return .{ .ty_pl = .{ .ty = float_ty, .payload = try l.addBlockBody(main_block.body()) } };
+}
+
+const AtomicFloat = struct {
+    float_ty: Type,
+    /// The integer with the bits of the float.
+    bits_ty: Type,
+    /// The integer that is in memory. For `f80`, it also has the padding.
+    mem_ty: Type,
+
+    /// Adds up to two instructions.
+    fn toMem(float: AtomicFloat, l: *Legalize, b: *Block, operand: Air.Inst.Ref) Air.Inst.Ref {
+        const bits = b.addBitCast(l, float.bits_ty, operand);
+        if (float.bits_ty.toIntern() == float.mem_ty.toIntern()) return bits;
+        return b.addTyOp(l, .int_cast, float.mem_ty, bits).toRef();
+    }
+
+    /// Adds up to two instructions.
+    fn fromMem(float: AtomicFloat, l: *Legalize, b: *Block, mem: Air.Inst.Ref) Air.Inst.Ref {
+        const bits = if (float.bits_ty.toIntern() == float.mem_ty.toIntern())
+            mem
+        else
+            b.addTyOp(l, .trunc, float.bits_ty, mem).toRef();
+        return b.addBitCast(l, float.float_ty, bits);
+    }
+};
 
 /// Whether arrays and vectors of `elem_ty` have the same bits. A vector can still have padding at its end.
 fn elemHasNoPadding(elem_ty: Type, zcu: *const Zcu) bool {
