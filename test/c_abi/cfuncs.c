@@ -17335,6 +17335,15 @@ typedef long double Vector_2_f80 __attribute__((ext_vector_type(2)));
 typedef long double Vector_4_f80 __attribute__((ext_vector_type(4)));
 LAST(vector_2_f80, Vector_2_f80)
 LAST(vector_4_f80, Vector_4_f80)
+#if !defined _WIN32
+struct Two_f64 { double a, b; };
+double c_after_vector_2_f80(Vector_2_f80 v, double a, double b, double c, double d, double e, double f, struct Two_f64 g) {
+    return g.a * 100 + g.b;
+}
+double c_call_after_vector_2_f80(double (*after)(Vector_2_f80, double, double, double, double, double, double, struct Two_f64)) {
+    return after((Vector_2_f80){ 1, 2 }, 3, 4, 5, 6, 7, 8, (struct Two_f64){ 9, 10 });
+}
+#endif
 #endif
 #endif
 

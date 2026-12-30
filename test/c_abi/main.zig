@@ -18110,8 +18110,7 @@ test "structs with padding or f80, and vectors of large elements or bools" {
         try S.check(@Vector(32, bool), "vector_32_bool", @splat(true), @splat(false), @bitCast(@as(u32, 0x89abcdef)));
         try S.check(@Vector(64, bool), "vector_64_bool", @splat(true), @splat(false), @bitCast(@as(u64, 0x0123456789abcdef)));
         if (have_f80) {
-            if (builtin.zig_backend != .stage2_llvm or builtin.os.tag == .windows) // https://github.com/wazig-dev/wazig/issues/383
-                try S.check(@Vector(2, f80), "vector_2_f80", .{ 1, 2 }, .{ 3, 4 }, .{ 5, 6 });
+            try S.check(@Vector(2, f80), "vector_2_f80", .{ 1, 2 }, .{ 3, 4 }, .{ 5, 6 });
             try S.check(@Vector(4, f80), "vector_4_f80", @splat(1), @splat(2), .{ 3, 4, 5, 6 });
         }
     }
@@ -18126,6 +18125,25 @@ test "vector of f80 as the result" {
         }
     };
     try expectEqual(@Vector(2, f80){ 2, 1 }, S.elements(1, 2));
+}
+
+test "struct after a vector of f80 and other floats" {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_x86_64) return error.SkipZigTest; // https://github.com/wazig-dev/wazig/issues/419
+
+    const S = struct {
+        const Two = extern struct { a: f64, b: f64 };
+        const After = fn (@Vector(2, f80), f64, f64, f64, f64, f64, f64, Two) callconv(.c) f64;
+
+        extern fn c_after_vector_2_f80(@Vector(2, f80), f64, f64, f64, f64, f64, f64, Two) f64;
+        extern fn c_call_after_vector_2_f80(*const After) f64;
+
+        fn after(_: @Vector(2, f80), _: f64, _: f64, _: f64, _: f64, _: f64, _: f64, x: Two) callconv(.c) f64 {
+            return x.a * 100 + x.b;
+        }
+    };
+    try expectEqual(910, S.c_after_vector_2_f80(.{ 1, 2 }, 3, 4, 5, 6, 7, 8, .{ .a = 9, .b = 10 }));
+    try expectEqual(910, S.c_call_after_vector_2_f80(&S.after));
 }
 
 test "the first variadic argument" {

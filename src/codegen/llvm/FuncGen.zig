@@ -8086,6 +8086,20 @@ fn load(
     const llvm_access_ty = try o.lowerType(load_ty, .memory_access);
     const llvm_value_ty = try o.lowerType(load_ty, .as_value);
 
+    // LLVM splits these loads if the length is not a power of two, and crashes for some of the parts.
+    if (zcu.getTarget().cpu.arch == .s390x and load_ty.isVector(zcu) and
+        load_ty.childType(zcu).toIntern() == .f16_type and !std.math.isPowerOfTwo(load_ty.vectorLen(zcu)))
+    {
+        const elem_align: InternPool.Alignment = if (ptr_align == .@"1") .@"1" else .@"2";
+        var result = try o.builder.poisonValue(llvm_value_ty);
+        for (0..load_ty.vectorLen(zcu)) |i| {
+            const elem_ptr = try fg.ptraddConst(ptr, i * 2);
+            const elem = try fg.wip.load(access_kind, .half, elem_ptr, elem_align.toLlvm(), "");
+            result = try fg.wip.insertElement(result, elem, try o.builder.intValue(.i32, i), "");
+        }
+        return result;
+    }
+
     if (llvm_access_ty != llvm_value_ty) {
         const signedness = paddedIntSignedness(load_ty, zcu);
         // `load_ty` is an integer type with padding bits. In theory, we shouldn't need any special
@@ -9190,7 +9204,11 @@ pub const ParamTypeIterator = struct {
         else
             x86_64_abi.classifySystemV(ty, zcu, target, .arg);
         const classes_len = std.mem.findScalar(x86_64_abi.Class, classes[0..], .none) orelse classes.len;
-        const early_lowering: ?Lowering = for (classes[0..classes_len], 0..) |class, index| switch (class) {
+        const early_lowering: ?Lowering = if (!it.is_variadic and isDirectX87Vector(ty, zcu)) direct: {
+            // Clang counts a vector register for it, although LLVM does not use one.
+            used_regs.fpr = 1;
+            break :direct .byval;
+        } else for (classes[0..classes_len], 0..) |class, index| switch (class) {
             .integer => {
                 it.types_buffer[used_regs.total()] = try o.builder.intType(@min(8 * ty.abiSize(zcu) - 64 * index, 64));
                 it.offsets_buffer[used_regs.total()] = 8 * index;
@@ -9921,6 +9939,17 @@ fn fnReturnStrat_x86_64_win(o: *Object, ret_ty: Type) Allocator.Error!FnReturnSt
     }
 }
 
+/// Whether clang passes a vector of `f80` to LLVM as it is, because the CPU has vector registers of this size.
+/// LLVM then passes each element on its own on the stack.
+fn isDirectX87Vector(ty: Type, zcu: *const Zcu) bool {
+    if (!ty.isVector(zcu) or ty.vectorLen(zcu) == 1 or isByRef(ty, zcu)) return false;
+    const target = zcu.getTarget();
+    const elem_ty = ty.childType(zcu);
+    if (!elem_ty.isRuntimeFloat() or elem_ty.floatBits(target) != 80) return false;
+    const max_len: u32 = if (target.cpu.has(.x86, .avx512f)) 4 else if (target.cpu.has(.x86, .avx)) 2 else 0;
+    return ty.vectorLen(zcu) <= max_len;
+}
+
 fn fnReturnStrat_x86_64_sysv(o: *Object, ret_ty: Type) Allocator.Error!FnReturnStrat {
     const zcu = o.zcu;
     const classes = x86_64_abi.classifySystemV(ret_ty, zcu, zcu.getTarget(), .ret);
@@ -9953,6 +9982,8 @@ fn fnReturnStrat_x86_64_sysv(o: *Object, ret_ty: Type) Allocator.Error!FnReturnS
             types_len += 1;
         },
         .x87 => {
+            // Two elements of a vector are in `st(0)` and `st(1)`.
+            if (ret_ty.isVector(zcu) and classes[2] != .none and !isByRef(ret_ty, zcu)) return .by_val;
             if (types_len > 0 or classes[2] != .none) return .sret;
             types_buffer[types_len] = .x86_fp80;
             types_len += 1;

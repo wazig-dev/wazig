@@ -117,8 +117,10 @@ fn testLengths(comptime T: type) !void {
         // not a power of two.
         if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch == .aarch64 and (T == *u8 or T == ?*u8) and
             len % 2 == 0 and !comptime std.math.isPowerOfTwo(len)) continue; // TODO
-        // LLVM crashes on s390x for these, also for C.
-        if (builtin.cpu.arch == .s390x and T == f16 and !comptime std.math.isPowerOfTwo(len)) continue; // TODO
+        // LLVM crashes on s390x with vector registers if these are used in another block, also for C.
+        // https://github.com/wazig-dev/wazig/issues/412
+        if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch == .s390x and T == f16 and
+            len >= 5 and len <= 7) continue; // TODO
         // LLVM passes vectors of pointers wrongly on s390x, also if it merges such a function with one for integers.
         if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch == .s390x and (T == *u8 or T == ?*u8) and
             len == 32) continue; // TODO
