@@ -819,8 +819,8 @@ const src_files = [_][]const u8{
     // "musl/src/math/coshl.c", // not for 128-bit `long double`, see below
     "musl/src/math/erf.c",
     "musl/src/math/erff.c",
-    "musl/src/math/erfl.c",
-    "musl/src/math/exp10l.c",
+    // "musl/src/math/erfl.c", // not for 128-bit `long double`, see below
+    // "musl/src/math/exp10l.c", // not for 128-bit `long double`, see below
     "musl/src/math/exp2f_data.c",
     // "musl/src/math/exp2l.c", // not for 128-bit `long double`, see below
     "musl/src/math/exp_data.c",
@@ -882,7 +882,7 @@ const src_files = [_][]const u8{
     "musl/src/math/lgamma.c",
     "musl/src/math/lgammaf.c",
     "musl/src/math/lgammaf_r.c",
-    "musl/src/math/lgammal.c",
+    // "musl/src/math/lgammal.c", // not for 128-bit `long double`, see below
     "musl/src/math/lgamma_r.c",
     "musl/src/math/llrint.c",
     "musl/src/math/llrintf.c",
@@ -932,7 +932,7 @@ const src_files = [_][]const u8{
     "musl/src/math/powerpc/fmaf.c",
     "musl/src/math/powf.c",
     "musl/src/math/powf_data.c",
-    "musl/src/math/powl.c",
+    // "musl/src/math/powl.c", // not for 128-bit `long double`, see below
     "musl/src/math/remainder.c",
     "musl/src/math/remainderf.c",
     "musl/src/math/remainderl.c",
@@ -976,7 +976,7 @@ const src_files = [_][]const u8{
     // "musl/src/math/tanhl.c", // not for 128-bit `long double`, see below
     "musl/src/math/tgamma.c",
     "musl/src/math/tgammaf.c",
-    "musl/src/math/tgammal.c",
+    // "musl/src/math/tgammal.c", // not for 128-bit `long double`, see below
     "musl/src/math/x32/atan2l.s",
     "musl/src/math/x32/exp2l.s",
     "musl/src/math/x32/expl.s",
@@ -1789,15 +1789,20 @@ const not_f128_long_double_files = [_][]const u8{
     "musl/src/math/asinhl.c",
     "musl/src/math/atanhl.c",
     "musl/src/math/coshl.c",
+    "musl/src/math/erfl.c",
+    "musl/src/math/exp10l.c",
     "musl/src/math/exp2l.c",
     "musl/src/math/expl.c",
     "musl/src/math/expm1l.c",
+    "musl/src/math/lgammal.c",
     "musl/src/math/log1pl.c",
     "musl/src/math/log2l.c",
     "musl/src/math/logl.c",
+    "musl/src/math/powl.c",
     "musl/src/math/remquol.c",
     "musl/src/math/sinhl.c",
     "musl/src/math/tanhl.c",
+    "musl/src/math/tgammal.c",
 };
 
 const long32_files = [_][]const u8{

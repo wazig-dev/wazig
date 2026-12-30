@@ -17,9 +17,6 @@ comptime {
         symbol(&atan2l, "atan2l");
         symbol(&atanhf, "atanhf");
         symbol(&cbrtl_, "cbrtl");
-        symbol(&erfl, "erfl");
-        symbol(&erfcl, "erfcl");
-        symbol(&exp10l, "exp10l");
         symbol(&expm1, "expm1");
         symbol(&expm1f, "expm1f");
         symbol(&ilogbf, "ilogbf");
@@ -38,9 +35,6 @@ comptime {
         symbol(&ynf, "ynf");
         symbol(&ldexpf, "ldexpf");
         symbol(&ldexpl, "ldexpl");
-        symbol(&lgammal_, "lgammal");
-        symbol(&lgammal_r_, "__lgammal_r");
-        symbol(&lgammal_r_, "lgammal_r");
         symbol(&llrintf, "llrintf");
         symbol(&llrintl, "llrintl");
         symbol(&llround, "llround");
@@ -53,12 +47,10 @@ comptime {
         symbol(&nexttowardf, "nexttowardf");
         symbol(&nexttowardl, "nexttowardl");
         symbol(&@import("wasi_pow.zig").pow, "pow");
-        symbol(&pow10l, "pow10l");
         symbol(&sinh_, "sinh");
         symbol(&sinhf, "sinhf");
         symbol(&tgamma, "tgamma");
         symbol(&tgammaf, "tgammaf");
-        symbol(&tgammal, "tgammal");
         symbol(&logbf, "logbf");
         symbol(&logbl, "logbl");
         symbol(&scalblnf, "scalblnf");
@@ -95,7 +87,6 @@ comptime {
         symbol(&lgamma_r, "lgamma_r");
         symbol(&lgammaf_r, "__lgammaf_r");
         symbol(&lgammaf_r, "lgammaf_r");
-        symbol(&powl, "powl");
         symbol(&__math_divzero, "__math_divzero");
         symbol(&__math_divzerof, "__math_divzerof");
         symbol(&__math_invalid, "__math_invalid");
@@ -360,7 +351,7 @@ const powf_impl = struct {
 
 const maxInt = std.math.maxInt;
 const minInt = std.math.minInt;
-var __signgam: c_int = 0;
+pub var __signgam: c_int = 0;
 
 // Constants for f64 erf/erfc implementation
 const erf_erx: f64 = 8.45062911510467529297e-01; // 0x3FEB0AC1, 0x60000000
@@ -1010,76 +1001,11 @@ fn copysign(x: f64, y: f64) callconv(.c) f64 {
     return math.copysign(x, y);
 }
 
-fn exp10l(x: c_longdouble) callconv(.c) c_longdouble {
-    return @floatCast(exp10lWide(f128, @floatCast(x)));
-}
-
-fn exp10lWide(comptime T: type, x: T) T {
-    @setFloatMode(.strict);
-    const p10 = [31]T{
-        1e-15, 1e-14, 1e-13, 1e-12, 1e-11, 1e-10,
-        1e-9,  1e-8,  1e-7,  1e-6,  1e-5,  1e-4,
-        1e-3,  1e-2,  1e-1,  1,     1e1,   1e2,
-        1e3,   1e4,   1e5,   1e6,   1e7,   1e8,
-        1e9,   1e10,  1e11,  1e12,  1e13,  1e14,
-        1e15,
-    };
-    var n_ld: c_longdouble = undefined;
-    var y: T = @floatCast(modfl(@floatCast(x), &n_ld));
-    const n: T = @floatCast(n_ld);
-    const U = @Int(.unsigned, @typeInfo(T).float.bits);
-    const u_bits: U = @bitCast(n);
-    const se: u16 = @truncate(u_bits >> (@typeInfo(T).float.bits - 16));
-    if ((se & 0x7fff) < 0x3fff + 4) {
-        const idx: usize = @intCast(@as(i32, @intFromFloat(n)) + 15);
-        if (y == 0) return p10[idx];
-        y = @floatCast(exp2l(@floatCast(@as(T, 3.32192809488736234787031942948939) * y)));
-        return y * p10[idx];
-    }
-    return @floatCast(powl(10.0, @floatCast(x)));
-}
-
-fn modfGeneric(comptime T: type, x: T, iptr: *T) T {
-    if (math.isNegativeInf(x)) {
-        iptr.* = -math.inf(T);
-        return -0.0;
-    }
-
-    if (math.isPositiveInf(x)) {
-        iptr.* = math.inf(T);
-        return 0.0;
-    }
-
-    if (math.isNan(x)) {
-        iptr.* = math.nan(T);
-        return math.nan(T);
-    }
-
-    const r = math.modf(x);
-    iptr.* = r.ipart;
-
-    // If the result is a negative zero, we must be explicit about
-    // returning a negative zero.
-    return if (math.isNegativeZero(x) or (x < 0.0 and x == r.ipart)) -0.0 else r.fpart;
-}
-
-fn modf(x: f64, iptr: *f64) callconv(.c) f64 {
-    return modfGeneric(f64, x, iptr);
-}
-
-fn modfl(x: c_longdouble, iptr: *c_longdouble) callconv(.c) c_longdouble {
-    return modfGeneric(c_longdouble, x, iptr);
-}
-
 fn nan(_: [*:0]const c_char) callconv(.c) f64 {
     return math.nan(f64);
 }
 
 const pow = @import("wasi_pow.zig").pow;
-
-fn pow10l(x: c_longdouble) callconv(.c) c_longdouble {
-    return exp10l(x);
-}
 
 fn rint(x: f64) callconv(.c) f64 {
     @setFloatMode(.strict);
@@ -1529,8 +1455,6 @@ fn expo2f(x: f32, sign: f32) f32 {
     const scale: f32 = @bitCast(@as(u32, (0x7f + k / 2) << 23));
     return math.exp(x - kln2) * (sign * scale) * scale;
 }
-
-extern fn exp2l(x: c_longdouble) callconv(.c) c_longdouble;
 
 fn logbGeneric(comptime T: type, x: T) T {
     if (!math.isFinite(x)) return x * x;
@@ -2271,11 +2195,6 @@ fn llrint(x: f64) callconv(.c) c_longlong {
     return intFromFloat(c_longlong, rint(x));
 }
 
-/// This only has the precision of `double`, as in musl.
-fn powl(x: c_longdouble, y: c_longdouble) callconv(.c) c_longdouble {
-    return pow(@floatCast(x), @floatCast(y));
-}
-
 fn cbrtl128(x_: f128) f128 {
     @setFloatMode(.strict);
     const B1: u32 = 709958130;
@@ -2391,14 +2310,6 @@ fn atan2l128(y: f128, x: f128) f128 {
 
 fn atan2l(y: c_longdouble, x: c_longdouble) callconv(.c) c_longdouble {
     return @floatCast(atan2l128(@floatCast(y), @floatCast(x)));
-}
-
-fn erfl(x: c_longdouble) callconv(.c) c_longdouble {
-    return @floatCast(erf_(@floatCast(x)));
-}
-
-fn erfcl(x: c_longdouble) callconv(.c) c_longdouble {
-    return @floatCast(erfc_(@floatCast(x)));
 }
 
 // migrated from musl/src/math/j0.c
@@ -3209,16 +3120,4 @@ fn tgamma(x_: f64) callconv(.c) f64 {
 fn tgammaf(x: f32) callconv(.c) f32 {
     @setFloatMode(.strict);
     return @floatCast(tgamma(x));
-}
-
-fn tgammal(x: c_longdouble) callconv(.c) c_longdouble {
-    return @floatCast(tgamma(@floatCast(x)));
-}
-
-fn lgammal_r_(x: c_longdouble, signgamp: *c_int) callconv(.c) c_longdouble {
-    return @floatCast(lgamma_r(@floatCast(x), signgamp));
-}
-
-fn lgammal_(x: c_longdouble) callconv(.c) c_longdouble {
-    return lgammal_r_(x, &__signgam);
 }

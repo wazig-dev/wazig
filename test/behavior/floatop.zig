@@ -1256,6 +1256,8 @@ test "@log2 f32/f64" {
     try testLog2(f64);
     try comptime testLog2(f64);
 
+    if (builtin.cpu.arch.isAarch64() and builtin.os.tag == .netbsd) return error.SkipZigTest; // https://codeberg.org/ziglang/zig/issues/36765
+
     var subnormal: f64 = 1e-308;
     _ = &subnormal;
     try expect(math.approxEqAbs(f64, @log2(subnormal), -1023.1538532253076, 1e-12));
@@ -1342,6 +1344,8 @@ test "@log10 f32/f64" {
     try comptime testLog10(f32);
     try testLog10(f64);
     try comptime testLog10(f64);
+
+    if (builtin.cpu.arch.isAarch64() and builtin.os.tag == .netbsd) return error.SkipZigTest; // https://codeberg.org/ziglang/zig/issues/36765
 
     var subnormal: f64 = 1e-308;
     _ = &subnormal;

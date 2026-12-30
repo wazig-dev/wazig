@@ -4,11 +4,24 @@
 //!
 //! Operations with `f128` in software don't raise floating-point exceptions, so that is explicit.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const math = std.math;
 const symbol = @import("../c.zig").symbol;
+const pow_f128 = @import("pow_f128.zig");
+const erf_f128 = @import("erf_f128.zig");
+const gamma_f128 = @import("gamma_f128.zig");
 
 comptime {
+    symbol(&powl, "powl");
+    symbol(&exp10l, "exp10l");
+    symbol(&exp10l, "pow10l");
+    symbol(&erfl, "erfl");
+    symbol(&erfcl, "erfcl");
+    symbol(&tgammal, "tgammal");
+    symbol(&lgammal, "lgammal");
+    symbol(&lgammal_r, "lgammal_r");
+    symbol(&lgammal_r, "__lgammal_r");
     symbol(&expm1l, "expm1l");
     symbol(&log1pl, "log1pl");
     symbol(&sinhl, "sinhl");
@@ -22,6 +35,39 @@ comptime {
 
 extern fn expf128(x: f128) callconv(.c) f128;
 extern fn logf128(x: f128) callconv(.c) f128;
+
+const signgam = if (builtin.target.isWasiLibC())
+    &@import("wasi_math.zig").__signgam
+else
+    @extern(*c_int, .{ .name = "__signgam" });
+
+fn powl(x: f128, y: f128) callconv(.c) f128 {
+    return pow_f128.pow(x, y);
+}
+
+fn exp10l(x: f128) callconv(.c) f128 {
+    return pow_f128.exp10(x);
+}
+
+fn erfl(x: f128) callconv(.c) f128 {
+    return erf_f128.erf(x);
+}
+
+fn erfcl(x: f128) callconv(.c) f128 {
+    return erf_f128.erfc(x);
+}
+
+fn tgammal(x: f128) callconv(.c) f128 {
+    return gamma_f128.gamma(x);
+}
+
+fn lgammal(x: f128) callconv(.c) f128 {
+    return gamma_f128.logGamma(x, signgam);
+}
+
+fn lgammal_r(x: f128, sign: *c_int) callconv(.c) f128 {
+    return gamma_f128.logGamma(x, sign);
+}
 
 const ln2: f128 = 0.6931471805599453094172321214581765680755001343602552541206800094;
 
@@ -47,17 +93,18 @@ fn expm1l(x: f128) callconv(.c) f128 {
     return x * sum;
 }
 
-fn log1pl(x: f128) callconv(.c) f128 {
+pub fn log1pl(x: f128) callconv(.c) f128 {
     if (!(x >= -0.3 and x <= 0.5)) return logf128(1 + x);
     if (@abs(x) < tiny * tiny) return x;
 
-    // log(1 + x) = 2 * atanh(s) = 2 * s * (1 + s^2 / 3 + s^4 / 5 + ...). `s * s` is less than 0.041.
+    // log(1 + x) = 2 * atanh(s) = 2 * s + s * r, with r = 2 * s^2 / 3 + 2 * s^4 / 5 + ... `s * s` is less
+    // than 0.041. Because 2 * s = x - s * x, `x` is the largest part of the sum, and it is exact.
     const s = x / (x + 2);
     const terms = 25;
-    var sum: f128 = 1.0 / @as(f128, 2 * terms + 1);
+    var r: f128 = 0;
     comptime var i = terms;
-    inline while (i > 0) : (i -= 1) sum = sum * (s * s) + 1.0 / @as(f128, 2 * i - 1);
-    return 2 * s * sum;
+    inline while (i > 0) : (i -= 1) r = (r + 2.0 / @as(f128, 2 * i + 1)) * (s * s);
+    return x - s * (x - r);
 }
 
 /// exp(a) * factor for `a` larger than `exp_limit`.

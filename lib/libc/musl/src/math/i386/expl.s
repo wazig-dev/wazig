@@ -18,7 +18,9 @@ expl:
 	test %ax, %ax
 	fld1
 	js 1f
-		# if |x|>=0x1p14 or nan return 2^trunc(x)
+		# if |x|>=0x1p14 or nan return 2^trunc(x) * 2^trunc(x)
+		# because 2^trunc(x) isn't 0 yet for x>-16446
+	fscale
 	fscale
 	fstp %st(1)
 	ret
