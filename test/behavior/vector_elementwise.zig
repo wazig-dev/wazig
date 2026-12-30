@@ -10,6 +10,12 @@ const expectEqual = std.testing.expectEqual;
 /// NEON treats subnormal `f32` as zero.
 const has_neon = builtin.cpu.arch.isArm() and builtin.cpu.has(.arm, .neon);
 
+/// LLVM's instruction selector for code without optimization forgets to swap the elements of a vector that
+/// a function returns in a NEON register on big-endian ARM, also for C. Then the next function gets them in
+/// the wrong order.
+const has_wrong_vector_results = builtin.zig_backend == .stage2_llvm and builtin.mode == .debug and
+    builtin.cpu.arch == .armeb and has_neon and builtin.abi.float() == .hard;
+
 fn value(comptime T: type, i: usize) T {
     const n: u128 = @as(u128, i + 1) *% 0x9e3779b97f4a7c15f39cc0605cedc835;
     return switch (@typeInfo(T)) {
@@ -562,7 +568,11 @@ fn testElements(comptime T: type, comptime len: usize) !void {
 
 test "elements at constant indices" {
     inline for (.{ u8, i8, u16, i16, u32, i32, u64, i64, u7, i24, f32, f64 }) |T| {
-        inline for (.{ 1, 2, 3, 4, 8, 16, 32 }) |len| try testElements(T, len);
+        inline for (.{ 1, 2, 3, 4, 8, 16, 32 }) |len| {
+            const bits = len * @bitSizeOf(T);
+            if (has_wrong_vector_results and @bitSizeOf(T) < 64 and (bits == 64 or bits == 128)) continue;
+            try testElements(T, len);
+        }
     }
 }
 

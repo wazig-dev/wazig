@@ -1178,6 +1178,12 @@ const const_index_types = .{
     [3]u8, [5]u16, [3]u64, ConstIndexStruct, @Vector(2, u32), @Vector(4, u32), @Vector(8, u16),
 };
 
+/// LLVM's instruction selector for code without optimization forgets to swap the elements of a vector that
+/// a function returns in a NEON register on big-endian ARM, also for C. Then the next function gets them in
+/// the wrong order.
+const has_wrong_vector_results = builtin.zig_backend == .stage2_llvm and builtin.mode == .debug and
+    builtin.cpu.arch == .armeb and builtin.cpu.has(.arm, .neon) and builtin.abi.float() == .hard;
+
 fn constIndexPattern(comptime T: type, seed: usize) T {
     var value: T = undefined;
     for (mem.asBytes(&value), 0..) |*byte, k| byte.* = @truncate(seed *% 0x9e3779b1 +% k *% 0x3b +% 1);
@@ -1268,6 +1274,7 @@ test "comptime-known indices of element pointers, loads and stores" {
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     inline for (const_index_types) |T| {
+        if (has_wrong_vector_results and @typeInfo(T) == .vector) continue;
         const len = const_index_storage.len / @sizeOf(T);
         const array: *[len]T = @ptrCast(@alignCast(&const_index_storage));
         try constIndexMemory(T, array, array, array);

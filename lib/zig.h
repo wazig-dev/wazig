@@ -6874,6 +6874,16 @@ static inline void* zig_e_zig_windows_teb(void) {
     return teb;
 }
 
+static inline void* zig_e_zig_windows_peb(void) {
+    void* peb = 0;
+#if defined(zig_msvc)
+    peb = *(void**)(_MoveFromCoprocessor(15, 0, 13, 0, 2) + 0x30);
+#elif defined(zig_gnuc_asm)
+    __asm__ ("mrc p15, 0, %[ptr], c13, c0, 2\n\tldr %[ptr], [%[ptr], #0x30]" : [ptr] "=r" (peb));
+#endif
+    return peb;
+}
+
 #elif defined(zig_aarch64)
 
 static inline void* zig_e_zig_windows_teb(void) {
@@ -6884,6 +6894,16 @@ static inline void* zig_e_zig_windows_teb(void) {
     __asm__ ("mov %[ptr], x18" : [ptr] "=r" (teb));
 #endif
     return teb;
+}
+
+static inline void* zig_e_zig_windows_peb(void) {
+    void* peb = 0;
+#if defined(zig_msvc)
+    peb = (void*)__readx18qword(0x60);
+#elif defined(zig_gnuc_asm)
+    __asm__ ("ldr %[ptr], [x18, #0x60]" : [ptr] "=r" (peb));
+#endif
+    return peb;
 }
 
 #elif defined(zig_x86_32)
