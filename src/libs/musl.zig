@@ -948,7 +948,7 @@ const src_files = [_][]const u8{
     "musl/src/math/__rem_pio2l.c",
     "musl/src/math/remquo.c",
     "musl/src/math/remquof.c",
-    "musl/src/math/remquol.c",
+    // "musl/src/math/remquol.c", // not for 128-bit `long double`, see below
     "musl/src/math/riscv32/fma.c",
     "musl/src/math/riscv32/fmaf.c",
     "musl/src/math/riscv64/fma.c",
@@ -1798,8 +1798,8 @@ const src_files = [_][]const u8{
 
 /// These functions have structs or arguments with 64 bits even if `long` has 32 bits, and need other
 /// syscalls or conversions then. `lib/c` has them only for targets whose `long` has 64 bits.
-/// With a 128-bit `long double`, these only have the precision of `double`, or the range of the 80-bit
-/// type. compiler_rt and lib/c/math_f128.zig have better versions.
+/// With a 128-bit `long double`, these only have the precision of `double`, only have the range of the
+/// 80-bit type, or are wrong. compiler_rt and lib/c/math_f128.zig have better versions.
 const not_f128_long_double_files = [_][]const u8{
     "musl/src/math/acoshl.c",
     "musl/src/math/asinhl.c",
@@ -1812,6 +1812,7 @@ const not_f128_long_double_files = [_][]const u8{
     "musl/src/math/log1pl.c",
     "musl/src/math/log2l.c",
     "musl/src/math/logl.c",
+    "musl/src/math/remquol.c",
     "musl/src/math/sinhl.c",
     "musl/src/math/tanhl.c",
 };

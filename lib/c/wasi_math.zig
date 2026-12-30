@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const std = @import("std");
 const math = std.math;
 const symbol = @import("../c.zig").symbol;
+const intFromFloat = @import("math.zig").intFromFloat;
 
 comptime {
     if (builtin.target.isWasiLibC()) {
@@ -19,7 +20,6 @@ comptime {
         symbol(&erfl, "erfl");
         symbol(&erfcl, "erfcl");
         symbol(&exp10l, "exp10l");
-        symbol(&exp2l, "exp2l");
         symbol(&expm1, "expm1");
         symbol(&expm1f, "expm1f");
         symbol(&ilogbf, "ilogbf");
@@ -52,7 +52,7 @@ comptime {
         symbol(&nextafterl, "nextafterl");
         symbol(&nexttowardf, "nexttowardf");
         symbol(&nexttowardl, "nexttowardl");
-        symbol(&pow, "pow");
+        symbol(&@import("wasi_pow.zig").pow, "pow");
         symbol(&pow10l, "pow10l");
         symbol(&sinh_, "sinh");
         symbol(&sinhf, "sinhf");
@@ -82,7 +82,6 @@ comptime {
         symbol(&remainderl_, "remainderl");
         symbol(&remquo_, "remquo");
         symbol(&remquof_, "remquof");
-        symbol(&remquol_, "remquol");
         symbol(&erf_, "erf");
         symbol(&erfc_, "erfc");
         symbol(&erff_, "erff");
@@ -496,109 +495,6 @@ const erff_sb4: f32 = 3.1998581543e+03;
 const erff_sb5: f32 = 2.5530502930e+03;
 const erff_sb6: f32 = 4.7452853394e+02;
 const erff_sb7: f32 = -2.2440952301e+01;
-const erfl_erx: f80 = 0.845062911510467529296875;
-const erfl_efx8: f80 = 1.0270333367641005911692712249723613735048E0;
-
-const erfl_pp = [6]f80{
-    1.122751350964552113068262337278335028553E6,
-    -2.808533301997696164408397079650699163276E6,
-    -3.314325479115357458197119660818768924100E5,
-    -6.848684465326256109712135497895525446398E4,
-    -2.657817695110739185591505062971929859314E3,
-    -1.655310302737837556654146291646499062882E2,
-};
-
-const erfl_qq = [6]f80{
-    8.745588372054466262548908189000448124232E6,
-    3.746038264792471129367533128637019611485E6,
-    7.066358783162407559861156173539693900031E5,
-    7.448928604824620999413120955705448117056E4,
-    4.511583986730994111992253980546131408924E3,
-    1.368902937933296323345610240009071254014E2,
-};
-
-const erfl_pa = [8]f80{
-    -1.076952146179812072156734957705102256059E0,
-    1.884814957770385593365179835059971587220E2,
-    -5.339153975012804282890066622962070115606E1,
-    4.435910679869176625928504532109635632618E1,
-    1.683219516032328828278557309642929135179E1,
-    -2.360236618396952560064259585299045804293E0,
-    1.852230047861891953244413872297940938041E0,
-    9.394994446747752308256773044667843200719E-2,
-};
-
-const erfl_qa = [7]f80{
-    4.559263722294508998149925774781887811255E2,
-    3.289248982200800575749795055149780689738E2,
-    2.846070965875643009598627918383314457912E2,
-    1.398715859064535039433275722017479994465E2,
-    6.060190733759793706299079050985358190726E1,
-    2.078695677795422351040502569964299664233E1,
-    4.641271134150895940966798357442234498546E0,
-};
-
-const erfl_ra = [9]f80{
-    1.363566591833846324191000679620738857234E-1,
-    1.018203167219873573808450274314658434507E1,
-    1.862359362334248675526472871224778045594E2,
-    1.411622588180721285284945138667933330348E3,
-    5.088538459741511988784440103218342840478E3,
-    8.928251553922176506858267311750789273656E3,
-    7.264436000148052545243018622742770549982E3,
-    2.387492459664548651671894725748959751119E3,
-    2.220916652813908085449221282808458466556E2,
-};
-
-const erfl_sa = [9]f80{
-    -1.382234625202480685182526402169222331847E1,
-    -3.315638835627950255832519203687435946482E2,
-    -2.949124863912936259747237164260785326692E3,
-    -1.246622099070875940506391433635999693661E4,
-    -2.673079795851665428695842853070996219632E4,
-    -2.880269786660559337358397106518918220991E4,
-    -1.450600228493968044773354186390390823713E4,
-    -2.874539731125893533960680525192064277816E3,
-    -1.402241261419067750237395034116942296027E2,
-};
-
-const erfl_rb = [8]f80{
-    -4.869587348270494309550558460786501252369E-5,
-    -4.030199390527997378549161722412466959403E-3,
-    -9.434425866377037610206443566288917589122E-2,
-    -9.319032754357658601200655161585539404155E-1,
-    -4.273788174307459947350256581445442062291E0,
-    -8.842289940696150508373541814064198259278E0,
-    -7.069215249419887403187988144752613025255E0,
-    -1.401228723639514787920274427443330704764E0,
-};
-
-const erfl_sb = [7]f80{
-    4.936254964107175160157544545879293019085E-3,
-    1.583457624037795744377163924895349412015E-1,
-    1.850647991850328356622940552450636420484E0,
-    9.927611557279019463768050710008450625415E0,
-    2.531667257649436709617165336779212114570E1,
-    2.869752886406743386458304052862814690045E1,
-    1.182059497870819562441683560749192539345E1,
-};
-
-const erfl_rc = [6]f80{
-    -8.299617545269701963973537248996670806850E-5,
-    -6.243845685115818513578933902532056244108E-3,
-    -1.141667210620380223113693474478394397230E-1,
-    -7.521343797212024245375240432734425789409E-1,
-    -1.765321928311155824664963633786967602934E0,
-    -1.029403473103215800456761180695263439188E0,
-};
-
-const erfl_sc = [5]f80{
-    8.413244363014929493035952542677768808601E-3,
-    2.065114333816877479753334599639158060979E-1,
-    1.639064941530797583766364412782135680148E0,
-    4.936788463787115555582319302981666347450E0,
-    5.005177727208955487404729933261347679090E0,
-};
 
 const mem = std.mem;
 
@@ -1107,35 +1003,15 @@ fn atan(x: f64) callconv(.c) f64 {
 }
 
 fn atanl(x: c_longdouble) callconv(.c) c_longdouble {
-    return switch (@typeInfo(@TypeOf(x)).float.bits) {
-        16 => math.atan(@as(f16, @floatCast(x))),
-        32 => math.atan(@as(f32, @floatCast(x))),
-        64 => math.atan(@as(f64, @floatCast(x))),
-        80 => math.atan(@as(f80, @floatCast(x))),
-        128 => math.atan(@as(f128, @floatCast(x))),
-        else => unreachable,
-    };
-}
-
-fn cbrt(x: f64) callconv(.c) f64 {
-    return math.cbrt(x);
+    return math.atan(@as(f128, @floatCast(x)));
 }
 
 fn copysign(x: f64, y: f64) callconv(.c) f64 {
     return math.copysign(x, y);
 }
 
-fn exp10(x: f64) callconv(.c) f64 {
-    return math.pow(f64, 10.0, x);
-}
-
 fn exp10l(x: c_longdouble) callconv(.c) c_longdouble {
-    return switch (@typeInfo(c_longdouble).float.bits) {
-        64 => @floatCast(exp10(@floatCast(x))),
-        80 => @floatCast(exp10lWide(f80, @floatCast(x))),
-        128 => @floatCast(exp10lWide(f128, @floatCast(x))),
-        else => powl(10.0, x),
-    };
+    return @floatCast(exp10lWide(f128, @floatCast(x)));
 }
 
 fn exp10lWide(comptime T: type, x: T) T {
@@ -1199,9 +1075,7 @@ fn nan(_: [*:0]const c_char) callconv(.c) f64 {
     return math.nan(f64);
 }
 
-fn pow(x: f64, y: f64) callconv(.c) f64 {
-    return math.pow(f64, x, y);
-}
+const pow = @import("wasi_pow.zig").pow;
 
 fn pow10l(x: c_longdouble) callconv(.c) c_longdouble {
     return exp10l(x);
@@ -1242,7 +1116,14 @@ fn asinl(x: c_longdouble) callconv(.c) c_longdouble {
 }
 
 fn atanhf(x: f32) callconv(.c) f32 {
-    return atanhGeneric(f32, x);
+    const abs_x = @abs(x);
+    const result = if (abs_x < 0x1p-32)
+        abs_x
+    else if (abs_x < 0.5)
+        0.5 * math.log1p(2 * abs_x + 2 * abs_x * abs_x / (1 - abs_x))
+    else
+        0.5 * math.log1p(2 * (abs_x / (1 - abs_x)));
+    return if (math.signbit(x)) -result else result;
 }
 
 fn expm1(x_: f64) callconv(.c) f64 {
@@ -1447,15 +1328,15 @@ fn llrintl(x: c_longdouble) callconv(.c) c_longlong {
 }
 
 fn llround(x: f64) callconv(.c) c_longlong {
-    return @intFromFloat(math.round(x));
+    return intFromFloat(c_longlong, @round(x));
 }
 
 fn llroundf(x: f32) callconv(.c) c_longlong {
-    return @intFromFloat(math.round(x));
+    return intFromFloat(c_longlong, @round(x));
 }
 
 fn llroundl(x: c_longdouble) callconv(.c) c_longlong {
-    return @intFromFloat(math.round(x));
+    return intFromFloat(c_longlong, @round(x));
 }
 
 extern fn fetestexcept(c_int) c_int;
@@ -1649,198 +1530,7 @@ fn expo2f(x: f32, sign: f32) f32 {
     return math.exp(x - kln2) * (sign * scale) * scale;
 }
 
-fn exp2l_ld80(x: f80) f80 {
-    @setFloatMode(.strict);
-    const TBLBITS = 7;
-    const TBLSIZE: u32 = 1 << TBLBITS;
-    const redux: f64 = 0x1.8p63 / @as(f64, TBLSIZE);
-    const P1: f80 = 0x1.62e42fefa39ef35793c7673007e6p-1;
-    const P2: f80 = 0x1.ebfbdff82c58ea86f16b06ec9736p-3;
-    const P3: f80 = 0x1.c6b08d704a0bf8b33a762bad3459p-5;
-    const P4: f80 = 0x1.3b2ab6fba4e7729ccbbe0b4f3fc2p-7;
-    const P5: f80 = 0x1.5d87fe78a67311071dee13fd11d9p-10;
-    const P6: f80 = 0x1.430912f86c7876f4b663b23c5fe5p-13;
-    const tbl = [TBLSIZE * 2]f64{
-        0x1.6a09e667f3bcdp-1, -0x1.bdd3413b2648p-55,
-        0x1.6c012750bdabfp-1, -0x1.2895667ff0cp-57,
-        0x1.6dfb23c651a2fp-1, -0x1.bbe3a683c88p-58,
-        0x1.6ff7df9519484p-1, -0x1.83c0f25860fp-56,
-        0x1.71f75e8ec5f74p-1, -0x1.16e4786887bp-56,
-        0x1.73f9a48a58174p-1, -0x1.0a8d96c65d5p-55,
-        0x1.75feb564267c9p-1, -0x1.0245957316ep-55,
-        0x1.780694fde5d3fp-1, 0x1.866b80a0216p-55,
-        0x1.7a11473eb0187p-1, -0x1.41577ee0499p-56,
-        0x1.7c1ed0130c132p-1, 0x1.f124cd1164ep-55,
-        0x1.7e2f336cf4e62p-1, 0x1.05d02ba157ap-57,
-        0x1.80427543e1a12p-1, -0x1.27c86626d97p-55,
-        0x1.82589994cce13p-1, -0x1.d4c1dd41533p-55,
-        0x1.8471a4623c7adp-1, -0x1.8d684a341cep-56,
-        0x1.868d99b4492edp-1, -0x1.fc6f89bd4f68p-55,
-        0x1.88ac7d98a6699p-1, 0x1.994c2f37cb5p-55,
-        0x1.8ace5422aa0dbp-1, 0x1.6e9f156864bp-55,
-        0x1.8cf3216b5448cp-1, -0x1.0d55e32e9e4p-57,
-        0x1.8f1ae99157736p-1, 0x1.5cc13a2e397p-56,
-        0x1.9145b0b91ffc6p-1, -0x1.dd6792e5825p-55,
-        0x1.93737b0cdc5e5p-1, -0x1.75fc781b58p-58,
-        0x1.95a44cbc8520fp-1, -0x1.64b7c96a5fp-57,
-        0x1.97d829fde4e5p-1,  -0x1.d185b7c1b86p-55,
-        0x1.9a0f170ca07bap-1, -0x1.173bd91cee6p-55,
-        0x1.9c49182a3f09p-1,  0x1.c7c46b071f2p-57,
-        0x1.9e86319e32323p-1, 0x1.824ca78e64cp-57,
-        0x1.a0c667b5de565p-1, -0x1.359495d1cd5p-55,
-        0x1.a309bec4a2d33p-1, 0x1.6305c7ddc368p-55,
-        0x1.a5503b23e255dp-1, -0x1.d2f6edb8d42p-55,
-        0x1.a799e1330b358p-1, 0x1.bcb7ecac564p-55,
-        0x1.a9e6b5579fdbfp-1, 0x1.0fac90ef7fdp-55,
-        0x1.ac36bbfd3f37ap-1, -0x1.f9234cae76dp-56,
-        0x1.ae89f995ad3adp-1, 0x1.7a1cd345dcc8p-55,
-        0x1.b0e07298db666p-1, -0x1.bdef54c80e4p-55,
-        0x1.b33a2b84f15fbp-1, -0x1.2805e3084d8p-58,
-        0x1.b59728de5593ap-1, -0x1.c71dfbbba6ep-55,
-        0x1.b7f76f2fb5e47p-1, -0x1.5584f7e54acp-57,
-        0x1.ba5b030a1064ap-1, -0x1.efcd30e5429p-55,
-        0x1.bcc1e904bc1d2p-1, 0x1.23dd07a2d9fp-56,
-        0x1.bf2c25bd71e09p-1, -0x1.efdca3f6b9c8p-55,
-        0x1.c199bdd85529cp-1, 0x1.11065895049p-56,
-        0x1.c40ab5fffd07ap-1, 0x1.b4537e083c6p-55,
-        0x1.c67f12e57d14bp-1, 0x1.2884dff483c8p-55,
-        0x1.c8f6d9406e7b5p-1, 0x1.1acbc48805cp-57,
-        0x1.cb720dcef9069p-1, 0x1.503cbd1e94ap-57,
-        0x1.cdf0b555dc3fap-1, -0x1.dd83b53829dp-56,
-        0x1.d072d4a07897cp-1, -0x1.cbc3743797a8p-55,
-        0x1.d2f87080d89f2p-1, -0x1.d487b719d858p-55,
-        0x1.d5818dcfba487p-1, 0x1.2ed02d75b37p-56,
-        0x1.d80e316c98398p-1, -0x1.11ec18bedep-55,
-        0x1.da9e603db3285p-1, 0x1.c2300696db5p-55,
-        0x1.dd321f301b46p-1,  0x1.2da5778f019p-55,
-        0x1.dfc97337b9b5fp-1, -0x1.1a5cd4f184b8p-55,
-        0x1.e264614f5a129p-1, -0x1.7b627817a148p-55,
-        0x1.e502ee78b3ff6p-1, 0x1.39e8980a9cdp-56,
-        0x1.e7a51fbc74c83p-1, 0x1.2d522ca0c8ep-55,
-        0x1.ea4afa2a490dap-1, -0x1.e9c23179c288p-55,
-        0x1.ecf482d8e67f1p-1, -0x1.c93f3b411ad8p-55,
-        0x1.efa1bee615a27p-1, 0x1.dc7f486a4b68p-55,
-        0x1.f252b376bba97p-1, 0x1.3a1a5bf0d8e8p-55,
-        0x1.f50765b6e454p-1,  0x1.9d3e12dd8a18p-55,
-        0x1.f7bfdad9cbe14p-1, -0x1.dbb12d00635p-55,
-        0x1.fa7c1819e90d8p-1, 0x1.74853f3a593p-56,
-        0x1.fd3c22b8f71f1p-1, 0x1.2eb74966578p-58,
-        0x1p+0,               0x0p+0,
-        0x1.0163da9fb3335p+0, 0x1.b61299ab8cd8p-54,
-        0x1.02c9a3e778061p+0, -0x1.19083535b08p-56,
-        0x1.04315e86e7f85p+0, -0x1.0a31c1977c98p-54,
-        0x1.059b0d3158574p+0, 0x1.d73e2a475b4p-55,
-        0x1.0706b29ddf6dep+0, -0x1.c91dfe2b13cp-55,
-        0x1.0874518759bc8p+0, 0x1.186be4bb284p-57,
-        0x1.09e3ecac6f383p+0, 0x1.14878183161p-54,
-        0x1.0b5586cf9890fp+0, 0x1.8a62e4adc61p-54,
-        0x1.0cc922b7247f7p+0, 0x1.01edc16e24f8p-54,
-        0x1.0e3ec32d3d1a2p+0, 0x1.03a1727c58p-59,
-        0x1.0fb66affed31bp+0, -0x1.b9bedc44ebcp-57,
-        0x1.11301d0125b51p+0, -0x1.6c51039449bp-54,
-        0x1.12abdc06c31ccp+0, -0x1.1b514b36ca8p-58,
-        0x1.1429aaea92dep+0,  -0x1.32fbf9af1368p-54,
-        0x1.15a98c8a58e51p+0, 0x1.2406ab9eeabp-55,
-        0x1.172b83c7d517bp+0, -0x1.19041b9d78ap-55,
-        0x1.18af9388c8deap+0, -0x1.11023d1970f8p-54,
-        0x1.1a35beb6fcb75p+0, 0x1.e5b4c7b4969p-55,
-        0x1.1bbe084045cd4p+0, -0x1.95386352ef6p-54,
-        0x1.1d4873168b9aap+0, 0x1.e016e00a264p-54,
-        0x1.1ed5022fcd91dp+0, -0x1.1df98027bb78p-54,
-        0x1.2063b88628cd6p+0, 0x1.dc775814a85p-55,
-        0x1.21f49917ddc96p+0, 0x1.2a97e9494a6p-55,
-        0x1.2387a6e756238p+0, 0x1.9b07eb6c7058p-54,
-        0x1.251ce4fb2a63fp+0, 0x1.ac155bef4f5p-55,
-        0x1.26b4565e27cddp+0, 0x1.2bd339940eap-55,
-        0x1.284dfe1f56381p+0, -0x1.a4c3a8c3f0d8p-54,
-        0x1.29e9df51fdee1p+0, 0x1.612e8afad12p-55,
-        0x1.2b87fd0dad99p+0,  -0x1.10adcd6382p-59,
-        0x1.2d285a6e4030bp+0, 0x1.0024754db42p-54,
-        0x1.2ecafa93e2f56p+0, 0x1.1ca0f45d524p-56,
-        0x1.306fe0a31b715p+0, 0x1.6f46ad23183p-55,
-        0x1.32170fc4cd831p+0, 0x1.a9ce78e1804p-55,
-        0x1.33c08b26416ffp+0, 0x1.327218436598p-54,
-        0x1.356c55f929ff1p+0, -0x1.b5cee5c4e46p-55,
-        0x1.371a7373aa9cbp+0, -0x1.63aeabf42ebp-54,
-        0x1.38cae6d05d866p+0, -0x1.e958d3c99048p-54,
-        0x1.3a7db34e59ff7p+0, -0x1.5e436d661f6p-56,
-        0x1.3c32dc313a8e5p+0, -0x1.efff8375d2ap-54,
-        0x1.3dea64c123422p+0, 0x1.ada0911f09fp-55,
-        0x1.3fa4504ac801cp+0, -0x1.7d023f956fap-54,
-        0x1.4160a21f72e2ap+0, -0x1.ef3691c309p-58,
-        0x1.431f5d950a897p+0, -0x1.1c7dde35f7ap-55,
-        0x1.44e086061892dp+0, 0x1.89b7a04ef8p-59,
-        0x1.46a41ed1d0057p+0, 0x1.c944bd1648a8p-54,
-        0x1.486a2b5c13cdp+0,  0x1.3c1a3b69062p-56,
-        0x1.4a32af0d7d3dep+0, 0x1.9cb62f3d1be8p-54,
-        0x1.4bfdad5362a27p+0, 0x1.d4397afec42p-56,
-        0x1.4dcb299fddd0dp+0, 0x1.8ecdbbc6a78p-54,
-        0x1.4f9b2769d2ca7p+0, -0x1.4b309d25958p-54,
-        0x1.516daa2cf6642p+0, -0x1.f768569bd94p-55,
-        0x1.5342b569d4f82p+0, -0x1.07abe1db13dp-55,
-        0x1.551a4ca5d920fp+0, -0x1.d689cefede6p-55,
-        0x1.56f4736b527dap+0, 0x1.9bb2c011d938p-54,
-        0x1.58d12d497c7fdp+0, 0x1.295e15b9a1ep-55,
-        0x1.5ab07dd485429p+0, 0x1.6324c0546478p-54,
-        0x1.5c9268a5946b7p+0, 0x1.c4b1b81698p-60,
-        0x1.5e76f15ad2148p+0, 0x1.ba6f93080e68p-54,
-        0x1.605e1b976dc09p+0, -0x1.3e2429b56de8p-54,
-        0x1.6247eb03a5585p+0, -0x1.383c17e40b48p-54,
-        0x1.6434634ccc32p+0,  -0x1.c483c759d89p-55,
-        0x1.6623882552225p+0, -0x1.bb60987591cp-54,
-        0x1.68155d44ca973p+0, 0x1.038ae44f74p-57,
-    };
-
-    var u_bits: u80 = @bitCast(x);
-    const se: u16 = @truncate(u_bits >> 64);
-    const e: u16 = se & 0x7fff;
-
-    if (e >= 0x3fff + 13) {
-        if (se >= 0x3fff + 14 and (se >> 15) == 0)
-            return x * 0x1p16383;
-        if (e == 0x7fff)
-            return -1.0 / x;
-        if (x < -16382.0) {
-            if (x <= -16446.0 or x - 0x1p63 + 0x1p63 != x)
-                mem.doNotOptimizeAway(@as(f32, @floatCast(-0x1p-149 / x)));
-            if (x <= -16446.0)
-                return 0.0;
-        }
-    } else if (e < 0x3fff - 64) {
-        return 1.0 + x;
-    }
-
-    var uf: f80 = x + redux;
-    u_bits = @bitCast(uf);
-    const m: u64 = @truncate(u_bits);
-    var idx0: u32 = @as(u32, @truncate(m)) +% (TBLSIZE / 2);
-    const ku: u32 = (idx0 / TBLSIZE) * TBLSIZE;
-    const ki: c_int = @divTrunc(@as(i32, @bitCast(ku)), @as(i32, TBLSIZE));
-    idx0 %= TBLSIZE;
-    uf -= redux;
-    const z: f80 = x - uf;
-
-    const t_hi: f80 = tbl[2 * idx0];
-    const t_lo: f80 = tbl[2 * idx0 + 1];
-    const r: f80 = t_lo + (t_hi + t_lo) * z * (P1 + z * (P2 + z * (P3 + z * (P4 + z * (P5 + z * P6))))) + t_hi;
-
-    return @floatCast(scalbnl(@floatCast(r), ki));
-}
-
-fn exp2l(x: c_longdouble) callconv(.c) c_longdouble {
-    return switch (@typeInfo(c_longdouble).float.bits) {
-        64 => math.exp2(@as(f64, @bitCast(x))),
-        80 => @floatCast(exp2l_ld80(@floatCast(x))),
-        else => exp_pure(c_longdouble, x * @as(c_longdouble, 0.6931471805599453094172321214581765680755001343602552541206800094)),
-    };
-}
-
-fn expl(x: c_longdouble) callconv(.c) c_longdouble {
-    return switch (@typeInfo(c_longdouble).float.bits) {
-        64 => math.exp(@as(f64, @bitCast(x))),
-        else => exp_pure(c_longdouble, x),
-    };
-}
+extern fn exp2l(x: c_longdouble) callconv(.c) c_longdouble;
 
 fn logbGeneric(comptime T: type, x: T) T {
     if (!math.isFinite(x)) return x * x;
@@ -1857,28 +1547,6 @@ fn logbf(x: f32) callconv(.c) f32 {
 
 fn logbl(x: c_longdouble) callconv(.c) c_longdouble {
     return logbGeneric(c_longdouble, x);
-}
-
-fn logl(x: c_longdouble) callconv(.c) c_longdouble {
-    return switch (@typeInfo(c_longdouble).float.bits) {
-        64 => @log(@as(f64, @bitCast(x))),
-        else => loglChecked(c_longdouble, x),
-    };
-}
-
-fn loglChecked(comptime T: type, x: T) T {
-    @setFloatMode(.strict);
-    if (math.isNan(x)) return x + x;
-    if (x == math.inf(T)) return x;
-    if (x == 0.0) {
-        std.math.raiseDivByZero();
-        return -math.inf(T);
-    }
-    if (x < 0.0) {
-        std.math.raiseInvalid();
-        return math.nan(T);
-    }
-    return log_pure(T, x);
 }
 
 fn scalbf(x: f32, fn_arg: f32) callconv(.c) f32 {
@@ -1920,61 +1588,7 @@ fn scalbnl(x: c_longdouble, n: c_int) callconv(.c) c_longdouble {
 }
 
 fn scalbnStrict(comptime T: type, x: T, n: c_int) T {
-    @setFloatMode(.strict);
-    if (T == c_longdouble and @typeInfo(c_longdouble).float.bits == 80 and (builtin.target.cpu.arch == .x86 or builtin.target.cpu.arch == .x86_64)) {
-        return x87Scalbn(x, n);
-    }
-    if (x == 0.0 or !math.isFinite(x)) return x;
-
-    const y = math.scalbn(x, n);
-    if (math.isInf(y)) {
-        std.math.raiseOverflow();
-        return y;
-    }
-    if (y == 0.0) {
-        std.math.raiseUnderflow();
-        return y;
-    }
-    if (@abs(y) < math.floatMin(T)) {
-        const inverse_n: c_int = if (n == minInt(c_int)) maxInt(c_int) else -n;
-        if (math.scalbn(y, inverse_n) != x) std.math.raiseUnderflow();
-    }
-    return y;
-}
-
-fn x87Scalbn(x: c_longdouble, n: c_int) c_longdouble {
-    var input = x;
-    var exp = n;
-    var r: c_longdouble = undefined;
-    var junk: c_longdouble = undefined;
-    if (comptime builtin.target.cpu.arch == .x86_64) {
-        asm volatile (
-            \\fildl (%%rdx)
-            \\fldt (%%rax)
-            \\fscale
-            \\fstpt (%%rcx)
-            \\fstpt (%%rsi)
-            :
-            : [in] "{rax}" (&input),
-              [out] "{rcx}" (&r),
-              [exp] "{rdx}" (&exp),
-              [junk] "{rsi}" (&junk),
-            : .{ .memory = true, .st0 = true, .st1 = true });
-    } else {
-        asm volatile (
-            \\fildl (%%edx)
-            \\fldt (%%eax)
-            \\fscale
-            \\fstpt (%%ecx)
-            \\fstpt (%%esi)
-            :
-            : [in] "{eax}" (&input),
-              [out] "{ecx}" (&r),
-              [exp] "{edx}" (&exp),
-              [junk] "{esi}" (&junk),
-            : .{ .memory = true, .st0 = true, .st1 = true });
-    }
-    return r;
+    return math.scalbn(x, n);
 }
 
 /// Port of musl powf — IEEE 754 conformant single-precision power function.
@@ -1985,36 +1599,21 @@ fn powf(x: f32, y: f32) callconv(.c) f32 {
 }
 
 fn asinf(x: f32) callconv(.c) f32 {
-    @setFloatMode(.strict);
-    const pio2: f64 = 1.570796326794896558e+00;
-    const pS0: f32 = 1.6666586697e-01;
-    const pS1: f32 = -4.2743422091e-02;
-    const pS2: f32 = -8.6563630030e-03;
-    const qS1: f32 = -7.0662963390e-01;
+    const abs_x = @abs(x);
+    if (abs_x == 1) return @floatCast(@as(f64, x) * (math.pi / 2.0));
+    if (!(abs_x < 1)) return math.nan(f32);
+    // Without an underflow.
+    if (abs_x < 0x1p-12 and abs_x >= math.floatMin(f32)) return x;
+    if (abs_x < 0.5) return x + x * asinfRatio(x * x);
+    const z = (1 - abs_x) * 0.5;
+    const s = @sqrt(@as(f64, z));
+    const result: f32 = @floatCast(math.pi / 2.0 - 2 * (s + s * asinfRatio(z)));
+    return if (x < 0) -result else result;
+}
 
-    const hx: u32 = @bitCast(x);
-    const ix = hx & 0x7fff_ffff;
-    if (ix >= 0x3f80_0000) {
-        if (ix == 0x3f80_0000) {
-            return @floatCast(@as(f64, @floatCast(x)) * pio2 + 0x1.0p-120);
-        }
-        return 0.0 / (x - x);
-    }
-    if (ix < 0x3f00_0000) {
-        if (ix < 0x3980_0000 and ix >= 0x0080_0000) {
-            forceEval(f32, x + 0x1p120);
-            return x;
-        }
-        const xv = fpBarrierValue(f32, x);
-        const z = xv * xv;
-        const r = z * (pS0 + z * (pS1 + z * pS2)) / (1.0 + z * qS1);
-        return xv + xv * r;
-    }
-    const z = (1.0 - @abs(x)) * 0.5;
-    const s: f64 = @floatCast(@sqrt(z));
-    const r = z * (pS0 + z * (pS1 + z * pS2)) / (1.0 + z * qS1);
-    const res: f32 = @floatCast(pio2 - 2.0 * (s + s * @as(f64, @floatCast(r))));
-    return if (hx >> 31 != 0) -res else res;
+fn asinfRatio(z: f32) f32 {
+    const p = z * (1.6666586697e-01 + z * (-4.2743422091e-02 + z * -8.6563630030e-03));
+    return p / (1 + z * -7.0662963390e-01);
 }
 
 fn ilogb_(x: f64) callconv(.c) c_int {
@@ -2083,27 +1682,10 @@ fn rintl(x: c_longdouble) callconv(.c) c_longdouble {
 }
 
 fn acosh_(x: f64) callconv(.c) f64 {
-    return acosh64Strict(x);
-}
-
-fn acosh64Strict(x: f64) f64 {
-    @setFloatMode(.strict);
-    return @floatCast(acoshl_impl(f128, @floatCast(x)));
-}
-
-fn acoshl_impl(comptime T: type, x: T) T {
-    @setFloatMode(.strict);
-    if (math.isNan(x)) return x + x;
-    if (x < 1.0) {
-        std.math.raiseInvalid();
-        return math.nan(T);
-    }
-    if (x < 2.0) {
-        const xm1 = x - 1.0;
-        return log1p_wide(T, xm1 + @sqrt(xm1 * xm1 + 2.0 * xm1));
-    }
-    if (x < 0x1p32) return log_pure(T, 2.0 * x - 1.0 / (x + @sqrt(x * x - 1.0)));
-    return loglChecked(T, x) + @as(T, 0.6931471805599453094172321214581765680755001343602552541206800094);
+    if (x < 1) return math.nan(f64);
+    if (x < 2) return math.log1p(x - 1 + @sqrt((x - 1) * (x - 1) + 2 * (x - 1)));
+    if (x < 0x1p26) return @log(2 * x - 1 / (x + @sqrt(x * x - 1)));
+    return @log(x) + math.ln2;
 }
 
 /// Compute log(1+x) using the identity log(1+x) = 2*atanh(x/(x+2))
@@ -2154,178 +1736,16 @@ fn log_pure(comptime T: type, x: T) T {
     return k * ln2 + log1p_wide(T, sig - 1.0);
 }
 
-/// Taylor series for exp(x)-1: x + x²/2! + x³/3! + ...
-fn taylor_expm1(comptime T: type, x: T) T {
-    var term: T = x;
-    var sum: T = x;
-    var n: u32 = 2;
-    while (n < 50) : (n += 1) {
-        term *= x / @as(T, @floatFromInt(n));
-        const old = sum;
-        sum += term;
-        if (sum == old) break;
-    }
-    return sum;
-}
-
-/// Compute exp(x)-1 using Taylor series with range reduction.
-/// Uses only basic arithmetic — no @exp.
-fn expm1_wide(comptime T: type, x: T) T {
-    if (T == c_longdouble and @typeInfo(c_longdouble).float.bits == 80) return @floatCast(expm1l_ld80(@floatCast(x)));
-    if (x == 0) return x;
-    if (math.isNan(x)) return x;
-    if (!math.isFinite(x)) {
-        if (x > 0) return math.inf(T);
-        return -1.0;
-    }
-
-    if (@abs(x) < 0.5) return taylor_expm1(T, x);
-
-    // Range reduction: x = k*ln2 + r, |r| <= ln2/2
-    const ln2: T = 0.6931471805599453094172321214581765680755001343602552541206800094;
-    const inv_ln2: T = 1.4426950408889634073599246810018921374266459541529859341354494069;
-    const k_f: T = @round(x * inv_ln2);
-    const r = x - k_f * ln2;
-
-    if (k_f > 0x1p30 or k_f < -0x1p30) {
-        if (x > 0) return math.inf(T);
-        return -1.0;
-    }
-    const k: i32 = @intFromFloat(k_f);
-
-    const sum = taylor_expm1(T, r);
-    if (k == 0) return sum;
-    // expm1(x) = 2^k * (1 + expm1(r)) - 1 = 2^k * expm1(r) + (2^k - 1)
-    const two_k = scalbnStrict(T, 1.0, k);
-    return two_k * sum + (two_k - 1);
-}
-
-fn expm1l_ld80(x_: c_longdouble) c_longdouble {
-    @setFloatMode(.strict);
-    var x = x_;
-    const T = c_longdouble;
-    const P0: T = -1.586135578666346600772998894928250240826E4;
-    const P1: T = 2.642771505685952966904660652518429479531E3;
-    const P2: T = -3.423199068835684263987132888286791620673E2;
-    const P3: T = 1.800826371455042224581246202420972737840E1;
-    const P4: T = -5.238523121205561042771939008061958820811E-1;
-    const Q0: T = -9.516813471998079611319047060563358064497E4;
-    const Q1: T = 3.964866271411091674556850458227710004570E4;
-    const Q2: T = -7.207678383830091850230366618190187434796E3;
-    const Q3: T = 7.206038318724600171970199625081491823079E2;
-    const Q4: T = -4.002027679107076077238836622982900945173E1;
-    const C1: T = 6.93145751953125E-1;
-    const C2: T = 1.428606820309417232121458176568075500134E-6;
-    const minarg: T = -4.5054566736396445112120088E1;
-    const maxarg: T = 1.1356523406294143949492E4;
-
-    if (math.isNan(x)) return x;
-    if (x > maxarg) return x * @as(T, 0x1p16383);
-    if (x == 0.0) return x;
-    if (x < minarg) return -1.0;
-
-    const ln2 = C1 + C2;
-    const px0 = @floor(0.5 + x / ln2);
-    const k: c_int = @intFromFloat(px0);
-    x -= px0 * C1;
-    x -= px0 * C2;
-
-    const px = ((((P4 * x + P3) * x + P2) * x + P1) * x + P0) * x;
-    const qx = ((((x + Q4) * x + Q3) * x + Q2) * x + Q1) * x + Q0;
-    const xx = x * x;
-    const r = x + (0.5 * xx + xx * px / qx);
-    const scale = scalbnStrict(T, 1.0, k);
-    return scale * r + (scale - 1.0);
-}
-
-fn expl_ld80(x_: c_longdouble) c_longdouble {
-    @setFloatMode(.strict);
-    var x = x_;
-    const T = c_longdouble;
-    const P = [_]T{
-        1.2617719307481059087798E-4,
-        3.0299440770744196129956E-2,
-        9.9999999999999999991025E-1,
-    };
-    const Q = [_]T{
-        3.0019850513866445504159E-6,
-        2.5244834034968410419224E-3,
-        2.2726554820815502876593E-1,
-        2.0000000000000000000897E0,
-    };
-    const LN2HI: T = 6.9314575195312500000000E-1;
-    const LN2LO: T = 1.4286068203094172321215E-6;
-    const LOG2E: T = 1.4426950408889634073599E0;
-
-    if (math.isNan(x)) return x;
-    if (x > 11356.5234062941439488) return x * @as(T, 0x1p16383);
-    if (x < -11399.4985314888605581) return -@as(T, 0x1p-16445) / x;
-
-    const px0 = @floor(LOG2E * x + 0.5);
-    const k: c_int = @intFromFloat(px0);
-    x -= px0 * LN2HI;
-    x -= px0 * LN2LO;
-
-    const xx = x * x;
-    const px = x * polevl(T, xx, &P);
-    const y = 1.0 + 2.0 * (px / (polevl(T, xx, &Q) - px));
-    return scalbnStrict(T, y, k);
-}
-
-fn polevl(comptime T: type, x: T, coeffs: []const T) T {
-    var y = coeffs[0];
-    for (coeffs[1..]) |c| y = y * x + c;
-    return y;
-}
-
-/// Compute exp(x) using expm1. Uses only basic arithmetic — no @exp.
-fn exp_pure(comptime T: type, x: T) T {
-    if (T == c_longdouble and @typeInfo(c_longdouble).float.bits == 80) return @floatCast(expl_ld80(@floatCast(x)));
-    if (x == 0) return 1.0;
-    if (math.isNan(x)) return x;
-    if (!math.isFinite(x)) {
-        if (x > 0) return math.inf(T);
-        return 0.0;
-    }
-    const ln2: T = 0.6931471805599453094172321214581765680755001343602552541206800094;
-    const inv_ln2: T = 1.4426950408889634073599246810018921374266459541529859341354494069;
-    const k_f: T = @round(x * inv_ln2);
-    const r = x - k_f * ln2;
-    if (k_f > 0x1p30) return math.inf(T);
-    if (k_f < -0x1p30) return 0.0;
-    const k: i32 = @intFromFloat(k_f);
-    return scalbnStrict(T, 1.0 + taylor_expm1(T, r), k);
-}
-
-/// Port of musl asinh.c using f128 intermediates for < 1.5 ULP accuracy.
-/// The extra mantissa bits of f128 (112 vs 52 for f64) eliminate the log1p
-/// precision issue that causes 1.5+ ULP errors in the f64 [0.125,0.5] range.
-/// f128 is available on all targets via software emulation.
-fn asinh_(x_: f64) callconv(.c) f64 {
-    @setFloatMode(.strict);
-    const u: u64 = @bitCast(x_);
-    const e = (u >> 52) & 0x7FF;
-    const s = u >> 63;
-    const x: f128 = @floatCast(@as(f64, @bitCast(u & (std.math.maxInt(u64) >> 1))));
-
-    if (e >= 0x3FF + 26) {
-        // |x| >= 0x1p26 or inf or nan
-        const r: f64 = @floatCast(log_pure(f128, x) + @as(f128, 0.693147180559945309417232121458176568));
-        return if (s != 0) -r else r;
-    } else if (e >= 0x3FF + 1) {
-        // |x| >= 2
-        const r: f64 = @floatCast(log_pure(f128, 2 * x + 1 / (@sqrt(x * x + 1) + x)));
-        return if (s != 0) -r else r;
-    } else if (e >= 0x3FF - 26) {
-        // |x| >= 0x1p-26: compute in f128 to avoid log1p precision loss
-        const y = x + x * x / (@sqrt(x * x + 1) + 1);
-        const r: f64 = @floatCast(log1p_wide(f128, y));
-        return if (s != 0) -r else r;
-    } else {
-        // |x| < 0x1p-26, raise inexact if x != 0
-        std.mem.doNotOptimizeAway(x + @as(f128, 0x1p120));
-        return x_;
-    }
+fn asinh_(x: f64) callconv(.c) f64 {
+    const a = @abs(x);
+    if (a < 0x1p-26) return x;
+    const result = if (a >= 0x1p26)
+        @log(a) + math.ln2
+    else if (a >= 2)
+        @log(2 * a + 1 / (@sqrt(a * a + 1) + a))
+    else
+        math.log1p(a + a * a / (@sqrt(a * a + 1) + 1));
+    return math.copysign(result, x);
 }
 
 fn atanhGeneric(comptime T: type, x: T) T {
@@ -2361,36 +1781,13 @@ fn atanh_(x: f64) callconv(.c) f64 {
     return atanhGeneric(f64, x);
 }
 
-/// Port of musl sinh.c using f128 intermediates.
-/// f128 exp handles values up to ~11356 without overflow, so the
-/// overflow path (|x| > log(DBL_MAX) ≈ 710) works without the
-/// exp(x/2)² trick that causes directed rounding errors.
-/// f128 is available on all targets via software emulation.
-fn sinh_(x_: f64) callconv(.c) f64 {
-    @setFloatMode(.strict);
-    const u: u64 = @bitCast(x_);
-    const absu = u & (std.math.maxInt(u64) >> 1);
-    const w: u32 = @intCast(absu >> 32);
-    const absx: f64 = @bitCast(absu);
-    const h: f64 = if (u >> 63 != 0) -0.5 else 0.5;
-
-    if (w < 0x40862e42) {
-        const t = expm1(absx);
-        if (w < 0x3ff00000) {
-            if (w < 0x3ff00000 - (26 << 20))
-                return x_;
-            if (w >= 0x3ff00000 - (24 << 20)) {
-                mem.doNotOptimizeAway(t);
-                const tf: f128 = expm1_wide(f128, @floatCast(absx));
-                const hf: f128 = @floatCast(h);
-                return @floatCast(hf * (2.0 * tf - tf * tf / (tf + 1.0)));
-            }
-            return h * (2.0 * t - t * t / (t + 1.0));
-        }
-        return h * (t + t / (t + 1.0));
-    }
-
-    return expo2(absx, 2.0 * h);
+fn sinh_(x: f64) callconv(.c) f64 {
+    const a = @abs(x);
+    if (a < 0x1p-26) return x;
+    const half = math.copysign(@as(f64, 0.5), x);
+    if (a >= 0x1.62e42p+9) return expo2(a, 2 * half);
+    const t = expm1(a);
+    return half * if (a < 1) 2 * t - t * t / (t + 1) else t + t / (t + 1);
 }
 
 fn remainder_(x: f64, y: f64) callconv(.c) f64 {
@@ -2403,9 +1800,11 @@ fn remainderf_(x: f32, y: f32) callconv(.c) f32 {
     return remquof_(x, y, &q);
 }
 
+extern fn remquol(x: c_longdouble, y: c_longdouble, quo: *c_int) callconv(.c) c_longdouble;
+
 fn remainderl_(x: c_longdouble, y: c_longdouble) callconv(.c) c_longdouble {
     var q: c_int = undefined;
-    return remquol_(x, y, &q);
+    return remquol(x, y, &q);
 }
 
 /// Translated from musl/src/math/remquof.c
@@ -2586,163 +1985,6 @@ fn remquo_(x_: f64, y_: f64, quo: *c_int) callconv(.c) f64 {
     const qi: c_int = @intCast(q);
     quo.* = if (sx ^ sy != 0) -qi else qi;
     return if (sx != 0) -x else x;
-}
-
-/// Translated from musl/src/math/remquol.c
-fn remquol_(x_: c_longdouble, y_: c_longdouble, quo: *c_int) callconv(.c) c_longdouble {
-    const ld = @typeInfo(c_longdouble).float;
-    if (ld.bits == 64) {
-        return @floatCast(remquo_(@as(f64, @floatCast(x_)), @as(f64, @floatCast(y_)), quo));
-    }
-    if (ld.bits == 80) {
-        return remquox(f80, x_, y_, quo);
-    }
-    if (ld.bits == 128) {
-        return remquox(f128, x_, y_, quo);
-    }
-    unreachable;
-}
-
-fn remquox(comptime F: type, x_: c_longdouble, y_: c_longdouble, quo: *c_int) c_longdouble {
-    const bits = @typeInfo(F).float.bits;
-    const Bits = @Int(.unsigned, bits);
-    const se_shift: comptime_int = bits - 16;
-    const se_mask: Bits = @as(Bits, 0xFFFF) << se_shift;
-
-    var x: F = @floatCast(x_);
-    var y: F = @floatCast(y_);
-    var ux: Bits = @bitCast(x);
-    var uy: Bits = @bitCast(y);
-    var ux_se: u16 = @truncate(ux >> se_shift);
-    const uy_se: u16 = @truncate(uy >> se_shift);
-    var ex: i32 = @intCast(ux_se & 0x7fff);
-    var ey: i32 = @intCast(uy_se & 0x7fff);
-    const sx: u16 = ux_se >> 15;
-    const sy: u16 = uy_se >> 15;
-    var q: u32 = 0;
-
-    quo.* = 0;
-    if (y == 0 or math.isNan(y) or ex == 0x7fff)
-        return @floatCast((x * y) / (x * y));
-    if (x == 0)
-        return @floatCast(x);
-
-    // normalize x
-    if (ex == 0) {
-        ux = ux & ~se_mask;
-        x = @bitCast(ux);
-        x *= 0x1p120;
-        ux = @bitCast(x);
-        ux_se = @truncate(ux >> se_shift);
-        ex = @as(i32, @intCast(ux_se & 0x7fff)) - 120;
-    }
-    // normalize y
-    if (ey == 0) {
-        uy = uy & ~se_mask;
-        y = @bitCast(uy);
-        y *= 0x1p120;
-        uy = @bitCast(y);
-        ey = @as(i32, @intCast(@as(u16, @truncate(uy >> se_shift)) & 0x7fff)) - 120;
-    }
-
-    q = 0;
-    if (ex >= ey) {
-        if (bits == 80) {
-            // f80: 64-bit mantissa in bits[63:0]
-            var mx: u64 = @truncate(ux);
-            const my: u64 = @truncate(uy);
-            while (ex > ey) : (ex -= 1) {
-                if (mx >= my) {
-                    mx = (mx - my) *% 2;
-                    q +%= 1;
-                    q = q *% 2;
-                } else if (mx *% 2 < mx) {
-                    mx = mx *% 2 -% my;
-                    q = q *% 2;
-                    q +%= 1;
-                } else {
-                    mx = mx * 2;
-                    q = q *% 2;
-                }
-            }
-            if (mx >= my) {
-                mx = mx - my;
-                q +%= 1;
-            }
-            if (mx == 0) {
-                ex = -120;
-            } else {
-                while (mx >> 63 == 0) {
-                    mx *%= 2;
-                    ex -= 1;
-                }
-            }
-            ux = (ux & se_mask) | @as(Bits, mx);
-        } else {
-            // f128: mantissa split into hi (48 bits) and lo (64 bits)
-            var xhi: u64 = (@as(u64, @truncate(ux >> 64)) & (std.math.maxInt(u64) >> 16)) | (@as(u64, 1) << 48);
-            const yhi: u64 = (@as(u64, @truncate(uy >> 64)) & (std.math.maxInt(u64) >> 16)) | (@as(u64, 1) << 48);
-            var xlo: u64 = @truncate(ux);
-            const ylo: u64 = @truncate(uy);
-            while (ex > ey) : (ex -= 1) {
-                var hi = xhi -% yhi;
-                const lo = xlo -% ylo;
-                if (xlo < ylo)
-                    hi -%= 1;
-                if (hi >> 63 == 0) {
-                    xhi = hi *% 2 +% (lo >> 63);
-                    xlo = lo *% 2;
-                    q +%= 1;
-                } else {
-                    xhi = xhi *% 2 +% (xlo >> 63);
-                    xlo = xlo *% 2;
-                }
-                q = q *% 2;
-            }
-            {
-                var hi = xhi -% yhi;
-                const lo = xlo -% ylo;
-                if (xlo < ylo)
-                    hi -%= 1;
-                if (hi >> 63 == 0) {
-                    xhi = hi;
-                    xlo = lo;
-                    q +%= 1;
-                }
-            }
-            if ((xhi | xlo) == 0) {
-                ex = -120;
-            } else {
-                while (xhi >> 48 == 0) {
-                    xhi = xhi *% 2 +% (xlo >> 63);
-                    xlo = xlo *% 2;
-                    ex -= 1;
-                }
-            }
-            ux = (@as(Bits, xhi) << 64) | @as(Bits, xlo);
-        }
-    }
-
-    // scale result and decide between |x| and |x|-|y|
-    if (ex <= 0) {
-        ux_se = @intCast(@as(u32, @bitCast(ex + 120)));
-        ux = (ux & ~se_mask) | (@as(Bits, ux_se) << se_shift);
-        x = @bitCast(ux);
-        x *= 0x1p-120;
-    } else {
-        ux_se = @intCast(@as(u32, @bitCast(ex)));
-        ux = (ux & ~se_mask) | (@as(Bits, ux_se) << se_shift);
-        x = @bitCast(ux);
-    }
-    if (sy != 0) y = -y;
-    if (ex == ey or (ex + 1 == ey and (2.0 * x > y or (2.0 * x == y and q % 2 != 0)))) {
-        x -= y;
-        q +%= 1;
-    }
-    q &= 0x7fffffff;
-    const qi: c_int = @intCast(q);
-    quo.* = if (sx ^ sy != 0) -qi else qi;
-    return @floatCast(if (sx != 0) -x else x);
 }
 
 fn erf_erfc1(x: f64) f64 {
@@ -3025,84 +2267,13 @@ fn scalb(x: f64, fn_: f64) callconv(.c) f64 {
     return scalbnStrict(f64, x, n);
 }
 
-fn intFromFloat(comptime I: type, x: anytype) I {
-    const F = @TypeOf(x);
-    if (math.isNan(x) or !math.isFinite(x)) {
-        std.math.raiseInvalid();
-        return math.minInt(I);
-    }
-    const upper: F = @floatFromInt(@as(comptime_int, math.maxInt(I)) + 1);
-    const lower: F = @floatFromInt(math.minInt(I));
-    if (x >= upper or x < lower) {
-        std.math.raiseInvalid();
-        return math.minInt(I);
-    }
-    return @intFromFloat(x);
-}
-
 fn llrint(x: f64) callconv(.c) c_longlong {
     return intFromFloat(c_longlong, rint(x));
 }
 
+/// This only has the precision of `double`, as in musl.
 fn powl(x: c_longdouble, y: c_longdouble) callconv(.c) c_longdouble {
-    return @floatCast(math.pow(f64, @floatCast(x), @floatCast(y)));
-}
-
-fn cbrtl80(x_: f80) f80 {
-    @setFloatMode(.strict);
-    const B1: u32 = 709958130;
-    var u_bits: u80 = @bitCast(x_);
-    const se: u16 = @truncate(u_bits >> 64);
-    var e: i32 = @intCast(se & 0x7fff);
-    const sign: u16 = se & 0x8000;
-
-    if (e == 0x7fff) return x_ + x_;
-    if (e == 0) {
-        const u_norm: f80 = x_ * 0x1p120;
-        u_bits = @bitCast(u_norm);
-        e = @intCast(@as(u16, @truncate(u_bits >> 64)) & 0x7fff);
-        if (e == 0) return x_;
-        e -= 120;
-    }
-    e -= 0x3fff;
-    u_bits = (u_bits & 0xffffffffffffffff) | (@as(u80, 0x3fff) << 64);
-    var x: f80 = @bitCast(u_bits);
-    switch (@rem(e, 3)) {
-        1, -2 => {
-            x *= 2.0;
-            e -= 1;
-        },
-        2, -1 => {
-            x *= 4.0;
-            e -= 2;
-        },
-        else => {},
-    }
-    const v_se: u16 = sign | @as(u16, @intCast(0x3fff + @divTrunc(e, 3)));
-    const v_f: f80 = @bitCast((@as(u80, v_se) << 64) | (@as(u80, 1) << 63));
-
-    const uft_f: f32 = @floatCast(x);
-    const uft_i: u32 = ((@as(u32, @bitCast(uft_f)) & 0x7fffffff) / 3) + B1;
-    const ft: f32 = @bitCast(uft_i);
-
-    const dx: f64 = @floatCast(x);
-    var dt: f64 = @floatCast(ft);
-    var dr: f64 = dt * dt * dt;
-    dt = dt * (dx + dx + dr) / (dx + dr + dr);
-
-    dr = dt * dt * dt;
-    dt = dt * (dx + dx + dr) / (dx + dr + dr);
-
-    var t: f80 = @as(f80, @floatCast(dt)) + (@as(f80, 0x1.0p32) + @as(f80, 0x1.0p-31)) - @as(f80, 0x1.0p32);
-
-    const s: f80 = t * t;
-    var r: f80 = x / s;
-    const w: f80 = t + t;
-    r = (r - t) / (w + r);
-    t = t + t * r;
-
-    t *= v_f;
-    return t;
+    return pow(@floatCast(x), @floatCast(y));
 }
 
 fn cbrtl128(x_: f128) f128 {
@@ -3164,99 +2335,13 @@ fn cbrtl128(x_: f128) f128 {
 }
 
 fn cbrtl_(x: c_longdouble) callconv(.c) c_longdouble {
-    return switch (@typeInfo(c_longdouble).float.bits) {
-        64 => @floatCast(cbrt(@floatCast(x))),
-        80 => @floatCast(cbrtl80(@floatCast(x))),
-        128 => @floatCast(cbrtl128(@floatCast(x))),
-        else => unreachable,
-    };
-}
-
-fn x87Atan2(y: c_longdouble, x: c_longdouble) c_longdouble {
-    var in_y = y;
-    var in_x = x;
-    var r: c_longdouble = undefined;
-    if (comptime builtin.target.cpu.arch == .x86_64) {
-        asm volatile (
-            \\fldt (%%rax)
-            \\fldt (%%rdx)
-            \\fpatan
-            \\fstpt (%%rcx)
-            :
-            : [y] "{rax}" (&in_y),
-              [x] "{rdx}" (&in_x),
-              [out] "{rcx}" (&r),
-            : .{ .memory = true, .st0 = true, .st1 = true });
-    } else {
-        asm volatile (
-            \\fldt (%%eax)
-            \\fldt (%%edx)
-            \\fpatan
-            \\fstpt (%%ecx)
-            :
-            : [y] "{eax}" (&in_y),
-              [x] "{edx}" (&in_x),
-              [out] "{ecx}" (&r),
-            : .{ .memory = true, .st0 = true, .st1 = true });
-    }
-    return r;
-}
-
-fn atan2l80(y: f80, x: f80) f80 {
-    @setFloatMode(.strict);
-    const pio2_hi: f80 = 0x1.921fb54442d1846ap+0;
-    const pio2_lo: f80 = -0x1.fc8f8cbb5bf8f897p-66;
-    if (math.isNan(x) or math.isNan(y)) return x + y;
-    if (x == 1.0) return @floatCast(atanl(@floatCast(y)));
-
-    const ux: u80 = @bitCast(x);
-    const uy: u80 = @bitCast(y);
-    const ex: u32 = @as(u16, @truncate(ux >> 64)) & 0x7fff;
-    const ey: u32 = @as(u16, @truncate(uy >> 64)) & 0x7fff;
-    const m: u32 = (2 * (@as(u32, @truncate(ux >> 64)) >> 15)) | (@as(u32, @truncate(uy >> 64)) >> 15);
-    if (y == 0.0) {
-        return switch (m) {
-            0, 1 => y,
-            2 => 2.0 * pio2_hi,
-            3 => -2.0 * pio2_hi,
-            else => unreachable,
-        };
-    }
-    if (x == 0.0) return if ((m & 1) != 0) -pio2_hi else pio2_hi;
-    if (ex == 0x7fff) {
-        if (ey == 0x7fff) {
-            return switch (m) {
-                0 => pio2_hi / 2.0,
-                1 => -pio2_hi / 2.0,
-                2 => 1.5 * pio2_hi,
-                3 => -1.5 * pio2_hi,
-                else => unreachable,
-            };
-        } else {
-            return switch (m) {
-                0 => 0.0,
-                1 => -0.0,
-                2 => 2.0 * pio2_hi,
-                3 => -2.0 * pio2_hi,
-                else => unreachable,
-            };
-        }
-    }
-    if (ex +% 120 < ey or ey == 0x7fff) return if ((m & 1) != 0) -pio2_hi else pio2_hi;
-    const z: f80 = if ((m & 2) != 0 and ey +% 120 < ex) 0.0 else @floatCast(atanl(@floatCast(@abs(y / x))));
-    return switch (m) {
-        0 => z,
-        1 => -z,
-        2 => 2.0 * pio2_hi - (z - 2.0 * pio2_lo),
-        3 => (z - 2.0 * pio2_lo) - 2.0 * pio2_hi,
-        else => unreachable,
-    };
+    return @floatCast(cbrtl128(@floatCast(x)));
 }
 
 fn atan2l128(y: f128, x: f128) f128 {
     @setFloatMode(.strict);
     const pio2_hi: f128 = 0x1.921fb54442d18469898cc51701b8p+0;
-    const pio2_lo: f128 = 0x1.f97b839a252049c1114cf98e804p-114;
+    const pio2_lo: f128 = 4.33590506506189051239852201302167613e-35;
     if (math.isNan(x) or math.isNan(y)) return x + y;
     if (x == 1.0) return @floatCast(atanl(@floatCast(y)));
 
@@ -3305,116 +2390,15 @@ fn atan2l128(y: f128, x: f128) f128 {
 }
 
 fn atan2l(y: c_longdouble, x: c_longdouble) callconv(.c) c_longdouble {
-    return switch (@typeInfo(c_longdouble).float.bits) {
-        64 => @floatCast(atan2(@floatCast(y), @floatCast(x))),
-        80 => switch (builtin.target.cpu.arch) {
-            .x86, .x86_64 => x87Atan2(y, x),
-            else => @floatCast(atan2l80(@floatCast(y), @floatCast(x))),
-        },
-        128 => @floatCast(atan2l128(@floatCast(y), @floatCast(x))),
-        else => unreachable,
-    };
-}
-
-fn erflIx(x: f80) u32 {
-    const u: u80 = @bitCast(x);
-    const se: u32 = @truncate(u >> 64);
-    const m: u64 = @truncate(u);
-    return ((se & 0x7fff) << 16) | @as(u32, @truncate(m >> 48));
-}
-
-fn erflErfc1(x: f80) f80 {
-    const s = @abs(x) - 1;
-    const P = erfl_pa[0] + s * (erfl_pa[1] + s * (erfl_pa[2] +
-        s * (erfl_pa[3] + s * (erfl_pa[4] + s * (erfl_pa[5] + s * (erfl_pa[6] + s * erfl_pa[7]))))));
-    const Q = erfl_qa[0] + s * (erfl_qa[1] + s * (erfl_qa[2] +
-        s * (erfl_qa[3] + s * (erfl_qa[4] + s * (erfl_qa[5] + s * (erfl_qa[6] + s))))));
-    return 1 - erfl_erx - P / Q;
-}
-
-fn erflErfc2(ix: u32, x_: f80) f80 {
-    if (ix < 0x3fffa000) return erflErfc1(x_);
-
-    const x = @abs(x_);
-    const s = 1 / (x * x);
-    var R: f80 = undefined;
-    var S: f80 = undefined;
-
-    if (ix < 0x4000b6db) {
-        R = erfl_ra[0] + s * (erfl_ra[1] + s * (erfl_ra[2] + s * (erfl_ra[3] + s * (erfl_ra[4] +
-            s * (erfl_ra[5] + s * (erfl_ra[6] + s * (erfl_ra[7] + s * erfl_ra[8])))))));
-        S = erfl_sa[0] + s * (erfl_sa[1] + s * (erfl_sa[2] + s * (erfl_sa[3] + s * (erfl_sa[4] +
-            s * (erfl_sa[5] + s * (erfl_sa[6] + s * (erfl_sa[7] + s * (erfl_sa[8] + s))))))));
-    } else if (ix < 0x4001d555) {
-        R = erfl_rb[0] + s * (erfl_rb[1] + s * (erfl_rb[2] + s * (erfl_rb[3] + s * (erfl_rb[4] +
-            s * (erfl_rb[5] + s * (erfl_rb[6] + s * erfl_rb[7]))))));
-        S = erfl_sb[0] + s * (erfl_sb[1] + s * (erfl_sb[2] + s * (erfl_sb[3] + s * (erfl_sb[4] +
-            s * (erfl_sb[5] + s * (erfl_sb[6] + s))))));
-    } else {
-        R = erfl_rc[0] + s * (erfl_rc[1] + s * (erfl_rc[2] + s * (erfl_rc[3] +
-            s * (erfl_rc[4] + s * erfl_rc[5]))));
-        S = erfl_sc[0] + s * (erfl_sc[1] + s * (erfl_sc[2] + s * (erfl_sc[3] +
-            s * (erfl_sc[4] + s))));
-    }
-
-    const z: f80 = @bitCast(@as(u80, @bitCast(x)) & (~@as(u80, 0) << 40));
-    const e1: f80 = @floatCast(expl(@floatCast(-z * z - 0.5625)));
-    const e2: f80 = @floatCast(expl(@floatCast((z - x) * (z + x) + R / S)));
-    return e1 * e2 / x;
-}
-
-fn erfl80(x: f80) f80 {
-    const ix = erflIx(x);
-    const sign = @as(u32, @truncate(@as(u80, @bitCast(x)) >> 79));
-
-    if (ix >= 0x7fff0000) return @as(f80, @floatFromInt(1 - 2 * @as(i32, @intCast(sign)))) + 1 / x;
-    if (ix < 0x3ffed800) {
-        if (ix < 0x3fde8000) return 0.125 * (8 * x + erfl_efx8 * x);
-        const z = x * x;
-        const r = erfl_pp[0] + z * (erfl_pp[1] + z * (erfl_pp[2] + z * (erfl_pp[3] + z * (erfl_pp[4] + z * erfl_pp[5]))));
-        const s = erfl_qq[0] + z * (erfl_qq[1] + z * (erfl_qq[2] + z * (erfl_qq[3] + z * (erfl_qq[4] + z * (erfl_qq[5] + z)))));
-        const y = r / s;
-        return x + x * y;
-    }
-    const y = if (ix < 0x4001d555) 1 - erflErfc2(ix, x) else 1 - @as(f80, 0x1p-16382);
-    return if (sign != 0) -y else y;
-}
-
-fn erfcl80(x: f80) f80 {
-    const ix = erflIx(x);
-    const sign = @as(u32, @truncate(@as(u80, @bitCast(x)) >> 79));
-
-    if (ix >= 0x7fff0000) return @as(f80, @floatFromInt(2 * @as(i32, @intCast(sign)))) + 1 / x;
-    if (ix < 0x3ffed800) {
-        if (ix < 0x3fbe0000) return 1.0 - x;
-        const z = x * x;
-        const r = erfl_pp[0] + z * (erfl_pp[1] + z * (erfl_pp[2] + z * (erfl_pp[3] + z * (erfl_pp[4] + z * erfl_pp[5]))));
-        const s = erfl_qq[0] + z * (erfl_qq[1] + z * (erfl_qq[2] + z * (erfl_qq[3] + z * (erfl_qq[4] + z * (erfl_qq[5] + z)))));
-        const y = r / s;
-        if (ix < 0x3ffd8000) return 1.0 - (x + x * y);
-        return 0.5 - (x - 0.5 + x * y);
-    }
-    if (ix < 0x4005d600) return if (sign != 0) 2 - erflErfc2(ix, x) else erflErfc2(ix, x);
-    const y: f80 = 0x1p-16382;
-    return if (sign != 0) 2 - y else y * y;
+    return @floatCast(atan2l128(@floatCast(y), @floatCast(x)));
 }
 
 fn erfl(x: c_longdouble) callconv(.c) c_longdouble {
-    return switch (@typeInfo(c_longdouble).float.bits) {
-        64 => @floatCast(erf_(@floatCast(x))),
-        80 => @floatCast(erfl80(@floatCast(x))),
-        128 => @floatCast(erf_(@floatCast(x))),
-        else => math.erf(x),
-    };
+    return @floatCast(erf_(@floatCast(x)));
 }
 
 fn erfcl(x: c_longdouble) callconv(.c) c_longdouble {
-    return switch (@typeInfo(c_longdouble).float.bits) {
-        64 => @floatCast(erfc_(@floatCast(x))),
-        80 => @floatCast(erfcl80(@floatCast(x))),
-        128 => @floatCast(erfc_(@floatCast(x))),
-        else => math.erfc(x),
-    };
+    return @floatCast(erfc_(@floatCast(x)));
 }
 
 // migrated from musl/src/math/j0.c
@@ -3859,13 +2843,16 @@ const j1f_qr2 = [_]f32{ -1.7838172539e-07, -1.0251704603e-01, -2.7522056103e+00,
 const j1f_qs2 = [_]f32{ 2.9533363342e+01, 2.5298155212e+02, 7.5750280762e+02, 7.3939318848e+02, 1.5594900513e+02, -4.9594988823e+00 };
 
 fn j1f_common(ix: u32, x: f32, y1_: bool, sign: bool) f32 {
-    var s: f64 = math.sin(@as(f64, x));
-    if (y1_) s = -s;
-    const c: f64 = math.cos(@as(f64, x));
+    // Like musl, these are calculated with `f32`.
+    const sin_x = @sin(x);
+    const cos_x = @cos(x);
+    const cos_2x = @cos(2 * x);
+    const s: f64 = if (y1_) -sin_x else sin_x;
+    const c: f64 = cos_x;
     var cc = s - c;
     if (ix < 0x7f000000) {
         var ss = -s - c;
-        const z = math.cos(2 * @as(f64, x));
+        const z: f64 = cos_2x;
         if (s * c > 0)
             cc = z / ss
         else
@@ -3876,7 +2863,7 @@ fn j1f_common(ix: u32, x: f32, y1_: bool, sign: bool) f32 {
         }
     }
     if (sign) cc = -cc;
-    return @floatCast(@as(f64, bessel_invsqrtpi32) * cc / @sqrt(@as(f64, x)));
+    return @floatCast(@as(f64, bessel_invsqrtpi32) * cc / @sqrt(x));
 }
 
 fn j1f(x: f32) callconv(.c) f32 {
@@ -3954,337 +2941,145 @@ fn j1f_qone(x: f32) f32 {
 }
 
 // migrated from musl/src/math/jn.c
-fn jn(n_: c_int, x_: f64) callconv(.c) f64 {
-    @setFloatMode(.strict);
-    var n = n_;
-    var x = x_;
-    const bits: u64 = @bitCast(x);
-    var ix: u32 = @truncate(bits >> 32);
-    const lx: u32 = @truncate(bits);
-    const sign = (ix >> 31) != 0;
-    ix &= 0x7fffffff;
-
-    if ((ix | (lx | (~lx +% 1)) >> 31) > 0x7ff00000) return x;
-
-    if (n < 0) {
-        n = -n;
-        x = -x;
-    }
-    if (n == 0) return j0(x);
-    if (n == 1) return j1(x);
-    const nm1: u32 = @intCast(n - 1);
-    const odd = (n & 1) != 0;
-    if (sign) x = -x;
-
-    var b: f64 = undefined;
-    if ((ix | lx) == 0 or ix == 0x7ff00000) {
-        b = 0.0;
-    } else if (@as(f64, @floatFromInt(n)) <= x) {
-        if (ix >= 0x52d00000) {
-            const temp: f64 = switch (n & 3) {
-                0 => math.cos(x) + math.sin(x),
-                1 => -math.cos(x) + math.sin(x),
-                2 => -math.cos(x) - math.sin(x),
-                3 => math.cos(x) - math.sin(x),
-                else => unreachable,
-            };
-            b = bessel_invsqrtpi64 * temp / @sqrt(x);
-        } else {
-            var a = j0(x);
-            b = j1(x);
-            var i: u32 = 0;
-            while (i < nm1) {
-                i += 1;
-                const temp = b;
-                b = b * (2.0 * @as(f64, @floatFromInt(i)) / x) - a;
-                a = temp;
-            }
-        }
-    } else {
-        if (ix < 0x3e100000) {
-            if (nm1 > 32) {
-                b = 0.0;
-            } else {
-                const temp = x * 0.5;
-                b = temp;
-                var a: f64 = 1.0;
-                var i: u32 = 2;
-                while (i <= nm1 + 1) : (i += 1) {
-                    a *= @floatFromInt(i);
-                    b *= temp;
-                }
-                b = b / a;
-            }
-        } else {
-            const w = (2.0 * @as(f64, @floatFromInt(n))) / x;
-            const h = 2.0 / x;
-            var q0 = w;
-            var z = w + h;
-            var q1 = w * z - 1.0;
-            var k: c_int = 1;
-            while (q1 < 1.0e9) {
-                k += 1;
-                z += h;
-                const tmp = z * q1 - q0;
-                q0 = q1;
-                q1 = tmp;
-            }
-            const m = n + n;
-            var t: f64 = 0.0;
-            var i: c_int = 2 * (n + k);
-            while (i >= m) : (i -= 2) {
-                t = 1.0 / (@as(f64, @floatFromInt(i)) / x - t);
-            }
-            var a = t;
-            b = 1.0;
-            const tmp_n: f64 = @floatFromInt(n);
-            const v = 2.0 / x;
-            const tmp = tmp_n * math.log(f64, math.e, @abs(v * tmp_n));
-            if (tmp < 7.09782712893383973096e+02) {
-                var idx: u32 = nm1;
-                while (idx > 0) : (idx -= 1) {
-                    const di: f64 = @floatFromInt(2 * idx);
-                    const temp = b;
-                    b = b * di / x - a;
-                    a = temp;
-                }
-            } else {
-                var idx: u32 = nm1;
-                while (idx > 0) : (idx -= 1) {
-                    const di: f64 = @floatFromInt(2 * idx);
-                    const temp = b;
-                    b = b * di / x - a;
-                    a = temp;
-                    if (b > 1e100) {
-                        a /= b;
-                        t /= b;
-                        b = 1.0;
-                    }
-                }
-            }
-            const z0 = j0(x);
-            const w0 = j1(x);
-            if (@abs(z0) >= @abs(w0))
-                b = t * z0 / b
-            else
-                b = t * w0 / a;
-        }
-    }
-    return if (sign and odd) -b else b;
+fn jn(n: c_int, x: f64) callconv(.c) f64 {
+    return besselJ(f64, n, x);
 }
 
-fn yn(n_: c_int, x: f64) callconv(.c) f64 {
-    @setFloatMode(.strict);
-    var n = n_;
-    const bits: u64 = @bitCast(x);
-    var ix: u32 = @truncate(bits >> 32);
-    const lx: u32 = @truncate(bits);
-    const sign = (ix >> 31) != 0;
-    ix &= 0x7fffffff;
+fn yn(n: c_int, x: f64) callconv(.c) f64 {
+    return besselY(f64, n, x);
+}
 
-    if ((ix | (lx | (~lx +% 1)) >> 31) > 0x7ff00000) return x;
-    if ((ix | lx) == 0) return -math.inf(f64) + x;
-    if (sign) return 0.0 / (0.0 * x);
-    var ib: u32 = undefined;
-    const nm1: u32 = if (n < 0) blk: {
-        n = -n;
-        ib = @intCast((n & 1) ^ 1);
-        break :blk @intCast(n - 1);
-    } else blk: {
-        ib = 1;
-        break :blk @intCast(if (n > 0) n - 1 else 0);
-    };
-    if (n == 0) return y0(x);
-    if (n == 1) return if (ib != 0) y1(x) else -y1(x);
-    if (ix == 0x7ff00000) return 0.0;
+fn jnf(n: c_int, x: f32) callconv(.c) f32 {
+    return besselJ(f32, n, x);
+}
 
-    var b: f64 = undefined;
-    if (ix >= 0x52d00000) {
-        const temp: f64 = switch (n & 3) {
-            0 => math.sin(x) - math.cos(x),
-            1 => -math.sin(x) - math.cos(x),
-            2 => -math.sin(x) + math.cos(x),
-            3 => math.sin(x) + math.cos(x),
+fn ynf(n: c_int, x: f32) callconv(.c) f32 {
+    return besselY(f32, n, x);
+}
+
+fn besselJ(comptime T: type, n: c_int, x_arg: T) T {
+    if (math.isNan(x_arg)) return x_arg;
+    // J(-n, x) = J(n, -x)
+    const x = if (n < 0) -x_arg else x_arg;
+    const order: u32 = @abs(n);
+    if (order == 0) return if (T == f64) j0(x) else j0f(x);
+    if (order == 1) return if (T == f64) j1(x) else j1f(x);
+    const result = besselJPositive(T, order - 1, @abs(x));
+    return if (math.signbit(x) and order % 2 == 1) -result else result;
+}
+
+/// J(last + 1, x) for positive numbers.
+fn besselJPositive(comptime T: type, last: u32, x: T) T {
+    if (x == 0 or math.isInf(x)) return 0;
+
+    if (@as(T, @floatFromInt(last)) < x) {
+        if (T == f64 and x >= 0x1p302) {
+            const temp = switch (last % 4) {
+                0 => -@cos(x) + @sin(x),
+                1 => -@cos(x) - @sin(x),
+                2 => @cos(x) - @sin(x),
+                3 => @cos(x) + @sin(x),
+                else => unreachable,
+            };
+            return bessel_invsqrtpi64 * temp / @sqrt(x);
+        }
+        // J(i + 1, x) = 2 * i / x * J(i, x) - J(i - 1, x)
+        var a = if (T == f64) j0(x) else j0f(x);
+        var b = if (T == f64) j1(x) else j1f(x);
+        for (0..last) |i| {
+            const temp = b;
+            b = b * (2 * @as(T, @floatFromInt(i + 1)) / x) - a;
+            a = temp;
+        }
+        return b;
+    }
+
+    if (x < if (T == f64) 0x1p-30 else 0x1p-20) {
+        // The first term of the Taylor series is (x / 2)^n / n!.
+        if (T == f64 and last > 32) return 0;
+        const half = x * 0.5;
+        var power = half;
+        var factorial: T = 1;
+        for (2..@min(last, if (T == f64) 32 else 8) + 2) |i| {
+            factorial *= @floatFromInt(i);
+            power *= half;
+        }
+        return power / factorial;
+    }
+
+    // J(n, x) / J(n - 1, x) is a continued fraction. Find the number of terms for the precision.
+    const order = @as(T, @floatFromInt(last)) + 1;
+    const w = 2 * order / x;
+    const h = 2 / x;
+    var z = w + h;
+    var q0 = w;
+    var q1 = w * z - 1;
+    var terms: u32 = 1;
+    while (q1 < if (T == f64) 1e9 else 1e4) {
+        terms += 1;
+        z += h;
+        const temp = z * q1 - q0;
+        q0 = q1;
+        q1 = temp;
+    }
+    var t: T = 0;
+    var i = terms + 1;
+    while (i > 0) {
+        i -= 1;
+        t = 1 / (2 * (@as(T, @floatFromInt(i)) + order) / x - t);
+    }
+
+    // Backward recurrence. The numbers may overflow if the result is tiny.
+    const may_overflow = order * @log(w) >= if (T == f64) 7.09782712893383973096e+02 else 88.721679688;
+    var a = t;
+    var b: T = 1;
+    i = last;
+    while (i > 0) : (i -= 1) {
+        const temp = b;
+        b = b * (2 * @as(T, @floatFromInt(i))) / x - a;
+        a = temp;
+        if (may_overflow and b > if (T == f64) 0x1p500 else 0x1p60) {
+            a /= b;
+            t /= b;
+            b = 1;
+        }
+    }
+    z = if (T == f64) j0(x) else j0f(x);
+    const w1 = if (T == f64) j1(x) else j1f(x);
+    return if (@abs(z) >= @abs(w1)) t * z / b else t * w1 / a;
+}
+
+fn besselY(comptime T: type, n: c_int, x: T) T {
+    if (math.isNan(x)) return x;
+    if (x < 0) return math.nan(T);
+    if (math.isInf(x)) return 0;
+    const order: u32 = @abs(n);
+    if (order == 0) return if (T == f64) y0(x) else y0f(x);
+    const last = order - 1;
+
+    var b = if (T == f64) y1(x) else y1f(x);
+    if (T == f64 and x >= 0x1p302 and last > 0) {
+        const temp = switch (last % 4) {
+            0 => -@sin(x) - @cos(x),
+            1 => -@sin(x) + @cos(x),
+            2 => @sin(x) + @cos(x),
+            3 => @sin(x) - @cos(x),
             else => unreachable,
         };
         b = bessel_invsqrtpi64 * temp / @sqrt(x);
     } else {
-        var a = y0(x);
-        b = y1(x);
-        var i: u32 = 0;
-        while (i < nm1 and (@as(u32, @truncate(@as(u64, @bitCast(b)) >> 32)) & 0x7fffffff) < 0x7ff00000) {
-            i += 1;
+        var a = if (T == f64) y0(x) else y0f(x);
+        for (0..last) |i| {
+            if (b == -math.inf(T)) break;
             const temp = b;
-            b = (2.0 * @as(f64, @floatFromInt(i)) / x) * b - a;
+            b = 2 * @as(T, @floatFromInt(i + 1)) / x * b - a;
             a = temp;
         }
     }
-    return if (ib != 0) b else -b;
+    return if (n < 0 and order % 2 == 1) -b else b;
 }
 
 // migrated from musl/src/math/jnf.c
-fn jnf(n_: c_int, x_: f32) callconv(.c) f32 {
-    @setFloatMode(.strict);
-    var n = n_;
-    var x = x_;
-    var ix: u32 = @bitCast(x);
-    const sign = (ix >> 31) != 0;
-    ix &= 0x7fffffff;
-    if (ix > 0x7f800000) return x;
-
-    if (n < 0) {
-        n = -n;
-        x = -x;
-    }
-    if (n == 0) return j0f(x);
-    if (n == 1) return j1f(x);
-    const nm1: u32 = @intCast(n - 1);
-    const odd = (n & 1) != 0;
-    if (sign) x = -x;
-
-    var b: f32 = undefined;
-    if (ix == 0 or ix == 0x7f800000) {
-        b = 0.0;
-    } else if (@as(f32, @floatFromInt(n)) <= x) {
-        if (ix >= 0x4e800000) {
-            const temp: f32 = switch (n & 3) {
-                0 => math.cos(x) + math.sin(x),
-                1 => -math.cos(x) + math.sin(x),
-                2 => -math.cos(x) - math.sin(x),
-                3 => math.cos(x) - math.sin(x),
-                else => unreachable,
-            };
-            b = bessel_invsqrtpi32 * temp / @sqrt(x);
-        } else {
-            var a = j0f(x);
-            b = j1f(x);
-            var i: u32 = 0;
-            while (i < nm1) {
-                i += 1;
-                const temp = b;
-                b = b * (2.0 * @as(f32, @floatFromInt(i)) / x) - a;
-                a = temp;
-            }
-        }
-    } else {
-        if (ix < 0x35800000) {
-            if (nm1 > 8) {
-                b = 0.0;
-            } else {
-                const temp = x * 0.5;
-                b = temp;
-                var a: f32 = 1.0;
-                var i: u32 = 2;
-                while (i <= nm1 + 1) : (i += 1) {
-                    a *= @floatFromInt(i);
-                    b *= temp;
-                }
-                b = b / a;
-            }
-        } else {
-            const w = (2.0 * @as(f32, @floatFromInt(n))) / x;
-            const h = 2.0 / x;
-            var q0 = w;
-            var z = w + h;
-            var q1 = w * z - 1.0;
-            var k: c_int = 1;
-            while (q1 < 1.0e9) {
-                k += 1;
-                z += h;
-                const tmp = z * q1 - q0;
-                q0 = q1;
-                q1 = tmp;
-            }
-            const m = n + n;
-            var t: f32 = 0.0;
-            var i: c_int = 2 * (n + k);
-            while (i >= m) : (i -= 2) {
-                t = 1.0 / (@as(f32, @floatFromInt(i)) / x - t);
-            }
-            var a = t;
-            b = 1.0;
-            const tmp_n: f32 = @floatFromInt(n);
-            const v = 2.0 / x;
-            const tmp = tmp_n * math.log(f32, math.e, @abs(v * tmp_n));
-            if (tmp < 8.8721679688e+01) {
-                var idx: u32 = nm1;
-                while (idx > 0) : (idx -= 1) {
-                    const di: f32 = @floatFromInt(2 * idx);
-                    const temp = b;
-                    b = b * di / x - a;
-                    a = temp;
-                }
-            } else {
-                var idx: u32 = nm1;
-                while (idx > 0) : (idx -= 1) {
-                    const di: f32 = @floatFromInt(2 * idx);
-                    const temp = b;
-                    b = b * di / x - a;
-                    a = temp;
-                    if (b > 1e20) {
-                        a /= b;
-                        t /= b;
-                        b = 1.0;
-                    }
-                }
-            }
-            const z0 = j0f(x);
-            const w0 = j1f(x);
-            if (@abs(z0) >= @abs(w0))
-                b = t * z0 / b
-            else
-                b = t * w0 / a;
-        }
-    }
-    return if (sign and odd) -b else b;
-}
-
-fn ynf(n_: c_int, x: f32) callconv(.c) f32 {
-    @setFloatMode(.strict);
-    var n = n_;
-    var ix: u32 = @bitCast(x);
-    const sign = (ix >> 31) != 0;
-    ix &= 0x7fffffff;
-    if (ix > 0x7f800000) return x;
-    if (ix == 0) return -math.inf(f32) + x;
-    if (sign) return 0.0 / (0.0 * x);
-    var ib: u32 = undefined;
-    const nm1: u32 = if (n < 0) blk: {
-        n = -n;
-        ib = @intCast((n & 1) ^ 1);
-        break :blk @intCast(n - 1);
-    } else blk: {
-        ib = 1;
-        break :blk @intCast(if (n > 0) n - 1 else 0);
-    };
-    if (n == 0) return y0f(x);
-    if (n == 1) return if (ib != 0) y1f(x) else -y1f(x);
-    if (ix == 0x7f800000) return 0.0;
-
-    var b: f32 = undefined;
-    if (ix >= 0x4e800000) {
-        const temp: f32 = switch (n & 3) {
-            0 => math.sin(x) - math.cos(x),
-            1 => -math.sin(x) - math.cos(x),
-            2 => -math.sin(x) + math.cos(x),
-            3 => math.sin(x) + math.cos(x),
-            else => unreachable,
-        };
-        b = bessel_invsqrtpi32 * temp / @sqrt(x);
-    } else {
-        var a = y0f(x);
-        b = y1f(x);
-        var i: u32 = 0;
-        while (i < nm1 and (@as(u32, @bitCast(b)) & 0x7fffffff) < 0x7f800000) {
-            i += 1;
-            const temp = b;
-            b = (2.0 * @as(f32, @floatFromInt(i)) / x) * b - a;
-            a = temp;
-        }
-    }
-    return if (ib != 0) b else -b;
-}
-
 // migrated from musl/src/math/tgamma.c
 const tgamma_lanczos_g: f64 = 6.024680040776729583740234375;
 
@@ -4400,15 +3195,14 @@ fn tgamma(x_: f64) callconv(.c) f64 {
             d = d / absx + tgamma_den[i];
         }
     }
-    const exp_neg_y: f64 = @floatCast(exp_pure(f128, -@as(f128, y)));
-    var r = (n / d) * exp_neg_y;
+    var r = (n / d) * @exp(-y);
     if (x < 0.0) {
         r = -3.141592653589793238462643383279502884 / (sin_pi64(absx) * absx * r);
         dy = -dy;
         z = -z;
     }
     r += dy * tgamma_lanczos_g * r / y;
-    z = @floatCast(exp_pure(f128, @as(f128, 0.5 * z) * log_pure(f128, @as(f128, y))));
+    z = pow(y, 0.5 * z);
     return r * z * z;
 }
 
@@ -4417,402 +3211,12 @@ fn tgammaf(x: f32) callconv(.c) f32 {
     return @floatCast(tgamma(x));
 }
 
-// migrated from musl/src/math/tgammal.c
-const tgammal80_P = [8]f80{
-    4.212760487471622013093E-5,
-    4.542931960608009155600E-4,
-    4.092666828394035500949E-3,
-    2.385363243461108252554E-2,
-    1.113062816019361559013E-1,
-    3.629515436640239168939E-1,
-    8.378004301573126728826E-1,
-    1.000000000000000000009E0,
-};
-
-const tgammal80_Q = [9]f80{
-    -1.397148517476170440917E-5,
-    2.346584059160635244282E-4,
-    -1.237799246653152231188E-3,
-    -7.955933682494738320586E-4,
-    2.773706565840072979165E-2,
-    -4.633887671244534213831E-2,
-    -2.243510905670329164562E-1,
-    4.150160950588455434583E-1,
-    9.999999999999999999908E-1,
-};
-
-const tgammal80_STIR = [9]f80{
-    7.147391378143610789273E-4,
-    -2.363848809501759061727E-5,
-    -5.950237554056330156018E-4,
-    6.989332260623193171870E-5,
-    7.840334842744753003862E-4,
-    -2.294719747873185405699E-4,
-    -2.681327161876304418288E-3,
-    3.472222222230075327854E-3,
-    8.333333333333331800504E-2,
-};
-
-const tgammal80_S = [9]f80{
-    -1.193945051381510095614E-3,
-    7.220599478036909672331E-3,
-    -9.622023360406271645744E-3,
-    -4.219773360705915470089E-2,
-    1.665386113720805206758E-1,
-    -4.200263503403344054473E-2,
-    -6.558780715202540684668E-1,
-    5.772156649015328608253E-1,
-    1.000000000000000000000E0,
-};
-
-const tgammal80_SN = [9]f80{
-    1.133374167243894382010E-3,
-    7.220837261893170325704E-3,
-    9.621911155035976733706E-3,
-    -4.219773343731191721664E-2,
-    -1.665386113944413519335E-1,
-    -4.200263503402112910504E-2,
-    6.558780715202536547116E-1,
-    5.772156649015328608727E-1,
-    -1.000000000000000000000E0,
-};
-
-fn polevll80(x: f80, p: []const f80) f80 {
-    @setFloatMode(.strict);
-    var ans = p[0];
-    for (p[1..]) |c| {
-        ans = ans * x + c;
-    }
-    return ans;
-}
-
-fn stirf80(x: f80) f80 {
-    @setFloatMode(.strict);
-    const MAXSTIR: f80 = 1024.0;
-    const SQTPI: f80 = 2.50662827463100050242E0;
-    var w = 1.0 / x;
-    if (x > 1024.0) {
-        w = (((((6.97281375836585777429E-5 * w + 7.84039221720066627474E-4) * w -
-            2.29472093621399176955E-4) * w -
-            2.68132716049382716049E-3) * w +
-            3.47222222222222222222E-3) * w +
-            8.33333333333333333333E-2) * w + 1.0;
-    } else {
-        w = 1.0 + w * polevll80(w, &tgammal80_STIR);
-    }
-    var y: f80 = @floatCast(expl(@floatCast(x)));
-    const lx = log_pure(f128, @as(f128, x));
-    if (x > MAXSTIR) {
-        const v: f80 = @floatCast(exp_pure(f128, @as(f128, 0.5 * x - 0.25) * lx));
-        y = v * (v / y);
-    } else {
-        y = @as(f80, @floatCast(exp_pure(f128, @as(f128, x - 0.5) * lx))) / y;
-    }
-    return SQTPI * y * w;
-}
-
-fn tgammal80(x_: f80) f80 {
-    @setFloatMode(.strict);
-    const MAXGAML: f80 = 1755.455;
-    const PIL: f80 = 3.1415926535897932384626;
-    var x = x_;
-    if (!math.isFinite(x)) return x + math.inf(f80);
-
-    var q = @abs(x);
-    if (q > 13.0) {
-        var z: f80 = undefined;
-        if (x < 0.0) {
-            var p = @floor(q);
-            z = q - p;
-            if (z == 0.0) return 0.0 / z;
-            if (q > MAXGAML) {
-                z = 0.0;
-            } else {
-                if (z > 0.5) {
-                    p += 1.0;
-                    z = q - p;
-                }
-                z = q * math.sin(PIL * z);
-                z = @abs(z) * stirf80(q);
-                z = PIL / z;
-            }
-            if (0.5 * p == @floor(q * 0.5)) z = -z;
-        } else if (x > MAXGAML) {
-            z = x * 0x1p16383;
-        } else {
-            z = stirf80(x);
-        }
-        return z;
-    }
-
-    var z: f80 = 1.0;
-    while (x >= 3.0) {
-        x -= 1.0;
-        z *= x;
-    }
-    while (x < -0.03125) {
-        z /= x;
-        x += 1.0;
-    }
-    if (x <= 0.03125) {
-        if (x == 0.0 and z != 1.0) return x / x;
-        if (x < 0.0) {
-            x = -x;
-            return z / (x * polevll80(x, &tgammal80_SN));
-        } else {
-            return z / (x * polevll80(x, &tgammal80_S));
-        }
-    }
-    while (x < 2.0) {
-        z /= x;
-        x += 1.0;
-    }
-    if (x == 2.0) return z;
-
-    x -= 2.0;
-    const p = polevll80(x, &tgammal80_P);
-    q = polevll80(x, &tgammal80_Q);
-    return z * p / q;
-}
-
 fn tgammal(x: c_longdouble) callconv(.c) c_longdouble {
-    return switch (@typeInfo(c_longdouble).float.bits) {
-        64, 128 => @floatCast(tgamma(@floatCast(x))),
-        80 => @floatCast(tgammal80(@floatCast(x))),
-        else => unreachable,
-    };
-}
-
-// migrated from musl/src/math/lgammal.c
-const lgammal80_pi: f80 = 3.14159265358979323846264;
-
-const lgammal80_a0: f80 = -6.343246574721079391729402781192128239938E2;
-const lgammal80_a1: f80 = 1.856560238672465796768677717168371401378E3;
-const lgammal80_a2: f80 = 2.404733102163746263689288466865843408429E3;
-const lgammal80_a3: f80 = 8.804188795790383497379532868917517596322E2;
-const lgammal80_a4: f80 = 1.135361354097447729740103745999661157426E2;
-const lgammal80_a5: f80 = 3.766956539107615557608581581190400021285E0;
-const lgammal80_b0: f80 = 8.214973713960928795704317259806842490498E3;
-const lgammal80_b1: f80 = 1.026343508841367384879065363925870888012E4;
-const lgammal80_b2: f80 = 4.553337477045763320522762343132210919277E3;
-const lgammal80_b3: f80 = 8.506975785032585797446253359230031874803E2;
-const lgammal80_b4: f80 = 6.042447899703295436820744186992189445813E1;
-const lgammal80_tc: f80 = 1.4616321449683623412626595423257213284682E0;
-const lgammal80_tf: f80 = -1.2148629053584961146050602565082954242826E-1;
-const lgammal80_tt: f80 = 3.3649914684731379602768989080467587736363E-18;
-const lgammal80_g0: f80 = 3.645529916721223331888305293534095553827E-18;
-const lgammal80_g1: f80 = 5.126654642791082497002594216163574795690E3;
-const lgammal80_g2: f80 = 8.828603575854624811911631336122070070327E3;
-const lgammal80_g3: f80 = 5.464186426932117031234820886525701595203E3;
-const lgammal80_g4: f80 = 1.455427403530884193180776558102868592293E3;
-const lgammal80_g5: f80 = 1.541735456969245924860307497029155838446E2;
-const lgammal80_g6: f80 = 4.335498275274822298341872707453445815118E0;
-const lgammal80_h0: f80 = 1.059584930106085509696730443974495979641E4;
-const lgammal80_h1: f80 = 2.147921653490043010629481226937850618860E4;
-const lgammal80_h2: f80 = 1.643014770044524804175197151958100656728E4;
-const lgammal80_h3: f80 = 5.869021995186925517228323497501767586078E3;
-const lgammal80_h4: f80 = 9.764244777714344488787381271643502742293E2;
-const lgammal80_h5: f80 = 6.442485441570592541741092969581997002349E1;
-const lgammal80_u0: f80 = -8.886217500092090678492242071879342025627E1;
-const lgammal80_u1: f80 = 6.840109978129177639438792958320783599310E2;
-const lgammal80_u2: f80 = 2.042626104514127267855588786511809932433E3;
-const lgammal80_u3: f80 = 1.911723903442667422201651063009856064275E3;
-const lgammal80_u4: f80 = 7.447065275665887457628865263491667767695E2;
-const lgammal80_u5: f80 = 1.132256494121790736268471016493103952637E2;
-const lgammal80_u6: f80 = 4.484398885516614191003094714505960972894E0;
-const lgammal80_v0: f80 = 1.150830924194461522996462401210374632929E3;
-const lgammal80_v1: f80 = 3.399692260848747447377972081399737098610E3;
-const lgammal80_v2: f80 = 3.786631705644460255229513563657226008015E3;
-const lgammal80_v3: f80 = 1.966450123004478374557778781564114347876E3;
-const lgammal80_v4: f80 = 4.741359068914069299837355438370682773122E2;
-const lgammal80_v5: f80 = 4.508989649747184050907206782117647852364E1;
-const lgammal80_s0: f80 = 1.454726263410661942989109455292824853344E6;
-const lgammal80_s1: f80 = -3.901428390086348447890408306153378922752E6;
-const lgammal80_s2: f80 = -6.573568698209374121847873064292963089438E6;
-const lgammal80_s3: f80 = -3.319055881485044417245964508099095984643E6;
-const lgammal80_s4: f80 = -7.094891568758439227560184618114707107977E5;
-const lgammal80_s5: f80 = -6.263426646464505837422314539808112478303E4;
-const lgammal80_s6: f80 = -1.684926520999477529949915657519454051529E3;
-const lgammal80_r0: f80 = -1.883978160734303518163008696712983134698E7;
-const lgammal80_r1: f80 = -2.815206082812062064902202753264922306830E7;
-const lgammal80_r2: f80 = -1.600245495251915899081846093343626358398E7;
-const lgammal80_r3: f80 = -4.310526301881305003489257052083370058799E6;
-const lgammal80_r4: f80 = -5.563807682263923279438235987186184968542E5;
-const lgammal80_r5: f80 = -3.027734654434169996032905158145259713083E4;
-const lgammal80_r6: f80 = -4.501995652861105629217250715790764371267E2;
-const lgammal80_w0: f80 = 4.189385332046727417803E-1;
-const lgammal80_w1: f80 = 8.333333333333331447505E-2;
-const lgammal80_w2: f80 = -2.777777777750349603440E-3;
-const lgammal80_w3: f80 = 7.936507795855070755671E-4;
-const lgammal80_w4: f80 = -5.952345851765688514613E-4;
-const lgammal80_w5: f80 = 8.412723297322498080632E-4;
-const lgammal80_w6: f80 = -1.880801938119376907179E-3;
-const lgammal80_w7: f80 = 4.885026142432270781165E-3;
-
-fn sinl80Kernel(x: f80) f80 {
-    @setFloatMode(.strict);
-    const S1: f80 = -0.166666666666666666671;
-    const S2: f64 = 0.0083333333333333332;
-    const S3: f64 = -0.00019841269841269427;
-    const S4: f64 = 0.0000027557319223597490;
-    const S5: f64 = -0.000000025052108218074604;
-    const S6: f64 = 1.6059006598854211e-10;
-    const S7: f64 = -7.6429779983024564e-13;
-    const S8: f64 = 2.6174587166648325e-15;
-    const z = x * x;
-    const v = z * x;
-    const r = S2 + z * (S3 + z * (S4 + z * (S5 + z * (S6 + z * (S7 + z * S8)))));
-    return x + v * (S1 + z * r);
-}
-
-fn cosl80Kernel(x: f80) f80 {
-    @setFloatMode(.strict);
-    const C1: f80 = 0.0416666666666666666136;
-    const C2: f64 = -0.0013888888888888874;
-    const C3: f64 = 0.000024801587301571716;
-    const C4: f64 = -0.00000027557319215507120;
-    const C5: f64 = 0.0000000020876754400407278;
-    const C6: f64 = -1.1470297442401303e-11;
-    const C7: f64 = 4.7383039476436467e-14;
-    const z = x * x;
-    const r = z * (C1 + z * (C2 + z * (C3 + z * (C4 + z * (C5 + z * (C6 + z * C7))))));
-    const hz = 0.5 * z;
-    const w = 1.0 - hz;
-    return w + (((1.0 - w) - hz) + z * r);
-}
-
-fn lgammal80_sin_pi(x_: f80) f80 {
-    @setFloatMode(.strict);
-    var x = x_;
-    x *= 0.5;
-    x = 2.0 * (x - @floor(x));
-    var n: c_int = @intFromFloat(x * 4.0);
-    n = @divTrunc(n + 1, 2);
-    x -= @as(f80, @floatFromInt(n)) * 0.5;
-    x *= lgammal80_pi;
-    return switch (n) {
-        0, 4 => sinl80Kernel(x),
-        1 => cosl80Kernel(x),
-        2 => sinl80Kernel(-x),
-        3 => -cosl80Kernel(x),
-        else => unreachable,
-    };
-}
-
-fn lgammal80_r(x_: f80, signgamp: *c_int) f80 {
-    const bits: u80 = @bitCast(x_);
-    const se: u16 = @truncate(bits >> 64);
-    const m: u64 = @truncate(bits);
-    const ix: u32 = (@as(u32, se & 0x7fff) << 16) | @as(u32, @truncate(m >> 48));
-    const sign = (se >> 15) != 0;
-
-    var x = x_;
-    var r: f80 = undefined;
-    var nadj: f80 = undefined;
-    signgamp.* = 1;
-
-    if (ix >= 0x7fff0000) return x * x;
-    if (ix < 0x3fc08000) {
-        if (sign) {
-            signgamp.* = -1;
-            x = -x;
-        }
-        return -@as(f80, @floatCast(logl(@floatCast(x))));
-    }
-    if (sign) {
-        x = -x;
-        var t = lgammal80_sin_pi(x);
-        if (t == 0.0) return 1.0 / (x - x);
-        if (t > 0.0)
-            signgamp.* = -1
-        else
-            t = -t;
-        nadj = @floatCast(logl(@floatCast(lgammal80_pi / (t * x))));
-    }
-
-    if ((ix == 0x3fff8000 or ix == 0x40008000) and m == 0) {
-        r = 0;
-    } else if (ix < 0x40008000) {
-        var y: f80 = undefined;
-        var i: c_int = undefined;
-        if (ix <= 0x3ffee666) {
-            r = -@as(f80, @floatCast(logl(@floatCast(x))));
-            if (ix >= 0x3ffebb4a) {
-                y = x - 1.0;
-                i = 0;
-            } else if (ix >= 0x3ffced33) {
-                y = x - (lgammal80_tc - 1.0);
-                i = 1;
-            } else {
-                y = x;
-                i = 2;
-            }
-        } else {
-            r = 0.0;
-            if (ix >= 0x3fffdda6) {
-                y = x - 2.0;
-                i = 0;
-            } else if (ix >= 0x3fff9da6) {
-                y = x - lgammal80_tc;
-                i = 1;
-            } else {
-                y = x - 1.0;
-                i = 2;
-            }
-        }
-        switch (i) {
-            0 => {
-                const p1 = lgammal80_a0 + y * (lgammal80_a1 + y * (lgammal80_a2 + y * (lgammal80_a3 + y * (lgammal80_a4 + y * lgammal80_a5))));
-                const p2 = lgammal80_b0 + y * (lgammal80_b1 + y * (lgammal80_b2 + y * (lgammal80_b3 + y * (lgammal80_b4 + y))));
-                r += 0.5 * y + y * p1 / p2;
-            },
-            1 => {
-                const p1 = lgammal80_g0 + y * (lgammal80_g1 + y * (lgammal80_g2 + y * (lgammal80_g3 + y * (lgammal80_g4 + y * (lgammal80_g5 + y * lgammal80_g6)))));
-                const p2 = lgammal80_h0 + y * (lgammal80_h1 + y * (lgammal80_h2 + y * (lgammal80_h3 + y * (lgammal80_h4 + y * (lgammal80_h5 + y)))));
-                const p = lgammal80_tt + y * p1 / p2;
-                r += lgammal80_tf + p;
-            },
-            2 => {
-                const p1 = y * (lgammal80_u0 + y * (lgammal80_u1 + y * (lgammal80_u2 + y * (lgammal80_u3 + y * (lgammal80_u4 + y * (lgammal80_u5 + y * lgammal80_u6))))));
-                const p2 = lgammal80_v0 + y * (lgammal80_v1 + y * (lgammal80_v2 + y * (lgammal80_v3 + y * (lgammal80_v4 + y * (lgammal80_v5 + y)))));
-                r += -0.5 * y + p1 / p2;
-            },
-            else => unreachable,
-        }
-    } else if (ix < 0x40028000) {
-        const i: c_int = @intFromFloat(x);
-        const y = x - @as(f80, @floatFromInt(i));
-        const p = y * (lgammal80_s0 + y * (lgammal80_s1 + y * (lgammal80_s2 + y * (lgammal80_s3 + y * (lgammal80_s4 + y * (lgammal80_s5 + y * lgammal80_s6))))));
-        const q = lgammal80_r0 + y * (lgammal80_r1 + y * (lgammal80_r2 + y * (lgammal80_r3 + y * (lgammal80_r4 + y * (lgammal80_r5 + y * (lgammal80_r6 + y))))));
-        r = 0.5 * y + p / q;
-        var z: f80 = 1.0;
-        if (i >= 3) {
-            z *= y + 2.0;
-            if (i >= 4) z *= y + 3.0;
-            if (i >= 5) z *= y + 4.0;
-            if (i >= 6) z *= y + 5.0;
-            if (i >= 7) z *= y + 6.0;
-            r += @as(f80, @floatCast(logl(@floatCast(z))));
-        }
-    } else if (ix < 0x40418000) {
-        const t: f80 = @floatCast(logl(@floatCast(x)));
-        const z = 1.0 / x;
-        const y = z * z;
-        const w = lgammal80_w0 + z * (lgammal80_w1 + y * (lgammal80_w2 + y * (lgammal80_w3 + y * (lgammal80_w4 + y * (lgammal80_w5 + y * (lgammal80_w6 + y * lgammal80_w7))))));
-        r = (x - 0.5) * (t - 1.0) + w;
-    } else {
-        r = x * (@as(f80, @floatCast(logl(@floatCast(x)))) - 1.0);
-    }
-    if (sign) r = nadj - r;
-    return r;
+    return @floatCast(tgamma(@floatCast(x)));
 }
 
 fn lgammal_r_(x: c_longdouble, signgamp: *c_int) callconv(.c) c_longdouble {
-    return switch (@typeInfo(c_longdouble).float.bits) {
-        64, 128 => @floatCast(lgamma_r(@floatCast(x), signgamp)),
-        80 => @floatCast(lgammal80_r(@floatCast(x), signgamp)),
-        else => unreachable,
-    };
+    return @floatCast(lgamma_r(@floatCast(x), signgamp));
 }
 
 fn lgammal_(x: c_longdouble) callconv(.c) c_longdouble {

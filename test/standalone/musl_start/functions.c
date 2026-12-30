@@ -240,6 +240,10 @@ static void test_math(void) {
     CHECK_NEAR(cimag(sqrt_z), 0.2429341358783228390914319379472662810962, DBL_EPSILON);
     CHECK(cabsl(3 + 4 * I) == 5);
 
+    int quotient;
+    CHECK(remquol(wide(0x1p50L + 1), 3, &quotient) == -1 && (quotient & 7) == 6);
+    CHECK(remainderl(wide(0x1p50L + 1), 3) == -1);
+
     feclearexcept(FE_ALL_EXCEPT);
     CHECK(coshf(number(1e-10)) == 1 && !fetestexcept(FE_OVERFLOW));
     CHECK(atanhl(wide(1)) == INFINITY && fetestexcept(FE_DIVBYZERO));

@@ -273,7 +273,9 @@ fn log1pf(x: f32) callconv(.c) f32 {
 }
 
 /// Without a panic in debug builds or a trap on WebAssembly if the result doesn't fit.
-fn intFromFloat(comptime I: type, x: anytype) I {
+pub fn intFromFloat(comptime I: type, x: anytype) I {
+    // Like the instructions that C compilers use there.
+    if (comptime builtin.target.cpu.arch.isWasm()) return math.lossyCast(I, x);
     const limit = -@as(@TypeOf(x), math.minInt(I));
     if (x >= -limit and x < limit) return @trunc(x);
     math.raiseInvalid();

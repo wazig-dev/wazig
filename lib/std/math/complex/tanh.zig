@@ -81,7 +81,7 @@ fn tanh64(z: Complex(f64)) Complex(f64) {
     }
 
     if (!math.isFinite(y)) {
-        const r = if (ix != 0) y - y else x;
+        const r = if (ix | lx != 0) y - y else x;
         return Complex(f64).init(r, y - y);
     }
 

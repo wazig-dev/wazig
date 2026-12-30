@@ -4878,7 +4878,7 @@ const FS_LDBL_MAX_EXP: c_int = switch (FS_LDBL_MANT_DIG) {
     64, 113 => 16384,
     else => unreachable,
 };
-const FS_LDBL_MIN_EXP: c_int = 2 - FS_LDBL_MAX_EXP;
+const FS_LDBL_MIN_EXP: c_int = 3 - FS_LDBL_MAX_EXP;
 const FS_LD_B1B_DIG: usize = switch (FS_LDBL_MANT_DIG) {
     53 => 2,
     64 => 3,
@@ -5178,8 +5178,9 @@ fn decfloat(f: *FILE, c_arg: c_int, bits_arg: c_int, emin: c_int, sign: c_int, p
                 frac += 0.75 * sign_ld;
             }
         }
+        // Remember that there are more digits, also for a negative number.
         if (FS_LDBL_MANT_DIG - bits >= 2 and @rem(frac, 1.0) == 0.0) {
-            frac += 1.0;
+            frac += sign_ld;
         }
     }
 
@@ -5315,12 +5316,13 @@ fn hexfloat(f: *FILE, bits_arg: c_int, emin: c_int, sign: c_int, pok: c_int) c_l
         bias = std.math.copysign(std.math.scalbn(@as(c_longdouble, 1.0), 32 + FS_LDBL_MANT_DIG - bits - 1), sign_ld);
     }
 
-    if (bits < 32 and y != 0.0 and (x & 1) == 0) {
-        x += 1;
-        y = 0.0;
+    if (bits < 32 and y != 0) {
+        // Only the sum may be rounded, so use as few bits of the rest as possible.
+        y = if (y < 0.5) 0.25 else if (y == 0.5) 0.5 else 0.75;
+        y = bias + sign_ld * (@as(c_longdouble, @floatFromInt(x)) + y);
+    } else {
+        y = bias + sign_ld * @as(c_longdouble, @floatFromInt(x)) + sign_ld * y;
     }
-
-    y = bias + sign_ld * @as(c_longdouble, @floatFromInt(x)) + sign_ld * y;
     y -= bias;
 
     if (y == 0.0) setErrno(.RANGE);

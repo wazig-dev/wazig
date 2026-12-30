@@ -20,7 +20,7 @@ pub fn ldexp(x: anytype, n: i32) @TypeOf(x) {
     const repr = @as(TBits, @bitCast(x));
     const sign_bit = repr & (1 << (exponent_bits + mantissa_bits));
 
-    if (math.isNan(x) or !math.isFinite(x))
+    if (x == 0 or !math.isFinite(x))
         return x;
 
     var exponent: i32 = @as(i32, @intCast((repr << 1) >> (mantissa_bits + 1)));
@@ -51,11 +51,11 @@ pub fn ldexp(x: anytype, n: i32) @TypeOf(x) {
 
             // Result underflowed, we need to shift and round
             const shift = @as(Log2Int(TBits), @intCast(@min(-n, -(exponent + n) + 1)));
-            const exact_tie: bool = @ctz(repr) == shift - 1;
             var result = repr & mantissa_mask;
 
             if (T != f80) // Include integer bit
                 result |= @as(TBits, @intFromBool(exponent > 0)) << fractional_bits;
+            const exact_tie: bool = @ctz(result) == shift - 1;
             result = @as(TBits, @intCast((result >> (shift - 1))));
 
             // Round result, including round-to-even for exact ties
@@ -105,6 +105,10 @@ test ldexp {
         try expect(ldexp(@as(T, 1.0), min_exponent - fractional_bits) > 0.0);
         try expect(ldexp(@as(T, 1.0), min_exponent - fractional_bits - 1) == 0.0);
 
+        // Ties go to the even number.
+        try expect(ldexp(@as(T, 0.5), min_exponent - fractional_bits) == 0.0);
+        try expect(ldexp(@as(T, 1.5), min_exponent - fractional_bits) == 2 * math.floatTrueMin(T));
+
         // subnormals -> zero
         try expect(ldexp(math.floatTrueMin(T), 0) > 0.0);
         try expect(ldexp(math.floatTrueMin(T), -1) == 0.0);
@@ -135,6 +139,11 @@ test ldexp {
         // subnormals -> float limits (-inf)
         try expect(math.isFinite(ldexp(-math.floatTrueMin(T), max_exponent + exponent_bias + fractional_bits - 1)));
         try expect(ldexp(-math.floatTrueMin(T), max_exponent + exponent_bias + fractional_bits) == -math.inf(T));
+
+        // zero -> zero
+        try expect(math.isPositiveZero(ldexp(@as(T, 0.0), math.maxInt(i32))));
+        try expect(math.isNegativeZero(ldexp(@as(T, -0.0), max_exponent)));
+        try expect(math.isPositiveZero(ldexp(@as(T, 0.0), math.minInt(i32))));
 
         // infinity -> infinity
         try expect(ldexp(math.inf(T), math.maxInt(i32)) == math.inf(T));

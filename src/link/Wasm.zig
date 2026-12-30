@@ -7905,6 +7905,8 @@ pub fn intrinsicFunctionType(wasm: *Wasm, intrinsic: Mir.Intrinsic) Allocator.Er
         .log2f128 => internIntrinsicType(wasm, &.{.f128_type}, .f128),
         .logf => internIntrinsicType(wasm, &.{.f32_type}, .f32),
         .logf128 => internIntrinsicType(wasm, &.{.f128_type}, .f128),
+        .round => internIntrinsicType(wasm, &.{.f64_type}, .f64),
+        .roundf => internIntrinsicType(wasm, &.{.f32_type}, .f32),
         .roundf128 => internIntrinsicType(wasm, &.{.f128_type}, .f128),
         .sin => internIntrinsicType(wasm, &.{.f64_type}, .f64),
         .sinf => internIntrinsicType(wasm, &.{.f32_type}, .f32),

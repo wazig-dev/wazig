@@ -6,8 +6,12 @@ const symbol = @import("../c.zig").symbol;
 const CF64 = extern struct { re: f64, im: f64 };
 const CF32 = extern struct { re: f32, im: f32 };
 const long_double = c_longdouble;
-const math_ld = f64; // Complex math uses f64 since std.math.complex does not support c_longdouble or f128
+const math_ld = f64; // Some functions use f64, as in musl, since std.math.complex does not support f128
 const CFLD = extern struct { re: long_double, im: long_double };
+
+extern fn hypotl(x: long_double, y: long_double) callconv(.c) long_double;
+extern fn atan2l(y: long_double, x: long_double) callconv(.c) long_double;
+extern fn logl(x: long_double) callconv(.c) long_double;
 
 fn toZ64(c: CF64) mc.Complex(f64) {
     return .{ .re = @floatCast(c.re), .im = @floatCast(c.im) };
@@ -29,8 +33,6 @@ fn fromZLD(c: mc.Complex(math_ld)) CFLD {
     return .{ .re = @floatCast(c.re), .im = @floatCast(c.im) };
 }
 
-// --- Field accessors (musl-only) ---
-
 // --- Conjugate ---
 
 fn conjC(z: CF64) callconv(.c) CF64 {
@@ -40,7 +42,7 @@ fn conjfC(z: CF32) callconv(.c) CF32 {
     return fromZ32(mc.conj(toZ32(z)));
 }
 fn conjlC(z: CFLD) callconv(.c) CFLD {
-    return fromZLD(mc.conj(toZLD(z)));
+    return .{ .re = z.re, .im = -z.im };
 }
 
 // --- Absolute value ---
@@ -52,7 +54,7 @@ fn cabsfC(z: CF32) callconv(.c) f32 {
     return mc.abs(toZ32(z));
 }
 fn cabslC(z: CFLD) callconv(.c) long_double {
-    return mc.abs(toZLD(z));
+    return hypotl(z.re, z.im);
 }
 
 // --- Argument/phase ---
@@ -64,7 +66,7 @@ fn cargfC(z: CF32) callconv(.c) f32 {
     return mc.arg(toZ32(z));
 }
 fn carglC(z: CFLD) callconv(.c) long_double {
-    return mc.arg(toZLD(z));
+    return atan2l(z.im, z.re);
 }
 
 // --- Projection ---
@@ -76,7 +78,8 @@ fn cprojfC(z: CF32) callconv(.c) CF32 {
     return fromZ32(mc.proj(toZ32(z)));
 }
 fn cprojlC(z: CFLD) callconv(.c) CFLD {
-    return fromZLD(mc.proj(toZLD(z)));
+    if (!std.math.isInf(z.re) and !std.math.isInf(z.im)) return z;
+    return .{ .re = std.math.inf(long_double), .im = std.math.copysign(@as(long_double, 0), z.im) };
 }
 
 // --- Exponential ---
@@ -149,19 +152,27 @@ fn clogfC(z: CF32) callconv(.c) CF32 {
     return fromZ32(mc.log(toZ32(z)));
 }
 fn cloglC(z: CFLD) callconv(.c) CFLD {
-    return fromZLD(mc.log(toZLD(z)));
+    return .{ .re = logl(cabslC(z)), .im = carglC(z) };
 }
 
 // --- Power ---
 
+// The multiplication of C has other results if one of the numbers is infinite.
+extern fn __mulsc3(a: f32, b: f32, c: f32, d: f32) CF32;
+extern fn __muldc3(a: f64, b: f64, c: f64, d: f64) CF64;
+extern fn __multc3(a: c_longdouble, b: c_longdouble, c: c_longdouble, d: c_longdouble) CFLD;
+
 fn cpowC(z: CF64, s: CF64) callconv(.c) CF64 {
-    return fromZ64(mc.pow(toZ64(z), toZ64(s)));
+    const l = clogC(z);
+    return cexpC(__muldc3(s.re, s.im, l.re, l.im));
 }
 fn cpowfC(z: CF32, s: CF32) callconv(.c) CF32 {
-    return fromZ32(mc.pow(toZ32(z), toZ32(s)));
+    const l = clogfC(z);
+    return cexpfC(__mulsc3(s.re, s.im, l.re, l.im));
 }
 fn cpowlC(z: CFLD, s: CFLD) callconv(.c) CFLD {
-    return fromZLD(mc.pow(toZLD(z), toZLD(s)));
+    const l = cloglC(z);
+    return cexplC(__multc3(s.re, s.im, l.re, l.im));
 }
 
 // --- Square root ---
@@ -249,7 +260,8 @@ fn cacosfC(z: CF32) callconv(.c) CF32 {
     return fromZ32(mc.acos(toZ32(z)));
 }
 fn cacoslC(z: CFLD) callconv(.c) CFLD {
-    return fromZLD(mc.acos(toZLD(z)));
+    const asin = casinlC(z);
+    return .{ .re = std.math.pi / 2.0 - asin.re, .im = -asin.im };
 }
 
 fn casinC(z: CF64) callconv(.c) CF64 {
@@ -259,7 +271,9 @@ fn casinfC(z: CF32) callconv(.c) CF32 {
     return fromZ32(mc.asin(toZ32(z)));
 }
 fn casinlC(z: CFLD) callconv(.c) CFLD {
-    return fromZLD(mc.asin(toZLD(z)));
+    const root = csqrtlC(.{ .re = 1 - (z.re - z.im) * (z.re + z.im), .im = -2 * z.re * z.im });
+    const log = cloglC(.{ .re = -z.im + root.re, .im = z.re + root.im });
+    return .{ .re = log.im, .im = -log.re };
 }
 
 fn catanC(z: CF64) callconv(.c) CF64 {
@@ -269,7 +283,13 @@ fn catanfC(z: CF32) callconv(.c) CF32 {
     return fromZ32(mc.atan(toZ32(z)));
 }
 fn catanlC(z: CFLD) callconv(.c) CFLD {
-    return fromZLD(mc.atan(toZLD(z)));
+    const x2 = z.re * z.re;
+    const below = z.im - 1;
+    const above = z.im + 1;
+    return .{
+        .re = atan2l(2 * z.re, 1 - x2 - z.im * z.im) * 0.5,
+        .im = 0.25 * logl((x2 + above * above) / (x2 + below * below)),
+    };
 }
 
 // --- Inverse hyperbolic ---
@@ -281,7 +301,8 @@ fn cacoshfC(z: CF32) callconv(.c) CF32 {
     return fromZ32(mc.acosh(toZ32(z)));
 }
 fn cacoshlC(z: CFLD) callconv(.c) CFLD {
-    return fromZLD(mc.acosh(toZLD(z)));
+    const acos = cacoslC(z);
+    return if (std.math.signbit(z.im)) .{ .re = acos.im, .im = -acos.re } else .{ .re = -acos.im, .im = acos.re };
 }
 
 fn casinhC(z: CF64) callconv(.c) CF64 {
@@ -291,7 +312,8 @@ fn casinhfC(z: CF32) callconv(.c) CF32 {
     return fromZ32(mc.asinh(toZ32(z)));
 }
 fn casinhlC(z: CFLD) callconv(.c) CFLD {
-    return fromZLD(mc.asinh(toZLD(z)));
+    const asin = casinlC(.{ .re = -z.im, .im = z.re });
+    return .{ .re = asin.im, .im = -asin.re };
 }
 
 fn catanhC(z: CF64) callconv(.c) CF64 {
@@ -301,7 +323,8 @@ fn catanhfC(z: CF32) callconv(.c) CF32 {
     return fromZ32(mc.atanh(toZ32(z)));
 }
 fn catanhlC(z: CFLD) callconv(.c) CFLD {
-    return fromZLD(mc.atanh(toZLD(z)));
+    const atan = catanlC(.{ .re = -z.im, .im = z.re });
+    return .{ .re = atan.im, .im = -atan.re };
 }
 
 comptime {

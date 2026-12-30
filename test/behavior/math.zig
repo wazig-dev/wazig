@@ -2390,6 +2390,7 @@ test "@round f16" {
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     try testRound(f16, 12.0);
+    try testRound(f16, 11.0);
     try comptime testRound(f16, 12.0);
 }
 
@@ -2399,8 +2400,10 @@ test "@round f32/f64" {
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     try testRound(f64, 12.0);
+    try testRound(f64, 11.0);
     try comptime testRound(f64, 12.0);
     try testRound(f32, 12.0);
+    try testRound(f32, 11.0);
     try comptime testRound(f32, 12.0);
 
     const x = 14.0;

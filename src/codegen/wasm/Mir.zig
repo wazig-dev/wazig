@@ -1039,6 +1039,8 @@ pub const Intrinsic = enum(u32) {
     log2f128,
     logf,
     logf128,
+    round,
+    roundf,
     roundf128,
     sin,
     sinf,

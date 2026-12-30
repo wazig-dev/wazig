@@ -7615,17 +7615,10 @@ fn floatCeil(cg: *CodeGen, ty: FloatType, arg: WValue) InnerError!WValue {
 
 fn floatRound(cg: *CodeGen, ty: FloatType, arg: WValue) InnerError!WValue {
     switch (ty) {
+        // The instruction `nearest` rounds ties to even, but `@round` away from zero.
         .f16 => return cg.callIntrinsic(.__roundh, &.{.f16_type}, Type.f16, &.{arg}),
-        .f32 => {
-            try cg.emitWValue(arg);
-            try cg.addTag(.f32_nearest);
-            return .stack;
-        },
-        .f64 => {
-            try cg.emitWValue(arg);
-            try cg.addTag(.f64_nearest);
-            return .stack;
-        },
+        .f32 => return cg.callIntrinsic(.roundf, &.{.f32_type}, Type.f32, &.{arg}),
+        .f64 => return cg.callIntrinsic(.round, &.{.f64_type}, Type.f64, &.{arg}),
         .f80 => return cg.callIntrinsic(.__roundx, &.{.f80_type}, Type.f80, &.{arg}),
         .f128 => return cg.callIntrinsic(.roundf128, &.{.f128_type}, Type.f128, &.{arg}),
     }

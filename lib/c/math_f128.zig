@@ -1,5 +1,6 @@
 //! musl's versions of these functions only have the precision of `double` if `long double` has 128
-//! bits. `expl`, `exp2l`, `logl`, `log2l` and `log10l` come from compiler_rt in that case.
+//! bits, and `remquol` is wrong. `expl`, `exp2l`, `logl`, `log2l` and `log10l` come from compiler_rt
+//! in that case.
 //!
 //! Operations with `f128` in software don't raise floating-point exceptions, so that is explicit.
 
@@ -16,6 +17,7 @@ comptime {
     symbol(&asinhl, "asinhl");
     symbol(&acoshl, "acoshl");
     symbol(&atanhl, "atanhl");
+    symbol(&remquol, "remquol");
 }
 
 extern fn expf128(x: f128) callconv(.c) f128;
@@ -138,4 +140,45 @@ fn atanhl(x: f128) callconv(.c) f128 {
     }
     const y = if (a < 0.5) 2 * a + 2 * a * a / (1 - a) else 2 * (a / (1 - a));
     return math.copysign(0.5 * log1pl(y), x);
+}
+
+/// The remainder of the division with a rounded quotient, and the last bits of that quotient.
+fn remquol(x: f128, y: f128, quotient: *c_int) callconv(.c) f128 {
+    quotient.* = 0;
+    if (math.isNan(x) or math.isNan(y)) return x + y;
+    if (y == 0 or math.isInf(x)) {
+        math.raiseInvalid();
+        return math.nan(f128);
+    }
+    if (x == 0 or math.isInf(y)) return x;
+
+    // Both are an integer times 2^exponent.
+    const fx = math.frexp(@abs(x));
+    const fy = math.frexp(@abs(y));
+    var rest: u128 = @intFromFloat(fx.significand * 0x1p113);
+    const divisor: u128 = @intFromFloat(fy.significand * 0x1p113);
+
+    // Long division, one bit after the other. `rest` stays smaller than twice the divisor.
+    var q: u32 = 0;
+    var exponent = fx.exponent;
+    while (exponent >= fy.exponent) : (exponent -= 1) {
+        q <<= 1;
+        if (rest >= divisor) {
+            rest -= divisor;
+            q |= 1;
+        }
+        if (exponent > fy.exponent) rest <<= 1;
+    }
+
+    // Now `rest` belongs to the smaller exponent. Round the quotient to the nearest even number.
+    const scale = @min(fx.exponent, fy.exponent) - 113;
+    var result = math.ldexp(@as(f128, @floatFromInt(rest)), scale);
+    const twice = math.order(2 * result, @abs(y));
+    if (twice == .gt or (twice == .eq and q & 1 != 0)) {
+        result -= @abs(y);
+        q +%= 1;
+    }
+    const low: c_int = @intCast(q & math.maxInt(c_int));
+    quotient.* = if (math.signbit(x) != math.signbit(y)) -low else low;
+    return if (math.signbit(x)) -result else result;
 }
