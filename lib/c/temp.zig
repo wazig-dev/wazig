@@ -4,8 +4,7 @@ const linux = std.os.linux;
 
 const symbol = @import("../c.zig").symbol;
 const errno = @import("../c.zig").errno;
-const syscallArg = @import("../c.zig").syscallArg;
-const syscallCp = @import("../c.zig").syscallCp;
+const time64 = @import("../c.zig").time64;
 
 comptime {
     if (builtin.target.isMuslLibC()) {
@@ -49,13 +48,14 @@ fn mkdtemp(template: [*:0]u8) callconv(.c) ?[*:0]u8 {
     var retries: u32 = 100;
     while (retries > 0) : (retries -= 1) {
         _ = __randname(template + s.len - 6);
-        const rc: isize = @bitCast(linux.mkdirat(linux.AT.FDCWD, @ptrCast(template), 0o700));
-        if (rc == 0) return template;
+        if (errno(linux.mkdir(template, 0o700)) == 0) return template;
         if (std.c._errno().* != @backingInt(linux.E.EXIST)) break;
     }
     @memcpy((template + s.len - 6)[0..6], "XXXXXX");
     return null;
 }
+
+extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
 
 fn __mkostemps(template: [*:0]u8, len_arg: c_int, flags_arg: c_int) callconv(.c) c_int {
     const s = sliceFromSentinel(template);
@@ -75,11 +75,10 @@ fn __mkostemps(template: [*:0]u8, len_arg: c_int, flags_arg: c_int) callconv(.c)
     oflags.ACCMODE = .RDWR;
     oflags.CREAT = true;
     oflags.EXCL = true;
-    if (@hasField(linux.O, "LARGEFILE")) oflags.LARGEFILE = true;
     var retries: u32 = 100;
     while (retries > 0) : (retries -= 1) {
         _ = __randname(template + s.len - len - 6);
-        const rc = errno(syscallCp(.openat, .{ syscallArg(@as(c_int, linux.AT.FDCWD)), @intFromPtr(template), @as(u32, @bitCast(oflags)), 0o600 }));
+        const rc = open(template, @bitCast(oflags), @as(c_uint, 0o600));
         if (rc >= 0) return rc;
         if (std.c._errno().* != @backingInt(linux.E.EXIST)) break;
     }
@@ -99,6 +98,9 @@ fn mkostemp(template: [*:0]u8, flags: c_int) callconv(.c) c_int {
     return __mkostemps(template, 0, flags);
 }
 
+const Stat = @import("stat.zig").MuStat;
+const stat = @extern(*const fn (path: [*:0]const u8, buf: *Stat) callconv(.c) c_int, .{ .name = time64("stat", "__stat_time64") });
+
 fn mktemp(template: [*:0]u8) callconv(.c) [*:0]u8 {
     const s = sliceFromSentinel(template);
     if (s.len < 6 or !std.mem.eql(u8, s[s.len - 6 ..], "XXXXXX")) {
@@ -109,18 +111,9 @@ fn mktemp(template: [*:0]u8) callconv(.c) [*:0]u8 {
     var retries: u32 = 100;
     while (retries > 0) : (retries -= 1) {
         _ = __randname(template + s.len - 6);
-        // Use statx to check existence (avoids needing struct stat)
-        var stx: linux.Statx = undefined;
-        const rc: isize = @bitCast(linux.statx(
-            linux.AT.FDCWD,
-            @ptrCast(template),
-            0,
-            .{},
-            &stx,
-        ));
-        if (rc < 0) {
-            const e: linux.E = @fromBackingInt(@intCast(@as(u16, @intCast(-rc))));
-            if (e != .NOENT) template[0] = 0;
+        var st: Stat = undefined;
+        if (stat(template, &st) != 0) {
+            if (std.c._errno().* != @backingInt(linux.E.NOENT)) template[0] = 0;
             return template;
         }
     }

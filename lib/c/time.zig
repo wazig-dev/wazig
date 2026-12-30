@@ -128,8 +128,6 @@ var tmbuf: tm = undefined;
 
 comptime {
     if (builtin.target.isMuslLibC()) {
-        symbol(&clock_gettimeLinux, time64("clock_gettime", "__clock_gettime64"));
-        symbol(&clock_gettimeLinux, "__clock_gettime");
         symbol(&clock_settimeLinux, time64("clock_settime", "__clock_settime64"));
         symbol(&clock_getresLinux, time64("clock_getres", "__clock_getres_time64"));
         if (has_64_bit_long) symbol(&gettimeofdayLinux, "gettimeofday");
@@ -192,6 +190,9 @@ comptime {
     }
 }
 
+const Stat = @import("stat.zig").MuStat;
+extern "c" fn __fstat(fd: c_int, buf: *Stat) c_int;
+
 fn __map_file(pathname: [*:0]const u8, size: *usize) callconv(.c) ?[*]const u8 {
     var flags = linux.O{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NONBLOCK = true };
     if (@hasField(linux.O, "LARGEFILE")) flags.LARGEFILE = true;
@@ -199,9 +200,9 @@ fn __map_file(pathname: [*:0]const u8, size: *usize) callconv(.c) ?[*]const u8 {
     const fd = errno(linux.open(pathname, flags, 0));
     if (fd < 0) return null;
 
-    var st: linux.Statx = undefined;
+    var st: Stat = undefined;
     var map: usize = MAP_FAILED;
-    if (errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .SIZE = true }, &st)) == 0) {
+    if (__fstat(fd, &st) == 0) {
         map = linux.mmap(null, @intCast(st.size), .{ .READ = true }, .{ .TYPE = .SHARED }, fd, 0);
         size.* = @intCast(st.size);
     }
@@ -233,35 +234,9 @@ fn fromKernelTimespec(ts: *Timespec, kts: linux.kernel_timespec) void {
     if (@hasField(Timespec, "_pad")) ts._pad = 0;
 }
 
-fn clockGettimeSyscall() linux.SYS {
-    return comptime if (@hasField(linux.SYS, "clock_gettime64"))
-        @field(linux.SYS, "clock_gettime64")
-    else
-        @field(linux.SYS, "clock_gettime");
-}
-
 fn clockGettime(clk: c_int, ts: *Timespec) c_int {
-    var kts: linux.kernel_timespec = undefined;
-    var ret = linux.syscall2(clockGettimeSyscall(), syscallArg(clk), @intFromPtr(&kts));
-    if (comptime @hasField(linux.SYS, "clock_gettime64") and @hasField(linux.SYS, "clock_gettime")) {
-        if (ret == negativeErrno(.NOSYS)) {
-            var ts32: [2]c_long = undefined;
-            ret = linux.syscall2(.clock_gettime, syscallArg(clk), @intFromPtr(&ts32));
-            if (ret == 0) {
-                ts.sec = @intCast(ts32[0]);
-                ts.nsec = @intCast(ts32[1]);
-                if (@hasField(Timespec, "_pad")) ts._pad = 0;
-            }
-            return errno(ret);
-        }
-    }
-    if (errno(ret) < 0) return -1;
-    fromKernelTimespec(ts, kts);
-    return 0;
-}
-
-fn clock_gettimeLinux(clk: c_int, ts: *Timespec) callconv(.c) c_int {
-    return clockGettime(clk, ts);
+    const f = @extern(*const fn (clk: c_int, ts: *Timespec) callconv(.c) c_int, .{ .name = "__clock_gettime" });
+    return f(clk, ts);
 }
 
 fn clock_settimeLinux(clk: c_int, ts: *const Timespec) callconv(.c) c_int {
@@ -321,24 +296,6 @@ fn timeLinux(t: ?*time_t) callconv(.c) time_t {
     _ = clockGettime(@backingInt(linux.CLOCK.REALTIME), &ts);
     if (t) |ptr| ptr.* = ts.sec;
     return ts.sec;
-}
-
-fn utimensatTimespec(fd: c_int, path: ?[*:0]const u8, times: ?*const [2]Timespec, flags: c_int) c_int {
-    const path_arg = if (path) |p| @intFromPtr(p) else 0;
-    const times_arg = if (times) |t| @intFromPtr(t) else 0;
-    if (comptime @hasField(linux.SYS, "utimensat_time64")) {
-        const ret = linux.syscall4(.utimensat_time64, syscallArg(fd), path_arg, times_arg, syscallArg(flags));
-        if ((comptime !@hasField(linux.SYS, "utimensat")) or ret != negativeErrno(.NOSYS)) return errno(ret);
-        var ts32: [4]c_long = undefined;
-        var ts32_arg: usize = 0;
-        if (times) |ts| {
-            if (!is32BitTime(ts[0].sec) or !is32BitTime(ts[1].sec)) return errno(negativeErrno(.OPNOTSUPP));
-            ts32 = .{ @intCast(ts[0].sec), ts[0].nsec, @intCast(ts[1].sec), ts[1].nsec };
-            ts32_arg = @intFromPtr(&ts32);
-        }
-        return errno(linux.syscall4(.utimensat, syscallArg(fd), path_arg, ts32_arg, syscallArg(flags)));
-    }
-    return errno(linux.syscall4(.utimensat, syscallArg(fd), path_arg, times_arg, syscallArg(flags)));
 }
 
 fn cStringLen(s: [*:0]const u8) usize {
@@ -1847,15 +1804,17 @@ const utimbuf = extern struct {
     modtime: time_t,
 };
 
+const utimensat = @extern(*const fn (fd: c_int, path: ?[*:0]const u8, times: ?*const [2]Timespec, flags: c_int) callconv(.c) c_int, .{ .name = time64("utimensat", "__utimensat_time64") });
+
 fn utimeLinux(path: [*:0]const u8, times_ptr: ?*const utimbuf) callconv(.c) c_int {
     if (times_ptr) |t| {
         const ts = [2]Timespec{
             .{ .sec = t.actime, .nsec = 0 },
             .{ .sec = t.modtime, .nsec = 0 },
         };
-        return utimensatTimespec(linux.AT.FDCWD, path, &ts, 0);
+        return utimensat(linux.AT.FDCWD, path, &ts, 0);
     }
-    return utimensatTimespec(linux.AT.FDCWD, path, null, 0);
+    return utimensat(linux.AT.FDCWD, path, null, 0);
 }
 
 fn nanosleepLinux(req: *const linux.timespec, rem: ?*linux.timespec) callconv(.c) c_int {

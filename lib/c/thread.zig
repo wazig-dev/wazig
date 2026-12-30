@@ -121,8 +121,6 @@ const PtCb = extern struct {
 };
 const PR_SET_NAME: usize = 15;
 const PR_GET_NAME: usize = 16;
-const AT_FDCWD: usize = @bitCast(@as(isize, -100));
-const O_CLOEXEC: usize = 0o2000000;
 const thrd_success: c_int = 0;
 const thrd_error: c_int = 2;
 const thrd_nomem: c_int = 3;
@@ -1050,7 +1048,7 @@ fn sem_post_fn(sem: *sem_impl) callconv(.c) c_int {
         var new_val = val + 1;
         if (waiters <= 1) new_val &= SEM_VALUE_MAX;
         if (@cmpxchgStrong(c_int, &sem.__val[0], val, new_val, .seq_cst, .seq_cst) == null) {
-            if (val < 0) futex_wake(&sem.__val[0], if (waiters > 1) @as(c_int, 1) else -1, priv);
+            if (val < 0) futexWake(&sem.__val[0], if (waiters > 1) 1 else -1, priv != 0);
             return 0;
         }
     }
@@ -1064,16 +1062,6 @@ fn sem_wait_fn(sem: *sem_impl) callconv(.c) c_int {
 fn sem_unlink_fn(name: [*:0]const u8) callconv(.c) c_int {
     const shm_unlink = @extern(*const fn ([*:0]const u8) callconv(.c) c_int, .{ .name = "shm_unlink" });
     return shm_unlink(name);
-}
-
-fn futex_wake(addr: *const c_int, cnt: c_int, priv: c_int) void {
-    const p: usize = if (priv != 0) FUTEX_PRIVATE else 0;
-    const max_int: c_int = std.math.maxInt(c_int);
-    const c: usize = @intCast(if (cnt < 0) max_int else cnt);
-    const rc: isize = @bitCast(std.os.linux.syscall4(SYS_futex, @intFromPtr(addr), FUTEX_WAKE | p, c, 0));
-    if (rc == -@as(isize, @backingInt(E.NOSYS))) {
-        _ = std.os.linux.syscall4(SYS_futex, @intFromPtr(addr), FUTEX_WAKE, c, 0);
-    }
 }
 
 fn do_cleanup_push_default(cb: *PtCb) callconv(.c) void {
@@ -1174,7 +1162,7 @@ fn pthread_getname_np_fn(thread: std.c.pthread_t, name: [*]u8, len: usize) callc
     _ = pthread_setcancelstate_ext(1, &cs); // PTHREAD_CANCEL_DISABLE
 
     var status: c_int = 0;
-    const fd_raw: isize = @bitCast(linux.syscall4(.openat, AT_FDCWD, @intFromPtr(path.ptr), O_CLOEXEC, 0));
+    const fd_raw: isize = @bitCast(linux.open(path, .{ .CLOEXEC = true }, 0));
     if (fd_raw < 0) {
         status = @intCast(-fd_raw);
     } else {
@@ -1214,7 +1202,7 @@ fn pthread_setname_np_fn(thread: std.c.pthread_t, name: [*:0]const u8) callconv(
     _ = pthread_setcancelstate_ext(1, &cs); // PTHREAD_CANCEL_DISABLE
 
     var status: c_int = 0;
-    const fd_raw: isize = @bitCast(linux.syscall4(.openat, AT_FDCWD, @intFromPtr(path.ptr), O_CLOEXEC | 1, 0)); // O_WRONLY=1
+    const fd_raw: isize = @bitCast(linux.open(path, .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0));
     if (fd_raw < 0) {
         status = @intCast(-fd_raw);
     } else {
@@ -1394,9 +1382,7 @@ fn pthread_sigmask_fn(how: c_int, set: ?*const anyopaque, old: ?*anyopaque) call
 }
 
 fn wake(addr: *anyopaque, cnt: c_int, priv_val: c_int) void {
-    const p: usize = if (priv_val != 0) FUTEX_PRIVATE else 0;
-    const n: usize = if (cnt < 0) @as(usize, @intCast(std.math.maxInt(c_int))) else @as(usize, @intCast(cnt));
-    _ = linux.syscall3(SYS_futex, @intFromPtr(addr), FUTEX_WAKE | p, n);
+    futexWake(@ptrCast(@alignCast(addr)), cnt, priv_val != 0);
 }
 
 fn pthread_mutexattr_setprotocol_fn(a: *c_uint, protocol: c_int) callconv(.c) c_int {
@@ -1568,7 +1554,8 @@ fn vm_unlock_fn() callconv(.c) void {
     }
 }
 
-fn futexWait(addr: *volatile c_int, val: c_int, priv_flag: bool) void {
+/// Kernels before 2.6.22 have no private futexes.
+pub fn futexWait(addr: *const volatile c_int, val: c_int, priv_flag: bool) void {
     const priv: usize = if (priv_flag) FUTEX_PRIVATE else 0;
     const val_u: usize = @bitCast(@as(isize, val));
     const rc: isize = @bitCast(linux.syscall4(SYS_futex, @intFromPtr(addr), FUTEX_WAIT | priv, val_u, 0));
@@ -1577,7 +1564,7 @@ fn futexWait(addr: *volatile c_int, val: c_int, priv_flag: bool) void {
     }
 }
 
-fn futexWake(addr: *volatile c_int, cnt: c_int, priv_flag: bool) void {
+pub fn futexWake(addr: *const volatile c_int, cnt: c_int, priv_flag: bool) void {
     const priv: usize = if (priv_flag) FUTEX_PRIVATE else 0;
     const n: usize = if (cnt < 0) @intCast(std.math.maxInt(c_int)) else @intCast(cnt);
     const rc: isize = @bitCast(linux.syscall3(SYS_futex, @intFromPtr(addr), FUTEX_WAKE | priv, n));

@@ -215,25 +215,11 @@ inline fn atomicDec(ptr: *c_int) void {
 // ─── Futex helpers ──────────────────────────────────────────────────
 
 fn futexWake(ptr: *c_int, cnt: c_int) void {
-    const actual_cnt: u32 = if (cnt < 0) std.math.maxInt(u32) else @intCast(cnt);
-    _ = linux.futex(@ptrCast(ptr), .{ .cmd = .WAKE, .private = true }, actual_cnt, .{ .timeout = null }, null, 0);
+    @import("thread.zig").futexWake(ptr, cnt, true);
 }
 
 fn futexWait(ptr: *c_int, val: c_int) void {
-    _ = linux.futex(@ptrCast(ptr), .{ .cmd = .WAIT, .private = true }, @bitCast(val), .{ .timeout = null }, null, 0);
-}
-
-fn futexTimedWait(ptr: *c_int, val: c_int, clk: std.c.clockid_t, ts: ?*const std.c.timespec) c_int {
-    const op: linux.FUTEX_OP = .{
-        .cmd = .WAIT_BITSET,
-        .private = true,
-        .realtime = (clk == std.c.CLOCK.MONOTONIC),
-    };
-    const rc = linux.futex(@ptrCast(ptr), op, @bitCast(val), .{ .timeout = if (ts) |t| @ptrCast(t) else null }, null, std.math.maxInt(u32) // FUTEX_BITSET_MATCH_ANY
-    );
-    const signed: isize = @bitCast(rc);
-    if (signed < 0) return @truncate(-signed);
-    return 0;
+    @import("thread.zig").futexWait(ptr, val, true);
 }
 
 // ─── Queue management ───────────────────────────────────────────────

@@ -1058,7 +1058,7 @@ pub fn dup2(old: fd_t, new: fd_t) usize {
     } else {
         if (old == new) {
             if (std.debug.runtime_safety) {
-                const rc = fcntl(F.GETFD, @as(fd_t, old), 0);
+                const rc = fcntl(old, F.GETFD, 0);
                 if (@as(isize, @bitCast(rc)) < 0) return rc;
             }
             return @as(usize, @intCast(old));

@@ -9,6 +9,7 @@ const p2_sockets = if (builtin.os.tag == .wasip2) @import("wasi_p2_sockets.zig")
 
 const symbol = @import("../c.zig").symbol;
 const has_64_bit_long = @import("../c.zig").has_64_bit_long;
+const time64 = @import("../c.zig").time64;
 const errno = @import("../c.zig").errno;
 const syscallCp = @import("../c.zig").syscallCp;
 const errnoSize = @import("../c.zig").errnoSize;
@@ -38,13 +39,10 @@ comptime {
         symbol(&dup3Linux, "__dup3");
         symbol(&dup3Linux, "dup3");
 
-        symbol(&fchdirLinux, "fchdir");
-        symbol(&fchownLinux, "fchown");
         symbol(&fdatasyncLinux, "fdatasync");
         symbol(&fsyncLinux, "fsync");
         symbol(&ftruncateLinux, "ftruncate");
         symbol(&isattyLinux, "isatty");
-        symbol(&pipe2Linux, "pipe2");
 
         symbol(&getegidLinux, "getegid");
         symbol(&geteuidLinux, "geteuid");
@@ -80,7 +78,6 @@ comptime {
         symbol(&setreuidLinux, "setreuid");
         symbol(&readlinkLinux, "readlink");
         symbol(&readlinkatLinux, "readlinkat");
-        symbol(&faccessatLinux, "faccessat");
         symbol(&getcwdLinux, "getcwd");
         if (has_64_bit_long) symbol(&ualarmLinux, "ualarm");
 
@@ -276,19 +273,33 @@ fn execveLinux(path: [*:0]const c_char, argv: [*:null]const ?[*:0]c_char, envp: 
 }
 
 fn dup2Linux(old_fd: c_int, new_fd: c_int) callconv(.c) c_int {
-    return errno(linux.dup2(old_fd, new_fd));
+    if (!@hasField(linux.SYS, "dup2") and old_fd == new_fd)
+        return if (errno(linux.fcntl(old_fd, linux.F.GETFD, 0)) < 0) -1 else old_fd;
+    while (true) {
+        const rc = linux.dup2(old_fd, new_fd);
+        if (linux.errno(rc) != .BUSY) return errno(rc);
+    }
 }
 
 fn dup3Linux(old_fd: c_int, new_fd: c_int, flags: c_int) callconv(.c) c_int {
-    return errno(linux.dup3(old_fd, new_fd, @bitCast(flags)));
-}
+    while (true) {
+        const rc = linux.dup3(old_fd, new_fd, @bitCast(flags));
+        switch (linux.errno(rc)) {
+            .BUSY => continue,
+            .NOSYS => break,
+            else => return errno(rc),
+        }
+    }
 
-fn fchdirLinux(fd: c_int) callconv(.c) c_int {
-    return errno(linux.fchdir(fd));
-}
-
-fn fchownLinux(fd: c_int, owner: linux.uid_t, group: linux.gid_t) callconv(.c) c_int {
-    return errno(linux.fchown(fd, owner, group));
+    // Kernels before 2.6.27 only have `dup2`.
+    const cloexec: c_int = @bitCast(linux.O{ .CLOEXEC = true });
+    if (old_fd == new_fd or flags & ~cloexec != 0) {
+        std.c._errno().* = @backingInt(linux.E.INVAL);
+        return -1;
+    }
+    const rc = dup2Linux(old_fd, new_fd);
+    if (rc >= 0 and flags != 0) _ = linux.fcntl(rc, linux.F.SETFD, linux.FD_CLOEXEC);
+    return rc;
 }
 
 fn isattyLinux(fd: c_int) callconv(.c) c_int {
@@ -297,13 +308,6 @@ fn isattyLinux(fd: c_int) callconv(.c) c_int {
     if (std.c._errno().* != @backingInt(linux.E.BADF))
         std.c._errno().* = @backingInt(linux.E.NOTTY);
     return 0;
-}
-
-fn pipe2Linux(fd: *[2]c_int, flags: c_int) callconv(.c) c_int {
-    var fds: [2]linux.fd_t = undefined;
-    const rc = errno(linux.pipe2(&fds, @bitCast(flags)));
-    if (rc == 0) fd.* = fds;
-    return rc;
 }
 
 fn syscallArg(val: anytype) linux.syscall_arg_t {
@@ -404,10 +408,6 @@ fn alarmLinux(seconds: c_uint) callconv(.c) c_uint {
     var old: linux.itimerspec = undefined;
     _ = linux.setitimer(0, &it, &old); // ITIMER_REAL = 0
     return @intCast(@as(u64, @intCast(old.it_value.sec)) + @as(u64, if (old.it_value.nsec != 0) 1 else 0));
-}
-
-fn faccessatLinux(fd: c_int, path: [*:0]const c_char, mode: c_int, flags: c_int) callconv(.c) c_int {
-    return errno(linux.faccessat(fd, @ptrCast(path), @bitCast(mode), @bitCast(flags)));
 }
 
 extern "c" fn strdup(s: [*]const u8) ?[*]u8;
@@ -558,6 +558,10 @@ fn getlogin_rLinux(name: [*]u8, size: usize) callconv(.c) c_int {
     return 0;
 }
 
+const Stat = @import("stat.zig").MuStat;
+const stat = @extern(*const fn (path: [*:0]const u8, buf: *Stat) callconv(.c) c_int, .{ .name = time64("stat", "__stat_time64") });
+const fstat = @extern(*const fn (fd: c_int, buf: *Stat) callconv(.c) c_int, .{ .name = time64("fstat", "__fstat_time64") });
+
 var ttyname_buf: [32]u8 = undefined;
 
 fn ttynameLinux(fd: c_int) callconv(.c) ?[*:0]u8 {
@@ -582,19 +586,10 @@ fn ttyname_rLinux(fd: c_int, name: [*]u8, size: usize) callconv(.c) c_int {
 
     name[ulen] = 0;
 
-    var st1: linux.Statx = undefined;
-    var st2: linux.Statx = undefined;
-    const mask: linux.STATX = .{ .INO = true };
-    const rc1: isize = @bitCast(linux.statx(linux.AT.FDCWD, @ptrCast(name), 0, mask, &st1));
-    if (rc1 < 0) return @intCast(-rc1);
-    const rc2: isize = @bitCast(linux.statx(fd, "", linux.AT.EMPTY_PATH, mask, &st2));
-    if (rc2 < 0) return @intCast(-rc2);
-
-    if (st1.dev_major != st2.dev_major or st1.dev_minor != st2.dev_minor or st1.ino != st2.ino) {
-        return @backingInt(linux.E.NODEV);
-    }
-
-    return 0;
+    var st1: Stat = undefined;
+    var st2: Stat = undefined;
+    if (stat(@ptrCast(name), &st1) != 0 or fstat(fd, &st2) != 0) return std.c._errno().*;
+    return if (st1.dev != st2.dev or st1.ino != st2.ino) @backingInt(linux.E.NODEV) else 0;
 }
 
 fn ualarmLinux(value: c_uint, interval: c_uint) callconv(.c) c_uint {

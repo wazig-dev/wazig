@@ -513,7 +513,7 @@ fn sigsetImpl(sig: c_int, handler: sighandler_t) callconv(.c) sighandler_t {
     return if (mask_old[s / bits_per_elem] & (@as(SigsetElement, 1) << @intCast(s % bits_per_elem)) != 0) SIG_HOLD else sa_old.handler;
 }
 
-fn sigqueueImpl(pid: linux.pid_t, sig: c_int, value: usize) callconv(.c) c_int {
+fn sigqueueImpl(pid: linux.pid_t, sig: c_int, value: linux.sigval) callconv(.c) c_int {
     // siginfo_t needs to be zeroed and then filled in
     var si: linux.siginfo_t = std.mem.zeroes(linux.siginfo_t);
     si.signo = @fromBackingInt(@intCast(@as(u32, @bitCast(sig))));
@@ -522,7 +522,7 @@ fn sigqueueImpl(pid: linux.pid_t, sig: c_int, value: usize) callconv(.c) c_int {
         .pid = linux.getpid(),
         .uid = linux.getuid(),
     };
-    si.fields.common.second.value = .{ .ptr = @ptrFromInt(value) };
+    si.fields.common.second.value = value;
 
     var set: sigset_t = undefined;
     _ = linux.syscall4(.rt_sigprocmask, linux.SIG.BLOCK, @intFromPtr(&app_mask), @intFromPtr(&set), NSIG / 8);

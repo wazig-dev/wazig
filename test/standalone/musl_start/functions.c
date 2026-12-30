@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <sys/membarrier.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/select.h>
@@ -145,9 +146,31 @@ static void test_processes(void) {
         semctl(semaphores, 1, SETVAL, value) == 0 && semctl(semaphores, 1, GETVAL) == 7;
     CHECK(semctl(semaphores, 0, IPC_RMID) == 0 && ok);
 
+    // This also works if the process didn't register for it.
+    CHECK(membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0) == 0);
+
     CHECK(sysconf(_SC_MINSIGSTKSZ) >= MINSIGSTKSZ);
     long page_size = getauxval(AT_PAGESZ);
     CHECK(sysconf(_SC_PAGESIZE) == page_size && getpagesize() == page_size);
+}
+
+static void *received_value;
+
+static void on_value(int signal, siginfo_t *info, void *context) {
+    received_value = info->si_value.sival_ptr;
+}
+
+static void test_queued_signal(void) {
+    struct sigaction action = {.sa_sigaction = on_value, .sa_flags = SA_SIGINFO};
+    CHECK(sigaction(SIGUSR2, &action, NULL) == 0);
+    CHECK(sigqueue(getpid(), SIGUSR2, (union sigval){.sival_ptr = &action}) == 0 && received_value == &action);
+    CHECK(sigqueue(getpid(), SIGUSR2, (union sigval){.sival_ptr = NULL}) == 0 && received_value == NULL);
+}
+
+static void test_printf(void) {
+    char text[64];
+    snprintf(text, sizeof(text), "%p %p %6p", (void *)0x1234, NULL, (void *)1);
+    CHECK(strcmp(text, "0x1234 0    0x1") == 0);
 }
 
 static void *nothing(void *argument) {
@@ -290,6 +313,8 @@ static int visit(const char *path, const struct stat *info, int type, struct FTW
 }
 
 static void test_files(void) {
+    CHECK(dup2(1000, 1000) == -1 && errno == EBADF && dup2(1, 1) == 1);
+
     char root[] = "/tmp/musl-functions-XXXXXX";
     CHECK(mkdtemp(root) != NULL && chdir(root) == 0);
     CHECK(mkdir("d", 0700) == 0);
@@ -371,6 +396,8 @@ int main(void) {
     test_terminal();
     test_patterns();
     test_processes();
+    test_queued_signal();
+    test_printf();
     test_times();
     test_files();
     CHECK(fork_and_wait(test_cancellation) == 42 << 8);

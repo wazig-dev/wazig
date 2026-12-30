@@ -590,7 +590,7 @@ const src_files = [_][]const u8{
     // "musl/src/fcntl/creat.c",
     // "musl/src/fcntl/fcntl.c", // migrated to lib/c/fcntl.zig
     // "musl/src/fcntl/openat.c",
-    // "musl/src/fcntl/open.c",
+    "musl/src/fcntl/open.c",
     // "musl/src/fenv/aarch64/fenv.s", // migrated to lib/c/fenv.zig; exports: feclearexcept,feraiseexcept,fetestexcept,fegetround,__fesetround,fegetenv,fesetenv
     // "musl/src/fenv/arm/fenv.c", // migrated to lib/c/fenv.zig; exports: feclearexcept,feraiseexcept,fetestexcept,fegetround,__fesetround,fegetenv,fesetenv
     // "musl/src/fenv/arm/fenv-hf.S", // migrated to lib/c/fenv.zig; exports: feclearexcept,feraiseexcept,fetestexcept,fegetround,__fesetround,fegetenv,fesetenv
@@ -704,17 +704,17 @@ const src_files = [_][]const u8{
     // "musl/src/linux/clock_adjtime.c",
     // "musl/src/linux/clone.c",
     // "musl/src/linux/copy_file_range.c",
-    // "musl/src/linux/epoll.c",
-    // "musl/src/linux/eventfd.c",
+    "musl/src/linux/epoll.c",
+    "musl/src/linux/eventfd.c",
     // "musl/src/linux/fanotify.c",
     // "musl/src/linux/getdents.c",
     // "musl/src/linux/getrandom.c",
     // "musl/src/linux/gettid.c",
-    // "musl/src/linux/inotify.c",
+    "musl/src/linux/inotify.c",
     // "musl/src/linux/ioperm.c",
     // "musl/src/linux/iopl.c",
     // "musl/src/linux/klogctl.c",
-    // "musl/src/linux/membarrier.c",
+    "musl/src/linux/membarrier.c",
     // "musl/src/linux/memfd_create.c",
     // "musl/src/linux/mlock2.c",
     // "musl/src/linux/module.c",
@@ -740,9 +740,9 @@ const src_files = [_][]const u8{
     // "musl/src/linux/sethostname.c",
     // "musl/src/linux/setns.c",
     // "musl/src/linux/settimeofday.c",
-    // "musl/src/linux/signalfd.c",
+    "musl/src/linux/signalfd.c",
     // "musl/src/linux/splice.c",
-    // "musl/src/linux/statx.c",
+    "musl/src/linux/statx.c",
     // "musl/src/linux/stime.c",
     // "musl/src/linux/swap.c",
     // "musl/src/linux/sync_file_range.c",
@@ -1027,7 +1027,7 @@ const src_files = [_][]const u8{
     // "musl/src/misc/getpriority.c",
     // "musl/src/misc/getresgid.c",
     // "musl/src/misc/getresuid.c",
-    // "musl/src/misc/getrlimit.c",
+    "musl/src/misc/getrlimit.c",
     // "musl/src/misc/getrusage.c",
     // "musl/src/misc/getsubopt.c",
     // "musl/src/misc/initgroups.c",
@@ -1043,7 +1043,7 @@ const src_files = [_][]const u8{
     // "musl/src/misc/realpath.c", // migrated to lib/c/misc.zig
     // "musl/src/misc/setdomainname.c",
     // "musl/src/misc/setpriority.c",
-    // "musl/src/misc/setrlimit.c",
+    "musl/src/misc/setrlimit.c",
     // "musl/src/misc/syscall.c", // migrated to lib/c/misc.zig
     // "musl/src/misc/syslog.c", // migrated to lib/c/misc.zig; exports: setlogmask,closelog,openlog,syslog,vsyslog,__syslog_lockptr
     // "musl/src/misc/wordexp.c",
@@ -1228,7 +1228,7 @@ const src_files = [_][]const u8{
     // "musl/src/regex/tre-mem.c", // migrated to lib/c/regex.zig; exports: regcomp,regfree
     "musl/src/sched/affinity.c",
     // "musl/src/sched/sched_cpucount.c",
-    // "musl/src/sched/sched_getcpu.c",
+    "musl/src/sched/sched_getcpu.c",
     // "musl/src/sched/sched_getparam.c",
     // "musl/src/sched/sched_get_priority_max.c",
     // "musl/src/sched/sched_getscheduler.c",
@@ -1246,7 +1246,7 @@ const src_files = [_][]const u8{
     // "musl/src/select/poll.c",
     // "musl/src/select/ppoll.c",
     // "musl/src/select/pselect.c",
-    // "musl/src/select/select.c",
+    "musl/src/select/select.c",
     // "musl/src/setjmp/aarch64/longjmp.s", // migrated to lib/c/setjmp.zig (global asm)
     // "musl/src/setjmp/aarch64/setjmp.s", // migrated to lib/c/setjmp.zig (global asm)
     // "musl/src/setjmp/arm/longjmp.S", // migrated to lib/c/setjmp.zig (global asm)
@@ -1348,7 +1348,7 @@ const src_files = [_][]const u8{
     // "musl/src/stat/chmod.c",
     // "musl/src/stat/fchmodat.c",
     // "musl/src/stat/fchmod.c",
-    // "musl/src/stat/fstatat.c",
+    "musl/src/stat/fstatat.c",
     // "musl/src/stat/fstat.c",
     // "musl/src/stat/futimens.c",
     // "musl/src/stat/futimesat.c",
@@ -1363,7 +1363,7 @@ const src_files = [_][]const u8{
     // "musl/src/stat/stat.c",
     // "musl/src/stat/statvfs.c",
     // "musl/src/stat/umask.c",
-    // "musl/src/stat/utimensat.c",
+    "musl/src/stat/utimensat.c",
     // "musl/src/stat/__xstat.c",
     "musl/src/stdio/asprintf.c",
     // "musl/src/stdio/clearerr.c", // migrated to lib/c/stdio.zig
@@ -1708,7 +1708,7 @@ const src_files = [_][]const u8{
     // "musl/src/time/clock.c", // migrated to lib/c/time.zig
     // "musl/src/time/clock_getcpuclockid.c", // migrated to lib/c/time.zig
     // "musl/src/time/clock_getres.c", // migrated to lib/c/time.zig
-    // "musl/src/time/clock_gettime.c", // migrated to lib/c/time.zig
+    "musl/src/time/clock_gettime.c",
     "musl/src/time/clock_nanosleep.c",
     // "musl/src/time/clock_settime.c", // migrated to lib/c/time.zig
     // "musl/src/time/ctime.c", // migrated to lib/c/time.zig
@@ -1743,9 +1743,9 @@ const src_files = [_][]const u8{
     // "musl/src/time/wcsftime.c", // migrated to lib/c/time.zig
     // "musl/src/time/__year_to_secs.c", // migrated to lib/c/time.zig
     // "musl/src/unistd/alarm.c",
-    // "musl/src/unistd/faccessat.c",
-    // "musl/src/unistd/fchdir.c",
-    // "musl/src/unistd/fchown.c",
+    "musl/src/unistd/faccessat.c",
+    "musl/src/unistd/fchdir.c",
+    "musl/src/unistd/fchown.c",
     // "musl/src/unistd/fdatasync.c",
     // "musl/src/unistd/fsync.c",
     // "musl/src/unistd/ftruncate.c",
@@ -1758,7 +1758,7 @@ const src_files = [_][]const u8{
     // "musl/src/unistd/mipsn32/lseek.c", // migrated to lib/c/unistd.zig
     // "musl/src/unistd/nice.c", // migrated to lib/c/unistd.zig
     "musl/src/unistd/pause.c",
-    // "musl/src/unistd/pipe2.c",
+    "musl/src/unistd/pipe2.c",
     // "musl/src/unistd/pread.c",
     // "musl/src/unistd/preadv.c",
     // "musl/src/unistd/pwrite.c",
@@ -1814,7 +1814,6 @@ const long32_files = [_][]const u8{
     "musl/src/misc/ioctl.c",
     "musl/src/select/ppoll.c",
     "musl/src/select/pselect.c",
-    "musl/src/select/select.c",
     "musl/src/signal/getitimer.c",
     "musl/src/signal/setitimer.c",
     "musl/src/signal/x32/getitimer.c",
@@ -1822,7 +1821,6 @@ const long32_files = [_][]const u8{
     "musl/src/stat/futimens.c",
     "musl/src/stat/futimesat.c",
     "musl/src/stat/statvfs.c",
-    "musl/src/stat/utimensat.c",
     "musl/src/thread/cnd_timedwait.c",
     "musl/src/thread/mtx_timedlock.c",
     "musl/src/thread/thrd_sleep.c",

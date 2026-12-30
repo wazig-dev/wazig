@@ -241,14 +241,7 @@ fn notifyStartFn(p: ?*anyopaque) callconv(.c) ?*anyopaque {
     if (r < 0) return null;
 
     _ = pthread_detach(pthread_self());
-    const n: isize = @bitCast(linux.recvfrom(
-        s,
-        &buf,
-        32,
-        linux.MSG.NOSIGNAL | linux.MSG.WAITALL,
-        null,
-        null,
-    ));
+    const n = recv(s, &buf, buf.len, linux.MSG.NOSIGNAL | linux.MSG.WAITALL);
     _ = linux.close(s);
     if (n == 32 and buf[31] == 1) {
         func(val);
@@ -256,6 +249,8 @@ fn notifyStartFn(p: ?*anyopaque) callconv(.c) ?*anyopaque {
     return null;
 }
 
+extern "c" fn socket(domain: c_int, sock_type: c_int, protocol: c_int) c_int;
+extern "c" fn recv(fd: c_int, buf: *anyopaque, len: usize, flags: c_int) isize;
 extern "c" fn pthread_attr_setdetachstate(attr: *pthread_attr_t, state: c_int) c_int;
 extern "c" fn pthread_detach(thread: pthread_t) c_int;
 extern "c" fn pthread_self() pthread_t;
@@ -278,13 +273,8 @@ fn mq_notifyLinux(mqd: c_int, sev: ?*const sigevent_t) callconv(.c) c_int {
         ));
     }
 
-    const s_ret: isize = @bitCast(linux.socket(
-        linux.AF.NETLINK,
-        linux.SOCK.RAW | linux.SOCK.CLOEXEC,
-        0,
-    ));
-    if (s_ret < 0) return -1;
-    const s: c_int = @intCast(s_ret);
+    const s = socket(linux.AF.NETLINK, linux.SOCK.RAW | linux.SOCK.CLOEXEC, 0);
+    if (s < 0) return -1;
 
     var args = NotifyArgs{
         .sem = undefined,

@@ -3,14 +3,39 @@ const std = @import("std");
 const linux = std.os.linux;
 const symbol = @import("../c.zig").symbol;
 const has_64_bit_long = @import("../c.zig").has_64_bit_long;
+const time64 = @import("../c.zig").time64;
 const errno = @import("../c.zig").errno;
+const errnoSize = @import("../c.zig").errnoSize;
 const syscallCp = @import("../c.zig").syscallCp;
 const syscallArg = @import("../c.zig").syscallArg;
 
-/// The command for the kernel. On MIPS, it uses its old structs without the bit `IPC_64`. The other
-/// 64-bit targets reject that.
+/// These targets have one syscall for all of these functions. Linux 5.1 added the separate ones there.
+const has_ipc = @hasField(linux.SYS, "ipc");
+
+/// The first argument of the syscall `ipc`.
+const Call = enum(u32) {
+    semop = 1,
+    semget = 2,
+    semctl = 3,
+    semtimedop = 4,
+    msgsnd = 11,
+    msgrcv = 12,
+    msgget = 13,
+    msgctl = 14,
+    shmat = 21,
+    shmdt = 22,
+    shmget = 23,
+    shmctl = 24,
+};
+
+fn ipc(call: Call, first: c_int, second: usize, third: usize, ptr: ?*const anyopaque) usize {
+    return linux.syscall5(.ipc, @backingInt(call), syscallArg(first), second, third, @intFromPtr(ptr));
+}
+
+/// The command for the kernel. MIPS and the syscall `ipc` use old structs without the bit `IPC_64`.
+/// The separate syscalls of the other 64-bit targets reject it.
 fn kernelCommand(cmd: c_int) linux.syscall_arg_t {
-    const IPC_64: c_int = if (builtin.cpu.arch.isMIPS64()) 0x100 else 0;
+    const IPC_64: c_int = if (has_ipc or builtin.cpu.arch.isMIPS64()) 0x100 else 0;
     return syscallArg(cmd | IPC_64);
 }
 
@@ -34,22 +59,20 @@ comptime {
     }
 }
 
+const Stat = @import("stat.zig").MuStat;
+const stat = @extern(*const fn (path: [*:0]const u8, buf: *Stat) callconv(.c) c_int, .{ .name = time64("stat", "__stat_time64") });
+
 fn ftokLinux(path: [*:0]const u8, id: c_int) callconv(.c) c_int {
-    var stx: linux.Statx = undefined;
-    const rc = linux.statx(linux.AT.FDCWD, path, 0, linux.STATX.BASIC_STATS, &stx);
-    const signed: isize = @bitCast(rc);
-    if (signed < 0) {
-        @branchHint(.unlikely);
-        std.c._errno().* = @intCast(-signed);
-        return -1;
-    }
-    const ino: c_uint = @truncate(stx.ino);
-    const dev: c_uint = stx.dev_minor;
+    var st: Stat = undefined;
+    if (stat(path, &st) != 0) return -1;
+    const ino: c_uint = @truncate(st.ino);
+    const dev: c_uint = @truncate(st.dev);
     const proj: c_uint = @bitCast(id);
     return @bitCast((ino & 0xffff) | ((dev & 0xff) << 16) | ((proj & 0xff) << 24));
 }
 
 fn msgctlLinux(q: c_int, cmd: c_int, buf: ?*anyopaque) callconv(.c) c_int {
+    if (has_ipc) return errno(ipc(.msgctl, q, kernelCommand(cmd), 0, buf));
     return errno(linux.syscall3(
         .msgctl,
         syscallArg(q),
@@ -59,6 +82,7 @@ fn msgctlLinux(q: c_int, cmd: c_int, buf: ?*anyopaque) callconv(.c) c_int {
 }
 
 fn msggetLinux(key: c_int, flag: c_int) callconv(.c) c_int {
+    if (has_ipc) return errno(ipc(.msgget, key, syscallArg(flag), 0, null));
     return errno(linux.syscall2(
         .msgget,
         syscallArg(key),
@@ -67,22 +91,33 @@ fn msggetLinux(key: c_int, flag: c_int) callconv(.c) c_int {
 }
 
 fn msgrcvLinux(q: c_int, m: *anyopaque, len: usize, typ: c_long, flag: c_int) callconv(.c) isize {
-    const rc: isize = @bitCast(syscallCp(.msgrcv, .{
+    if (has_ipc) {
+        const message = [2]c_long{ @bitCast(@intFromPtr(m)), typ };
+        return errnoSize(syscallCp(.ipc, .{
+            @backingInt(Call.msgrcv),
+            syscallArg(q),
+            len,
+            syscallArg(flag),
+            @intFromPtr(&message),
+        }));
+    }
+    return errnoSize(syscallCp(.msgrcv, .{
         syscallArg(q),
         @intFromPtr(m),
         len,
         syscallArg(typ),
         syscallArg(flag),
     }));
-    if (rc < 0) {
-        @branchHint(.unlikely);
-        std.c._errno().* = @intCast(-rc);
-        return -1;
-    }
-    return rc;
 }
 
 fn msgsndLinux(q: c_int, m: *const anyopaque, len: usize, flag: c_int) callconv(.c) c_int {
+    if (has_ipc) return errno(syscallCp(.ipc, .{
+        @backingInt(Call.msgsnd),
+        syscallArg(q),
+        len,
+        syscallArg(flag),
+        @intFromPtr(m),
+    }));
     return errno(syscallCp(.msgsnd, .{
         syscallArg(q),
         @intFromPtr(m),
@@ -168,6 +203,7 @@ fn semctlLinux(id: c_int, num: c_int, cmd: c_int, ...) callconv(.c) c_int {
         },
         else => 0,
     };
+    if (has_ipc) return errno(ipc(.semctl, id, syscallArg(num), kernelCommand(cmd), &arg));
     return errno(linux.syscall4(
         .semctl,
         syscallArg(id),
@@ -182,6 +218,7 @@ fn semgetLinux(key: c_int, n: c_int, fl: c_int) callconv(.c) c_int {
         std.c._errno().* = @intCast(@backingInt(linux.E.INVAL));
         return -1;
     }
+    if (has_ipc) return errno(ipc(.semget, key, syscallArg(n), syscallArg(fl), null));
     return errno(linux.syscall3(
         .semget,
         syscallArg(key),
@@ -191,8 +228,7 @@ fn semgetLinux(key: c_int, n: c_int, fl: c_int) callconv(.c) c_int {
 }
 
 fn semopLinux(id: c_int, buf: *anyopaque, n: usize) callconv(.c) c_int {
-    // Some 0.17 targets (e.g. x86, s390x) have no direct `semop` syscall; like
-    // musl, implement semop as semtimedop with a null timeout.
+    if (has_ipc) return errno(ipc(.semop, id, n, 0, buf));
     if (@hasField(linux.SYS, "semop")) {
         return errno(linux.syscall3(
             .semop,
@@ -205,6 +241,19 @@ fn semopLinux(id: c_int, buf: *anyopaque, n: usize) callconv(.c) c_int {
 }
 
 fn semtimedopLinux(id: c_int, buf: *anyopaque, n: usize, ts: ?*const anyopaque) callconv(.c) c_int {
+    if (has_ipc) {
+        // Only on s390x, the timeout is the third argument instead of the fifth.
+        if (builtin.cpu.arch == .s390x) return errno(ipc(.semtimedop, id, n, @intFromPtr(ts), buf));
+        return errno(linux.syscall6(
+            .ipc,
+            @backingInt(Call.semtimedop),
+            syscallArg(id),
+            n,
+            0,
+            @intFromPtr(buf),
+            @intFromPtr(ts),
+        ));
+    }
     return errno(linux.syscall4(
         if (@hasField(linux.SYS, "semtimedop_time64")) .semtimedop_time64 else .semtimedop,
         syscallArg(id),
@@ -215,12 +264,12 @@ fn semtimedopLinux(id: c_int, buf: *anyopaque, n: usize, ts: ?*const anyopaque) 
 }
 
 fn shmatLinux(id: c_int, addr: ?*const anyopaque, flag: c_int) callconv(.c) ?*anyopaque {
-    const rc = linux.syscall3(
-        .shmat,
-        syscallArg(id),
-        if (addr) |a| @intFromPtr(a) else 0,
-        syscallArg(flag),
-    );
+    var result: usize = undefined;
+    var rc = if (has_ipc)
+        ipc(.shmat, id, syscallArg(flag), @intFromPtr(&result), addr)
+    else
+        linux.syscall3(.shmat, syscallArg(id), @intFromPtr(addr), syscallArg(flag));
+    if (has_ipc and rc == 0) rc = result;
     const signed: isize = @bitCast(rc);
     if (signed > -4096 and signed < 0) {
         @branchHint(.unlikely);
@@ -232,6 +281,7 @@ fn shmatLinux(id: c_int, addr: ?*const anyopaque, flag: c_int) callconv(.c) ?*an
 }
 
 fn shmctlLinux(id: c_int, cmd: c_int, buf: ?*anyopaque) callconv(.c) c_int {
+    if (has_ipc) return errno(ipc(.shmctl, id, kernelCommand(cmd), 0, buf));
     return errno(linux.syscall3(
         .shmctl,
         syscallArg(id),
@@ -241,6 +291,7 @@ fn shmctlLinux(id: c_int, cmd: c_int, buf: ?*anyopaque) callconv(.c) c_int {
 }
 
 fn shmdtLinux(addr: *const anyopaque) callconv(.c) c_int {
+    if (has_ipc) return errno(ipc(.shmdt, 0, 0, 0, addr));
     return errno(linux.syscall1(
         .shmdt,
         @intFromPtr(addr),
@@ -249,6 +300,7 @@ fn shmdtLinux(addr: *const anyopaque) callconv(.c) c_int {
 
 fn shmgetLinux(key: c_int, size: usize, flag: c_int) callconv(.c) c_int {
     const sz = if (size > std.math.maxInt(isize)) std.math.maxInt(usize) else size;
+    if (has_ipc) return errno(ipc(.shmget, key, sz, syscallArg(flag), null));
     return errno(linux.syscall3(
         .shmget,
         syscallArg(key),

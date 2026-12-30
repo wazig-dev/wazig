@@ -17,7 +17,6 @@ comptime {
         symbol(&sched_setschedulerStub, "sched_setscheduler");
         symbol(&sched_rr_get_intervalLinux, time64("sched_rr_get_interval", "__sched_rr_get_interval_time64"));
         symbol(&__sched_cpucount, "__sched_cpucount");
-        symbol(&sched_getcpuLinux, "sched_getcpu");
     }
 }
 
@@ -126,19 +125,6 @@ fn __sched_cpucount(size: usize, set: [*]const u8) callconv(.c) c_int {
         cnt += @intCast(@popCount(byte));
     }
     return cnt;
-}
-
-/// sched_getcpu — returns the CPU the calling thread is running on.
-/// Drops musl's vdso optimization; uses raw getcpu syscall.
-fn sched_getcpuLinux() callconv(.c) c_int {
-    var cpu: usize = 0;
-    const rc: isize = @bitCast(linux.getcpu(&cpu, null));
-    if (rc < 0) {
-        @branchHint(.unlikely);
-        std.c._errno().* = @intCast(-rc);
-        return -1;
-    }
-    return @intCast(cpu);
 }
 
 fn sched_getparamLinux(_: linux.pid_t, _: *anyopaque) callconv(.c) c_int {

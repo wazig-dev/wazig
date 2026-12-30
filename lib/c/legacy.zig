@@ -366,15 +366,20 @@ fn inetNtopWriteUnsigned(dst: [*]u8, pos: *usize, comptime base: u8, n0: u32) vo
     }
 }
 
+extern "c" fn utimensat(fd: c_int, path: ?[*:0]const u8, times: ?*const [2]linux.timespec, flags: c_int) c_int;
+extern "c" fn faccessat(fd: c_int, path: [*:0]const u8, amode: c_int, flags: c_int) c_int;
+extern "c" fn getrlimit(resource: c_int, limit: *linux.rlimit) c_int;
+extern "c" fn setrlimit(resource: c_int, limit: *const linux.rlimit) c_int;
+
 fn futimesLinux(fd: c_int, tv: ?*const [2]timeval) callconv(.c) c_int {
     if (tv) |t| {
         const times = [2]linux.timespec{
             .{ .sec = t[0].tv_sec, .nsec = t[0].tv_usec * 1000 },
             .{ .sec = t[1].tv_sec, .nsec = t[1].tv_usec * 1000 },
         };
-        return errno(linux.futimens(fd, &times));
+        return utimensat(fd, null, &times, 0);
     }
-    return errno(linux.futimens(fd, null));
+    return utimensat(fd, null, null, 0);
 }
 
 fn lutimesLinux(path: [*:0]const u8, tv: ?*const [2]timeval) callconv(.c) c_int {
@@ -383,9 +388,9 @@ fn lutimesLinux(path: [*:0]const u8, tv: ?*const [2]timeval) callconv(.c) c_int 
             .{ .sec = t[0].tv_sec, .nsec = t[0].tv_usec * 1000 },
             .{ .sec = t[1].tv_sec, .nsec = t[1].tv_usec * 1000 },
         };
-        return errno(linux.utimensat(linux.AT.FDCWD, path, &times, linux.AT.SYMLINK_NOFOLLOW));
+        return utimensat(linux.AT.FDCWD, path, &times, linux.AT.SYMLINK_NOFOLLOW);
     }
-    return errno(linux.utimensat(linux.AT.FDCWD, path, null, linux.AT.SYMLINK_NOFOLLOW));
+    return utimensat(linux.AT.FDCWD, path, null, linux.AT.SYMLINK_NOFOLLOW);
 }
 
 fn getpagesize() callconv(.c) c_int {
@@ -394,7 +399,7 @@ fn getpagesize() callconv(.c) c_int {
 
 fn getdtablesizeLinux() callconv(.c) c_int {
     var rl: linux.rlimit = undefined;
-    _ = linux.getrlimit(.NOFILE, &rl);
+    _ = getrlimit(@backingInt(linux.rlimit_resource.NOFILE), &rl);
     return if (rl.cur < std.math.maxInt(c_int)) @intCast(rl.cur) else std.math.maxInt(c_int);
 }
 
@@ -404,9 +409,9 @@ fn isastreamLinux(fd: c_int) callconv(.c) c_int {
     return if (rc < 0) -1 else 0;
 }
 
-fn euidaccessLinux(path: [*:0]const u8, amode: c_uint) callconv(.c) c_int {
+fn euidaccessLinux(path: [*:0]const u8, amode: c_int) callconv(.c) c_int {
     const AT_EACCESS = 0x200;
-    return errno(linux.faccessat(linux.AT.FDCWD, path, amode, AT_EACCESS));
+    return faccessat(linux.AT.FDCWD, path, amode, AT_EACCESS);
 }
 
 fn endutxent() callconv(.c) void {}
@@ -485,13 +490,13 @@ fn daemonLinux(nochdir: c_int, noclose: c_int) callconv(.c) c_int {
 
 fn ulimitLinux(cmd: c_int, ...) callconv(.c) c_long {
     var rl: linux.rlimit = undefined;
-    _ = linux.getrlimit(.FSIZE, &rl);
+    _ = getrlimit(@backingInt(linux.rlimit_resource.FSIZE), &rl);
     if (cmd == UL_SETFSIZE) {
         var ap = @cVaStart();
         const val = cVaArg(&ap, c_long);
         @cVaEnd(&ap);
         rl.cur = @as(u64, 512) * @as(u64, @intCast(val));
-        if (errno(linux.setrlimit(.FSIZE, &rl)) < 0) return -1;
+        if (setrlimit(@backingInt(linux.rlimit_resource.FSIZE), &rl) < 0) return -1;
     }
     return if (rl.cur / 512 > std.math.maxInt(c_long)) std.math.maxInt(c_long) else @intCast(rl.cur / 512);
 }

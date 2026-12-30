@@ -118,7 +118,10 @@ fn shm_openLinux(name: [*:0]const u8, flag: c_int, mode: linux.mode_t) callconv(
     var extra_flags: linux.O = .{ .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true };
     if (@hasField(linux.O, "LARGEFILE")) extra_flags.LARGEFILE = true;
     const combined: linux.O = @bitCast(@as(u32, @bitCast(extra_flags)) | @as(u32, @bitCast(flag)));
-    return errno(linux.openat(linux.AT.FDCWD, path, combined, mode));
+    const fd = errno(linux.open(path, combined, mode));
+    // Kernels before 2.6.23 ignore `CLOEXEC`.
+    if (fd >= 0) _ = linux.fcntl(fd, linux.F.SETFD, linux.FD_CLOEXEC);
+    return fd;
 }
 
 fn shm_unlinkLinux(name: [*:0]const u8) callconv(.c) c_int {

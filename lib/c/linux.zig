@@ -33,18 +33,6 @@ comptime {
         // copy_file_range
         symbol(&copy_file_rangeLinux, "copy_file_range");
 
-        // epoll
-        symbol(&epoll_createLinux, "epoll_create");
-        symbol(&epoll_create1Linux, "epoll_create1");
-        symbol(&epoll_ctlLinux, "epoll_ctl");
-        symbol(&epoll_pwaitLinux, "epoll_pwait");
-        symbol(&epoll_waitLinux, "epoll_wait");
-
-        // eventfd
-        symbol(&eventfdLinux, "eventfd");
-        symbol(&eventfd_readLinux, "eventfd_read");
-        symbol(&eventfd_writeLinux, "eventfd_write");
-
         // fanotify
         if (has_64_bit_long) {
             symbol(&fanotify_initLinux, "fanotify_init");
@@ -59,12 +47,6 @@ comptime {
 
         // gettid
         symbol(&gettidLinux, "gettid");
-
-        // inotify
-        symbol(&inotify_initLinux, "inotify_init");
-        symbol(&inotify_init1Linux, "inotify_init1");
-        symbol(&inotify_add_watchLinux, "inotify_add_watch");
-        symbol(&inotify_rm_watchLinux, "inotify_rm_watch");
 
         // klogctl
         symbol(&klogctlLinux, "klogctl");
@@ -129,16 +111,10 @@ comptime {
         // setns
         symbol(&setnsLinux, "setns");
 
-        // signalfd
-        symbol(&signalfdLinux, "signalfd");
-
         // splice / tee / vmsplice
         symbol(&spliceLinux, "splice");
         symbol(&teeLinux, "tee");
         symbol(&vmspliceLinux, "vmsplice");
-
-        // statx
-        symbol(&statxLinux, "statx");
 
         // swap
         symbol(&swaponLinux, "swapon");
@@ -225,8 +201,6 @@ comptime {
     // Functions that depend on other C library internals
     if (builtin.link_libc) {
         if (builtin.target.isMuslLibC()) symbol(&cloneLinux, "clone");
-        symbol(&membarrierLinux, "membarrier");
-        symbol(&membarrier_initLinux, "__membarrier_init");
     }
 }
 
@@ -274,57 +248,6 @@ fn copy_file_rangeLinux(fd_in: c_int, off_in: ?*i64, fd_out: c_int, off_out: ?*i
     return errnoSize(linux.copy_file_range(fd_in, off_in, fd_out, off_out, len, flags));
 }
 
-// ─── epoll ──────────────────────────────────────────────────────────────────
-
-fn epoll_createLinux(size: c_int) callconv(.c) c_int {
-    if (size <= 0) {
-        std.c._errno().* = @backingInt(linux.E.INVAL);
-        return -1;
-    }
-    return epoll_create1Linux(0);
-}
-
-fn epoll_create1Linux(flags: c_int) callconv(.c) c_int {
-    return errno(linux.epoll_create1(@bitCast(flags)));
-}
-
-fn epoll_ctlLinux(epfd: c_int, op: c_int, fd: c_int, ev: ?*linux.epoll_event) callconv(.c) c_int {
-    return errno(linux.epoll_ctl(epfd, @bitCast(op), fd, ev));
-}
-
-fn epoll_pwaitLinux(epfd: c_int, events: [*]linux.epoll_event, maxevents: c_int, timeout: c_int, sigmask: ?*const linux.sigset_t) callconv(.c) c_int {
-    return errno(syscallCp(.epoll_pwait, .{ arg(epfd), @intFromPtr(events), arg(maxevents), arg(timeout), @intFromPtr(sigmask), linux.NSIG / 8 }));
-}
-
-fn epoll_waitLinux(epfd: c_int, events: [*]linux.epoll_event, maxevents: c_int, timeout: c_int) callconv(.c) c_int {
-    return epoll_pwaitLinux(epfd, events, maxevents, timeout, null);
-}
-
-// ─── eventfd ────────────────────────────────────────────────────────────────
-
-fn eventfdLinux(count: c_uint, flags: c_int) callconv(.c) c_int {
-    return errno(linux.eventfd(count, @bitCast(flags)));
-}
-
-fn eventfd_readLinux(fd: c_int, value: *u64) callconv(.c) c_int {
-    const rc: isize = @bitCast(syscallCp(.read, .{ arg(fd), @intFromPtr(value), 8 }));
-    if (rc == 8) return 0;
-    if (rc < 0) {
-        std.c._errno().* = @intCast(-rc);
-    }
-    return -1;
-}
-
-fn eventfd_writeLinux(fd: c_int, value: u64) callconv(.c) c_int {
-    var buf = value;
-    const rc: isize = @bitCast(syscallCp(.write, .{ arg(fd), @intFromPtr(&buf), 8 }));
-    if (rc == 8) return 0;
-    if (rc < 0) {
-        std.c._errno().* = @intCast(-rc);
-    }
-    return -1;
-}
-
 // ─── fanotify ───────────────────────────────────────────────────────────────
 
 fn fanotify_initLinux(flags: c_uint, event_f_flags: c_uint) callconv(.c) c_int {
@@ -352,24 +275,6 @@ fn getrandomLinux(buf: *anyopaque, buflen: usize, flags: c_uint) callconv(.c) is
 
 fn gettidLinux() callconv(.c) c_int {
     return @bitCast(@as(u32, @truncate(linux.syscall0(.gettid))));
-}
-
-// ─── inotify ────────────────────────────────────────────────────────────────
-
-fn inotify_initLinux() callconv(.c) c_int {
-    return inotify_init1Linux(0);
-}
-
-fn inotify_init1Linux(flags: c_int) callconv(.c) c_int {
-    return errno(linux.inotify_init1(@bitCast(flags)));
-}
-
-fn inotify_add_watchLinux(fd: c_int, pathname: [*:0]const u8, mask: u32) callconv(.c) c_int {
-    return errno(linux.inotify_add_watch(fd, pathname, mask));
-}
-
-fn inotify_rm_watchLinux(fd: c_int, wd: c_int) callconv(.c) c_int {
-    return errno(linux.inotify_rm_watch(fd, wd));
 }
 
 // ─── klogctl ────────────────────────────────────────────────────────────────
@@ -585,12 +490,6 @@ fn setnsLinux(fd: c_int, nstype: c_int) callconv(.c) c_int {
     return errno(linux.setns(fd, @bitCast(nstype)));
 }
 
-// ─── signalfd ───────────────────────────────────────────────────────────────
-
-fn signalfdLinux(fd: c_int, sigs: *const linux.sigset_t, flags: c_int) callconv(.c) c_int {
-    return errno(linux.signalfd(fd, sigs, @bitCast(flags)));
-}
-
 // ─── splice / tee / vmsplice ────────────────────────────────────────────────
 
 fn spliceLinux(fd_in: c_int, off_in: ?*i64, fd_out: c_int, off_out: ?*i64, len: usize, flags: c_uint) callconv(.c) isize {
@@ -603,12 +502,6 @@ fn teeLinux(src: c_int, dest: c_int, len: usize, flags: c_uint) callconv(.c) isi
 
 fn vmspliceLinux(fd: c_int, iov: *const anyopaque, cnt: usize, flags: c_uint) callconv(.c) isize {
     return errnoSize(linux.syscall4(.vmsplice, arg(fd), arg(iov), arg(cnt), arg(flags)));
-}
-
-// ─── statx ──────────────────────────────────────────────────────────────────
-
-fn statxLinux(dirfd: c_int, path: [*:0]const u8, flags: c_int, mask: c_uint, stx: *anyopaque) callconv(.c) c_int {
-    return errno(linux.syscall5(.statx, arg(dirfd), arg(path), arg(flags), arg(mask), arg(stx)));
 }
 
 // ─── swap ───────────────────────────────────────────────────────────────────
@@ -774,8 +667,8 @@ fn fremovexattrLinux(fd: c_int, name: [*:0]const u8) callconv(.c) c_int {
 // ─── clock_adjtime / adjtimex ───────────────────────────────────────────────
 
 fn clock_adjtimeLinux(clock_id: c_int, utx: *anyopaque) callconv(.c) c_int {
-    const sys = if (@hasField(SC, "clock_adjtime64")) SC.clock_adjtime64 else SC.clock_adjtime;
-    return errno(linux.syscall2(sys, arg(clock_id), arg(utx)));
+    if (clock_id == @backingInt(linux.CLOCK.REALTIME)) return errno(linux.syscall1(.adjtimex, arg(utx)));
+    return errno(linux.syscall2(.clock_adjtime, arg(clock_id), arg(utx)));
 }
 
 fn adjtimexLinux(tx: *anyopaque) callconv(.c) c_int {
@@ -892,14 +785,4 @@ fn cloneLinux(func: CloneFn, stack_or_null: ?*anyopaque, flags: c_int, func_arg:
     __post_Fork(ret);
     __restore_sigs(&args.sigmask);
     return errno(@bitCast(@as(isize, ret)));
-}
-
-// ─── membarrier (link_libc) ─────────────────────────────────────────────────
-
-fn membarrierLinux(cmd: c_int, flags: c_int) callconv(.c) c_int {
-    return errno(linux.syscall2(.membarrier, arg(cmd), arg(flags)));
-}
-
-fn membarrier_initLinux() callconv(.c) void {
-    _ = linux.syscall2(.membarrier, 4, 0); // MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED = 4
 }

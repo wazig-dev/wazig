@@ -5,8 +5,6 @@ const symbol = @import("../c.zig").symbol;
 const time64 = @import("../c.zig").time64;
 const has_64_bit_long = @import("../c.zig").has_64_bit_long;
 const errno = @import("../c.zig").errno;
-const syscallArg = @import("../c.zig").syscallArg;
-const syscallCp = @import("../c.zig").syscallCp;
 const digits = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 var l64a_buf: [7]u8 = undefined;
 const NGROUPS_MAX = 32;
@@ -300,8 +298,6 @@ comptime {
         symbol(&getresgidLinux, "getresgid");
         symbol(&setdomainnameLinux, "setdomainname");
         symbol(&getdomainnameLinux, "getdomainname");
-        symbol(&getrlimitLinux, "getrlimit");
-        symbol(&setrlimitLinux, "setrlimit");
         if (has_64_bit_long) symbol(&getrusageLinux, "getrusage");
         symbol(&getentropyLinux, "getentropy");
         symbol(&login_ttyLinux, "login_tty");
@@ -429,14 +425,6 @@ fn getdomainnameWasi(name: [*]u8, len: usize) callconv(.c) c_int {
     @memcpy(name[0..domain.len], domain);
     name[domain.len] = 0;
     return 0;
-}
-
-fn getrlimitLinux(resource: c_int, rlim: *linux.rlimit) callconv(.c) c_int {
-    return errno(linux.getrlimit(@fromBackingInt(@intCast(resource)), rlim));
-}
-
-fn setrlimitLinux(resource: c_int, rlim: *const linux.rlimit) callconv(.c) c_int {
-    return errno(linux.setrlimit(@fromBackingInt(@intCast(resource)), rlim));
 }
 
 fn basename(s: ?[*:0]u8) callconv(.c) [*:0]const u8 {
@@ -647,19 +635,10 @@ fn ptsname(fd: c_int) callconv(.c) ?[*:0]u8 {
 }
 
 fn posix_openptLinux(flags: c_int) callconv(.c) c_int {
-    const rc: isize = @bitCast(syscallCp(.openat, .{ syscallArg(@as(c_int, linux.AT.FDCWD)), @intFromPtr("/dev/ptmx"), @as(u32, @bitCast(flags)), 0 }));
-    if (rc < 0) {
-        @branchHint(.unlikely);
-        const e: u16 = @intCast(-rc);
-        // Map ENOSPC to EAGAIN per POSIX.
-        if (e == @backingInt(linux.E.NOSPC)) {
-            std.c._errno().* = @backingInt(linux.E.AGAIN);
-        } else {
-            std.c._errno().* = @intCast(e);
-        }
-        return -1;
-    }
-    return @intCast(rc);
+    const fd = open("/dev/ptmx", flags);
+    // Map ENOSPC to EAGAIN per POSIX.
+    if (fd < 0 and std.c._errno().* == @backingInt(linux.E.NOSPC)) std.c._errno().* = @backingInt(linux.E.AGAIN);
+    return fd;
 }
 
 fn grantpt(_: c_int) callconv(.c) c_int {

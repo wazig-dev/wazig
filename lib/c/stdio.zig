@@ -996,17 +996,17 @@ fn __fseterr(f: *FILE) callconv(.c) void {
 
 /// remove.c: int remove(const char *path)
 fn remove_fn(path: [*:0]const u8) callconv(.c) c_int {
-    var r = linux.unlinkat(linux.AT.FDCWD, @ptrCast(path), 0);
+    var r = linux.unlink(path);
     const signed: isize = @bitCast(r);
     if (signed == -@as(isize, @backingInt(linux.E.ISDIR))) {
-        r = linux.unlinkat(linux.AT.FDCWD, @ptrCast(path), linux.AT.REMOVEDIR);
+        r = linux.rmdir(path);
     }
     return c_errno(r);
 }
 
 /// rename.c: int rename(const char *old, const char *new)
 fn rename_fn(old: [*:0]const u8, new: [*:0]const u8) callconv(.c) c_int {
-    return c_errno(linux.renameat2(linux.AT.FDCWD, @ptrCast(old), linux.AT.FDCWD, @ptrCast(new), .{}));
+    return c_errno(linux.rename(old, new));
 }
 
 /// getc_unlocked.c: int getc_unlocked(FILE *f)
@@ -1214,9 +1214,8 @@ fn fopen_rb_ca_impl(filename: [*:0]const u8, f: *FILE, buf: [*]u8, len: usize) c
         var o = O{};
         o.ACCMODE = .RDONLY;
         o.CLOEXEC = true;
-        const fd_raw: isize = @bitCast(linux.openat(linux.AT.FDCWD, @ptrCast(filename), o, 0));
-        if (fd_raw < 0) return null;
-        const fd_linux: c_int = @intCast(fd_raw);
+        const fd_linux = c_errno(linux.open(filename, o, 0));
+        if (fd_linux < 0) return null;
         _ = linux.fcntl(fd_linux, linux.F.SETFD, @as(usize, linux.FD_CLOEXEC));
         break :blk fd_linux;
     };
@@ -2388,7 +2387,8 @@ fn printf_core(
                 break :sw;
             }
             if (t == 'p') {
-                p = @max(p, 2 * @as(c_int, @sizeOf(usize)));
+                // Without a precision there are no leading zeros.
+                if (p >= 0) p = @max(p, 2 * @as(c_int, @sizeOf(usize)));
                 t = 'x';
                 fl |= ALT_FORM_BIT;
             }
@@ -4124,11 +4124,11 @@ fn ftrylockfileNoThreads(_: *FILE) callconv(.c) c_int {
 fn funlockfileNoThreads(_: *FILE) callconv(.c) void {}
 
 fn futex_wait(ptr: *const c_int, expected: c_int) void {
-    _ = linux.futex_4arg(@ptrCast(ptr), .{ .cmd = .WAIT, .private = true }, @bitCast(expected), null);
+    @import("thread.zig").futexWait(ptr, expected, true);
 }
 
-fn futex_wake(ptr: *const c_int, count: u32) void {
-    _ = linux.futex_3arg(@ptrCast(ptr), .{ .cmd = .WAKE, .private = true }, count);
+fn futex_wake(ptr: *const c_int, count: c_int) void {
+    @import("thread.zig").futexWake(ptr, count, true);
 }
 
 // --- Memory stream functions (fmemopen.c, open_memstream.c, open_wmemstream.c, fopencookie.c) ---

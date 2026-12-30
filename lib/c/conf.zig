@@ -3,6 +3,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const symbol = @import("../c.zig").symbol;
 extern "c" fn __getauxval(item: c_ulong) c_ulong;
+extern "c" fn getrlimit(resource: c_int, limit: *linux.rlimit) c_int;
 // POSIX limit values
 const _POSIX_LINK_MAX = 8;
 const _POSIX_MAX_CANON = 255;
@@ -210,7 +211,7 @@ fn sysconf(name: c_int) callconv(.c) c_long {
             return -1;
         }
         var rl: linux.rlimit = undefined;
-        _ = linux.getrlimit(@fromBackingInt(@intCast(v & 0x3FFF)), &rl);
+        _ = getrlimit(v & 0x3FFF, &rl);
         if (rl.cur == std.math.maxInt(u64)) return -1;
         return if (rl.cur > LONG_MAX) LONG_MAX else @intCast(rl.cur);
     }

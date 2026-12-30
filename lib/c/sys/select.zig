@@ -14,7 +14,6 @@ comptime {
         if (has_64_bit_long) {
             symbol(&ppollLinux, "ppoll");
             symbol(&pselectLinux, "pselect");
-            symbol(&selectLinux, "select");
         }
     }
 }
@@ -61,23 +60,4 @@ fn pselectLinux(
         if (timeout != null) @intFromPtr(&copy) else 0,
         @intFromPtr(&data),
     }));
-}
-
-fn selectLinux(
-    nfds: c_int,
-    readfds: ?*anyopaque,
-    writefds: ?*anyopaque,
-    exceptfds: ?*anyopaque,
-    timeout: ?*linux.timeval,
-) callconv(.c) c_int {
-    const tv = timeout orelse return pselectLinux(nfds, readfds, writefds, exceptfds, null, null);
-    if (tv.sec < 0 or tv.usec < 0) {
-        std.c._errno().* = @backingInt(linux.E.INVAL);
-        return -1;
-    }
-    const ts = linux.timespec{
-        .sec = @intCast(tv.sec +| @divTrunc(tv.usec, 1000000)),
-        .nsec = @intCast(@rem(tv.usec, 1000000) * 1000),
-    };
-    return pselectLinux(nfds, readfds, writefds, exceptfds, &ts, null);
 }

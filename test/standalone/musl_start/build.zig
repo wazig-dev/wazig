@@ -1,5 +1,5 @@
-//! Programs with musl start, their threads work, and so do functions that differ between targets. A
-//! static program can use each public function.
+//! Programs with musl start, their threads work, and so do functions that differ between targets or need
+//! another syscall for an old kernel. A static program can use each public function.
 
 const std = @import("std");
 
@@ -17,13 +17,16 @@ pub fn build(b: *std.Build) void {
     };
     for (targets) |target| addTest(b, test_step, target[0], target[1]);
 
-    for ([_]std.Target.Cpu.Arch{ .x86_64, .x86 }) |arch| addFunctionsTest(b, test_step, arch, .musl, &.{});
+    for ([_]std.Target.Cpu.Arch{ .x86_64, .x86 }) |arch| {
+        addFunctionsTest(b, test_step, "functions", arch, .musl, &.{});
+        addFunctionsTest(b, test_step, "old_kernel", arch, .musl, &.{});
+    }
     if (b.option(bool, "qemu-user-static", "Also run programs for aarch64 and mips with QEMU") orelse false) {
         // Some kernels for aarch64 have pages of 64 KiB. Without a reserved address range, QEMU looks for
         // free addresses by trial and error. If its pages are larger than those of the host, it sometimes
         // finds none, and `mmap` fails.
-        addFunctionsTest(b, test_step, .aarch64, .musl, &.{ "qemu-aarch64-static", "-R", "8G", "-p", "65536" });
-        addFunctionsTest(b, test_step, .mips, .musleabihf, &.{"qemu-mips-static"});
+        addFunctionsTest(b, test_step, "functions", .aarch64, .musl, &.{ "qemu-aarch64-static", "-R", "8G", "-p", "65536" });
+        addFunctionsTest(b, test_step, "functions", .mips, .musleabihf, &.{"qemu-mips-static"});
     }
 
     addSymbolsTest(b, test_step, .x86_64, &.{ "-DPTR64", "-DARCH_x86_64", "-DFAMILY_x86" });
@@ -73,6 +76,7 @@ fn addSymbolsTest(
 fn addFunctionsTest(
     b: *std.Build,
     test_step: *std.Build.Step,
+    name: []const u8,
     arch: std.Target.Cpu.Arch,
     abi: std.Target.Abi,
     emulator: []const []const u8,
@@ -82,13 +86,13 @@ fn addFunctionsTest(
     if (host.os.tag != .linux or host.cpu.arch != .x86_64) return;
 
     const c_program = b.addExecutable(.{
-        .name = b.fmt("functions-c-{t}", .{arch}),
+        .name = b.fmt("{s}-c-{t}", .{ name, arch }),
         .root_module = b.createModule(.{ .target = target, .optimize = .safe, .link_libc = true }),
     });
-    c_program.root_module.addCSourceFile(.{ .file = b.path("functions.c") });
+    c_program.root_module.addCSourceFile(.{ .file = b.path(b.fmt("{s}.c", .{name})) });
 
     const zig_program = b.addExecutable(.{
-        .name = b.fmt("functions-zig-{t}", .{arch}),
+        .name = b.fmt("{s}-zig-{t}", .{ name, arch }),
         // With the other backend, wazig's part of the libc is a library without safety checks.
         .use_llvm = true,
         .root_module = b.createModule(.{
@@ -98,7 +102,7 @@ fn addFunctionsTest(
             .link_libc = true,
         }),
     });
-    zig_program.root_module.addCSourceFile(.{ .file = b.path("functions.c"), .flags = &.{"-Dmain=c_main"} });
+    zig_program.root_module.addCSourceFile(.{ .file = b.path(b.fmt("{s}.c", .{name})), .flags = &.{"-Dmain=c_main"} });
 
     for ([_]*std.Build.Step.Compile{ c_program, zig_program }) |program| {
         const run = std.Build.Step.Run.create(b, b.fmt("run {s}", .{program.name}));
