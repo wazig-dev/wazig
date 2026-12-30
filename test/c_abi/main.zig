@@ -15,7 +15,7 @@ const have_i128 = builtin.cpu.arch != .x86 and !builtin.cpu.arch.isArm() and
     builtin.cpu.arch != .hexagon and
     builtin.cpu.arch != .s390x;
 
-const have_f128 = builtin.cpu.arch.isWasm() or (builtin.cpu.arch.isX86() and !builtin.os.tag.isDarwin() and builtin.abi != .msvc);
+const have_f128 = builtin.cpu.arch == .sparc64 or builtin.cpu.arch.isWasm() or (builtin.cpu.arch.isX86() and !builtin.os.tag.isDarwin() and builtin.abi != .msvc);
 const have_f80 = builtin.cpu.arch.isX86() and builtin.abi != .msvc;
 
 /// A bug in clang: on these targets, a function returns a vector of less than 8 `bool` with the padding in
@@ -16950,6 +16950,7 @@ test "f16 bare" {
     if (builtin.cpu.arch.isPowerPC()) return error.SkipZigTest;
     if (builtin.cpu.arch.isRISCV()) return error.SkipZigTest;
     if (builtin.cpu.arch == .s390x) return error.SkipZigTest;
+    if (builtin.cpu.arch == .sparc64) return error.SkipZigTest;
     if (builtin.cpu.arch.isWasm()) return error.SkipZigTest;
     if (builtin.cpu.arch == .x86) return error.SkipZigTest;
     if (builtin.cpu.arch == .x86_64) return error.SkipZigTest;
@@ -17386,6 +17387,8 @@ test "structs as variadic arguments" {
 test "structs read by a variadic function" {
     // Clang does not pass structs of 16 bytes in the way that `va_arg` reads them, if there is only one register left.
     if (builtin.cpu.arch == .aarch64 and builtin.os.tag == .windows) return error.SkipZigTest;
+    // Clang passes an `f32` in a register that `va_arg` does not read.
+    if (builtin.cpu.arch == .sparc64) return error.SkipZigTest;
 
     const S = variadic_structs;
     const static = struct {
@@ -17465,6 +17468,9 @@ test "each struct read by a variadic function" {
             const c_read = @extern(*const Read, .{ .name = "c_read_variadic_" ++ name });
             const c_pass = @extern(*const fn (*const Read, *const T, usize) callconv(.c) c_int, .{ .name = "c_pass_variadic_" ++ name });
             try expectEqual(0, functions.pass(c_read, &x, size));
+
+            // Clang passes an `f32` in a register that `va_arg` does not read.
+            if (builtin.cpu.arch == .sparc64 and @sizeOf(T) <= 16 and @FieldType(T, last) == f32) return;
             try expectEqual(0, c_pass(&functions.read, &x, size));
         }
     };
@@ -17486,6 +17492,48 @@ test "each struct read by a variadic function" {
 test "struct of an integer and a double" {
     const S = variadic_structs;
     try expectEqual(S.Mixed{ .a = -9, .b = 10 }, S.c_struct_i32_f64(.{ .a = 9, .b = -10 }));
+}
+
+test "structs of integers and floats of 4 bytes" {
+    const IntAndFloat = extern struct { a: i32, b: f32 };
+    const FloatAndInt = extern struct { a: f32, b: i32 };
+    const DoubleAndFloat = extern struct { a: f64, b: f32 };
+    const IntOrFloat = extern union { a: i32, b: f32 };
+    const EightFloats = extern struct { a: f32, b: f32, c: f32, d: f32, e: f32, f: f32, g: f32, h: f32 };
+    const S = struct {
+        fn structsOfIntsAndFloats(a: IntAndFloat, b: FloatAndInt, c: DoubleAndFloat, d: IntOrFloat, e: i32) callconv(.c) EightFloats {
+            return .{
+                .a = @floatFromInt(a.a),
+                .b = a.b,
+                .c = b.a,
+                .d = @floatFromInt(b.b),
+                .e = @floatCast(c.a),
+                .f = c.b,
+                .g = d.b,
+                .h = @floatFromInt(e),
+            };
+        }
+        fn swapFloatAndInt(x: FloatAndInt) callconv(.c) IntAndFloat {
+            return .{ .a = x.b, .b = x.a };
+        }
+        extern fn c_structs_of_ints_and_floats(IntAndFloat, FloatAndInt, DoubleAndFloat, IntOrFloat, i32) EightFloats;
+        extern fn c_pass_structs_of_ints_and_floats(*const @TypeOf(structsOfIntsAndFloats)) EightFloats;
+        extern fn c_swap_float_and_int(FloatAndInt) IntAndFloat;
+    };
+    const expected: EightFloats = .{ .a = 1, .b = 2, .c = 3, .d = 4, .e = 5, .f = 6, .g = 7, .h = 8 };
+    try expectEqual(expected, S.c_structs_of_ints_and_floats(.{ .a = 1, .b = 2 }, .{ .a = 3, .b = 4 }, .{ .a = 5, .b = 6 }, .{ .b = 7 }, 8));
+    try expectEqual(expected, S.c_pass_structs_of_ints_and_floats(&S.structsOfIntsAndFloats));
+    inline for (.{ &S.c_swap_float_and_int, &S.swapFloatAndInt }) |swap| {
+        try expectEqual(IntAndFloat{ .a = -2, .b = 1.5 }, swap(.{ .a = 1.5, .b = -2 }));
+    }
+}
+
+test "union of an integer and a struct with an aligned float" {
+    const IntOrAlignedFloat = extern union { a: extern struct { x: f32 align(8) }, b: i64 };
+    const S = struct {
+        extern fn c_negate_union_f32a8(IntOrAlignedFloat) IntOrAlignedFloat;
+    };
+    try expectEqual(-1.5, S.c_negate_union_f32a8(.{ .a = .{ .x = 1.5 } }).a.x);
 }
 
 test "struct of a pointer and a double" {
@@ -17693,6 +17741,7 @@ const VariadicVectors = struct {
             .powerpc, .powerpcle => len == 1 and T == u32,
             .powerpc64, .powerpc64le => size < 16 or size == 16 and builtin.cpu.has(.powerpc, .vsx),
             .s390x => is_power_of_two or size > 8,
+            .sparc64 => len == 1 and T != f32 and T != bool or size > 16,
             // Clang aligns the arguments to only 16 bytes, but aligns more to read larger vectors.
             .wasm32, .wasm64 => @bitSizeOf(@Vector(len, T)) <= 128,
             .x86 => if (len == 1 or size == 8 and T != f32)
@@ -17906,7 +17955,7 @@ test "vectors of bool as variadic arguments" {
     if (builtin.cpu.arch.isWasm()) return error.SkipZigTest; // see "vectors as variadic arguments"
     switch (builtin.cpu.arch) {
         // LLVM passes each `bool` on its own, or in another place than C expects.
-        .hexagon, .mips64, .powerpc, .powerpcle, .s390x, .x86 => return error.SkipZigTest,
+        .hexagon, .mips64, .powerpc, .powerpcle, .s390x, .sparc64, .x86 => return error.SkipZigTest,
         else => if (builtin.abi.isAndroid() or (builtin.cpu.arch == .x86_64 and builtin.os.tag == .windows)) return error.SkipZigTest,
     }
 

@@ -326,6 +326,14 @@ jobs:
           "$zig" test --zig-lib-dir lib -fno-llvm -OReleaseFast -lc test/c_abi/main.zig test/c_abi/cfuncs.c \
             -target x86_64-linux-musl -mcpu=x86_64_v4 --test-no-exec
 
+      # There is no musl for sparc64, so this only uses the headers of glibc. QEMU 8 can't start what our own linker links.
+      - name: Run the C ABI tests for sparc64
+        if: *after-setup
+        run: |
+          "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -flld -OReleaseFast -target sparc64-linux \
+            -cflags -isystem lib/libc/include/sparc-linux-gnu -isystem lib/libc/include/generic-glibc -- \
+            test/c_abi/main.zig test/c_abi/cfuncs.c --test-cmd qemu-sparc64-static --test-cmd-bin
+
   behavior:
     name: "Test LLVM Compiler: behavior"
     needs: build

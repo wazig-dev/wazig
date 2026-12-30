@@ -1087,10 +1087,10 @@ fn buildCall(
                 const param_ty: Type = .fromInterned(fn_info.param_types[it.zig_index - 1]);
                 try o.addFloatArrayParamAttrs(&attributes, it.llvm_index - 1, fn_info.cc, param_ty);
             },
+            .multiple_llvm_types => try o.addInRegParamAttrs(&attributes, &it),
             // No attributes needed for these.
             .no_bits,
             .abi_sized_int,
-            .multiple_llvm_types,
             .i32_array,
             .i64_array,
             => continue,
@@ -1397,9 +1397,9 @@ fn airCVaArg(self: *FuncGen, inst: Air.Inst.Index) TodoError!Builder.Value {
         .s390x_sysv => return self.airCVaArgS390x(list, arg_ty),
         .hexagon_sysv => return self.airCVaArgHexagon(list, arg_ty),
         .powerpc_sysv => return self.airCVaArgPowerpc(list, arg_ty),
-        // LLVM reads a `c_int` as if it took less space than it does on x86_64, and an `f64` as if it had more
-        // alignment than it has on x86.
-        .x86_64_win, .x86_win, .x86_mingw => return self.loadVaArgSlot(list, arg_ty, try self.vaArgSlot(cc, arg_ty)),
+        // LLVM reads a `c_int` as if it took less space than it does on x86_64 and sparc64, and an `f64` as if
+        // it had more alignment than it has on x86.
+        .x86_64_win, .x86_win, .x86_mingw, .sparc64_sysv => return self.loadVaArgSlot(list, arg_ty, try self.vaArgSlot(cc, arg_ty)),
         // LLVM reads everything that is not a float from the registers for integers.
         .x86_64_sysv, .x86_64_x32 => if (is_aggregate or arg_ty.isVector(zcu) or arg_size > 8) {
             return self.airCVaArgX86_64SysV(list, arg_ty);
@@ -1508,6 +1508,17 @@ fn vaArgSlot(self: *FuncGen, cc: std.lang.CallingConvention, arg_ty: Type) TodoE
                 .size = register_size,
                 .alignment = if (is_rv32e) .@"4" else alignment,
                 .is_indirect = size > 2 * register_size,
+            };
+        },
+        .sparc64_sysv => {
+            // LLVM passes each element on its own, and an `f32` in a register for floats.
+            if (is_vector and size <= 16 and (arg_ty.vectorLen(zcu) > 1 or is_bool_vector or (is_float_vector and size == 4)))
+                return self.failCVaArg(arg_ty);
+            return .{
+                .size = 8,
+                .alignment = alignment,
+                .is_indirect = size > 16,
+                .is_right_adjusted = !isAggregate(arg_ty, zcu),
             };
         },
         .mips_o32 => return .{ .size = 4, .alignment = alignment.min(.@"8") },
@@ -8501,7 +8512,7 @@ fn typeOfIndex(fg: *FuncGen, inst: Air.Inst.Index) Type {
     return fg.air.typeOfIndex(inst, &zcu.intern_pool);
 }
 
-const ParamTypeIterator = struct {
+pub const ParamTypeIterator = struct {
     const Regs = struct {
         gpr: u8 = 0,
         fpr: u8 = 0,
@@ -8533,8 +8544,10 @@ const ParamTypeIterator = struct {
     /// Whether the last returned item is a variadic argument.
     is_variadic: bool,
     free_regs: Regs,
-    /// The number of 8-byte slots that are used, in registers or on the stack.
-    mips64_slots: u64,
+    /// The number of 8-byte slots that are used, in registers or on the stack. For mips64 and sparc64.
+    slots: u64,
+    /// How many of the last types of `multiple_llvm_types` have the attribute `inreg`.
+    inreg_len: u32,
     has_sret: bool,
     has_err_ret_trace: bool,
 
@@ -8555,12 +8568,14 @@ const ParamTypeIterator = struct {
         if (it.zig_index >= it.param_types.len) return null;
         const ty = it.param_types[it.zig_index];
         it.byval_attr = null;
+        it.inreg_len = 0;
         return nextInner(it, Type.fromInterned(ty));
     }
 
     /// `airCall` uses this instead of `next` so that it can take into account variadic functions.
     fn nextCall(it: *ParamTypeIterator, arg_types: []const InternPool.Index) Allocator.Error!?Lowering {
         it.byval_attr = null;
+        it.inreg_len = 0;
         if (it.zig_index >= it.param_types.len) {
             if (it.zig_index >= arg_types.len) {
                 return null;
@@ -8719,9 +8734,9 @@ const ParamTypeIterator = struct {
                 const is_f128 = ty.isRuntimeFloat() and ty.floatBits(zcu.getTarget()) == 128;
                 // Clang adds a parameter that skips a slot, and LLVM does the same for `byval`. For `i128`,
                 // clang only counts it.
-                const is_misaligned = it.mips64_slots % 2 != 0 and ty.abiAlignment(zcu).compare(.gte, .@"16");
+                const is_misaligned = it.slots % 2 != 0 and ty.abiAlignment(zcu).compare(.gte, .@"16");
                 const skips_slot = is_misaligned and (in_int_registers or is_f128);
-                it.mips64_slots += @divCeil(ty.abiSize(zcu), 8) + @intFromBool(is_misaligned);
+                it.slots += @divCeil(ty.abiSize(zcu), 8) + @intFromBool(is_misaligned);
                 if (in_int_registers) {
                     if (try it.mips64Doubles(ty, skips_slot)) |lowering| return lowering;
                     it.llvm_index += 1;
@@ -8824,6 +8839,37 @@ const ParamTypeIterator = struct {
                         return .byref_mut;
                     },
                 }
+            },
+            .sparc64_sysv => {
+                it.zig_index += 1;
+                const size = ty.abiSize(zcu);
+                if (size > 16) {
+                    it.slots += 1;
+                    it.llvm_index += 1;
+                    return .byref_mut;
+                }
+                if (!isAggregate(ty, zcu)) {
+                    // Clang does not count the slot of an `f32`, or of a small vector.
+                    it.slots += if (ty.isRuntimeFloat() or ty.isVector(zcu)) size / 8 else @divCeil(size, 8);
+                    it.llvm_index += 1;
+                    return .byval;
+                }
+                it.types_len = 0;
+                if (!it.is_variadic and it.slots % 2 != 0 and ty.abiAlignment(zcu).compare(.gte, .@"16")) {
+                    // This parameter skips a slot. The value doesn't matter.
+                    it.types_buffer[0] = .i64;
+                    it.offsets_buffer[0] = 0;
+                    it.types_len = 1;
+                }
+                const registers: Sparc64Registers = if (it.is_variadic) .initVariadic(ty, zcu) else .init(ty, zcu);
+                @memcpy(it.types_buffer[it.types_len..][0..registers.len], registers.types[0..registers.len]);
+                @memcpy(it.offsets_buffer[it.types_len..][0..registers.len], registers.offsets[0..registers.len]);
+                it.slots += it.types_len + registers.size / 8;
+                it.types_len += registers.len;
+                it.offsets_buffer[it.types_len] = registers.size;
+                it.llvm_index += it.types_len;
+                if (registers.has_halves) it.inreg_len = registers.len;
+                return .multiple_llvm_types;
             },
             .wasm_mvp => switch (wasm_c_abi.classifyTypeForLlvm(ty, zcu)) {
                 .direct => |scalar_ty| {
@@ -9224,7 +9270,8 @@ pub fn iterateParamTypes(
         .offsets_buffer = undefined,
         .byval_attr = null,
         .is_variadic = false,
-        .mips64_slots = @intFromBool(has_sret),
+        .slots = @intFromBool(has_sret),
+        .inreg_len = 0,
         .free_regs = switch (cc) {
             .x86_64_sysv, .x86_64_x32 => .{
                 .gpr = 6 - @as(u8, @intFromBool(has_sret)),
@@ -9381,6 +9428,13 @@ fn fnReturnStratForAbi(o: *Object, cc: std.lang.CallingConvention, is_var_args: 
             .simple_aggregate => unreachable,
             .pointer => .sret,
         },
+        .sparc64_sysv => {
+            if (ret_ty.abiSize(zcu) > 32) return .sret;
+            if (!isAggregate(ret_ty, zcu)) return .forceByVal(o, ret_ty);
+            const registers: Sparc64Registers = .init(ret_ty, zcu);
+            if (registers.len == 1) return .{ .mem_cast = registers.types[0] };
+            return .{ .mem_cast = try o.builder.structType(.normal, registers.types[0..registers.len]) };
+        },
         .wasm_mvp => switch (wasm_c_abi.classifyTypeForLlvm(ret_ty, zcu)) {
             .direct => |scalar_ty| if (scalar_ty.toIntern() == ret_ty.toIntern()) {
                 assert(!isByRef(ret_ty, zcu));
@@ -9528,10 +9582,129 @@ fn intTypeOfSmallVector(cc: std.lang.CallingConvention, ty: Type, zcu: *const Zc
     };
 }
 
-/// Small results on MIPS are in the upper bits of a register on big-endian targets.
+/// The registers for a struct or union on SPARC V9, like in clang. Floats are in registers for floats. The
+/// rest of the memory is in registers for integers.
+const Sparc64Registers = struct {
+    /// Enough for a result, which can have 32 bytes.
+    types: [8]Builder.Type,
+    offsets: [8]u64,
+    len: u32,
+    size: u64,
+    /// An `f32` takes half of a slot, and something else can be in the other half. LLVM only does that with the
+    /// attribute `inreg`.
+    has_halves: bool,
+
+    const empty: Sparc64Registers = .{
+        .types = undefined,
+        .offsets = undefined,
+        .len = 0,
+        .size = 0,
+        .has_halves = false,
+    };
+
+    fn init(ty: Type, zcu: *const Zcu) Sparc64Registers {
+        var registers: Sparc64Registers = .empty;
+        registers.addFloats(ty, 0, zcu);
+        registers.addIntegers(std.mem.alignForward(u64, ty.abiSize(zcu), 8));
+        return registers;
+    }
+
+    /// `va_arg` only reads the registers for integers, and aligns to 16 bytes, which LLVM only does for `i128`.
+    /// Clang uses the same types as for other arguments. Then an `f32` is not where `va_arg` reads it, and a
+    /// struct after a `long double` can be in the wrong slot, so C calling C is wrong.
+    fn initVariadic(ty: Type, zcu: *const Zcu) Sparc64Registers {
+        var registers: Sparc64Registers = .empty;
+        if (ty.abiAlignment(zcu).compare(.gte, .@"16"))
+            registers.add(.i128, 16)
+        else
+            registers.addIntegers(std.mem.alignForward(u64, ty.abiSize(zcu), 8));
+        return registers;
+    }
+
+    fn addFloats(registers: *Sparc64Registers, ty: Type, offset: u64, zcu: *const Zcu) void {
+        switch (ty.zigTypeTag(zcu)) {
+            .@"struct" => if (ty.containerLayout(zcu) != .@"packed") for (0..ty.structFieldCount(zcu)) |field_index| {
+                registers.addFloats(ty.fieldType(field_index, zcu), offset + ty.structFieldOffset(field_index, zcu), zcu);
+            },
+            .@"union" => if (ty.containerLayout(zcu) != .@"packed") {
+                // Clang only looks at the field with the largest alignment, and of these at the largest one.
+                var largest_ty: ?Type = null;
+                for (0..zcu.typeToUnion(ty).?.field_types.len) |field_index| {
+                    const field_ty = ty.fieldType(field_index, zcu);
+                    if (largest_ty) |other_ty| switch (memberAlignment(field_ty, zcu).order(memberAlignment(other_ty, zcu))) {
+                        .lt => continue,
+                        .eq => if (field_ty.abiSize(zcu) <= other_ty.abiSize(zcu)) continue,
+                        .gt => {},
+                    };
+                    largest_ty = field_ty;
+                }
+                if (largest_ty) |field_ty| registers.addFloats(field_ty, offset, zcu);
+            },
+            .float => {
+                const llvm_ty: Builder.Type, const size: u64 = switch (ty.floatBits(zcu.getTarget())) {
+                    32 => .{ .float, 4 },
+                    64 => .{ .double, 8 },
+                    128 => .{ .fp128, 16 },
+                    else => return,
+                };
+                if (offset % size != 0) return;
+                registers.addIntegers(offset);
+                registers.add(llvm_ty, size);
+                if (size == 4) registers.has_halves = true;
+            },
+            // Also arrays of floats.
+            else => {},
+        }
+    }
+
+    /// The alignment that a type gets from the scalars in it. Clang compares the fields of a union after it converted
+    /// them to types of LLVM, which do not know about `align`. They are packed if a scalar in them can be unaligned.
+    fn memberAlignment(ty: Type, zcu: *const Zcu) InternPool.Alignment {
+        var result: InternPool.Alignment = .@"1";
+        switch (ty.zigTypeTag(zcu)) {
+            .@"struct" => if (ty.containerLayout(zcu) != .@"packed") {
+                for (0..ty.structFieldCount(zcu)) |field_index| {
+                    const alignment = memberAlignment(ty.fieldType(field_index, zcu), zcu);
+                    if (!alignment.check(ty.structFieldOffset(field_index, zcu))) return .@"1";
+                    result = result.max(alignment);
+                }
+                return if (result.check(ty.abiSize(zcu))) result else .@"1";
+            },
+            .@"union" => if (ty.containerLayout(zcu) != .@"packed") {
+                for (0..zcu.typeToUnion(ty).?.field_types.len) |field_index| {
+                    result = result.max(memberAlignment(ty.fieldType(field_index, zcu), zcu));
+                }
+                return if (result.check(ty.abiSize(zcu))) result else .@"1";
+            },
+            .array => return memberAlignment(ty.childType(zcu), zcu),
+            else => {},
+        }
+        return ty.abiAlignment(zcu);
+    }
+
+    fn addIntegers(registers: *Sparc64Registers, end: u64) void {
+        while (registers.size < end) {
+            if (registers.size % 8 == 0 and registers.size + 8 <= end)
+                registers.add(.i64, 8)
+            else
+                registers.add(.i32, 4);
+        }
+    }
+
+    fn add(registers: *Sparc64Registers, llvm_ty: Builder.Type, size: u64) void {
+        registers.types[registers.len] = llvm_ty;
+        registers.offsets[registers.len] = registers.size;
+        registers.len += 1;
+        registers.size += size;
+    }
+};
+
+/// Small results on MIPS are in the upper bits of a register on big-endian targets. For SPARC V9, see
+/// `Sparc64Registers.has_halves`.
 pub fn isInRegResult(cc: std.lang.CallingConvention, ret_ty: Type, ret_strat: FnReturnStrat, zcu: *const Zcu) bool {
     return switch (cc) {
         .mips_o32, .mips64_n64, .mips64_n32 => ret_strat == .mem_cast and (isAggregate(ret_ty, zcu) or ret_ty.isVector(zcu)),
+        .sparc64_sysv => ret_strat == .mem_cast and isAggregate(ret_ty, zcu) and Sparc64Registers.init(ret_ty, zcu).has_halves,
         else => false,
     };
 }

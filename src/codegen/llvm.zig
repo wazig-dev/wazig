@@ -2770,10 +2770,10 @@ pub const Object = struct {
                 const param_ty: Type = .fromInterned(fn_info.param_types[it.zig_index - 1]);
                 try o.addFloatArrayParamAttrs(attributes, it.llvm_index - 1, fn_info.cc, param_ty);
             },
+            .multiple_llvm_types => try o.addInRegParamAttrs(attributes, &it),
             // No attributes needed for these.
             .no_bits,
             .abi_sized_int,
-            .multiple_llvm_types,
             .i32_array,
             .i64_array,
             => continue,
@@ -4473,6 +4473,17 @@ pub const Object = struct {
     ) Allocator.Error!void {
         if (cc != .aarch64_aapcs or param_ty.abiAlignment(o.zcu).compare(.lt, .@"16")) return;
         try attributes.addParamAttr(llvm_arg_i, .{ .alignstack = .wrap(.fromByteUnits(16)) }, &o.builder);
+    }
+
+    /// For the last parameter of `it`, which is `multiple_llvm_types`.
+    pub fn addInRegParamAttrs(
+        o: *Object,
+        attributes: *Builder.FunctionAttributes.Wip,
+        it: *const FuncGen.ParamTypeIterator,
+    ) Allocator.Error!void {
+        for (it.llvm_index - it.inreg_len..it.llvm_index) |llvm_arg_i| {
+            try attributes.addParamAttr(@intCast(llvm_arg_i), .inreg, &o.builder);
+        }
     }
 
     pub fn getErrorNameTable(o: *Object) Allocator.Error!Builder.Variable.Index {

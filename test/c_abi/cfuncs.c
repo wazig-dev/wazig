@@ -126,6 +126,10 @@ static void assert_or_panic(bool ok) {
 #define ZIG_NO_RAW_F16
 #endif
 
+#ifdef __sparc__
+#define ZIG_NO_RAW_F16
+#endif
+
 #ifdef __aarch64__
 #define ZIG_NO_F128
 #endif
@@ -164,6 +168,13 @@ static void assert_or_panic(bool ok) {
 
 #ifdef _MSC_VER
 #define ZIG_NO_F128
+#endif
+
+#ifdef __sparc__
+#define __float128 long double
+#define ZIG_STDCALL
+#else
+#define ZIG_STDCALL __attribute__((stdcall))
 #endif
 
 #ifndef ZIG_NO_I128
@@ -16640,7 +16651,7 @@ f128_f128_struct c_f128_f128_struct(f128_f128_struct a) {
 }
 #endif
 
-void __attribute__((stdcall)) stdcall_scalars(char a, short b, int c, float d, double e) {
+void ZIG_STDCALL stdcall_scalars(char a, short b, int c, float d, double e) {
     assert_or_panic(a == 1);
     assert_or_panic(b == 2);
     assert_or_panic(c == 3);
@@ -16653,7 +16664,7 @@ typedef struct {
     short y;
 } Coord2;
 
-Coord2 __attribute__((stdcall)) stdcall_coord2(Coord2 a, Coord2 b, Coord2 c) {
+Coord2 ZIG_STDCALL stdcall_coord2(Coord2 a, Coord2 b, Coord2 c) {
     assert_or_panic(a.x == 0x1111);
     assert_or_panic(a.y == 0x2222);
     assert_or_panic(b.x == 0x3333);
@@ -16663,7 +16674,7 @@ Coord2 __attribute__((stdcall)) stdcall_coord2(Coord2 a, Coord2 b, Coord2 c) {
     return (Coord2){123, 456};
 }
 
-void __attribute__((stdcall)) stdcall_big_union(union BigUnion x) {
+void ZIG_STDCALL stdcall_big_union(union BigUnion x) {
     assert_or_panic(x.a.a == 1);
     assert_or_panic(x.a.b == 2);
     assert_or_panic(x.a.c == 3);
@@ -16945,6 +16956,49 @@ VARIADIC_STRUCT(i32_align_16, alignas(16) int32_t a;)
 
 struct VariadicMixed c_struct_i32_f64(struct VariadicMixed x) {
     return (struct VariadicMixed){-x.a, -x.b};
+}
+
+struct IntAndFloat {
+    int32_t a;
+    float b;
+};
+struct FloatAndInt {
+    float a;
+    int32_t b;
+};
+struct DoubleAndFloat {
+    double a;
+    float b;
+};
+union IntOrFloat {
+    int32_t a;
+    float b;
+};
+struct EightFloats {
+    float a, b, c, d, e, f, g, h;
+};
+struct EightFloats c_structs_of_ints_and_floats(
+    struct IntAndFloat a, struct FloatAndInt b, struct DoubleAndFloat c, union IntOrFloat d, int32_t e
+) {
+    return (struct EightFloats){a.a, a.b, b.a, b.b, c.a, c.b, d.b, e};
+}
+struct EightFloats c_pass_structs_of_ints_and_floats(
+    struct EightFloats (*f)(struct IntAndFloat, struct FloatAndInt, struct DoubleAndFloat, union IntOrFloat, int32_t)
+) {
+    return f((struct IntAndFloat){1, 2}, (struct FloatAndInt){3, 4}, (struct DoubleAndFloat){5, 6}, (union IntOrFloat){.b = 7}, 8);
+}
+struct IntAndFloat c_swap_float_and_int(struct FloatAndInt x) {
+    return (struct IntAndFloat){x.b, x.a};
+}
+
+union IntOrAlignedFloat {
+    struct {
+        alignas(8) float x;
+    } a;
+    int64_t b;
+};
+union IntOrAlignedFloat c_negate_union_f32a8(union IntOrAlignedFloat x) {
+    return (union IntOrAlignedFloat){.a = {-x.a.x}};
 }
 
 struct PointerAndDouble {
