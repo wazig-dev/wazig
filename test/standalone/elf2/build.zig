@@ -9,6 +9,7 @@ pub fn build(b: *Build) void {
         addOne(b, test_step, b.graph.host, false, .dynamic, true, false, "elf2-hello-native-selfhosted-dynamic-pie");
         addOne(b, test_step, b.graph.host, true, .static, false, false, "elf2-hello-native-llvm-static");
         addOne(b, test_step, b.graph.host, true, .dynamic, false, false, "elf2-hello-native-llvm-dynamic");
+        for ([_]bool{ false, true }) |use_llvm| addDynamic(b, test_step, b.graph.host, use_llvm);
     }
 
     const x86_64_linux_target: Build.ResolvedTarget = b.resolveTargetQuery(.{
@@ -187,6 +188,40 @@ fn addOne(
     run.expectStdOutEqual("Hello, World!\n");
     run.skip_foreign_checks = true;
 
+    test_step.dependOn(&run.step);
+}
+
+/// Uses a variable of libc, and a library that is not linked with libc.
+fn addDynamic(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget, use_llvm: bool) void {
+    const library = b.addLibrary(.{
+        .name = "without-libc",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("dynamic/library.zig"),
+            .target = target,
+            .optimize = .debug,
+        }),
+        .linkage = .dynamic,
+    });
+    const exe = b.addExecutable(.{
+        .name = if (use_llvm) "elf2-dynamic-llvm" else "elf2-dynamic-selfhosted",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("dynamic/main.zig"),
+            .target = target,
+            .optimize = .debug,
+            .link_libc = true,
+        }),
+        .linkage = .dynamic,
+    });
+    for ([_]*Build.Step.Compile{ library, exe }) |compile| {
+        compile.use_llvm = use_llvm;
+        compile.use_new_linker = true;
+    }
+    exe.root_module.linkLibrary(library);
+
+    const run = b.addRunArtifact(exe);
+    run.expectExitCode(0);
+    run.expectStdOutEqual("environ 1, library 5\n");
+    run.skip_foreign_checks = true;
     test_step.dependOn(&run.step);
 }
 

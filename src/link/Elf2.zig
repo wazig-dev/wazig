@@ -10182,7 +10182,8 @@ fn prepareDynamic(elf: *Elf) Error!void {
         @as(usize, @intFromBool(elf.verneed.count() > 0)) * 2 +
         @as(usize, @intFromBool(elf.verdef.count() > 0)) * 2 +
         @intFromBool(comp.config.output_mode == .Exe) +
-        @intFromBool(elf.textrel_count > 0) + 10;
+        @intFromBool(elf.textrel_count > 0) +
+        @intFromBool(elf.hasSymbolVersions()) + 9;
 
     const dynamic_size = dynamic_len * 2 * elf.targetPtrSize();
 
@@ -10190,6 +10191,11 @@ fn prepareDynamic(elf: *Elf) Error!void {
     switch (elf.shdrPtr(elf.shndx.dynamic)) {
         inline else => |shdr| elf.targetStore(&shdr.size, @intCast(dynamic_size)),
     }
+}
+
+/// If there are no versions, glibc crashes for a `DT_VERSYM`.
+fn hasSymbolVersions(elf: *const Elf) bool {
+    return elf.verneed.count() > 0 or elf.verdef.count() > 0;
 }
 
 fn flushDynamic(elf: *Elf) void {
@@ -10299,7 +10305,12 @@ fn flushDynamic(elf: *Elf) void {
                 dynamic_index += 2;
             }
 
-            dynamic_entries[dynamic_index..][0..10].* = .{
+            if (elf.hasSymbolVersions()) {
+                dynamic_entries[dynamic_index] = .{ std.elf.DT_VERSYM, @intCast(elf.shndx.gnu_version.vaddr(elf)) };
+                dynamic_index += 1;
+            }
+
+            dynamic_entries[dynamic_index..][0..9].* = .{
                 .{ std.elf.DT_RELA, @intCast(elf.shndx.rela_dyn.vaddr(elf)) },
                 .{ std.elf.DT_RELASZ, @intCast(elf.shndx.rela_dyn.size(elf)) },
                 .{ std.elf.DT_RELAENT, @sizeOf(ElfN.Rela) },
@@ -10307,11 +10318,10 @@ fn flushDynamic(elf: *Elf) void {
                 .{ std.elf.DT_SYMENT, @sizeOf(ElfN.Sym) },
                 .{ std.elf.DT_STRTAB, @intCast(elf.shndx.dynstr.vaddr(elf)) },
                 .{ std.elf.DT_STRSZ, @intCast(elf.shndx.dynstr.size(elf)) },
-                .{ std.elf.DT_VERSYM, @intCast(elf.shndx.gnu_version.vaddr(elf)) },
                 .{ std.elf.DT_HASH, @intCast(elf.shndx.hash.vaddr(elf)) },
                 .{ std.elf.DT_NULL, 0 },
             };
-            dynamic_index += 10;
+            dynamic_index += 9;
 
             assert(dynamic_index == dynamic_entries.len);
             if (elf.targetEndian() != std.lang.Endian.native) for (dynamic_entries) |*dynamic_entry|
@@ -10924,7 +10934,9 @@ fn addSymbolRelocAssumeCapacityInner(
         };
         if (try_copy_reloc) switch (target.unwrap()) {
             .local => {},
-            .global => |gsi| if (!gsi.ptr(elf).status.want_static_value) {
+            // The program must not get its own copy of a variable just because the debug information has
+            // the address: if the DSO uses another name for the variable, it does not see the copy.
+            .global => |gsi| if (!gsi.ptr(elf).status.want_static_value and elf.getNodeShndx(node).flags(elf).ALLOC) {
                 gsi.ptr(elf).status.want_static_value = true;
                 try elf.updateGlobalDynamic(gsi, false);
             },
