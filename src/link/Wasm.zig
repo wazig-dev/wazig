@@ -5902,7 +5902,6 @@ pub fn updateFunc(
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
     const ip = &zcu.intern_pool;
-    const target = &zcu.comp.root_mod.resolved_target.result;
     const owner_nav = zcu.funcInfo(func_index).owner_nav;
     log.debug("updateFunc {f}", .{ip.getNav(owner_nav).fqn.fmt(ip)});
 
@@ -5932,7 +5931,7 @@ pub fn updateFunc(
     for (mir.indirect_function_set.keys()) |nav| wasm.zcu_indirect_function_set.putAssumeCapacity(nav, {});
     for (mir.func_tys.keys()) |func_ty| {
         const fn_info = zcu.typeToFunc(.fromInterned(func_ty)).?;
-        _ = try wasm.internFunctionType(fn_info.cc, fn_info.param_types.get(ip), .fromInterned(fn_info.return_type), fn_info.is_var_args, target);
+        _ = try wasm.internFunctionType(fn_info.cc, fn_info.param_types.get(ip), .fromInterned(fn_info.return_type), fn_info.is_var_args);
     }
     wasm.error_name_table_ref_count += mir.error_name_table_ref_count;
     // We need to populate UAV data. In theory, we can lower the UAV values while we fill `mir.uavs`.
@@ -5971,7 +5970,6 @@ pub fn updateNav(wasm: *Wasm, pt: Zcu.PerThread, nav_index: InternPool.Nav.Index
     const comp = wasm.base.comp;
     const gpa = comp.gpa;
     const is_obj = wasm.base.isRelocatable();
-    const target = &comp.root_mod.resolved_target.result;
 
     switch (ip.indexToKey(nav.resolved.?.value)) {
         else => {},
@@ -5998,7 +5996,7 @@ pub fn updateNav(wasm: *Wasm, pt: Zcu.PerThread, nav_index: InternPool.Nav.Index
             if (ip.isFunctionType(nav.resolved.?.type)) {
                 // Ensure there is a corresponding function type table entry.
                 const fn_info = zcu.typeToFunc(.fromInterned(ext.ty)).?;
-                _ = try internFunctionType(wasm, fn_info.cc, fn_info.param_types.get(ip), .fromInterned(fn_info.return_type), fn_info.is_var_args, target);
+                _ = try internFunctionType(wasm, fn_info.cc, fn_info.param_types.get(ip), .fromInterned(fn_info.return_type), fn_info.is_var_args);
             }
             return;
         },
@@ -6340,7 +6338,9 @@ pub fn prelink(wasm: *Wasm, prog_node: std.Progress.Node) link.Error!void {
 
 /// The features of the target, and those that the objects in the output use.
 pub fn cpuFeatures(wasm: *const Wasm) std.Target.Cpu.Feature.Set {
-    var result = wasm.base.comp.root_mod.resolved_target.result.cpu.features;
+    const comp = wasm.base.comp;
+    const target = if (comp.zcu) |zcu| &zcu.common_target else &comp.root_mod.resolved_target.result;
+    var result = target.cpu.features;
     for (wasm.objects.items) |*object| {
         if (!object.is_included) continue;
         for (object.features.slice(wasm)) |feature| {
@@ -7646,9 +7646,8 @@ pub fn internFunctionType(
     params: []const InternPool.Index,
     return_type: Zcu.Type,
     is_var_args: bool,
-    target: *const std.Target,
 ) Allocator.Error!FunctionType.Index {
-    try convertZcuFnType(wasm.base.comp, cc, params, return_type, is_var_args, target, &wasm.params_scratch, &wasm.returns_scratch);
+    try convertZcuFnType(wasm.base.comp, cc, params, return_type, is_var_args, &wasm.params_scratch, &wasm.returns_scratch);
     return wasm.addFuncType(.{
         .params = try wasm.internValtypeList(wasm.params_scratch.items),
         .returns = try wasm.internValtypeList(wasm.returns_scratch.items),
@@ -7666,7 +7665,6 @@ pub fn zcuFunctionType(wasm: *Wasm, ty: InternPool.Index) FunctionType.Index {
         fn_info.param_types.get(&zcu.intern_pool),
         .fromInterned(fn_info.return_type),
         fn_info.is_var_args,
-        &comp.root_mod.resolved_target.result,
     ).?;
     wasm.zcu_function_types.put(comp.gpa, ty, index) catch {}; // It is only slower without that.
     return index;
@@ -7678,9 +7676,8 @@ pub fn getExistingFunctionType(
     params: []const InternPool.Index,
     return_type: Zcu.Type,
     is_var_args: bool,
-    target: *const std.Target,
 ) ?FunctionType.Index {
-    convertZcuFnType(wasm.base.comp, cc, params, return_type, is_var_args, target, &wasm.params_scratch, &wasm.returns_scratch) catch |err| switch (err) {
+    convertZcuFnType(wasm.base.comp, cc, params, return_type, is_var_args, &wasm.params_scratch, &wasm.returns_scratch) catch |err| switch (err) {
         error.OutOfMemory => return null,
     };
     return wasm.getExistingFuncType(.{
@@ -7694,8 +7691,7 @@ fn internIntrinsicType(
     params: []const InternPool.Index,
     return_type: Zcu.Type,
 ) Allocator.Error!FunctionType.Index {
-    const target = &wasm.base.comp.root_mod.resolved_target.result;
-    return wasm.internFunctionType(.{ .wasm_mvp = .{} }, params, return_type, false, target);
+    return wasm.internFunctionType(.{ .wasm_mvp = .{} }, params, return_type, false);
 }
 
 pub fn intrinsicFunctionType(wasm: *Wasm, intrinsic: Mir.Intrinsic) Allocator.Error!FunctionType.Index {
@@ -8234,7 +8230,6 @@ fn convertZcuFnType(
     params: []const InternPool.Index,
     return_type: Zcu.Type,
     is_var_args: bool,
-    target: *const std.Target,
     params_buffer: *std.ArrayList(std.wasm.Valtype),
     returns_buffer: *std.ArrayList(std.wasm.Valtype),
 ) Allocator.Error!void {
@@ -8243,6 +8238,7 @@ fn convertZcuFnType(
 
     const gpa = comp.gpa;
     const zcu = comp.zcu.?;
+    const target = &zcu.common_target;
     const ptr_valtype: std.wasm.Valtype = switch (target.cpu.arch) {
         .wasm32 => .i32,
         .wasm64 => .i64,

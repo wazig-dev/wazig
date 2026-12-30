@@ -28,7 +28,7 @@ pub fn lower(emit: *Emit) Error!void {
     const comp = wasm.base.comp;
     const gpa = comp.gpa;
     const is_obj = wasm.base.isRelocatable();
-    const target = &comp.root_mod.resolved_target.result;
+    const target = &comp.zcu.?.common_target;
     const is_wasm32 = target.cpu.arch == .wasm32;
 
     // Write the locals in the prologue of the function body.

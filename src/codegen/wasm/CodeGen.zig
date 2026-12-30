@@ -1118,8 +1118,7 @@ pub fn generate(
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
     const cg = zcu.funcInfo(func_index);
-    const file_scope = zcu.navFileScope(cg.owner_nav);
-    const target = &file_scope.mod.?.resolved_target.result;
+    const target = &zcu.common_target;
     const fn_ty = zcu.navValue(cg.owner_nav).typeOf(zcu);
     const fn_info = zcu.typeToFunc(fn_ty).?;
     const ret_ty: Type = .fromInterned(fn_info.return_type);

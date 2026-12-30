@@ -662,7 +662,6 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                         fn_info.param_types.get(ip),
                         .fromInterned(fn_info.return_type),
                         fn_info.is_var_args,
-                        target,
                     ).?;
                     try f.func_types.put(gpa, type_index, {});
                     has_indirect_call = true;
@@ -674,7 +673,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                         const int_tag_ty = Zcu.Type.fromInterned(data.ip_index).backingIntType(zcu);
                         gop.value_ptr.* = .{ .tag_name = .{
                             .symbol_name = try wasm.internStringFmt("__zig_tag_index_{d}", .{data.ip_index}),
-                            .type_index = try wasm.internFunctionType(.auto, &.{int_tag_ty.ip_index}, .u32, false, target),
+                            .type_index = try wasm.internFunctionType(.auto, &.{int_tag_ty.ip_index}, .u32, false),
                         } };
                     }
                     try wasm.functions.put(gpa, .fromZcuFunc(wasm, @fromBackingInt(@intCast(gop.index))), {});
@@ -3434,7 +3433,6 @@ fn addExportName(
 fn emitFeaturesSection(wasm: *const Wasm, binary_bytes: *ArrayList(u8)) Allocator.Error!void {
     const comp = wasm.base.comp;
     const gpa = comp.gpa;
-    const cpu = &comp.root_mod.resolved_target.result.cpu;
     const Tag = Wasm.Feature.Tag;
 
     var used: std.EnumSet(Tag) = .empty;
@@ -3444,9 +3442,9 @@ fn emitFeaturesSection(wasm: *const Wasm, binary_bytes: *ArrayList(u8)) Allocato
     defer other_used.deinit(gpa);
     var other_disallowed: std.array_hash_map.Auto(String, void) = .empty;
     defer other_disallowed.deinit(gpa);
-    if (comp.zcu != null) {
+    if (comp.zcu) |zcu| {
         for (std.enums.values(std.Target.wasm.Feature)) |feature| {
-            if (cpu.has(.wasm, feature)) used.insert(.fromCpuFeature(feature));
+            if (zcu.common_target.cpu.has(.wasm, feature)) used.insert(.fromCpuFeature(feature));
         }
     }
     for (wasm.linked_objects.items) |object| {

@@ -84,7 +84,7 @@ pub fn legalizeFeatures(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) ?*co
         .stage2_spirv,
         => |backend| {
             dev.check(devFeatureForBackend(backend));
-            return importBackend(backend).legalizeFeatures(target);
+            return importBackend(backend).legalizeFeatures(if (backend == .stage2_wasm) &zcu.common_target else target);
         },
     }
 }

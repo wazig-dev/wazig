@@ -112,6 +112,12 @@ builtin_modules: std.array_hash_map.Auto(Cache.BinDigest, *Module) = .empty,
 /// Modules whose root file is not a Zig or ZON file have the value `.none`.
 module_roots: std.array_hash_map.Auto(*Module, File.Index.Optional) = .empty,
 
+/// The target of the root module. Without LLVM, it also has the CPU features of all other modules, and our own
+/// WebAssembly backend compiles all functions for it: the type of a function depends on the features, and has to
+/// be the same in all modules. LLVM gives all functions of a WebAssembly module the same features, too.
+/// Populated together with `module_roots`.
+common_target: std.Target = undefined,
+
 /// The set of all the Zig source files in the Zig Compilation Unit. Tracked in
 /// order to iterate over it and check which source files have been modified on
 /// the file system when an update is requested, as well as to cache `@import`

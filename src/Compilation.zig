@@ -2552,6 +2552,11 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                 error.OutOfMemory => |e| return e,
                 error.IllegalZigImport => return diag.fail(.illegal_zig_import),
             };
+            zcu.common_target = options.root_mod.resolved_target.result;
+            if (!comp.config.use_llvm) for (zcu.module_roots.keys()) |mod| {
+                const cpu = &mod.resolved_target.result.cpu;
+                if (cpu.arch == zcu.common_target.cpu.arch) zcu.common_target.cpu.features.addFeatureSet(cpu.features);
+            };
         }
 
         const lf_open_opts: link.File.OpenOptions = .{

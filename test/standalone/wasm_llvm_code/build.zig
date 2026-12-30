@@ -120,6 +120,35 @@ pub fn build(b: *std.Build) void {
         }
     }
 
+    // LLVM and our own backend compile the functions of all modules for the CPU features of all modules.
+    for ([_]bool{ true, false }) |use_llvm| {
+        for ([_][2][]const u8{
+            .{ "generic+simd128", "generic" },
+            .{ "generic", "generic+simd128" },
+            .{ "mvp", "generic" },
+            .{ "generic", "mvp" },
+        }) |cpus| {
+            var modules: [2]*std.Build.Module = undefined;
+            for (&modules, cpus, [_][]const u8{ "features.zig", "features_other.zig" }) |*module, cpu, source| {
+                module.* = b.createModule(.{
+                    .root_source_file = b.path(source),
+                    .target = b.resolveTargetQuery(std.Target.Query.parse(.{
+                        .arch_os_abi = "wasm32-wasi",
+                        .cpu_features = cpu,
+                    }) catch unreachable),
+                    .optimize = optimize,
+                });
+            }
+            modules[0].addImport("other", modules[1]);
+            const exe = b.addExecutable(.{ .name = "features", .root_module = modules[0], .use_llvm = use_llvm });
+            link_step.dependOn(&exe.step);
+            const run = b.addSystemCommand(&.{ "wasmtime", "run" });
+            run.addArtifactArg(exe);
+            run.expectStdErrEqual("{ 6, 8, 10, 12 } { 11, 22, 33, 44 } { true, false, true, false } 5 bc\n");
+            run_step.dependOn(&run.step);
+        }
+    }
+
     // C code, and code that LLVM generates for LTO, in our own linker and in LLD.
     for ([_][]const u8{ "-mcpu=generic", "-mcpu=generic+simd128" }) |cpu| {
         for ([_][]const []const u8{ &.{}, &.{ "-flto", "-fuse-ld=wazig" }, &.{ "-flto", "-fuse-ld=lld" } }) |lto| {
