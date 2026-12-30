@@ -4,9 +4,10 @@
 //! It refuses a program with the name `refused` at once.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 
-const source_paths = [_][]const u8{ "src/main.zig", "src/imported.zig", "src/generated", "src/other", "src/folder/file" };
+const source_paths = [_][]const u8{ "src/main.zig", "src/imported.zig", "src/generated", "src/other", "src/parent/folder/file" };
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
@@ -39,7 +40,11 @@ pub fn main(init: std.process.Init) !void {
         };
         if (header.tag != .update) return;
         const sources = try readSources(io, arena);
-        if (std.mem.find(u8, sources, "crash") != null) std.process.abort();
+        if (std.mem.find(u8, sources, "crash") != null) {
+            // On the BSDs, a core dump next to `build.zig` would count as a change of it.
+            if (builtin.os.tag.isBSD()) try std.posix.setrlimit(.CORE, .{ .cur = 0, .max = 0 });
+            std.process.abort();
+        }
         if (std.mem.find(u8, sources, "many files") != null) for (0..1000) |i| {
             const path = try arena.print("src/{s}{d}", .{ @as([100]u8, @splat('x')), i });
             try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "" });
@@ -58,7 +63,7 @@ pub fn main(init: std.process.Init) !void {
 
 fn generate(io: Io, arena: std.mem.Allocator) !void {
     const cwd: Io.Dir = .cwd();
-    const input = try cwd.readFileAlloc(io, "input", arena, .unlimited);
+    const input = try cwd.readFileAlloc(io, "input/file", arena, .unlimited);
     const runs = try cwd.readFileAlloc(io, "runs", arena, .unlimited);
     try cwd.writeFile(io, .{ .sub_path = "runs", .data = try arena.print("{s}.", .{runs}) });
     try cwd.writeFile(io, .{ .sub_path = "src/generated", .data = input });

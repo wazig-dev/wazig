@@ -18,7 +18,7 @@ pub fn build(b: *std.Build) void {
     b.default_step = test_step;
 
     switch (builtin.os.tag) {
-        .linux, .windows, .macos => {},
+        .linux, .windows, .macos, .dragonfly, .freebsd, .netbsd, .openbsd => {},
         else => return, // `--watch` does not work there, or is not tested.
     }
 

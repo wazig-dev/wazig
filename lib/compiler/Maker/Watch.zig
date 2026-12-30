@@ -754,11 +754,11 @@ const Os = switch (builtin.os.tag) {
         kq_fd: i32,
         /// Indexes correspond 1:1 with `dir_table`.
         handles: std.MultiArrayList(struct {
+            /// The key ".." is for the steps that use a subdirectory. It may be replaced or created
+            /// without an event of its own.
             rs: ReactionSet,
-            /// If the corresponding dir_table Path has sub_path == "", then it
-            /// suffices as the open directory handle, and this value will be
-            /// -1. Otherwise, it needs to be opened in update(), and will be
-            /// stored here.
+            /// Empirically the dir has to stay open or else no events are triggered.
+            /// -1 if there is no directory at the path.
             dir_fd: i32,
         }),
 
@@ -805,6 +805,68 @@ const Os = switch (builtin.os.tag) {
             w.* = undefined;
         }
 
+        /// Whether the watched directory still is at its path, or there still is none. One that replaced
+        /// it has another inode, because the inode of a directory that is open is not used again.
+        fn isCurrent(w: *Watch, index: usize) bool {
+            const path = w.dir_table.keys()[index];
+            const dir_fd = w.os.handles.items(.dir_fd)[index];
+            const sub_path = posix.toPosixPath(path.subPathOrDot()) catch return true;
+            var current: std.c.Stat = undefined;
+            const exists = switch (posix.errno(std.c.fstatat(path.root_dir.handle.handle, &sub_path, &current, 0))) {
+                .SUCCESS => std.c.S.ISDIR(current.mode),
+                .NOENT, .NOTDIR => false,
+                else => return true, // unknown
+            };
+            if (dir_fd == -1 or !exists) return dir_fd == -1 and !exists;
+            var watched: std.c.Stat = undefined;
+            if (std.c.fstat(dir_fd, &watched) != 0) return false; // For example, it was unmounted.
+            return current.dev == watched.dev and current.ino == watched.ino;
+        }
+
+        fn forget(w: *Watch, index: usize) void {
+            const dir_fd = w.os.handles.items(.dir_fd)[index];
+            if (dir_fd != -1) Io.Threaded.closeFd(dir_fd); // This also removes its events.
+            deinitReactionSet(&w.os.handles.items(.rs)[index], w.maker.gpa);
+            w.dir_table.swapRemoveAt(index);
+            w.os.handles.swapRemove(index);
+        }
+
+        /// Returns the index of the directory.
+        fn addDir(w: *Watch, path: Cache.Path) !usize {
+            const gpa = w.maker.gpa;
+            const gop = try w.dir_table.getOrPut(gpa, path);
+            if (gop.found_existing) return gop.index;
+            errdefer _ = w.dir_table.pop();
+            // The handle of `root_dir` can be `AT.FDCWD`, which kqueue does not accept, so open that too.
+            const dir_fd = posix.openat(path.root_dir.handle.handle, path.subPathOrDot(), dir_open_flags, 0) catch |err| switch (err) {
+                // For example, the compiler also sends imports that do not exist.
+                error.FileNotFound, error.NotDir => -1,
+                else => |e| return e,
+            };
+            errdefer if (dir_fd != -1) Io.Threaded.closeFd(dir_fd);
+            if (dir_fd != -1) {
+                const changes = [1]posix.Kevent{.{
+                    .ident = @bitCast(@as(isize, dir_fd)),
+                    .filter = std.c.EVFILT.VNODE,
+                    .flags = EV.ADD | EV.ENABLE | EV.CLEAR,
+                    .fflags = NOTE.DELETE | NOTE.WRITE | NOTE.RENAME | NOTE.REVOKE,
+                    .data = 0,
+                    .udata = 0,
+                }};
+                _ = try Io.Kqueue.kevent(w.os.kq_fd, &changes, &.{}, null);
+            }
+            assert(w.os.handles.len == gop.index);
+            try w.os.handles.append(gpa, .{ .rs = .{}, .dir_fd = dir_fd });
+            return gop.index;
+        }
+
+        fn addReaction(w: *Watch, index: usize, basename: []const u8, step_index: Configuration.Step.Index) !void {
+            const gpa = w.maker.gpa;
+            const gop = try w.os.handles.items(.rs)[index].getOrPut(gpa, basename);
+            if (!gop.found_existing) gop.value_ptr.* = .{};
+            try gop.value_ptr.put(gpa, step_index, w.generation);
+        }
+
         fn update(w: *Watch, steps: []const Configuration.Step.Index) !void {
             const maker = w.maker;
             const gpa = maker.gpa;
@@ -812,45 +874,19 @@ const Os = switch (builtin.os.tag) {
             for (steps) |step_index| {
                 const step = maker.stepByIndex(step_index);
                 for (step.inputs.table.keys(), step.inputs.table.values()) |path, *files| {
-                    const reaction_set = rs: {
-                        const gop = try w.dir_table.getOrPut(gpa, path);
-                        if (!gop.found_existing) {
-                            const skip_open_dir = path.sub_path.len == 0;
-                            const dir_fd = if (skip_open_dir)
-                                path.root_dir.handle.handle
-                            else
-                                posix.openat(path.root_dir.handle.handle, path.sub_path, dir_open_flags, 0) catch |err| switch (err) {
-                                    // For example, the compiler also sends imports that do not exist.
-                                    error.FileNotFound, error.NotDir => {
-                                        assert(w.dir_table.swapRemove(path));
-                                        continue;
-                                    },
-                                    else => fatal("failed to open directory {f}: {t}", .{ path, err }),
-                                };
-                            // Empirically the dir has to stay open or else no events are triggered.
-                            errdefer if (!skip_open_dir) Io.Threaded.closeFd(dir_fd);
-                            const changes = [1]posix.Kevent{.{
-                                .ident = @bitCast(@as(isize, dir_fd)),
-                                .filter = std.c.EVFILT.VNODE,
-                                .flags = EV.ADD | EV.ENABLE | EV.CLEAR,
-                                .fflags = NOTE.DELETE | NOTE.WRITE | NOTE.RENAME | NOTE.REVOKE,
-                                .data = 0,
-                                .udata = gop.index,
-                            }};
-                            _ = try Io.Kqueue.kevent(w.os.kq_fd, &changes, &.{}, null);
-                            assert(handles.len == gop.index);
-                            try handles.append(gpa, .{
-                                .rs = .{},
-                                .dir_fd = if (skip_open_dir) -1 else dir_fd,
-                            });
-                        }
-
-                        break :rs &handles.items(.rs)[gop.index];
+                    const index = addDir(w, path) catch |err| switch (err) {
+                        error.OutOfMemory => |e| return e,
+                        else => fatal("unable to watch {f}: {t}", .{ path, err }),
                     };
-                    for (files.items) |basename| {
-                        const gop = try reaction_set.getOrPut(gpa, basename);
-                        if (!gop.found_existing) gop.value_ptr.* = .{};
-                        try gop.value_ptr.put(gpa, step_index, w.generation);
+                    for (files.items) |basename| try addReaction(w, index, basename, step_index);
+
+                    var child = path;
+                    while (child.dirname()) |parent| : (child = parent) {
+                        const parent_index = addDir(w, parent) catch |err| switch (err) {
+                            error.OutOfMemory => |e| return e,
+                            else => continue, // For example, there is no permission to read it.
+                        };
+                        try addReaction(w, parent_index, "..", step_index);
                     }
                 }
             }
@@ -886,54 +922,7 @@ const Os = switch (builtin.os.tag) {
                         }
                     }
 
-                    // If the sub_path == "" then this patch has already the
-                    // dir fd that we need to use as the ident to remove the
-                    // event. If it was opened above with openat() then we need
-                    // to access that data via the dir_fd field.
-                    const path = w.dir_table.keys()[i];
-                    const dir_fd = if (path.sub_path.len == 0)
-                        path.root_dir.handle.handle
-                    else
-                        handles.items(.dir_fd)[i];
-                    assert(dir_fd != -1);
-
-                    // The changelist also needs to update the udata field of the last
-                    // event, since we are doing a swap remove, and we store the dir_table
-                    // index in the udata field.
-                    const last_dir_fd = fd: {
-                        const last_path = w.dir_table.keys()[handles.len - 1];
-                        const last_dir_fd = if (last_path.sub_path.len == 0)
-                            last_path.root_dir.handle.handle
-                        else
-                            handles.items(.dir_fd)[handles.len - 1];
-                        assert(last_dir_fd != -1);
-                        break :fd last_dir_fd;
-                    };
-                    const changes = [_]posix.Kevent{
-                        .{
-                            .ident = @bitCast(@as(isize, dir_fd)),
-                            .filter = std.c.EVFILT.VNODE,
-                            .flags = EV.DELETE,
-                            .fflags = 0,
-                            .data = 0,
-                            .udata = i,
-                        },
-                        .{
-                            .ident = @bitCast(@as(isize, last_dir_fd)),
-                            .filter = std.c.EVFILT.VNODE,
-                            .flags = EV.ADD,
-                            .fflags = NOTE.DELETE | NOTE.WRITE | NOTE.RENAME | NOTE.REVOKE,
-                            .data = 0,
-                            .udata = i,
-                        },
-                    };
-                    const filtered_changes = if (i == handles.len - 1) changes[0..1] else &changes;
-                    _ = try Io.Kqueue.kevent(w.os.kq_fd, filtered_changes, &.{}, null);
-                    if (path.sub_path.len != 0) Io.Threaded.closeFd(dir_fd);
-
-                    deinitReactionSet(&handles.items(.rs)[i], gpa);
-                    w.dir_table.swapRemoveAt(i);
-                    handles.swapRemove(i);
+                    forget(w, i);
                 }
                 w.generation +%= 1;
             }
@@ -941,32 +930,32 @@ const Os = switch (builtin.os.tag) {
         }
 
         fn wait(w: *Watch, timeout: Timeout) !WaitResult {
-            const maker = w.maker;
+            // The next `update` watches what is at the path then. A deletion wakes up `kevent` below.
+            for (w.os.handles.items(.rs), 0..) |*reaction_set, index| if (!isCurrent(w, index)) {
+                const any_dirty = try markAllDirty(w.maker, reaction_set);
+                forget(w, index);
+                return if (any_dirty) .dirty else .clean;
+            };
+
             var timespec_buffer: posix.timespec = undefined;
             var event_buffer: [100]posix.Kevent = undefined;
             var n = try Io.Kqueue.kevent(w.os.kq_fd, &.{}, &event_buffer, timeout.toTimespec(&timespec_buffer));
             if (n == 0) return .timeout;
-            const reaction_sets = w.os.handles.items(.rs);
-            var any_dirty = try markDirtySteps(maker, reaction_sets, event_buffer[0..n], false);
+            var any_dirty = try markDirtySteps(w, event_buffer[0..n], false);
             timespec_buffer = .{ .sec = 0, .nsec = 0 };
             while (n == event_buffer.len) {
                 n = try Io.Kqueue.kevent(w.os.kq_fd, &.{}, &event_buffer, &timespec_buffer);
                 if (n == 0) break;
-                any_dirty = try markDirtySteps(maker, reaction_sets, event_buffer[0..n], any_dirty);
+                any_dirty = try markDirtySteps(w, event_buffer[0..n], any_dirty);
             }
             return if (any_dirty) .dirty else .clean;
         }
 
-        fn markDirtySteps(
-            maker: *Maker,
-            reaction_sets: []ReactionSet,
-            events: []const std.c.Kevent,
-            start_any_dirty: bool,
-        ) !bool {
+        fn markDirtySteps(w: *Watch, events: []const std.c.Kevent, start_any_dirty: bool) !bool {
             var any_dirty = start_any_dirty;
             for (events) |event| {
-                const index: usize = @intCast(event.udata);
-                const reaction_set = &reaction_sets[index];
+                const index = std.mem.findScalar(i32, w.os.handles.items(.dir_fd), @intCast(event.ident)).?;
+                const reaction_set = &w.os.handles.items(.rs)[index];
                 // If we knew the basename of the changed file, here we would
                 // mark only the step set dirty, and possibly the glob set:
                 //if (reaction_set.getPtr(".")) |glob_set|
@@ -974,9 +963,11 @@ const Os = switch (builtin.os.tag) {
                 //if (reaction_set.getPtr(file_name)) |step_set|
                 //    any_dirty = try markStepSetDirty(maker, step_set, any_dirty);
                 // However we don't know the file name so just mark all the
-                // sets dirty for this directory.
-                for (reaction_set.values()) |*step_set| {
-                    any_dirty = try markStepSetDirty(maker, step_set, any_dirty);
+                // sets dirty for this directory. The next `wait` looks at its
+                // subdirectories.
+                for (reaction_set.keys(), reaction_set.values()) |basename, *step_set| {
+                    if (std.mem.eql(u8, basename, "..")) continue;
+                    any_dirty = try markStepSetDirty(w.maker, step_set, any_dirty);
                 }
             }
             return any_dirty;
