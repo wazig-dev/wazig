@@ -5742,6 +5742,10 @@ long double __cdecl nanl(char const* input);
 #define zig_msvc_flt_nan ((double)(zig_msvc_flt_inf * 0.f))
 #define zig_msvc_flt_nanf ((float)(zig_msvc_flt_inf * 0.f))
 #define zig_msvc_flt_nanl ((long double)(zig_msvc_flt_inf * 0.f))
+/* MSVC has no constant expression for a signaling NaN. */
+#define zig_msvc_flt_nans zig_msvc_flt_nan
+#define zig_msvc_flt_nansf zig_msvc_flt_nanf
+#define zig_msvc_flt_nansl zig_msvc_flt_nanl
 #define __builtin_nan(str) nan(str)
 #define __builtin_nanf(str) nanf(str)
 #define __builtin_nanl(str) nanl(str)
@@ -5750,12 +5754,30 @@ long double __cdecl nanl(char const* input);
 #define __builtin_infl() zig_msvc_flt_infl
 #endif
 
+/* These targets don't have the encoding of IEEE 754-2008: the first bit of the fraction is set in a signaling NaN, and
+ * clear in a quiet one. In Zig, it is the opposite for all targets. */
+#if (defined(zig_mips) && !defined(__mips_nan2008)) || defined(zig_hppa)
+#define zig_has_legacy_nan 1
+#else
+#define zig_has_legacy_nan 0
+#endif
+
 #if (zig_has_builtin(nan) && zig_has_builtin(nans) && zig_has_builtin(inf)) || defined(zig_gcc)
-#define  zig_make_special_f16(sign, name, arg, repr) sign zig_make_f16 (__builtin_##name, )(arg)
-#define  zig_make_special_f32(sign, name, arg, repr) sign zig_make_f32 (__builtin_##name, )(arg)
-#define  zig_make_special_f64(sign, name, arg, repr) sign zig_make_f64 (__builtin_##name, )(arg)
-#define  zig_make_special_f80(sign, name, arg, repr) sign zig_make_f80 (__builtin_##name, )(arg)
-#define zig_make_special_f128(sign, name, arg, repr) sign zig_make_f128(__builtin_##name, )(arg)
+#define zig_special_inf __builtin_inf
+#if zig_has_legacy_nan
+#define zig_special_nan __builtin_nans
+#define zig_special_nans __builtin_nan
+#else
+#define zig_special_nan __builtin_nan
+/* TODO: This is quiet. With a signaling NaN, `fmin` and `fmax` would not return the other operand. */
+#define zig_special_nans __builtin_nan
+#endif
+#define  zig_expand_special(sign, name, type, arg) sign zig_make_##type(name, )(arg)
+#define  zig_make_special_f16(sign, name, arg, repr) zig_expand_special(sign, zig_special_##name, f16, arg)
+#define  zig_make_special_f32(sign, name, arg, repr) zig_expand_special(sign, zig_special_##name, f32, arg)
+#define  zig_make_special_f64(sign, name, arg, repr) zig_expand_special(sign, zig_special_##name, f64, arg)
+#define  zig_make_special_f80(sign, name, arg, repr) zig_expand_special(sign, zig_special_##name, f80, arg)
+#define zig_make_special_f128(sign, name, arg, repr) zig_expand_special(sign, zig_special_##name, f128, arg)
 #else
 #define  zig_make_special_f16(sign, name, arg, repr)  zig_f16_bitCast_u16 (repr)
 #define  zig_make_special_f32(sign, name, arg, repr)  zig_f32_bitCast_u32 (repr)
@@ -5946,7 +5968,7 @@ typedef _Float64x zig_f128;
 typedef __float128 zig_f128;
 #define zig_make_f128(fp, repr) fp##q
 #undef zig_make_special_f128
-#define zig_make_special_f128(sign, name, arg, repr) sign __builtin_##name##f128(arg)
+#define zig_make_special_f128(sign, name, arg, repr) sign zig_expand_concat(zig_special_##name, f128)(arg)
 #else
 #undef zig_has_f128
 #if defined(zig_x86_64) && defined(ZIG_TARGET_ABI_MSVC)
@@ -6187,6 +6209,15 @@ zig_float_negate_builtin(128, UINT64_C(1) << 63)
     zig_float_from_int128_builtin(w, zig_u128, floatun)
 #endif /* zig_has_int128 */
 
+/* `fmin` and `fmax` of some C libraries return a NaN if an operand is a signaling NaN. */
+#if zig_has_legacy_nan
+#define zig_return_other_if_nan(w, x, y) \
+        if (zig_eq_f##w(x, x) != 0) return y; \
+        if (zig_eq_f##w(y, y) != 0) return x;
+#else
+#define zig_return_other_if_nan(w, x, y)
+#endif
+
 #define zig_float_builtins(w) \
     zig_common_float_builtins(w) \
     zig_float_from_int128_builtins(w)
@@ -6262,9 +6293,19 @@ zig_float_negate_builtin(128, UINT64_C(1) << 63)
     zig_expand_concat(zig_expand_import_, zig_expand_has_builtin(zig_libc_name_f##w(round)))(zig_f##w, zig_round_f##w, zig_libc_name_f##w(round), (zig_f##w x), (x)) \
     zig_expand_concat(zig_expand_import_, zig_expand_has_builtin(zig_libc_name_f##w(trunc)))(zig_f##w, zig_trunc_f##w, zig_libc_name_f##w(trunc), (zig_f##w x), (x)) \
     zig_expand_concat(zig_expand_import_, zig_expand_has_builtin(zig_libc_name_f##w(fmod)))(zig_f##w, zig_fmod_f##w, zig_libc_name_f##w(fmod), (zig_f##w x, zig_f##w y), (x, y)) \
-    zig_expand_concat(zig_expand_import_, zig_expand_has_builtin(zig_libc_name_f##w(fmin)))(zig_f##w, zig_min_f##w, zig_libc_name_f##w(fmin), (zig_f##w x, zig_f##w y), (x, y)) \
-    zig_expand_concat(zig_expand_import_, zig_expand_has_builtin(zig_libc_name_f##w(fmax)))(zig_f##w, zig_max_f##w, zig_libc_name_f##w(fmax), (zig_f##w x, zig_f##w y), (x, y)) \
+    zig_expand_concat(zig_expand_import_, zig_expand_has_builtin(zig_libc_name_f##w(fmin)))(zig_f##w, zig_fmin_f##w, zig_libc_name_f##w(fmin), (zig_f##w x, zig_f##w y), (x, y)) \
+    zig_expand_concat(zig_expand_import_, zig_expand_has_builtin(zig_libc_name_f##w(fmax)))(zig_f##w, zig_fmax_f##w, zig_libc_name_f##w(fmax), (zig_f##w x, zig_f##w y), (x, y)) \
     zig_expand_concat(zig_expand_import_, zig_expand_has_builtin(zig_libc_name_f##w(fma)))(zig_f##w, zig_fma_f##w, zig_libc_name_f##w(fma), (zig_f##w x, zig_f##w y, zig_f##w z), (x, y, z)) \
+\
+    static inline zig_f##w zig_min_f##w(zig_f##w x, zig_f##w y) { \
+        zig_return_other_if_nan(w, x, y) \
+        return zig_fmin_f##w(x, y); \
+    } \
+\
+    static inline zig_f##w zig_max_f##w(zig_f##w x, zig_f##w y) { \
+        zig_return_other_if_nan(w, x, y) \
+        return zig_fmax_f##w(x, y); \
+    } \
 \
     static inline zig_f##w zig_divTrunc_f##w(zig_f##w lhs, zig_f##w rhs) { \
         return zig_trunc_f##w(zig_div_f##w(lhs, rhs)); \

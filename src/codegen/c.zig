@@ -1100,26 +1100,20 @@ pub const DeclGen = struct {
                     }
                     try w.writeAll(", ");
                 } else {
-                    // isSignalNan is equivalent to isNan currently, and MSVC doesn't have nans, so prefer nan
-                    const operation = if (std.math.isNan(f128_val))
-                        "nan"
-                    else if (std.math.isSignalNan(f128_val))
-                        "nans"
-                    else if (std.math.isInf(f128_val))
-                        "inf"
-                    else
-                        unreachable;
+                    // Not from `f128_val`, because the conversion to `f128` makes a signaling NaN quiet.
+                    const quiet_bit: u7 = switch (bits) {
+                        else => unreachable,
+                        16 => std.math.floatFractionalBits(f16) - 1,
+                        32 => std.math.floatFractionalBits(f32) - 1,
+                        64 => std.math.floatFractionalBits(f64) - 1,
+                        80 => std.math.floatFractionalBits(f80) - 1,
+                        128 => std.math.floatFractionalBits(f128) - 1,
+                    };
+                    const is_quiet = (repr_val_big.toInt(u128) catch unreachable) >> quiet_bit & 1 != 0;
+                    const operation = if (std.math.isInf(f128_val)) "inf" else if (is_quiet) "nan" else "nans";
 
-                    if (location == .static_initializer) {
-                        if (!std.math.isNan(f128_val) and std.math.isSignalNan(f128_val))
-                            return dg.fail("TODO: C backend: implement nans rendering in static initializers", .{});
-
-                        // MSVC doesn't have a way to define a custom or signaling NaN value in a constant expression
-
-                        // TODO: Re-enable this check, otherwise we're writing qnan bit patterns on msvc incorrectly
-                        // if (std.math.isNan(f128_val) and f128_val != std.math.nan(f128))
-                        //     return dg.fail("Only quiet nans are supported in global variable initializers", .{});
-                    }
+                    // TODO: MSVC doesn't have a way to define a custom or signaling NaN value in a constant expression,
+                    // so static initializers have other bits there.
 
                     if (location == .static_initializer) {
                         try w.writeAll("zig_init_special_");
@@ -7077,7 +7071,11 @@ fn airReduce(f: *Function, inst: Air.Inst.Index) !CValue {
     try f.writeCValue(w, accum, .other);
     try w.writeAll(" = ");
 
-    try f.dg.renderValue(w, switch (reduce.operation) {
+    if (scalar_ty.isRuntimeFloat() and (reduce.operation == .Min or reduce.operation == .Max)) {
+        // Not NaN, because on some targets that is a signaling NaN, for which the first operation raises an exception.
+        try f.writeCValue(w, operand, .other);
+        try w.writeAll(".array[0]");
+    } else try f.dg.renderValue(w, switch (reduce.operation) {
         .Or, .Xor => switch (scalar_ty.zigTypeTag(zcu)) {
             .bool => Value.false,
             .int => try pt.intValue(scalar_ty, 0),
@@ -7107,13 +7105,11 @@ fn airReduce(f: *Function, inst: Air.Inst.Index) !CValue {
         .Min => switch (scalar_ty.zigTypeTag(zcu)) {
             .bool => Value.true,
             .int => try scalar_ty.maxIntScalar(pt, scalar_ty),
-            .float => try pt.floatValue(scalar_ty, std.math.nan(f128)),
             else => unreachable,
         },
         .Max => switch (scalar_ty.zigTypeTag(zcu)) {
             .bool => Value.false,
             .int => try scalar_ty.minIntScalar(pt, scalar_ty),
-            .float => try pt.floatValue(scalar_ty, std.math.nan(f128)),
             else => unreachable,
         },
     }, .other);

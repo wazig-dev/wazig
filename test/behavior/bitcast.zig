@@ -400,6 +400,32 @@ test "bitcast nan float does not modify signaling bit" {
     try expectEqual(snan_u128, bitCastWrapper128(snan_f128_var));
 }
 
+fn testNanBits(comptime T: type) !void {
+    const Bits = @Int(.unsigned, @bitSizeOf(T));
+    const S = struct {
+        noinline fn bits(x: T) Bits {
+            return @bitCast(x);
+        }
+        const payload: T = @bitCast(@as(Bits, @bitCast(math.nan(T))) | 5);
+        const all = [_]T{ math.nan(T), -math.nan(T), payload, -payload };
+    };
+    const want: [S.all.len]Bits = comptime @bitCast(S.all);
+    // The constants in memory, and in code.
+    var all: *const [S.all.len]T = &S.all;
+    _ = &all;
+    for (all, want) |x, expected| try expectEqual(expected, S.bits(x));
+    inline for (S.all, want) |x, expected| try expectEqual(expected, S.bits(x));
+}
+
+test "quiet NaNs have the same bits at compile time and at run time" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_c and (builtin.abi == .msvc or builtin.abi == .itanium)) return error.SkipZigTest; // C has only one NaN there
+
+    inline for (.{ f16, f32, f64, f128 }) |T| try testNanBits(T);
+}
+
 test "@bitCast of packed struct of bools all true" {
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest; // TODO
