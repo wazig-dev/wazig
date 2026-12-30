@@ -451,7 +451,7 @@ fn resetLinkState(self: *MachO) void {
         &self.objc_stubs_sect_index,
     }) |index| index.* = null;
 
-    // Only the Zig object's segments stay: their addresses are fixed. `initSegments`
+    // Only the Zig object's segments stay. `initSegments`
     // adds the others again and counts every segment's sections.
     var kept: u8 = 0;
     for (0..self.segments.items.len) |index| {
@@ -2305,6 +2305,7 @@ fn allocateSections(self: *MachO) !void {
         self.segments.items[index].vmaddr + self.segments.items[index].vmsize
     else
         0;
+    const min_zig_vmaddr = vmaddr + zig_segments_offset;
     vmaddr += header_size;
     var fileoff = header_size;
     var prev_seg_id: u8 = if (self.pagezero_seg_index) |index| index + 1 else 0;
@@ -2336,14 +2337,18 @@ fn allocateSections(self: *MachO) !void {
         prev_seg_id = curr_seg_id;
     }
 
-    // `initMetadata` leaves 64 MiB for the other segments. If they need more, move the Zig segments
-    // behind them. Each link resolves all relocations after this.
+    // The Zig segments follow. They keep their distances, but the first one starts later if the other
+    // segments need its place. Each link resolves all relocations after this.
     if (last_index < slice.len) {
-        const zig_vmaddr = slice.items(.header)[last_index].addr;
-        const needed = mem.alignForward(u64, vmaddr, page_size) -| zig_vmaddr;
+        var alignment: u64 = page_size;
+        for (slice.items(.header)[last_index..]) |header| {
+            alignment = @max(alignment, try self.alignPow(header.@"align"));
+        }
+        const old_vmaddr = slice.items(.header)[last_index].addr;
+        const new_vmaddr = mem.alignForward(u64, @max(vmaddr, min_zig_vmaddr), alignment);
         for (slice.items(.header)[last_index..], slice.items(.segment_id)[last_index..]) |*header, seg_id| {
-            header.addr += needed;
-            self.segments.items[seg_id].vmaddr += needed;
+            header.addr = header.addr - old_vmaddr + new_vmaddr;
+            self.segments.items[seg_id].vmaddr = header.addr;
         }
     }
 
@@ -3063,10 +3068,10 @@ fn writeLoadCommands(self: *MachO) !struct { usize, usize, u64 } {
         if (obj.getEntryRef(self)) |ref| {
             const sym = ref.getSymbol(self).?;
             const seg = self.getTextSegment();
-            const entryoff: u32 = if (sym.getFile(self) == null)
+            const entryoff: u64 = if (sym.getFile(self) == null)
                 0
             else
-                @as(u32, @intCast(sym.getAddress(.{ .stubs = true }, self) - seg.vmaddr));
+                sym.getAddress(.{ .stubs = true }, self) - seg.vmaddr;
             try writer.writeStruct(@as(macho.entry_point_command, .{
                 .entryoff = entryoff,
                 .stacksize = self.base.stack_size,
@@ -3538,7 +3543,7 @@ fn initMetadata(self: *MachO, options: InitMetadataOptions) !void {
             self.zig_text_seg_index = try self.addSegment("__TEXT_ZIG", .{
                 .fileoff = off,
                 .filesize = filesize,
-                .vmaddr = base_vmaddr + 0x4000000,
+                .vmaddr = base_vmaddr + zig_segments_offset,
                 .vmsize = filesize,
                 .prot = .{ .READ = true, .EXEC = true },
             });
@@ -4591,6 +4596,9 @@ pub const min_text_capacity = padToIdeal(minimum_text_block_size);
 /// Default virtual memory offset corresponds to the size of __PAGEZERO segment and
 /// start of __TEXT segment.
 pub const default_pagezero_size: u64 = 0x100000000;
+
+/// Where the Zig segments of a program start, if its other segments do not need more space.
+const zig_segments_offset = 0x4000000;
 
 /// We commit 0x1000 = 4096 bytes of space to the header and
 /// the table of load commands. This should be plenty for any

@@ -478,7 +478,7 @@ fn allocateSections(macho_file: *MachO) !void {
         header.size = needed_size;
     }
 
-    var fileoff: u32 = 0;
+    var fileoff: u32 = @intCast(load_commands.calcLoadCommandsSizeObject(macho_file) + @sizeOf(macho.mach_header_64));
     for (slice.items(.header)) |header| {
         if (header.isZerofill()) continue;
         fileoff = @max(fileoff, header.offset + @as(u32, @intCast(header.size)));

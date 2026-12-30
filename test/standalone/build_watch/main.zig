@@ -191,13 +191,13 @@ fn checkCompiler(io: Io, arena: std.mem.Allocator) !void {
 /// The library and the object of each version use a function that only this version of the program has,
 /// and also export something else than before. The object only needs `extra.zig` in versions 3 and 4.
 /// In version 5, the program could not be linked if the object still had `extra`. The library is large
-/// from version 4 on, so the linker has to move the code of the program.
+/// in version 4, so the linker has to move the code of the program.
 fn writeMachOSources(io: Io, arena: std.mem.Allocator, version: usize) !void {
     const cwd: Io.Dir = .cwd();
     for ([_][]const u8{ "library", "object", "dynamic" }) |name| {
         const has_helper = !std.mem.eql(u8, name, "dynamic");
         const has_extra = std.mem.eql(u8, name, "object") and (version == 3 or version == 4);
-        const is_large = std.mem.eql(u8, name, "library") and version >= 4;
+        const is_large = std.mem.eql(u8, name, "library") and version == 4;
         try cwd.writeFile(io, .{ .sub_path = try arena.print("src/{s}.zig", .{name}), .data = try arena.print(
             \\{2s}fn helper{1d}() {3s}
             \\export fn {0s}() [*:0]const u8 {{
@@ -212,7 +212,7 @@ fn writeMachOSources(io: Io, arena: std.mem.Allocator, version: usize) !void {
             if (has_helper) "extern " else "",
             if (has_helper) "void;" else "void {}",
             if (has_extra) "extern fn extra() void; export fn use_extra() void { extra(); }" else "",
-            if (is_large) "export var large: [100 << 20]u8 = @splat(0);" else "",
+            if (is_large) "export var large: [70 << 20]u8 = @splat(0);" else "",
         }) });
     }
     try cwd.writeFile(io, .{ .sub_path = "src/main.zig", .data = try arena.print(
@@ -263,11 +263,13 @@ fn wasInstalled(io: Io, arena: std.mem.Allocator, version: usize, tenths: usize)
 /// Also returns true if they are not in the order of their addresses, which macOS does not accept.
 fn segmentsOverlap(file: []const u8) bool {
     const macho = std.macho;
-    const header = std.mem.bytesToValue(macho.mach_header_64, file[0..@sizeOf(macho.mach_header_64)]);
+    var header_reader: Io.Reader = .fixed(file);
+    const header = header_reader.takeStruct(macho.mach_header_64, .little) catch unreachable;
     var command: usize = @sizeOf(macho.mach_header_64);
     var end: u64 = 0;
     for (0..header.ncmds) |_| {
-        const segment = std.mem.bytesToValue(macho.segment_command_64, file[command..][0..@sizeOf(macho.segment_command_64)]);
+        var reader: Io.Reader = .fixed(file[command..]);
+        const segment = reader.takeStruct(macho.segment_command_64, .little) catch unreachable;
         command += segment.cmdsize;
         if (segment.cmd != .SEGMENT_64) continue;
         if (segment.vmaddr < end) return true;
