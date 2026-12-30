@@ -1255,6 +1255,10 @@ test "@log2 f32/f64" {
     try comptime testLog2(f32);
     try testLog2(f64);
     try comptime testLog2(f64);
+
+    var subnormal: f64 = 1e-308;
+    _ = &subnormal;
+    try expect(math.approxEqAbs(f64, @log2(subnormal), -1023.1538532253076, 1e-12));
 }
 
 test "@log2 f80/f128/c_longdouble" {
@@ -1338,6 +1342,10 @@ test "@log10 f32/f64" {
     try comptime testLog10(f32);
     try testLog10(f64);
     try comptime testLog10(f64);
+
+    var subnormal: f64 = 1e-308;
+    _ = &subnormal;
+    try expect(math.approxEqAbs(f64, @log10(subnormal), -308, 1e-12));
 }
 
 test "@log10 f80/f128/c_longdouble" {

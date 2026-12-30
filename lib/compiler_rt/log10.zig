@@ -127,7 +127,8 @@ pub fn log10_f64(x_: f64) f64 {
         // subnormal, scale x
         k -= 54;
         x *= 0x1.0p54;
-        hx = @intCast(@as(u64, @bitCast(x)) >> 32);
+        ix = @bitCast(x);
+        hx = @intCast(ix >> 32);
     } else if (hx >= 0x7FF00000) {
         return x;
     } else if (hx == 0x3FF00000 and ix << 32 == 0) {
