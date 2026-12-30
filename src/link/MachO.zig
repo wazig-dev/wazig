@@ -606,7 +606,7 @@ pub fn flush(
         dylib.ordinal = @intCast(ord);
     }
 
-    self.claimUnresolved();
+    try self.claimUnresolved();
 
     self.scanRelocs() catch |err| switch (err) {
         error.HasUndefinedSymbols => return error.AlreadyReported,
@@ -1483,12 +1483,12 @@ pub fn dedupLiterals(self: *MachO) !void {
     }
 }
 
-fn claimUnresolved(self: *MachO) void {
+fn claimUnresolved(self: *MachO) error{OutOfMemory}!void {
     if (self.getZigObject()) |zo| {
-        zo.asFile().claimUnresolved(self);
+        try zo.asFile().claimUnresolved(self);
     }
     for (self.objects.items) |index| {
-        self.getFile(index).?.claimUnresolved(self);
+        try self.getFile(index).?.claimUnresolved(self);
     }
 }
 

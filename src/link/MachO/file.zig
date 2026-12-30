@@ -185,7 +185,7 @@ pub const File = union(enum) {
         }
     }
 
-    pub fn claimUnresolved(file: File, macho_file: *MachO) void {
+    pub fn claimUnresolved(file: File, macho_file: *MachO) error{OutOfMemory}!void {
         const tracy = trace(@src());
         defer tracy.end();
 
@@ -203,6 +203,7 @@ pub const File = union(enum) {
                 .dynamic_lookup => true,
             };
             if (is_import) {
+                if (file == .zig_object and !try file.zig_object.needsUndef(macho_file, @intCast(i))) continue;
                 sym.value = 0;
                 sym.atom_ref = .{ .index = 0, .file = 0 };
                 sym.flags.weak = false;

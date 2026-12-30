@@ -189,12 +189,13 @@ fn checkCompiler(io: Io, arena: std.mem.Allocator) !void {
 }
 
 /// The library and the object of each version use a function that only this version of the program has,
-/// and also export something else than before. The object needs `extra.zig` from version 3 on.
+/// and also export something else than before. The object only needs `extra.zig` in versions 3 and 4.
+/// In version 5, the program could not be linked if the object still had `extra`.
 fn writeMachOSources(io: Io, arena: std.mem.Allocator, version: usize) !void {
     const cwd: Io.Dir = .cwd();
     for ([_][]const u8{ "library", "object", "dynamic" }) |name| {
         const has_helper = !std.mem.eql(u8, name, "dynamic");
-        const has_extra = std.mem.eql(u8, name, "object") and version >= 3;
+        const has_extra = std.mem.eql(u8, name, "object") and (version == 3 or version == 4);
         try cwd.writeFile(io, .{ .sub_path = try arena.print("src/{s}.zig", .{name}), .data = try arena.print(
             \\{2s}fn helper{1d}() {3s}
             \\export fn {0s}() [*:0]const u8 {{
@@ -218,7 +219,8 @@ fn writeMachOSources(io: Io, arena: std.mem.Allocator, version: usize) !void {
         \\pub fn main() u8 {{
         \\    return library()[0] ^ object()[0];
         \\}}
-    , .{version}) });
+        \\{s}
+    , .{ version, if (version == 5) "export fn extra() void {}" else "" }) });
 }
 
 /// Whether all files in `zig-out` have the texts of this version. The library and the object also need
