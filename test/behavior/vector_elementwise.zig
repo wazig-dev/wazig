@@ -202,6 +202,7 @@ test "variadic function with vectors with one element" {
     if (builtin.cpu.arch.isPowerPC32()) return error.SkipZigTest; // LLVM also gives a wrong result for C
     if (builtin.zig_backend != .stage2_llvm) return error.SkipZigTest;
     if (builtin.cpu.arch == .x86 and builtin.abi == .msvc) return error.SkipZigTest; // the same
+    if (comptime builtin.cpu.arch == .x86_64 and builtin.cpu.has(.x86, .soft_float)) return error.SkipZigTest; // the same
     if (builtin.cpu.arch.isSPARC()) return error.SkipZigTest; // https://github.com/ziglang/zig/issues/23718
 
     const S = struct {

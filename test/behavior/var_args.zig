@@ -515,7 +515,7 @@ test "vectors and structs as variadic arguments" {
                 .powerpc, .powerpcle => false,
                 .powerpc64, .powerpc64le => builtin.cpu.has(.powerpc, .vsx),
                 .wasm32, .wasm64 => size <= 16,
-                .x86 => builtin.abi != .msvc and builtin.cpu.has(.x86, .sse2),
+                .x86 => builtin.abi != .msvc and builtin.cpu.has(.x86, .sse2) and !builtin.cpu.has(.x86, .soft_float),
                 .x86_64 => !builtin.cpu.has(.x86, .soft_float) and (builtin.os.tag != .windows or size == 16),
                 else => true,
             };
