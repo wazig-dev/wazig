@@ -1,0 +1,15 @@
+package test:part-of-wasi;
+
+package wasi:cli@0.3.0 {
+  interface run {
+    run: async func() -> result;
+  }
+
+  // libc needs a function of this interface.
+  interface stdout {
+  }
+}
+
+world preview3 {
+  export wasi:cli/run@0.3.0;
+}

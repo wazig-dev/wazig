@@ -128,9 +128,79 @@ pub const LinkComponentOptions = struct {
     /// When `linkComponent` fails with `error.MissingWorldExport`, set to the name of the
     /// function that the world exports and the core module does not. Allocated with `gpa`.
     missing_export: ?*[]const u8 = null,
-    /// When `linkComponent` fails with `error.InvalidWorldExport` or `error.UnsupportedImport`, set to
-    /// an actionable explanation. Allocated with `gpa`.
+    /// When `linkComponent` fails with `error.InvalidWorldExport`, `error.UnsupportedImport`,
+    /// `error.CoreImportSignatureMismatch` or `error.IncompleteWit`, set to an actionable explanation.
+    /// Allocated with `gpa`. `worldExportSymbols` does the same for `error.IncompleteWit`.
     component_error: ?*[]const u8 = null,
+};
+
+/// Explains why a world lacks something that the program needs.
+const WorldDiagnostic = struct {
+    gpa: Allocator,
+    opts: LinkComponentOptions,
+    encoder: wit.metadata_encode.EncodeDiagnostic = .{},
+    /// Set if the program needs interfaces of WASI.
+    resolver: ?wit.resolver.Resolver = null,
+
+    fn fail(diag: *const WorldDiagnostic, comptime fmt: []const u8, args: anytype) error{ OutOfMemory, IncompleteWit } {
+        if (diag.opts.component_error) |out| out.* = try std.fmt.allocPrint(diag.gpa, fmt, args);
+        return error.IncompleteWit;
+    }
+
+    /// Where a world or an interface is that was not found.
+    fn searched(diag: *const WorldDiagnostic) []const u8 {
+        return if (diag.opts.wit_source == null and diag.opts.component_types.len == 0)
+            "not in the bundled WASI packages"
+        else
+            "neither in the WIT files nor in the bundled WASI packages";
+    }
+
+    fn failUnusableType(
+        diag: *const WorldDiagnostic,
+        unusable: wit.metadata_encode.UnusableType,
+    ) error{ OutOfMemory, IncompleteWit } {
+        if (!unusable.consumer_is_bundled) return diag.fail(
+            "the interface '{s}' uses the type '{s}' of '{s}', but that interface does not have it",
+            .{ unusable.consumer, unusable.name, unusable.source },
+        );
+        return diag.fail(
+            "the program needs the bundled interface '{s}', which uses the type '{s}' of '{s}', but the WIT files define {s}",
+            .{ unusable.consumer, unusable.name, unusable.source, switch (unusable.problem) {
+                .missing => "that interface without it",
+                .different => "it differently",
+                .no_version => "that package without a version",
+            } },
+        );
+    }
+
+    fn failMissingImport(
+        diag: *const WorldDiagnostic,
+        interface: []const u8,
+        name: []const u8,
+        is_in_world: bool,
+    ) error{ OutOfMemory, IncompleteWit } {
+        const ref = parseQualifiedInterfaceRef(interface).?;
+        const found = if (diag.resolver) |resolver| resolver.findInterfaceWithPkg(ref) else null;
+        if (!is_in_world) {
+            if (diag.resolver != null and found == null) return diag.fail(
+                "the program needs '{s}' of '{s}', but this interface is {s}",
+                .{ name, interface, diag.searched() },
+            );
+            return diag.fail(
+                "the program needs '{s}' of '{s}', but the WIT world does not import this interface",
+                .{ name, interface },
+            );
+        }
+        if (found) |lookup| if (!lookup.is_bundled and diag.resolver.?.findBundledInterface(ref, ref.package.?) != null)
+            return diag.fail(
+                "the program needs '{s}' of '{s}', but the WIT files define this interface without it; if they do not define the interface, the bundled one is used",
+                .{ name, interface },
+            );
+        return diag.fail(
+            "the program needs '{s}' of '{s}', but this interface does not have it in the WIT world",
+            .{ name, interface },
+        );
+    }
 };
 
 /// Encode `world_name` from `wit_source` (resolving against bundled `wasi-canon/`
@@ -193,6 +263,8 @@ fn selectWorldNameFromSource(
 
 const SelectedWorld = struct {
     wit_source: []const u8,
+    /// Whether `wit_source` is one of `bundled_wit`.
+    is_bundled: bool = true,
     name: []const u8,
     component_types: []const []const u8 = &.{},
 };
@@ -207,6 +279,7 @@ fn selectWorld(arena: Allocator, opts: LinkComponentOptions, is_p3: bool) !Selec
 fn selectBaseWorld(arena: Allocator, opts: LinkComponentOptions, is_p3: bool) !SelectedWorld {
     if (opts.wit_source) |src| return .{
         .wit_source = src,
+        .is_bundled = false,
         .name = try selectWorldNameFromSource(arena, src, opts.wit_world, opts.exec_model),
     };
     if (opts.wit_world) |w| {
@@ -238,7 +311,8 @@ fn selectBaseWorld(arena: Allocator, opts: LinkComponentOptions, is_p3: bool) !S
 /// the symbols that are defined.
 pub fn worldExportSymbols(arena: Allocator, opts: LinkComponentOptions) ![]const []const u8 {
     const world = try selectWorld(arena, opts, opts.wasi_version == .p3);
-    const payload = try encodeSelectedWorld(arena, world, &.{});
+    var diag: WorldDiagnostic = .{ .gpa = arena, .opts = opts };
+    const payload = try encodeSelectedWorld(arena, world, &.{}, &diag);
     const decoded = try wit.metadata_decode.decode(arena, payload);
 
     var symbols: std.ArrayList([]const u8) = .empty;
@@ -488,6 +562,7 @@ fn encodeWorldForCore(
     arena: Allocator,
     world: SelectedWorld,
     core_iface: *const adapter.core_imports.CoreInterface,
+    diag: *WorldDiagnostic,
 ) ![]u8 {
     var wasi_imports: std.ArrayList([]const u8) = .empty;
     for (core_iface.imports) |imp| {
@@ -501,46 +576,38 @@ fn encodeWorldForCore(
             }
         }
     }
-    return encodeSelectedWorld(arena, world, wasi_imports.items) catch |err| {
-        // The core module can import interfaces that the WIT source does not know.
-        if (world.component_types.len != 0) return err;
-        return encodeWorldFromSource(arena, world.wit_source, world.name);
-    };
+    return encodeSelectedWorld(arena, world, wasi_imports.items, diag);
 }
 
 /// Encodes `world` with `extra_imports`, which are qualified interface names, and the worlds of its
 /// component types added.
-fn encodeSelectedWorld(arena: Allocator, world: SelectedWorld, extra_imports: []const []const u8) ![]u8 {
+fn encodeSelectedWorld(
+    arena: Allocator,
+    world: SelectedWorld,
+    extra_imports: []const []const u8,
+    diag: *WorldDiagnostic,
+) ![]u8 {
+    return encodeWorldWithImports(arena, world, extra_imports, diag) catch |err| switch (err) {
+        error.UnknownWorld => diag.fail("the world '{s}' is {s}", .{ diag.encoder.world.?, diag.searched() }),
+        error.UnknownInterface => diag.fail("the interface '{s}', which {s} needs, is {s}", .{
+            diag.encoder.interface.?, diag.encoder.referenced_by.?, diag.searched(),
+        }),
+        else => |e| e,
+    };
+}
+
+fn encodeWorldWithImports(
+    arena: Allocator,
+    world: SelectedWorld,
+    extra_imports: []const []const u8,
+    diag: *WorldDiagnostic,
+) ![]u8 {
+    const encode = wit.metadata_encode;
     if (extra_imports.len == 0 and world.component_types.len == 0) {
-        return encodeWorldFromSource(arena, world.wit_source, world.name);
+        return encode.encodeWorldFromSourceWithDiag(arena, world.wit_source, world.name, &diag.encoder);
     }
 
-    const doc = wit.parser.parse(arena, world.wit_source, null) catch return error.InvalidWit;
-    const short_target = shortWorldName(world.name);
-    var found_world_idx: ?usize = null;
-    for (doc.items, 0..) |item, i| {
-        if (item == .world and
-            (std.mem.eql(u8, item.world.name, world.name) or
-                std.mem.eql(u8, item.world.name, short_target)))
-        {
-            found_world_idx = i;
-            break;
-        }
-    }
-    const world_idx = found_world_idx orelse return error.UnknownWorld;
-
-    const orig_world = doc.items[world_idx].world;
-    var new_world_items: std.ArrayList(wit.ast.WorldItem) = .empty;
-
-    for (extra_imports) |mod_name| {
-        const qref = parseQualifiedInterfaceRef(mod_name) orelse continue;
-        try new_world_items.append(arena, .{
-            .import = .{ .interface_ref = .{ .ref = qref } },
-        });
-    }
-
-    try new_world_items.appendSlice(arena, orig_world.items);
-
+    var includes: std.ArrayList(wit.ast.WorldItem) = .empty;
     var packages: std.ArrayList(wit.ast.Document) = .empty;
     for (world.component_types) |source| {
         const component_type = wit.parser.parse(arena, source, null) catch return error.InvalidWit;
@@ -550,7 +617,7 @@ fn encodeSelectedWorld(arena: Allocator, world: SelectedWorld, extra_imports: []
             if (name != null) return error.ComponentTypeNeedsOneWorld;
             name = item.world.name;
         }
-        try new_world_items.append(arena, .{ .include = .{ .target = .{
+        try includes.append(arena, .{ .include = .{ .target = .{
             .package = component_type.package orelse return error.ComponentTypeNeedsPackage,
             .name = name orelse return error.ComponentTypeNeedsOneWorld,
         } } });
@@ -558,21 +625,103 @@ fn encodeSelectedWorld(arena: Allocator, world: SelectedWorld, extra_imports: []
         try packages.appendSlice(arena, component_type.nested);
     }
 
-    const mutable_items = try arena.dupe(wit.ast.TopLevelItem, doc.items);
-    mutable_items[world_idx] = .{
-        .world = .{
-            .docs = orig_world.docs,
-            .name = orig_world.name,
-            .items = try new_world_items.toOwnedSlice(arena),
-        },
+    var doc = wit.parser.parse(arena, world.wit_source, null) catch return error.InvalidWit;
+    doc.is_bundled = world.is_bundled;
+    const resolver = wit.resolver.finishWithEmbedded(arena, doc, packages.items) catch return error.InvalidWit;
+    diag.resolver = resolver;
+
+    var selected = try encode.findWorldWithDiag(arena, resolver, world.name, &diag.encoder);
+    var items: std.ArrayList(wit.ast.WorldItem) = .empty;
+    for (extra_imports) |name| {
+        const ref = parseQualifiedInterfaceRef(name) orelse continue;
+        // `checkWorld` says which function needs an interface that does not exist.
+        if (resolver.findInterface(ref) == null) continue;
+        try items.append(arena, .{ .import = .{ .interface_ref = .{ .ref = ref } } });
+    }
+    try items.appendSlice(arena, selected.world.items);
+    try items.appendSlice(arena, includes.items);
+    selected.world.items = items.items;
+    return encode.encodeResolvedWorld(arena, resolver, selected, &diag.encoder);
+}
+
+/// Fails if the world that is embedded in `core_wasm` lacks something that the module imports from an
+/// interface. The component would be invalid.
+fn checkWorld(
+    arena: Allocator,
+    core_wasm: []const u8,
+    core_iface: *const adapter.core_imports.CoreInterface,
+    diag: *const WorldDiagnostic,
+) !void {
+    const meta = (try wit.metadata_decode.extractFromCoreWasm(core_wasm)) orelse return;
+    const world = try wit.metadata_decode.decode(arena, meta.payload);
+
+    for (diag.encoder.unusable_types.items) |unusable| {
+        for (world.externs) |ext| {
+            if (std.mem.eql(u8, ext.qualified_name, unusable.consumer) and hasType(ext, unusable.visible_name))
+                return diag.failUnusableType(unusable);
+        }
+    }
+
+    imports: for (core_iface.imports) |imp| {
+        if (imp.kind != .func) continue;
+        const channel = parseAsyncChannelFuncRef(imp.module_name);
+        if (channel != null and channel.?.is_export) continue;
+        const interface = if (channel) |ref| ref.iface else imp.module_name;
+        const field = if (channel) |ref| ref.func_name else imp.field_name;
+        if (std.mem.startsWith(u8, interface, "[") or parseQualifiedInterfaceRef(interface) == null) continue;
+
+        const name = std.mem.cutPrefix(u8, field, "[async-lower]") orelse field;
+        var is_in_world = false;
+        for (world.externs) |ext| {
+            // Without `[export]`, a channel can still belong to an exported function.
+            if (ext.is_export and channel == null) continue;
+            if (!std.mem.eql(u8, ext.qualified_name, interface)) continue;
+            if (resource_intrinsics.classify(name)) |intrinsic| {
+                if (hasType(ext, intrinsic.resource)) continue :imports;
+            } else for (ext.funcs) |func| {
+                if (std.mem.eql(u8, func.name, name)) continue :imports;
+            }
+            is_in_world = true;
+        }
+        return diag.failMissingImport(interface, name, is_in_world);
+    }
+}
+
+fn checkImportSignatures(
+    gpa: Allocator,
+    arena: Allocator,
+    core_wasm: []const u8,
+    core_iface: *const adapter.core_imports.CoreInterface,
+    opts: LinkComponentOptions,
+) !void {
+    const meta = (try wit.metadata_decode.extractFromCoreWasm(core_wasm)) orelse return;
+    const world = try wit.metadata_decode.decode(arena, meta.payload);
+    var expected: std.ArrayList(build_component.ExpectedImportSig) = .empty;
+    for (world.externs) |ext| {
+        if (ext.is_export) continue;
+        for (ext.funcs) |func| {
+            const sig = try adapter.abi.lowerCoreSig(arena, .{ .func = func.sig, .resolver = .{
+                .inst_decls = ext.inst_decls,
+                .world_decls = world.world_decls,
+            } });
+            try expected.append(arena, .{
+                .module = ext.qualified_name,
+                .field = func.name,
+                .params = sig.params,
+                .results = sig.results,
+            });
+        }
+    }
+    try build_component.validateGuestImportSigs(gpa, .{ .diagnostic = opts.component_error }, core_iface.*, expected.items);
+}
+
+fn hasType(ext: wit.metadata_decode.WorldExtern, name: []const u8) bool {
+    for (ext.type_slots) |slot| switch (slot) {
+        .sub_resource => |resource| if (std.mem.eql(u8, resource, name)) return true,
+        .export_eq => |alias| if (std.mem.eql(u8, alias.name, name)) return true,
+        else => {},
     };
-    const augmented_doc: wit.ast.Document = .{
-        .package = doc.package,
-        .items = mutable_items,
-        .nested = doc.nested,
-    };
-    const resolver = wit.resolver.finishWithEmbedded(arena, augmented_doc, packages.items) catch return error.InvalidWit;
-    return encodeWorldFromResolver(arena, resolver, world.name);
+    return false;
 }
 
 fn pruneEncodedWorldForCore(
@@ -608,6 +757,7 @@ fn joinComponentTypes(
     core_iface: *const adapter.core_imports.CoreInterface,
     opts: LinkComponentOptions,
     is_p3: bool,
+    diag: *WorldDiagnostic,
 ) ![]const u8 {
     const prefix = "component-type:";
     const header_len = 8;
@@ -639,7 +789,7 @@ fn joinComponentTypes(
         if (opts.wit_source == null) world_opts.exec_model = .reactor;
         const world = try selectWorld(arena, world_opts, is_p3);
         world_name = shortWorldName(world.name);
-        try payloads.insert(arena, 0, try encodeSelectedWorld(arena, world, &.{}));
+        try payloads.insert(arena, 0, try encodeSelectedWorld(arena, world, &.{}, diag));
     }
 
     var joined = payloads.items[0];
@@ -682,6 +832,7 @@ fn addMissingWasi(
     world_name: []const u8,
     payload: []const u8,
     is_p3: bool,
+    diag: *WorldDiagnostic,
 ) ![]const u8 {
     const world = adapter.decode.parse(arena, payload) catch return core_wasm;
     var missing: std.ArrayList(adapter.core_imports.ImportEntry) = .empty;
@@ -714,7 +865,7 @@ fn addMissingWasi(
         .{ .exec_model = if (run_version == null) .reactor else .command },
         if (run_version) |version| version == .p3 else is_p3,
     );
-    const wasi_payload = try encodeWorldForCore(arena, wasi_world, &missing_iface);
+    const wasi_payload = try encodeWorldForCore(arena, wasi_world, &missing_iface, diag);
     const extra = try adapter.decode.parse(arena, pruneEncodedWorldForCore(arena, wasi_payload, &missing_iface));
     const section_name = try std.fmt.allocPrint(arena, "component-type:{s}", .{world_name});
     return embedCustomSection(
@@ -782,7 +933,8 @@ pub fn linkComponent(
 
     const is_p3 = (opts.wasi_version == .p3) or exports_wasi_run_p3 or imports_p3;
 
-    const core_wasm = try joinComponentTypes(ar, normalized_core, core_iface, opts, is_p3);
+    var diag: WorldDiagnostic = .{ .gpa = gpa, .opts = opts };
+    const core_wasm = try joinComponentTypes(ar, normalized_core, core_iface, opts, is_p3, &diag);
     const existing_meta = try wit.metadata_decode.extractFromCoreWasm(core_wasm);
     const has_embedded_world = (existing_meta != null);
 
@@ -802,13 +954,14 @@ pub fn linkComponent(
 
     if (needs_embedded_world) {
         const world = try selectWorld(ar, opts, is_p3);
-        const raw_payload = try encodeWorldForCore(ar, world, core_iface);
+        const raw_payload = try encodeWorldForCore(ar, world, core_iface, &diag);
         const final_payload = pruneEncodedWorldForCore(ar, raw_payload, core_iface);
         const section_name = try std.fmt.allocPrint(ar, "component-type:{s}", .{shortWorldName(world.name)});
         working_core = try embedCustomSection(ar, core_wasm, section_name, final_payload);
     } else if (existing_meta) |meta| {
-        working_core = try addMissingWasi(ar, core_wasm, core_iface, meta.world_name, meta.payload, is_p3);
+        working_core = try addMissingWasi(ar, core_wasm, core_iface, meta.world_name, meta.payload, is_p3, &diag);
     }
+    try checkWorld(ar, working_core, core_iface, &diag);
 
     if (use_adapter_splice) {
         const adapter_bytes = opts.custom_adapter_bytes orelse switch (opts.exec_model) {
@@ -819,6 +972,10 @@ pub fn linkComponent(
             error.EmbedMissingRequiredExport => {
                 const name = try findMissingExport(ar, working_core, core_iface) orelse return err;
                 return missingExport(gpa, opts, name);
+            },
+            error.EmbedImportSignatureMismatch => {
+                try checkImportSignatures(gpa, ar, working_core, core_iface, opts);
+                return err;
             },
             error.MissingRequiredExport => {
                 var adapter_core = try adapter.core_imports.extract(gpa, adapter_bytes);
@@ -1388,7 +1545,8 @@ test "encodeSelectedWorld: adds the worlds of component types to the default wor
             \\world adder { export add: func(a: s32, b: s32) -> s32; }
         },
     };
-    const payload = try encodeSelectedWorld(arena, try selectWorld(arena, options, true), &.{"wasi:random/random@0.3.0"});
+    var diag: WorldDiagnostic = .{ .gpa = arena, .opts = options };
+    const payload = try encodeSelectedWorld(arena, try selectWorld(arena, options, true), &.{"wasi:random/random@0.3.0"}, &diag);
     const decoded = try wit.metadata_decode.decode(arena, payload);
     const Extern = struct { name: []const u8, is_export: bool };
     for ([_]Extern{
@@ -1560,6 +1718,121 @@ test "linkComponent: exports used types when splicing an adapter" {
     try testing.expectEqual(2, exports.len);
     try testing.expectEqualStrings("r", exports[0].name);
     try testing.expectEqualStrings("f", exports[1].name);
+}
+
+test "linkComponent: WIT files that define a part of a WASI package" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Case = struct {
+        /// Follows `package t:t;`.
+        wit: []const u8,
+        interface: []const u8 = "wasi:clocks/monotonic-clock@0.3.0",
+        func: []const u8 = "get-resolution",
+        world: []const u8 = "w",
+        /// `linkComponent` succeeds if it is null.
+        message: ?[]const u8 = null,
+    };
+    for ([_]Case{
+        .{ .wit = "package wasi:clocks@0.3.0 { interface system-clock { } } world w { }" },
+        .{ .wit = "package wasi:clocks@0.3.0 { interface types { type t = u64; type duration = t; } } world w { }" },
+        .{ .wit = "package wasi:clocks@0.2.6 { interface monotonic-clock { } } world w { }" },
+        .{ .wit = "package wasi:clocks { interface system-clock { } } world w { }" },
+        .{ .wit = "package wasi:clocks@0.3.0 { interface system-clock { } } world w { include wasi:clocks/imports@0.3.0; }" },
+        .{ .wit = "package wasi:clocks@0.3.0 { interface system-clock { } }", .world = "wasi:clocks/imports@0.3.0" },
+        .{ .wit = "package t:u { interface i { } world v { import i; } }", .world = "t:u/v" },
+        // Only other functions of the interface use the type.
+        .{ .wit = "package wasi:clocks@0.3.0 { interface types { } } world w { }", .func = "now" },
+        .{
+            .wit = "package wasi:clocks@0.3.0 { interface monotonic-clock { now: func() -> u64; } } world w { }",
+            .message = "the program needs 'get-resolution' of 'wasi:clocks/monotonic-clock@0.3.0', but the WIT files define this interface without it; if they do not define the interface, the bundled one is used",
+        },
+        .{
+            .wit = "package wasi:clocks@0.3.0 { interface monotonic-clock { get-resolution: func() -> u32; } } world w { }",
+            .message = "the program imports 'get-resolution' of 'wasi:clocks/monotonic-clock@0.3.0' as (func (result i64)), but the WIT world declares it as (func (result i32))",
+        },
+        .{
+            .wit = "package wasi:clocks@0.3.0 { interface types { } } world w { }",
+            .message = "the program needs the bundled interface 'wasi:clocks/monotonic-clock@0.3.0', which uses the type 'duration' of 'wasi:clocks/types@0.3.0', but the WIT files define that interface without it",
+        },
+        .{
+            .wit = "package wasi:clocks@0.3.0 { interface types { type duration = u32; } } world w { }",
+            .message = "the program needs the bundled interface 'wasi:clocks/monotonic-clock@0.3.0', which uses the type 'duration' of 'wasi:clocks/types@0.3.0', but the WIT files define it differently",
+        },
+        .{
+            .wit = "package wasi:clocks { interface types { type duration = u64; } } world w { }",
+            .message = "the program needs the bundled interface 'wasi:clocks/monotonic-clock@0.3.0', which uses the type 'duration' of 'wasi:clocks/types', but the WIT files define that package without a version",
+        },
+        .{
+            .wit = "package wasi:clocks@0.3.9 { interface types { } } world w { }",
+            .interface = "wasi:clocks/monotonic-clock@0.3.9",
+            .message = "the program needs 'get-resolution' of 'wasi:clocks/monotonic-clock@0.3.9', but this interface is neither in the WIT files nor in the bundled WASI packages",
+        },
+        .{
+            .wit = "package wasi:clocks@0.3.0 { interface types { } } world w { import wasi:clocks/nope@0.3.0; }",
+            .message = "the interface 'wasi:clocks/nope@0.3.0', which world 'w' needs, is neither in the WIT files nor in the bundled WASI packages",
+        },
+        .{
+            .wit = "package wasi:clocks@0.3.0 { interface types { } } world w { include wasi:clocks/nope@0.3.0; }",
+            .message = "the world 'wasi:clocks/nope@0.3.0' is neither in the WIT files nor in the bundled WASI packages",
+        },
+        .{
+            .wit = "interface i { } world w { }",
+            .interface = "t:t/i",
+            .message = "the program needs 'get-resolution' of 't:t/i', but the WIT world does not import this interface",
+        },
+        .{
+            .wit = "interface i { } world w { import i; }",
+            .interface = "t:t/i",
+            .message = "the program needs 'get-resolution' of 't:t/i', but this interface does not have it in the WIT world",
+        },
+        .{
+            .wit = "interface a { } interface i { use a.{duration}; get-resolution: func() -> duration; } world w { import i; }",
+            .interface = "t:t/i",
+            .message = "the interface 't:t/i' uses the type 'duration' of 't:t/a', but that interface does not have it",
+        },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.wit});
+        // The function as () -> i64. The import of preview1 selects the adapter.
+        const import = try std.fmt.allocPrint(arena, "{c}{s}{c}{s}\x00\x00", .{
+            @as(u8, @intCast(case.interface.len)), case.interface, @as(u8, @intCast(case.func.len)), case.func,
+        });
+        const preview1_import = "\x16wasi_snapshot_preview1\x09proc_exit\x00\x01";
+        for ([_][]const u8{
+            try std.fmt.allocPrint(arena, "\x01{s}", .{import}),
+            try std.fmt.allocPrint(arena, "\x02{s}{s}", .{ import, preview1_import }),
+        }, [_]bool{ false, true }) |imports, uses_adapter| {
+            // The adapter needs more than the module has.
+            if (uses_adapter and case.message == null) continue;
+            const core = try std.fmt.allocPrint(arena, "{s}\x02{c}{s}", .{
+                "\x00asm\x01\x00\x00\x00\x01\x09\x02\x60\x00\x01\x7e\x60\x01\x7f\x00",
+                @as(u8, @intCast(imports.len)),
+                imports,
+            });
+            var message: []const u8 = undefined;
+            const result = linkComponent(arena, core, .{
+                .exec_model = .reactor,
+                .wasi_version = .p3,
+                .wit_source = try std.fmt.allocPrint(arena, "package t:t; {s}", .{case.wit}),
+                .wit_world = case.world,
+                .component_error = &message,
+            });
+            if (case.message) |expected| {
+                if (result) |_| return error.TestUnexpectedResult else |err| switch (err) {
+                    error.IncompleteWit, error.CoreImportSignatureMismatch => {},
+                    else => return err,
+                }
+                try testing.expectEqualStrings(expected, message);
+                continue;
+            }
+            const component = try loader.load(try result, arena);
+            for (component.imports) |item| {
+                if (std.mem.eql(u8, item.name, case.interface)) break;
+            } else return error.TestExpectedEqual;
+        }
+    }
 }
 
 test "WASI 0.3.0: encodeWorldFromSource and linkComponent P3 command" {

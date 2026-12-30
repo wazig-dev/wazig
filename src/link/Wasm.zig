@@ -5746,14 +5746,17 @@ fn findOptionalExports(wasm: *Wasm) link.Error!void {
     defer arena_allocator.deinit();
     const arena = arena_allocator.allocator();
     const sources = try Flush.readWitSources(wasm, arena);
+    var component_error: []const u8 = undefined;
     const names = component.worldExportSymbols(arena, .{
         .exec_model = exec_model,
         .wasi_version = if (os_tag == .wasip3) .p3 else .p2,
         .wit_source = sources.wit_source,
         .wit_world = wasm.wit_world,
         .component_types = sources.component_types,
+        .component_error = &component_error,
     }) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
+        error.IncompleteWit => return comp.link_diags.fail("{s}", .{component_error}),
         else => |e| return comp.link_diags.fail("failed to read the WIT world: {t}", .{e}),
     };
     try wasm.optional_exports.ensureUnusedCapacity(gpa, names.len);

@@ -1,0 +1,21 @@
+package test:part-of-wasi;
+
+package wasi:cli@0.2.6 {
+  interface run {
+    run: func() -> result;
+  }
+}
+
+package wasi:cli@0.3.0 {
+  interface run {
+    run: async func() -> result;
+  }
+}
+
+world preview2 {
+  export wasi:cli/run@0.2.6;
+}
+
+world preview3 {
+  export wasi:cli/run@0.3.0;
+}

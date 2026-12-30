@@ -2034,12 +2034,14 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
                 return diags.fail("failed to read WIT path '{s}': {s}", .{ path, @errorName(err) });
         }
 
+        var component_error: []const u8 = undefined;
         var component_options: wasm_component.LinkComponentOptions = .{
             .exec_model = if (comp.config.output_mode == .Lib) .reactor else comp.config.wasi_exec_model,
             .wasi_version = if (target.os.tag == .wasip3) .p3 else .p2,
             .wit_source = wit_source,
             .wit_world = wasm.wit_world,
             .component_types = component_types,
+            .component_error = &component_error,
         };
 
         // Create an LLD command line and invoke it.
@@ -2201,6 +2203,7 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
             if (wit_source != null or wasm.wit_world != null or component_types.len != 0) {
                 const symbols = wasm_component.worldExportSymbols(arena, component_options) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
+                    error.IncompleteWit => return diags.fail("{s}", .{component_error}),
                     else => return diags.fail("failed to read the WIT world: {s}", .{@errorName(err)}),
                 };
                 for (symbols) |symbol| {
@@ -2298,17 +2301,19 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
             defer if (custom_adapter_bytes) |b| gpa.free(b);
 
             var missing_export: []const u8 = undefined;
-            var component_error: []const u8 = undefined;
             component_options.custom_adapter_bytes = custom_adapter_bytes;
             component_options.missing_export = &missing_export;
-            component_options.component_error = &component_error;
             const component_bytes = wasm_component.linkComponent(gpa, core_wasm_bytes, component_options) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.MissingWorldExport => {
                     defer gpa.free(missing_export);
                     return diags.fail("the WIT world exports '{s}', but the program does not", .{missing_export});
                 },
-                error.InvalidWorldExport, error.UnsupportedImport => {
+                error.InvalidWorldExport,
+                error.UnsupportedImport,
+                error.CoreImportSignatureMismatch,
+                error.IncompleteWit,
+                => {
                     defer gpa.free(component_error);
                     return diags.fail("{s}", .{component_error});
                 },

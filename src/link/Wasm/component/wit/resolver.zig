@@ -100,7 +100,10 @@ pub fn scanForPackageDecl(buf: []const u8) ?struct { start: usize, end: usize } 
                 if (i + 8 <= buf.len and std.mem.eql(u8, buf[i .. i + 8], "package ")) {
                     const decl_start = i;
                     // Advance until the next `;` or end of buf.
-                    while (i < buf.len and buf[i] != ';') i += 1;
+                    while (i < buf.len and buf[i] != ';') : (i += 1) {
+                        // A nested package, `package <id> { … }`.
+                        if (buf[i] == '{') return null;
+                    }
                     if (i >= buf.len) return null;
                     return .{ .start = decl_start, .end = i + 1 };
                 }
@@ -158,32 +161,24 @@ pub const Resolver = struct {
             if (ctx_pkg) |cp| {
                 if (self.main.package) |mp| {
                     if (packageMatches(mp, cp)) {
-                        if (findInterfaceInDoc(self.main, ref.name)) |i| {
-                            return .{ .iface = i, .pkg = mp };
-                        }
+                        if (lookupInDoc(self.main, ref.name)) |hit| return hit;
                     }
                 }
                 for (self.deps) |dep| {
                     if (dep.package) |dp| {
                         if (packageMatches(dp, cp)) {
-                            if (findInterfaceInDoc(dep, ref.name)) |i| {
-                                return .{ .iface = i, .pkg = dp };
-                            }
+                            if (lookupInDoc(dep, ref.name)) |hit| return hit;
                         }
                     }
                 }
                 // Fall through to the original main-only lookup.
             }
-            if (findInterfaceInDoc(self.main, ref.name)) |i| {
-                return .{ .iface = i, .pkg = self.main.package orelse return null };
-            }
+            if (lookupInDoc(self.main, ref.name)) |hit| return hit;
             if (self.main.package) |mp| {
                 for (self.deps) |dep| {
                     if (dep.package) |dp| {
                         if (packageMatches(dp, mp)) {
-                            if (findInterfaceInDoc(dep, ref.name)) |i| {
-                                return .{ .iface = i, .pkg = dp };
-                            }
+                            if (lookupInDoc(dep, ref.name)) |hit| return hit;
                         }
                     }
                 }
@@ -194,13 +189,13 @@ pub const Resolver = struct {
         const target_pkg = ref.package.?;
         if (self.main.package) |mp| {
             if (packageMatches(mp, target_pkg)) {
-                if (findInterfaceInDoc(self.main, ref.name)) |i| return .{ .iface = i, .pkg = mp };
+                if (lookupInDoc(self.main, ref.name)) |hit| return hit;
             }
         }
         for (self.deps) |dep| {
             if (dep.package) |dp| {
                 if (packageMatches(dp, target_pkg)) {
-                    if (findInterfaceInDoc(dep, ref.name)) |i| return .{ .iface = i, .pkg = dp };
+                    if (lookupInDoc(dep, ref.name)) |hit| return hit;
                 }
             }
         }
@@ -210,7 +205,49 @@ pub const Resolver = struct {
     pub const Lookup = struct {
         iface: ast.Interface,
         pkg: ast.PackageId,
+        /// See `ast.Document.is_bundled`.
+        is_bundled: bool = false,
     };
+
+    /// Like `findInterfaceWithPkgCtx`, but only looks in the bundled packages. They always refer to
+    /// each other with a version.
+    pub fn findBundledInterface(self: Resolver, ref: ast.InterfaceRef, ctx_pkg: ast.PackageId) ?Lookup {
+        const pkg = ref.package orelse ctx_pkg;
+        const version = pkg.version orelse return null;
+        for (self.deps) |dep| {
+            if (!dep.is_bundled or !packageMatches(dep.package.?, pkg)) continue;
+            if (!std.mem.eql(u8, dep.package.?.version.?, version)) continue;
+            if (lookupInDoc(dep, ref.name)) |hit| return hit;
+        }
+        return null;
+    }
+
+    pub const UsedTypeProblem = enum {
+        /// The interface does not have the type.
+        missing,
+        /// A bundled interface uses the type, and it is not the one that this interface needs.
+        different,
+        /// A bundled interface uses the type, and the package that has it has no version.
+        no_version,
+    };
+
+    /// Whether `consumer` can use the type `name` of `source`. An interface that is not in the WIT of
+    /// the user comes from a bundled package, but what it uses can be in the WIT of the user.
+    pub fn checkUsedType(
+        self: Resolver,
+        consumer: Lookup,
+        source: Lookup,
+        name: []const u8,
+    ) ?UsedTypeProblem {
+        const scope: TypeScope = .{ .resolver = self, .iface = source };
+        if (scope.find(name, max_type_depth) == null) return .missing;
+        if (!consumer.is_bundled or source.is_bundled) return null;
+        if (source.pkg.version == null) return .no_version;
+        const original = self.findBundledInterface(.{ .name = source.iface.name }, source.pkg) orelse return null;
+        const original_scope: TypeScope = .{ .resolver = self, .iface = original, .only_bundled = true };
+        const type_name: ast.Type = .{ .name = name };
+        return if (scope.sameType(type_name, original_scope, type_name, max_type_depth)) null else .different;
+    }
 
     /// Look up a world by reference. Same package-matching rules as
     /// `findInterfaceWithPkg`. Used by `metadata_encode` to expand
@@ -286,6 +323,122 @@ fn findInterfaceInDoc(doc: ast.Document, name: []const u8) ?ast.Interface {
     }
     return null;
 }
+
+fn lookupInDoc(doc: ast.Document, name: []const u8) ?Resolver.Lookup {
+    const iface = findInterfaceInDoc(doc, name) orelse return null;
+    return .{ .iface = iface, .pkg = doc.package orelse return null, .is_bundled = doc.is_bundled };
+}
+
+/// WIT types can't be recursive, but nothing has checked that yet.
+const max_type_depth = 64;
+
+/// The interface that the names in a type refer to.
+const TypeScope = struct {
+    resolver: Resolver,
+    iface: Resolver.Lookup,
+    only_bundled: bool = false,
+
+    const Definition = struct { scope: TypeScope, def: ast.TypeDef };
+
+    /// Finds the definition that `name` stands for, which is not just another name.
+    fn find(scope: TypeScope, name: []const u8, depth: usize) ?Definition {
+        if (depth == 0) return null;
+        for (scope.iface.iface.items) |item| switch (item) {
+            .type => |def| {
+                if (!std.mem.eql(u8, def.name, name)) continue;
+                if (def.kind == .alias and def.kind.alias == .name) return scope.find(def.kind.alias.name, depth - 1);
+                return .{ .scope = scope, .def = def };
+            },
+            .use => |use| for (use.names) |used| {
+                if (!std.mem.eql(u8, used.rename orelse used.name, name)) continue;
+                var source = scope;
+                source.iface = (if (scope.only_bundled)
+                    scope.resolver.findBundledInterface(use.from, scope.iface.pkg)
+                else
+                    scope.resolver.findInterfaceWithPkgCtx(use.from, scope.iface.pkg)) orelse return null;
+                return source.find(used.name, depth - 1);
+            },
+            .func => {},
+        };
+        return null;
+    }
+
+    fn sameType(a: TypeScope, a_type: ast.Type, b: TypeScope, b_type: ast.Type, depth: usize) bool {
+        if (depth == 0) return false;
+        const a_def = if (typeName(a_type)) |name| a.find(name, depth) orelse return false else null;
+        const b_def = if (typeName(b_type)) |name| b.find(name, depth) orelse return false else null;
+        if (a_def) |def| if (def.def.kind == .alias)
+            return def.scope.sameType(def.def.kind.alias, b, b_type, depth - 1);
+        if (b_def) |def| if (def.def.kind == .alias)
+            return a.sameType(a_type, def.scope, def.def.kind.alias, depth - 1);
+        if (a_def != null and b_def != null) return sameDefinition(a_def.?, b_def.?, depth - 1);
+        if (std.meta.activeTag(a_type) != std.meta.activeTag(b_type)) return false;
+        return switch (a_type) {
+            .bool, .u8, .u16, .u32, .u64, .s8, .s16, .s32, .s64, .f32, .f64, .char, .string, .error_context => true,
+            .list => |element| a.sameType(element.*, b, b_type.list.*, depth - 1),
+            .option => |payload| a.sameType(payload.*, b, b_type.option.*, depth - 1),
+            .result => |result| a.sameOptionalType(result.ok, b, b_type.result.ok, depth - 1) and
+                a.sameOptionalType(result.err, b, b_type.result.err, depth - 1),
+            .tuple => |types| types.len == b_type.tuple.len and for (types, b_type.tuple) |a_item, b_item| {
+                if (!a.sameType(a_item, b, b_item, depth - 1)) break false;
+            } else true,
+            .future => |payload| a.sameOptionalType(payload, b, b_type.future, depth - 1),
+            .stream => |element| a.sameOptionalType(element, b, b_type.stream, depth - 1),
+            .borrow => |name| a.sameType(.{ .name = name }, b, .{ .name = b_type.borrow }, depth - 1),
+            .own, .name => unreachable, // Both types would have a definition.
+        };
+    }
+
+    fn sameOptionalType(a: TypeScope, a_type: ?*const ast.Type, b: TypeScope, b_type: ?*const ast.Type, depth: usize) bool {
+        if (a_type == null or b_type == null) return a_type == null and b_type == null;
+        return a.sameType(a_type.?.*, b, b_type.?.*, depth);
+    }
+
+    fn sameDefinition(a: Definition, b: Definition, depth: usize) bool {
+        if (std.meta.activeTag(a.def.kind) != std.meta.activeTag(b.def.kind)) return false;
+        switch (a.def.kind) {
+            .alias => unreachable, // `sameType` follows aliases.
+            .record => |fields| {
+                if (fields.len != b.def.kind.record.len) return false;
+                for (fields, b.def.kind.record) |a_field, b_field| {
+                    if (!std.mem.eql(u8, a_field.name, b_field.name)) return false;
+                    if (!a.scope.sameType(a_field.type, b.scope, b_field.type, depth)) return false;
+                }
+                return true;
+            },
+            .variant => |cases| {
+                if (cases.len != b.def.kind.variant.len) return false;
+                for (cases, b.def.kind.variant) |a_case, b_case| {
+                    if (!std.mem.eql(u8, a_case.name, b_case.name)) return false;
+                    const a_payload = if (a_case.type) |*payload| payload else null;
+                    const b_payload = if (b_case.type) |*payload| payload else null;
+                    if (!a.scope.sameOptionalType(a_payload, b.scope, b_payload, depth)) return false;
+                }
+                return true;
+            },
+            .@"enum" => |names| return sameNames(names, b.def.kind.@"enum"),
+            .flags => |names| return sameNames(names, b.def.kind.flags),
+            // Who only uses the resource does not need its functions.
+            .resource => return std.mem.eql(u8, a.def.name, b.def.name) and
+                std.mem.eql(u8, a.scope.iface.iface.name, b.scope.iface.iface.name) and
+                packageMatches(a.scope.iface.pkg, b.scope.iface.pkg),
+        }
+    }
+
+    fn sameNames(a: []const []const u8, b: []const []const u8) bool {
+        if (a.len != b.len) return false;
+        for (a, b) |a_name, b_name| if (!std.mem.eql(u8, a_name, b_name)) return false;
+        return true;
+    }
+
+    /// The name of the type if it has one. The name of a resource stands for `own` of it.
+    fn typeName(t: ast.Type) ?[]const u8 {
+        return switch (t) {
+            .name, .own => |name| name,
+            else => null,
+        };
+    }
+};
 
 /// Two `PackageId`s match when their namespace + name match, and
 /// either both versions match exactly or one of them is unspecified.
@@ -429,11 +582,12 @@ pub fn parseSourcesWithDiag(
 
 /// Finalize a `Resolver`, appending the embedded canonical WASI
 /// packages (all versions, see `wasi_canon.version_sets`) as
-/// **lowest-priority** deps. An embedded package is skipped when `main`
-/// or any on-disk dep already provides a matching package, so an on-disk
-/// `wit/deps/<pkg>/` always wins and existing projects see no behavior
-/// change. Resolution precedence becomes:
-/// `main` → on-disk deps → embedded wasi-canon.
+/// **lowest-priority** deps. If `main`, a package nested in it or an
+/// on-disk dep defines the same package, the embedded one adds the
+/// interfaces and worlds that the others lack. Resolution precedence
+/// becomes: `main` → nested packages → on-disk deps → embedded wasi-canon.
+/// Among the embedded packages, those that are defined elsewhere too come
+/// first, so that references without a version prefer their version.
 pub fn finishWithEmbedded(
     arena: Allocator,
     main: ast.Document,
@@ -444,19 +598,16 @@ pub fn finishWithEmbedded(
     try all.appendSlice(arena, main.nested);
     try all.appendSlice(arena, on_disk);
 
+    const defined_len = all.items.len;
     const embedded = try embeddedWasiDocs(arena);
-    for (embedded) |edoc| {
-        const epkg = edoc.package orelse continue;
-        var provided = false;
-        for (all.items) |d| {
-            if (d.package) |dp| {
-                if (packageMatches(dp, epkg)) {
-                    provided = true;
-                    break;
-                }
-            }
+    for ([_]bool{ true, false }) |is_defined| {
+        for (embedded) |edoc| {
+            const epkg = edoc.package orelse continue;
+            const provided = for (all.items[0..defined_len]) |d| {
+                if (packageMatches(d.package orelse continue, epkg)) break true;
+            } else false;
+            if (provided == is_defined) try all.append(arena, edoc);
         }
-        if (!provided) try all.append(arena, edoc);
     }
 
     return Resolver.init(main, try all.toOwnedSlice(arena));
@@ -476,7 +627,9 @@ pub fn embeddedWasiDocs(arena: Allocator) ResolveError![]ast.Document {
                 sources[j] = .{ .path = file.path, .text = file.content };
             }
             const combined = try combineWitSources(arena, sources, pkg.name, null);
-            try docs.append(arena, try parser.parse(arena, combined.text, null));
+            var doc = try parser.parse(arena, combined.text, null);
+            doc.is_bundled = true;
+            try docs.append(arena, doc);
         }
     }
     return docs.toOwnedSlice(arena);
@@ -608,6 +761,11 @@ test "scanForPackageDecl: finds leading decl past whitespace/comments/annotation
     // No leading decl — returns null.
     {
         const buf = "interface i { f: func(); }";
+        try std.testing.expect(scanForPackageDecl(buf) == null);
+    }
+    // A nested package is not one either.
+    {
+        const buf = "package wasi:http@0.2.6 { interface i { f: func(); } }";
         try std.testing.expect(scanForPackageDecl(buf) == null);
     }
     // `package` appearing mid-stream is NOT a leading decl.
@@ -963,4 +1121,68 @@ test "resolver #216: bundled wasi-cli deps expose stdin" {
         .name = "stdin",
     });
     try std.testing.expect(stdin_iface != null);
+}
+
+test "resolver: a WASI package of the user is merged with the bundled one" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const allocator = ar.allocator();
+
+    const main = try parser.parse(allocator,
+        \\package example:app@0.1.0;
+        \\package wasi:cli@0.2.6 {
+        \\  interface run { sentinel-marker: func(); }
+        \\}
+    , null);
+    const res = try finishWithEmbedded(allocator, main, &.{});
+    const cli: ast.PackageId = .{ .namespace = "wasi", .name = "cli", .version = "0.2.6" };
+
+    const run = res.findInterfaceWithPkg(.{ .package = cli, .name = "run" }).?;
+    try std.testing.expect(!run.is_bundled);
+    try std.testing.expectEqualStrings("sentinel-marker", run.iface.items[0].func.name);
+    try std.testing.expect(res.findInterfaceWithPkg(.{ .package = cli, .name = "stdout" }).?.is_bundled);
+    try std.testing.expect(res.findWorld(.{ .package = cli, .name = "imports" }) != null);
+
+    // Without a version, the bundled package of the same version comes before newer ones.
+    const any_version: ast.PackageId = .{ .namespace = "wasi", .name = "cli" };
+    const stdout = res.findInterfaceWithPkg(.{ .package = any_version, .name = "stdout" }).?;
+    try std.testing.expectEqualStrings("0.2.6", stdout.pkg.version.?);
+}
+
+test "resolver: types that a bundled interface can use" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const allocator = ar.allocator();
+
+    const Case = struct { []const u8, []const u8, []const u8, ?Resolver.UsedTypeProblem };
+    for ([_]Case{
+        .{ "cli", "interface types { enum error-code { io, illegal-byte-sequence, pipe } }", "error-code", null },
+        .{ "cli", "interface types { enum error-code { io, pipe, illegal-byte-sequence } }", "error-code", .different },
+        .{ "cli", "interface types { enum error-code { io } }", "error-code", .different },
+        .{ "cli", "interface types { flags error-code { io, illegal-byte-sequence, pipe } }", "error-code", .different },
+        .{ "cli", "interface types { enum other { io } }", "error-code", .missing },
+        .{ "cli", "interface types { type error-code = error-code; }", "error-code", .missing },
+        .{ "clocks", "interface system-clock { record instant { seconds: s64, nanoseconds: u32 } }", "instant", null },
+        .{ "clocks", "interface system-clock { type s = s64; record i { seconds: s, nanoseconds: u32 } type instant = i; }", "instant", null },
+        .{ "clocks", "interface system-clock { record instant { seconds: u64, nanoseconds: u32 } }", "instant", .different },
+        .{ "clocks", "interface system-clock { record instant { seconds: s64 } }", "instant", .different },
+        // Functions of the resource only matter to those who call them.
+        .{ "filesystem", "interface types { resource descriptor; }", "descriptor", null },
+        .{ "filesystem", "interface types { type descriptor = u32; }", "descriptor", .different },
+        // `new-timestamp` is a variant that has an `instant` of another package.
+        .{ "filesystem", "interface types { use wasi:clocks/system-clock@0.3.0.{instant as i}; variant new-timestamp { no-change, now, timestamp(i) } }", "new-timestamp", null },
+        .{ "filesystem", "interface types { variant new-timestamp { no-change, now, timestamp(u64) } }", "new-timestamp", .different },
+        .{ "filesystem", "interface types { variant new-timestamp { no-change, now, timestamp } }", "new-timestamp", .different },
+    }) |case| {
+        const package, const source, const name, const expected = case;
+        errdefer std.debug.print("{s}\n", .{source});
+        const text = try std.fmt.allocPrint(allocator, "package example:app; package wasi:{s}@0.3.0 {{ {s} }}", .{ package, source });
+        const main = try parser.parse(allocator, text, null);
+        const res = try finishWithEmbedded(allocator, main, &.{});
+        const own: Resolver.Lookup = .{ .iface = main.nested[0].items[0].interface, .pkg = main.nested[0].package.? };
+        const bundled = res.findBundledInterface(.{ .name = own.iface.name }, own.pkg).?;
+        try std.testing.expectEqual(expected, res.checkUsedType(bundled, own, name));
+        // The user can use other types as they like.
+        try std.testing.expectEqual(if (expected == .different) null else expected, res.checkUsedType(own, own, name));
+    }
 }

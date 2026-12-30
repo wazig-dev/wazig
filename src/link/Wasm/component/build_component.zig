@@ -78,7 +78,7 @@ pub fn coreImportsModule(
 /// instance's qualified name (e.g. `wasi:http/types@0.2.6`); `field`
 /// is the canonical method-encoded func name (e.g.
 /// `[static]response-outparam.set`).
-const ExpectedImportSig = struct {
+pub const ExpectedImportSig = struct {
     module: []const u8,
     field: []const u8,
     params: []const wabt.types.ValType,
@@ -93,14 +93,20 @@ const ExpectedImportSig = struct {
 /// of emitting a component that only crashes at runtime. See #244: a
 /// guest that flattens an `error-code`-bearing import without the
 /// canonical `i64` widening trips exactly this check.
-fn validateGuestImportSigs(
+pub fn validateGuestImportSigs(
+    alloc: std.mem.Allocator,
+    opts: BuildComponentOptions,
     core_iface: core_imports.CoreInterface,
     expected: []const ExpectedImportSig,
-) !void {
+) error{ OutOfMemory, CoreImportSignatureMismatch }!void {
     for (expected) |e| {
         const declared = findDeclaredImportSig(core_iface, e.module, e.field) orelse continue;
         if (valTypesEql(declared.params, e.params) and valTypesEql(declared.results, e.results)) continue;
-        printImportSigMismatch(e, declared);
+        if (opts.diagnostic) |out| out.* = try std.fmt.allocPrint(
+            alloc,
+            "the program imports '{s}' of '{s}' as {f}, but the WIT world declares it as {f}",
+            .{ e.field, e.module, CoreSigText{ .sig = declared }, CoreSigText{ .sig = .{ .params = e.params, .results = e.results } } },
+        );
         return error.CoreImportSignatureMismatch;
     }
 }
@@ -154,27 +160,16 @@ pub fn topLevelFuncSigIsSimple(sig: ctypes.FuncType) bool {
     return true;
 }
 
-fn debugPrintCoreSig(params: []const wabt.types.ValType, results: []const wabt.types.ValType) void {
-    std.debug.print("(func", .{});
-    for (params) |p| std.debug.print(" (param {s})", .{@tagName(p)});
-    for (results) |r| std.debug.print(" (result {s})", .{@tagName(r)});
-    std.debug.print(")", .{});
-}
+const CoreSigText = struct {
+    sig: core_imports.FuncSig,
 
-fn printImportSigMismatch(e: ExpectedImportSig, declared: core_imports.FuncSig) void {
-    std.debug.print(
-        "error: core import signature mismatch for `{s}` of `{s}`\n  expected (canonical ABI lowering): ",
-        .{ e.field, e.module },
-    );
-    debugPrintCoreSig(e.params, e.results);
-    std.debug.print("\n  found (declared by core module):   ", .{});
-    debugPrintCoreSig(declared.params, declared.results);
-    std.debug.print(
-        "\n  hint: the core module's guest bindings flatten this import incorrectly; " ++
-            "regenerate them so the signature matches the canonical ABI.\n",
-        .{},
-    );
-}
+    pub fn format(text: CoreSigText, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.writeAll("(func");
+        for (text.sig.params) |param| try w.print(" (param {t})", .{param});
+        for (text.sig.results) |result| try w.print(" (result {t})", .{result});
+        try w.writeByte(')');
+    }
+};
 
 /// Result of inspecting the embed core for `_start`. `parse_error`
 /// is preserved separately so `pickBuiltinAdapter` can fall back to
@@ -407,14 +402,16 @@ fn intrinsicExpectedSig(it: ResourceIntrinsic) ExpectedImportSig {
 /// A mismatch (e.g. `[resource-drop]<R>` declared with a result) means
 /// the produced component can't link on a spec host, so fail early.
 fn validateResourceIntrinsicSigs(
+    alloc: std.mem.Allocator,
     ar: std.mem.Allocator,
+    opts: BuildComponentOptions,
     core_iface: core_imports.CoreInterface,
     intrinsics: []const ResourceIntrinsic,
 ) !void {
     if (intrinsics.len == 0) return;
     var expected = std.ArrayList(ExpectedImportSig).empty;
     for (intrinsics) |it| try expected.append(ar, intrinsicExpectedSig(it));
-    try validateGuestImportSigs(core_iface, expected.items);
+    try validateGuestImportSigs(alloc, opts, core_iface, expected.items);
 }
 
 /// A resource intrinsic resolved against the world's imports: which
@@ -1964,7 +1961,7 @@ pub fn buildComponentWithOptions(
                 });
             }
         }
-        try validateGuestImportSigs(core_iface, expected.items);
+        try validateGuestImportSigs(alloc, build_opts, core_iface, expected.items);
     }
     const import_inst_count: u32 = @intCast(imports.items.len);
 
@@ -1996,7 +1993,7 @@ pub fn buildComponentWithOptions(
     const intrinsics = try collectResourceIntrinsics(ar, core_iface);
     // #251: validate the intrinsics' declared core import sigs against
     // their fixed canonical-ABI shapes before wiring them.
-    try validateResourceIntrinsicSigs(ar, core_iface, intrinsics);
+    try validateResourceIntrinsicSigs(alloc, ar, build_opts, core_iface, intrinsics);
     const parts = try partitionResourceIntrinsics(ar, intrinsics, exported_resources);
     const shape_qnames = try ar.alloc([]const u8, import_shapes.items.len);
     for (import_shapes.items, 0..) |s, i| shape_qnames[i] = s.qualified_name;
@@ -2964,7 +2961,7 @@ fn buildComponentShimFixup(
                 }
             }
         }
-        try validateGuestImportSigs(core_iface, expected.items);
+        try validateGuestImportSigs(alloc, build_opts, core_iface, expected.items);
     }
 
     // ── #250: guest-defined (exported) resources. Each one with a
@@ -3711,7 +3708,7 @@ fn buildComponentShimFixup(
     const intrinsics = try collectResourceIntrinsics(ar, core_iface);
     // #251: validate the intrinsics' declared core import sigs against
     // their fixed canonical-ABI shapes before wiring them.
-    try validateResourceIntrinsicSigs(ar, core_iface, intrinsics);
+    try validateResourceIntrinsicSigs(alloc, ar, build_opts, core_iface, intrinsics);
     const parts = try partitionResourceIntrinsics(ar, intrinsics, exported_resources);
     const shape_qnames = try ar.alloc([]const u8, import_shapes.items.len);
     for (import_shapes.items, 0..) |s, i| shape_qnames[i] = s.qualified_name;
@@ -7834,7 +7831,7 @@ test "validateGuestImportSigs: all-i32 error-code import is rejected (#244)" {
         defer owned.deinit();
         try testing.expectError(
             error.CoreImportSignatureMismatch,
-            validateGuestImportSigs(owned.interface, &expected),
+            validateGuestImportSigs(testing.allocator, .{}, owned.interface, &expected),
         );
     }
     // Guest declares the canonical sig: accepted.
@@ -7843,7 +7840,7 @@ test "validateGuestImportSigs: all-i32 error-code import is rejected (#244)" {
         defer testing.allocator.free(core);
         var owned = try core_imports.extract(testing.allocator, core);
         defer owned.deinit();
-        try validateGuestImportSigs(owned.interface, &expected);
+        try validateGuestImportSigs(testing.allocator, .{}, owned.interface, &expected);
     }
     // Import wabt doesn't wire (absent from `expected`) is ignored.
     {
@@ -7852,7 +7849,7 @@ test "validateGuestImportSigs: all-i32 error-code import is rejected (#244)" {
         defer testing.allocator.free(core);
         var owned = try core_imports.extract(testing.allocator, core);
         defer owned.deinit();
-        try validateGuestImportSigs(owned.interface, &.{});
+        try validateGuestImportSigs(testing.allocator, .{}, owned.interface, &.{});
     }
 }
 

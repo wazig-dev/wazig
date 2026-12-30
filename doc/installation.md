@@ -170,6 +170,8 @@ To build a component from your own WIT, pass `-mexec-model=reactor`, `-fwit-path
 | An asynchronous lift with a callback | `[async-lift]` before the plain name, plus `[callback][async-lift]` before the callback's plain name |
 | A stackful asynchronous lift | `[async-lift-stackful]` before the plain name |
 
+Your WIT does not have to define the interfaces of WASI that the program or libc needs, because `wazig` brings WASI 0.2.6, 0.2.12, and 0.3.0. If your WIT defines a part of one of these packages, such as only `run` of `wasi:cli@0.3.0`, that part is used, and the interfaces and worlds that it lacks come from `wazig`. Each interface has to be complete, though: if yours lacks a function or a type that is needed, the build fails and names it. In a directory, only the `.wit` files directly in it are read, not those in `deps`.
+
 Functions that the world exports directly can only use numbers, `bool`, and `char`. Put functions with other types, such as `string`, in an interface.
 
 An `[async-lift]` function returns `i32`, and its callback has the core signature `(i32, i32, i32) -> i32`. An `[async-lift-stackful]` function returns nothing. An async WIT function that uses the plain core name is synchronous and must return its result normally; if it imports `task.return`, the build fails and tells you to use `[async-lift-stackful]`.

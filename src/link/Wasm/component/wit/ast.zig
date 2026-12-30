@@ -231,4 +231,6 @@ pub const Document = struct {
     items: []const TopLevelItem,
     /// Packages defined inline with `package <id> { ... }` in the same file.
     nested: []const Document = &.{},
+    /// One of the WASI packages that come with the compiler, see `wasi_canon.zig`.
+    is_bundled: bool = false,
 };

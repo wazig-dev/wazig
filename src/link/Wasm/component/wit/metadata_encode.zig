@@ -104,8 +104,8 @@ pub const EncodeError = error{
 
 /// Diagnostic channel for the encoder, mirroring `ParseDiagnostic`
 /// (parser.zig) and `ResolveDiagnostic` (resolver.zig). Populated on
-/// `error.UnknownInterface` so callers can name the offending
-/// interface instead of printing a bare error tag.
+/// `error.UnknownInterface` and `error.UnknownWorld` so callers can name
+/// the offending interface or world instead of printing a bare error tag.
 ///
 /// String fields are allocated with the `allocator` passed to
 /// `encodeWorldFromResolverWithDiag` (NOT the internal arena, which is
@@ -120,7 +120,39 @@ pub const EncodeDiagnostic = struct {
     referenced_by: ?[]const u8 = null,
     /// Which package-search tiers were tried.
     searched: ?[]const u8 = null,
+    /// Name of the world that failed to resolve.
+    world: ?[]const u8 = null,
+    /// Types that an interface can't use. Encoding succeeds, because callers can remove what a
+    /// program does not need from the world.
+    unusable_types: std.ArrayList(UnusableType) = .empty,
 };
+
+pub const UnusableType = struct {
+    problem: wit_resolver.Resolver.UsedTypeProblem,
+    /// Qualified name of the interface with the `use`.
+    consumer: []const u8,
+    consumer_is_bundled: bool,
+    /// Name of the type in `consumer`.
+    visible_name: []const u8,
+    /// Qualified name of the interface that should have the type.
+    source: []const u8,
+    name: []const u8,
+};
+
+/// Finds the world that `encodeWorldFromResolverWithDiag` encodes.
+pub fn findWorldWithDiag(
+    gpa: Allocator,
+    resolver: wit_resolver.Resolver,
+    world_name: []const u8,
+    diag: ?*EncodeDiagnostic,
+) EncodeError!wit_resolver.Resolver.WorldLookup {
+    return resolveWorldInResolver(resolver, world_name) orelse failUnknownWorld(gpa, diag, world_name);
+}
+
+fn failUnknownWorld(gpa: Allocator, diag: ?*EncodeDiagnostic, name: []const u8) EncodeError {
+    if (diag) |d| d.world = gpa.dupe(u8, name) catch name;
+    return error.UnknownWorld;
+}
 
 /// Populate `diag` (if present) for an unresolved interface `ref` and
 /// return `error.UnknownInterface`. `gpa` must outlive the caller's
@@ -184,12 +216,23 @@ pub fn encodeWorldFromResolverWithDiag(
     world_name: []const u8,
     diag: ?*EncodeDiagnostic,
 ) EncodeError![]u8 {
+    const world = try findWorldWithDiag(allocator, resolver, world_name, diag);
+    return encodeResolvedWorld(allocator, resolver, world, diag);
+}
+
+/// Encodes a world that does not have to be one of `resolver`, for example because it has more items.
+pub fn encodeResolvedWorld(
+    allocator: Allocator,
+    resolver: wit_resolver.Resolver,
+    resolved_world: wit_resolver.Resolver.WorldLookup,
+    diag: ?*EncodeDiagnostic,
+) EncodeError![]u8 {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const ar = arena.allocator();
 
-    const resolved_world = resolveWorldInResolver(resolver, world_name) orelse return error.UnknownWorld;
     const world = resolved_world.world;
+    const world_name = world.name;
     const pkg_id = resolved_world.pkg;
 
     // Expand `include` items in the world body. Walks the world's
@@ -200,7 +243,7 @@ pub fn encodeWorldFromResolverWithDiag(
     // `error.UnsupportedWitFeature` for now (Phase 4 work).
     var expanded_items = std.ArrayList(ast.WorldItem).empty;
     var include_stack = std.StringHashMapUnmanaged(void).empty;
-    try expandWorldItems(ar, resolver, world, pkg_id, &include_stack, &expanded_items);
+    try expandWorldItems(ar, resolver, world, pkg_id, &include_stack, &expanded_items, allocator, diag);
 
     // Implicit imports: every interface in the (expanded) world body
     // may `use types.{...}` from a sibling interface that isn't
@@ -245,7 +288,7 @@ pub fn encodeWorldFromResolverWithDiag(
     for (expanded_items.items) |item| {
         switch (item) {
             .@"export", .import => |we| {
-                try collectUseRequests(ar, resolver, we, &alias_requests, allocator, diag, world_name);
+                try collectUseRequests(ar, resolver, we, pkg_id, &alias_requests, allocator, diag, world_name);
                 if (item == .@"export" and we == .interface_ref) {
                     const qname = qualifiedName(ar, we, pkg_id) catch return error.InvalidWit;
                     try exported_ifaces.put(ar, qname, {});
@@ -294,6 +337,7 @@ pub fn encodeWorldFromResolverWithDiag(
                     ar,
                     resolver,
                     ext,
+                    pkg_id,
                     world_alias_map,
                     occurrence,
                     &exported_ifaces,
@@ -536,6 +580,7 @@ fn collectUseRequests(
     ar: Allocator,
     resolver: wit_resolver.Resolver,
     we: ast.WorldExtern,
+    world_pkg: ast.PackageId,
     map: *std.StringHashMapUnmanaged(std.ArrayList([]const u8)),
     gpa: Allocator,
     diag: ?*EncodeDiagnostic,
@@ -545,7 +590,7 @@ fn collectUseRequests(
         .interface_ref => |ir| ir.ref,
         else => return,
     };
-    const lookup = resolver.findInterfaceWithPkg(ref) orelse {
+    const lookup = resolver.findInterfaceWithPkgCtx(ref, world_pkg) orelse {
         const ctx = std.fmt.allocPrint(ar, "world '{s}'", .{world_name}) catch world_name;
         return failUnknownInterface(gpa, diag, ref, ctx);
     };
@@ -570,6 +615,16 @@ fn collectUseRequests(
         const gop = try map.getOrPut(ar, src_qname);
         if (!gop.found_existing) gop.value_ptr.* = .empty;
         for (u.names) |n| {
+            if (diag) |d| if (resolver.checkUsedType(lookup, src_lookup, n.name)) |problem| {
+                try d.unusable_types.append(gpa, .{
+                    .problem = problem,
+                    .consumer = refQualifiedName(gpa, .{ .package = ref.package orelse lookup.pkg, .name = ref.name }),
+                    .consumer_is_bundled = lookup.is_bundled,
+                    .visible_name = try gpa.dupe(u8, n.rename orelse n.name),
+                    .source = try gpa.dupe(u8, src_qname),
+                    .name = try gpa.dupe(u8, n.name),
+                });
+            };
             // Same type used by multiple consumers → one alias slot
             // serves all.
             var already = false;
@@ -613,14 +668,26 @@ pub fn encodeWorldFromSource(
     source: []const u8,
     world_name: []const u8,
 ) EncodeError![]u8 {
+    return encodeWorldFromSourceWithDiag(allocator, source, world_name, null);
+}
+
+/// Variant of `encodeWorldFromSource` that records an `EncodeDiagnostic`.
+pub fn encodeWorldFromSourceWithDiag(
+    allocator: Allocator,
+    source: []const u8,
+    world_name: []const u8,
+    diag: ?*EncodeDiagnostic,
+) EncodeError![]u8 {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    var diag: witParser.ParseDiagnostic = .{};
-    const doc = witParser.parse(arena.allocator(), source, &diag) catch return error.InvalidWit;
-    return encodeWorld(allocator, doc, world_name) catch |err| switch (err) {
+    var parse_diag: witParser.ParseDiagnostic = .{};
+    const doc = witParser.parse(arena.allocator(), source, &parse_diag) catch return error.InvalidWit;
+    // Most worlds only need their own package.
+    return encodeWorldFromResolverWithDiag(allocator, .init(doc, &.{}), world_name, diag) catch |err| switch (err) {
         error.UnknownWorld, error.UnknownInterface => {
             const resolver = wit_resolver.finishWithEmbedded(arena.allocator(), doc, &.{}) catch return error.InvalidWit;
-            return encodeWorldFromResolver(allocator, resolver, world_name);
+            if (diag) |d| d.* = .{};
+            return encodeWorldFromResolverWithDiag(allocator, resolver, world_name, diag);
         },
         else => return err,
     };
@@ -800,13 +867,19 @@ fn expandWorldItems(
     ctx_pkg: ast.PackageId,
     visited: *std.StringHashMapUnmanaged(void),
     out: *std.ArrayList(ast.WorldItem),
+    gpa: Allocator,
+    diag: ?*EncodeDiagnostic,
 ) EncodeError!void {
     for (world.items) |item| {
         switch (item) {
             .import, .@"export", .type => try out.append(ar, item),
             .use => {},
             .include => |inc| {
-                const target = resolver.findWorldCtx(inc.target, ctx_pkg) orelse return error.UnknownWorld;
+                const target = resolver.findWorldCtx(inc.target, ctx_pkg) orelse
+                    return failUnknownWorld(gpa, diag, refQualifiedName(ar, .{
+                        .package = inc.target.package orelse ctx_pkg,
+                        .name = inc.target.name,
+                    }));
                 const ns = if (target.pkg.namespace.len > 0) target.pkg.namespace else "<anon>";
                 const pn = target.pkg.name;
                 const key = try std.fmt.allocPrint(ar, "{s}:{s}/{s}", .{ ns, pn, target.world.name });
@@ -814,7 +887,7 @@ fn expandWorldItems(
                 if (gop.found_existing) return error.IncludeCycle;
 
                 var inner = std.ArrayList(ast.WorldItem).empty;
-                try expandWorldItems(ar, resolver, target.world, target.pkg, visited, &inner);
+                try expandWorldItems(ar, resolver, target.world, target.pkg, visited, &inner, gpa, diag);
                 _ = visited.remove(key);
 
                 for (inner.items) |inner_item| {
@@ -962,13 +1035,13 @@ fn addImplicitImports(
             // Recurse on the iface's `use` source ifaces first.
             const lookup = res.findInterfaceWithPkgCtx(ref, ctx) orelse {
                 const world_ctx = std.fmt.allocPrint(arena, "world '{s}'", .{enc_world}) catch enc_world;
-                return failUnknownInterface(enc_gpa, enc_diag, ref, world_ctx);
+                return failUnknownInterface(enc_gpa, enc_diag, .{ .package = ref.package orelse ctx, .name = ref.name }, world_ctx);
             };
             for (lookup.iface.items) |iface_item| {
                 if (iface_item != .use) continue;
                 const u = iface_item.use;
                 const src_lookup = res.findInterfaceWithPkgCtx(u.from, lookup.pkg) orelse
-                    return failUnknownInterface(enc_gpa, enc_diag, u.from, qn);
+                    return failUnknownInterface(enc_gpa, enc_diag, .{ .package = u.from.package orelse lookup.pkg, .name = u.from.name }, qn);
                 const src_qn = try formatQualifiedName(
                     arena,
                     src_lookup.pkg.namespace,
@@ -1106,6 +1179,7 @@ fn buildInterfaceBody(
     ar: Allocator,
     resolver: wit_resolver.Resolver,
     ext: ast.WorldExtern,
+    world_pkg: ast.PackageId,
     world_alias_map: std.StringHashMapUnmanaged(u32),
     occurrence: Occurrence,
     exported_ifaces: *const ExportedInterfaces,
@@ -1117,14 +1191,14 @@ fn buildInterfaceBody(
         .interface_ref => |ir| {
             const ref = ir.ref;
             // Resolve the interface body across packages: same-package
-            // refs (no `pkg/` qualifier) hit the main doc;
+            // refs (no `pkg/` qualifier) hit the package of the world;
             // `<ns>:<pkg>/<iface>[@<ver>]` refs traverse the deps
             // (populated by `parseLayout` walking `<root>/deps/<pkg>/`).
             // The resolver returns the same shape either way. The
             // returned `pkg` is the consuming interface's own package —
             // used below as fallback context when resolving short
             // `use src.{T};` refs against the dep's sibling files.
-            const iface_lookup = resolver.findInterfaceWithPkg(ref) orelse {
+            const iface_lookup = resolver.findInterfaceWithPkgCtx(ref, world_pkg) orelse {
                 const ctx = std.fmt.allocPrint(ar, "world '{s}'", .{world_name}) catch world_name;
                 return failUnknownInterface(gpa, diag, ref, ctx);
             };

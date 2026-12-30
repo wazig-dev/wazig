@@ -2942,7 +2942,11 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 defer gpa.free(missing_export);
                 return diags.fail("the WIT world exports '{s}', but the program does not", .{missing_export});
             },
-            error.InvalidWorldExport, error.UnsupportedImport => {
+            error.InvalidWorldExport,
+            error.UnsupportedImport,
+            error.CoreImportSignatureMismatch,
+            error.IncompleteWit,
+            => {
                 defer gpa.free(component_error);
                 return diags.fail("{s}", .{component_error});
             },

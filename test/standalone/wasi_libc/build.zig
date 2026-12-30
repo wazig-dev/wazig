@@ -63,6 +63,7 @@ pub fn build(b: *std.Build) void {
     addPollReadTests(b, optimize, .wasip3, link_step, run_step);
     addErrnoTests(b, optimize, link_step, run_step);
     addMetadataTests(b, optimize, link_step, run_step);
+    addPartOfWasiTests(b, optimize, link_step, run_step);
     addPollReadTests(b, optimize, .wasip2, link_step, run_step);
     addStdinTests(b, optimize, link_step, run_step);
     addFilesTests(b, optimize, link_step, run_step);
@@ -286,6 +287,56 @@ fn addMetadataTests(
         link_step.dependOn(&exe.step);
 
         const run = if (case.os_tag == .wasip3) addRunPreview3(b, exe, null) else b.addRunArtifact(exe);
+        run.expectStdOutEqual("ok\n");
+        run_step.dependOn(&run.step);
+    }
+}
+
+/// WIT files can define a part of a WASI package. libc needs other parts of it.
+fn addPartOfWasiTests(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    link_step: *std.Build.Step,
+    run_step: *std.Build.Step,
+) void {
+    for ([_]struct { os_tag: std.Target.Os.Tag, use_lld: bool, is_incomplete: bool = false }{
+        .{ .os_tag = .wasip2, .use_lld = false },
+        .{ .os_tag = .wasip3, .use_lld = false },
+        .{ .os_tag = .wasip3, .use_lld = true },
+        .{ .os_tag = .wasip3, .use_lld = false, .is_incomplete = true },
+        .{ .os_tag = .wasip3, .use_lld = true, .is_incomplete = true },
+    }) |case| {
+        const is_preview3 = case.os_tag == .wasip3;
+        const exe = b.addExecutable(.{
+            .name = b.fmt("part-of-{t}{s}{s}", .{
+                case.os_tag,
+                if (case.is_incomplete) "-incomplete" else "",
+                if (case.use_lld) "-lld" else "",
+            }),
+            .root_module = b.createModule(.{
+                .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = case.os_tag }),
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+            .use_lld = case.use_lld,
+        });
+        exe.wasi_exec_model = .reactor;
+        exe.wit_path = b.path(if (case.is_incomplete) "part_of_wasi_incomplete.wit" else "part_of_wasi.wit");
+        exe.wit_world = if (is_preview3) "preview3" else "preview2";
+        exe.root_module.addCSourceFile(.{
+            .file = b.path("part_of_wasi.c"),
+            .flags = &.{if (is_preview3) "-DWASI_VERSION=\"0.3.0\"" else "-DWASI_VERSION=\"0.2.6\""},
+        });
+        link_step.dependOn(&exe.step);
+        if (case.is_incomplete) {
+            // Without it, the program is not linked.
+            _ = exe.getEmittedBin();
+            exe.expect_errors = .{ .contains = "error: the program needs 'write-via-stream' of 'wasi:cli/stdout@0.3.0', " ++
+                "but the WIT files define this interface without it; if they do not define the interface, the bundled one is used" };
+            continue;
+        }
+
+        const run = if (is_preview3) addRunPreview3(b, exe, null) else b.addRunArtifact(exe);
         run.expectStdOutEqual("ok\n");
         run_step.dependOn(&run.step);
     }
