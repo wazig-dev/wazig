@@ -1,0 +1,1 @@
+__attribute__((section("code"), used)) static int variable = 1;

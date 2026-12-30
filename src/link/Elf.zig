@@ -99,6 +99,10 @@ thunks: std.ArrayList(Thunk) = .empty,
 merge_sections: std.ArrayList(Merge.Section) = .empty,
 comment_merge_section_index: ?Merge.Section.Index = null,
 
+/// Whether a `flush` stopped before its end. Much of it can't be done again then. For example,
+/// `resolveMergeSections` changes the relocations of the input objects.
+is_partially_flushed: bool = false,
+
 /// `--verbose-link` output.
 /// Initialized on creation, appended to as inputs are added, printed during `flush`.
 dump_argv_list: std.ArrayList([]const u8),
@@ -758,10 +762,11 @@ pub fn flush(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id, prog_node: std
     const sub_prog_node = prog_node.start("ELF Flush", 0);
     defer sub_prog_node.end();
 
-    return flushInner(self, arena, tid) catch |err| switch (err) {
+    flushInner(self, arena, tid) catch |err| switch (err) {
         error.OutOfMemory, error.AlreadyReported => |e| return e,
         else => |e| return diags.fail("ELF flush failed: {t}", .{e}),
     };
+    if (diags.hasErrors()) return error.AlreadyReported;
 }
 
 fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
@@ -770,15 +775,31 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
     const comp = self.base.comp;
     const gpa = comp.gpa;
     const diags = &comp.link_diags;
+    const is_update = if (comp.zcu) |zcu| zcu.generation > 0 else false;
 
+    if (self.is_partially_flushed) {
+        comp.restart_required = true;
+        return;
+    }
     if (self.zigObjectPtr()) |zig_object| {
         // `packSections` uses the space of atoms that are not alive, but they can be needed again now.
-        if (self.base.gc_sections and zig_object.has_packed_sections and comp.zcu.?.generation > 0) {
+        if (self.base.gc_sections and zig_object.has_packed_sections and is_update) {
             comp.restart_required = true;
             return;
         }
         try zig_object.flush(self, tid);
     }
+
+    if (diags.hasErrors()) return error.AlreadyReported;
+
+    errdefer self.is_partially_flushed = true;
+    defer if (diags.msgs.items.len > 0) {
+        // The next update finds the errors again, if they are still there.
+        diags.markUpdateErrors(0);
+        // They can be wrong in an update. For example, `resolveSymbols` drops the members of static libraries
+        // that nothing has needed so far, and debug information can refer to declarations that are gone.
+        if (is_update) comp.restart_required = true;
+    };
 
     switch (comp.config.output_mode) {
         .Obj => return relocatable.flushObject(self, comp),
@@ -788,8 +809,6 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
         },
         .Exe => {},
     }
-
-    if (diags.hasErrors()) return error.AlreadyReported;
 
     // If we haven't already, create a linker-generated input file comprising of
     // linker-defined synthetic symbols only such as `_DYNAMIC`, etc.
@@ -943,8 +962,6 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
         diags.flags.no_entry_point_found = false;
         try self.writeElfHeader();
     }
-
-    if (diags.hasErrors()) return error.AlreadyReported;
 }
 
 fn dumpArgvInit(self: *Elf, arena: Allocator) !void {

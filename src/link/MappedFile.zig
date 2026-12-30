@@ -650,6 +650,10 @@ pub const Node = extern struct {
             try mf.removeNodesFromChildList(gpa, ni, ni);
             const updated = node.flags.moved or node.flags.resized or node.flags.next_moved;
             node.* = undefined;
+            // If the node is new, it can still be in `updates`, but there is nothing to do for it.
+            node.flags.moved = false;
+            node.flags.resized = false;
+            node.flags.next_moved = false;
             node.next = ni.toOptional();
             if (!updated) assert(ni.pendingDelete(mf));
         }
@@ -714,6 +718,33 @@ pub const Node = extern struct {
         /// amount, as if `ensureMinimumSize` were used.
         pub fn realign(ni: Node.Index, gpa: Allocator, mf: *MappedFile, new_alignment: Alignment) Error!void {
             try mf.realignNode(gpa, ni, new_alignment);
+            mf.updateWriters();
+        }
+
+        /// Moves `ni` and everything in it to another parent. Both before and after, `ni` is a floating
+        /// child, and nothing about it changes except for its location.
+        ///
+        /// Asserts that `new_parent_ni` is not in `ni`.
+        pub fn moveToParent(ni: Node.Index, gpa: Allocator, mf: *MappedFile, new_parent_ni: Node.Index) Error!void {
+            assert(ni.position(mf) == .floating);
+            _, const size = ni.location(mf).resolve(mf);
+            // This reserves the space for `ni`, and can also move `ni` itself.
+            const space_ni = try new_parent_ni.addFloatingChild(gpa, mf, .{
+                .size = size,
+                .alignment = ni.alignment(mf),
+            });
+            if (ni.get(mf).flags.has_content) try mf.moveRange(
+                ni.fileLocation(mf, false).offset,
+                space_ni.fileLocation(mf, true).offset,
+                size,
+            );
+            const new_offset, _ = space_ni.location(mf).resolve(mf);
+            try mf.removeNodesFromChildList(gpa, ni, ni);
+            ni.get(mf).parent = .wrap(new_parent_ni);
+            try mf.addNodesToChildListBefore(gpa, .wrap(space_ni), ni, ni);
+            try space_ni.delete(gpa, mf);
+            try ni.setLocation(gpa, mf, new_offset, size);
+            try ni.moved(gpa, mf);
             mf.updateWriters();
         }
 
@@ -2727,7 +2758,7 @@ fn fuzzOneNodeOperations(_: void, smith: *std.testing.Smith) anyerror!void {
         .rangeAtMost(u64, min_nonzero_size, max_size, 1),
     };
 
-    while (!smith.eos()) switch (smith.value(enum { add, resize, realign })) {
+    while (!smith.eos()) switch (smith.value(enum { add, resize, realign, move })) {
         .add => {
             const parent_ni = nodes.keys()[smith.index(nodes.count())];
 
@@ -2844,6 +2875,20 @@ fn fuzzOneNodeOperations(_: void, smith: *std.testing.Smith) anyerror!void {
                     @memmove(slice[slice.len - 4 ..][0..4], slice[@intCast(old_size - 4)..][0..4]);
                 }
             }
+        },
+        .move => {
+            const ni = nodes.keys()[smith.index(nodes.count())];
+            const new_parent_ni = nodes.keys()[smith.index(nodes.count())];
+            if (ni == .root or ni.position(&mf) != .floating) continue;
+            var ancestor_oni: Node.Index.Optional = .wrap(new_parent_ni);
+            const is_in_itself = while (ancestor_oni.unwrap()) |ancestor_ni| : (ancestor_oni = ancestor_ni.parent(&mf)) {
+                if (ancestor_ni == ni) break true;
+            } else false;
+            if (is_in_itself) continue;
+            // The old parent can be a leaf node after this.
+            nodes.getPtr(ni.parent(&mf).unwrap().?).?.initialized = false;
+            try ni.moveToParent(gpa, &mf, new_parent_ni);
+            nodes.getPtr(ni).?.parent = .wrap(new_parent_ni);
         },
     };
 

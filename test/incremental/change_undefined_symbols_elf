@@ -1,0 +1,360 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip aarch64-macos-incremental-selfhosted-old-pie
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+#skip wasm32-wasi-none-incremental-llvm-old-nopic
+#exe {
+-fno-new-linker
+function.c
+-Mroot=main.zig
+#}
+#write function.c {
+int function(void) {
+    static const char *volatile text = "abc";
+    return text[0];
+}
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+export fn function() c_int {
+    return 1;
+}
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} own\n", .{function()});
+}
+#}
+#update {
+two files define the function#}
+#check errors {
+error: duplicate symbol definition: function
+    note: defined by main.o
+    note: defined by .zig-cache/o/[digest]/function.o
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+export fn function() c_int {
+    return 1;
+}
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} still own\n", .{function()});
+}
+#}
+#update {
+still two#}
+#check errors {
+error: duplicate symbol definition: function
+    note: defined by main.o
+    note: defined by .zig-cache/o/[digest]/function.o
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn function() c_int;
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} in C\n", .{function()});
+}
+#}
+#update {
+only the C file defines the function#}
+#check stdout {
+97 in C
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn function() c_int;
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} still in C\n", .{function()});
+}
+#}
+#update {
+another program#}
+#check stdout {
+97 still in C
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+export fn function() c_int {
+    return 1;
+}
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} own\n", .{function()});
+}
+#}
+#update {
+two files again#}
+#check errors {
+error: duplicate symbol definition: function
+    note: defined by main.o
+    note: defined by .zig-cache/o/[digest]/function.o
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn function() c_int;
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} in C\n", .{function()});
+}
+#}
+#update {
+only one again#}
+#check stdout {
+97 in C
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+extern var number: u32;
+
+pub fn main() !void {
+    number += 1;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{number});
+}
+#}
+#update {
+nothing defines the symbol#}
+#check errors {
+error: undefined symbol: number
+    note: referenced by main.o:main.main
+    note: referenced by main.o:main.main
+    note: referenced by main.o:main.main
+error: undefined symbol: number
+    note: referenced by main.o:.debug_info
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+var variable: u32 = 1;
+comptime {
+    @export(&variable, .{ .name = "number" });
+}
+extern var number: u32;
+
+pub fn main() !void {
+    number += 1;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{number});
+}
+#}
+#update {
+a variable has the symbol#}
+#check stdout {
+2
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+var variable: u32 = 1;
+var other: u32 = 5;
+comptime {
+    @export(&other, .{ .name = "number" });
+}
+extern var number: u32;
+
+pub fn main() !void {
+    number += 1;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{number});
+}
+#}
+#update {
+another variable has the symbol#}
+#check stdout {
+6
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+extern const __start_numbers: u32;
+extern const __stop_numbers: u32;
+
+pub fn main() !void {
+    const start: [*]const u32 = @ptrCast(&__start_numbers);
+    const len = @divExact(@intFromPtr(&__stop_numbers) - @intFromPtr(start), @sizeOf(u32));
+    var sum: u32 = 0;
+    for (start[0..len]) |number| sum += number;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ len, sum });
+}
+#}
+#update {
+nothing is in the section#}
+#check errors {
+error: undefined symbol: __start_numbers
+    note: referenced by main.o:main.main
+    note: referenced by main.o:main.main
+    note: referenced by main.o:main.main
+error: undefined symbol: __stop_numbers
+    note: referenced by main.o:main.main
+error: undefined symbol: __start_numbers
+    note: referenced by main.o:.debug_info
+error: undefined symbol: __stop_numbers
+    note: referenced by main.o:.debug_info
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+export const first: u32 linksection("numbers") = 1;
+extern const __start_numbers: u32;
+extern const __stop_numbers: u32;
+
+pub fn main() !void {
+    const start: [*]const u32 = @ptrCast(&__start_numbers);
+    const len = @divExact(@intFromPtr(&__stop_numbers) - @intFromPtr(start), @sizeOf(u32));
+    var sum: u32 = 0;
+    for (start[0..len]) |number| sum += number;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ len, sum });
+}
+#}
+#update {
+the first number is in the section#}
+#check stdout {
+1 1
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+export const first: u32 linksection("numbers") = 1;
+export const second: u32 linksection("numbers") = 20;
+extern const __start_numbers: u32;
+extern const __stop_numbers: u32;
+
+pub fn main() !void {
+    const start: [*]const u32 = @ptrCast(&__start_numbers);
+    const len = @divExact(@intFromPtr(&__stop_numbers) - @intFromPtr(start), @sizeOf(u32));
+    var sum: u32 = 0;
+    for (start[0..len]) |number| sum += number;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ len, sum });
+}
+#}
+#update {
+two numbers#}
+#check stdout {
+2 21
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+extern const __start_numbers: u32;
+extern const __stop_numbers: u32;
+
+pub fn main() !void {
+    const start: [*]const u32 = @ptrCast(&__start_numbers);
+    const len = @divExact(@intFromPtr(&__stop_numbers) - @intFromPtr(start), @sizeOf(u32));
+    var sum: u32 = 0;
+    for (start[0..len]) |number| sum += number;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ len, sum });
+}
+#}
+#update {
+the section is empty again#}
+#check errors {
+error: undefined symbol: __start_numbers
+    note: referenced by main.o:main.main
+    note: referenced by main.o:main.main
+    note: referenced by main.o:main.main
+error: undefined symbol: __stop_numbers
+    note: referenced by main.o:main.main
+error: undefined symbol: __start_numbers
+    note: referenced by main.o:.debug_info
+error: undefined symbol: __stop_numbers
+    note: referenced by main.o:.debug_info
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+export const second: u32 linksection("numbers") = 20;
+extern const __start_numbers: u32;
+extern const __stop_numbers: u32;
+
+pub fn main() !void {
+    const start: [*]const u32 = @ptrCast(&__start_numbers);
+    const len = @divExact(@intFromPtr(&__stop_numbers) - @intFromPtr(start), @sizeOf(u32));
+    var sum: u32 = 0;
+    for (start[0..len]) |number| sum += number;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ len, sum });
+}
+#}
+#update {
+one number#}
+#check stdout {
+1 20
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn function() c_int;
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} in C\n", .{function()});
+}
+#}
+#update {
+nothing uses the symbol of the empty section any more#}
+#check stdout {
+97 in C
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn missing() c_int;
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} missing\n", .{missing()});
+}
+#}
+#update {
+an undefined function#}
+#check errors {
+error: undefined symbol: missing
+    note: referenced by main.o:main.main
+error: undefined symbol: missing
+    note: referenced by main.o:.debug_info
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn function() c_int;
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} in C\n", .{function()});
+}
+#}
+#update {
+nothing uses the undefined function any more#}
+#check stdout {
+97 in C
+#}

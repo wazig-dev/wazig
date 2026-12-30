@@ -214,6 +214,8 @@ navs: std.array_hash_map.Auto(InternPool.Nav.Index, struct {
     /// The start index of the contiguous sequence of GOT relocations in this NAV.
     first_got_reloc: GotReloc.Index,
 }),
+/// The NAVs which can't be in their `linksection`, because the flags or the type of the section conflict.
+navs_in_wrong_section: std.array_hash_map.Auto(InternPool.Nav.Index, void),
 /// Everything in sections with `Section.Contents.array`. See `arrangeArraySections`.
 array_entries: std.array_hash_map.Auto(MappedFile.Node.Index, ArrayEntry),
 uavs: std.array_hash_map.Auto(InternPool.Index, struct {
@@ -5262,6 +5264,7 @@ fn create(
         .has_incomplete_member = false,
         .one_shot_fixups = .empty,
         .navs = .empty,
+        .navs_in_wrong_section = .empty,
         .array_entries = .empty,
         .uavs = .empty,
         .lazy = comptime .initFill(.{
@@ -5353,6 +5356,7 @@ pub fn deinit(elf: *Elf) void {
     elf.input_archive_member_by_symbol.deinit(gpa);
     elf.one_shot_fixups.deinit(gpa);
     elf.navs.deinit(gpa);
+    elf.navs_in_wrong_section.deinit(gpa);
     elf.array_entries.deinit(gpa);
     elf.uavs.deinit(gpa);
     for (&elf.lazy.values) |*lazy| lazy.map.deinit(gpa);
@@ -6329,27 +6333,27 @@ fn initHeaders(
                 .LOONGARCH => {
                     const plt_ni = elf.shndx.plt.get(elf).ni;
                     const got_plt_sym: Symbol.Id = .local(elf.shndx.got_plt.get(elf).lsi);
-                    @memcpy(plt_ni.slice(&elf.mf)[0..32], switch (class) {
+                    elf.storeLoongarchInstructions(plt_ni.slice(&elf.mf)[0..32], switch (class) {
                         .NONE, _ => unreachable,
-                        .@"32" => &[32]u8{
-                            0x1a, 0x00, 0x00, 0x0e, // pcalau12i $t2, %pc_hi20(.got.plt)
-                            0x00, 0x11, 0x3d, 0xad, // sub.w     $t1, $t1, $t3
-                            0x28, 0x80, 0x01, 0xcf, // ld.w      $t3, $t2, %lo12(.got.plt) # _dl_runtime_resolve
-                            0x02, 0xbf, 0x51, 0xad, // addi.w    $t1, $t1, -44             # .plt entry
-                            0x02, 0x80, 0x01, 0xcc, // addi.w    $t0, $t2, %lo12(.got.plt) # &.got.plt
-                            0x00, 0x44, 0x89, 0xad, // srli.w    $t1, $t1, 2               # .plt entry offset
-                            0x28, 0x80, 0x11, 0x8c, // ld.w      $t0, $t0, 4               # link map
-                            0x4c, 0x00, 0x01, 0xe0, // jr        $t3
+                        .@"32" => &.{
+                            0x1a00000e, // pcalau12i $t2, %pc_hi20(.got.plt)
+                            0x00113dad, // sub.w     $t1, $t1, $t3
+                            0x288001cf, // ld.w      $t3, $t2, %lo12(.got.plt) # _dl_runtime_resolve
+                            0x02bf51ad, // addi.w    $t1, $t1, -44             # .plt entry
+                            0x028001cc, // addi.w    $t0, $t2, %lo12(.got.plt) # &.got.plt
+                            0x004489ad, // srli.w    $t1, $t1, 2               # .plt entry offset
+                            0x2880118c, // ld.w      $t0, $t0, 4               # link map
+                            0x4c0001e0, // jr        $t3
                         },
-                        .@"64" => &[32]u8{
-                            0x1a, 0x00, 0x00, 0x0e, // pcalau12i $t2, %pc_hi20(.got.plt)
-                            0x00, 0x11, 0xbd, 0xad, // sub.d     $t1, $t1, $t3
-                            0x28, 0xc0, 0x01, 0xcf, // ld.d      $t3, $t2, %lo12(.got.plt) # _dl_runtime_resolve
-                            0x02, 0xff, 0x51, 0xad, // addi.d    $t1, $t1, -44             # .plt entry
-                            0x02, 0xc0, 0x01, 0xcc, // addi.d    $t0, $t2, %lo12(.got.plt) # &.got.plt
-                            0x00, 0x45, 0x05, 0xad, // srli.d    $t1, $t1, 1               # .plt entry offset
-                            0x28, 0xc0, 0x21, 0x8c, // ld.d      $t0, $t0, 8               # link map
-                            0x4c, 0x00, 0x01, 0xe0, // jr        $t3
+                        .@"64" => &.{
+                            0x1a00000e, // pcalau12i $t2, %pc_hi20(.got.plt)
+                            0x0011bdad, // sub.d     $t1, $t1, $t3
+                            0x28c001cf, // ld.d      $t3, $t2, %lo12(.got.plt) # _dl_runtime_resolve
+                            0x02ff51ad, // addi.d    $t1, $t1, -44             # .plt entry
+                            0x02c001cc, // addi.d    $t0, $t2, %lo12(.got.plt) # &.got.plt
+                            0x004505ad, // srli.d    $t1, $t1, 1               # .plt entry offset
+                            0x28c0218c, // ld.d      $t0, $t0, 8               # link map
+                            0x4c0001e0, // jr        $t3
                         },
                     });
                     elf.plt_first_symbol_reloc = @fromBackingInt(@intCast(elf.symbol_relocs.items.len));
@@ -7515,15 +7519,8 @@ fn mapInputSection(elf: *Elf, opts: struct {
             break :existing @fromBackingInt(@intCast(gop.index + 1)); // +1 to account for SHN_UDNEF
         }
         errdefer assert(elf.section_by_name.pop().?.key == name_shstrtab);
-        const parent_node: MappedFile.Node.Index = parent: {
-            if (!opts.flags.ALLOC) break :parent elf.ni.elf;
-            if (opts.flags.EXECINSTR) break :parent elf.ni.text;
-            if (opts.flags.TLS) break :parent elf.ni.tls.unwrap().?;
-            if (opts.flags.WRITE) break :parent elf.ni.data;
-            break :parent elf.ni.rodata;
-        };
         assert(gop.index == elf.shdrs.items.len);
-        const shndx = try elf.addSection(parent_node, .{
+        const shndx = try elf.addSection(elf.segmentForFlags(opts.flags), .{
             .name = name,
             .type = .NULL, // because initial size is 0
             .flags = flags: {
@@ -7540,74 +7537,160 @@ fn mapInputSection(elf: *Elf, opts: struct {
         return shndx;
     };
     switch (elf.shdrPtr(existing_shndx)) {
-        inline else => |shdr| {
-            // Validate that the input is compatible with this section
-            const cur_flags = elf.targetLoad(&shdr.flags).shf;
-            if (cur_flags.EXECINSTR != opts.flags.EXECINSTR or
-                cur_flags.WRITE != opts.flags.WRITE or
-                cur_flags.TLS != opts.flags.TLS)
-            {
-                return error.SectionFlagsConflict;
-            }
-
-            switch (elf.targetLoad(&shdr.type)) {
-                // See `flushSectionEnds`.
-                .NULL => if (elf.ehdrType() == .REL) elf.targetStore(&shdr.type, .PROGBITS),
-                .PROGBITS, .X86_64_UNWIND => {},
-                else => return error.SectionTypeConflict,
-            }
-
-            // All okay, combine the section flags
-            elf.targetStore(&shdr.flags, .{ .shf = .{
-                .EXECINSTR = cur_flags.EXECINSTR,
-                .WRITE = cur_flags.WRITE,
-                .TLS = cur_flags.TLS,
-                .ALLOC = cur_flags.ALLOC or opts.flags.ALLOC,
-                .STRINGS = cur_flags.STRINGS and opts.flags.STRINGS,
-                .MERGE = cur_flags.MERGE and opts.flags.MERGE,
-            } });
+        inline else => |shdr| switch (elf.targetLoad(&shdr.type)) {
+            // See `flushSectionEnds`.
+            .NULL => if (elf.ehdrType() == .REL) elf.targetStore(&shdr.type, .PROGBITS),
+            .PROGBITS, .X86_64_UNWIND => {},
+            else => return error.SectionTypeConflict,
         },
     }
+    try elf.addSectionFlags(existing_shndx, opts.flags, opts.entsize);
     return existing_shndx;
+}
+/// The parent of a section with `flags`, unless the linker needs that section somewhere else.
+fn segmentForFlags(elf: *const Elf, flags: std.elf.SHF) MappedFile.Node.Index {
+    if (!flags.ALLOC) return elf.ni.elf;
+    if (flags.EXECINSTR) return elf.ni.text;
+    if (flags.TLS) return elf.ni.tls.unwrap().?;
+    if (flags.WRITE) return elf.ni.data;
+    return elf.ni.rodata;
+}
+/// Combines the flags of a section with those of something else which will be in it. For example, constant
+/// pointers have to be writable for the dynamic linker, but only in position-independent code.
+fn addSectionFlags(
+    elf: *Elf,
+    shndx: Section.Index,
+    flags: std.elf.SHF,
+    entsize: std.elf.Xword,
+) (Error || error{SectionFlagsConflict})!void {
+    const old_flags = shndx.flags(elf);
+    // There is no segment for code which is writable.
+    if (old_flags.TLS != flags.TLS or
+        ((old_flags.EXECINSTR or flags.EXECINSTR) and (old_flags.WRITE or flags.WRITE)))
+    {
+        // In an incremental update, the flags can be from something which is not there any more.
+        if (elf.base.comp.zcu) |zcu| if (zcu.generation > 0) {
+            zcu.comp.restart_required = true;
+        };
+        return error.SectionFlagsConflict;
+    }
+    const new_flags: std.elf.SHF, const new_entsize: u64 = switch (elf.shdrPtr(shndx)) {
+        inline else => |shdr| new: {
+            const old_entsize = elf.targetLoad(&shdr.entsize);
+            // Whoever links an object file merges entries, so all of them have to be of the same kind.
+            const same_entries = old_entsize == entsize and old_flags.STRINGS == flags.STRINGS;
+            break :new .{
+                .{
+                    .ALLOC = old_flags.ALLOC or flags.ALLOC,
+                    .WRITE = old_flags.WRITE or flags.WRITE,
+                    .EXECINSTR = old_flags.EXECINSTR or flags.EXECINSTR,
+                    .TLS = old_flags.TLS,
+                    .MERGE = old_flags.MERGE and flags.MERGE and same_entries,
+                    .STRINGS = old_flags.STRINGS and flags.STRINGS and same_entries,
+                },
+                if (old_entsize == entsize or shndx.get(elf).contents == .known) old_entsize else 0,
+            };
+        },
+    };
+    if (elf.segmentForFlags(old_flags) != elf.segmentForFlags(new_flags)) try elf.moveSection(shndx, new_flags);
+    switch (elf.shdrPtr(shndx)) {
+        inline else => |shdr| {
+            elf.targetStore(&shdr.flags, .{ .shf = new_flags });
+            elf.targetStore(&shdr.entsize, @intCast(new_entsize));
+        },
+    }
+}
+/// Moves a section with everything in it to the segment for `new_flags`. The index of the section stays the same.
+fn moveSection(
+    elf: *Elf,
+    shndx: Section.Index,
+    new_flags: std.elf.SHF,
+) (Error || error{SectionFlagsConflict})!void {
+    const old_flags = shndx.flags(elf);
+    const ni = shndx.get(elf).ni;
+    // The linker relies on the place of some of its own sections, such as `.interp`.
+    if (ni.parent(&elf.mf) != elf.segmentForFlags(old_flags).toOptional()) return error.SectionFlagsConflict;
+    if (!old_flags.ALLOC and shndx.get(elf).contents == .known) return error.SectionFlagsConflict;
+
+    // Whether a relocation is also one for the dynamic linker depends on the flags.
+    const is_dso = elf.shndx.dynamic != .UNDEF;
+    var relocs_len: usize = 0;
+    if (is_dso) for (elf.symbol_relocs.items) |*reloc| {
+        if (!elf.isRelocInSection(reloc, shndx)) continue;
+        reloc.deleteOutputRel(elf);
+        relocs_len += 1;
+    };
+
+    const segment_ni = elf.segmentForFlags(new_flags);
+    try elf.ensureSegmentAligned(elf.getNode(segment_ni).segment, ni.alignment(&elf.mf));
+    try ni.moveToParent(elf.base.comp.gpa, &elf.mf, segment_ni);
+    if (shndx.get(elf).lsi == .null) {
+        const lsi = try elf.addLocalSymbol(.{
+            .node = ni.toOptional(),
+            .name = "",
+            .value = 0, // `flushMoved` sets it
+            .size = 0,
+            .type = .SECTION,
+            .shndx = shndx,
+        });
+        shndx.get(elf).lsi = lsi;
+    }
+    switch (elf.shdrPtr(shndx)) {
+        inline else => |shdr| elf.targetStore(&shdr.flags, .{ .shf = new_flags }),
+    }
+
+    if (relocs_len == 0) return;
+    if (!old_flags.ALLOC) for (elf.symbol_relocs.items) |*reloc| {
+        if (elf.isRelocInSection(reloc, shndx)) try elf.requestStaticValue(reloc.target, reloc.type);
+    };
+    try elf.shndx.rela_dyn.relaEnsureAdditionalCapacity(elf, relocs_len);
+    for (elf.symbol_relocs.items) |*reloc| {
+        if (!elf.isRelocInSection(reloc, shndx)) continue;
+        reloc.deleteOutputRel(elf);
+        reloc.rela_index = elf.addDsoRelocAssumeCapacity(
+            reloc.node.unwrap().?,
+            reloc.offset,
+            reloc.target,
+            reloc.addend,
+            reloc.type,
+        );
+    }
+}
+fn isRelocInSection(elf: *const Elf, reloc: *const SymbolReloc, shndx: Section.Index) bool {
+    return elf.getNodeShndx(reloc.node.unwrap() orelse return false) == shndx;
 }
 fn navSection(elf: *Elf, zcu: *Zcu, nav_index: InternPool.Nav.Index) Error!Section.Index {
     const ip = &zcu.intern_pool;
     const nav_resolved = ip.getNav(nav_index).resolved.?;
+    _ = elf.navs_in_wrong_section.swapRemove(nav_index);
     if (nav_resolved.@"linksection".toSlice(ip)) |@"linksection"| {
         if (initFiniArrayType(@"linksection")) |@"type"| {
             if (!ip.isFunctionType(nav_resolved.type) and !nav_resolved.@"threadlocal") {
                 if (try elf.initFiniArraySection(@"linksection", @"type")) |shndx| return shndx;
             }
         }
-        // In position-independent output, the dynamic linker has to write the addresses in a constant.
-        const needs_write = !nav_resolved.@"const" or
-            (zcu.navFileScope(nav_index).mod.?.pic and containsPointer(.fromInterned(nav_resolved.type), zcu));
-        // Everything else can also be in a writable section, if there already is one with the name.
-        for (@as([]const bool, if (needs_write) &.{true} else &.{ false, true })) |write| {
-            if (elf.mapInputSection(.{
-                .name = @"linksection",
-                .flags = .{
-                    .ALLOC = true,
-                    .EXECINSTR = ip.isFunctionType(nav_resolved.type),
-                    .WRITE = write,
-                    .TLS = elf.base.comp.config.any_non_single_threaded and
-                        nav_resolved.@"threadlocal",
-                },
-                .entsize = 0,
-            })) |shndx| {
-                return shndx;
-            } else |err| switch (err) {
-                else => |e| return e,
-                // In an incremental update, the section can be from before it had to be writable.
-                error.SectionFlagsConflict => if (needs_write and zcu.generation > 0) {
-                    zcu.comp.restart_required = true;
-                },
-                error.StripSection,
-                error.TlsSectionUnavailable,
-                error.UnsupportedSectionFlags,
-                error.SectionTypeConflict,
-                => break,
-            }
+        if (elf.mapInputSection(.{
+            .name = @"linksection",
+            .flags = .{
+                .ALLOC = true,
+                .EXECINSTR = ip.isFunctionType(nav_resolved.type),
+                // In position-independent output, the dynamic linker has to write the addresses in a constant.
+                .WRITE = !nav_resolved.@"const" or
+                    (zcu.navFileScope(nav_index).mod.?.pic and containsPointer(.fromInterned(nav_resolved.type), zcu)),
+                .TLS = elf.base.comp.config.any_non_single_threaded and
+                    nav_resolved.@"threadlocal",
+            },
+            .entsize = 0,
+        })) |shndx| {
+            return shndx;
+        } else |err| switch (err) {
+            else => |e| return e,
+            error.StripSection,
+            error.TlsSectionUnavailable,
+            error.UnsupportedSectionFlags,
+            error.SectionFlagsConflict,
+            error.SectionTypeConflict,
+            => try elf.navs_in_wrong_section.put(zcu.gpa, nav_index, {}), // `flush` reports it
         }
         // fall back to default behavior below
     }
@@ -11075,48 +11158,9 @@ fn addSymbolRelocAssumeCapacityInner(
     const rela_index: Section.RelaIndex.Optional = r: {
         if (elf.shndx.dynamic == .UNDEF) break :r .none;
 
-        // If this is `true`, we will try to create a copy relocation for the target symbol if it is
-        // not locally defined. If the relocation value is always computed from the target symbol's
-        // value (even for an external target symbol), and if the target symbol might be of type
-        // STT_OBJECT, this should probably be `true`.
-        const try_copy_reloc: bool = switch (@"type".target) {
-            .rel, .abs => true,
-
-            .pltrel,
-            .pltabs,
-            .dtpoff,
-            .tpoff,
-            .size,
-            => false,
-
-            .special => switch (@"type".action.special) {
-                .larch_pcala_hi20,
-                .larch_pcala64_lo20,
-                .larch_pcala64_hi12,
-
-                .sparc_olo10,
-                .sparc_hix22,
-                => true,
-
-                .larch_b21,
-                .larch_b26,
-                .larch_call36,
-
-                .sparc_le_hix22,
-                .sparc_wdisp10,
-                .sparc_wdisp16,
-                => false,
-            },
-        };
-        if (try_copy_reloc) switch (target.unwrap()) {
-            .local => {},
-            // The program must not get its own copy of a variable just because the debug information has
-            // the address: if the DSO uses another name for the variable, it does not see the copy.
-            .global => |gsi| if (!gsi.ptr(elf).status.want_static_value and elf.getNodeShndx(node).flags(elf).ALLOC) {
-                gsi.ptr(elf).status.want_static_value = true;
-                try elf.updateGlobalDynamic(gsi, false);
-            },
-        };
+        // The program must not get its own copy of a variable just because the debug information has
+        // the address: if the DSO uses another name for the variable, it does not see the copy.
+        if (elf.getNodeShndx(node).flags(elf).ALLOC) try elf.requestStaticValue(target, @"type");
         const is_call = switch (@"type".target) {
             .pltrel, .pltabs => true,
             .rel, .abs, .dtpoff, .tpoff, .size => false,
@@ -11162,6 +11206,49 @@ fn addSymbolRelocAssumeCapacityInner(
 
     // Actually apply the new relocation!
     ri.get(elf).apply(elf);
+}
+/// Requests a copy relocation for `target`, if a relocation of the type needs it for a symbol of a DSO.
+fn requestStaticValue(elf: *Elf, target: Symbol.Id, @"type": SymbolReloc.Type) Error!void {
+    // If this is `true`, we will try to create a copy relocation for the target symbol if it is
+    // not locally defined. If the relocation value is always computed from the target symbol's
+    // value (even for an external target symbol), and if the target symbol might be of type
+    // STT_OBJECT, this should probably be `true`.
+    const try_copy_reloc: bool = switch (@"type".target) {
+        .rel, .abs => true,
+
+        .pltrel,
+        .pltabs,
+        .dtpoff,
+        .tpoff,
+        .size,
+        => false,
+
+        .special => switch (@"type".action.special) {
+            .larch_pcala_hi20,
+            .larch_pcala64_lo20,
+            .larch_pcala64_hi12,
+
+            .sparc_olo10,
+            .sparc_hix22,
+            => true,
+
+            .larch_b21,
+            .larch_b26,
+            .larch_call36,
+
+            .sparc_le_hix22,
+            .sparc_wdisp10,
+            .sparc_wdisp16,
+            => false,
+        },
+    };
+    if (try_copy_reloc) switch (target.unwrap()) {
+        .local => {},
+        .global => |gsi| if (!gsi.ptr(elf).status.want_static_value) {
+            gsi.ptr(elf).status.want_static_value = true;
+            try elf.updateGlobalDynamic(gsi, false);
+        },
+    };
 }
 /// Adds the runtime relocation which a relocation needs when creating a DSO, if any. Asserts that
 /// `.rela.dyn` has capacity for it.
@@ -12309,6 +12396,23 @@ fn flushInner(
         }
     }
     if (any_undefined) return error.AlreadyReported;
+
+    if (elf.navs_in_wrong_section.count() > 0) {
+        const zcu = comp.zcu.?;
+        const ip = &zcu.intern_pool;
+        if (zcu.generation > 0) {
+            // Maybe this update removed the other contents.
+            comp.restart_required = true;
+            return;
+        }
+        for (elf.navs_in_wrong_section.keys()) |nav_index| {
+            const nav = ip.getNav(nav_index);
+            diags.addUpdateError("'{f}' conflicts with other contents of section '{s}'", .{
+                nav.fqn.fmt(ip), nav.resolved.?.@"linksection".toSlice(ip).?,
+            });
+        }
+        return error.AlreadyReported;
+    }
 
     if (elf.defined_alias_globals.count() > 0) {
         for (elf.defined_alias_globals.keys()) |gsi| {
@@ -13926,7 +14030,7 @@ fn ensurePltEntry(elf: *Elf, gsi: Symbol.Global.Index) Error!bool {
         .AARCH64, .PPC64, .RISCV => |machine| @panic(@tagName(machine)),
         .X86_64 => {
             const plt_ni = elf.shndx.plt.get(elf).ni;
-            const plt_addr = plt_addr: switch (elf.shdrPtr(elf.shndx.plt)) {
+            switch (elf.shdrPtr(elf.shndx.plt)) {
                 inline else => |shdr| {
                     const old_size = 16 * (1 + plt_index);
                     assert(elf.targetLoad(&shdr.size) == old_size);
@@ -13945,23 +14049,16 @@ fn ensurePltEntry(elf: *Elf, gsi: Symbol.Global.Index) Error!bool {
                         -@as(i32, @intCast(old_size + 14)),
                         target_endian,
                     );
-                    break :plt_addr elf.targetLoad(&shdr.addr) + old_size;
                 },
-            };
+            }
 
-            const got_plt_ni = elf.shndx.got_plt.get(elf).ni;
             switch (elf.shdrPtr(elf.shndx.got_plt)) {
                 inline else => |shdr, class| {
                     assert(elf.targetLoad(&shdr.size) == got_plt_offset);
                     elf.targetStore(&shdr.size, @intCast(got_plt_offset + @sizeOf(class.ElfN().Addr)));
-                    std.mem.writeInt(
-                        class.ElfN().Addr,
-                        got_plt_ni.slice(&elf.mf)[@intCast(got_plt_offset)..][0..@sizeOf(class.ElfN().Addr)],
-                        @intCast(plt_addr),
-                        target_endian,
-                    );
                 },
             }
+            elf.updateGotPltEntry(plt_index);
 
             const plt_sec_ni = elf.shndx.plt_sec.get(elf).ni;
             switch (elf.shdrPtr(elf.shndx.plt_sec)) {
@@ -13988,58 +14085,34 @@ fn ensurePltEntry(elf: *Elf, gsi: Symbol.Global.Index) Error!bool {
         .LOONGARCH => {
             // add a .PLT entry, writing the template
             const plt_ni = elf.shndx.plt.get(elf).ni;
-            const plt_addr, const plt_slice = plt_entry: switch (elf.shdrPtr(elf.shndx.plt)) {
-                inline else => |shdr| {
-                    const old_size = 16 * (1 + plt_index);
+            switch (elf.shdrPtr(elf.shndx.plt)) {
+                inline else => |shdr, class| {
+                    const old_size = plt.entry_size * (plt.header_entries + plt_index);
                     assert(elf.targetLoad(&shdr.size) == old_size);
-                    elf.targetStore(&shdr.size, old_size + 16);
-                    const plt_slice = plt_ni.slice(&elf.mf)[old_size..][0..16];
-                    @memcpy(plt_slice, source: switch (elf.identClass()) {
-                        .NONE, _ => unreachable,
-                        inline .@"32", .@"64" => |elf_class| {
-                            const ld_byte = if (elf_class == .@"64") 0xc0 else 0x80;
-                            break :source &[16]u8{
-                                0x1a, 0x00, 0x00, 0x0f, //    pcalau12i $t3, %pc_hi20(func@.got.plt)
-                                0x28, ld_byte, 0x01, 0xef, // ld.w/d    $t3, $t3, %lo12(func@.got.plt)
-                                0x4c, 0x00, 0x01, 0xed, //    jirl      $t1, $t3, 0
-                                0x00, 0x2a, 0x00, 0x00, //    break
-                            };
+                    elf.targetStore(&shdr.size, old_size + plt.entry_size);
+                    elf.storeLoongarchInstructions(plt_ni.slice(&elf.mf)[old_size..], &.{
+                        0x1a00000f, // pcalau12i $t3, %pc_hi20(func@.got.plt)
+                        switch (class) {
+                            .NONE, _ => comptime unreachable,
+                            .@"32" => 0x288001ef, // ld.w $t3, $t3, %lo12(func@.got.plt)
+                            .@"64" => 0x28c001ef, // ld.d $t3, $t3, %lo12(func@.got.plt)
                         },
+                        0x4c0001ed, // jirl      $t1, $t3, 0
+                        0x002a0000, // break
                     });
-                    break :plt_entry .{ elf.targetLoad(&shdr.addr) + old_size, plt_slice };
                 },
-            };
+            }
 
-            // add a .GOT.PLT entry, writing the address of the corresponding .PLT entry
-            const got_plt_ni = elf.shndx.got_plt.get(elf).ni;
             switch (elf.shdrPtr(elf.shndx.got_plt)) {
                 inline else => |shdr, class| {
                     assert(elf.targetLoad(&shdr.size) == got_plt_offset);
                     elf.targetStore(&shdr.size, @intCast(got_plt_offset + @sizeOf(class.ElfN().Addr)));
-                    std.mem.writeInt(
-                        class.ElfN().Addr,
-                        got_plt_ni.slice(&elf.mf)[@intCast(got_plt_offset)..][0..@sizeOf(class.ElfN().Addr)],
-                        @intCast(plt_addr),
-                        target_endian,
-                    );
                 },
             }
+            elf.updateGotPltEntry(plt_index);
 
             // relocate the PLT entry to point to the .GOT.PLT entry
-            const got_plt_abs = got_plt_section.vaddr(elf) + got_plt_offset;
-            // TODO: handle overflow gracefully
-            const inst0: *align(1) link.loongarch.J20 = @ptrCast(plt_slice[0..4]);
-            const inst1: *align(1) link.loongarch.K12 = @ptrCast(plt_slice[4..8]);
-            elf.targetStore(inst0, .{
-                .b0_4 = elf.targetLoad(inst0).b0_4,
-                .j20 = link.loongarch.pcalaHi20(got_plt_abs, plt_addr),
-                .b25_31 = elf.targetLoad(inst0).b25_31,
-            });
-            elf.targetStore(inst1, .{
-                .b0_9 = elf.targetLoad(inst1).b0_9,
-                .k12 = @truncate(got_plt_abs),
-                .b22_31 = elf.targetLoad(inst1).b22_31,
-            });
+            elf.updateLoongarchPltEntry(plt_index);
         },
         .SPARCV9 => {
             // add a .PLT entry, writing the template
@@ -14082,13 +14155,71 @@ fn ensurePltEntry(elf: *Elf, gsi: Symbol.Global.Index) Error!bool {
 
     return true;
 }
+/// Sets the value of a `.got.plt` entry until the dynamic linker replaces it with the address of the function:
+/// that of the code in `.plt` which looks for the function.
+fn updateGotPltEntry(elf: *Elf, plt_index: usize) void {
+    const plt = elf.targetPltInfo();
+    const plt_offset = switch (elf.ehdrMachine()) {
+        .AARCH64, .PPC64, .RISCV => |machine| @panic(@tagName(machine)),
+        // The PLT entry stores its index and jumps to the header.
+        .X86_64 => plt.entry_size * (plt.header_entries + plt_index),
+        // The PLT entry stores its address, from which the header computes the index.
+        .LOONGARCH => 0,
+        .SPARCV9 => unreachable, // no `.got.plt`
+    };
+    const plt_addr = elf.shndx.plt.vaddr(elf) + plt_offset;
+    const got_plt_slice = elf.shndx.got_plt.get(elf).ni.slice(&elf.mf);
+    switch (elf.identClass()) {
+        .NONE, _ => unreachable,
+        inline else => |class| {
+            const Addr = class.ElfN().Addr;
+            const got_plt_offset = @sizeOf(Addr) * (plt.got_plt.?.header_entries + plt_index);
+            std.mem.writeInt(
+                Addr,
+                got_plt_slice[got_plt_offset..][0..@sizeOf(Addr)],
+                @intCast(plt_addr),
+                elf.targetEndian(),
+            );
+        },
+    }
+}
+/// Updates the reference from a `.plt` entry to its `.got.plt` entry.
+fn updateLoongarchPltEntry(elf: *Elf, plt_index: usize) void {
+    const plt = elf.targetPltInfo();
+    const plt_offset = plt.entry_size * (plt.header_entries + plt_index);
+    const got_plt_offset = elf.targetPtrSize() * (plt.got_plt.?.header_entries + plt_index);
+    const plt_addr = elf.shndx.plt.vaddr(elf) + plt_offset;
+    const got_plt_addr = elf.shndx.got_plt.vaddr(elf) + got_plt_offset;
+    const entry_slice = elf.shndx.plt.get(elf).ni.slice(&elf.mf)[plt_offset..];
+    // TODO: handle overflow gracefully
+    const inst0: *align(1) link.loongarch.J20 = @ptrCast(entry_slice[0..4]);
+    const inst1: *align(1) link.loongarch.K12 = @ptrCast(entry_slice[4..8]);
+    elf.targetStore(inst0, .{
+        .b0_4 = elf.targetLoad(inst0).b0_4,
+        .j20 = link.loongarch.pcalaHi20(got_plt_addr, plt_addr),
+        .b25_31 = elf.targetLoad(inst0).b25_31,
+    });
+    elf.targetStore(inst1, .{
+        .b0_9 = elf.targetLoad(inst1).b0_9,
+        .k12 = @truncate(got_plt_addr),
+        .b22_31 = elf.targetLoad(inst1).b22_31,
+    });
+}
+fn storeLoongarchInstructions(elf: *const Elf, dest: []u8, instructions: []const u32) void {
+    for (instructions, 0..) |instruction, i| {
+        std.mem.writeInt(u32, dest[4 * i ..][0..4], instruction, elf.targetEndian());
+    }
+}
 fn flushMovedPltSection(elf: *Elf, which: enum { plt, plt_sec, got_plt }, old_addr: u64, addr: u64) void {
     const target_endian = elf.targetEndian();
     switch (elf.ehdrMachine()) {
         .AARCH64, .PPC64, .RISCV => |machine| @panic(@tagName(machine)),
         .X86_64 => {
             switch (which) {
-                .plt => return,
+                .plt => {
+                    for (0..elf.plt.count()) |plt_index| elf.updateGotPltEntry(plt_index);
+                    return;
+                },
                 .plt_sec => {
                     // Re-apply all PLT relocations. If a symbol is in the PLT then the majority of
                     // its relocations are probably going through the PLT, so we don't bother with
@@ -14154,6 +14285,7 @@ fn flushMovedPltSection(elf: *Elf, which: enum { plt, plt_sec, got_plt }, old_ad
                     for (elf.plt.keys()) |gsi| {
                         Symbol.Id.global(gsi).applyTargetRelocs(elf);
                     }
+                    for (0..elf.plt.count()) |plt_index| elf.updateGotPltEntry(plt_index);
                     // We also need to update all of the references from `.plt` to `.got.plt`.
                     // However, if there's also a flush pending for `.got.plt`, don't bother doing
                     // this now, because we'll do it when `.got.plt` is flushed anyway.
@@ -14180,37 +14312,7 @@ fn flushMovedPltSection(elf: *Elf, which: enum { plt, plt_sec, got_plt }, old_ad
                 },
             }
             // We are updating the references from `.plt` to `.got.plt`.
-            const got_plt_addr = elf.shndx.got_plt.vaddr(elf);
-            const plt_addr = elf.shndx.plt.vaddr(elf);
-            const plt_slice = elf.shndx.plt.get(elf).ni.slice(&elf.mf);
-            switch (elf.identClass()) {
-                .NONE, _ => unreachable,
-                inline else => |class| {
-                    const Addr = class.ElfN().Addr;
-                    for (0..elf.plt.count()) |plt_index| {
-                        const plt_offset = 16 * plt_index;
-                        const got_plt_offset = @sizeOf(Addr) * (2 + plt_index);
-                        const target_slice = plt_slice[plt_offset..];
-
-                        const got_plt_abs: u64 = got_plt_addr + got_plt_offset;
-                        // TODO: handle overflow gracefully
-                        const inst0: *align(1) link.loongarch.J20 = @ptrCast(target_slice[0..4]);
-                        const inst1: *align(1) link.loongarch.K12 = @ptrCast(target_slice[4..8]);
-
-                        elf.targetStore(inst0, .{
-                            .b0_4 = elf.targetLoad(inst0).b0_4,
-                            .j20 = link.loongarch.pcalaHi20(got_plt_abs, plt_addr + plt_offset),
-                            .b25_31 = elf.targetLoad(inst0).b25_31,
-                        });
-
-                        elf.targetStore(inst1, .{
-                            .b0_9 = elf.targetLoad(inst1).b0_9,
-                            .k12 = @truncate(got_plt_abs),
-                            .b22_31 = elf.targetLoad(inst1).b22_31,
-                        });
-                    }
-                },
-            }
+            for (0..elf.plt.count()) |plt_index| elf.updateLoongarchPltEntry(plt_index);
         },
         .SPARCV9 => switch (which) {
             .plt => {

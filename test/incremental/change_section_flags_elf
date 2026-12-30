@@ -1,0 +1,157 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip aarch64-macos-incremental-selfhosted-old-pie
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+#skip wasm32-wasi-none-incremental-llvm-old-nopic
+#exe {
+-Mroot=main.zig
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+export const first: u32 linksection("numbers") = 1;
+extern const __start_numbers: u32;
+extern const __stop_numbers: u32;
+
+pub fn main() !void {
+    const start: [*]const u32 = @ptrCast(&__start_numbers);
+    const len = @divExact(@intFromPtr(&__stop_numbers) - @intFromPtr(start), @sizeOf(u32));
+    var sum: u32 = 0;
+    for (start[0..len]) |number| sum += number;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ len, sum });
+}
+#}
+#update {
+a constant#}
+#check stdout {
+1 1
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+export const first: u32 linksection("numbers") = 1;
+export var second: u32 linksection("numbers") = 20;
+fn update() void {
+    @as(*volatile u32, &second).* += 1;
+}
+extern const __start_numbers: u32;
+extern const __stop_numbers: u32;
+
+pub fn main() !void {
+    update();
+    const start: [*]const u32 = @ptrCast(&__start_numbers);
+    const len = @divExact(@intFromPtr(&__stop_numbers) - @intFromPtr(start), @sizeOf(u32));
+    var sum: u32 = 0;
+    for (start[0..len]) |number| sum += number;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ len, sum });
+}
+#}
+#update {
+also a variable, so the section has to be writable#}
+#check stdout {
+2 22
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+export const first: u32 linksection("numbers") = 1;
+extern const __start_numbers: u32;
+extern const __stop_numbers: u32;
+
+pub fn main() !void {
+    const start: [*]const u32 = @ptrCast(&__start_numbers);
+    const len = @divExact(@intFromPtr(&__stop_numbers) - @intFromPtr(start), @sizeOf(u32));
+    var sum: u32 = 0;
+    for (start[0..len]) |number| sum += number;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ len, sum });
+}
+#}
+#update {
+only the constant#}
+#check stdout {
+1 1
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+export const first: u32 linksection("numbers") = 1;
+export var second: u32 linksection("numbers") = 20;
+fn update() void {
+    @as(*volatile u32, &second).* += 1;
+}
+extern const __start_numbers: u32;
+extern const __stop_numbers: u32;
+
+pub fn main() !void {
+    update();
+    const start: [*]const u32 = @ptrCast(&__start_numbers);
+    const len = @divExact(@intFromPtr(&__stop_numbers) - @intFromPtr(start), @sizeOf(u32));
+    var sum: u32 = 0;
+    for (start[0..len]) |number| sum += number;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ len, sum });
+}
+#}
+#update {
+the variable again#}
+#check stdout {
+2 22
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+export var second: u32 linksection("numbers") = 20;
+export fn function() linksection("numbers") u32 {
+    return 300;
+}
+fn update() void {
+    @as(*volatile u32, &second).* += 1;
+}
+pub fn main() !void {
+    update();
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{function()});
+}
+#}
+#update {
+the variable is in the section of a function#}
+#check errors {
+error: 'main.second' conflicts with other contents of section 'numbers'
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+export fn function() linksection("numbers") u32 {
+    return 300;
+}
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{function()});
+}
+#}
+#update {
+only the function#}
+#check stdout {
+300
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+export const first: u32 linksection("numbers") = 1;
+export fn function() linksection("numbers") u32 {
+    return 300;
+}
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{function()});
+}
+#}
+#update {
+the constant and the function#}
+#check stdout {
+300
+#}
