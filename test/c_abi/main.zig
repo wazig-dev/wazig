@@ -18049,8 +18049,35 @@ test "structs of a function that returns a large vector" {
     try S.check(extern struct { a: u64, b: u64 }, "2_u64", .{ .a = 0x1234_5678_9abc_def0, .b = 11 });
     try S.check(extern struct { a: f64, b: u64 }, "f64_u64", .{ .a = 1.5, .b = 0x1234_5678_9abc_def0 });
     try S.check(extern struct { a: u64, b: f64 }, "u64_f64", .{ .a = 0x1234_5678_9abc_def0, .b = 2.5 });
-    if (builtin.zig_backend == .stage2_llvm) return; // https://github.com/wazig-dev/wazig/issues/422
-    try S.check(extern struct { a: u128 }, "u128", .{ .a = 0x0123456789abcdef_fedcba9876543210 });
+    const x: u128 = 0x0123456789abcdef_fedcba9876543210;
+    try S.check(extern struct { a: u128 }, "u128", .{ .a = x });
+    // The first field that has an alignment of 16 in LLVM decides whether LLVM can split the union.
+    if (have_f128) {
+        try S.check(extern struct { a: extern union { b: u128, c: f128 } }, "u128_or_f128", .{ .a = .{ .b = x } });
+        try S.check(extern struct { a: extern union { b: f128, c: u128 } }, "f128_or_u128", .{ .a = .{ .c = x } });
+    }
+    const Padded = extern struct { d: u64, e: u64, f: [0]u128 };
+    try S.check(extern struct { a: extern union { b: Padded, c: u128 } }, "padded_or_u128", .{ .a = .{ .c = x } });
+    const Aligned = extern struct { d: u64 align(16), e: u64 };
+    try S.check(extern struct { a: extern union { b: Aligned, c: u128 } }, "aligned_or_u128", .{ .a = .{ .c = x } });
+
+    const int128 = struct {
+        const F = fn (u64, u64, u64, u64, u128, @Vector(1, f64), u64) callconv(.c) S.V;
+        extern fn c_large_result_int128(u64, u64, u64, u64, u128, @Vector(1, f64), u64) S.V;
+        extern fn c_call_large_result_int128(*const F) S.V;
+
+        fn f(a: u64, b: u64, c: u64, d: u64, int: u128, vector: @Vector(1, f64), g: u64) callconv(.c) S.V {
+            var v: [32]u64 = @splat(0);
+            v[0..8].* = .{ a, b, c, d, @truncate(int), @truncate(int >> 64), @intFromFloat(vector[0]), g };
+            return v;
+        }
+    };
+    if (builtin.os.tag != .windows) {
+        const from_c: [32]u64 = int128.c_large_result_int128(1, 2, 3, 4, 6 << 64 | 5, .{7}, 8);
+        try expectEqual([8]u64{ 1, 2, 3, 4, 5, 6, 7, 8 }, from_c[0..8].*);
+        const from_zig: [32]u64 = int128.c_call_large_result_int128(&int128.f);
+        try expectEqual([8]u64{ 1, 2, 3, 4, 5, 6, 7, 8 }, from_zig[0..8].*);
+    }
 
     // `@cVaArg` needs the whole struct in one place.
     const Pair = extern struct { a: u64, b: u64 };
@@ -18063,9 +18090,12 @@ test "structs of a function that returns a large vector" {
             v[0..3].* = .{ pair.a, pair.b, @cVaArg(&ap, u64) };
             return v;
         }
+        extern fn c_large_result_variadic(u64, u64, u64, u64, ...) S.V;
     };
     const v: [32]u64 = variadic.read(1, 2, 3, 4, Pair{ .a = 5, .b = 6 }, @as(u64, 7));
     try expectEqual([3]u64{ 5, 6, 7 }, v[0..3].*);
+    const c_v: [32]u64 = variadic.c_large_result_variadic(1, 2, 3, 4, Pair{ .a = 5, .b = 6 }, @as(u64, 7));
+    try expectEqual([3]u64{ 5, 6, 7 }, c_v[0..3].*);
 }
 
 test "structs with padding or f80, and vectors of large elements or bools" {
@@ -18143,6 +18173,65 @@ test "struct after a vector of f80 and other floats" {
     };
     try expectEqual(910, S.c_after_vector_2_f80(.{ 1, 2 }, 3, 4, 5, 6, 7, 8, .{ .a = 9, .b = 10 }));
     try expectEqual(910, S.c_call_after_vector_2_f80(&S.after));
+}
+
+test "struct or small vector after a rare vector and other floats" {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const Two = extern struct { a: f64, b: f64 };
+    const Mixed = extern struct { a: f64, b: u64 };
+    const S = struct {
+        fn check(comptime V: type, comptime T: type, comptime name: []const u8, x: T) !void {
+            const After = fn (V, f64, f64, f64, f64, f64, f64, f64, T, f64) callconv(.c) T;
+            const c_after = @extern(*const After, .{ .name = "c_after_vector_" ++ name });
+            const c_call_after = @extern(*const fn (*const After, T) callconv(.c) T, .{ .name = "c_call_after_vector_" ++ name });
+            const static = struct {
+                fn after(_: V, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, y: T, h: f64) callconv(.c) T {
+                    return if (a + b + c + d + e + f + g + h == 36) y else std.mem.zeroes(T);
+                }
+            };
+            try expectEqual(x, c_after(std.mem.zeroes(V), 1, 2, 3, 4, 5, 6, 7, x, 8));
+            try expectEqual(x, c_call_after(&static.after, x));
+        }
+
+        const Second = fn (@Vector(128, bool), Mixed) callconv(.c) Mixed;
+        extern fn c_second_after_vector_128_bool(@Vector(128, bool), Mixed) Mixed;
+        extern fn c_call_second_after_vector_128_bool(*const Second) Mixed;
+        fn second(_: @Vector(128, bool), x: Mixed) callconv(.c) Mixed {
+            return x;
+        }
+    };
+    try S.check(@Vector(1, f80), Mixed, "1_f80_struct", .{ .a = 9, .b = 10 });
+    try S.check(@Vector(1, f80), @Vector(2, f32), "1_f80_vector", .{ 9, 10 });
+    if (builtin.os.tag == .linux) try S.check(@Vector(1, f80), @Vector(1, u128), "1_f80_int128", .{10 << 64 | 9});
+    try S.check(@Vector(2, f80), @Vector(2, f32), "2_f80_vector", .{ 9, 10 });
+    try S.check(@Vector(128, bool), Two, "128_bool_struct", .{ .a = 9, .b = 10 });
+    try S.check(@Vector(128, bool), @Vector(2, f32), "128_bool_vector", .{ 9, 10 });
+
+    try expectEqual(Mixed{ .a = 1, .b = 2 }, S.c_second_after_vector_128_bool(@splat(false), .{ .a = 1, .b = 2 }));
+    try expectEqual(Mixed{ .a = 1, .b = 2 }, S.c_call_second_after_vector_128_bool(&S.second));
+}
+
+test "variadic arguments after a vector" {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const S = struct {
+        const Mixed = extern struct { a: f64, b: u64 };
+        extern fn c_variadic_after_vector_1_f80(@Vector(1, f80), f64, f64, f64, f64, f64, f64, f64, ...) Mixed;
+        extern fn c_variadic_after_vector_4_f64(@Vector(4, f64), ...) f64;
+        extern fn c_call_variadic_after_vector_4_f64(*const @TypeOf(read)) f64;
+
+        fn read(v: @Vector(4, f64), ...) callconv(.c) f64 {
+            var ap = @cVaStart();
+            defer @cVaEnd(&ap);
+            return @cVaArg(&ap, f64) * 10 + v[3];
+        }
+    };
+    // There is still a register for the struct, so `va_arg` reads it from there. Clang passes it in memory, which is wrong.
+    try expectEqual(S.Mixed{ .a = 9, .b = 10 }, S.c_variadic_after_vector_1_f80(.{0}, 1, 2, 3, 4, 5, 6, 7, S.Mixed{ .a = 9, .b = 10 }));
+
+    try expectEqual(54, S.c_variadic_after_vector_4_f64(.{ 1, 2, 3, 4 }, @as(f64, 5)));
+    try expectEqual(54, S.c_call_variadic_after_vector_4_f64(&S.read));
 }
 
 test "the first variadic argument" {

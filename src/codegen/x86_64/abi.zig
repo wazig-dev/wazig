@@ -384,6 +384,73 @@ pub fn classifySystemV(ty: Type, zcu: *Zcu, target: *const std.Target, ctx: Cont
     }
 }
 
+/// Whether clang passes a type as one 128-bit integer if its classes are two integers. LLVM passes that in two
+/// registers or completely on the stack, but the integers of other types can be apart.
+pub fn isInt128SystemV(ty: Type, zcu: *Zcu) bool {
+    if (ty.abiSize(zcu) != 16) return false;
+    switch (ty.zigTypeTag(zcu)) {
+        else => return false,
+        .int, .@"enum" => return true,
+        .array => return isInt128SystemV(ty.childType(zcu), zcu),
+        .@"struct" => {
+            if (ty.containerLayout(zcu) == .@"packed") return true;
+            for (0..ty.structFieldCount(zcu)) |field_index|
+                if (isInt128SystemV(ty.fieldType(field_index, zcu), zcu)) return true;
+            return false;
+        },
+        .@"union" => {
+            if (ty.containerLayout(zcu) == .@"packed") return true;
+            // The LLVM type of a union has the first field with the largest size of those with the largest alignment.
+            var storage_ty: Type = .void;
+            var storage_alignment: InternPool.Alignment = .@"1";
+            for (0..zcu.typeToUnion(ty).?.field_types.len) |field_index| {
+                const field_ty = ty.fieldType(field_index, zcu);
+                const field_alignment = llvmAlignment(field_ty, zcu);
+                switch (field_alignment.order(storage_alignment)) {
+                    .lt => continue,
+                    .eq => if (field_ty.abiSize(zcu) <= storage_ty.abiSize(zcu)) continue,
+                    .gt => {},
+                }
+                storage_ty = field_ty;
+                storage_alignment = field_alignment;
+            }
+            return isInt128SystemV(storage_ty, zcu);
+        },
+    }
+}
+
+/// Returns the alignment of the LLVM type that clang has for a type in C. Fields without a size count too, but not the
+/// alignment that a field or a type has from an attribute.
+fn llvmAlignment(ty: Type, zcu: *Zcu) InternPool.Alignment {
+    const tag = ty.zigTypeTag(zcu);
+    switch (tag) {
+        else => return ty.abiAlignment(zcu),
+        .array => return llvmAlignment(ty.childType(zcu), zcu),
+        .@"struct", .@"union" => {
+            if (ty.containerLayout(zcu) == .@"packed") return ty.abiAlignment(zcu);
+            const fields_len = if (tag == .@"struct") ty.structFieldCount(zcu) else zcu.typeToUnion(ty).?.field_types.len;
+            var result: InternPool.Alignment = .@"1";
+            for (0..fields_len) |field_index| {
+                const field_alignment = llvmAlignment(ty.fieldType(field_index, zcu), zcu);
+                const field_offset = if (tag == .@"struct") ty.structFieldOffset(field_index, zcu) else 0;
+                // If a field or the size is not aligned, the type is packed.
+                if (!field_alignment.check(field_offset)) return .@"1";
+                result = result.max(field_alignment);
+            }
+            return if (result.check(ty.abiSize(zcu))) result else .@"1";
+        },
+    }
+}
+
+/// Whether clang passes a vector in memory if it does not have enough registers. For other vectors, only LLVM decides.
+pub fn isIndirectVectorSystemV(ty: Type, zcu: *Zcu, target: *const std.Target) bool {
+    const elem_ty = ty.childType(zcu);
+    if (elem_ty.toIntern() == .bool_type) return ty.vectorLen(zcu) <= 64;
+    // See `passInt128VectorsInMem` in clang.
+    if (elem_ty.isAbiInt(zcu) and elem_ty.abiSize(zcu) > 8) return target.os.tag == .linux or target.os.tag == .netbsd;
+    return elem_ty.abiSize(zcu) * ty.vectorLen(zcu) <= 8;
+}
+
 /// Merges the classes of `ty`, which is at `offset` in a struct or union, into `result`.
 fn classifySystemVMember(
     result: *[8]Class,

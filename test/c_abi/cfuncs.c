@@ -17330,6 +17330,28 @@ LARGE_RESULT(2_u64, uint64_t a; uint64_t b;)
 LARGE_RESULT(f64_u64, double a; uint64_t b;)
 LARGE_RESULT(u64_f64, uint64_t a; double b;)
 LARGE_RESULT(u128, unsigned __int128 a;)
+#if !defined ZIG_NO_F128
+LARGE_RESULT(u128_or_f128, union { unsigned __int128 b; __float128 c; } a;)
+LARGE_RESULT(f128_or_u128, union { __float128 b; unsigned __int128 c; } a;)
+#endif
+LARGE_RESULT(padded_or_u128, union { struct { uint64_t d, e; unsigned __int128 f[0]; } b; unsigned __int128 c; } a;)
+LARGE_RESULT(aligned_or_u128, union { struct { _Alignas(16) uint64_t d; uint64_t e; } b; unsigned __int128 c; } a;)
+Vector_32_u64 c_large_result_int128(uint64_t a, uint64_t b, uint64_t c, uint64_t d, unsigned __int128 e, Vector_1_f64 f, uint64_t g) {
+    return (Vector_32_u64){a, b, c, d, e, e >> 64, f[0], g};
+}
+Vector_32_u64 c_call_large_result_int128(
+    Vector_32_u64 (*f)(uint64_t, uint64_t, uint64_t, uint64_t, unsigned __int128, Vector_1_f64, uint64_t)
+) {
+    return f(1, 2, 3, 4, (unsigned __int128)6 << 64 | 5, (Vector_1_f64){7}, 8);
+}
+Vector_32_u64 c_large_result_variadic(uint64_t a, uint64_t b, uint64_t c, uint64_t d, ...) {
+    va_list ap;
+    va_start(ap, d);
+    struct Struct_u64_u64 pair = va_arg(ap, struct Struct_u64_u64);
+    uint64_t last = va_arg(ap, uint64_t);
+    va_end(ap);
+    return (Vector_32_u64){pair.a, pair.b, last};
+}
 #if !defined _MSC_VER
 typedef long double Vector_2_f80 __attribute__((ext_vector_type(2)));
 typedef long double Vector_4_f80 __attribute__((ext_vector_type(4)));
@@ -17342,6 +17364,51 @@ double c_after_vector_2_f80(Vector_2_f80 v, double a, double b, double c, double
 }
 double c_call_after_vector_2_f80(double (*after)(Vector_2_f80, double, double, double, double, double, double, struct Two_f64)) {
     return after((Vector_2_f80){ 1, 2 }, 3, 4, 5, 6, 7, 8, (struct Two_f64){ 9, 10 });
+}
+
+// Clang counts a vector register for the first parameter, so it passes `x` in memory. But LLVM does not use one.
+#define AFTER_VECTOR(name, vector, type) \
+    type c_after_vector_##name(vector v, double a, double b, double c, double d, double e, double f, double g, type x, double h) { \
+        return a + b + c + d + e + f + g + h == 36 ? x : (type){0}; \
+    } \
+    type c_call_after_vector_##name( \
+        type (*after)(vector, double, double, double, double, double, double, double, type, double), type x \
+    ) { \
+        return after((vector){0}, 1, 2, 3, 4, 5, 6, 7, x, 8); \
+    }
+typedef long double Vector_1_f80 __attribute__((ext_vector_type(1)));
+struct F64_u64 { double a; uint64_t b; };
+AFTER_VECTOR(1_f80_struct, Vector_1_f80, struct F64_u64)
+AFTER_VECTOR(1_f80_vector, Vector_1_f80, Vector_2_f32)
+AFTER_VECTOR(1_f80_int128, Vector_1_f80, Vector_1_u128)
+AFTER_VECTOR(2_f80_vector, Vector_2_f80, Vector_2_f32)
+AFTER_VECTOR(128_bool_struct, Vector_128_bool, struct Two_f64)
+AFTER_VECTOR(128_bool_vector, Vector_128_bool, Vector_2_f32)
+
+// Only the integer is on the stack.
+struct F64_u64 c_second_after_vector_128_bool(Vector_128_bool v, struct F64_u64 x) {
+    return x;
+}
+struct F64_u64 c_call_second_after_vector_128_bool(struct F64_u64 (*second)(Vector_128_bool, struct F64_u64)) {
+    return second((Vector_128_bool){0}, (struct F64_u64){1, 2});
+}
+
+struct F64_u64 c_variadic_after_vector_1_f80(Vector_1_f80 v, double a, double b, double c, double d, double e, double f, double g, ...) {
+    va_list ap;
+    va_start(ap, g);
+    struct F64_u64 result = va_arg(ap, struct F64_u64);
+    va_end(ap);
+    return result;
+}
+double c_variadic_after_vector_4_f64(Vector_4_f64 v, ...) {
+    va_list ap;
+    va_start(ap, v);
+    double result = va_arg(ap, double);
+    va_end(ap);
+    return result * 10 + v[3];
+}
+double c_call_variadic_after_vector_4_f64(double (*f)(Vector_4_f64, ...)) {
+    return f((Vector_4_f64){1, 2, 3, 4}, 5.0);
 }
 #endif
 #endif

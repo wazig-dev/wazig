@@ -182276,27 +182276,6 @@ const StackArg = struct {
     }
 };
 
-/// Whether `ty`, which has at most 16 bytes, is a 128-bit integer or contains one.
-fn containsInt128(ty: Type, zcu: *Zcu) bool {
-    if (ty.abiSize(zcu) != 16) return false;
-    switch (ty.zigTypeTag(zcu)) {
-        else => return false,
-        .int, .@"enum" => return true,
-        .array => return containsInt128(ty.childType(zcu), zcu),
-        .@"struct" => {
-            if (ty.containerLayout(zcu) == .@"packed") return true;
-            for (0..ty.structFieldCount(zcu)) |field_index| if (containsInt128(ty.fieldType(field_index, zcu), zcu)) return true;
-            return false;
-        },
-        .@"union" => {
-            if (ty.containerLayout(zcu) == .@"packed") return true;
-            for (0..zcu.typeToUnion(ty).?.field_types.len) |field_index|
-                if (containsInt128(ty.fieldType(field_index, zcu), zcu)) return true;
-            return false;
-        },
-    }
-}
-
 /// Caller must call `CallMCValues.deinit`.
 fn resolveCallingConventionValues(
     cg: *CodeGen,
@@ -182504,8 +182483,8 @@ fn resolveCallingConventionValues(
                 .fully_comptime => unreachable,
             };
 
-            // Clang decides if a struct is in registers. It does not count a pointer for the result that only LLVM
-            // adds, and some vectors are in other registers than it expects.
+            // Clang decides if a struct or a small vector is in registers. It does not count a pointer for the result
+            // that only LLVM adds, and some vectors are in other registers than it expects.
             var clang_gpr_index = if (ret_ty.isVector(zcu)) 0 else param_gpr_index;
             var clang_sse_index: u32 = 0;
 
@@ -182562,14 +182541,20 @@ fn resolveCallingConventionValues(
                         clang_gpr_index += gpr_len;
                         clang_sse_index += sse_len;
                     }
-                    switch (ty.zigTypeTag(zcu)) {
-                        else => {},
-                        .@"struct", .@"union" => if (ty.containerLayout(zcu) != .@"extern") {
-                            // This is an integer in C.
-                        } else if (!fits or classes[0] == .memory) {
-                            // Without a register, clang makes an integer of a small struct. LLVM can have one that
-                            // was not enough for a 128-bit integer.
-                            if (clang_gpr_index == param_gpr.len and param_gpr_index < param_gpr.len and ty.abiSize(zcu) <= 8) {
+                    // In a variadic function, LLVM passes vectors of more than 16 bytes on the stack, but not the elements
+                    // of a vector of `f128`.
+                    if (fn_info.is_var_args and is_vector and classes[2] == .sseup) classes_buf = abi.Class.stack;
+                    // For other types, only LLVM decides. A packed struct is an integer in C.
+                    const is_indirect = switch (ty.zigTypeTag(zcu)) {
+                        else => false,
+                        .@"struct", .@"union" => ty.containerLayout(zcu) == .@"extern",
+                        .vector => abi.isIndirectVectorSystemV(ty, zcu, cg.target),
+                    };
+                    if (is_indirect) {
+                        if (!fits or classes[0] == .memory) {
+                            // Without a register, clang makes an integer of a small struct or vector. LLVM can have one
+                            // that was not enough for a 128-bit integer.
+                            if (clang_gpr_index == param_gpr.len and param_gpr_index < param_gpr.len and cg.unalignedSize(ty) <= 8) {
                                 arg.* = .{ .eightbytes = .{
                                     .regs = .{ param_gpr[param_gpr_index].to64(), .none },
                                     .len = 1,
@@ -182581,7 +182566,7 @@ fn resolveCallingConventionValues(
                             classes_buf = abi.Class.stack;
                         } else if (param_gpr_index + gpr_len > param_gpr.len or param_sse_index + sse_len > param_sse.len) {
                             // LLVM gets the parts as arguments of their own, but not those of a 128-bit integer or float.
-                            if (classes[1] == .sseup or containsInt128(ty, zcu)) {
+                            if (classes[1] == .sseup or abi.isInt128SystemV(ty, zcu)) {
                                 is_128_bit_value = true;
                                 classes_buf = abi.Class.stack;
                                 break :struct_arg;
@@ -182605,7 +182590,7 @@ fn resolveCallingConventionValues(
                             result.stack_byte_count = next_off;
                             arg.* = .{ .eightbytes = parts };
                             continue :params;
-                        },
+                        }
                     }
                 }
                 const is_sse_per_f128 = cc == .x86_64_sysv and ty.isVector(zcu) and classes[2] == .sse;

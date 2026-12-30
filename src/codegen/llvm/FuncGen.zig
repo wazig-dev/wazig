@@ -8626,7 +8626,11 @@ pub const ParamTypeIterator = struct {
     byval_attr: ?Object.Byval,
     /// Whether the last returned item is a variadic argument.
     is_variadic: bool,
+    /// For x86_64, these are the registers that clang counts, see `llvm_free_regs`.
     free_regs: Regs,
+    /// The registers that LLVM really has, for x86_64. Clang does not know them, but it decides with its own number of
+    /// registers how it passes a parameter to LLVM.
+    llvm_free_regs: Regs,
     /// The number of 8-byte slots that are used, in registers or on the stack. For mips64 and sparc64.
     slots: u64,
     /// How many of the last types of `multiple_llvm_types` have the attribute `inreg`.
@@ -9221,18 +9225,18 @@ pub const ParamTypeIterator = struct {
         const o = it.object;
         const zcu = o.zcu;
         const target = zcu.getTarget();
+        const is_vector = ty.isVector(zcu);
 
         var used_regs: ParamTypeIterator.Regs = .{ .gpr = 0, .fpr = 0 };
-        const classes = if (it.is_variadic and ty.isVector(zcu) and ty.abiSize(zcu) > 16)
+        const classes = if (it.is_variadic and is_vector and ty.abiSize(zcu) > 16)
             x86_64_abi.Class.stack
         else
             x86_64_abi.classifySystemV(ty, zcu, target, .arg);
         const classes_len = std.mem.findScalar(x86_64_abi.Class, classes[0..], .none) orelse classes.len;
-        const early_lowering: ?Lowering = if (!it.is_variadic and isDirectX87Vector(ty, zcu)) direct: {
-            // Clang counts a vector register for it, although LLVM does not use one.
-            used_regs.fpr = 1;
-            break :direct .byval;
-        } else for (classes[0..classes_len], 0..) |class, index| switch (class) {
+        const is_direct_x87_vector = !it.is_variadic and isDirectX87Vector(ty, zcu);
+        const early_lowering: ?Lowering = if (is_direct_x87_vector)
+            .byval
+        else for (classes[0..classes_len], 0..) |class, index| switch (class) {
             .integer => {
                 it.types_buffer[used_regs.total()] = try o.builder.intType(@min(8 * ty.abiSize(zcu) - 64 * index, 64));
                 it.offsets_buffer[used_regs.total()] = 8 * index;
@@ -9245,7 +9249,15 @@ pub const ParamTypeIterator = struct {
             },
             .sseup => {
                 if (it.types_buffer[used_regs.total() - 1] == .double) {
-                    if (ty.isVector(zcu)) break .byval;
+                    if (is_vector) {
+                        // Each element of a vector of `f128` is in a register of its own. In a variadic function, other
+                        // vectors of more than 16 bytes are on the stack.
+                        used_regs.fpr = if (it.is_var_args and classes[2] == .sseup)
+                            0
+                        else
+                            @intCast(std.mem.countScalar(x86_64_abi.Class, &classes, .sse));
+                        break .byval;
+                    }
                     it.types_buffer[used_regs.total() - 1] = .fp128;
                 } else {
                     it.types_buffer[used_regs.total()] = .double;
@@ -9279,7 +9291,7 @@ pub const ParamTypeIterator = struct {
                 break .byref;
             },
             .integer_per_element => {
-                used_regs.gpr += @intCast(@min(ty.vectorLen(zcu), it.free_regs.gpr));
+                used_regs.gpr += @intCast(@min(ty.vectorLen(zcu), it.llvm_free_regs.gpr));
                 break .byval;
             },
             .none,
@@ -9296,27 +9308,63 @@ pub const ParamTypeIterator = struct {
             => unreachable,
         } else null;
 
-        const fits = it.free_regs.tryTake(used_regs);
-
-        const len = used_regs.total();
+        var len: u32 = used_regs.total();
+        const is_int128 = used_regs.gpr == 2 and x86_64_abi.isInt128SystemV(ty, zcu);
+        if (is_int128) {
+            it.types_buffer[0] = .i128;
+            len = 1;
+        }
         it.offsets_buffer[len] = 8 * classes_len;
+
+        // Clang counts one vector register for a vector that is not larger than the registers of the CPU, even if LLVM
+        // passes the elements on the stack or in other registers.
+        const clang_regs: Regs = if (!is_vector or classes[0] == .integer) used_regs else .{
+            .fpr = @intFromBool(is_direct_x87_vector or switch (classes[0]) {
+                .memory => false,
+                .x87 => ty.vectorLen(zcu) == 1,
+                else => true,
+            }),
+        };
+        // `va_arg` only finds an argument that is completely in registers or completely on the stack.
+        const fits = if (it.is_variadic)
+            it.llvm_free_regs.gpr >= used_regs.gpr and it.llvm_free_regs.fpr >= used_regs.fpr
+        else
+            it.free_regs.tryTake(clang_regs);
+
+        // If these don't fit, clang passes them in memory.
+        const is_indirect = if (is_vector)
+            x86_64_abi.isIndirectVectorSystemV(ty, zcu, target)
+        else
+            early_lowering == null and (isByRef(ty, zcu) or len > 1);
+        var lowering: Lowering = if (!fits and is_indirect)
+            .byref
+        else if (early_lowering) |early|
+            early
+        else if (len > 1 or isByRef(ty, zcu))
+            .multiple_llvm_types
+        else single: {
+            const reg_ty = it.types_buffer[0];
+            const llvm_ty = try o.lowerAbiType(ty, it.cc, .param);
+            break :single if (reg_ty == llvm_ty or (reg_ty == .i64 and llvm_ty.isPointer(&o.builder)))
+                .byval
+            else
+                .multiple_llvm_types;
+        };
+        if (lowering == .byref and !it.is_variadic and it.free_regs.gpr == 0 and ty.abiSize(zcu) <= 8) {
+            // Without a free register, clang makes an integer of it. LLVM can still have one, if it was not enough for
+            // a 128-bit integer.
+            it.types_buffer[0] = try o.builder.intType(@intCast(8 * ty.abiSize(zcu)));
+            it.offsets_buffer[0..2].* = .{ 0, ty.abiSize(zcu) };
+            used_regs = .{ .gpr = 1 };
+            len = 1;
+            lowering = .multiple_llvm_types;
+        }
         it.types_len = len;
 
-        const lowering: Lowering = early_lowering orelse switch (len) {
-            0 => unreachable,
-            1 => single: {
-                // On the stack, a register can have another size and alignment than the struct.
-                if (isByRef(ty, zcu)) break :single if (fits) .multiple_llvm_types else .byref;
-
-                const reg_ty = it.types_buffer[0];
-                const llvm_ty = try o.lowerAbiType(ty, it.cc, .param);
-                break :single if (reg_ty == llvm_ty or (reg_ty == .i64 and llvm_ty.isPointer(&o.builder)))
-                    .byval
-                else
-                    .multiple_llvm_types;
-            },
-            else => if (fits) .multiple_llvm_types else .byref,
-        };
+        if (lowering != .byref and (!is_int128 or it.llvm_free_regs.gpr >= 2)) {
+            it.llvm_free_regs.gpr -|= used_regs.gpr;
+            it.llvm_free_regs.fpr -|= used_regs.fpr;
+        }
 
         it.zig_index += 1;
         it.llvm_index += if (lowering == .multiple_llvm_types) len else 1;
@@ -9375,6 +9423,7 @@ pub fn iterateParamTypes(
             .hexagon_sysv, .hexagon_sysv_hvx => .{ .gpr = 6 },
             else => undefined,
         },
+        .llvm_free_regs = .{ .gpr = 6 - @as(u8, @intFromBool(has_sret)), .fpr = 8 },
         .has_sret = has_sret,
         .has_err_ret_trace = has_err_ret_trace,
     };
