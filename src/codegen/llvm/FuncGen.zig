@@ -2258,11 +2258,11 @@ fn cmp(
     const int_ty = switch (scalar_ty.zigTypeTag(zcu)) {
         .int, .bool, .pointer, .error_set => scalar_ty,
         .optional => blk: {
-            const payload_ty = operand_ty.optionalChild(zcu);
+            const payload_ty = scalar_ty.optionalChild(zcu);
             if (!payload_ty.hasRuntimeBits(zcu) or
-                operand_ty.optionalReprIsPayload(zcu))
+                scalar_ty.optionalReprIsPayload(zcu))
             {
-                break :blk operand_ty;
+                break :blk scalar_ty;
             }
             // We need to emit instructions to check for equality/inequality
             // of optionals that are not pointers.

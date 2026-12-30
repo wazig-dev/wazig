@@ -145,6 +145,7 @@ const RenderedDecl = struct {
     need_tag_name_funcs: std.array_hash_map.Auto(InternPool.Index, void),
     need_never_tail_funcs: std.array_hash_map.Auto(InternPool.Nav.Index, void),
     need_never_inline_funcs: std.array_hash_map.Auto(InternPool.Nav.Index, void),
+    strong_externs: std.array_hash_map.Auto(InternPool.NullTerminatedString, void),
 
     const init: RenderedDecl = .{
         .fwd_decl = .empty,
@@ -154,6 +155,7 @@ const RenderedDecl = struct {
         .need_tag_name_funcs = .empty,
         .need_never_tail_funcs = .empty,
         .need_never_inline_funcs = .empty,
+        .strong_externs = .empty,
     };
 
     fn deinit(rd: *RenderedDecl, gpa: Allocator) void {
@@ -161,6 +163,7 @@ const RenderedDecl = struct {
         rd.need_tag_name_funcs.deinit(gpa);
         rd.need_never_tail_funcs.deinit(gpa);
         rd.need_never_inline_funcs.deinit(gpa);
+        rd.strong_externs.deinit(gpa);
         rd.* = undefined;
     }
 
@@ -174,6 +177,7 @@ const RenderedDecl = struct {
         rd.need_tag_name_funcs.clearRetainingCapacity();
         rd.need_never_tail_funcs.clearRetainingCapacity();
         rd.need_never_inline_funcs.clearRetainingCapacity();
+        rd.strong_externs.clearRetainingCapacity();
     }
 };
 
@@ -535,6 +539,7 @@ pub fn updateFunc(
         .need_tag_name_funcs = mir.c.need_tag_name_funcs.move(),
         .need_never_tail_funcs = mir.c.need_never_tail_funcs.move(),
         .need_never_inline_funcs = mir.c.need_never_inline_funcs.move(),
+        .strong_externs = mir.c.strong_externs.move(),
     };
 
     try c.updateUavs(pt, rendered_decl.need_uavs.keys());
@@ -592,10 +597,12 @@ pub fn updateNav(c: *C, pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) link
             .expected_block = null,
             .ctype_deps = .empty,
             .uavs = rendered_decl.need_uavs.move(),
+            .strong_externs = rendered_decl.strong_externs.move(),
         };
 
         defer {
             rendered_decl.need_uavs = dg.uavs.move();
+            rendered_decl.strong_externs = dg.strong_externs.move();
             dg.ctype_deps.deinit(gpa);
         }
 
@@ -671,6 +678,7 @@ fn updateUav(
     };
     defer {
         rendered_decl.need_uavs = dg.uavs.move();
+        rendered_decl.strong_externs = dg.strong_externs.move();
         dg.ctype_deps.deinit(gpa);
     }
 
@@ -1065,12 +1073,23 @@ pub fn flush(c: *C, arena: Allocator, tid: Zcu.PerThread.Id, prog_node: std.Prog
         f.appendBufAssumeCapacity(fwd_decl.get(c));
     }
 
+    // In C, a weak declaration applies to all uses of the name. So if code uses a strong extern, leave out
+    // the weak ones with the same name.
+    var strong_externs: std.array_hash_map.Auto(InternPool.NullTerminatedString, void) = .empty;
+    defer strong_externs.deinit(gpa);
+    for (need_navs.keys()) |nav| for (c.navs.getPtr(nav).?.strong_externs.keys()) |name| {
+        try strong_externs.put(gpa, name, {});
+    };
+    for (need_uavs.keys()) |uav| for (c.uavs.getPtr(uav).?.decl.strong_externs.keys()) |name| {
+        try strong_externs.put(gpa, name, {});
+    };
+
     // NAV forward declarations
     for (need_navs.keys()) |nav| {
         if (c.exported_navs.contains(nav)) continue; // the export was the declaration
-        switch (ip.indexToKey(ip.getNav(nav).resolved.?.value)) {
-            .@"extern" => |e| if (c.export_names.contains(e.name)) continue,
-            else => {},
+        if (ip.getNav(nav).getExtern(ip)) |e| {
+            if (c.export_names.contains(e.name)) continue;
+            if (e.linkage == .weak and strong_externs.contains(e.name)) continue;
         }
         const fwd_decl = c.navs.getPtr(nav).?.fwd_decl;
         f.appendBufAssumeCapacity(fwd_decl.get(c));

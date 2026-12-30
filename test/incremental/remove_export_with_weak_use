@@ -36,8 +36,9 @@ const two: u32 = 2;
 pub fn main() !void {
     const ptr: *const volatile ?*const u32 = &foo;
     var w = std.Io.File.stdout().writerStreaming(io, &.{});
-    try w.interface.print("{d}\n", .{if (ptr.*) |value| value.* else 0});
+    try w.interface.print("{d} {d}\n", .{ if (ptr.*) |value| value.* else 0, if (constant) |value| value.* else 0 });
 }
+const constant = @extern(?*const u32, .{ .name = "foo", .linkage = .weak });
 var foo: ?*const u32 = @extern(?*const u32, .{ .name = "foo", .linkage = .weak });
 comptime {
     @export(&one, .{ .name = "foo" });
@@ -46,7 +47,7 @@ comptime {
 #update {
 use the export#}
 #check stdout {
-1
+1 1
 #}
 
 #write main.zig {
@@ -59,14 +60,15 @@ const two: u32 = 2;
 pub fn main() !void {
     const ptr: *const volatile ?*const u32 = &foo;
     var w = std.Io.File.stdout().writerStreaming(io, &.{});
-    try w.interface.print("{d}\n", .{if (ptr.*) |value| value.* else 0});
+    try w.interface.print("{d} {d}\n", .{ if (ptr.*) |value| value.* else 0, if (constant) |value| value.* else 0 });
 }
+const constant = @extern(?*const u32, .{ .name = "foo", .linkage = .weak });
 var foo: ?*const u32 = @extern(?*const u32, .{ .name = "foo", .linkage = .weak });
 #}
 #update {
 remove the export#}
 #check stdout {
-0
+0 0
 #}
 
 #write main.zig {
@@ -79,8 +81,9 @@ const two: u32 = 2;
 pub fn main() !void {
     const ptr: *const volatile ?*const u32 = &foo;
     var w = std.Io.File.stdout().writerStreaming(io, &.{});
-    try w.interface.print("{d}\n", .{if (ptr.*) |value| value.* else 0});
+    try w.interface.print("{d} {d}\n", .{ if (ptr.*) |value| value.* else 0, if (constant) |value| value.* else 0 });
 }
+const constant = @extern(?*const u32, .{ .name = "foo", .linkage = .weak });
 var foo: ?*const u32 = @extern(?*const u32, .{ .name = "foo", .linkage = .weak });
 comptime {
     @export(&two, .{ .name = "foo" });
@@ -89,7 +92,7 @@ comptime {
 #update {
 export something else#}
 #check stdout {
-2
+2 2
 #}
 
 #write main.zig {
@@ -102,8 +105,9 @@ const two: u32 = 2;
 pub fn main() !void {
     const ptr: *const volatile ?*const u32 = &foo;
     var w = std.Io.File.stdout().writerStreaming(io, &.{});
-    try w.interface.print("{d}\n", .{if (ptr.*) |value| value.* else 0});
+    try w.interface.print("{d} {d}\n", .{ if (ptr.*) |value| value.* else 0, if (constant) |value| value.* else 0 });
 }
+const constant = @extern(?*const u32, .{ .name = "foo", .linkage = .weak });
 var foo: ?*const u32 = @extern(?*const u32, .{ .name = "foo", .linkage = .weak });
 comptime {
     @export(&two, .{ .name = "foo", .linkage = .weak });
@@ -112,7 +116,7 @@ comptime {
 #update {
 the export becomes weak#}
 #check stdout {
-2
+2 2
 #}
 
 #write main.zig {
@@ -125,8 +129,9 @@ const two: u32 = 2;
 pub fn main() !void {
     const ptr: *const volatile ?*const u32 = &foo;
     var w = std.Io.File.stdout().writerStreaming(io, &.{});
-    try w.interface.print("{d}\n", .{if (ptr.*) |value| value.* else 0});
+    try w.interface.print("{d} {d}\n", .{ if (ptr.*) |value| value.* else 0, if (constant) |value| value.* else 0 });
 }
+const constant = @extern(?*const u32, .{ .name = "foo", .linkage = .weak });
 var foo: ?*const u32 = @extern(?*const u32, .{ .name = "foo", .linkage = .weak });
 comptime {
     @export(&one, .{ .name = "foo", .linkage = .weak });
@@ -135,7 +140,7 @@ comptime {
 #update {
 nothing changes but the target of the weak export#}
 #check stdout {
-1
+1 1
 #}
 
 #write main.zig {
@@ -148,12 +153,13 @@ const two: u32 = 2;
 pub fn main() !void {
     const ptr: *const volatile ?*const u32 = &foo;
     var w = std.Io.File.stdout().writerStreaming(io, &.{});
-    try w.interface.print("{d}\n", .{if (ptr.*) |value| value.* else 0});
+    try w.interface.print("{d} {d}\n", .{ if (ptr.*) |value| value.* else 0, if (constant) |value| value.* else 0 });
 }
+const constant = @extern(?*const u32, .{ .name = "foo", .linkage = .weak });
 var foo: ?*const u32 = @extern(?*const u32, .{ .name = "foo", .linkage = .weak });
 #}
 #update {
 remove the weak export#}
 #check stdout {
-0
+0 0
 #}

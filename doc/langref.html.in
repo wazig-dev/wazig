@@ -4949,6 +4949,10 @@ fn cmpxchgWeakButNotAtomic(comptime T: type, ptr: *T, expected_value: T, new_val
       Creates a reference to an external symbol in the output object file.
       T must be a pointer type.
       </p>
+      <p>
+      If the linkage is {#syntax#}.weak{#endsyntax#}, the result is an optional pointer, which is null if nothing
+      defines the symbol. This is only known after linking, so it cannot be checked at {#link|comptime#}.
+      </p>
       {#see_also|@export#}
       {#header_close#}
 

@@ -989,6 +989,41 @@ pub fn isNull(val: Value, zcu: *Zcu) bool {
     };
 }
 
+/// If the address of the (optional) pointer `val` depends on the one of a weak extern, returns that extern.
+/// Only the linker knows if it is null.
+pub fn weakExtern(val: Value, zcu: *const Zcu) ?InternPool.Nav.Index {
+    const ip = &zcu.intern_pool;
+    switch (ip.indexToKey(val.toIntern())) {
+        .ptr => |ptr| switch (ptr.base_addr) {
+            .nav => |nav_index| {
+                const nav = ip.getNav(nav_index);
+                if (nav.resolved == null) return null;
+                const @"extern" = nav.getExtern(ip) orelse return null;
+                return if (@"extern".linkage == .weak) nav_index else null;
+            },
+            else => return null,
+        },
+        .opt => |opt| {
+            if (opt.val == .none or !Type.fromInterned(opt.ty).isPtrLikeOptional(zcu)) return null;
+            return Value.fromInterned(opt.val).weakExtern(zcu);
+        },
+        else => return null,
+    }
+}
+
+/// Returns whether only the linker knows if the (optional) pointer `val` is null. `isNull` returns false for
+/// such a pointer.
+pub fn maybeNull(val: Value, zcu: *const Zcu) bool {
+    if (val.weakExtern(zcu) == null) return false;
+    const ip = &zcu.intern_pool;
+    const ptr = switch (ip.indexToKey(val.toIntern())) {
+        .ptr => |ptr| ptr,
+        .opt => |opt| ip.indexToKey(opt.val).ptr,
+        else => unreachable,
+    };
+    return ptr.byte_offset == 0;
+}
+
 /// Valid only for error (union) types. Asserts the value is not undefined and not unreachable.
 pub fn getErrorName(val: Value, zcu: *const Zcu) InternPool.OptionalNullTerminatedString {
     return switch (zcu.intern_pool.indexToKey(val.toIntern())) {

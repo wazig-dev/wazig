@@ -3144,6 +3144,7 @@ fn zirRefDeref(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ai
             // https://github.com/ziglang/zig/issues/6597
             if (sema.resolveValue(operand)) |operand_val| {
                 if (!operand_val.isNull(zcu)) {
+                    try sema.checkMaybeNull(block, src, operand_val, .unwrap_null);
                     break :single_ptr .fromValue(try pt.getCoerced(operand_val, single_ptr_ty));
                 }
             }
@@ -8088,6 +8089,7 @@ fn analyzeOptionalPayloadPtr(
             if (val.isNull(zcu)) {
                 return sema.fail(block, src, "unable to unwrap null", .{});
             }
+            if (safety_check) try sema.checkMaybeNull(block, src, val, .unwrap_null);
             return Air.internedToRef((try ptr_val.ptrOptPayload(pt)).toIntern());
         }
     }
@@ -8132,7 +8134,10 @@ fn zirOptionalPayload(
 
     ct: {
         if (try sema.resolveDefinedValue(block, src, operand)) |val| {
-            if (val.optionalValue(zcu)) |payload| return .fromValue(payload); // comptime-known payload
+            if (val.optionalValue(zcu)) |payload| {
+                if (safety_check) try sema.checkMaybeNull(block, src, val, .unwrap_null);
+                return .fromValue(payload); // comptime-known payload
+            }
         } else if (try sema.resolveIsNullFromType(block, src, operand_ty)) |is_null| {
             if (!is_null) break :ct; // fully runtime-known
         } else {
@@ -10225,6 +10230,15 @@ fn analyzeSwitchBlock(
         var cur_operand = operand;
 
         while (true) {
+            if (operand_ty.zigTypeTag(zcu) == .pointer) for (validated_switch.case_vals) |item_ref| {
+                if (item_ref == .none) continue; // `_` prong
+                if (!try sema.equalityIsUnknown(cur_cond_val, sema.resolveValue(item_ref).?)) continue;
+                if (child_block.isComptime()) return sema.failWithMaybeNull(child_block, operand_src);
+                for (validated_switch.case_vals) |other_ref| {
+                    if (other_ref != .none) try sema.validateRuntimeValue(child_block, operand_src, other_ref);
+                }
+                break :resolve_at_comptime;
+            };
             if (sema.resolveSwitchBlock(
                 block,
                 child_block,
@@ -15862,6 +15876,8 @@ fn cmpSelf(
     const runtime_src: LazySrcLoc = src: {
         if (maybe_lhs_val) |lhs_val| {
             if (maybe_rhs_val) |rhs_val| {
+                if (try sema.comparisonIsUnknown(block, lhs_val, op, rhs_val, lhs_src, rhs_src)) break :src lhs_src;
+
                 if (resolved_type.zigTypeTag(zcu) == .vector) {
                     const cmp_val = try sema.compareVector(lhs_val, op, rhs_val, resolved_type);
                     return Air.internedToRef(cmp_val.toIntern());
@@ -22239,6 +22255,14 @@ fn ptrCastFull(
             .slice => .fromInterned(zcu.intern_pool.indexToKey(operand_val.toIntern()).slice.ptr),
             .one, .many, .c => operand_val,
         };
+
+        if (ptr_val.maybeNull(zcu) and !dest_ty.ptrAllowsZero(zcu)) {
+            const is_empty_slice = if (src_info.flags.size == .slice and dest_info.flags.size == .slice) empty: {
+                const len: Value = .fromInterned(zcu.intern_pool.sliceLen(operand_val.toIntern()));
+                break :empty !len.isUndef(zcu) and len.toUnsignedInt(zcu) == 0;
+            } else false;
+            if (!is_empty_slice) try sema.checkMaybeNull(block, src, ptr_val, .cast_to_null);
+        }
 
         if (dest_align.compare(.gt, src_align)) {
             if (ptr_val.getUnsignedInt(zcu)) |addr| {
@@ -30474,6 +30498,7 @@ fn coerceCompatiblePtrs(
         if (!val.isUndef(zcu) and val.isNull(zcu) and !dest_ty.isAllowzeroPtr(zcu)) {
             return sema.fail(block, inst_src, "null pointer casted to type '{f}'", .{dest_ty.fmt(zcu)});
         }
+        if (!dest_ty.ptrAllowsZero(zcu)) try sema.checkMaybeNull(block, inst_src, val, .cast_to_null);
         // The comptime Value representation is compatible with both types.
         return Air.internedToRef(
             (try pt.getCoerced(val, dest_ty)).toIntern(),
@@ -31392,12 +31417,118 @@ fn analyzeIsNull(
         if (opt_val.isUndef(zcu)) {
             return pt.undefRef(.bool);
         }
-        const is_null = opt_val.isNull(zcu);
-        return .fromValue(.makeBool(is_null != invert_logic)); // XOR
+        if (!opt_val.maybeNull(zcu)) {
+            const is_null = opt_val.isNull(zcu);
+            return .fromValue(.makeBool(is_null != invert_logic)); // XOR
+        }
+        if (block.isComptime()) return sema.failWithMaybeNull(block, src);
     }
 
     const air_tag: Air.Inst.Tag = if (invert_logic) .is_non_null else .is_null;
     return block.addUnOp(air_tag, operand);
+}
+
+/// If only the linker knows whether the pointer `val` is null, checks that it is not. After this, `val` can
+/// be used as a pointer that is not null.
+fn checkMaybeNull(
+    sema: *Sema,
+    block: *Block,
+    src: LazySrcLoc,
+    val: Value,
+    panic_id: Zcu.SimplePanicId,
+) CompileError!void {
+    const zcu = sema.pt.zcu;
+    if (!val.maybeNull(zcu)) return;
+    const operand: Air.Inst.Ref = .fromValue(val);
+    const operand_ty = sema.typeOf(operand);
+    if (!operand_ty.ptrAllowsZero(zcu)) return;
+    if (block.isComptime()) return sema.failWithMaybeNull(block, src);
+    if (!block.wantSafety()) return;
+    const is_non_null = if (operand_ty.isPtrLikeOptional(zcu))
+        try block.addUnOp(.is_non_null, operand)
+    else is_non_null: {
+        const ptr_int = try block.addTyOp(.int_from_ptr, .usize, operand);
+        break :is_non_null try block.addBinOp(.cmp_neq, ptr_int, .zero_usize);
+    };
+    try sema.addSafetyCheck(block, src, is_non_null, panic_id);
+}
+
+/// Returns whether only the linker knows if two comptime-known values of the same type are equal, because one
+/// of them has the address of a weak extern. That can be null, or any other address.
+fn equalityIsUnknown(sema: *Sema, lhs: Value, rhs: Value) CompileError!bool {
+    const pt = sema.pt;
+    const zcu = pt.zcu;
+    const ip = &zcu.intern_pool;
+    if (lhs.toIntern() == rhs.toIntern()) return false;
+    switch (ip.indexToKey(lhs.toIntern())) {
+        .opt => |lhs_opt| if (!Type.fromInterned(lhs_opt.ty).isPtrLikeOptional(zcu)) {
+            const rhs_opt = switch (ip.indexToKey(rhs.toIntern())) {
+                .opt => |opt| opt,
+                else => return false,
+            };
+            if (lhs_opt.val == .none or rhs_opt.val == .none) return false;
+            return sema.equalityIsUnknown(.fromInterned(lhs_opt.val), .fromInterned(rhs_opt.val));
+        },
+        .aggregate => |lhs_aggregate| {
+            const lhs_ty: Type = .fromInterned(lhs_aggregate.ty);
+            if (rhs.isUndef(zcu) or !lhs_ty.isVector(zcu) or !lhs_ty.childType(zcu).isPtrAtRuntime(zcu)) return false;
+            for (0..lhs_ty.vectorLen(zcu)) |i| {
+                if (try sema.equalityIsUnknown(try lhs.elemValue(pt, i), try rhs.elemValue(pt, i))) return true;
+            }
+            return false;
+        },
+        else => {},
+    }
+    // If the extern is the same, the offsets are different.
+    if (lhs.weakExtern(zcu) == rhs.weakExtern(zcu)) return false;
+    if (lhs.isUndef(zcu) or rhs.isUndef(zcu)) return false;
+    // With an offset, the address is not null.
+    if (lhs.isNull(zcu)) return rhs.maybeNull(zcu);
+    if (rhs.isNull(zcu)) return lhs.maybeNull(zcu);
+    // Nothing else has the address of a comptime variable.
+    return !lhs.canMutateComptimeVarState(zcu) and !rhs.canMutateComptimeVarState(zcu);
+}
+
+/// Returns whether only the linker knows the result of a comparison of two comptime-known values. If so,
+/// `block` is not comptime, and both values can be used at runtime.
+fn comparisonIsUnknown(
+    sema: *Sema,
+    block: *Block,
+    lhs: Value,
+    op: std.math.CompareOperator,
+    rhs: Value,
+    lhs_src: LazySrcLoc,
+    rhs_src: LazySrcLoc,
+) CompileError!bool {
+    const zcu = sema.pt.zcu;
+    const is_unknown = switch (op) {
+        .eq, .neq => try sema.equalityIsUnknown(lhs, rhs),
+        .lt, .lte, .gte, .gt => for ([_]Value{ lhs, rhs }) |val| {
+            const key = zcu.intern_pool.indexToKey(val.toIntern());
+            if (switch (key) {
+                .aggregate => |*aggregate| for (aggregate.storage.values()) |elem| {
+                    if (Value.fromInterned(elem).weakExtern(zcu) != null) break true;
+                } else false,
+                else => val.weakExtern(zcu) != null,
+            }) break true;
+        } else false,
+    };
+    if (!is_unknown) return false;
+    if (block.isComptime()) return sema.failWithMaybeNull(block, lhs_src);
+    try sema.validateRuntimeValue(block, lhs_src, .fromValue(lhs));
+    try sema.validateRuntimeValue(block, rhs_src, .fromValue(rhs));
+    return true;
+}
+
+/// Asserts that `block` is comptime.
+fn failWithMaybeNull(sema: *Sema, block: *Block, src: LazySrcLoc) CompileError {
+    const msg, const fail_block = msg: {
+        const msg = try sema.errMsg(src, "unable to resolve comptime value", .{});
+        errdefer msg.destroy(sema.gpa);
+        try sema.errNote(src, msg, "only the linker knows whether a weak extern is null", .{});
+        break :msg .{ msg, try block.explainWhyBlockIsComptime(msg) };
+    };
+    return sema.failWithOwnedErrorMsg(fail_block, msg);
 }
 
 fn resolvePtrIsNonErrVal(
@@ -31722,6 +31853,7 @@ fn analyzeSlice(
                         if (ptr_val.isNull(zcu)) {
                             return sema.fail(block, src, "slice of null pointer", .{});
                         }
+                        try sema.checkMaybeNull(block, src, ptr_val, .unwrap_null);
                     }
                 }
             },
@@ -32464,6 +32596,7 @@ fn cmpVector(
 
     const runtime_src: LazySrcLoc = if (maybe_lhs_val) |lhs_val| src: {
         if (maybe_rhs_val) |rhs_val| {
+            if (try sema.comparisonIsUnknown(block, lhs_val, op, rhs_val, lhs_src, rhs_src)) break :src lhs_src;
             const cmp_val = try sema.compareVector(lhs_val, op, rhs_val, resolved_ty);
             return Air.internedToRef(cmp_val.toIntern());
         } else break :src rhs_src;

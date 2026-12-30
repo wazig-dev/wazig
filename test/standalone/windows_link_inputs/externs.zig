@@ -11,6 +11,8 @@ fn weak(comptime name: []const u8) ?*const Function {
     return @extern(?*const Function, .{ .name = name, .linkage = .weak });
 }
 
+const missing = @extern(?*const Function, .{ .name = "missing", .linkage = .weak });
+
 fn weakInDll(comptime name: []const u8) ?*const Function {
     return @extern(?*const Function, .{ .name = name, .library_name = "kernel32", .linkage = .weak });
 }
@@ -25,7 +27,7 @@ pub fn main() !void {
     var stdout = std.Io.File.stdout().writerStreaming(threaded.io(), &buffer);
 
     try stdout.interface.print("libraries {d} {d}\n", .{ first(), second() });
-    const is_missing = weak("missing") == null and weakInDll("NotInKernel32") == null;
+    const is_missing = missing == null and weakInDll("NotInKernel32") == null;
     try stdout.interface.print("weak {d} {}\n", .{ (weak("defined") orelse return error.Undefined)(), is_missing });
     const imported = @extern(*const fn () callconv(.winapi) u32, .{
         .name = "GetCurrentThreadId",

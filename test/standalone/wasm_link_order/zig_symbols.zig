@@ -143,7 +143,6 @@ pub fn add(b: *std.Build, optimize: std.builtin.OptimizeMode, run_step: *std.Bui
         \\}
         \\var functions = [_]?*const Function{ maybe_f, &ten };
         \\var variables = [_]?*c_int{maybe_v};
-        \\/// Sema thinks that the address of an extern is never null, so read it at run time.
         \\export fn run() c_int {
         \\    var result: c_int = 0;
         \\    const functions_ptr: *volatile [2]?*const Function = &functions;
@@ -155,6 +154,8 @@ pub fn add(b: *std.Build, optimize: std.builtin.OptimizeMode, run_step: *std.Bui
         \\    var address: usize = @intFromPtr(maybe_f);
         \\    const address_ptr: *volatile usize = &address;
         \\    if (address_ptr.* != 0) result += 400;
+        \\    if ((maybe_f == null) != (functions_ptr[0] == null)) result += 1000;
+        \\    if ((maybe_v == null) != (variables_ptr[0] == null)) result += 2000;
         \\    return result;
         \\}
         \\export fn call() c_int {

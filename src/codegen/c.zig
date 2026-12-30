@@ -74,6 +74,8 @@ pub const Mir = struct {
     need_never_tail_funcs: std.array_hash_map.Auto(InternPool.Nav.Index, void),
     /// Key is a function Nav for which we need a generated `zig_never_inline` wrapper.
     need_never_inline_funcs: std.array_hash_map.Auto(InternPool.Nav.Index, void),
+    /// The names of the strong externs that the code uses.
+    strong_externs: std.array_hash_map.Auto(InternPool.NullTerminatedString, void),
 
     pub fn deinit(mir: *Mir, gpa: Allocator) void {
         gpa.free(mir.fwd_decl);
@@ -84,6 +86,7 @@ pub const Mir = struct {
         mir.need_tag_name_funcs.deinit(gpa);
         mir.need_never_tail_funcs.deinit(gpa);
         mir.need_never_inline_funcs.deinit(gpa);
+        mir.strong_externs.deinit(gpa);
     }
 };
 
@@ -732,6 +735,14 @@ pub const DeclGen = struct {
     /// `.none` for natural alignment. The specified alignment is never
     /// less than the natural alignment.
     uavs: std.array_hash_map.Auto(InternPool.Index, Alignment),
+    /// The names of the strong externs that the code uses.
+    strong_externs: std.array_hash_map.Auto(InternPool.NullTerminatedString, void) = .empty,
+
+    fn noteUse(dg: *DeclGen, nav_index: InternPool.Nav.Index) Allocator.Error!void {
+        const ip = &dg.pt.zcu.intern_pool;
+        const @"extern" = ip.getNav(nav_index).getExtern(ip) orelse return;
+        if (@"extern".linkage == .strong) try dg.strong_externs.put(dg.gpa, @"extern".name, {});
+    }
 
     fn fail(dg: *DeclGen, comptime format: []const u8, args: anytype) Error {
         @branchHint(.cold);
@@ -828,6 +839,7 @@ pub const DeclGen = struct {
             return w.writeByte(')');
         }
 
+        try dg.noteUse(owner_nav);
         try w.writeByte('&');
         try renderNavName(w, owner_nav, ip);
     }
@@ -2350,6 +2362,7 @@ pub fn generate(
         function.code.deinit();
         function.dg.ctype_deps.deinit(gpa);
         function.dg.uavs.deinit(gpa);
+        function.dg.strong_externs.deinit(gpa);
         function.deinit();
     }
 
@@ -2373,6 +2386,7 @@ pub fn generate(
         .need_tag_name_funcs = function.need_tag_name_funcs.move(),
         .need_never_tail_funcs = function.need_never_tail_funcs.move(),
         .need_never_inline_funcs = function.need_never_inline_funcs.move(),
+        .strong_externs = function.dg.strong_externs.move(),
     };
     errdefer mir.deinit(gpa);
     mir.fwd_decl = try fwd_decl.toOwnedSlice();
@@ -2554,6 +2568,7 @@ pub fn genDeclFwd(dg: *DeclGen, w: *Writer) Error!void {
                 const fn_val: Value = .fromInterned(nav.resolved.?.value);
                 if (fn_val.typeOf(zcu).fnReturnType(zcu).isNoReturn(zcu)) try w.writeAll("zig_noreturn ");
                 try w.writeAll("zig_extern ");
+                if (@"extern".linkage == .weak) try w.writeAll("zig_weak_linkage_fn ");
                 try dg.renderFunctionSignature(
                     w,
                     fn_val,
@@ -4243,6 +4258,7 @@ fn airCall(
                 } else break :known,
                 else => break :known,
             };
+            try f.dg.noteUse(fn_nav);
             if (need_cast) {
                 try w.writeAll("((");
                 try f.renderType(w, if (callee_is_ptr) callee_ty else try pt.singleConstPtrType(callee_ty));

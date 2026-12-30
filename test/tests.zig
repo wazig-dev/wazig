@@ -3139,6 +3139,9 @@ fn addOneModuleTest(
                     // spotted everywhere
                     "-Wno-builtin-requires-header",
 
+                    // A weak extern can have the name of an export in the same file, which is never null.
+                    "-Wno-tautological-pointer-compare",
+
                     // spotted on linux
                     "-Wno-braced-scalar-init",
                     "-Wno-excess-initializers",

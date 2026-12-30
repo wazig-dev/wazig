@@ -81,3 +81,57 @@ test "@extern binds to strong @export over weak @export" {
     const extern_ptr = @extern(*const u8, .{ .name = sym_name });
     try expect(extern_ptr.* == strong);
 }
+
+const weak = struct {
+    const Function = fn () callconv(.c) i32;
+    const defined = @extern(?*const Function, .{ .name = "a_mystery_function", .linkage = .weak });
+    const missing = @extern(?*const Function, .{ .name = "a_missing_function", .linkage = .weak });
+    const missing_variable = @extern(?*const i32, .{ .name = "a_missing_variable", .linkage = .weak });
+    const other_missing_variable = @extern([*c]const i32, .{ .name = "another_missing_variable", .linkage = .weak });
+};
+
+test "weak externs in constants can be null" {
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    // Not all linkers for these formats accept weak symbols that nothing defines.
+    if (builtin.object_format == .macho) return error.SkipZigTest;
+    if (builtin.object_format == .elf and builtin.zig_backend != .stage2_llvm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_c and builtin.abi == .msvc) return error.SkipZigTest;
+
+    try expect(weak.defined != null);
+    try expect(weak.defined.?() == 4567);
+    try expect((weak.defined orelse return error.Undefined)() == 4567);
+
+    try expect(weak.missing == null);
+    try expect((if (weak.missing) |function| function() else 1) == 1);
+    try expect(weak.missing_variable == null);
+    try expect(weak.other_missing_variable == null);
+    try expect(weak.missing_variable == weak.other_missing_variable);
+    try expect(switch (weak.other_missing_variable) {
+        null => true,
+        else => false,
+    });
+    try expect(switch (@as([*c]const i32, null)) {
+        weak.other_missing_variable => true,
+        else => false,
+    });
+
+    const Pointer = ?*const i32;
+    const nested: ??*const i32 = @as(Pointer, weak.missing_variable);
+    try expect(nested != null);
+    try expect(nested == @as(??*const i32, @as(Pointer, weak.other_missing_variable)));
+
+    const vector: @Vector(2, Pointer) = .{ weak.missing_variable, &a_constant };
+    const nulls: @Vector(2, Pointer) = @splat(null);
+    try expect((vector == nulls)[0] and !(vector == nulls)[1]);
+}
+
+const a_constant: i32 = 1;
+
+test "other externs are not null at comptime" {
+    const variable: ?*const anyopaque = @extern(*const anyopaque, .{ .name = "a_mystery_symbol" });
+    const function = @extern(?*const weak.Function, .{ .name = "a_mystery_function" });
+    comptime {
+        if (variable == null or function == null) unreachable;
+        _ = function.?;
+    }
+}

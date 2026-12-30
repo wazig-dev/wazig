@@ -5344,13 +5344,16 @@ fn isNull(func: *Func, inst: Air.Inst.Index, opt_ty: Type, opt_mcv: MCValue) !MC
         .immediate,
         .register_offset,
         .lea_frame,
-        .lea_symbol,
         .reserved_frame,
         .air_ref,
         .register_pair,
         => unreachable,
 
-        .register => |opt_reg| {
+        .register, .lea_symbol => {
+            // Only the address of a weak extern can be null.
+            const opt_reg = if (opt_mcv == .register) opt_mcv.register else try func.copyToTmpRegister(opt_ty, opt_mcv);
+            const opt_reg_lock = func.register_manager.lockReg(opt_reg);
+            defer if (opt_reg_lock) |lock| func.register_manager.unlockReg(lock);
             if (some_info.off == 0) {
                 _ = try func.addInst(.{
                     .tag = .pseudo_compare,
