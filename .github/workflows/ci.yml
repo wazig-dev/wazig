@@ -24,6 +24,18 @@ jobs:
             cataggar/zig@v0.17.1 RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U
             bytecodealliance/wasmtime@v52.0.0
 
+      # This finds a `u64` where a `usize` is needed. All other builds of the compiler are for 64-bit hosts, but
+      # websites can run it as a wasm32-wasi module. Type errors only need semantic analysis, so emit no binary.
+      # `ZIG_DEBUG_CMD` compiles the build system without optimizations, which saves more than a minute.
+      - name: Check that the compiler compiles for a 32-bit host
+        run: |
+          ZIG_DEBUG_CMD=1 ZIG_LIB_DIR="$PWD/lib" zig build \
+            -Dtarget=wasm32-wasi \
+            -Denable-llvm=false \
+            -Duse-llvm=false \
+            -Dno-langref \
+            -Dno-bin
+
       - name: Cache stage1 bootstrap
         id: cache-zig1
         uses: actions/cache@v4

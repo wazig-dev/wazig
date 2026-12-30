@@ -1805,7 +1805,7 @@ fn airCVaArgHexagon(self: *FuncGen, list: Builder.Value, arg_ty: Type) TodoError
         try o.builder.arrayType(parts_len, part_ty),
         arg_ty.abiAlignment(zcu).toLlvm().max(part_align),
     );
-    for (0..parts_len) |i| {
+    for (0..@intCast(parts_len)) |i| {
         const ptr = try self.nextVaArgHexagon(list, part_size);
         const part = try self.wip.load(.normal, part_ty, ptr, part_align, "");
         _ = try self.wip.store(.normal, part, try self.ptraddConst(parts_ptr, i * part_size), part_align);

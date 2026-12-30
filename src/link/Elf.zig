@@ -2968,7 +2968,7 @@ pub fn allocateAllocSections(self: *Elf) !void {
         const phdr = &self.phdrs.items[phndx.int()];
         const allocated_size = self.allocatedSize(phdr.offset);
         // After a section got smaller, the next ones have another address.
-        const has_moved = !mem.isAligned(phdr.offset, @"align") or for (cover.items) |shndx| {
+        const has_moved = !mem.isAlignedGeneric(u64, phdr.offset, @"align") or for (cover.items) |shndx| {
             const shdr = slice.items(.shdr)[shndx];
             if (shdr.sh_type != elf.SHT_NOBITS and shdr.sh_offset -% phdr.offset != shdr.sh_addr -% first.sh_addr) break true;
         } else false;
