@@ -48,6 +48,37 @@ const library_main_zig =
     \\}
 ;
 
+const macho_build_zig =
+    \\const std = @import("std");
+    \\pub fn build(b: *std.Build) void {
+    \\    for ([_]std.Target.Cpu.Arch{ .x86_64, .aarch64 }) |arch| {
+    \\        const target = b.resolveTargetQuery(.{ .cpu_arch = arch, .os_tag = .macos });
+    \\        const app = b.addExecutable(.{ .name = "app", .use_llvm = false, .root_module = module(b, target, "main") });
+    \\        const library = b.addLibrary(.{ .name = "library", .use_llvm = false, .root_module = module(b, target, "library") });
+    \\        const object = b.addObject(.{ .name = "object", .use_llvm = false, .root_module = module(b, target, "object") });
+    \\        app.root_module.linkLibrary(library);
+    \\        app.root_module.addObject(object);
+    \\        for ([_]*std.Build.Step.Compile{ app, library, object }) |compile| install(b, arch, compile);
+    \\        // The compiler does not support an incremental dynamic library for aarch64.
+    \\        if (arch == .x86_64) install(b, arch, b.addLibrary(.{
+    \\            .name = "dynamic",
+    \\            .linkage = .dynamic,
+    \\            .use_llvm = false,
+    \\            .root_module = module(b, target, "dynamic"),
+    \\        }));
+    \\    }
+    \\}
+    \\
+    \\fn module(b: *std.Build, target: std.Build.ResolvedTarget, name: []const u8) *std.Build.Module {
+    \\    return b.createModule(.{ .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})), .target = target });
+    \\}
+    \\
+    \\fn install(b: *std.Build, arch: std.Target.Cpu.Arch, compile: *std.Build.Step.Compile) void {
+    \\    const path = b.fmt("{t}-{s}", .{ arch, compile.name });
+    \\    b.getInstallStep().dependOn(&b.addInstallFile(compile.getEmittedBin(), path).step);
+    \\}
+;
+
 const refused_count = 200;
 const refused_build_zig = std.fmt.comptimePrint(
     \\pub fn build(b: *@import("std").Build) void {{
@@ -71,6 +102,7 @@ pub fn main(init: std.process.Init) !void {
     const maker, const compiler, const real_compiler, const zig_lib, const test_name = args[1..6].*;
 
     if (std.mem.eql(u8, test_name, "library")) return testLibrary(init, maker, real_compiler, zig_lib);
+    if (std.mem.eql(u8, test_name, "macho")) return testMachO(init, maker, real_compiler, zig_lib);
     try init.environ_map.put("REAL_COMPILER", real_compiler);
     if (std.mem.eql(u8, test_name, "exit")) return testExit(init, maker, compiler, zig_lib);
     if (std.mem.eql(u8, test_name, "refused")) {
@@ -122,6 +154,74 @@ fn testLibrary(init: std.process.Init, maker: []const u8, compiler: []const u8, 
     try changeUntil(io, arena, "src/library.zig", "export fn library() u32 { return 2; }", "library 2, object 1");
     try changeUntil(io, arena, "src/object.zig", "export fn object() u32 { return 2; }", "library 2, object 2");
     try changeUntil(io, arena, "src/library.zig", "export fn library() u32 { return 3; }", "library 3, object 2");
+}
+
+fn testMachO(init: std.process.Init, maker: []const u8, compiler: []const u8, zig_lib: []const u8) !void {
+    const io = init.io;
+    const arena = init.arena.allocator();
+
+    const cwd: Io.Dir = .cwd();
+    try cwd.createDirPath(io, "src");
+    try cwd.writeFile(io, .{ .sub_path = "build.zig", .data = macho_build_zig });
+    try writeMachOSources(io, arena, 1);
+    var child = try start(init, maker, compiler, zig_lib, .watch, &.{});
+    defer child.kill(io);
+    if (!try wasInstalled(io, arena, 1, 3000)) return fail(io, arena, "the first update failed");
+    for (2..6) |version| {
+        for (0..10) |_| {
+            try writeMachOSources(io, arena, version);
+            if (try wasInstalled(io, arena, version, 300)) break;
+        } else return fail(io, arena, try arena.print("no result of version {d}", .{version}));
+    }
+}
+
+/// The library and the object of each version use a function that only this version of the program has,
+/// and also export something else than before.
+fn writeMachOSources(io: Io, arena: std.mem.Allocator, version: usize) !void {
+    const cwd: Io.Dir = .cwd();
+    for ([_][]const u8{ "library", "object", "dynamic" }) |name| {
+        const has_helper = !std.mem.eql(u8, name, "dynamic");
+        try cwd.writeFile(io, .{ .sub_path = try arena.print("src/{s}.zig", .{name}), .data = try arena.print(
+            \\{2s}fn helper{1d}() {3s}
+            \\export fn {0s}() [*:0]const u8 {{
+            \\    helper{1d}();
+            \\    return "{0s} version {1d}";
+            \\}}
+            \\export const {0s}{1d}: [{1d}000]u8 = @splat({1d});
+        , .{ name, version, if (has_helper) "extern " else "", if (has_helper) "void;" else "void {}" }) });
+    }
+    try cwd.writeFile(io, .{ .sub_path = "src/main.zig", .data = try arena.print(
+        \\extern fn library() [*:0]const u8;
+        \\extern fn object() [*:0]const u8;
+        \\export fn helper{d}() void {{}}
+        \\pub fn main() u8 {{
+        \\    return library()[0] ^ object()[0];
+        \\}}
+    , .{version}) });
+}
+
+/// Whether all files in `zig-out` have the text of this version.
+fn wasInstalled(io: Io, arena: std.mem.Allocator, version: usize, tenths: usize) !bool {
+    var buffer: [32]u8 = undefined;
+    next: for (0..tenths) |_| {
+        try io.sleep(.fromMilliseconds(100), .awake);
+        for ([_]struct { []const u8, []const u8 }{
+            .{ "x86_64-library", "library" }, .{ "x86_64-object", "object" },   .{ "x86_64-app", "library" },
+            .{ "x86_64-app", "object" },      .{ "x86_64-dynamic", "dynamic" }, .{ "aarch64-library", "library" },
+            .{ "aarch64-object", "object" },  .{ "aarch64-app", "library" },    .{ "aarch64-app", "object" },
+        }) |file| {
+            const path = try arena.print("zig-out/{s}", .{file[0]});
+            const text = try std.mem.print(&buffer, "{s} version {d}", .{ file[1], version });
+            const data = Io.Dir.cwd().readFileAlloc(io, path, std.heap.page_allocator, .unlimited) catch |err| switch (err) {
+                error.FileNotFound => continue :next,
+                else => |e| return e,
+            };
+            defer std.heap.page_allocator.free(data);
+            if (std.mem.find(u8, data, text) == null) continue :next;
+        }
+        return true;
+    }
+    return false;
 }
 
 fn testCompiler(init: std.process.Init, maker: []const u8, compiler: []const u8, zig_lib: []const u8, mode: Mode) !void {

@@ -935,6 +935,7 @@ pub fn calcNumRelocs(self: Atom, macho_file: *MachO) u32 {
         .aarch64 => {
             var nreloc: u32 = 0;
             for (relocs) |rel| {
+                if (rel.isTargetUndef(self, macho_file)) continue;
                 nreloc += 1;
                 switch (rel.type) {
                     .page, .pageoff => if (rel.addend > 0) {
@@ -945,7 +946,11 @@ pub fn calcNumRelocs(self: Atom, macho_file: *MachO) u32 {
             }
             return nreloc;
         },
-        .x86_64 => return @intCast(relocs.len),
+        .x86_64 => {
+            var nreloc: u32 = 0;
+            for (relocs) |rel| nreloc += @intFromBool(!rel.isTargetUndef(self, macho_file));
+            return nreloc;
+        },
         else => unreachable,
     }
 }
@@ -961,6 +966,8 @@ pub fn writeRelocs(self: Atom, macho_file: *MachO, code: []u8, buffer: []macho.r
 
     var i: usize = 0;
     for (relocs) |rel| {
+        // Only `ZigObject.claimUnresolvedRelocatable` leaves a symbol undefined, if nothing needs it.
+        if (rel.isTargetUndef(self, macho_file)) continue;
         defer i += 1;
         const rel_offset = try macho_file.cast(usize, rel.offset - self.off);
         const r_address: i32 = try macho_file.cast(i32, self.value + rel_offset);

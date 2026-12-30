@@ -4206,8 +4206,11 @@ pub fn makeBinFileExecutable(comp: *Compilation) !void {
 
 pub fn makeBinFileWritable(comp: *Compilation) !void {
     const lf = comp.bin_file orelse return;
-    if (lf.canMakeExecutable())
+    if (lf.canMakeExecutable()) {
         try lf.makeWritable();
+    } else if (lf.cast(.macho)) |macho_file| {
+        try macho_file.restoreZigObject();
+    }
 }
 
 const Header = extern struct {

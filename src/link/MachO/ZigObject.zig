@@ -312,7 +312,7 @@ pub fn updateArSymtab(self: ZigObject, ar_symtab: *Archive.ArSymtab, macho_file:
     const gpa = macho_file.base.comp.gpa;
     for (self.symbols.items, 0..) |sym, i| {
         const ref = self.getSymbolRef(@intCast(i), macho_file);
-        const file = ref.getFile(macho_file).?;
+        const file = ref.getFile(macho_file) orelse continue;
         assert(file.getIndex() == self.index);
         if (!sym.flags.@"export") continue;
         const off = try ar_symtab.strtab.insert(gpa, sym.getName(macho_file));
@@ -362,16 +362,34 @@ pub fn claimUnresolved(self: *ZigObject, macho_file: *MachO) void {
     }
 }
 
+/// For a relocatable. An incremental update can leave undefined symbols that nothing needs: removed
+/// exports, and what only removed code uses. The output must not require definitions of them.
+pub fn claimUnresolvedRelocatable(self: *ZigObject, macho_file: *MachO, is_relink: bool) error{OutOfMemory}!void {
+    if (!is_relink) return self.asFile().claimUnresolvedRelocatable(macho_file, null);
+
+    const gpa = macho_file.base.comp.gpa;
+    var used = try self.usedAtoms(macho_file);
+    defer used.deinit(gpa);
+    var needed: std.array_hash_map.Auto(Symbol.Index, void) = .empty;
+    defer needed.deinit(gpa);
+    for (used.keys()) |atom_index| {
+        const atom = self.getAtom(atom_index) orelse continue;
+        for (atom.getRelocs(macho_file)) |rel| {
+            if (rel.tag == .@"extern") try needed.put(gpa, rel.target, {});
+        }
+    }
+    self.asFile().claimUnresolvedRelocatable(macho_file, &needed);
+}
+
 /// After an incremental update, code and data which is not part of the program any more is still in the
-/// output. It does not require definitions of the symbols which it uses.
-pub fn removeUnusedUndefs(self: *ZigObject, macho_file: *MachO) !void {
+/// output. This returns the rest: everything reachable, and what it refers to, for example constants.
+fn usedAtoms(self: *ZigObject, macho_file: *MachO) error{OutOfMemory}!std.array_hash_map.Auto(Atom.Index, void) {
     const zcu = macho_file.base.comp.zcu.?;
     const gpa = zcu.gpa;
     const ip = &zcu.intern_pool;
 
-    // Go from everything reachable to what it refers to, for example constants.
     var used: std.array_hash_map.Auto(Atom.Index, void) = .empty;
-    defer used.deinit(gpa);
+    errdefer used.deinit(gpa);
     for (self.navs.keys(), self.navs.values()) |nav_index, metadata| {
         const atom_index = self.symbols.items[metadata.symbol_index].atom_ref.index;
         const resolved = ip.getNav(nav_index).resolved orelse continue;
@@ -382,6 +400,10 @@ pub fn removeUnusedUndefs(self: *ZigObject, macho_file: *MachO) !void {
             else => try zcu.isReachable(.wrap(.{ .nav_val = nav_index })),
         }) try used.put(gpa, atom_index, {});
     }
+    for (self.uavs.values()) |metadata| {
+        if (metadata.exports.items.len == 0) continue;
+        try used.put(gpa, self.symbols.items[metadata.symbol_index].atom_ref.index, {});
+    }
     var i: usize = 0;
     while (i < used.count()) : (i += 1) {
         const atom = self.getAtom(used.keys()[i]) orelse continue;
@@ -391,6 +413,14 @@ pub fn removeUnusedUndefs(self: *ZigObject, macho_file: *MachO) !void {
             if (ref.file == self.index) try used.put(gpa, ref.index, {});
         }
     }
+    return used;
+}
+
+/// Unused atoms do not require definitions of the symbols which they use.
+pub fn removeUnusedUndefs(self: *ZigObject, macho_file: *MachO) !void {
+    const gpa = macho_file.base.comp.gpa;
+    var used = try self.usedAtoms(macho_file);
+    defer used.deinit(gpa);
 
     var undef_i: usize = macho_file.undefs.count();
     while (undef_i > 0) {
