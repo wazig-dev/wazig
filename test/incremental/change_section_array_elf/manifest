@@ -1,0 +1,357 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip aarch64-macos-incremental-selfhosted-old-pie
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+#skip wasm32-wasi-none-incremental-llvm-old-nopic
+
+#exe {
+-Mroot=main.zig
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const Entry = extern struct { id: u32 };
+export const first: Entry linksection("entries") = .{ .id = 1 };
+extern const __start_entries: Entry;
+extern const __stop_entries: Entry;
+
+pub fn main() !void {
+    const start: [*]const Entry = @ptrCast(&__start_entries);
+    var sum: u32 = 0;
+    const len = @divExact(@intFromPtr(&__stop_entries) - @intFromPtr(start), @sizeOf(Entry));
+    for (start[0..len]) |entry| sum += entry.id;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ len, sum });
+}
+#}
+#update {
+one entry#}
+#check stdout {
+1 1
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const Entry = extern struct { id: u32 };
+export const first: Entry linksection("entries") = .{ .id = 1 };
+export const second: Entry linksection("entries") = .{ .id = 20 };
+export const third: Entry linksection("entries") = .{ .id = 300 };
+extern const __start_entries: Entry;
+extern const __stop_entries: Entry;
+
+pub fn main() !void {
+    const start: [*]const Entry = @ptrCast(&__start_entries);
+    var sum: u32 = 0;
+    const len = @divExact(@intFromPtr(&__stop_entries) - @intFromPtr(start), @sizeOf(Entry));
+    for (start[0..len]) |entry| sum += entry.id;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ len, sum });
+}
+#}
+#update {
+three entries#}
+#check stdout {
+3 321
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const Entry = extern struct { id: u32 };
+export const first: Entry linksection("entries") = .{ .id = 1 };
+export const second: Entry linksection("entries") = .{ .id = 40 };
+export const third: Entry linksection("entries") = .{ .id = 300 };
+extern const __start_entries: Entry;
+extern const __stop_entries: Entry;
+
+pub fn main() !void {
+    const start: [*]const Entry = @ptrCast(&__start_entries);
+    var sum: u32 = 0;
+    const len = @divExact(@intFromPtr(&__stop_entries) - @intFromPtr(start), @sizeOf(Entry));
+    for (start[0..len]) |entry| sum += entry.id;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ len, sum });
+}
+#}
+#update {
+the entry in the middle has another value#}
+#check stdout {
+3 341
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const Entry = extern struct { id: u32, unused: [5]u64 = @splat(1) };
+export const first: Entry linksection("entries") = .{ .id = 1 };
+export const second: Entry linksection("entries") = .{ .id = 20 };
+export const third: Entry linksection("entries") = .{ .id = 300 };
+extern const __start_entries: Entry;
+extern const __stop_entries: Entry;
+
+pub fn main() !void {
+    const start: [*]const Entry = @ptrCast(&__start_entries);
+    var sum: u32 = 0;
+    const len = @divExact(@intFromPtr(&__stop_entries) - @intFromPtr(start), @sizeOf(Entry));
+    for (start[0..len]) |entry| sum += entry.id;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ len, sum });
+}
+#}
+#update {
+larger entries#}
+#check stdout {
+3 321
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const Entry = extern struct { id: u32 };
+export const first: Entry linksection("entries") = .{ .id = 1 };
+export const second: Entry linksection("entries") = .{ .id = 20 };
+export const third: Entry linksection("entries") = .{ .id = 300 };
+extern const __start_entries: Entry;
+extern const __stop_entries: Entry;
+
+pub fn main() !void {
+    const start: [*]const Entry = @ptrCast(&__start_entries);
+    var sum: u32 = 0;
+    const len = @divExact(@intFromPtr(&__stop_entries) - @intFromPtr(start), @sizeOf(Entry));
+    for (start[0..len]) |entry| sum += entry.id;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ len, sum });
+}
+#}
+#update {
+smaller entries#}
+#check stdout {
+3 321
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const Entry = extern struct { id: u32 };
+export const first: Entry linksection("entries") = .{ .id = 1 };
+export const third: Entry linksection("entries") = .{ .id = 300 };
+extern const __start_entries: Entry;
+extern const __stop_entries: Entry;
+
+pub fn main() !void {
+    const start: [*]const Entry = @ptrCast(&__start_entries);
+    var sum: u32 = 0;
+    const len = @divExact(@intFromPtr(&__stop_entries) - @intFromPtr(start), @sizeOf(Entry));
+    for (start[0..len]) |entry| sum += entry.id;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ len, sum });
+}
+#}
+#update {
+without the entry in the middle#}
+#check stdout {
+2 301
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const Entry = extern struct { id: u32 };
+export const first: Entry linksection("others") = .{ .id = 1 };
+export const third: Entry linksection("entries") = .{ .id = 300 };
+extern const __start_entries: Entry;
+extern const __stop_entries: Entry;
+
+pub fn main() !void {
+    const start: [*]const Entry = @ptrCast(&__start_entries);
+    var sum: u32 = 0;
+    const len = @divExact(@intFromPtr(&__stop_entries) - @intFromPtr(start), @sizeOf(Entry));
+    for (start[0..len]) |entry| sum += entry.id;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ len, sum });
+}
+#}
+#update {
+the first entry in another section#}
+#check stdout {
+1 300
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const Entry = extern struct { id: u32 };
+export const first: Entry linksection("entries") = .{ .id = 1 };
+export const third: Entry linksection("entries") = .{ .id = 300 };
+extern const __start_entries: Entry;
+extern const __stop_entries: Entry;
+
+pub fn main() !void {
+    const start: [*]const Entry = @ptrCast(&__start_entries);
+    var sum: u32 = 0;
+    const len = @divExact(@intFromPtr(&__stop_entries) - @intFromPtr(start), @sizeOf(Entry));
+    for (start[0..len]) |entry| sum += entry.id;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ len, sum });
+}
+#}
+#update {
+back in the same section#}
+#check stdout {
+2 301
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const Entry = extern struct { id: u32 };
+export const first: Entry linksection("entries") = .{ .id = 1 };
+export const third: Entry linksection("entries") = .{ .id = 300 };
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("unused\n", .{});
+}
+#}
+#update {
+nothing uses the section#}
+#check stdout {
+unused
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const Entry = extern struct { id: u32 };
+export const third: Entry linksection("entries") = .{ .id = 300 };
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("unused\n", .{});
+}
+#}
+#update {
+one entry that nothing uses#}
+#check stdout {
+unused
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const Entry = extern struct { id: u32 };
+export const third: Entry linksection("entries") = .{ .id = 300 };
+export const second: Entry linksection("entries") = .{ .id = 20 };
+extern const __start_entries: Entry;
+extern const __stop_entries: Entry;
+
+pub fn main() !void {
+    const start: [*]const Entry = @ptrCast(&__start_entries);
+    var sum: u32 = 0;
+    const len = @divExact(@intFromPtr(&__stop_entries) - @intFromPtr(start), @sizeOf(Entry));
+    for (start[0..len]) |entry| sum += entry.id;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ len, sum });
+}
+#}
+#update {
+the section is used again#}
+#check stdout {
+2 320
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const Entry = extern struct { id: u32 };
+extern const __start_entries: Entry;
+extern const __stop_entries: Entry;
+
+pub fn main() !void {
+    const start: [*]const Entry = @ptrCast(&__start_entries);
+    var sum: u32 = 0;
+    const len = @divExact(@intFromPtr(&__stop_entries) - @intFromPtr(start), @sizeOf(Entry));
+    for (start[0..len]) |entry| sum += entry.id;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ len, sum });
+}
+#}
+#update {
+no entries#}
+#check errors {
+error: undefined global symbol '__stop_entries'
+error: undefined global symbol '__start_entries'
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const Entry = extern struct { id: u32 };
+export const second: Entry linksection("entries") = .{ .id = 20 };
+extern const __start_entries: Entry;
+extern const __stop_entries: Entry;
+
+pub fn main() !void {
+    const start: [*]const Entry = @ptrCast(&__start_entries);
+    var sum: u32 = 0;
+    const len = @divExact(@intFromPtr(&__stop_entries) - @intFromPtr(start), @sizeOf(Entry));
+    for (start[0..len]) |entry| sum += entry.id;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ len, sum });
+}
+#}
+#update {
+an entry again#}
+#check stdout {
+1 20
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const Entry = extern struct { id: u32 };
+export const second: Entry linksection("others") = .{ .id = 20 };
+extern const __start_entries: Entry;
+extern const __stop_entries: Entry;
+
+pub fn main() !void {
+    const start: [*]const Entry = @ptrCast(&__start_entries);
+    var sum: u32 = 0;
+    const len = @divExact(@intFromPtr(&__stop_entries) - @intFromPtr(start), @sizeOf(Entry));
+    for (start[0..len]) |entry| sum += entry.id;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ len, sum });
+}
+#}
+#update {
+the only entry in another section#}
+#check errors {
+error: undefined global symbol '__stop_entries'
+error: undefined global symbol '__start_entries'
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const Entry = extern struct { id: u32 };
+export const second: Entry linksection("entries") = .{ .id = 20 };
+extern const __start_entries: Entry;
+extern const __stop_entries: Entry;
+
+pub fn main() !void {
+    const start: [*]const Entry = @ptrCast(&__start_entries);
+    var sum: u32 = 0;
+    const len = @divExact(@intFromPtr(&__stop_entries) - @intFromPtr(start), @sizeOf(Entry));
+    for (start[0..len]) |entry| sum += entry.id;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ len, sum });
+}
+#}
+#update {
+back in the right section#}
+#check stdout {
+1 20
+#}

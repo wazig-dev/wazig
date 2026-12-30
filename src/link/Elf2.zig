@@ -214,6 +214,8 @@ navs: std.array_hash_map.Auto(InternPool.Nav.Index, struct {
     /// The start index of the contiguous sequence of GOT relocations in this NAV.
     first_got_reloc: GotReloc.Index,
 }),
+/// The alignment of each NAV in a section with `Section.Contents.array`, whose node only has alignment 1.
+array_nav_alignments: std.array_hash_map.Auto(Node.NavMapIndex, Alignment),
 uavs: std.array_hash_map.Auto(InternPool.Index, struct {
     lsi: Symbol.LocalIndex,
     /// The start index of the contiguous sequence of symbol relocations in this UAV.
@@ -390,6 +392,11 @@ const Node = union(enum) {
             return elf.navs.values()[@backingInt(nmi)].lsi;
         }
 
+        /// The size of the contents. The node can be larger.
+        fn size(nmi: NavMapIndex, elf: *Elf) u64 {
+            return Symbol.Id.local(nmi.symbol(elf)).size(elf);
+        }
+
         fn firstSymbolReloc(nmi: NavMapIndex, elf: *const Elf) SymbolReloc.Index {
             return elf.navs.values()[@backingInt(nmi)].first_symbol_reloc;
         }
@@ -554,6 +561,8 @@ const InputArchive = struct {
         uses_len: u32,
         /// Whether the member contains code which runs without a use.
         has_init_fini: bool,
+        /// Whether it is in the program, and has contents in a section with `Section.Contents.array`.
+        has_array_contents: bool = false,
         /// If more than one member defines a symbol, then the one with the lowest value here counts.
         /// `orderInputArchives` populates it.
         order: u32,
@@ -600,6 +609,9 @@ const Section = struct {
     ni: MappedFile.Node.Index,
     /// The last input section which is a header child of `ni`.
     last_input_ni: MappedFile.Node.Index.Optional = .none,
+    /// The offset at which the contents of `last_input_ni` end. The node can be larger.
+    inputs_end: u64 = 0,
+    contents: Contents = .known,
     /// A symbol which is exactly at the start of this section.
     ///
     /// When not emitting a relocatable, or for special section types, this is `.null`.
@@ -632,6 +644,27 @@ const Section = struct {
         /// unnecessary dependency of the output binary on the compiler's host architecture.
         free_head: RelaIndex.Optional,
     },
+
+    const Contents = enum {
+        /// The linker has created the section, and knows what is in it. Unused space is fine everywhere.
+        known,
+        /// The section comes from an input or a `linksection`. Whoever reads it expects that it ends
+        /// where its contents end, so `flushSectionEnds` sets its size.
+        custom,
+        /// Like `custom`, but the name is a valid identifier in C. Programs use such a section as an
+        /// array, from `__start_name` to `__stop_name`. So there is no unused space at all, except for
+        /// alignment: everything in the section is a header child of `ni`.
+        array,
+
+        fn fromName(name: []const u8) Contents {
+            for (name, 0..) |c, i| switch (c) {
+                'a'...'z', 'A'...'Z', '_' => {},
+                '0'...'9' => if (i == 0) return .custom,
+                else => return .custom,
+            };
+            return if (name.len == 0) .custom else .array;
+        }
+    };
 
     const RelaIndex = enum(u32) {
         none,
@@ -1948,7 +1981,7 @@ const SymbolReloc = struct {
                     break :type reloc.target.value(elf) +% addend -% tls_size;
                 },
             },
-            .size => reloc.target.size(elf),
+            .size => reloc.target.size(elf) +% addend,
             .special => return reloc.type.action.special.applyInner(
                 elf,
                 reloc.target,
@@ -4476,7 +4509,7 @@ const Symbol = struct {
 
         fn size(s: Symbol.Id, elf: *Elf) u64 {
             return switch (elf.symPtr(s.resolveAlias(elf).index(elf))) {
-                inline else => |sym| elf.targetLoad(&sym.value),
+                inline else => |sym| elf.targetLoad(&sym.size),
             };
         }
 
@@ -5203,6 +5236,7 @@ fn create(
         .has_incomplete_member = false,
         .one_shot_fixups = .empty,
         .navs = .empty,
+        .array_nav_alignments = .empty,
         .uavs = .empty,
         .lazy = comptime .initFill(.{
             .map = .empty,
@@ -5293,6 +5327,7 @@ pub fn deinit(elf: *Elf) void {
     elf.input_archive_member_by_symbol.deinit(gpa);
     elf.one_shot_fixups.deinit(gpa);
     elf.navs.deinit(gpa);
+    elf.array_nav_alignments.deinit(gpa);
     elf.uavs.deinit(gpa);
     for (&elf.lazy.values) |*lazy| lazy.map.deinit(gpa);
     elf.pending_uavs.deinit(gpa);
@@ -7462,7 +7497,7 @@ fn mapInputSection(elf: *Elf, opts: struct {
             break :parent elf.ni.rodata;
         };
         assert(gop.index == elf.shdrs.items.len);
-        return elf.addSection(parent_node, .{
+        const shndx = try elf.addSection(parent_node, .{
             .name = name,
             .type = .NULL, // because initial size is 0
             .flags = flags: {
@@ -7473,6 +7508,8 @@ fn mapInputSection(elf: *Elf, opts: struct {
             },
             .entsize = std.math.lossyCast(u32, opts.entsize),
         });
+        shndx.get(elf).contents = .fromName(name);
+        return shndx;
     };
     switch (elf.shdrPtr(existing_shndx)) {
         inline else => |shdr| {
@@ -7503,31 +7540,41 @@ fn mapInputSection(elf: *Elf, opts: struct {
     }
     return existing_shndx;
 }
-fn navSection(elf: *Elf, nav_resolved: InternPool.Nav.Resolved) Error!Section.Index {
-    const ip = &elf.base.comp.zcu.?.intern_pool;
+fn navSection(elf: *Elf, zcu: *Zcu, nav_index: InternPool.Nav.Index) Error!Section.Index {
+    const ip = &zcu.intern_pool;
+    const nav_resolved = ip.getNav(nav_index).resolved.?;
     if (nav_resolved.@"linksection".toSlice(ip)) |@"linksection"| {
-        if (elf.mapInputSection(.{
-            .name = @"linksection",
-            .flags = .{
-                .ALLOC = true,
-                .EXECINSTR = ip.isFunctionType(nav_resolved.type),
-                .WRITE = !nav_resolved.@"const",
-                .TLS = elf.base.comp.config.any_non_single_threaded and
-                    nav_resolved.@"threadlocal",
-            },
-            .entsize = 0,
-        })) |shndx| {
-            return shndx;
-        } else |err| switch (err) {
-            else => |e| return e,
-            error.StripSection,
-            error.TlsSectionUnavailable,
-            error.UnsupportedSectionFlags,
-            error.SectionTypeConflict,
-            error.SectionFlagsConflict,
-            => {}, // fall back to default behavior below
-
+        // In position-independent output, the dynamic linker has to write the addresses in a constant.
+        const needs_write = !nav_resolved.@"const" or
+            (zcu.navFileScope(nav_index).mod.?.pic and containsPointer(.fromInterned(nav_resolved.type), zcu));
+        // Everything else can also be in a writable section, if there already is one with the name.
+        for (@as([]const bool, if (needs_write) &.{true} else &.{ false, true })) |write| {
+            if (elf.mapInputSection(.{
+                .name = @"linksection",
+                .flags = .{
+                    .ALLOC = true,
+                    .EXECINSTR = ip.isFunctionType(nav_resolved.type),
+                    .WRITE = write,
+                    .TLS = elf.base.comp.config.any_non_single_threaded and
+                        nav_resolved.@"threadlocal",
+                },
+                .entsize = 0,
+            })) |shndx| {
+                return shndx;
+            } else |err| switch (err) {
+                else => |e| return e,
+                // In an incremental update, the section can be from before it had to be writable.
+                error.SectionFlagsConflict => if (needs_write and zcu.generation > 0) {
+                    zcu.comp.restart_required = true;
+                },
+                error.StripSection,
+                error.TlsSectionUnavailable,
+                error.UnsupportedSectionFlags,
+                error.SectionTypeConflict,
+                => break,
+            }
         }
+        // fall back to default behavior below
     }
     if (elf.base.comp.config.any_non_single_threaded and nav_resolved.@"threadlocal") {
         return elf.shndx.tdata;
@@ -7538,6 +7585,22 @@ fn navSection(elf: *Elf, nav_resolved: InternPool.Nav.Resolved) Error!Section.In
     } else {
         return .data_rel_ro; // TODO: it would be better to use `.rodata` if the NAV value doesn't have relocs
     }
+}
+/// Whether a constant of type `ty` can contain an address.
+fn containsPointer(ty: Type, zcu: *const Zcu) bool {
+    return switch (ty.zigTypeTag(zcu)) {
+        .pointer, .@"anyframe", .frame => true,
+        .optional => containsPointer(ty.optionalChild(zcu), zcu),
+        .error_union => containsPointer(ty.errorUnionPayload(zcu), zcu),
+        .array, .vector => ty.arrayLenIncludingSentinel(zcu) > 0 and containsPointer(ty.childType(zcu), zcu),
+        .@"struct" => for (0..ty.structFieldCount(zcu)) |i| {
+            if (!ty.structFieldIsComptime(i, zcu) and containsPointer(ty.fieldType(i, zcu), zcu)) break true;
+        } else false,
+        .@"union" => for (zcu.typeToUnion(ty).?.field_types.get(&zcu.intern_pool)) |field_ty| {
+            if (containsPointer(.fromInterned(field_ty), zcu)) break true;
+        } else false,
+        else => false,
+    };
 }
 fn navAlignment(zcu: *Zcu, nav_index: InternPool.Nav.Index) Alignment {
     const nav = zcu.intern_pool.getNav(nav_index);
@@ -7566,23 +7629,24 @@ fn updateNavPlacement(elf: *Elf, zcu: *Zcu, nav_index: InternPool.Nav.Index, nmi
     const nav_resolved = zcu.intern_pool.getNav(nav_index).resolved.?;
     const symbol = nmi.symbol(elf).index();
     const old_ni = symbol.ptr(elf).node.unwrap().?;
-    const shndx = try elf.navSection(nav_resolved);
+    const shndx = try elf.navSection(zcu, nav_index);
     const alignment = navAlignment(zcu, nav_index);
     try shndx.ensureAligned(elf, alignment);
     const old_shndx = elf.getNodeShndx(old_ni);
     if (old_shndx == shndx) {
-        if (alignment.order(old_ni.alignment(&elf.mf)).compare(.gt)) {
+        if (elf.array_nav_alignments.getPtr(nmi)) |ptr| {
+            ptr.* = alignment;
+        } else if (alignment.order(old_ni.alignment(&elf.mf)).compare(.gt)) {
             try old_ni.realign(gpa, &elf.mf, alignment);
         }
         return;
     }
+    _ = elf.array_nav_alignments.swapRemove(nmi);
 
     try elf.nodes.ensureUnusedCapacity(gpa, 1);
     try elf.node_global_symbols.ensureUnusedCapacity(gpa, 1);
     elf.resetNodeRelocs(old_ni);
-    const new_ni = elf.addNodeAssumeCapacity(try shndx.get(elf).ni.addFloatingChild(gpa, &elf.mf, .{
-        .alignment = alignment,
-    }), .{ .nav = nmi });
+    const new_ni = elf.addNodeAssumeCapacity(try elf.addNavChild(shndx, nmi, alignment), .{ .nav = nmi });
     elf.moveSymbolToNode(symbol, new_ni, shndx, elf.navType(nav_resolved));
     if (elf.node_global_symbols.fetchSwapRemove(old_ni)) |kv| {
         elf.node_global_symbols.putAssumeCapacityNoClobber(new_ni, kv.value);
@@ -7599,8 +7663,29 @@ fn updateNavPlacement(elf: *Elf, zcu: *Zcu, nav_index: InternPool.Nav.Index, nmi
             if (gsi.findAliaser(elf)) |alias_gsi| try elf.updateTargetDsoRelocs(.global(alias_gsi));
         }
     }
+    // Move the header children after it into its place.
+    if (old_ni.position(&elf.mf) == .header) try old_ni.resizeLeaf(gpa, &elf.mf, 0);
     var old_node = old_ni.toOptional();
     try elf.deleteNode(&old_node);
+}
+fn addNavChild(
+    elf: *Elf,
+    shndx: Section.Index,
+    nmi: Node.NavMapIndex,
+    alignment: Alignment,
+) Error!MappedFile.Node.Index {
+    const gpa = elf.base.comp.gpa;
+    const section = shndx.get(elf);
+    if (section.contents != .array) return section.ni.addFloatingChild(gpa, &elf.mf, .{ .alignment = alignment });
+
+    try elf.array_nav_alignments.put(gpa, nmi, alignment);
+    const last_oni = section.ni.last(&elf.mf);
+    if (last_oni.unwrap()) |last_ni| {
+        // `packArraySections` does this for all, but each change of a size moves everything after it.
+        // Something may still write to the node, for which its size does not count yet.
+        if (elf.mf.writers.first == null) try elf.packArrayNode(section, last_ni, alignment);
+    }
+    return section.ni.addHeaderChildAfter(gpa, &elf.mf, last_oni, .{});
 }
 /// Creates or deletes the runtime relocations of everything which targets `sym_id`, because the symbol
 /// became a TLS symbol or stopped being one, so `classifySymbolValue` has another result. Whatever still
@@ -7654,13 +7739,11 @@ fn navMapIndex(elf: *Elf, zcu: *Zcu, nav_index: InternPool.Nav.Index) Error!Node
     const nav_gop = elf.navs.getOrPutAssumeCapacity(nav_index);
     const nmi: Node.NavMapIndex = @fromBackingInt(@intCast(nav_gop.index));
     if (!nav_gop.found_existing) {
-        const shndx = try elf.navSection(nav.resolved.?);
+        const shndx = try elf.navSection(zcu, nav_index);
         const alignment = navAlignment(zcu, nav_index);
         try shndx.ensureAligned(elf, alignment);
         try elf.nodes.ensureUnusedCapacity(gpa, 1); // `navSection` can add nodes, too
-        const node = elf.addNodeAssumeCapacity(try shndx.get(elf).ni.addFloatingChild(gpa, &elf.mf, .{
-            .alignment = alignment,
-        }), .{ .nav = nmi });
+        const node = elf.addNodeAssumeCapacity(try elf.addNavChild(shndx, nmi, alignment), .{ .nav = nmi });
         nav_gop.value_ptr.* = .{
             .lsi = try elf.addLocalSymbol(.{
                 .node = .wrap(node),
@@ -8175,7 +8258,7 @@ fn planMember(
                 try elf.planMember(plan, queue, next, position)
             else
                 try queue.push(gpa, next);
-        } else if (!elf.isDefinedByDso(name.name, name.version)) {
+        } else if (!elf.isDefinedByDso(name.name, name.version) and !isStartOrStopName(symbol)) {
             try plan.undefined_symbols.put(gpa, symbol, {});
         }
     }
@@ -8281,7 +8364,7 @@ fn hasHarmfulMember(elf: *Elf, plan: *const MemberPlan) bool {
     if (elf.base.comp.config.output_mode == .Lib) return true;
     for (elf.input_archive_members.items, 0..) |*member, i| {
         if (member.input == null or plan.members.contains(@fromBackingInt(@intCast(i)))) continue;
-        if (member.has_init_fini) return true;
+        if (member.has_init_fini or member.has_array_contents) return true;
         for (member.definitions(elf)) |definition| {
             const symbol = definition.name.slice(elf);
             const name = parseVersionedSymbolName(symbol);
@@ -8441,9 +8524,13 @@ fn loadMember(elf: *Elf, mi: InputArchive.Member.Index, plan: *const MemberPlan)
         },
     };
 }
-fn loadMemberInner(elf: *Elf, member: *const InputArchive.Member, fr: *Io.File.Reader) LoadParseInputError!void {
+fn loadMemberInner(elf: *Elf, member: *InputArchive.Member, fr: *Io.File.Reader) LoadParseInputError!void {
+    const first_section = elf.input_sections.items.len;
     try fr.seekTo(member.file_location.offset);
     try elf.loadObject(member.archive.ptr(elf).path, member.name.slice(elf), fr, member.file_location);
+    for (elf.input_sections.items[first_section..]) |*section| {
+        if (elf.getNodeShndx(section.node).get(elf).contents == .array) member.has_array_contents = true;
+    }
 }
 /// Whether `loadNeededMembers` has added the input which contains `node`.
 fn isNeededMember(elf: *Elf, node: MappedFile.Node.Index.Optional) bool {
@@ -8484,6 +8571,128 @@ fn isCommonNeeded(elf: *Elf, gsi: Symbol.Global.Index, plan: *const MemberPlan) 
 fn isAllocatedCommon(elf: *Elf, gsi: Symbol.Global.Index, node: MappedFile.Node.Index.Optional) bool {
     const common = elf.common_globals.getPtr(gsi) orelse return false;
     return common.node != .none and common.node == node;
+}
+/// The global symbol with the name of an array section after `prefix`, if there is one.
+fn arraySectionGlobal(
+    elf: *Elf,
+    shndx: Section.Index,
+    comptime prefix: []const u8,
+) std.mem.Allocator.Error!?Symbol.Global.Index {
+    var bfa_buf: [64]u8 = undefined;
+    var bfa: std.heap.BufferFirstAllocator = .init(&bfa_buf, elf.base.comp.gpa);
+    const allocator = bfa.allocator();
+    const name = try std.fmt.allocPrint(allocator, prefix ++ "{s}", .{shndx.name(elf).slice(elf)});
+    defer allocator.free(name);
+    return elf.globalByName(.{ .name = name, .version = null });
+}
+/// Whether `defineStartStopGlobals` defines the symbol if there is a section with the right name.
+fn isStartOrStopName(name: []const u8) bool {
+    inline for (.{ "__start_", "__stop_" }) |prefix| {
+        if (std.mem.startsWith(u8, name, prefix)) return Section.Contents.fromName(name[prefix.len..]) == .array;
+    }
+    return false;
+}
+/// Defines `__start_name` and `__stop_name` for each array section, if something uses the symbol and
+/// nothing else defines it. They are weak so that the ZCU can still export them.
+fn defineStartStopGlobals(elf: *Elf) Error!void {
+    if (elf.ehdrType() == .REL) return; // whoever links it does that
+    for (0..elf.shdrs.items.len) |i| {
+        const shndx: Section.Index = @fromBackingInt(@intCast(i + 1));
+        const section = shndx.get(elf);
+        if (section.contents != .array or section.ni.first(&elf.mf) == .none) continue;
+        inline for (.{ "__start_", "__stop_" }) |prefix| {
+            if (try elf.arraySectionGlobal(shndx, prefix)) |gsi| if (!gsi.resolveAlias(elf).defined(elf)) {
+                const gpa = elf.base.comp.gpa;
+                const name = try gpa.dupe(u8, gsi.rawName(elf).slice(elf));
+                defer gpa.free(name);
+                const defined_gsi = elf.addGlobalSymbol(.{
+                    .node = .wrap(section.ni),
+                    .name = name,
+                    .value = shndx.vaddr(elf), // `flushSectionEnds` sets that of `__stop_name`
+                    .size = 0,
+                    .type = .NOTYPE,
+                    .bind = .weak,
+                    .visibility = .PROTECTED, // each shared library has its own
+                    .shndx = shndx,
+                }) catch |err| switch (err) {
+                    error.MultipleDefinitions => unreachable, // checked above
+                    error.MultipleDefaultVersions => unreachable, // the name has no version
+                    error.UndefinedDefaultVersion => unreachable, // shndx is not `.UNDEF`
+                    else => |e| return e,
+                };
+                assert(defined_gsi == gsi);
+            };
+        }
+    }
+}
+/// Sets the size of each section which is not only for the linker to the end of its contents, without the
+/// unused space of its node. Must be called when everything is at its final place.
+fn flushSectionEnds(elf: *Elf) std.mem.Allocator.Error!void {
+    for (elf.shdrs.items, 1..) |*section, i| {
+        if (section.contents == .known) continue;
+        const shndx: Section.Index = @fromBackingInt(@intCast(i));
+        const end: u64 = end: {
+            const last_ni = section.ni.last(&elf.mf).unwrap() orelse break :end 0;
+            if (section.last_input_ni == last_ni.toOptional()) break :end section.inputs_end;
+            const offset, const size = last_ni.location(&elf.mf).resolve(&elf.mf);
+            break :end offset + switch (elf.getNode(last_ni)) {
+                .nav => |nmi| nmi.size(elf),
+                else => size,
+            };
+        };
+        shndx.setSize(elf, end);
+        if (section.contents != .array or elf.ehdrType() == .REL) continue;
+        const stop_gsi = try elf.arraySectionGlobal(shndx, "__stop_") orelse continue;
+        // Otherwise something else defines it.
+        if (stop_gsi.ptr(elf).symtab_index.ptr(elf).node == section.ni.toOptional())
+            Symbol.Id.global(stop_gsi).flushMoved(elf, shndx.vaddr(elf) + end);
+    }
+}
+/// Sets the size of a header child of `section` so that it ends where its contents end, or if something
+/// comes after it, where that is aligned. There is no other space between header nodes.
+fn packArrayNode(
+    elf: *Elf,
+    section: *const Section,
+    ni: MappedFile.Node.Index,
+    next_alignment: Alignment,
+) Error!void {
+    const offset, _ = ni.location(&elf.mf).resolve(&elf.mf);
+    const end = if (section.last_input_ni == ni.toOptional())
+        section.inputs_end
+    else
+        offset + elf.getNode(ni).nav.size(elf);
+    try ni.resizeLeaf(elf.base.comp.gpa, &elf.mf, next_alignment.forward(end) - offset);
+}
+/// Removes the unused space from sections which a program uses as an array. Inputs do not have any, but
+/// the nodes of the ZCU do, and an incremental update can change their sizes.
+fn packArraySections(elf: *Elf) Error!void {
+    const comp = elf.base.comp;
+    const zcu = comp.zcu orelse return;
+    for (elf.shdrs.items, 1..) |*section, i| {
+        if (section.contents != .array) continue;
+        const shndx: Section.Index = @fromBackingInt(@intCast(i));
+
+        // In an incremental update, the program must not find what is not part of it any more.
+        const check_contents = zcu.generation > 0 and
+            (elf.ehdrType() == .REL or // whoever links it can use the section
+                try elf.arraySectionGlobal(shndx, "__start_") != null or
+                try elf.arraySectionGlobal(shndx, "__stop_") != null);
+        if (check_contents and section.ni.first(&elf.mf) == .none) comp.restart_required = true;
+
+        var next_oni = section.last_input_ni;
+        if (next_oni == .none) next_oni = section.ni.first(&elf.mf);
+        while (next_oni.unwrap()) |ni| {
+            next_oni = ni.next(&elf.mf);
+            if (check_contents and section.last_input_ni != ni.toOptional()) {
+                if (!try isNavReachable(zcu, elf.getNode(ni).nav.nav(elf))) comp.restart_required = true;
+            }
+            const next_alignment: Alignment = if (next_oni.unwrap()) |next_ni|
+                elf.array_nav_alignments.get(elf.getNode(next_ni).nav).?
+            else
+                .@"1";
+            try elf.packArrayNode(section, ni, next_alignment);
+        }
+    }
 }
 /// Allocates the common symbols which nothing else defines. Weak definitions do not count.
 fn defineCommonGlobals(elf: *Elf, plan: *const MemberPlan) Error!void {
@@ -8873,7 +9082,12 @@ fn loadObject(
                     std.math.ceilPowerOfTwoAssert(usize, @intCast(@max(section.shdr.addralign, 1))),
                 );
                 try opts.shndx.ensureAligned(elf, need_align);
-                const add_node_opts: MappedFile.Node.AddOptions = .{
+                // Then the node ends where its contents end, and `packArrayNode` aligns what comes next.
+                const is_packed = opts.node_fixed and opts.shndx.get(elf).contents != .known;
+                const add_node_opts: MappedFile.Node.AddOptions = if (is_packed) .{
+                    .size = section.shdr.size,
+                    .moved = true,
+                } else .{
                     .size = need_align.forward(section.shdr.size),
                     .alignment = need_align,
                     .moved = true, // see assert at end of `flushInputSection`
@@ -8882,6 +9096,8 @@ fn loadObject(
                 const ni = elf.addNodeAssumeCapacity(
                     if (opts.node_fixed) ni: {
                         const dest_section = opts.shndx.get(elf);
+                        if (is_packed) if (dest_section.last_input_ni.unwrap()) |last_input_ni|
+                            try elf.packArrayNode(dest_section, last_input_ni, need_align);
                         // Other header nodes must be after all input sections: see `prelinkInner`.
                         const input_ni = try dest_section.ni.addHeaderChildAfter(
                             gpa,
@@ -8890,6 +9106,8 @@ fn loadObject(
                             add_node_opts,
                         );
                         dest_section.last_input_ni = .wrap(input_ni);
+                        const input_offset, _ = input_ni.location(&elf.mf).resolve(&elf.mf);
+                        dest_section.inputs_end = input_offset + section.shdr.size;
                         break :ni input_ni;
                     } else try opts.shndx.get(elf).ni.addFloatingChild(gpa, &elf.mf, add_node_opts),
                     .{ .input_section = @fromBackingInt(@intCast(elf.input_sections.items.len)) },
@@ -11821,6 +12039,16 @@ fn setUnknownGlobalBind(elf: *Elf, gsi: Symbol.Global.Index, bind: std.elf.STB) 
         }),
     }
 }
+fn isNavReachable(zcu: *Zcu, nav_index: InternPool.Nav.Index) std.mem.Allocator.Error!bool {
+    const ip = &zcu.intern_pool;
+    const resolved = ip.getNav(nav_index).resolved orelse return false;
+    if (resolved.value == .none) return false;
+    return switch (ip.indexToKey(resolved.value)) {
+        .@"extern" => false, // the node is from before
+        .func => zcu.isReachable(.wrap(.{ .func = ip.unwrapCoercedFunc(resolved.value) })),
+        else => zcu.isReachable(.wrap(.{ .nav_val = nav_index })),
+    };
+}
 /// If something must refer to `node` for it to be used, adds the symbol of `node` to `symbols`.
 fn isNodeUsed(
     elf: *Elf,
@@ -11831,14 +12059,7 @@ fn isNodeUsed(
     const ip = &zcu.intern_pool;
     switch (elf.getNode(node)) {
         .nav => |nmi| {
-            const nav_index = nmi.nav(elf);
-            const resolved = ip.getNav(nav_index).resolved orelse return false;
-            if (resolved.value == .none) return false;
-            return switch (ip.indexToKey(resolved.value)) {
-                .@"extern" => false, // the node is from before
-                .func => zcu.isReachable(.wrap(.{ .func = ip.unwrapCoercedFunc(resolved.value) })),
-                else => zcu.isReachable(.wrap(.{ .nav_val = nav_index })),
-            };
+            return isNavReachable(zcu, nmi.nav(elf));
         },
         inline .uav, .lazy_code, .lazy_const_data => |mi| {
             if (elf.node_global_symbols.contains(node)) return true; // the ZCU exports it
@@ -11883,6 +12104,7 @@ fn flushInner(
     defer plan.deinit(comp.gpa);
     try elf.loadNeededMembers(&plan, &got_uses);
     if (!plan.any_failed) try elf.defineCommonGlobals(&plan);
+    try elf.defineStartStopGlobals();
     try elf.addUntypedCalls();
 
     var any_undefined = plan.any_failed;
@@ -11908,8 +12130,10 @@ fn flushInner(
     }
 
     try elf.prepareDynamic();
+    try elf.packArraySections();
 
     while (try elf.idle()) {}
+    try elf.flushSectionEnds();
 
     assert(elf.input_pending_index == elf.inputs.items.len);
     assert(elf.input_section_pending_index == elf.input_sections.items.len);

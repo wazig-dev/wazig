@@ -23,6 +23,8 @@ pub fn build(b: *Build) void {
     addOne(b, test_step, x86_64_linux_target, true, .static, false, true, "elf2-hello-llvm-static-libc");
 
     addArchives(b, test_step, x86_64_linux_target);
+    for ([_]bool{ false, true }) |use_llvm| for ([_]bool{ false, true }) |pie|
+        addSections(b, test_step, x86_64_linux_target, use_llvm, pie);
 
     for ([_]bool{ false, true }) |use_new_linker| for ([_]bool{ false, true }) |pie| {
         addWeakExterns(b, test_step, x86_64_linux_target, .static, use_new_linker, pie);
@@ -30,6 +32,39 @@ pub fn build(b: *Build) void {
             addWeakExterns(b, test_step, b.graph.host, .dynamic, use_new_linker, pie);
     };
     for ([_]bool{ false, true }) |use_llvm| addStackTrace(b, test_step, x86_64_linux_target, use_llvm);
+}
+
+/// A program can use a section as an array, so it must not contain anything else.
+fn addSections(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget, use_llvm: bool, pie: bool) void {
+    const exe = b.addExecutable(.{
+        .name = b.fmt("elf2-sections-{s}{s}", .{ if (use_llvm) "llvm" else "selfhosted", if (pie) "-pie" else "" }),
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("sections/main.zig"),
+            .target = target,
+            .optimize = .debug,
+            .link_libc = true,
+        }),
+        .linkage = .static,
+    });
+    exe.use_llvm = use_llvm;
+    exe.use_new_linker = true;
+    exe.pie = pie;
+    exe.root_module.addCSourceFiles(.{ .files = &.{ "sections/first.c", "sections/second.c" } });
+
+    const run = b.addRunArtifact(exe);
+    run.expectExitCode(0);
+    run.expectStdOutEqual("5 entries 351, numbers 16846022, counters 38 true, aligned true, missing false\n");
+    run.skip_foreign_checks = true;
+    test_step.dependOn(&run.step);
+
+    const check = b.addExecutable(.{
+        .name = "check",
+        .root_module = b.createModule(.{ .root_source_file = b.path("sections/check.zig"), .target = b.graph.host }),
+    });
+    const run_check = b.addRunArtifact(check);
+    run_check.addArtifactArg(exe);
+    run_check.expectExitCode(0);
+    test_step.dependOn(&run_check.step);
 }
 
 /// A weak extern is null if nothing defines it. Only the dynamic linker knows about all shared libraries.
