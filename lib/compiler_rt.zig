@@ -328,7 +328,15 @@ pub const @"f64" = switch (std.zig.target.compilerRtFloatAbi(&builtin.target, 64
 pub const @"f80" = switch (std.zig.target.compilerRtFloatAbi(&builtin.target, 80)) {
     .hard => hardFloatAbi(f80),
     .soft => struct {
-        pub const Abi = extern struct { mantissa: u64, exponent: u16 };
+        /// The bytes are those of a `u80`.
+        pub const Abi = switch (builtin.cpu.arch.endian()) {
+            .big => extern struct {
+                padding: [std.mem.alignForward(usize, 10, @alignOf(u64)) - 10]u8 = undefined,
+                exponent: u16,
+                mantissa: u64,
+            },
+            .little => extern struct { mantissa: u64, exponent: u16 },
+        };
         const Repr = packed struct { mantissa: u64, exponent: u16 };
         pub inline fn toAbi(raw: f80) Abi {
             const repr: Repr = @bitCast(raw);

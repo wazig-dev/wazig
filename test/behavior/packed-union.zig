@@ -257,7 +257,6 @@ test "integer in the same packed union as an f80" {
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
-    if (builtin.cpu.arch.endian() == .big) return error.SkipZigTest; // https://github.com/wazig-dev/wazig/issues/308
 
     const S = struct {
         noinline fn fillStack(byte: u8) void {

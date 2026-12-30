@@ -4282,7 +4282,12 @@ pub fn atomicPtrAlignment(
             };
             return error.FloatTooBig;
         }
-        return .none;
+        // An `f80` or `f128` that C does not have can have less alignment than the integer that the
+        // instructions use.
+        const int_alignment: Alignment = .fromByteUnits(
+            std.zig.target.intAlignment(target, @intCast(ty.abiSize(zcu) * 8)),
+        );
+        return if (int_alignment.compareStrict(.gt, ty.abiAlignment(zcu))) int_alignment else .none;
     }
     if (switch (ty.zigTypeTag(zcu)) {
         .int, .@"enum" => true,

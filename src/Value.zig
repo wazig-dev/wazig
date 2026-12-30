@@ -299,13 +299,19 @@ pub fn writeToMemory(val: Value, zcu: *const Zcu, buffer: []u8) error{
                 16 => std.mem.writeInt(u16, buffer[0..2], @bitCast(val.toFloat(f16, zcu)), endian),
                 32 => std.mem.writeInt(u32, buffer[0..4], @bitCast(val.toFloat(f32, zcu)), endian),
                 64 => std.mem.writeInt(u64, buffer[0..8], @bitCast(val.toFloat(f64, zcu)), endian),
-                80 => std.mem.writeInt(u80, buffer[0..10], @bitCast(val.toFloat(f80, zcu)), endian),
+                80 => {
+                    // The same bytes as a `u80`.
+                    const total_bytes: usize = @intCast(ty.abiSize(zcu));
+                    const offset = switch (endian) {
+                        .big => total_bytes - 10,
+                        .little => 0,
+                    };
+                    @memset(buffer[0..total_bytes], 0); // padding
+                    std.mem.writeInt(u80, buffer[offset..][0..10], @bitCast(val.toFloat(f80, zcu)), endian);
+                },
                 128 => std.mem.writeInt(u128, buffer[0..16], @bitCast(val.toFloat(f128, zcu)), endian),
                 else => unreachable,
             }
-            const float_bytes = @divExact(float_bits, 8);
-            const total_bytes: usize = @intCast(ty.abiSize(zcu));
-            @memset(buffer[float_bytes..total_bytes], 0); // padding
         },
         .array => {
             const aggregate = ip.indexToKey(val.toIntern()).aggregate;

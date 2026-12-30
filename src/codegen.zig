@@ -470,8 +470,10 @@ pub fn generateSymbol(
             .f32 => |f32_val| try w.writeInt(u32, @bitCast(f32_val), endian),
             .f64 => |f64_val| try w.writeInt(u64, @bitCast(f64_val), endian),
             .f80 => |f80_val| {
+                const padding = abi_size - 10;
+                if (endian == .big) try w.splatByteAll(0, padding);
                 try w.writeInt(u80, @bitCast(f80_val), endian);
-                try w.splatByteAll(0, abi_size - 10);
+                if (endian == .little) try w.splatByteAll(0, padding);
             },
             .f128 => |f128_val| switch (Type.fromInterned(float.ty).floatBits(target)) {
                 else => unreachable,

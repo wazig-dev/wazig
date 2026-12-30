@@ -514,7 +514,13 @@ const PackValueBytes = struct {
                 16 => return pt.floatValue(want_ty, @as(f16, @bitCast(std.mem.readInt(u16, bytes[0..2], endian)))),
                 32 => return pt.floatValue(want_ty, @as(f32, @bitCast(std.mem.readInt(u32, bytes[0..4], endian)))),
                 64 => return pt.floatValue(want_ty, @as(f64, @bitCast(std.mem.readInt(u64, bytes[0..8], endian)))),
-                80 => return pt.floatValue(want_ty, @as(f80, @bitCast(std.mem.readInt(u80, bytes[0..10], endian)))),
+                80 => {
+                    const offset: usize = switch (endian) {
+                        .big => @intCast(want_ty.abiSize(zcu) - 10),
+                        .little => 0,
+                    };
+                    return pt.floatValue(want_ty, @as(f80, @bitCast(std.mem.readInt(u80, bytes[offset..][0..10], endian))));
+                },
                 128 => return pt.floatValue(want_ty, @as(f128, @bitCast(std.mem.readInt(u128, bytes[0..16], endian)))),
                 else => unreachable,
             },

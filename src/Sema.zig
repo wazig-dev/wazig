@@ -22939,7 +22939,7 @@ fn checkNumericType(
     }
 }
 
-/// Returns the casted pointer.
+/// Returns the casted pointer. For a run time instruction, use `runtimeAtomicPtr` too.
 fn checkAtomicPtrOperand(
     sema: *Sema,
     block: *Block,
@@ -22953,7 +22953,7 @@ fn checkAtomicPtrOperand(
     const zcu = pt.zcu;
     try sema.ensureLayoutResolved(elem_ty, elem_ty_src, .ptr_access);
     var diag: Zcu.AtomicPtrAlignmentDiagnostics = .{};
-    const alignment = zcu.atomicPtrAlignment(elem_ty, &diag) catch |err| switch (err) {
+    _ = zcu.atomicPtrAlignment(elem_ty, &diag) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         error.FloatTooBig => return sema.fail(
             block,
@@ -22977,10 +22977,7 @@ fn checkAtomicPtrOperand(
 
     var wanted_ptr_data: InternPool.Key.PtrType = .{
         .child = elem_ty.toIntern(),
-        .flags = .{
-            .alignment = alignment,
-            .is_const = ptr_const,
-        },
+        .flags = .{ .is_const = ptr_const },
     };
 
     const ptr_ty = sema.typeOf(ptr);
@@ -23001,6 +22998,29 @@ fn checkAtomicPtrOperand(
     const casted_ptr = try sema.coerce(block, wanted_ptr_ty, ptr, ptr_src);
 
     return casted_ptr;
+}
+
+/// Checks the alignment that the instruction needs. An operation that happens at comptime doesn't need it.
+///
+/// `ptr` is the result of `checkAtomicPtrOperand` for `uncasted_ptr`.
+fn runtimeAtomicPtr(
+    sema: *Sema,
+    block: *Block,
+    ptr: Air.Inst.Ref,
+    uncasted_ptr: Air.Inst.Ref,
+    ptr_src: LazySrcLoc,
+) CompileError!Air.Inst.Ref {
+    const pt = sema.pt;
+    const zcu = pt.zcu;
+    var wanted_ptr_data = sema.typeOf(ptr).ptrInfo(zcu);
+    var diag: Zcu.AtomicPtrAlignmentDiagnostics = .{};
+    const alignment = zcu.atomicPtrAlignment(.fromInterned(wanted_ptr_data.child), &diag) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        error.FloatTooBig, error.IntTooBig, error.BadType => unreachable, // checked by `checkAtomicPtrOperand`
+    };
+    if (alignment == .none) return ptr;
+    wanted_ptr_data.flags.alignment = alignment;
+    return sema.coerce(block, try pt.ptrType(wanted_ptr_data), uncasted_ptr, ptr_src);
 }
 
 fn checkPtrIsNotComptimeMutable(
@@ -23363,7 +23383,7 @@ fn zirCmpxchg(
         .data = .{ .ty_pl = .{
             .ty = result_ty,
             .payload = try sema.addExtra(Air.Cmpxchg{
-                .ptr = ptr,
+                .ptr = try sema.runtimeAtomicPtr(block, ptr, uncasted_ptr, ptr_src),
                 .expected_value = expected_value,
                 .new_value = new_value,
                 .flags = flags,
@@ -23814,7 +23834,7 @@ fn zirAtomicLoad(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!
     return block.addInst(.{
         .tag = .atomic_load,
         .data = .{ .atomic_load = .{
-            .ptr = ptr,
+            .ptr = try sema.runtimeAtomicPtr(block, ptr, uncasted_ptr, ptr_src),
             .order = order,
         } },
     });
@@ -23894,7 +23914,7 @@ fn zirAtomicRmw(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!A
     return block.addInst(.{
         .tag = .atomic_rmw,
         .data = .{ .pl_op = .{
-            .operand = ptr,
+            .operand = try sema.runtimeAtomicPtr(block, ptr, uncasted_ptr, ptr_src),
             .payload = try sema.addExtra(Air.AtomicRmw{
                 .operand = operand,
                 .flags = flags,
@@ -23934,7 +23954,10 @@ fn zirAtomicStore(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError
         .seq_cst => .atomic_store_seq_cst,
     };
 
-    return sema.storePtr2(block, src, ptr, ptr_src, operand, operand_src, air_tag);
+    const is_comptime = block.isComptime() or
+        if (sema.resolveValue(ptr)) |ptr_val| sema.isComptimeMutablePtr(ptr_val) else false;
+    const store_ptr = if (is_comptime) ptr else try sema.runtimeAtomicPtr(block, ptr, uncasted_ptr, ptr_src);
+    return sema.storePtr2(block, src, store_ptr, ptr_src, operand, operand_src, air_tag);
 }
 
 fn zirMulAdd(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {

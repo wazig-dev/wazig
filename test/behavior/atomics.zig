@@ -195,22 +195,23 @@ test "atomicrmw with floats" {
     if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest; // TODO
 
-    try testAtomicRmwFloat();
-    try comptime testAtomicRmwFloat();
+    try testAtomicRmwFloat(f32);
+    try comptime testAtomicRmwFloat(f32);
+    if (builtin.zig_backend == .stage2_llvm) try testAtomicRmwFloat(f16);
 }
 
-fn testAtomicRmwFloat() !void {
-    var x: f32 = 0;
+fn testAtomicRmwFloat(comptime T: type) !void {
+    var x: T = 0;
     try expect(x == 0);
-    _ = @atomicRmw(f32, &x, .Xchg, 1, .seq_cst);
+    _ = @atomicRmw(T, &x, .Xchg, 1, .seq_cst);
     try expect(x == 1);
-    _ = @atomicRmw(f32, &x, .Add, 5, .seq_cst);
+    _ = @atomicRmw(T, &x, .Add, 5, .seq_cst);
     try expect(x == 6);
-    _ = @atomicRmw(f32, &x, .Sub, 2, .seq_cst);
+    _ = @atomicRmw(T, &x, .Sub, 2, .seq_cst);
     try expect(x == 4);
-    _ = @atomicRmw(f32, &x, .Max, 13, .seq_cst);
+    _ = @atomicRmw(T, &x, .Max, 13, .seq_cst);
     try expect(x == 13);
-    _ = @atomicRmw(f32, &x, .Min, 42, .seq_cst);
+    _ = @atomicRmw(T, &x, .Min, 42, .seq_cst);
     try expect(x == 13);
 }
 
@@ -587,6 +588,48 @@ fn testAtomicLoadStoreFloat(comptime T: type) !void {
     @atomicStore(T, &x, 0.125, .seq_cst);
     try expect(@atomicLoad(T, &x, .seq_cst) == 0.125);
     try expect(x == 0.125);
+}
+
+test "atomic operations with floats of 80 and 128 bits" {
+    if (!supports_128_bit_atomics) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_c) return error.SkipZigTest; // C compilers do not support `f80` here.
+    if (builtin.zig_backend == .stage2_x86_64) return error.SkipZigTest; // TODO
+
+    inline for (.{ f80, f128, c_longdouble }) |T| {
+        try testAtomicWideFloat(T);
+        try comptime testAtomicWideFloat(T);
+
+        // The normal alignment is enough if there is no instruction for it.
+        const constant: T = 1.5;
+        comptime var x: T = @atomicLoad(T, &constant, .seq_cst);
+        try expect(@atomicRmw(T, &x, .Add, 1, .seq_cst) == 1.5);
+        try expect(@atomicLoad(T, &x, .seq_cst) == 2.5);
+        @atomicStore(T, &x, -4, .seq_cst);
+        try expect(x == -4 and @atomicLoad(T, &constant, .seq_cst) == 1.5);
+    }
+}
+
+fn testAtomicWideFloat(comptime T: type) !void {
+    // An `f80` or `f128` that C does not have on the target can have less alignment than the instructions need.
+    var x: T align(16) = 1.5;
+    try expect(@atomicLoad(T, &x, .acquire) == 1.5);
+    @atomicStore(T, &x, -2.25, .release);
+    try expect(@atomicRmw(T, &x, .Xchg, 4, .seq_cst) == -2.25);
+    try expect(@atomicRmw(T, &x, .Add, 0.5, .seq_cst) == 4);
+    try expect(@atomicRmw(T, &x, .Sub, 6, .acq_rel) == 4.5);
+    try expect(@atomicRmw(T, &x, .Max, 3, .monotonic) == -1.5);
+    try expect(@atomicRmw(T, &x, .Max, 1, .acquire) == 3);
+    try expect(@atomicRmw(T, &x, .Min, -7, .release) == 3);
+    try expect(@atomicRmw(T, &x, .Min, 7, .seq_cst) == -7);
+    try expect(x == -7);
+
+    if (T != c_longdouble) {
+        const Packed = packed struct { x: T };
+        var p: Packed = .{ .x = 2 };
+        try expect(@atomicRmw(T, &p.x, .Add, 1, .seq_cst) == 2);
+        try expect(@atomicLoad(Packed, &p, .seq_cst).x == 3);
+    }
 }
 
 test "atomic operations keep the padding bits of integers" {

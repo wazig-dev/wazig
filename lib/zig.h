@@ -5871,7 +5871,11 @@ typedef uint64_t zig_f64;
 #define zig_init_special_f80(sign, name, arg, repr) zig_make_special_f80(sign, name, arg, repr)
 #ifdef ZIG_TARGET_SOFT_COMPILER_RT_F80_ABI
 #undef zig_has_f80
+#if zig_little_endian
 typedef struct { uint64_t mantissa; uint16_t exponent; } zig_f80;
+#else
+typedef struct { uint8_t padding[zig_alignOf(uint64_t) - 10 % zig_alignOf(uint64_t)]; uint16_t exponent; uint64_t mantissa; } zig_f80;
+#endif
 #define zig_init_repr_f80(mantissa, exponent) { .mant##issa = mantissa, .expo##nent = exponent }
 #define zig_make_repr_f80(mantissa, exponent) (zig_f80)zig_init_repr_f80(mantissa, exponent)
 #define zig_mantissa_repr_f80(arg) (arg).mantissa

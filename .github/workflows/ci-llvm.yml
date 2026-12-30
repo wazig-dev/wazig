@@ -302,6 +302,15 @@ jobs:
               --test-cmd qemu-aarch64-static --test-cmd-bin "test/behavior/$file.zig"
           done
 
+      # On these targets, LLVM has no `f80`. aarch64 has 128-bit atomics, and s390x is big-endian.
+      - name: Run the behavior tests for floats with the LLVM backend for aarch64 and s390x
+        if: *after-setup
+        run: |
+          "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target aarch64-linux \
+            --test-cmd qemu-aarch64-static --test-cmd-bin test/behavior/atomics.zig
+          "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target s390x-linux \
+            --test-cmd qemu-s390x-static --test-cmd-bin test/behavior/floatop.zig
+
       # The LLVM backend had bugs that only show up with optimizations.
       - name: Run the C ABI tests for x86_64 and aarch64
         if: *after-setup

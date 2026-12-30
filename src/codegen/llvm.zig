@@ -2845,21 +2845,43 @@ pub const Object = struct {
         const zcu = o.zcu;
         const target = zcu.getTarget();
         assert(std.zig.target.compilerRtFloatAbi(target, 80) == .soft);
-        // Current compiler rt soft abi, which is not yet affected by endianness for simplicity:
+        // Current compiler rt soft abi:
         //
+        //     #if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+        //     typedef struct { uint8_t padding[]; uint16_t exponent; uint64_t mantissa; } f80;
+        //     #else
         //     typedef struct { uint64_t mantissa; uint16_t exponent; } f80;
+        //     #endif
         //
+        // These are the bytes of a `u80`: a pointer to the only field of a packed struct can be a `*f80`,
+        // but the struct is stored as a `u80`.
+        const size = Type.f80.abiSize(zcu);
+        const endian = target.cpu.arch.endian();
         var layout: SoftF80Layout = .{
             .alignment = Type.f80.abiAlignment(zcu),
-            .mantissa_offset = undefined,
-            .exponent_offset = undefined,
+            .mantissa_offset = switch (endian) {
+                .big => size - 8,
+                .little => 0,
+            },
+            .exponent_offset = switch (endian) {
+                .big => size - 10,
+                .little => 8,
+            },
             .llvm_fields_len = 0,
         };
         var offset: u64 = 0;
-        for ([2]SoftF80Layout.LlvmFieldTag{ .mantissa, .exponent }, [2]Type{ .u64, .u16 }) |field_tag, field_type| {
+        for (@as([2]SoftF80Layout.LlvmFieldTag, switch (endian) {
+            .big => .{ .exponent, .mantissa },
+            .little => .{ .mantissa, .exponent },
+        })) |field_tag| {
+            const field_type: Type, const field_offset = switch (field_tag) {
+                .mantissa => .{ .u64, layout.mantissa_offset },
+                .exponent => .{ .u16, layout.exponent_offset },
+                .padding => unreachable,
+            };
             const field_align = field_type.abiAlignment(zcu);
             assert(field_align.compareStrict(.lte, layout.alignment));
-            const field_offset = field_align.forward(offset);
+            assert(field_align.check(field_offset));
             switch (field_offset - offset) {
                 0 => {},
                 else => |padding| {
@@ -2870,11 +2892,6 @@ pub const Object = struct {
                     layout.llvm_fields_len += 1;
                 },
             }
-            switch (field_tag) {
-                .mantissa => layout.mantissa_offset = field_offset,
-                .exponent => layout.exponent_offset = field_offset,
-                .padding => unreachable,
-            }
             if (layout.llvm_fields_len < opts.llvm_field_tags_buf.len)
                 opts.llvm_field_tags_buf[layout.llvm_fields_len] = field_tag;
             if (layout.llvm_fields_len < opts.llvm_field_types_buf.len)
@@ -2883,7 +2900,7 @@ pub const Object = struct {
             offset = field_offset + field_type.abiSize(zcu);
         }
         const end = layout.alignment.forward(offset);
-        assert(end == Type.f80.abiSize(zcu));
+        assert(end == size);
         switch (end - offset) {
             0 => {},
             else => |padding| {

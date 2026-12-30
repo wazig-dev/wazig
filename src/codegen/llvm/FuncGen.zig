@@ -6589,7 +6589,6 @@ fn airAtomicRmw(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Va
     const op = toLlvmAtomicRmwBinOp(extra.op(), is_signed_int, is_float);
     const ordering = toLlvmAtomicOrdering(extra.ordering());
     const llvm_abi_ty = try self.getAtomicAbiType(operand_ty, op == .xchg);
-    const llvm_operand_ty = try o.lowerType(operand_ty, .as_value);
 
     const access_kind: Builder.MemoryAccessKind =
         if (ptr_ty.isVolatilePtr(zcu)) .@"volatile" else .normal;
@@ -6597,23 +6596,24 @@ fn airAtomicRmw(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Va
 
     self.maybeMarkAllowZeroAccess(ptr_ty.ptrInfo(zcu));
 
+    if (is_float and op != .xchg and
+        (llvm_abi_ty != .none or !intrinsicsAllowed(.libc, operand_ty, zcu.getTarget())))
+    {
+        return self.buildAtomicRmwFloatLoop(extra.op(), access_kind, ptr, ptr_alignment, operand, operand_ty, ordering);
+    }
+
     if (llvm_abi_ty != .none) {
         // operand needs widening and truncating or bitcasting.
-        return self.wip.cast(if (is_float) .bitcast else .trunc, try self.wip.atomicrmw(
+        return self.fromAtomicAbiType(try self.wip.atomicrmw(
             access_kind,
             op,
             ptr,
-            try self.wip.cast(
-                if (is_float) .bitcast else paddedIntCast(operand_ty, zcu),
-                operand,
-                llvm_abi_ty,
-                "",
-            ),
+            try self.toAtomicAbiType(operand, operand_ty, llvm_abi_ty),
             self.sync_scope,
             ordering,
             ptr_alignment,
             "",
-        ), llvm_operand_ty, "");
+        ), operand_ty);
     }
 
     // If we are storing a pointer we need to convert to and from a plain old integer.
@@ -6635,9 +6635,58 @@ fn airAtomicRmw(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Va
 
     // ...and then convert the result back.
     switch (operand_ty.zigTypeTag(zcu)) {
-        .pointer => return self.wip.cast(.inttoptr, raw_result, llvm_operand_ty, ""),
+        .pointer => return self.wip.cast(.inttoptr, raw_result, try o.lowerType(operand_ty, .as_value), ""),
         else => return raw_result,
     }
+}
+
+/// For floats that LLVM cannot calculate with on this target, so `atomicrmw` doesn't support them.
+fn buildAtomicRmwFloatLoop(
+    fg: *FuncGen,
+    op: std.lang.AtomicRmwOp,
+    access_kind: Builder.MemoryAccessKind,
+    ptr: Builder.Value,
+    ptr_alignment: Builder.Alignment,
+    operand: Builder.Value,
+    ty: Type,
+    ordering: Builder.AtomicOrdering,
+) Allocator.Error!Builder.Value {
+    const llvm_abi_ty = try fg.getAtomicAbiType(ty, true);
+    const first = try fg.wip.loadAtomic(access_kind, llvm_abi_ty, ptr, fg.sync_scope, .monotonic, ptr_alignment, "");
+    const entry_block = fg.wip.cursor.block;
+    const loop_block = try fg.wip.block(2, "AtomicRmwLoop");
+    const done_block = try fg.wip.block(1, "AtomicRmwDone");
+    _ = try fg.wip.br(loop_block);
+
+    fg.wip.cursor = .{ .block = loop_block };
+    const expected = try fg.wip.phi(llvm_abi_ty, "");
+    const old = try fg.fromAtomicAbiType(expected.toValue(), ty);
+    const new = switch (op) {
+        .Add => try fg.buildFloatOp(.add, .normal, ty, 2, .{ old, operand }),
+        .Sub => try fg.buildFloatOp(.sub, .normal, ty, 2, .{ old, operand }),
+        .Max => try fg.buildFloatOp(.fmax, .normal, ty, 2, .{ old, operand }),
+        .Min => try fg.buildFloatOp(.fmin, .normal, ty, 2, .{ old, operand }),
+        .Xchg, .And, .Nand, .Or, .Xor => unreachable,
+    };
+    const result = try fg.wip.cmpxchg(
+        .weak,
+        access_kind,
+        ptr,
+        expected.toValue(),
+        try fg.toAtomicAbiType(new, ty, llvm_abi_ty),
+        fg.sync_scope,
+        ordering,
+        .monotonic,
+        ptr_alignment,
+        "",
+    );
+    const actual = try fg.wip.extractValue(result, &.{0}, "");
+    const success_bit = try fg.wip.extractValue(result, &.{1}, "");
+    expected.finish(&.{ first, actual }, &.{ entry_block, fg.wip.cursor.block }, &fg.wip);
+    _ = try fg.wip.brCond(success_bit, done_block, loop_block, .none);
+
+    fg.wip.cursor = .{ .block = done_block };
+    return old;
 }
 
 fn airAtomicLoad(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Value {
@@ -6657,7 +6706,6 @@ fn airAtomicLoad(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.V
         Type.fromInterned(info.child).abiAlignment(zcu)).toLlvm();
     const access_kind: Builder.MemoryAccessKind =
         if (info.flags.is_volatile) .@"volatile" else .normal;
-    const elem_llvm_ty = try o.lowerType(elem_ty, .as_value);
 
     self.maybeMarkAllowZeroAccess(info);
 
@@ -6672,11 +6720,11 @@ fn airAtomicLoad(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.V
             ptr_alignment,
             "",
         );
-        return self.wip.cast(.trunc, loaded, elem_llvm_ty, "");
+        return self.fromAtomicAbiType(loaded, elem_ty);
     }
     return self.wip.loadAtomic(
         access_kind,
-        elem_llvm_ty,
+        try o.lowerType(elem_ty, .as_value),
         ptr,
         self.sync_scope,
         ordering,
@@ -6701,12 +6749,10 @@ fn airAtomicStore(
 
     if (llvm_abi_ty != .none) {
         // operand needs widening
-        element = try self.wip.cast(paddedIntCast(operand_ty, zcu), element, llvm_abi_ty, "");
+        element = try self.toAtomicAbiType(element, operand_ty, llvm_abi_ty);
     }
 
     self.maybeMarkAllowZeroAccess(ptr_ty.ptrInfo(zcu));
-
-    assert(!isByRef(operand_ty, zcu));
 
     _ = try self.wip.storeAtomic(
         if (ptr_ty.isVolatilePtr(zcu)) .@"volatile" else .normal,
@@ -9814,7 +9860,9 @@ fn getAtomicAbiType(fg: *const FuncGen, ty: Type, is_rmw_xchg: bool) Allocator.E
     switch (ty.zigTypeTag(zcu)) {
         .int, .@"enum", .@"struct", .@"union" => {},
         .float => {
-            if (!is_rmw_xchg) return .none;
+            // The size of an atomic access must be a power of two, and some floats are a struct in LLVM.
+            const is_supported = !isByRef(ty, zcu) and ty.floatBits(zcu.getTarget()) != 80;
+            if (is_supported and !is_rmw_xchg) return .none;
             return fg.object.builder.intType(@intCast(ty.abiSize(zcu) * 8));
         },
         .bool => return .i8,
@@ -9826,6 +9874,29 @@ fn getAtomicAbiType(fg: *const FuncGen, ty: Type, is_rmw_xchg: bool) Allocator.E
     } else {
         return .none;
     }
+}
+
+/// Converts a value to the integer type that `getAtomicAbiType` returned for its type.
+fn toAtomicAbiType(fg: *FuncGen, val: Builder.Value, ty: Type, llvm_abi_ty: Builder.Type) Allocator.Error!Builder.Value {
+    const o = fg.object;
+    const zcu = o.zcu;
+    if (!ty.isRuntimeFloat()) return fg.wip.cast(paddedIntCast(ty, zcu), val, llvm_abi_ty, "");
+    const bits = if (isByRef(ty, zcu))
+        try fg.bitsFromSoftFloat(val, ty)
+    else
+        try fg.wip.cast(.bitcast, val, try o.builder.intType(ty.floatBits(zcu.getTarget())), "");
+    return fg.wip.conv(.unsigned, bits, .unsigned, llvm_abi_ty, "");
+}
+
+/// The opposite of `toAtomicAbiType`.
+fn fromAtomicAbiType(fg: *FuncGen, val: Builder.Value, ty: Type) Allocator.Error!Builder.Value {
+    const o = fg.object;
+    const zcu = o.zcu;
+    if (!ty.isRuntimeFloat()) return fg.wip.cast(.trunc, val, try o.lowerType(ty, .as_value), "");
+    const llvm_bits_ty = try o.builder.intType(ty.floatBits(zcu.getTarget()));
+    const bits = try fg.wip.conv(.unsigned, val, .unsigned, llvm_bits_ty, "");
+    if (isByRef(ty, zcu)) return fg.softFloatFromBits(bits, ty);
+    return fg.wip.cast(.bitcast, bits, try o.lowerType(ty, .as_value), "");
 }
 
 fn ptraddConst(fg: *FuncGen, ptr: Builder.Value, offset: u64) Allocator.Error!Builder.Value {

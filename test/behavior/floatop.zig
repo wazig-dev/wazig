@@ -274,7 +274,9 @@ test "f80 and f128 in packed structs, and results of @mod and @reduce of vectors
     inline for (.{ f80, f128 }) |T| {
         const S = struct {
             const Packed = packed struct { flag: bool, x: T, n: u7 };
-            const Union = packed union { x: T, bits: @Int(.unsigned, @bitSizeOf(T)) };
+            const Bits = @Int(.unsigned, @bitSizeOf(T));
+            const Union = packed union { x: T, bits: Bits };
+            const Only = packed struct { x: T };
 
             noinline fn init(x: T, n: u7) Packed {
                 return .{ .flag = true, .x = x, .n = n };
@@ -287,6 +289,13 @@ test "f80 and f128 in packed structs, and results of @mod and @reduce of vectors
             }
             noinline fn getUnion(u: Union) T {
                 return u.x;
+            }
+            noinline fn initOnly(x: T) Only {
+                return .{ .x = x };
+            }
+            noinline fn negate(p: *Only) void {
+                const x = &p.x;
+                x.* = -x.*;
             }
             noinline fn mod(a: @Vector(3, T), b: @Vector(3, T)) @Vector(3, T) {
                 return @mod(a, b);
@@ -303,10 +312,18 @@ test "f80 and f128 in packed structs, and results of @mod and @reduce of vectors
         try expect(p.flag and p.n == 77 and S.get(p) == 1.5);
         S.set(&p, -2.25);
         try expect(p.flag and p.n == 77 and S.get(p) == -2.25 and p.x == -2.25);
-        // https://github.com/wazig-dev/wazig/issues/308
-        if (T == f128 or builtin.cpu.arch.endian() == .little) {
-            try expect(S.getUnion(.{ .bits = @bitCast(@as(T, -7.5)) }) == -7.5);
-        }
+        try expect(S.getUnion(.{ .bits = @bitCast(@as(T, -7.5)) }) == -7.5);
+
+        // The struct is stored as an integer, but the pointer to its field can be a pointer to a float.
+        var only = S.initOnly(3.25);
+        S.negate(&only);
+        try expect(only.x == -3.25);
+        try expect(@as(S.Bits, @bitCast(only)) == @as(S.Bits, @bitCast(@as(T, -3.25))));
+        const from_bits: T = comptime from_bits: {
+            const bits: S.Bits align(16) = @bitCast(@as(T, -7.5));
+            break :from_bits @as(*const T, @ptrCast(&bits)).*;
+        };
+        try expect(from_bits == -7.5);
 
         // `@mod` computes two results for each element. For the second one, the other result would be 0.
         const r: [3]T = S.mod(.{ -3.5, 1, -2 }, .{ 2, 0x1p120, 3 });
