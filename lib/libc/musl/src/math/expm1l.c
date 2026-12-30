@@ -92,6 +92,12 @@ long double expm1l(long double x)
 		return x;
 	if (x < minarg)
 		return -1.0;
+	/* x*x underflows for tiny x, but the result only does if x is subnormal */
+	if (fabsl(x) < 0x1p-65L) {
+		if (fabsl(x) < 0x1p-16382L)
+			FORCE_EVAL(x*x);
+		return x;
+	}
 
 	xx = C1 + C2;
 	/* Express x = ln 2 (k + remainder), remainder not exceeding 1/2. */
@@ -110,9 +116,10 @@ long double expm1l(long double x)
 	/* exp(x) = exp(k ln 2) exp(remainder ln 2) = 2^k exp(remainder ln 2).
 	 We have qx = exp(remainder ln 2) - 1, so
 	 exp(x) - 1  =  2^k (qx + 1) - 1  =  2^k qx + 2^k - 1.  */
-	px = scalbnl(1.0, k);
-	x = px * qx + (px - 1.0);
-	return x;
+	/* 2^k overflows near maxarg, so calculate half of the result first */
+	px = scalbnl(1.0, k - 1);
+	x = px * qx + (px - 0.5);
+	return 2 * x;
 }
 #elif LDBL_MANT_DIG == 113 && LDBL_MAX_EXP == 16384
 // TODO: broken implementation to make things compile
