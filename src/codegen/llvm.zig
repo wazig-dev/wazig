@@ -2693,7 +2693,7 @@ pub const Object = struct {
         if (fn_info.return_type == .noreturn_type) try attributes.addFnAttr(.noreturn, &o.builder);
 
         const ret_strat = try fnReturnStrat(o, fn_info.cc, fn_info.is_var_args, .fromInterned(fn_info.return_type));
-        var it = iterateParamTypes(o, fn_info.cc, fn_info.is_var_args, fn_info.param_types, ret_strat);
+        var it = iterateParamTypes(o, fn_info.cc, fn_info.is_var_args, fn_info.param_types, .fromInterned(fn_info.return_type), ret_strat);
         if (ret_strat == .sret) {
             try o.addSRetFnAttributes(
                 attributes,
@@ -3512,7 +3512,7 @@ pub const Object = struct {
         var llvm_params: std.ArrayList(Builder.Type) = .empty;
         defer llvm_params.deinit(o.gpa);
 
-        var it = iterateParamTypes(o, fn_info.cc, fn_info.is_var_args, fn_info.param_types, ret_strat);
+        var it = iterateParamTypes(o, fn_info.cc, fn_info.is_var_args, fn_info.param_types, .fromInterned(fn_info.return_type), ret_strat);
         if (it.sretIndex() != null) try llvm_params.append(o.gpa, .ptr);
         if (it.errorReturnTraceIndex() != null) {
             // First parameter is a pointer to `std.lang.StackTrace`.

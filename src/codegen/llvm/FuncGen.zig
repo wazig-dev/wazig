@@ -250,7 +250,7 @@ pub fn genMainBody(fg: *FuncGen) TodoError!void {
     const param_types = fn_info.param_types.get(ip);
     const ret_strat = try fnReturnStrat(o, fn_info.cc, fn_info.is_var_args, .fromInterned(fn_info.return_type));
 
-    var it = iterateParamTypes(o, fn_info.cc, fn_info.is_var_args, param_types, ret_strat);
+    var it = iterateParamTypes(o, fn_info.cc, fn_info.is_var_args, param_types, .fromInterned(fn_info.return_type), ret_strat);
 
     // Populate `fg.ret_ptr`...
     fg.ret_ptr = if (it.sretIndex()) |i| fg.wip.arg(i) else .none;
@@ -792,7 +792,7 @@ fn checkTailCall(fg: *FuncGen, inst: Air.Inst.Index) TodoError!void {
 
     // The memory of this function does not exist any more when the callee reads its parameters. But this
     // function can pass on its own parameters, and constants.
-    var it = iterateParamTypes(o, fn_info.cc, fn_info.is_var_args, fn_info.param_types, ret_strat);
+    var it = iterateParamTypes(o, fn_info.cc, fn_info.is_var_args, fn_info.param_types, .fromInterned(fn_info.return_type), ret_strat);
     const args = fg.air.unwrapCall(inst).args;
     while (try it.next()) |lowering| {
         switch (lowering) {
@@ -934,7 +934,7 @@ fn buildCall(
         },
     };
 
-    var it = iterateParamTypes(o, fn_info.cc, fn_info.is_var_args, fn_info.param_types, ret_strat);
+    var it = iterateParamTypes(o, fn_info.cc, fn_info.is_var_args, fn_info.param_types, .fromInterned(fn_info.return_type), ret_strat);
     if (it.errorReturnTraceIndex() != null) {
         assert(fg.err_ret_trace != .none);
         try llvm_args.append(fg.gpa, fg.err_ret_trace);
@@ -1051,7 +1051,7 @@ fn buildCall(
 
     {
         // Add argument attributes.
-        it = iterateParamTypes(o, fn_info.cc, fn_info.is_var_args, fn_info.param_types, ret_strat);
+        it = iterateParamTypes(o, fn_info.cc, fn_info.is_var_args, fn_info.param_types, .fromInterned(fn_info.return_type), ret_strat);
         var remaining_inreg_int = cc_info.inreg_int_params;
         var remaining_inreg_float = cc_info.inreg_float_params;
         while (try it.next()) |lowering| switch (lowering) {
@@ -9207,6 +9207,7 @@ pub fn iterateParamTypes(
     cc: std.lang.CallingConvention,
     is_var_args: bool,
     param_types: []const InternPool.Index,
+    ret_ty: Type,
     ret_strat: FnReturnStrat,
 ) ParamTypeIterator {
     const has_sret = ret_strat == .sret;
@@ -9227,7 +9228,8 @@ pub fn iterateParamTypes(
         .mips64_slots = @intFromBool(has_sret),
         .free_regs = switch (cc) {
             .x86_64_sysv, .x86_64_x32 => .{
-                .gpr = 6 - @as(u8, @intFromBool(has_sret)),
+                // For clang, a vector always fits in registers. If not, LLVM adds the pointer later.
+                .gpr = 6 - @as(u8, @intFromBool(has_sret and !ret_ty.isVector(object.zcu))),
                 .fpr = 8,
             },
             .riscv64_lp64, .riscv32_ilp32, .loongarch32_ilp32, .loongarch64_lp64 => .{
@@ -9265,14 +9267,94 @@ pub const FnReturnStrat = union(enum) {
 /// be effectively bitcasted to the actual return type.
 pub fn fnReturnStrat(o: *Object, cc: std.lang.CallingConvention, is_var_args: bool, ret_ty: Type) Allocator.Error!FnReturnStrat {
     const zcu = o.zcu;
-    const strat = try fnReturnStratForAbi(o, cc, is_var_args, ret_ty);
+    var strat = try fnReturnStratForAbi(o, cc, is_var_args, ret_ty);
     if (strat != .by_val) return strat;
+    // LLVM would use memory by itself, in the same way. But then it can't do tail calls, because it does not
+    // know that the caller and the callee have the same pointer to that memory.
+    if (!fitsInReturnRegisters(zcu, cc, ret_ty)) strat = .sret;
     // If a vector does not fit in registers, LLVM returns it through memory, with the bugs that we avoid
     // in `load` and `store`. This only goes wrong if the length is not a power of two, and not for elements
     // of 1, 2 and 4 bits. Of these vectors, C only has the ones of `bool`.
     const ints = try vectorAccessInts(o, ret_ty) orelse return strat;
     if (std.math.isPowerOfTwo(ret_ty.vectorLen(zcu)) or std.math.isPowerOfTwo(ret_ty.childType(zcu).bitSize(zcu))) return strat;
     return if (ret_ty.abiSize(zcu) > 16) .sret else .{ .mem_cast = ints.memory };
+}
+
+/// Returns whether LLVM returns a value in registers if the return type of the function is the type of the
+/// value. For C functions, returns true if that is not known, because then only LLVM can do it like C.
+fn fitsInReturnRegisters(zcu: *Zcu, cc: std.lang.CallingConvention, ty: Type) bool {
+    switch (zcu.getTarget().cpu.arch) {
+        .x86_64, .aarch64, .aarch64_be => {},
+        else => return true,
+    }
+    switch (cc) {
+        .auto, .x86_64_sysv, .x86_64_x32, .x86_64_win, .aarch64_aapcs, .aarch64_aapcs_darwin, .aarch64_aapcs_win => {},
+        else => return true,
+    }
+    if (!ty.isVector(zcu)) {
+        if (!ty.isRuntimeFloat() and !ty.isAbiInt(zcu)) return true;
+        if (ty.bitSize(zcu) <= 64) return true;
+    }
+    // Each function has the CPU features of its module, so this can depend on the module. But the caller and
+    // the callee have to agree.
+    for (zcu.module_roots.keys()) |mod| {
+        const fits = fitsInReturnRegistersOfTarget(zcu, &mod.resolved_target.result, cc, ty);
+        if (fits != (cc == .auto)) return fits;
+    }
+    return cc == .auto;
+}
+
+fn fitsInReturnRegistersOfTarget(zcu: *Zcu, target: *const std.Target, cc: std.lang.CallingConvention, ty: Type) bool {
+    const is_vector = ty.isVector(zcu);
+    const len: u64 = if (is_vector) ty.vectorLen(zcu) else 1;
+    const elem_ty = ty.scalarType(zcu);
+    const is_float = elem_ty.isRuntimeFloat();
+    const elem_bits: u64 = if (is_float)
+        elem_ty.floatBits(target)
+    else if (elem_ty.isAbiInt(zcu))
+        elem_ty.intInfo(zcu).bits
+    else if (elem_ty.toIntern() == .bool_type)
+        1
+    else
+        target.ptrBitWidth();
+
+    const is_x86 = target.cpu.arch == .x86_64;
+    const int_regs: u64 = if (is_x86) 3 else 8;
+    if (elem_bits > 64 and !is_float) {
+        const elem_regs = @divCeil(elem_bits, 64);
+        return len * (if (is_vector) std.math.ceilPowerOfTwoAssert(u64, elem_regs) else elem_regs) <= int_regs;
+    }
+
+    // With soft float, floats use the registers for integers.
+    const is_soft_float = is_x86 and target.cpu.has(.x86, .soft_float);
+    const has_vectors = if (is_x86) target.cpu.has(.x86, .sse2) and !is_soft_float else target.cpu.has(.aarch64, .neon);
+    const has_x87 = is_x86 and target.cpu.has(.x86, .x87) and !is_soft_float;
+    // Without SSE2 or x87, floats have fewer or other registers. For C, only LLVM knows them.
+    if (is_x86 and is_float and cc != .auto and !is_soft_float and !(has_vectors and has_x87)) return true;
+    if (!has_vectors) return len * @divCeil(elem_bits, 64) <= int_regs;
+    if (elem_bits > 64) return len <= @as(u64, switch (elem_bits) {
+        80 => if (!has_x87 or target.os.tag == .windows or target.os.tag == .uefi) 0 else 2,
+        else => if (is_x86) 2 else 8,
+    });
+
+    const vector_size: u64 = if (is_x86 and target.cpu.has(.x86, .avx512f) and (elem_bits > 1 or target.cpu.has(.x86, .avx512bw)))
+        64
+    else if (is_x86 and target.cpu.has(.x86, .avx))
+        32
+    else
+        16;
+    const vector_regs: u64 = if (is_x86) 4 else 8;
+    const elem_size = std.math.ceilPowerOfTwoAssert(u64, @max(elem_bits, 8)) / 8;
+    const has_elem = elem_bits == elem_size * 8;
+    const full_size = std.math.ceilPowerOfTwoAssert(u64, len) * elem_size;
+    // One vector register. For this, LLVM can add elements or make them larger, but not both.
+    const can_add_elems = has_elem and (!is_x86 or len * elem_size > 8);
+    if (full_size <= vector_size and (std.math.isPowerOfTwo(len) or can_add_elems)) return true;
+    // More vector registers.
+    if (std.math.isPowerOfTwo(len) and has_elem) return full_size <= vector_regs * vector_size;
+    // One register for each element.
+    if (is_float) return len <= @as(u64, if (!is_x86) 8 else if (!has_x87) 2 else if (cc == .auto) 5 else 4);
+    return len <= int_regs;
 }
 
 fn fnReturnStratForAbi(o: *Object, cc: std.lang.CallingConvention, is_var_args: bool, ret_ty: Type) Allocator.Error!FnReturnStrat {

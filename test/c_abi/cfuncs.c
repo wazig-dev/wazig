@@ -17259,3 +17259,16 @@ LAST(vector_2_f80, Vector_2_f80)
 LAST(vector_4_f80, Vector_4_f80)
 #endif
 #endif
+
+#if defined __x86_64__
+Vector_32_u64 zig_struct_and_large_vector_result(uint64_t, uint64_t, uint64_t, uint64_t, struct Struct_u64_u64);
+
+Vector_32_u64 c_struct_and_large_vector_result(uint64_t a, uint64_t b, uint64_t c, uint64_t d, struct Struct_u64_u64 s) {
+    return (Vector_32_u64){ a, b, c, d, s.a, s.b };
+}
+
+void c_check_struct_and_large_vector_result(void) {
+    Vector_32_u64 v = zig_struct_and_large_vector_result(1, 2, 3, 4, (struct Struct_u64_u64){ .a = 5, .b = 6 });
+    for (uint64_t i = 0; i < 6; i++) assert_or_panic(v[i] == i + 1);
+}
+#endif

@@ -18064,6 +18064,31 @@ test "the first variadic argument" {
         try expectEqual(@Vector(4, f80){ 1, 2, 3, 4 }, S.floats(1, @Vector(4, f80){ 1, 2, 3, 4 }));
 }
 
+comptime {
+    if (builtin.cpu.arch == .x86_64) {
+        _ = struct {
+            export fn zig_struct_and_large_vector_result(a: u64, b: u64, c: u64, d: u64, s: Struct_u64_u64) @Vector(32, u64) {
+                var v: [32]u64 = @splat(0);
+                v[0..6].* = .{ a, b, c, d, s.a, s.b };
+                return v;
+            }
+        };
+    }
+}
+
+// The caller passes a pointer for the result, but clang does not know that.
+test "struct argument of a function whose result does not fit in registers" {
+    if (builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_x86_64) return error.SkipZigTest; // TODO
+    const static = struct {
+        extern fn c_struct_and_large_vector_result(a: u64, b: u64, c: u64, d: u64, s: Struct_u64_u64) @Vector(32, u64);
+        extern fn c_check_struct_and_large_vector_result() void;
+    };
+    const v: [32]u64 = static.c_struct_and_large_vector_result(1, 2, 3, 4, .{ .a = 5, .b = 6 });
+    try expectEqual([6]u64{ 1, 2, 3, 4, 5, 6 }, v[0..6].*);
+    static.c_check_struct_and_large_vector_result();
+}
+
 const preserve_none_cc: ?std.lang.CallingConvention = if (builtin.zig_backend != .stage2_llvm)
     null
 else switch (builtin.cpu.arch) {

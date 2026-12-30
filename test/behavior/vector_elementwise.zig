@@ -755,6 +755,54 @@ test "tail call of a function that does not return the vector itself" {
         for (x, y, b, a) |elem_x, elem_y, elem_b, elem_a| try expect(elem_x == elem_b and elem_y == elem_a);
     }
 }
+
+test "tail call of a function whose result does not fit in registers" {
+    if (builtin.zig_backend != .stage2_llvm) return error.SkipZigTest;
+    if (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+
+    const S = struct {
+        fn Functions(comptime T: type, comptime cc: std.lang.CallingConvention) type {
+            return struct {
+                fn callee(a: *const T, b: *const T, swap: bool) callconv(cc) T {
+                    return if (swap) b.* else a.*;
+                }
+                fn tail(a: *const T, b: *const T, swap: bool) callconv(cc) T {
+                    return @call(.always_tail, callee, .{ b, a, swap });
+                }
+            };
+        }
+        fn scalar(comptime T: type, x: u32) T {
+            if (T == bool) return x % 3 == 0;
+            if (@typeInfo(T) == .float) return @floatFromInt(x);
+            return @truncate(@as(u256, x) << 200 | @as(u256, x) << 90 | x);
+        }
+        fn make(comptime T: type, x: u32) T {
+            if (@typeInfo(T) != .vector) return scalar(T, x);
+            var array: [@typeInfo(T).vector.len]@typeInfo(T).vector.child = undefined;
+            for (&array, 0..) |*elem, i| elem.* = scalar(@TypeOf(elem.*), x + @as(u32, @intCast(i)));
+            return array;
+        }
+        fn check(comptime T: type, comptime cc: std.lang.CallingConvention) !void {
+            const a = make(T, 5);
+            const b = make(T, 7);
+            var tail: *const @TypeOf(Functions(T, cc).tail) = &Functions(T, cc).tail;
+            _ = &tail;
+            for ([_]bool{ false, true }) |swap| {
+                const result = tail(&a, &b, swap);
+                const expected = if (swap) a else b;
+                try expect(if (@typeInfo(T) == .vector) @reduce(.And, result == expected) else result == expected);
+            }
+        }
+    };
+    inline for (.{ u256, f80 }) |T| try S.check(T, .auto);
+    inline for (.{
+        @Vector(2, u128), @Vector(16, f64), @Vector(32, u32), @Vector(9, f32), @Vector(12, u1), @Vector(9, u24), @Vector(65, bool),
+    }) |T| {
+        try S.check(T, .auto);
+        try S.check(T, .c);
+    }
+}
+
 test "tail call of a function that returns a struct" {
     if (builtin.zig_backend != .stage2_llvm) return error.SkipZigTest;
     if (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.SkipZigTest;
