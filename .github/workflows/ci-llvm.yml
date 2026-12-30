@@ -338,9 +338,10 @@ jobs:
               "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target wasm32-wasi -mcpu=lime1+simd128+tail_call "-O$mode" --test-cmd wasmtime --test-cmd-bin "test/behavior/$name.zig"
             done
           done
-          # With soft float, LLVM has no registers for vectors, and never finished for some comparisons of them.
+          # With soft float, LLVM has no registers for vectors. It never finished for some comparisons of them, and
+          # copied only every second byte of structs.
           timeout 10m "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target x86-linux -mcpu=baseline+soft_float test/behavior/vector_elementwise.zig
-          timeout 10m "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target x86_64-linux -mcpu=baseline+soft_float -OReleaseFast test/behavior/bool.zig
+          timeout 10m "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target x86_64-linux -mcpu=baseline+soft_float -OReleaseFast test/behavior/memcpy.zig
 
       # The two CPUs use different instructions, so each can fail tests that pass on the other.
       # Debug info changes how code is generated, so run the tests without it too.

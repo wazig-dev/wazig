@@ -388,7 +388,8 @@ pub fn create(arena: Allocator, options: CreateOptions) !*Module {
                     is_enabled = !omit_frame_pointer;
                 }
                 // With soft float, LLVM doesn't use the registers of SSE, but still expects its instructions. Then
-                // it never finishes for some comparisons of vectors, and it also makes these from scalar code.
+                // it copies only every second byte of larger values. It also never finishes for some comparisons of
+                // vectors, which it also makes from scalar code.
                 // Without SSE, LLVM also disables everything that needs it, such as AVX.
                 if (target.cpu.arch.isX86() and target.cpu.has(.x86, .soft_float) and
                     @as(std.Target.x86.Feature, @fromBackingInt(@intCast(feature.index))) == .sse)
