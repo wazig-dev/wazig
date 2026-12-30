@@ -611,15 +611,17 @@ fn __asctime_r(t: *const tm, buf: [*]u8) callconv(.c) [*]u8 {
     writeDecimal(buf + 17, t.tm_sec, 2);
     buf[19] = ' ';
 
-    // year (1900 + tm_year)
+    // year (1900 + tm_year), without padding. The buffer only has space for 4 characters.
     const year = 1900 + t.tm_year;
-    if (year >= 0 and year <= 9999) {
-        writeDecimal(buf + 20, year, 4);
-    } else {
-        writeDecimal(buf + 20, year, 4);
-    }
-    buf[24] = '\n';
-    buf[25] = 0;
+    const width: u8 = switch (year) {
+        0...9 => 1,
+        -9...-1, 10...99 => 2,
+        -99...-10, 100...999 => 3,
+        else => 4,
+    };
+    writeDecimal(buf + 20, year, width);
+    buf[20 + width] = '\n';
+    buf[21 + width] = 0;
     return buf;
 }
 
@@ -973,6 +975,8 @@ fn __tzset() callconv(.c) void {
 
 fn __tm_to_tzname(t: *const tm) callconv(.c) [*:0]const u8 {
     var p = t.__tm_zone orelse return "";
+    // musl ignores names that are not its own. wasi-libc accepts every name.
+    if (builtin.target.isWasiLibC()) return p;
     lockTimezone();
     doTzset();
     if (p != &__utc and p != __tzname[0] and p != __tzname[1]) {

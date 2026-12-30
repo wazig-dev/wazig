@@ -11,6 +11,7 @@
 #include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
+#include <wchar.h>
 
 #define CHECK(ok) \
     do { \
@@ -128,6 +129,21 @@ static void test_file_lock(void) {
     putchar('\n');
 }
 
+static void test_time_zone_name(void) {
+    // The name is not from libc.
+    char name[] = "XYZ";
+    struct tm time = {.tm_zone = name};
+    char text[8];
+    CHECK(strftime(text, sizeof(text), "[%Z]", &time) == 5 && strcmp(text, "[XYZ]") == 0);
+    wchar_t wide[8];
+    CHECK(wcsftime(wide, 8, L"[%Z]", &time) == 5 && wcscmp(wide, L"[XYZ]") == 0);
+}
+
+static void test_strerror(void) {
+    CHECK(strcmp(strerror(0), "Success") == 0);
+    CHECK(strcmp(strerror(1000), "Success") == 0);
+}
+
 static long long now(clockid_t clock) {
     struct timespec time;
     CHECK(clock_gettime(clock, &time) == 0);
@@ -166,6 +182,8 @@ int main(void) {
     test_inet();
     test_regex();
     test_file_lock();
+    test_time_zone_name();
+    test_strerror();
     test_sleep();
     return 0;
 }

@@ -33,7 +33,7 @@ const MAX_ERRNO = if (builtin.target.isWasiLibC()) 77 else if (builtin.cpu.arch.
 const errmsg = blk: {
     @setEvalBranchQuota(5000);
     var table: [MAX_ERRNO][*:0]const u8 = undefined;
-    for (&table) |*entry| entry.* = "No error information";
+    for (&table) |*entry| entry.* = if (builtin.target.isWasiLibC()) "Success" else "No error information";
     const E = if (builtin.target.isWasiLibC()) std.os.wasi.errno_t else linux.E;
     table[@backingInt(E.ILSEQ)] = "Illegal byte sequence";
     table[@backingInt(E.DOM)] = "Domain error";
@@ -121,6 +121,8 @@ const errmsg = blk: {
         table[@backingInt(E.SOCKTNOSUPPORT)] = "Socket type not supported";
         table[@backingInt(E.PFNOSUPPORT)] = "Protocol family not supported";
         table[@backingInt(E.SHUTDOWN)] = "Cannot send after socket shutdown";
+        table[@backingInt(E.HOSTDOWN)] = "Host is down";
+        table[@backingInt(E.BADFD)] = "File descriptor in bad state";
         table[@backingInt(E.REMOTEIO)] = "Remote I/O error";
         table[@backingInt(E.NOMEDIUM)] = "No medium found";
         table[@backingInt(E.MEDIUMTYPE)] = "Wrong medium type";

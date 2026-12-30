@@ -477,6 +477,24 @@ static void test_files(void) {
     CHECK(unlink("d/f") == 0 && rmdir("d") == 0 && chdir("/") == 0 && rmdir(root) == 0);
 }
 
+static void test_texts(void) {
+    CHECK(strcmp(strerror(0), "No error information") == 0);
+    CHECK(strcmp(strerror(EHOSTDOWN), "Host is down") == 0);
+    CHECK(strcmp(strerror(EBADFD), "File descriptor in bad state") == 0);
+
+    const struct { int year; const char *text; } years[] = {{-999, "-999\n"}, {-1, "-1\n"}, {0, "0\n"}, {42, "42\n"}, {999, "999\n"}, {1000, "1000\n"}, {9999, "9999\n"}};
+    for (int i = 0; i < 7; i++) {
+        struct tm time = {.tm_year = years[i].year - 1900, .tm_mday = 1};
+        char *text = asctime(&time);
+        CHECK(memcmp(text, "Sun Jan  1 00:00:00 ", 20) == 0 && strcmp(text + 20, years[i].text) == 0);
+    }
+
+    // musl ignores names of time zones that are not its own.
+    char name[] = "XYZ", text[8];
+    struct tm time = {.tm_zone = name};
+    CHECK(strftime(text, sizeof(text), "[%Z]", &time) == 2 && strcmp(text, "[]") == 0);
+}
+
 int main(void) {
     test_terminal();
     test_patterns();
@@ -486,6 +504,7 @@ int main(void) {
     test_math();
     test_times();
     test_files();
+    test_texts();
     CHECK(fork_and_wait(test_cancellation) == 42 << 8);
     test_notification();
     return 0;
