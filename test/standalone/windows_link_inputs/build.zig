@@ -1,5 +1,5 @@
-//! Links Windows resources, a DLL without its import library, and static libraries. `dump.zig` shows what is
-//! in the programs and in the DLLs, and on Windows the programs also run.
+//! Links Windows resources, a DLL without its import library, static libraries, and what Windows needs to unwind
+//! the stack. `dump.zig` shows what is in the programs and in the DLLs, and on Windows the programs also run.
 
 const std = @import("std");
 
@@ -145,6 +145,39 @@ pub fn build(b: *std.Build) void {
         _ = entry.getEmittedBin();
         test_step.dependOn(&entry.step);
 
+        const unwind = b.addExecutable(.{
+            .name = b.fmt("unwind_{t}", .{linker}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("unwind.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+            .use_llvm = use_llvm,
+            .use_lld = use_lld,
+        });
+        addUnwind(b, test_step, dump, unwind);
+
+        // An object from the self-hosted backend.
+        const object = b.addObject(.{
+            .name = "unwind",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("unwind.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+            .use_llvm = false,
+            .use_lld = false,
+        });
+        const unwind_object = b.addExecutable(.{
+            .name = b.fmt("unwind_object_{t}", .{linker}),
+            .root_module = b.createModule(.{ .target = target, .optimize = optimize }),
+            .use_llvm = use_llvm,
+            .use_lld = use_lld,
+        });
+        unwind_object.root_module.addObject(object);
+        for ([_][]const u8{ "kernel32", "ntdll" }) |name| unwind_object.root_module.linkSystemLibrary(name, .{});
+        addUnwind(b, test_step, dump, unwind_object);
+
         if (use_lld) continue;
         const direct = b.addExecutable(.{
             .name = "direct",
@@ -237,6 +270,24 @@ fn addCounter(
         .use_llvm = use_llvm,
         .use_lld = use_lld,
     });
+}
+
+fn addUnwind(
+    b: *std.Build,
+    test_step: *std.Build.Step,
+    dump: *std.Build.Step.Compile,
+    exe: *std.Build.Step.Compile,
+) void {
+    const run_dump = b.addRunArtifact(dump);
+    run_dump.addArg("unwind");
+    run_dump.addArtifactArg(exe);
+    run_dump.expectStdOutEqual("exception table: valid\nsaved vector registers: yes\n");
+    test_step.dependOn(&run_dump.step);
+
+    const run = b.addRunArtifact(exe);
+    run.skip_foreign_checks = true;
+    run.expectExitCode(0);
+    test_step.dependOn(&run.step);
 }
 
 /// Runs a program next to the DLL that it needs, if the host can.

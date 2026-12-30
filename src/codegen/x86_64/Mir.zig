@@ -19,6 +19,11 @@ frame_locs: std.MultiArrayList(FrameLoc).Slice,
 requires_stack_probe: bool = false,
 /// See `LoopHeads`. Empty if this function does not align its loops.
 loop_heads: []const Inst.Index = &.{},
+/// The registers of `SavedRegs` and `Inst.Data.reg_list` are those that a function with this calling
+/// convention must preserve.
+saved_regs_cc: std.lang.CallingConvention.Tag = .auto,
+/// `null` if the function has none, or if it does not need unwind information. Only used for Windows.
+prologue: ?Prologue = null,
 
 pub const Inst = struct {
     tag: Tag,
@@ -1817,6 +1822,32 @@ pub const RegisterList = struct {
     }
 };
 
+pub const Prologue = struct {
+    /// The instruction `push rbp`.
+    start: Inst.Index,
+    /// The instruction `mov rbp, rsp`.
+    set_frame: Inst.Index,
+    /// The first instruction after the prologue.
+    end: Inst.Index,
+    saved_regs: SavedRegs,
+};
+
+/// The registers which the prologue saves for the caller, except for `rbp`. They are right below the
+/// address in `rbp`, with the first register of `sse` at the lowest address.
+pub const SavedRegs = struct {
+    /// From `abi.getCalleePreservedRegs`. They are pushed.
+    gp: RegisterList = .empty,
+    /// From `abi.getCalleePreservedSseRegs`. Their distance to `rbp` is a multiple of 16.
+    sse: RegisterList = .empty,
+
+    /// This includes the padding between `gp` and `sse`.
+    pub fn size(saved_regs: SavedRegs, target: *const std.Target) i32 {
+        const gp_size = saved_regs.gp.size(target);
+        const sse_count = saved_regs.sse.count();
+        return if (sse_count == 0) gp_size else std.mem.alignForward(i32, gp_size, 16) + 16 * sse_count;
+    }
+};
+
 pub const NullTerminatedString = enum(u32) {
     none = std.math.maxInt(u32),
     _,
@@ -1985,7 +2016,6 @@ pub fn emit(
     const comp = zcu.comp;
     const gpa = comp.gpa;
     const func = zcu.funcInfo(func_index);
-    const fn_info = zcu.typeToFunc(.fromInterned(func.ty)).?;
     const nav = func.owner_nav;
     const mod = zcu.navFileScope(nav).mod.?;
     var em: Emit = .{
@@ -1993,7 +2023,6 @@ pub fn emit(
             .target = &mod.resolved_target.result,
             .allocator = gpa,
             .mir = mir,
-            .cc = fn_info.cc,
             .src_loc = zcu.navSrcLoc(nav),
         },
         .bin_file = lf,
@@ -2046,7 +2075,6 @@ pub fn emitLazy(
             .target = &mod.resolved_target.result,
             .allocator = gpa,
             .mir = mir,
-            .cc = .auto,
             .src_loc = Zcu.Type.fromInterned(lazy_sym.ty).srcLocOrNull(zcu) orelse .unneeded,
         },
         .bin_file = lf,

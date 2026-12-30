@@ -1,0 +1,131 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip aarch64-macos-incremental-selfhosted-old-pie
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+#skip wasm32-wasi-none-incremental-llvm-old-nopic
+
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+noinline fn trace(callers: []const usize) bool {
+    var addresses: [32]usize = undefined;
+    const stack = std.debug.captureCurrentStackTrace(.{ .first_address = @returnAddress() }, &addresses);
+    if (stack.return_addresses.len < callers.len or stack.skipped != .none) return false;
+    for (stack.return_addresses[0..callers.len], callers) |address, start| {
+        if (address <= start or address > start + 10_000) return false;
+    }
+    return true;
+}
+noinline fn caller(x: u32) bool {
+    return trace(&.{ @intFromPtr(&caller), @intFromPtr(&main) }) and x == 5;
+}
+pub fn main() void {
+    const found = caller(5);
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{s}\n", .{if (found) "all callers" else "not all callers"}) catch {};
+}
+#}
+#update
+#check stdout {
+all callers
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+noinline fn trace(callers: []const usize) bool {
+    var addresses: [32]usize = undefined;
+    const stack = std.debug.captureCurrentStackTrace(.{ .first_address = @returnAddress() }, &addresses);
+    if (stack.return_addresses.len < callers.len or stack.skipped != .none) return false;
+    for (stack.return_addresses[0..callers.len], callers) |address, start| {
+        if (address <= start or address > start + 10_000) return false;
+    }
+    return true;
+}
+noinline fn caller(x: u32) callconv(.c) bool {
+    var values: [40]@Vector(4, f32) = undefined;
+    var factor: @Vector(4, f32) = @splat(@floatFromInt(x));
+    for (&values, 0..) |*value, i| {
+        factor += @splat(@floatFromInt(i));
+        value.* = factor;
+    }
+    const found = trace(&.{ @intFromPtr(&caller), @intFromPtr(&main) });
+    var sum: @Vector(4, f32) = @splat(0);
+    for (values) |value| sum += value * factor;
+    return found and sum[0] > 1 and x == 5;
+}
+pub fn main() void {
+    const found = caller(5);
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{s}\n", .{if (found) "all callers" else "not all callers"}) catch {};
+}
+#}
+#update
+#check stdout {
+all callers
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+noinline fn trace(callers: []const usize) bool {
+    var addresses: [32]usize = undefined;
+    const stack = std.debug.captureCurrentStackTrace(.{ .first_address = @returnAddress() }, &addresses);
+    if (stack.return_addresses.len < callers.len or stack.skipped != .none) return false;
+    for (stack.return_addresses[0..callers.len], callers) |address, start| {
+        if (address <= start or address > start + 10_000) return false;
+    }
+    return true;
+}
+noinline fn last(callers: []const usize, buffer: *[10_000]u8) bool {
+    buffer[0] = 1;
+    return trace(callers) and buffer[0] == 1;
+}
+noinline fn caller(x: u32) bool {
+    var buffer: [10_000]u8 align(128) = undefined;
+    return last(&.{ @intFromPtr(&last), @intFromPtr(&caller), @intFromPtr(&main) }, &buffer) and x == 5;
+}
+pub fn main() void {
+    const found = caller(5);
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{s}\n", .{if (found) "all callers" else "not all callers"}) catch {};
+}
+#}
+#update
+#check stdout {
+all callers
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+noinline fn trace(callers: []const usize) bool {
+    var addresses: [32]usize = undefined;
+    const stack = std.debug.captureCurrentStackTrace(.{ .first_address = @returnAddress() }, &addresses);
+    if (stack.return_addresses.len < callers.len or stack.skipped != .none) return false;
+    for (stack.return_addresses[0..callers.len], callers) |address, start| {
+        if (address <= start or address > start + 10_000) return false;
+    }
+    return true;
+}
+noinline fn caller(x: u32) bool {
+    return trace(&.{ @intFromPtr(&caller), @intFromPtr(&main) }) and x == 5;
+}
+pub fn main() void {
+    const found = caller(5);
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{s}\n", .{if (found) "all callers" else "not all callers"}) catch {};
+}
+#}
+#update
+#check stdout {
+all callers
+#}

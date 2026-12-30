@@ -3,7 +3,6 @@
 target: *const std.Target,
 allocator: std.mem.Allocator,
 mir: Mir,
-cc: std.lang.CallingConvention,
 err_msg: ?*Zcu.ErrorMsg = null,
 src_loc: Zcu.LazySrcLoc,
 result_insts_len: ResultInstIndex = undefined,
@@ -622,7 +621,7 @@ fn generic(lower: *Lower, inst: Mir.Inst) Error!void {
 }
 
 fn pushPopRegList(lower: *Lower, comptime mnemonic: Mnemonic, inst: Mir.Inst) Error!void {
-    const callee_preserved_regs = abi.getCalleePreservedRegs(lower.cc);
+    const callee_preserved_regs = abi.getCalleePreservedRegs(lower.mir.saved_regs_cc);
     var off: i32 = switch (mnemonic) {
         .push => 0,
         .pop => undefined,

@@ -381,8 +381,8 @@ pub fn run(
 
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    var lower_before: Lower = .{ .target = target, .allocator = gpa, .mir = before, .cc = interface.cc, .src_loc = .unneeded };
-    var lower_after: Lower = .{ .target = target, .allocator = gpa, .mir = after, .cc = interface.cc, .src_loc = .unneeded };
+    var lower_before: Lower = .{ .target = target, .allocator = gpa, .mir = before, .src_loc = .unneeded };
+    var lower_after: Lower = .{ .target = target, .allocator = gpa, .mir = after, .src_loc = .unneeded };
     var check: SlotCheck = .{
         .arena = arena_state.allocator(),
         .scratch = .{ .init(gpa), .init(gpa) },

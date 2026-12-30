@@ -183,6 +183,7 @@ frame_allocs: std.MultiArrayList(FrameAlloc) = .empty,
 free_frame_indices: std.array_hash_map.Auto(FrameIndex, void) = .empty,
 frame_locs: std.MultiArrayList(Mir.FrameLoc) = .empty,
 requires_stack_probe: bool = false,
+prologue: ?Mir.Prologue = null,
 
 loops: std.AutoHashMapUnmanaged(Air.Inst.Index, struct {
     /// The state to restore before branching.
@@ -1172,7 +1173,7 @@ fn generateInner(
         const extra = function.mir_extra.items;
         const table = function.mir_table.items;
         const frame_sizes = function.frame_allocs.items(.abi_size);
-        var interface: DeadMoves.Interface = .{ .calls = function.mir_calls.items, .ret = 0, .cc = fn_info.cc };
+        var interface: DeadMoves.Interface = .{ .calls = function.mir_calls.items, .ret = 0, .cc = function.savedRegsCallingConvention() };
         for (function.ret_mcv.short.getRegs()) |reg| interface.ret |= DeadMoves.bitOf(reg);
         interface.ret |= DeadMoves.bitOf(function.err_ret_trace_reg);
         if (zcu.comp.debug_slots == .verify) Slots.runVerified(gpa, ip, insts, extra, table, frame_sizes, interface, function.target) catch |err| switch (err) {
@@ -1203,6 +1204,8 @@ fn generateInner(
         .frame_locs = function.frame_locs.toOwnedSlice(),
         .requires_stack_probe = function.requires_stack_probe,
         .loop_heads = loop_heads,
+        .saved_regs_cc = function.savedRegsCallingConvention(),
+        .prologue = function.prologue,
     };
 }
 
@@ -1312,7 +1315,6 @@ fn formatWipMir(data: FormatWipMirData, w: *Writer) Writer.Error!void {
         .target = data.self.target,
         .allocator = data.self.gpa,
         .mir = data.self.getTmpMir(),
-        .cc = .auto,
         .src_loc = switch (data.self.owner) {
             .nav_index => |nav| zcu.navSrcLoc(nav),
             .lazy_sym => |lazy_sym| Type.fromInterned(lazy_sym.ty).srcLocOrNull(zcu) orelse .unneeded,
@@ -2219,9 +2221,11 @@ fn gen(
     }
 
     if (fn_info.cc != .naked) {
+        const start_inst: Mir.Inst.Index = @intCast(self.mir_instructions.len);
         try self.asmRegister(.{ ._, .push }, .rbp);
         try self.asmPseudoImmediate(.pseudo_cfi_adjust_cfa_offset_i_s, .s(8));
         try self.asmPseudoRegisterImmediate(.pseudo_cfi_rel_offset_ri_s, .rbp, .s(0));
+        const set_frame_inst: Mir.Inst.Index = @intCast(self.mir_instructions.len);
         try self.asmRegisterRegister(.{ ._, .mov }, .rbp, .rsp);
         try self.asmPseudoRegister(.pseudo_cfi_def_cfa_register_r, .rbp);
         const backpatch_push_callee_preserved_regs = try self.asmPlaceholder();
@@ -2229,9 +2233,10 @@ fn gen(
         const backpatch_frame_align_extra = try self.asmPlaceholder();
         const backpatch_stack_alloc = try self.asmPlaceholder();
         const backpatch_stack_alloc_extra = try self.asmPlaceholder();
-        const callee_preserved_sse_regs = abi.getCalleePreservedSseRegs(fn_info.cc);
+        const callee_preserved_sse_regs = abi.getCalleePreservedSseRegs(self.savedRegsCallingConvention());
         const backpatch_save_sse_regs: Mir.Inst.Index = @intCast(self.mir_instructions.len);
         for (callee_preserved_sse_regs) |_| _ = try self.asmPlaceholder();
+        const prologue_end_inst: Mir.Inst.Index = @intCast(self.mir_instructions.len);
 
         switch (self.ret_mcv.long) {
             .none, .unreach => {},
@@ -2317,20 +2322,26 @@ fn gen(
             try self.asmRegister(.{ ._, .pop }, .rbp);
             try self.asmPseudoRegisterImmediate(.pseudo_cfi_def_cfa_ri_s, .rsp, .s(8));
             try self.asmOpOnly(.{ ._, .ret });
-            try self.saveSseRegs(callee_preserved_sse_regs, backpatch_save_sse_regs, backpatch_restore_sse_regs);
             break :epilogue .{
+                .backpatch_restore_sse_regs = backpatch_restore_sse_regs,
                 .backpatch_stack_dealloc = backpatch_stack_dealloc,
                 .backpatch_pop_callee_preserved_regs = backpatch_pop_callee_preserved_regs,
             };
         } else null;
 
-        const frame_layout = try self.computeFrameLayout(fn_info.cc);
+        const frame_layout = try self.computeFrameLayout();
         const page_size: u32 = 1 << 12;
         const page_align = @as(u32, std.math.maxInt(u32)) << 12;
         self.requires_stack_probe = frame_layout.stack_adjust > page_size or frame_layout.stack_mask < page_align;
         const need_frame_align = frame_layout.stack_mask != std.math.maxInt(u32);
         const need_stack_adjust = frame_layout.stack_adjust > 0;
-        const need_save_reg = frame_layout.save_reg_list.count() > 0;
+        const need_save_reg = frame_layout.saved_regs.gp.count() > 0;
+        if (self.mod.unwind_tables != .none) self.prologue = .{
+            .start = start_inst,
+            .set_frame = set_frame_inst,
+            .end = prologue_end_inst,
+            .saved_regs = frame_layout.saved_regs,
+        };
         if (need_frame_align) {
             self.mir_instructions.set(backpatch_frame_align, .{
                 .tag = .@"and",
@@ -2394,7 +2405,7 @@ fn gen(
             }
         }
         if (epilogue) |e| if (need_frame_align or need_stack_adjust) {
-            self.mir_instructions.set(e.backpatch_stack_dealloc, switch (-frame_layout.save_reg_list.size(self.target)) {
+            self.mir_instructions.set(e.backpatch_stack_dealloc, switch (-frame_layout.saved_regs.gp.size(self.target)) {
                 0 => .{
                     .tag = .mov,
                     .ops = .rr,
@@ -2423,51 +2434,54 @@ fn gen(
             self.mir_instructions.set(backpatch_push_callee_preserved_regs, .{
                 .tag = .pseudo,
                 .ops = .pseudo_push_reg_list,
-                .data = .{ .reg_list = frame_layout.save_reg_list },
+                .data = .{ .reg_list = frame_layout.saved_regs.gp },
             });
             if (epilogue) |e| self.mir_instructions.set(e.backpatch_pop_callee_preserved_regs, .{
                 .tag = .pseudo,
                 .ops = .pseudo_pop_reg_list,
-                .data = .{ .reg_list = frame_layout.save_reg_list },
+                .data = .{ .reg_list = frame_layout.saved_regs.gp },
             });
         }
+        try self.moveSseRegs(frame_layout.saved_regs, .mr, backpatch_save_sse_regs);
+        if (epilogue) |e| try self.moveSseRegs(frame_layout.saved_regs, .rm, e.backpatch_restore_sse_regs);
     } else try self.genMainBody(zir, func_zir_inst, func.comptime_args, air_arg_count);
 }
 
-/// Replaces the placeholders from `save_inst` and `restore_inst` on for the registers that the function uses.
-fn saveSseRegs(cg: *CodeGen, regs: []const Register, save_inst: Mir.Inst.Index, restore_inst: Mir.Inst.Index) !void {
-    if (!cg.hasFeature(.sse)) return;
-    var size: u31 = 0;
-    for (regs) |reg| if (cg.register_manager.isRegAllocated(reg)) {
-        size += 16;
-    };
-    if (size == 0) return;
+/// Returns the calling convention that says which registers this function saves.
+fn savedRegsCallingConvention(cg: *const CodeGen) std.lang.CallingConvention {
+    const fn_info = cg.pt.zcu.typeToFunc(cg.fn_type).?;
+    // A caller does not save registers before a call that does not return. But an exception can leave the
+    // function, so it saves those that a C function further up may need.
+    if (fn_info.return_type == .noreturn_type and fn_info.cc != .naked and
+        cg.target.os.tag == .windows and cg.target.cpu.arch == .x86_64 and
+        cg.mod.unwind_tables != .none) return .{ .x86_64_win = .{} };
+    return fn_info.cc;
+}
 
-    // `allocFrameIndex` can return a slot that was used for something else in the function.
-    const frame_index: FrameIndex = @fromBackingInt(@intCast(cg.frame_allocs.len));
-    try cg.frame_allocs.append(cg.gpa, .init(.{ .size = size, .alignment = .@"16" }));
-    const stack_frame_align = &cg.frame_allocs.items(.abi_align)[@backingInt(FrameIndex.stack_frame)];
-    stack_frame_align.* = stack_frame_align.max(.@"16");
-
-    const fixes: Mir.Inst.Fixes = if (cg.hasFeature(.avx)) .v_ps else ._ps;
-    var disp: i32 = 0;
-    for (regs, 0..) |reg, reg_index| {
-        if (!cg.register_manager.isRegAllocated(reg)) continue;
-        for ([_]Mir.Inst.Index{ save_inst, restore_inst }, [_]Mir.Inst.Ops{ .mr, .rm }) |first_inst, ops|
-            cg.mir_instructions.set(first_inst + reg_index, .{
-                .tag = .mova,
-                .ops = ops,
-                .data = .{ .rx = .{
-                    .fixes = fixes,
-                    .r1 = reg.to128(),
-                    .payload = try cg.addExtra(Mir.Memory.encode(.{
-                        .base = .{ .frame = frame_index },
-                        .mod = .{ .rm = .{ .size = .xword, .disp = disp } },
-                    })),
-                } },
-            });
+/// Saves (`.mr`) or restores (`.rm`) the vector registers of the caller. Replaces the placeholders from
+/// `first_inst` on.
+fn moveSseRegs(cg: *CodeGen, saved_regs: Mir.SavedRegs, ops: Mir.Inst.Ops, first_inst: Mir.Inst.Index) !void {
+    // The caller can say that it does not align the stack.
+    const is_aligned = cg.frame_allocs.items(.abi_align)[@backingInt(FrameIndex.args_frame)].compare(.gte, .@"16");
+    const regs = abi.getCalleePreservedSseRegs(cg.savedRegsCallingConvention());
+    var disp = -saved_regs.size(cg.target);
+    var inst = first_inst;
+    var it = saved_regs.sse.iterator(.{});
+    while (it.next()) |reg_index| : ({
         disp += 16;
-    }
+        inst += 1;
+    }) cg.mir_instructions.set(inst, .{
+        .tag = if (is_aligned) .mova else .movu,
+        .ops = ops,
+        .data = .{ .rx = .{
+            .fixes = if (cg.hasFeature(.avx)) .v_ps else ._ps,
+            .r1 = regs[reg_index].to128(),
+            .payload = try cg.addExtra(Mir.Memory.encode(.{
+                .base = .{ .reg = .rbp },
+                .mod = .{ .rm = .{ .size = .xword, .disp = disp } },
+            })),
+        } },
+    });
 }
 
 fn genMainBody(
@@ -172500,7 +172514,7 @@ fn finishAir(
 const FrameLayout = struct {
     stack_mask: u32,
     stack_adjust: u32,
-    save_reg_list: Mir.RegisterList,
+    saved_regs: Mir.SavedRegs,
 };
 
 fn setFrameLoc(
@@ -172519,7 +172533,8 @@ fn setFrameLoc(
     offset.* += self.frame_allocs.items(.abi_size)[frame_i];
 }
 
-fn computeFrameLayout(self: *CodeGen, cc: std.lang.CallingConvention.Tag) !FrameLayout {
+fn computeFrameLayout(self: *CodeGen) !FrameLayout {
+    const cc = self.savedRegsCallingConvention();
     const frame_allocs_len = self.frame_allocs.len;
     try self.frame_locs.resize(self.gpa, frame_allocs_len);
     const stack_frame_order = try self.gpa.alloc(FrameIndex, frame_allocs_len - FrameIndex.named_count);
@@ -172548,15 +172563,21 @@ fn computeFrameLayout(self: *CodeGen, cc: std.lang.CallingConvention.Tag) !Frame
     const needed_align = call_frame_align.max(stack_frame_align);
     const need_align_stack = needed_align.compare(.gt, args_frame_align);
 
-    // Create list of registers to save in the prologue.
-    // TODO handle register classes
-    var save_reg_list: Mir.RegisterList = .empty;
+    // Create lists of registers to save in the prologue.
+    var saved_regs: Mir.SavedRegs = .{};
     const callee_preserved_regs = abi.getCalleePreservedRegs(cc);
     for (callee_preserved_regs) |reg| {
         if (self.register_manager.isRegAllocated(reg)) {
-            save_reg_list.push(callee_preserved_regs, reg);
+            saved_regs.gp.push(callee_preserved_regs, reg);
         }
     }
+    const callee_preserved_sse_regs = abi.getCalleePreservedSseRegs(cc);
+    if (self.hasFeature(.sse)) for (callee_preserved_sse_regs) |reg| {
+        if (self.register_manager.isRegAllocated(reg)) {
+            saved_regs.sse.push(callee_preserved_sse_regs, reg);
+        }
+    };
+    const gp_regs_size = saved_regs.gp.size(self.target);
 
     var rbp_offset: i32 = 0;
     self.setFrameLoc(.base_ptr, .rbp, &rbp_offset, false);
@@ -172565,12 +172586,13 @@ fn computeFrameLayout(self: *CodeGen, cc: std.lang.CallingConvention.Tag) !Frame
     const stack_frame_align_offset = if (need_align_stack)
         0
     else
-        save_reg_list.size(self.target) + frame_offset[@backingInt(FrameIndex.args_frame)];
+        gp_regs_size + frame_offset[@backingInt(FrameIndex.args_frame)];
 
     var rsp_offset: i32 = 0;
     self.setFrameLoc(.call_frame, .rsp, &rsp_offset, true);
     self.setFrameLoc(.stack_frame, .rsp, &rsp_offset, true);
     for (stack_frame_order) |frame_index| self.setFrameLoc(frame_index, .rsp, &rsp_offset, true);
+    rsp_offset += saved_regs.size(self.target) - gp_regs_size;
     rsp_offset += stack_frame_align_offset;
     rsp_offset = @intCast(needed_align.forward(@intCast(rsp_offset)));
     rsp_offset -= stack_frame_align_offset;
@@ -172580,7 +172602,7 @@ fn computeFrameLayout(self: *CodeGen, cc: std.lang.CallingConvention.Tag) !Frame
     return .{
         .stack_mask = @as(u32, std.math.maxInt(u32)) << @intCast(if (need_align_stack) @backingInt(needed_align) else 0),
         .stack_adjust = @intCast(rsp_offset - frame_offset[@backingInt(FrameIndex.call_frame)]),
-        .save_reg_list = save_reg_list,
+        .saved_regs = saved_regs,
     };
 }
 

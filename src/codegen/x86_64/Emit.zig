@@ -17,6 +17,8 @@ relocs: std.ArrayList(Reloc),
 table_relocs: std.ArrayList(TableReloc),
 /// The loops of `Mir.loop_heads` that are still to come.
 loop_heads: []const Mir.Inst.Index,
+/// Whether the last instruction is a call.
+ends_with_call: bool = false,
 
 pub const Error = Lower.Error || codegen.Error || std.Io.Writer.Error || error{
     EmitFail,
@@ -755,6 +757,90 @@ pub fn emitMir(emit: *Emit) Error!void {
             try emit.w.splatByteAll(0, table_offset - emit.w.end);
         } else unreachable;
     }
+    if (emit.bin_file.cast(.coff)) |coff| if (emit.lower.target.cpu.arch == .x86_64) {
+        var buffer: [max_unwind_info_size]u8 = undefined;
+        const unwind_info = if (emit.lower.mir.prologue) |prologue| unwind_info: {
+            // Windows looks for the function at the return address, so that has to be in the function, too.
+            if (emit.ends_with_call) try emit.encodeInst(try .new(.none, .int3, &.{}, emit.lower.target), &.{});
+            break :unwind_info emit.unwindInfo(prologue, &buffer);
+        } else "";
+        try coff.setUnwindInfo(@fromBackingInt(@intCast(@backingInt(emit.atom_id))), .{
+            // There can be `nop` instructions from `patchable_function_entry` before the prologue.
+            .start = if (emit.lower.mir.prologue) |prologue| emit.code_offset_mapping.items[prologue.start] else 0,
+            .end = @intCast(emit.w.end),
+        }, unwind_info);
+    };
+}
+
+const max_unwind_info_size = 4 + 2 * (2 * abi.Win64.callee_preserved_sse_regs.len + 2 * abi.Win64.callee_preserved_regs.len + 4);
+
+/// Returns the `UNWIND_INFO` of the function. Windows runs its codes in order, from the end of the prologue
+/// to the start, and skips those whose instructions did not run yet.
+/// https://learn.microsoft.com/cpp/build/exception-handling-x64
+fn unwindInfo(emit: *const Emit, prologue: Mir.Prologue, buffer: *[max_unwind_info_size]u8) []const u8 {
+    const Code = packed struct(u16) {
+        /// Where the instruction ends.
+        offset: u8,
+        op: enum(u4) { push_nonvol = 0, alloc_large = 1, alloc_small = 2, set_fpreg = 3, save_nonvol = 4, save_xmm128 = 8 },
+        info: u4 = 0,
+    };
+    var codes_buffer: [(max_unwind_info_size - 4) / 2]u16 = undefined;
+    var codes: std.ArrayList(u16) = .initBuffer(&codes_buffer);
+
+    const saved_regs = prologue.saved_regs;
+    const cc = emit.lower.mir.saved_regs_cc;
+    // The codes can only refer to memory above the frame, so that starts below the saved registers.
+    const frame_size: u32 = std.mem.alignForward(u32, @intCast(saved_regs.size(emit.lower.target)), 16);
+
+    // The prologue does not write to any of the registers it saves, so they can all count as saved at its end.
+    const start_offset = emit.code_offset_mapping.items[prologue.start];
+    const prologue_size: u8 = @intCast(emit.code_offset_mapping.items[prologue.end] - start_offset);
+    var frame_offset = frame_size - @as(u32, @intCast(saved_regs.size(emit.lower.target)));
+    var sse_it = saved_regs.sse.iterator(.{});
+    while (sse_it.next()) |reg_index| : (frame_offset += 16) {
+        const reg = abi.getCalleePreservedSseRegs(cc)[reg_index];
+        codes.appendAssumeCapacity(@bitCast(Code{ .offset = prologue_size, .op = .save_xmm128, .info = @intCast(reg.enc()) }));
+        codes.appendAssumeCapacity(@intCast(@divExact(frame_offset, 16)));
+    }
+    frame_offset = frame_size - @as(u32, @intCast(saved_regs.gp.size(emit.lower.target)));
+    var gp_it = saved_regs.gp.iterator(.{});
+    while (gp_it.next()) |reg_index| : (frame_offset += 8) {
+        const reg = abi.getCalleePreservedRegs(cc)[reg_index];
+        codes.appendAssumeCapacity(@bitCast(Code{ .offset = prologue_size, .op = .save_nonvol, .info = @intCast(reg.enc()) }));
+        codes.appendAssumeCapacity(@intCast(@divExact(frame_offset, 8)));
+    }
+
+    // Set `rsp` to `rbp - frame_size`, and then to `rbp`.
+    const set_frame_offset: u8 = @intCast(emit.code_offset_mapping.items[prologue.set_frame + 1] - start_offset);
+    codes.appendAssumeCapacity(@bitCast(Code{ .offset = set_frame_offset, .op = .set_fpreg }));
+    switch (frame_size) {
+        0 => {},
+        1...128 => codes.appendAssumeCapacity(@bitCast(Code{
+            .offset = set_frame_offset,
+            .op = .alloc_small,
+            .info = @intCast(@divExact(frame_size, 8) - 1),
+        })),
+        else => {
+            codes.appendAssumeCapacity(@bitCast(Code{ .offset = set_frame_offset, .op = .alloc_large }));
+            codes.appendAssumeCapacity(@intCast(@divExact(frame_size, 8)));
+        },
+    }
+    const rbp: Register = .rbp;
+    codes.appendAssumeCapacity(@bitCast(Code{
+        .offset = @intCast(emit.code_offset_mapping.items[prologue.set_frame] - start_offset),
+        .op = .push_nonvol,
+        .info = @intCast(rbp.enc()),
+    }));
+
+    const version = 1;
+    buffer[0..4].* = .{
+        version,
+        prologue_size,
+        @intCast(codes.items.len),
+        @intCast(rbp.enc() | @divExact(frame_size, 16) << 4),
+    };
+    for (codes.items, 0..) |code, index| std.mem.writeInt(u16, buffer[4 + 2 * index ..][0..2], code, .little);
+    return buffer[0 .. 4 + 2 * codes.items.len];
 }
 
 /// Returns the symbol of a constant that has the address of an extern.
@@ -807,6 +893,7 @@ fn encodeInst(emit: *Emit, lowered_inst: Instruction, reloc_info: []const RelocI
         error.WriteFailed => return error.OutOfMemory,
         else => |e| return e,
     };
+    emit.ends_with_call = lowered_inst.encoding.mnemonic == .call;
     const end_offset: u32 = @intCast(emit.w.end);
     for (reloc_info) |reloc| switch (reloc.target) {
         .inst => |target_inst| {
@@ -1090,6 +1177,7 @@ fn dbgAdvanceLineAndPc(emit: *Emit, loc: Loc) Error!void {
     }
 }
 
+const abi = @import("abi.zig");
 const assert = std.debug.assert;
 const bits = @import("bits.zig");
 const codegen = @import("../../codegen.zig");
@@ -1103,6 +1191,7 @@ const log = std.log.scoped(.emit);
 const LoopHeads = @import("LoopHeads.zig");
 const Lower = @import("Lower.zig");
 const Mir = @import("Mir.zig");
+const Register = bits.Register;
 const std = @import("std");
 const Type = @import("../../Type.zig");
 const Zcu = @import("../../Zcu.zig");

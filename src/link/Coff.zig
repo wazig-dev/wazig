@@ -90,6 +90,7 @@ pending_uavs: std.array_hash_map.Auto(Node.UavMapIndex, struct {
     /// Whether to generate the contents again even if the alignment is sufficient.
     outdated: bool,
 }),
+unwind: UnwindTable,
 relocs: std.ArrayList(Reloc),
 first_free_reloc: Reloc.Index,
 last_free_reloc: Reloc.Index,
@@ -803,6 +804,7 @@ pub const String = enum(u32) {
     @".pdata" = 108,
     @".reloc" = 115,
     @".CRT" = 122,
+    @".xdata" = 127,
     _,
 
     pub const Optional = enum(u32) {
@@ -824,6 +826,7 @@ pub const String = enum(u32) {
         @".pdata" = @backingInt(String.@".pdata"),
         @".reloc" = @backingInt(String.@".reloc"),
         @".CRT" = @backingInt(String.@".CRT"),
+        @".xdata" = @backingInt(String.@".xdata"),
         none = std.math.maxInt(u32),
         _,
 
@@ -875,6 +878,46 @@ pub const Section = struct {
             return @ptrCast(@alignCast(&table_slice[@backingInt(sri) * std.coff.Relocation.sizeOf()]));
         }
     };
+};
+
+/// What Windows needs to unwind the stack from the functions of the ZCU.
+const UnwindTable = struct {
+    functions: std.array_hash_map.Auto(Symbol.Index, Function),
+    /// The unwind information of the functions, and its offset in the node of `infos_si`. Functions that
+    /// have the same one share it.
+    infos: std.array_hash_map.String(u32),
+    infos_size: u32,
+    infos_si: Symbol.Index,
+    /// Has room for an entry for each of `functions`, in the same order.
+    table_si: Symbol.Index,
+
+    const Function = struct {
+        code: Code,
+        info_offset: u32,
+        /// The first relocation of the entry, one for each of its fields. `.none` in an image, and as long
+        /// as the entry has none.
+        first_ri: Reloc.Index,
+    };
+
+    /// The part of a function that the unwind information is for, relative to its symbol.
+    const Code = struct { start: u32, end: u32 };
+
+    /// The addresses of the start, the end, and the unwind information of a function.
+    const Entry = [3]u32;
+
+    const empty: UnwindTable = .{
+        .functions = .empty,
+        .infos = .empty,
+        .infos_size = 0,
+        .infos_si = .null,
+        .table_si = .null,
+    };
+
+    fn deinit(unwind: *UnwindTable, gpa: std.mem.Allocator) void {
+        unwind.functions.deinit(gpa);
+        for (unwind.infos.keys()) |info| gpa.free(info);
+        unwind.infos.deinit(gpa);
+    }
 };
 
 pub const Global = struct {
@@ -1711,6 +1754,7 @@ fn create(
             .pending_index = 0,
         }),
         .pending_uavs = .empty,
+        .unwind = .empty,
         .relocs = .empty,
         .first_free_reloc = .none,
         .last_free_reloc = .none,
@@ -1789,6 +1833,7 @@ pub fn deinit(coff: *Coff) void {
     coff.uavs.deinit(gpa);
     for (&coff.lazy.values) |*lazy| lazy.map.deinit(gpa);
     coff.pending_uavs.deinit(gpa);
+    coff.unwind.deinit(gpa);
     coff.relocs.deinit(gpa);
     coff.* = undefined;
 }
@@ -3329,6 +3374,10 @@ fn flushSymbolTableEntry(coff: *Coff, index: u32) !void {
                         0,
                         if (tag == .lazy_code) .FUNCTION else .NULL,
                     };
+                },
+                .builtin => {
+                    assert(si == coff.unwind.infos_si);
+                    break :blk .{ try coff.getOrPutSymbolName(.{ .slice = "$unwind" }), 0, .NULL };
                 },
                 else => {
                     log.err("TODO implement symbol table init for {s} ({d})", .{ @tagName(coff.getNode(sym.ni.unwrap().?)), si });
@@ -5901,6 +5950,8 @@ fn updateNavInner(coff: *Coff, pt: Zcu.PerThread, nav_index: InternPool.Nav.Inde
     const nmi = try coff.navMapIndex(zcu, nav_index);
     const si = nmi.symbol(coff);
     log.debug("updateNav({f}) = {d}", .{ nav.fqn.fmt(ip), si });
+    // It can have been a function before.
+    try coff.setUnwindInfo(si, .{ .start = 0, .end = 0 }, "");
     const ni = ni: {
         try coff.placeNav(zcu, nav_index, nmi, .fromIp(zcu.navAlignment(nav_index)));
         const sym = si.get(coff);
@@ -6066,6 +6117,92 @@ fn updateFuncInner(
 
     // The NAV's node is done---now generate any UAVs or lazy code/data which the NAV needs.
     try coff.genPending(pt);
+}
+
+/// `info` is the `UNWIND_INFO` of the function. It is empty if the function does not have any.
+pub fn setUnwindInfo(coff: *Coff, si: Symbol.Index, code: UnwindTable.Code, info: []const u8) !void {
+    const gpa = coff.base.comp.gpa;
+    const unwind = &coff.unwind;
+    if (info.len == 0) {
+        const index = unwind.functions.getIndex(si) orelse return;
+        // The last entry takes the place of this one.
+        for ([_]usize{ index, unwind.functions.count() - 1 }) |changed_index| {
+            const first_ri = &unwind.functions.values()[changed_index].first_ri;
+            if (first_ri.* == .none) continue;
+            for (coff.relocs.items[@backingInt(first_ri.*)..][0..@typeInfo(UnwindTable.Entry).array.len]) |*reloc|
+                reloc.delete(coff);
+            first_ri.* = .none;
+        }
+        unwind.functions.swapRemoveAt(index);
+        return;
+    }
+
+    try unwind.functions.ensureUnusedCapacity(gpa, 1);
+    try unwind.infos.ensureUnusedCapacity(gpa, 1);
+    const info_offset = unwind.infos.get(info) orelse info_offset: {
+        const info_offset = unwind.infos_size;
+        unwind.infos.putAssumeCapacityNoClobber(try gpa.dupe(u8, info), info_offset);
+        unwind.infos_size += std.mem.alignForward(u32, @intCast(info.len), 4);
+        break :info_offset info_offset;
+    };
+    const gop = unwind.functions.getOrPutAssumeCapacity(si);
+    if (!gop.found_existing) gop.value_ptr.first_ri = .none;
+    gop.value_ptr.code = code;
+    gop.value_ptr.info_offset = info_offset;
+}
+
+/// Writes the unwind information of the functions of the ZCU, and makes room for their entries in the table.
+fn placeUnwindInfo(coff: *Coff) !void {
+    const unwind = &coff.unwind;
+    if (unwind.functions.count() == 0 and unwind.table_si == .null) return;
+
+    try coff.placeUnwindSection(&unwind.infos_si, .@".xdata", unwind.infos_size);
+    const infos_slice = unwind.infos_si.node(coff).slice(&coff.mf);
+    for (unwind.infos.keys(), unwind.infos.values()) |info, offset| @memcpy(infos_slice[offset..][0..info.len], info);
+
+    const table_size = @sizeOf(UnwindTable.Entry) * unwind.functions.count();
+    try coff.placeUnwindSection(&unwind.table_si, .@".pdata", table_size);
+    if (coff.isImage()) return;
+
+    // The addends are written at the end, by `flushObjectExceptionTable`.
+    for (unwind.functions.keys(), unwind.functions.values(), 0..) |si, *function, index| {
+        if (function.first_ri != .none) continue;
+        const targets = [_]Symbol.Index{ si, si, unwind.infos_si };
+        try coff.ensureUnusedRelocCapacity(unwind.table_si, targets.len);
+        const first_ri: Reloc.Index = .wrap(@intCast(coff.relocs.items.len));
+        for (targets, 0..) |target_si, field_index| try coff.addRelocAssumeCapacity(
+            unwind.table_si,
+            index * @sizeOf(UnwindTable.Entry) + field_index * @sizeOf(u32),
+            target_si,
+            .{ .known = 0 },
+            .{ .AMD64 = .ADDR32NB },
+        );
+        function.first_ri = first_ri;
+    }
+}
+
+fn placeUnwindSection(coff: *Coff, si: *Symbol.Index, name: String, size: u64) !void {
+    const gpa = coff.base.comp.gpa;
+    if (si.* == .null) {
+        const alignment: Alignment = .of(u32);
+        const parent_si = (try coff.objectSectionMapIndex(
+            name,
+            alignment,
+            .{ .read = true, .initialized = true },
+        )).symbol(coff);
+        try coff.nodes.ensureUnusedCapacity(gpa, 1);
+        try coff.symbols.ensureUnusedCapacity(gpa, 1);
+        const ni = try parent_si.node(coff).addFloatingChild(gpa, &coff.mf, .{
+            .alignment = alignment,
+            .moved = true,
+        });
+        si.* = coff.addSymbolAssumeCapacity();
+        coff.nodes.appendAssumeCapacity(.{ .builtin = si.* });
+        const sym = si.get(coff);
+        sym.ni = .wrap(ni);
+        sym.section_number = parent_si.get(coff).section_number;
+    }
+    try si.node(coff).resizeLeaf(gpa, &coff.mf, size);
 }
 
 pub fn updateErrorData(coff: *Coff, pt: Zcu.PerThread) !void {
@@ -6317,6 +6454,14 @@ pub fn flush(
             .{coff.mf.io_err.?},
         ),
     };
+    coff.placeUnwindInfo() catch |err| switch (err) {
+        else => |e| return e,
+        error.MappedFileIo => return comp.link_diags.fail(
+            "linker failed to write unwind information: {t}",
+            .{coff.mf.io_err.?},
+        ),
+    };
+    while (try coff.resolve()) {}
     while (try coff.idle()) {}
 
     try coff.checkAlignments();
@@ -6370,7 +6515,10 @@ pub fn flush(
             ),
         };
         try coff.flushExceptionTable();
-    } else try coff.flushSectionAlignments();
+    } else {
+        try coff.flushSectionAlignments();
+        try coff.flushObjectExceptionTable();
+    }
 
     if (!coff.isImage()) if (comp.zcu) |zcu| if (zcu.generation > 0) {
         coff.updateSymbolTable() catch |err| switch (err) {
@@ -6491,16 +6639,29 @@ fn flushExceptionTable(coff: *Coff) !void {
     const table_si = coff.pseudo_section_table.get(.@".pdata") orelse return;
     const directory = coff.dataDirectoryPtr(.EXCEPTION);
     directory.* = .{ .virtual_address = 0, .size = 0 };
-    // The addresses of the start, the end, and the unwind information of a function.
-    const Entry = [3]u32;
+    const Entry = UnwindTable.Entry;
     var entries: std.ArrayList(Entry) = .empty;
     defer entries.deinit(gpa);
+    const unwind = &coff.unwind;
+    for (unwind.functions.keys(), try entries.addManyAsSlice(gpa, unwind.functions.count()), 0..) |si, *entry, index| {
+        const function = unwind.functions.values()[index];
+        const rva = si.get(coff).rva;
+        entry.* = .{
+            rva + function.code.start,
+            rva + function.code.end,
+            unwind.infos_si.get(coff).rva + function.info_offset,
+        };
+    }
     var section_oni = table_si.node(coff).first(mf);
     while (section_oni.unwrap()) |section_ni| : (section_oni = section_ni.next(mf)) {
         var input_oni = section_ni.first(mf);
         while (input_oni.unwrap()) |input_ni| : (input_oni = input_ni.next(mf)) {
             const isi = switch (coff.getNode(input_ni)) {
                 .input_section => |isi| isi,
+                .builtin => |si| {
+                    assert(si == unwind.table_si);
+                    continue;
+                },
                 else => return, // Zig code makes its own table.
             };
             // The last update sorted the entries, so they are not where their relocations are any more.
@@ -6532,6 +6693,32 @@ fn flushExceptionTable(coff: *Coff) !void {
     @memset(table_slice[w.end..], 0);
     coff.targetStore(&directory.virtual_address, table_si.get(coff).rva);
     coff.targetStore(&directory.size, @intCast(w.end));
+}
+
+/// The linker that makes an image from the object sorts the table.
+fn flushObjectExceptionTable(coff: *Coff) !void {
+    const unwind = &coff.unwind;
+    const table_si = unwind.table_si.unwrap() orelse return;
+    const table_sym = table_si.get(coff);
+    const table_offset = coff.computeSymbolSectionOffset(table_sym, .image);
+    for (unwind.functions.values()) |function| {
+        const fields: UnwindTable.Entry = .{ function.code.start, function.code.end, function.info_offset };
+        for (coff.relocs.items[@backingInt(function.first_ri)..][0..fields.len], fields) |*reloc, addend| {
+            reloc.addend = addend;
+            const entry = reloc.sri.entry(coff, table_sym.section_number).?;
+            coff.targetStore(&entry.virtual_address, @intCast(table_offset + reloc.offset));
+            try reloc.apply(coff);
+        }
+    }
+
+    // Linkers take the whole section as the table, so it must not end with the space that is reserved.
+    const table_ni = table_sym.ni.unwrap().?;
+    if (table_ni.prev(&coff.mf) != .none or table_ni.next(&coff.mf) != .none) return;
+    const size: u32 = @intCast(table_offset + @sizeOf(UnwindTable.Entry) * unwind.functions.count());
+    const section_number = table_sym.section_number;
+    coff.targetStore(&section_number.header(coff).size_of_raw_data, size);
+    if (coff.symbolTableSectionAuxEntryPtr(section_number.symbol(coff).sti(coff))) |aux_ptr|
+        coff.targetStore(&aux_ptr.length, size);
 }
 
 /// Windows only sets up the thread-local variables of a DLL if the DLL has an import table. An empty one

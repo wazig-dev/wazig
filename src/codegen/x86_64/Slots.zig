@@ -136,6 +136,7 @@ pub fn runVerified(
         .locals = &.{},
         .table = table,
         .frame_locs = .empty,
+        .saved_regs_cc = interface.cc,
     };
     var after = before;
     after.instructions = insts;

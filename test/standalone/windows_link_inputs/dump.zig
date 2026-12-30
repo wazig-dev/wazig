@@ -1,5 +1,6 @@
 //! Prints the resources of a Windows program, and what it imports from one DLL. Or prints what a DLL exports,
-//! and checks its tables of base relocations and exceptions. Or prints whether a DLL has an import table.
+//! and checks its tables of base relocations and exceptions. Or prints whether a DLL has an import table. Or
+//! prints what the exception table of a program says about saved registers.
 
 const std = @import("std");
 const coff = std.coff;
@@ -86,18 +87,48 @@ fn printLibrary(image: Image, w: *std.Io.Writer) !void {
     if (relocations_len == 0) return error.NoBaseRelocations;
     try w.writeAll("\nbase relocations: valid\n");
 
-    const exceptions = directories[@backingInt(coff.IMAGE.DIRECTORY_ENTRY.EXCEPTION)];
-    if (exceptions.size == 0) return error.NoExceptionTable;
+    _ = try checkExceptions(image);
+    try w.writeAll("exception table: valid\n");
+}
+
+/// Returns whether there is a function that saves `xmm6` to `xmm15`.
+fn checkExceptions(image: Image) !bool {
+    const exceptions = image.file.getDataDirectories()[@backingInt(coff.IMAGE.DIRECTORY_ENTRY.EXCEPTION)];
+    if (exceptions.size == 0 or exceptions.size % 12 != 0) return error.NoExceptionTable;
     const functions = image.loaded(exceptions.virtual_address)[0..exceptions.size];
+    var saves_vectors = false;
     var end: u32 = 0;
     var function: usize = 0;
     while (function < functions.len) : (function += 12) {
-        if (int(u32, functions, function) < end) return error.InvalidExceptionTable;
+        const start = int(u32, functions, function);
+        if (start < end) return error.InvalidExceptionTable;
         end = int(u32, functions, function + 4);
-        const version = image.loaded(int(u32, functions, function + 8))[0] & 7;
+        if (end <= start) return error.InvalidExceptionTable;
+        const info = image.loaded(int(u32, functions, function + 8));
+        const version = info[0] & 7;
         if (version != 1) return error.InvalidExceptionTable;
+
+        const codes = info[4..][0 .. 2 * @as(usize, info[2])];
+        var vectors: usize = 0;
+        var code: usize = 0;
+        while (code < codes.len) {
+            const op = codes[code + 1] & 15;
+            const op_info = codes[code + 1] >> 4;
+            code += switch (op) {
+                0, 2, 3, 10 => 2,
+                1 => if (op_info == 0) 4 else 6,
+                4 => 4,
+                5, 9 => 6,
+                8 => len: {
+                    vectors += 1;
+                    break :len 4;
+                },
+                else => return error.InvalidUnwindInformation,
+            };
+        }
+        if (vectors == 10) saves_vectors = true;
     }
-    try w.writeAll("exception table: valid\n");
+    return saves_vectors;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -113,6 +144,11 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, args[1], "library")) {
         try printLibrary(image, w);
+        return w.flush();
+    }
+
+    if (std.mem.eql(u8, args[1], "unwind")) {
+        try w.print("exception table: valid\nsaved vector registers: {s}\n", .{if (try checkExceptions(image)) "yes" else "no"});
         return w.flush();
     }
 
