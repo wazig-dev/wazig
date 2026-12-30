@@ -50,8 +50,6 @@ extended_file_len: u64 = 0,
 /// Set by the first `flush`: each later one (an incremental update) first undoes what the
 /// last one built from the link inputs (`resetLinkState`).
 linked_once: bool = false,
-/// Whether the current `flush` is not the first one.
-is_relink: bool = false,
 /// The output file of a static library contains the archive, and not the Zig object that the next
 /// update changes in place (`restoreZigObject`).
 zig_object_overwritten: bool = false,
@@ -541,8 +539,8 @@ pub fn flush(
     // --verbose-link
     if (comp.verbose_link) try self.dumpArgv(comp);
 
-    self.is_relink = self.linked_once;
-    if (self.is_relink) self.resetLinkState();
+    const is_relink = self.linked_once;
+    if (is_relink) self.resetLinkState();
     self.linked_once = true;
 
     if (self.getZigObject()) |zo| try zo.flush(self, tid);
@@ -695,7 +693,7 @@ pub fn flush(
     };
     try self.writeHeader(ncmds, sizeofcmds);
     // The UUID and the code signature cover these bytes too. In the first link they are zero already.
-    if (self.is_relink) try self.clearUnusedRanges(sizeofcmds);
+    if (is_relink) try self.clearUnusedRanges(sizeofcmds);
     self.writeUuid(uuid_cmd_offset, self.requiresCodeSig()) catch |err| switch (err) {
         error.OutOfMemory, error.AlreadyReported => |e| return e,
         else => |e| return diags.fail("failed to calculate and write uuid: {s}", .{@errorName(e)}),

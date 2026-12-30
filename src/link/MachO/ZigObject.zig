@@ -371,7 +371,8 @@ pub fn claimUnresolved(self: *ZigObject, macho_file: *MachO) void {
 /// An incremental update can leave undefined symbols that nothing needs: removed exports, and what only
 /// removed code uses. The output must not require definitions of them.
 pub fn needsUndef(self: *ZigObject, macho_file: *MachO, sym_index: Symbol.Index) error{OutOfMemory}!bool {
-    if (!macho_file.is_relink) return true;
+    // Not `linked_once`: the updates before the first link may have had compile errors.
+    if (macho_file.base.comp.zcu.?.generation == 0) return true;
     if (self.needed_undefs) |needed| return needed.contains(sym_index);
 
     const gpa = macho_file.base.comp.gpa;
