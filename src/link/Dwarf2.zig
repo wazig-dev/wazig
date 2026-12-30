@@ -29,7 +29,9 @@ pub const AddressSize = enum(u8) { @"32" = 4, @"64" = 8, _ };
 pub const Unit = struct {
     alive: bool,
     dirs: std.array_hash_map.Auto(Unit.Index, void),
-    files: std.array_hash_map.Auto(Zcu.File.Index, void),
+    /// The value is the directory of the file in the header of the line table. It is `null` if the header
+    /// has no right one, because the file is in a module now which the unit does not know.
+    files: std.array_hash_map.Auto(Zcu.File.Index, ?DirIndex),
     frame_ni: link.MappedFile.Node.Index.Optional,
     cie_ni: link.MappedFile.Node.Index.Optional,
     debug_info_ni: link.MappedFile.Node.Index.Optional,
@@ -88,9 +90,13 @@ pub const Unit = struct {
         try unit.dirs.ensureUnusedCapacity(gpa, 1);
         try unit.files.ensureUnusedCapacity(gpa, 1);
         const dir_gop = unit.dirs.getOrPutAssumeCapacity(ui);
+        const di: DirIndex = @fromBackingInt(@intCast(dir_gop.index));
         const file_gop = unit.files.getOrPutAssumeCapacity(zfi);
-        if (!dir_gop.found_existing or !file_gop.found_existing) unit.debug_line_header_changed = true;
-        return .{ @fromBackingInt(@intCast(dir_gop.index)), @fromBackingInt(@intCast(file_gop.index)) };
+        if (!file_gop.found_existing or file_gop.value_ptr.* != di) {
+            file_gop.value_ptr.* = di;
+            unit.debug_line_header_changed = true;
+        }
+        return .{ di, @fromBackingInt(@intCast(file_gop.index)) };
     }
 
     pub fn cleanDebugLineHeaderChanged(unit: *Unit) bool {
@@ -716,7 +722,8 @@ pub const WipFunc = struct {
         loc: u32,
         cfa: Cfa.RegOff,
     },
-    frame_format: Frame.Format,
+    /// `null` if this format has its own unwind information. Then there is no `fde_writer` either.
+    frame_format: ?Frame.Format,
     fde_writer: link.MappedFile.Node.Writer,
     frame_func_length: struct { offset: usize, size: AddressSize },
 
@@ -893,11 +900,11 @@ pub const WipFunc = struct {
                 di_w.buffered()[0..AbbrevCode.decl_size],
                 @intCast(try dwarf.refAbbrevCode(di_nw.mf, debug.empty_abbrev_code)),
             ) else try di_w.writeUleb128(@backingInt(AbbrevCode.null));
-            try dwarf.genDebugInfoPadding(di_w, di_w.unusedCapacityLen());
+            try dwarf.genDebugInfoPadding(di_w, di_nw.unusedNodeLen());
         }
         fn finishDebugLine(debug: *Debug) link.EmitError!void {
             const dl_w = &debug.line_writer.interface;
-            try genDebugLinePadding(dl_w, dl_w.unusedCapacityLen());
+            try genDebugLinePadding(dl_w, debug.line_writer.unusedNodeLen());
         }
 
         pub const LocalVarTag = enum { arg, local_var };
@@ -1288,7 +1295,7 @@ pub const WipFunc = struct {
     };
 
     pub fn deinit(wip_func: *WipFunc) void {
-        wip_func.fde_writer.deinit();
+        if (wip_func.frame_format != null) wip_func.fde_writer.deinit();
         wip_func.* = undefined;
     }
 
@@ -1303,7 +1310,7 @@ pub const WipFunc = struct {
         const df_nw = &wip_func.fde_writer;
         const df_w = &df_nw.interface;
         try dwarf.genUnitLength(df_w);
-        switch (wip_func.frame_format) {
+        switch (wip_func.frame_format.?) {
             .eh_frame => {
                 try df_w.writeInt(u32, undefined, dwarf.endian);
                 {
@@ -1331,6 +1338,7 @@ pub const WipFunc = struct {
     }
 
     pub fn genDebugFrame(wip_func: *WipFunc, loc: u32, cfa: Cfa) link.Error!void {
+        if (wip_func.frame_format == null) return;
         return wip_func.genDebugFrameInner(loc, cfa) catch |err| switch (err) {
             else => |e| return e,
             error.WriteFailed => return wip_func.dwarf.reportWriteError(&wip_func.fde_writer),
@@ -1485,10 +1493,13 @@ pub fn deinit(dwarf: *Dwarf) void {
     dwarf.* = undefined;
 }
 
-pub fn initUnits(dwarf: *Dwarf, gpa: std.mem.Allocator, units_len: usize) std.mem.Allocator.Error!void {
-    assert(dwarf.units.len == 0);
-    dwarf.units = try gpa.alloc(Unit, units_len);
-    @memset(dwarf.units, .{
+/// `Zcu.module_roots` can get longer in each update, because "builtin" modules are only added when a file
+/// imports them.
+fn addUnits(dwarf: *Dwarf, gpa: std.mem.Allocator, units_len: usize) std.mem.Allocator.Error!void {
+    const old_units_len = dwarf.units.len;
+    if (old_units_len == units_len) return;
+    dwarf.units = try gpa.realloc(dwarf.units, units_len);
+    @memset(dwarf.units[old_units_len..], .{
         .alive = false,
         .dirs = .empty,
         .files = .empty,
@@ -1506,6 +1517,7 @@ pub fn initUnits(dwarf: *Dwarf, gpa: std.mem.Allocator, units_len: usize) std.me
     });
 }
 pub fn updateUnits(dwarf: *Dwarf, zcu: *Zcu) std.mem.Allocator.Error!bool {
+    try dwarf.addUnits(zcu.gpa, zcu.module_roots.count());
     var units_changed = false;
     for (zcu.module_roots.values(), dwarf.units, 0..) |root, *unit, ui| {
         const root_zfi = root.unwrap() orelse continue; // non-zig
@@ -1543,8 +1555,8 @@ pub fn getGlobal(dwarf: *Dwarf, nav: InternPool.Nav.Index) link.Error!Global.Ind
     const gi: Global.Index = @fromBackingInt(@intCast(global_gop.index));
     if (global_gop.value_ptr.debug_info_ni != .none) return gi;
     const mod = comp.zcu.?.navFileScope(nav).mod.?;
-    assert(!mod.strip);
     if (dwarf.lf.cast(.elf2)) |elf| {
+        assert(!mod.strip);
         try elf.nodes.ensureUnusedCapacity(comp.gpa, 1);
         try elf.dwarf_globals.append(comp.gpa, .{
             .debug_info_first_target_reloc = .none,
@@ -1563,6 +1575,9 @@ pub fn getGlobal(dwarf: *Dwarf, nav: InternPool.Nav.Index) link.Error!Global.Ind
             },
             .{ .global_debug_info = gi },
         ));
+    } else if (dwarf.lf.cast(.coff)) |coff| {
+        const unit = dwarf.getUnit(mod).get(dwarf);
+        global_gop.value_ptr.debug_info_ni = .wrap(try CoffDebug.addEntry(coff, unit));
     } else unreachable;
     return gi;
 }
@@ -1609,6 +1624,9 @@ pub fn getFunc(dwarf: *Dwarf, nav: InternPool.Nav.Index) link.Error!Func.Index {
             },
             .{ .func_debug_info = fi },
         ));
+    } else if (dwarf.lf.cast(.coff)) |coff| {
+        const unit = dwarf.getUnit(mod).get(dwarf);
+        func_gop.value_ptr.debug_info_ni = .wrap(try CoffDebug.addEntry(coff, unit));
     } else unreachable;
     return fi;
 }
@@ -1728,6 +1746,9 @@ fn getDecl(
             .{ .decl_debug_info = di },
         );
         break :debug_info_ni debug_info_ni;
+    } else if (dwarf.lf.cast(.coff)) |coff| debug_info_ni: {
+        const unit = dwarf.getUnit(zcu.fileByIndex(di.srcInst(dwarf).resolveFile(ip)).mod.?).get(dwarf);
+        break :debug_info_ni try CoffDebug.addEntry(coff, unit);
     } else unreachable;
     decl_gop.value_ptr.debug_info_ni = .wrap(debug_info_ni);
     return debug_info_ni;
@@ -1972,7 +1993,7 @@ pub fn genDebugInfoHeader(
     for (mod.deps.keys(), mod.deps.values()) |name, dep|
         try dwarf.genModuleDependency(dih_nw, name, dep, module_offset);
     for ([2]AbbrevCode{ .pad_1, .pad_n }) |pad| _ = try dwarf.refAbbrevCode(dih_nw.mf, pad);
-    try dwarf.genDebugInfoPadding(dih_w, dih_w.unusedCapacityLen());
+    try dwarf.genDebugInfoPadding(dih_w, dih_nw.unusedNodeLen());
 }
 
 fn genModuleDependency(
@@ -2088,11 +2109,12 @@ pub fn genDebugLineHeader(
     try dlh_w.writeUleb128(DW.LNCT.LLVM_source);
     try dlh_w.writeUleb128(DW.FORM.line_strp);
     try dlh_w.writeUleb128(unit.files.count());
-    for (unit.files.keys()) |zfi| {
+    for (unit.files.keys(), unit.files.values()) |zfi, *file_di| {
         const zf = zcu.fileByIndex(zfi);
         try dwarf.strp(&dwarf.debug_line_str, dlh_nw, zf.sub_file_path);
-        const di =
-            if (zcu.alive_files.contains(zfi)) unit.dirs.getIndex(dwarf.getUnit(zf.mod.?)).? else 0;
+        const known_di = unit.dirs.getIndex(dwarf.getUnit(zf.mod.?));
+        file_di.* = if (known_di) |di| @fromBackingInt(@intCast(di)) else null;
+        const di = known_di orelse 0;
         switch (directory_index_form) {
             else => unreachable,
             .data1 => try dlh_w.writeByte(@intCast(di)),
@@ -2117,7 +2139,7 @@ pub fn genDebugLineHeader(
             dwarf.endian,
         ),
     }
-    try genDebugLinePadding(dlh_w, dlh_w.unusedCapacityLen());
+    try genDebugLinePadding(dlh_w, dlh_nw.unusedNodeLen());
 }
 
 pub fn genDebugLinePadding(dl_w: *std.Io.Writer, size: u64) std.Io.Writer.Error!void {
@@ -2323,7 +2345,7 @@ fn updateExternInner(
             try dwarf.refType(pt, di_nw, .fromInterned(nav_extern.ty));
         }
     }
-    try dwarf.genDebugInfoPadding(di_w, di_w.unusedCapacityLen());
+    try dwarf.genDebugInfoPadding(di_w, di_nw.unusedNodeLen());
 }
 
 pub fn updateGlobal(
@@ -2403,7 +2425,7 @@ fn updateGlobalInner(
         try dwarf.abbrevCode(di_nw, .is_const);
         try dwarf.refType(pt, di_nw, nav_ty);
     }
-    try dwarf.genDebugInfoPadding(di_w, di_w.unusedCapacityLen());
+    try dwarf.genDebugInfoPadding(di_w, di_nw.unusedNodeLen());
 }
 
 pub fn updateComptimeGlobal(
@@ -2496,12 +2518,15 @@ fn genComptimeGlobal(
         try debug_info_ni.moved(gpa, &elf.mf);
         debug_info_ni.writer(gpa, &elf.mf, &di_nw);
         elf.resetNodeRelocs(debug_info_ni);
+    } else if (dwarf.lf.cast(.coff)) |coff| {
+        try CoffDebug.rewrite(coff, debug_info_ni, &di_nw);
     } else unreachable;
     defer di_nw.deinit();
     dwarf.genComptimeGlobalInner(pt, &di_nw, global, decl) catch |err| switch (err) {
         else => |e| return e,
         error.WriteFailed => return dwarf.reportWriteError(&di_nw),
     };
+    if (dwarf.lf.cast(.coff)) |coff| try CoffDebug.commit(coff, &di_nw);
 }
 fn genComptimeGlobalInner(
     dwarf: *Dwarf,
@@ -2578,7 +2603,7 @@ fn genComptimeGlobalInner(
             }
         },
     }
-    try dwarf.genDebugInfoPadding(di_w, di_w.unusedCapacityLen());
+    try dwarf.genDebugInfoPadding(di_w, di_nw.unusedNodeLen());
 }
 
 pub fn addConst(
@@ -2619,7 +2644,7 @@ pub fn addConst(
                 const mod = zcu.fileByIndex(
                     Type.fromInterned(val).typeDeclInstAllowGeneratedTag(zcu).?.resolveFile(ip),
                 ).mod.?;
-                assert(!mod.strip);
+                assert(!mod.strip or dwarf.lf.tag == .coff);
                 break :debug_info_ni try addConstNode(dwarf.lf, dwarf.getUnit(mod), cpi);
             },
         }.toOptional(),
@@ -2656,7 +2681,7 @@ fn updateConstInner(
         try Zcu.value_layout_deps.isStale(zcu.gpa, ip, &fresh, @"const"))
     {
         try dwarf.lostTracking(di_nw);
-        return dwarf.genDebugInfoPadding(di_w, di_w.unusedCapacityLen());
+        return dwarf.genDebugInfoPadding(di_w, di_nw.unusedNodeLen());
     }
     switch (ip.indexToKey(@"const")) {
         .int_type => |int_type| {
@@ -3968,7 +3993,7 @@ fn updateConstInner(
 
         .memoized_call => unreachable, // not a value
     }
-    try dwarf.genDebugInfoPadding(di_w, di_w.unusedCapacityLen());
+    try dwarf.genDebugInfoPadding(di_w, di_nw.unusedNodeLen());
 }
 
 fn optRepr(opt_child_ty: Type, zcu: *const Zcu) enum { unpacked, opv_null, error_set, pointer } {
@@ -4230,7 +4255,7 @@ fn updateConstIncompleteInner(
         try dwarf.genCaptures(pt, di_nw, captures);
         if (captures.len > 0) try di_w.writeByte(@backingInt(AbbrevCode.null));
     }
-    try dwarf.genDebugInfoPadding(di_w, di_w.unusedCapacityLen());
+    try dwarf.genDebugInfoPadding(di_w, di_nw.unusedNodeLen());
 }
 
 fn genCaptures(
@@ -4550,7 +4575,7 @@ fn genDeclInner(
             try dwarf.strx(di_nw, nav.name.toSlice(ip));
         },
     }
-    try dwarf.genDebugInfoPadding(di_w, di_w.unusedCapacityLen());
+    try dwarf.genDebugInfoPadding(di_w, di_nw.unusedNodeLen());
 }
 
 /// Takes effect in `LineRefs.apply`.
@@ -4657,7 +4682,9 @@ fn secOffsetFinish(
             .@"32" => .abs32,
             .@"64" => .abs64,
         },
-    ) else unreachable;
+    ) else if (dwarf.lf.cast(.coff)) |coff| {
+        try CoffDebug.addReloc(coff, nw.ni, offset, .{ .node = target_ni }, addend);
+    } else unreachable;
 }
 
 fn addrPlaceholder(dwarf: *Dwarf, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -4677,7 +4704,9 @@ fn addrSym(
         target_si,
         @bitCast(@as(u64, addend)),
         .absAddr(elf),
-    ) else unreachable;
+    ) else if (dwarf.lf.cast(.coff)) |coff| {
+        try CoffDebug.addReloc(coff, nw.ni, offset, .{ .symbol = @bitCast(target_si) }, addend);
+    } else unreachable;
 }
 fn addrxSym(dwarf: *Dwarf, w: *std.Io.Writer, si: link.File.SymbolId) link.EmitError!void {
     try w.writeUleb128(try dwarf.debug_addr.get(dwarf.lf.comp.gpa, si));
@@ -4706,7 +4735,7 @@ fn blockConst(
     try nw.interface.writeUleb128(size);
     const start = nw.interface.end;
     if (size > 0) try codegen.generateSymbol(dwarf.lf, pt, val, &nw.interface, .{
-        .atom_index = @bitCast(nw.ni),
+        .atom_index = if (dwarf.lf.tag == .coff) CoffDebug.atomId(nw.ni) else @bitCast(nw.ni),
     });
     assert(start + size == nw.interface.end);
 }
@@ -4851,6 +4880,8 @@ fn reportWriteError(dwarf: *Dwarf, nw: *const link.MappedFile.Node.Writer) link.
 fn constPoolUser(dwarf: *Dwarf) link.ConstPool.User {
     return if (dwarf.lf.cast(.elf2)) |elf| .{
         .elf2 = elf,
+    } else if (dwarf.lf.cast(.coff)) |coff| .{
+        .coff = coff,
     } else unreachable;
 }
 
@@ -6448,6 +6479,7 @@ pub fn sleb128Size(value: anytype) u32 {
 
 const assert = std.debug.assert;
 const codegen = @import("../codegen.zig");
+const CoffDebug = @import("Coff/Debug.zig");
 const Compilation = @import("../Compilation.zig");
 const dev = @import("../dev.zig");
 const DW = std.dwarf;

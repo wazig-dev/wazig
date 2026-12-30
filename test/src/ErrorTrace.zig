@@ -355,6 +355,15 @@ pub const param_sets = [_]CaseParameters{
             .abi = .gnu,
         },
     },
+    .{
+        .target = .{
+            .cpu_arch = .x86_64,
+            .os_tag = .windows,
+            .abi = .gnu,
+        },
+        .use_llvm = false,
+        .use_lld = false,
+    },
 };
 
 pub const Case = struct {

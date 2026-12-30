@@ -37,12 +37,15 @@ pub fn build(b: *std.Build) void {
         const run_dump_library = b.addRunArtifact(dump);
         run_dump_library.addArg("library");
         run_dump_library.addFileArg(library.getEmittedBin());
-        run_dump_library.expectStdOutEqual(
+        // LLD writes a PDB file instead.
+        const has_dwarf = linker == .own and optimize == .debug;
+        run_dump_library.expectStdOutEqual(b.fmt(
             \\exports: add answer remainder zero
             \\base relocations: valid
             \\exception table: valid
+            \\{s}
             \\
-        );
+        , .{if (has_dwarf) "add is at numbers.zig:1" else "no DWARF information"}));
         test_step.dependOn(&run_dump_library.step);
 
         for ([_]bool{ true, false }) |with_resources| {

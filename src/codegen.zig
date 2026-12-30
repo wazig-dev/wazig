@@ -864,7 +864,10 @@ fn lowerNavRef(
     try lf.relocSymAddr(.{
         .parent = reloc_parent,
         .offset = w.end,
-        .target = try lf.navSymbol(nav_index),
+        .target = if (lf.cast(.coff)) |coff|
+            try coff.navSymbolFor(reloc_parent, nav_index)
+        else
+            try lf.navSymbol(nav_index),
         .addend = @intCast(offset),
     });
 

@@ -634,11 +634,10 @@ pub fn addCases(cases: *Context, params: *const Context.CaseParameters, target: 
         \\}
         ,
         .expect_error = "ThisIsSoSad",
-        .expect_trace = switch (target.os.tag) {
+        .expect_trace = if (target.os.tag == .windows and params.use_llvm != false)
             // LLVM doesn't emit column info in the binary annotations for inlinee callees in PDBs,
             // so our expected result is slightly different for Windows than on other operating
             // systems.
-            .windows =>
             \\source.zig:9:5: [address] in bar
             \\    return error.ThisIsSoSad;
             \\    ^
@@ -648,8 +647,7 @@ pub fn addCases(cases: *Context, params: *const Context.CaseParameters, target: 
             \\source.zig:3:5: [address] in main
             \\    try foo(true);
             \\    ^
-            ,
-            else =>
+        else
             \\source.zig:9:5: [address] in bar
             \\    return error.ThisIsSoSad;
             \\    ^
@@ -659,8 +657,7 @@ pub fn addCases(cases: *Context, params: *const Context.CaseParameters, target: 
             \\source.zig:3:5: [address] in main
             \\    try foo(true);
             \\    ^
-            ,
-        },
+        ,
         .disable_trace_optimized = &.{
             .{ .x86_64, .freebsd },
             .{ .x86_64, .netbsd },

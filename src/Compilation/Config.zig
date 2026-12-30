@@ -592,7 +592,14 @@ pub fn resolve(options: Options) ResolveError!Config {
         if (options.debug_format) |x| break :b x;
         break :b switch (target.ofmt) {
             .elf, .macho, .wasm => .{ .dwarf = .@"32" },
-            .coff => .code_view,
+            .coff => if (options.have_zcu and !use_llvm and !use_lld and
+                (options.output_mode == .Exe or (options.output_mode == .Lib and link_mode == .dynamic)) and
+                (root_optimize_mode == .debug or options.any_non_stripped))
+                // `link.File.Coff` writes no PDB file, only DWARF. That is a part of the image, so images
+                // for release only have it if this is explicitly asked for.
+                .{ .dwarf = .@"32" }
+            else
+                .code_view,
             .c => switch (target.os.tag) {
                 .windows, .uefi => .code_view,
                 else => .{ .dwarf = .@"32" },

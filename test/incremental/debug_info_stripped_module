@@ -1,0 +1,63 @@
+#skip x86_64-linux-none-incremental-selfhosted-new-nopic
+
+#exe {
+--dep stripped
+-Mroot=main.zig
+-fstrip
+-Mstripped=stripped.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const stripped = @import("stripped");
+
+const Value = stripped.Value;
+const Generic = stripped.Generic(Value);
+const pointer = &stripped.counter;
+const function = stripped.function;
+
+pub fn main() !void {
+    const generic: Generic = .{ .item = .{ .number = function(1) } };
+    pointer.* += stripped.inlined(generic.item);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    try std.Io.File.stdout().writeStreamingAll(io, if (stripped.counter == 5) "good\n" else "bad\n");
+}
+#}
+
+#write stripped.zig {
+pub const Value = struct { number: u32 };
+pub fn Generic(comptime T: type) type {
+    return struct { item: T };
+}
+pub var counter: u32 = 2;
+pub noinline fn function(value: u32) u32 {
+    return value + 1;
+}
+pub inline fn inlined(value: Value) u32 {
+    return value.number + 1;
+}
+#}
+#update {
+use types, functions and variables of a module without debug information#}
+#check stdout {
+good
+#}
+
+#write stripped.zig {
+pub const Value = struct { unused: u64 = 0, number: u32 };
+pub fn Generic(comptime T: type) type {
+    return struct { unused: T = undefined, item: T };
+}
+pub var counter: u32 = 1;
+pub noinline fn function(value: u32) u32 {
+    return value + 2;
+}
+pub inline fn inlined(value: Value) u32 {
+    return value.number + 1;
+}
+#}
+#update {
+change the types#}
+#check stdout {
+good
+#}

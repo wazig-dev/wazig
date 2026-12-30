@@ -50,6 +50,7 @@ pub const Index = enum(u32) {
 };
 
 pub const User = union(enum) {
+    coff: *@import("Coff.zig"),
     elf: *@import("Dwarf.zig"),
     elf2: *@import("Elf2.zig"),
     macho: *@import("Dwarf.zig"),
@@ -58,6 +59,7 @@ pub const User = union(enum) {
 
     fn devFeature(tag: @typeInfo(User).@"union".tag_type.?) dev.Feature {
         return switch (tag) {
+            .coff => .coff_linker,
             .elf => .elf_linker,
             .elf2 => .elf2_linker,
             .macho => .macho_linker,
@@ -162,7 +164,7 @@ pub fn updateContainerType(
         _ = pool.complete_containers.swapRemove(container_ty);
     }
     switch (user) {
-        .elf, .elf2, .macho => if (pt.zcu.generation > 0) {
+        .coff, .elf, .elf2, .macho => if (pt.zcu.generation > 0) {
             // A constant can contain other types which change in this update too. Their analysis may be
             // running right now, so wait until it is done.
             return pool.changed_containers.put(pt.zcu.comp.gpa, container_ty, {});

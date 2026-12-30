@@ -1,0 +1,89 @@
+#exe {
+--dep old
+--dep new
+-Mroot=main.zig
+-Mold=old.zig
+-OReleaseSafe
+-Mnew=new.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+
+pub fn main() !void {
+    var value: u32 = 1;
+    @import("old").moved.increase(&value);
+    try expect(value == 2);
+}
+
+fn expect(ok: bool) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    try std.Io.File.stdout().writeStreamingAll(io, if (ok) "good\n" else "bad\n");
+}
+#}
+#write old.zig {
+pub const moved = @import("moved.zig");
+#}
+#write new.zig {
+pub const mode = @import("builtin").mode;
+pub const moved = @import("moved.zig");
+#}
+#write moved.zig {
+pub inline fn increase(value: *volatile u32) void {
+    value.* += 1;
+}
+#}
+#write another.zig {
+pub inline fn increase(value: *volatile u32) void {
+    value.* += 2;
+}
+#}
+#update
+#check stdout {
+good
+#}
+
+#write main.zig {
+const std = @import("std");
+
+pub fn main() !void {
+    var value: u32 = 1;
+    @import("another.zig").increase(&value);
+    try expect(value == 3);
+}
+
+comptime {
+    _ = @import("new").moved;
+}
+
+fn expect(ok: bool) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    try std.Io.File.stdout().writeStreamingAll(io, if (ok) "good\n" else "bad\n");
+}
+#}
+#update {
+import another file, and use the file only in the other module#}
+#check stdout {
+good
+#}
+
+#write main.zig {
+const std = @import("std");
+
+pub fn main() !void {
+    var value: u32 = 1;
+    @import("another.zig").increase(&value);
+    @import("new").moved.increase(&value);
+    try expect(value == 4);
+}
+
+fn expect(ok: bool) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    try std.Io.File.stdout().writeStreamingAll(io, if (ok) "good\n" else "bad\n");
+}
+#}
+#update {
+use the file again#}
+#check stdout {
+good
+#}

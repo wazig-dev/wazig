@@ -415,10 +415,9 @@ pub fn addCases(cases: *Context, params: *const Context.CaseParameters, target: 
         ,
         .unwind = .any,
         .expect_panic = true,
-        .expect = switch (target.os.tag) {
+        .expect = if (target.os.tag == .windows and params.use_llvm != false)
             // LLVM doesn't emit column info in the binary annotations for inlinee callees in PDBs,
             // so the first location has only a row.
-            .windows =>
             \\panic: oh no
             \\source.zig:6: [address] in foo
             \\    if (b) @panic("oh no");
@@ -427,16 +426,16 @@ pub fn addCases(cases: *Context, params: *const Context.CaseParameters, target: 
             \\    foo(true);
             \\       ^
             \\
-            ,
-            // On all other platforms, we resolve the innermost inline callee but we don't yet
-            // resolve the inline callers.
-            else =>
+        else
             \\panic: oh no
             \\source.zig:6:12: [address] in foo
             \\    if (b) @panic("oh no");
             \\           ^
-            ,
-        },
+            \\source.zig:3:8: [address] in main
+            \\    foo(true);
+            \\       ^
+            \\
+        ,
         .expect_strip = switch (target.os.tag) {
             .windows =>
             \\panic: oh no
@@ -474,9 +473,8 @@ pub fn addCases(cases: *Context, params: *const Context.CaseParameters, target: 
         ,
         .unwind = .any,
         .expect_panic = true,
-        // This switch serves a similar purpose as in "inline panic".
-        .expect = switch (target.os.tag) {
-            .windows =>
+        // This condition serves a similar purpose as in "inline panic".
+        .expect = if (target.os.tag == .windows and params.use_llvm != false)
             \\panic: oh no
             \\source.zig:11: [address] in baz
             \\    @panic("oh no");
@@ -491,14 +489,22 @@ pub fn addCases(cases: *Context, params: *const Context.CaseParameters, target: 
             \\    foo();
             \\       ^
             \\
-            ,
-            else =>
+        else
             \\panic: oh no
             \\source.zig:11:5: [address] in baz
             \\    @panic("oh no");
             \\    ^
-            ,
-        },
+            \\source.zig:8:8: [address] in bar
+            \\    baz();
+            \\       ^
+            \\source.zig:5:8: [address] in foo
+            \\    bar();
+            \\       ^
+            \\source.zig:2:8: [address] in main
+            \\    foo();
+            \\       ^
+            \\
+        ,
         .expect_strip = switch (target.os.tag) {
             .windows =>
             \\panic: oh no

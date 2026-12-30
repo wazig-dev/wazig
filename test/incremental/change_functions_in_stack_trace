@@ -1,0 +1,268 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip x86_64-linux-none-incremental-selfhosted-new-nopic
+#skip aarch64-macos-incremental-selfhosted-old-pie
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+#skip wasm32-wasi-none-incremental-llvm-old-nopic
+
+#exe {
+--dep module --dep inner
+-Mroot=main.zig
+-OReleaseSafe
+-Mmodule=module/module.zig
+-Minner=module/sub/inner.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const other = @import("other.zig");
+
+/// Prints the callers of this function up to `main`, with paths relative to this file.
+pub noinline fn trace() !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var self_info: std.debug.SelfInfo = .init;
+    defer self_info.deinit(io);
+    const gpa = std.debug.getDebugInfoAllocator();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var symbols: std.ArrayList(std.debug.Symbol) = .empty;
+
+    var addresses: [32]usize = undefined;
+    const stack = std.debug.captureCurrentStackTrace(.{ .first_address = @returnAddress() }, &addresses);
+    for (stack.return_addresses) |address| {
+        try self_info.getSymbols(io, arena.allocator(), arena.allocator(), address - 1, true, &symbols);
+        if (std.mem.eql(u8, symbols.items[symbols.items.len - 1].name orelse "", "main")) break;
+    }
+
+    const dir = std.fs.path.dirname(symbols.items[symbols.items.len - 1].source_location.?.file_name).?;
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    for (symbols.items) |symbol| {
+        const location = symbol.source_location.?;
+        const path = try arena.allocator().dupe(u8, location.file_name[dir.len + 1 ..]);
+        std.mem.replaceScalar(u8, path, '\\', '/');
+        try w.interface.print("{s} {s}:{d}\n", .{ symbol.name.?, path, location.line });
+    }
+}
+
+pub fn main() !void {
+    try other.first();
+}
+
+comptime {
+    _ = @import("import.zig");
+}
+#}
+
+#write import.zig {
+#}
+
+#write module/module.zig {
+const builtin = @import("builtin");
+pub const file = @import("sub/file.zig");
+pub const mode = builtin.mode;
+#}
+
+#write module/sub/file.zig {
+pub inline fn call(callback: *const fn () anyerror!void) !void {
+    try inner(callback);
+}
+
+noinline fn inner(callback: *const fn () anyerror!void) !void {
+    try callback();
+}
+#}
+
+#write other.zig {
+const main = @import("main.zig");
+
+inline fn inlined() !void {
+    try main.trace();
+}
+
+pub noinline fn first() !void {
+    try inlined();
+}
+#}
+#update
+#check stdout {
+inlined other.zig:4
+first other.zig:8
+main main.zig:32
+#}
+
+#write other.zig {
+const main = @import("main.zig");
+
+// These lines
+// only move
+// the functions.
+inline fn inlined() !void {
+    try main.trace();
+}
+
+pub noinline fn first() !void {
+    try inlined();
+}
+#}
+#update {
+move functions to other lines#}
+#check stdout {
+inlined other.zig:7
+first other.zig:11
+main main.zig:32
+#}
+
+#write other.zig {
+const main = @import("main.zig");
+const third = @import("third.zig");
+
+pub noinline fn first() !void {
+    var sums: [8]u64 = @splat(1);
+    inline for (0..64) |i| {
+        for (&sums) |*sum| sum.* = sum.* *% 3 +% i;
+    }
+    if (sums[0] == 0) return error.Zero;
+    try third.last(sums[1]);
+}
+#}
+
+#write third.zig {
+const main = @import("main.zig");
+
+fn Generic(comptime T: type) type {
+    return struct {
+        noinline fn call(value: T) !void {
+            if (value != 0) try main.trace();
+        }
+    };
+}
+
+pub noinline fn last(value: u64) !void {
+    try Generic(u64).call(value);
+}
+#}
+#update {
+make a function much larger, and call functions of a new file#}
+#check stdout {
+call third.zig:6
+last third.zig:12
+first other.zig:10
+main main.zig:32
+#}
+
+#write import.zig {
+comptime {
+    _ = @import("module").mode;
+}
+#}
+#update {
+import a module with another "builtin" module, without a change to any function#}
+#check stdout {
+call third.zig:6
+last third.zig:12
+first other.zig:10
+main main.zig:32
+#}
+
+#write other.zig {
+const main = @import("main.zig");
+
+pub noinline fn first() !void {
+    try @import("module").file.call(&main.trace);
+}
+#}
+#update {
+call a function of the module#}
+#check stdout {
+inner module/sub/file.zig:6
+call module/sub/file.zig:2
+first other.zig:4
+main main.zig:32
+#}
+
+#write import.zig {
+#}
+#write other.zig {
+const main = @import("main.zig");
+
+pub noinline fn first() !void {
+    try @import("fourth.zig").call(&main.trace);
+}
+#}
+#write fourth.zig {
+pub inline fn call(callback: *const fn () anyerror!void) !void {
+    try callback();
+}
+#}
+#update {
+remove the only import of the module, and use another file#}
+#check stdout {
+call fourth.zig:2
+first other.zig:4
+main main.zig:32
+#}
+
+#write other.zig {
+const main = @import("main.zig");
+
+pub noinline fn first() !void {
+    try @import("module").file.call(&main.trace);
+}
+#}
+#update {
+import the module again#}
+#check stdout {
+inner module/sub/file.zig:6
+call module/sub/file.zig:2
+first other.zig:4
+main main.zig:32
+#}
+
+#write module/sub/inner.zig {
+pub const moved = @import("file.zig");
+#}
+#write import.zig {
+comptime {
+    _ = @import("inner").moved;
+}
+#}
+#write other.zig {
+const main = @import("main.zig");
+
+pub noinline fn first() !void {
+    try @import("fifth.zig").call(&main.trace);
+}
+#}
+#write fifth.zig {
+pub inline fn call(callback: *const fn () anyerror!void) !void {
+    try callback();
+}
+#}
+#update {
+move the file to another module, and use another file#}
+#check stdout {
+call fifth.zig:2
+first other.zig:4
+main main.zig:32
+#}
+
+#write module/module.zig {
+pub const moved_back = @import("sub/file.zig");
+#}
+#write import.zig {
+#}
+#write other.zig {
+const main = @import("main.zig");
+
+pub noinline fn first() !void {
+    try @import("module").moved_back.call(&main.trace);
+}
+#}
+#update {
+move the file back#}
+#check stdout {
+inner module/sub/file.zig:6
+call module/sub/file.zig:2
+first other.zig:4
+main main.zig:32
+#}

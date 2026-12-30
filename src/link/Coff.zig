@@ -22,6 +22,7 @@ const Zcu = @import("../Zcu.zig");
 const ModuleDefinition = @import("../libs/mingw/def.zig").ModuleDefinition;
 const implib = @import("../libs/mingw/implib.zig");
 const Dll = @import("Coff/Dll.zig");
+pub const Debug = @import("Coff/Debug.zig");
 const Path = std.Build.Cache.Path;
 const Alignment = MappedFile.Alignment;
 
@@ -91,6 +92,7 @@ pending_uavs: std.array_hash_map.Auto(Node.UavMapIndex, struct {
     outdated: bool,
 }),
 unwind: UnwindTable,
+debug: ?Debug,
 relocs: std.ArrayList(Reloc),
 first_free_reloc: Reloc.Index,
 last_free_reloc: Reloc.Index,
@@ -217,7 +219,15 @@ pub const Node = union(enum) {
     relocation_table: Symbol.SectionNumber,
     relocation_table_entry: Reloc.Index,
 
+    /// Images only, if a section has a name that does not fit into its header
+    image_string_table,
+
     image_section: Symbol.Index,
+
+    /// Images only. The program does not need it, so it can move without a change to anything else.
+    debug_section: Symbol.Index,
+    /// The value is the first relocation in the node.
+    debug_node: Debug.Reloc.Index,
 
     /// Images only
     import_directory_table,
@@ -396,7 +406,7 @@ pub const Node = union(enum) {
     pub const Tag = @typeInfo(Node).@"union".tag_type.?;
 
     const known_count = @typeInfo(@TypeOf(known)).@"struct".field_names.len;
-    const known = known: {
+    pub const known = known: {
         const Known = enum {
             file,
             header,
@@ -1755,6 +1765,7 @@ fn create(
         }),
         .pending_uavs = .empty,
         .unwind = .empty,
+        .debug = null,
         .relocs = .empty,
         .first_free_reloc = .none,
         .last_free_reloc = .none,
@@ -1834,11 +1845,12 @@ pub fn deinit(coff: *Coff) void {
     for (&coff.lazy.values) |*lazy| lazy.map.deinit(gpa);
     coff.pending_uavs.deinit(gpa);
     coff.unwind.deinit(gpa);
+    if (coff.debug) |*debug| debug.deinit(gpa);
     coff.relocs.deinit(gpa);
     coff.* = undefined;
 }
 
-fn isImage(coff: *const Coff) bool {
+pub fn isImage(coff: *const Coff) bool {
     const comp = coff.base.comp;
     return switch (comp.config.output_mode) {
         .Exe => true,
@@ -2461,7 +2473,7 @@ pub fn endProgress(coff: *Coff) void {
     coff.const_prog_node = .none;
 }
 
-fn getNode(coff: *const Coff, ni: MappedFile.Node.Index) Node {
+pub fn getNode(coff: *const Coff, ni: MappedFile.Node.Index) Node {
     return coff.nodes.get(@backingInt(ni));
 }
 fn computeNodeRva(coff: *Coff, ni: MappedFile.Node.Index) u32 {
@@ -2482,6 +2494,9 @@ fn computeNodeRva(coff: *Coff, ni: MappedFile.Node.Index) u32 {
             .string_table,
             .relocation_table,
             .relocation_table_entry,
+            .image_string_table,
+            .debug_section,
+            .debug_node,
             .input_section,
             .builtin,
             => unreachable,
@@ -2573,7 +2588,7 @@ fn TargetAddr(comptime magic: std.coff.OptionalHeader.Magic) type {
     };
 }
 
-fn targetLoad(coff: *const Coff, ptr: anytype) @typeInfo(@TypeOf(ptr)).pointer.child {
+pub fn targetLoad(coff: *const Coff, ptr: anytype) @typeInfo(@TypeOf(ptr)).pointer.child {
     const Child = @typeInfo(@TypeOf(ptr)).pointer.child;
     return switch (@typeInfo(Child)) {
         else => @compileError(@typeName(Child)),
@@ -2584,7 +2599,7 @@ fn targetLoad(coff: *const Coff, ptr: anytype) @typeInfo(@TypeOf(ptr)).pointer.c
         ),
     };
 }
-fn targetStore(coff: *const Coff, ptr: anytype, val: @typeInfo(@TypeOf(ptr)).pointer.child) void {
+pub fn targetStore(coff: *const Coff, ptr: anytype, val: @typeInfo(@TypeOf(ptr)).pointer.child) void {
     const Child = @typeInfo(@TypeOf(ptr)).pointer.child;
     return switch (@typeInfo(Child)) {
         else => @compileError(@typeName(Child)),
@@ -2762,7 +2777,7 @@ pub fn exportOrdinalTableSlice(coff: *Coff) []std.coff.ExportOrdinalTableEntry {
     return @ptrCast(@alignCast(coff.export_table.ordinal_table_ni.slice(&coff.mf)));
 }
 
-fn addSymbolAssumeCapacity(coff: *Coff) Symbol.Index {
+pub fn addSymbolAssumeCapacity(coff: *Coff) Symbol.Index {
     defer coff.symbols.addOneAssumeCapacity().* = .{
         .ni = .none,
         .rva = 0,
@@ -2789,14 +2804,14 @@ fn initSymbolAssumeCapacity(coff: *Coff) !Symbol.Index {
     return si;
 }
 
-fn getOrPutString(coff: *Coff, string: []const u8) !String {
+pub fn getOrPutString(coff: *Coff, string: []const u8) !String {
     try coff.ensureUnusedStringCapacity(string.len);
     return coff.getOrPutStringAssumeCapacity(string);
 }
 fn getOrPutOptionalString(coff: *Coff, string: ?[]const u8) !String.Optional {
     return (try coff.getOrPutString(string orelse return .none)).toOptional();
 }
-fn getString(coff: *Coff, string: []const u8) String.Optional {
+pub fn getString(coff: *Coff, string: []const u8) String.Optional {
     if (coff.strings.getKeyAdapted(
         string,
         std.hash_map.StringIndexAdapter{ .bytes = &coff.string_bytes },
@@ -3134,8 +3149,20 @@ pub fn lazySymbol(coff: *Coff, lazy: link.File.LazySymbol) !Symbol.Index {
     return sym_gop.value_ptr.*;
 }
 
+/// The symbol for the address of `nav_index` in `parent`.
+pub fn navSymbolFor(
+    coff: *Coff,
+    parent: link.File.RelocInfo.Parent,
+    nav_index: InternPool.Nav.Index,
+) link.Error!link.File.SymbolId {
+    if (Debug.nodeOfAtom(parent.atom_index) != null) return Debug.navSymbol(coff, nav_index);
+    return coff.navSymbol(nav_index);
+}
+
 pub fn relocSymAddr(coff: *Coff, reloc_info: link.File.RelocInfo) link.Error!void {
     const target_si: Symbol.Index = @bitCast(reloc_info.target);
+    if (Debug.nodeOfAtom(reloc_info.parent.atom_index)) |ni|
+        return Debug.addReloc(coff, ni, reloc_info.offset, .{ .symbol = target_si }, reloc_info.addend);
     try coff.addReloc(
         @fromBackingInt(@intCast(@backingInt(reloc_info.parent.atom_index))),
         reloc_info.offset,
@@ -3549,7 +3576,7 @@ fn flushInputSection(coff: *Coff, isi: Node.InputSection.Index) !void {
     try si.applyLocationRelocs(coff);
 }
 
-fn addSection(coff: *Coff, name: String, flags: std.coff.SectionHeader.Flags) !Symbol.Index {
+pub fn addSection(coff: *Coff, name: String, flags: std.coff.SectionHeader.Flags) !Symbol.Index {
     assert(coff.hasCoffHeader());
 
     const gpa = coff.base.comp.gpa;
@@ -3618,8 +3645,9 @@ fn addSection(coff: *Coff, name: String, flags: std.coff.SectionHeader.Flags) !S
 
     if (coff.isImage()) {
         const name_slice = name.toSlice(coff);
-        @memcpy(section.name[0..name_slice.len], name_slice);
-        @memset(section.name[name_slice.len..], 0);
+        @memset(&section.name, 0);
+        // `Debug` writes the longer names.
+        if (name_slice.len <= section.name.len) @memcpy(section.name[0..name_slice.len], name_slice);
         switch (coff.optionalHeaderPtr()) {
             inline else => |optional_header| coff.targetStore(
                 &optional_header.size_of_image,
@@ -5922,10 +5950,28 @@ pub fn prelink(coff: *Coff, prog_node: std.Progress.Node) link.Error!void {
         }
     }
 
+    Debug.prelink(coff) catch |err| switch (err) {
+        else => |e| return e,
+        error.MappedFileIo => return comp.link_diags.fail(
+            "linker failed to add debug information: {t}",
+            .{coff.mf.io_err.?},
+        ),
+    };
+
     coff.inputs_complete = true;
     // `updateExports` is only called for a `Zcu` without LLVM. The object from LLVM is an input like others.
     if (comp.zcu == null or comp.zcu.?.llvm_object != null)
         coff.exports_complete = true;
+}
+
+pub fn zcuFilesReady(coff: *Coff, _: *Zcu) link.Error!void {
+    if (coff.debug) |*debug| debug.zcuFilesReady(coff) catch |err| switch (err) {
+        else => |e| return e,
+        error.MappedFileIo => return coff.base.comp.link_diags.fail(
+            "linker failed to add debug information: {t}",
+            .{coff.mf.io_err.?},
+        ),
+    };
 }
 
 pub fn updateNav(coff: *Coff, pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) link.Error!void {
@@ -5937,6 +5983,11 @@ pub fn updateNav(coff: *Coff, pt: Zcu.PerThread, nav_index: InternPool.Nav.Index
         ),
         else => |e| return e,
     };
+    if (coff.debug) |*debug| {
+        try debug.updateNav(coff, pt, nav_index);
+        try coff.genPending(pt);
+        try debug.dwarf.const_pool.flushPending(pt, .{ .coff = coff });
+    }
 }
 fn updateNavInner(coff: *Coff, pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) !void {
     const zcu = pt.zcu;
@@ -5996,6 +6047,7 @@ pub fn updateContainerType(
     ty: InternPool.Index,
     success: bool,
 ) link.Error!void {
+    if (coff.debug) |*debug| try debug.updateContainerType(coff, pt, ty, success);
     if (!success) return;
     var lazy_it = coff.lazy.iterator();
     while (lazy_it.next()) |lazy| if (lazy.value.map.getIndex(ty)) |lmi| {
@@ -6003,6 +6055,37 @@ pub fn updateContainerType(
         // This type has changed on this incremental update, so update the lazy code/data.
         try coff.genLazy(pt, .{ .kind = lazy.key, .index = @intCast(lmi) });
     };
+}
+
+pub fn addConst(coff: *Coff, _: Zcu.PerThread, cpi: link.ConstPool.Index, val: InternPool.Index) link.Error!void {
+    return coff.debug.?.addConst(coff, cpi, val);
+}
+
+pub fn updateConst(coff: *Coff, pt: Zcu.PerThread, cpi: link.ConstPool.Index, val: InternPool.Index) link.Error!void {
+    if (val == .anyerror_type) return; // `updateErrorData` does it
+    return coff.debug.?.updateConst(coff, pt, cpi, val, .complete);
+}
+
+pub fn updateConstIncomplete(
+    coff: *Coff,
+    pt: Zcu.PerThread,
+    cpi: link.ConstPool.Index,
+    val: InternPool.Index,
+) link.Error!void {
+    return coff.debug.?.updateConst(coff, pt, cpi, val, .incomplete);
+}
+
+pub fn updateLineNumber(
+    coff: *Coff,
+    _: Zcu.PerThread,
+    inst: InternPool.TrackedInst.Index,
+    line: u32,
+) std.mem.Allocator.Error!void {
+    if (coff.debug) |*debug| try debug.dwarf.updateLineNumber(inst, line);
+}
+
+pub fn lostTracking(coff: *Coff, _: Zcu.PerThread, inst: InternPool.TrackedInst.Index) link.Error!void {
+    if (coff.debug) |*debug| try debug.lostTracking(coff, inst);
 }
 
 pub fn uavSymbol(
@@ -6099,24 +6182,35 @@ fn updateFuncInner(
     var nw: MappedFile.Node.Writer = undefined;
     ni.writer(gpa, &coff.mf, &nw);
     defer nw.deinit();
-    codegen.emitFunction(
-        &coff.base,
-        pt,
-        func_index,
-        @fromBackingInt(@intCast(@backingInt(si))),
-        mir,
-        &nw.interface,
-        .none,
-    ) catch |err| switch (err) {
-        error.WriteFailed => return nw.err.?,
-        else => |e| return e,
-    };
+    {
+        var wip_debug: link.File.Dwarf2.WipFunc.Debug = undefined;
+        const has_debug = if (coff.debug) |*debug|
+            try debug.startFunc(coff, pt, func_index, si, &wip_debug)
+        else
+            false;
+        defer if (has_debug) wip_debug.deinit();
+        errdefer if (has_debug) Debug.abandonFunc(&wip_debug);
+        codegen.emitFunction(
+            &coff.base,
+            pt,
+            func_index,
+            @fromBackingInt(@intCast(@backingInt(si))),
+            mir,
+            &nw.interface,
+            if (has_debug) .{ .dwarf2 = &wip_debug } else .none,
+        ) catch |err| switch (err) {
+            error.WriteFailed => return nw.err.?,
+            else => |e| return e,
+        };
 
-    si.get(coff).setSize(coff, @intCast(nw.interface.end));
-    try si.applyLocationRelocs(coff);
+        si.get(coff).setSize(coff, @intCast(nw.interface.end));
+        try si.applyLocationRelocs(coff);
+        if (has_debug) try coff.debug.?.finishFunc(coff, pt, func_index, &wip_debug, nw.interface.end);
+    }
 
     // The NAV's node is done---now generate any UAVs or lazy code/data which the NAV needs.
     try coff.genPending(pt);
+    if (coff.debug) |*debug| try debug.dwarf.const_pool.flushPending(pt, .{ .coff = coff });
 }
 
 /// `info` is the `UNWIND_INFO` of the function. It is empty if the function does not have any.
@@ -6206,6 +6300,7 @@ fn placeUnwindSection(coff: *Coff, si: *Symbol.Index, name: String, size: u64) !
 }
 
 pub fn updateErrorData(coff: *Coff, pt: Zcu.PerThread) !void {
+    if (coff.debug) |*debug| try debug.updateErrorData(coff, pt);
     coff.genLazyInner(pt, .{
         .kind = .const_data,
         .index = @intCast(coff.lazy.getPtr(.const_data).map.getIndex(.anyerror_type) orelse return),
@@ -6440,12 +6535,18 @@ pub fn flush(
     tid: Zcu.PerThread.Id,
     prog_node: std.Progress.Node,
 ) link.Error!void {
-    _ = tid;
     const sub_prog_node = prog_node.start("COFF Flush", 0);
     defer sub_prog_node.end();
 
     const comp = coff.base.comp;
 
+    if (coff.debug) |*debug| debug.prepareFlush(coff, tid) catch |err| switch (err) {
+        else => |e| return e,
+        error.MappedFileIo => return comp.link_diags.fail(
+            "linker failed to write debug information: {t}",
+            .{coff.mf.io_err.?},
+        ),
+    };
     while (try coff.resolve()) {}
     coff.ensureTlsImportTable() catch |err| switch (err) {
         else => |e| return e,
@@ -6515,6 +6616,7 @@ pub fn flush(
             ),
         };
         try coff.flushExceptionTable();
+        if (coff.debug) |*debug| debug.flush(coff);
     } else {
         try coff.flushSectionAlignments();
         try coff.flushObjectExceptionTable();
@@ -6906,6 +7008,7 @@ fn alignImageSections(coff: *Coff) !bool {
     for (coff.section_table.values(), 0..) |*section, section_index| {
         const sym = section.si.get(coff);
         const section_ni = sym.ni.unwrap().?;
+        if (coff.getNode(section_ni) == .debug_section) continue;
         const needed = coff.deepContentAlignment(section_ni);
         if (needed.toByteUnits() <= section_alignment) continue;
 
@@ -7136,6 +7239,7 @@ fn idleProgNode(
     return prog_node.start(name: switch (node) {
         else => |tag| @tagName(tag),
         .image_section => |si| std.mem.sliceTo(&si.get(coff).section_number.header(coff).name, 0),
+        .debug_section => |si| si.get(coff).section_number.name(coff).toSlice(coff),
         inline .pseudo_section, .object_section => |smi| smi.name(coff).toSlice(coff),
         .input_section => |isi| {
             const ioi = isi.input(coff);
@@ -7157,7 +7261,7 @@ fn idleProgNode(
     }, 0);
 }
 
-fn genPending(coff: *Coff, pt: Zcu.PerThread) Error!void {
+pub fn genPending(coff: *Coff, pt: Zcu.PerThread) link.Error!void {
     const comp = pt.zcu.comp;
     while (coff.pending_uavs.pop()) |pending_uav| {
         const sub_prog_node = coff.idleProgNode(coff.const_prog_node, .{ .uav = pending_uav.key });
@@ -7175,6 +7279,7 @@ fn genPending(coff: *Coff, pt: Zcu.PerThread) Error!void {
         try coff.genLazy(pt, .{ .kind = lazy.key, .index = lazy.value.pending_index });
         lazy.value.pending_index += 1;
     };
+    if (coff.debug) |*debug| try debug.genPending(coff, pt);
 }
 
 fn genUav(
@@ -8007,7 +8112,12 @@ fn flushMoved(coff: *Coff, ni: MappedFile.Node.Index) !void {
         },
         .archive_member,
         => {},
-        .image_section => |si| {
+        .image_string_table => coff.targetStore(
+            &coff.headerPtr().pointer_to_symbol_table,
+            @intCast(ni.fileLocation(&coff.mf, false).offset),
+        ),
+        .debug_node => return,
+        .image_section, .debug_section => |si| {
             const sym = si.get(coff);
             const flags = coff.targetLoad(&sym.section_number.header(coff).flags);
             if (!flags.CNT_UNINITIALIZED_DATA) {
@@ -8189,6 +8299,7 @@ fn flushResized(coff: *Coff, ni: MappedFile.Node.Index) !void {
         },
         .signature,
         .archive_member_header,
+        .image_string_table,
         => unreachable,
         .archive_member => |mi| {
             const content_ni = mi.get(coff).content_ni;
@@ -8250,6 +8361,17 @@ fn flushResized(coff: *Coff, ni: MappedFile.Node.Index) !void {
                     coff.targetStore(&aux_ptr.length, @intCast(size));
             }
         },
+        .debug_section => |si| {
+            const sym = si.get(coff);
+            const section_index = sym.section_number.toIndex();
+            const section = &coff.sectionTableSlice()[section_index];
+            coff.targetStore(&section.size_of_raw_data, @intCast(size));
+            // It is cheap to move the sections after this one, so nothing is reserved. What reads debug
+            // information takes everything up to the virtual size as a part of the contents.
+            coff.targetStore(&section.virtual_size, @intCast(size));
+            try coff.virtualSlide(section_index + 1, @intCast(sym.rva + size));
+        },
+        .debug_node => {},
         .input_section => {},
         .import_directory_table => {
             const prev_size = coff.targetLoad(&coff.dataDirectoryPtr(.IMPORT).size);
@@ -8456,7 +8578,9 @@ fn virtualSlide(coff: *Coff, start_section_index: usize, start_rva: u32) !void {
         const section_sym = section.si.get(coff);
         section_sym.rva = rva;
         coff.targetStore(&header.virtual_address, rva);
-        try section_sym.ni.unwrap().?.childrenMoved(coff.base.comp.gpa, &coff.mf);
+        const section_ni = section_sym.ni.unwrap().?;
+        if (coff.getNode(section_ni) != .debug_section)
+            try section_ni.childrenMoved(coff.base.comp.gpa, &coff.mf);
         rva += coff.targetLoad(&header.virtual_size);
     }
     switch (coff.optionalHeaderPtr()) {

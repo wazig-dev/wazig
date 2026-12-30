@@ -10289,11 +10289,11 @@ pub fn zcuFilesReady(elf: *Elf, zcu: *Zcu) link.Error!void {
 fn zcuFilesReadyInner(elf: *Elf, zcu: *Zcu) Error!void {
     const gpa = zcu.gpa;
     const units_len = zcu.module_roots.count();
-    if (elf.dwarf_units.len == 0) {
+    const old_units_len = elf.dwarf_units.len;
+    if (old_units_len < units_len) {
         @branchHint(.unlikely);
-        try elf.dwarf.initUnits(gpa, units_len);
-        elf.dwarf_units = try gpa.alloc(dwarf_relocs.Unit, zcu.module_roots.count());
-        @memset(elf.dwarf_units, .{
+        elf.dwarf_units = try gpa.realloc(elf.dwarf_units, units_len);
+        @memset(elf.dwarf_units[old_units_len..], .{
             .frame_cie_first_target_reloc = .none,
             .debug_info_header_first_target_reloc = .none,
             .debug_info_header_first_node_reloc = .none,
@@ -10362,19 +10362,17 @@ fn zcuFilesReadyInner(elf: *Elf, zcu: *Zcu) Error!void {
         }
         switch (elf.shndx.debug_rnglists) {
             .UNDEF => {},
-            else => |debug_rnglists_shndx| {
-                const debug_rnglists_ni = unit.debug_rnglists_ni.unwrap() orelse debug_rnglists_ni: {
-                    const debug_rnglists_ni = elf.addNodeAssumeCapacity(
-                        try debug_rnglists_shndx.get(elf).ni.addFloatingChild(gpa, &elf.mf, .{
-                            .next_moved = true,
-                            .enable_next_moved = true,
-                        }),
-                        .{ .unit_debug_rnglists = ui },
-                    );
-                    unit.debug_rnglists_ni = .wrap(debug_rnglists_ni);
-                    break :debug_rnglists_ni debug_rnglists_ni;
-                };
+            else => |debug_rnglists_shndx| if (unit.debug_rnglists_ni == .none) {
+                const debug_rnglists_ni = elf.addNodeAssumeCapacity(
+                    try debug_rnglists_shndx.get(elf).ni.addFloatingChild(gpa, &elf.mf, .{
+                        .next_moved = true,
+                        .enable_next_moved = true,
+                    }),
+                    .{ .unit_debug_rnglists = ui },
+                );
+                unit.debug_rnglists_ni = .wrap(debug_rnglists_ni);
 
+                // Only once, because this removes all ranges.
                 var drh_nw: MappedFile.Node.Writer = undefined;
                 debug_rnglists_ni.writer(gpa, &elf.mf, &drh_nw);
                 defer drh_nw.deinit();
@@ -12001,7 +11999,7 @@ fn updateFuncInner(
                 .@"64" => .@"8",
             };
             const frame_ni = unit.frame_ni.unwrap() orelse frame_ni: {
-                const frame_ni = elf.addNodeAssumeCapacity(try switch (wip_func.frame_format) {
+                const frame_ni = elf.addNodeAssumeCapacity(try switch (wip_func.frame_format.?) {
                     .debug_frame => elf.shndx.debug_frame,
                     .eh_frame => elf.shndx.eh_frame,
                 }.get(elf).ni.addFloatingChild(gpa, &elf.mf, .{
@@ -12027,7 +12025,7 @@ fn updateFuncInner(
                 dwarf.genDebugFrameCie(&cie_nw.interface, switch (elf.ehdrMachine()) {
                     else => unreachable,
                     .X86_64 => .x86_64,
-                }, wip_func.frame_format) catch |err| switch (err) {
+                }, wip_func.frame_format.?) catch |err| switch (err) {
                     error.WriteFailed => return cie_nw.err.?,
                 };
             }

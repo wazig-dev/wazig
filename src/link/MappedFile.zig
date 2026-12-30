@@ -816,6 +816,24 @@ pub const Node = extern struct {
                     .vtable = &Writer.vtable,
                 },
                 .err = null,
+                .is_buffered = false,
+            };
+            mf.writers.prepend(&w.writer_node);
+        }
+
+        /// Like `writer`, but it writes to memory for `Writer.toOwnedSlice`, and does not change `ni`.
+        pub fn bufferedWriter(ni: Node.Index, gpa: Allocator, mf: *MappedFile, w: *Writer) void {
+            w.* = .{
+                .gpa = gpa,
+                .mf = mf,
+                .writer_node = .{},
+                .ni = ni,
+                .interface = .{
+                    .buffer = &.{},
+                    .vtable = &Writer.vtable,
+                },
+                .err = null,
+                .is_buffered = true,
             };
             mf.writers.prepend(&w.writer_node);
         }
@@ -838,10 +856,27 @@ pub const Node = extern struct {
         ni: Node.Index,
         interface: Io.Writer,
         err: ?Error,
+        /// Whether `interface.buffer` is owned memory instead of the contents of `ni`.
+        is_buffered: bool,
 
         pub fn deinit(w: *Writer) void {
             assert(w.mf.writers.popFirst() == &w.writer_node);
+            if (w.is_buffered) w.gpa.free(w.interface.buffer);
             w.* = undefined;
+        }
+
+        /// Returns what was written. Asserts that `w` is from `bufferedWriter`.
+        pub fn toOwnedSlice(w: *Writer) Allocator.Error![]u8 {
+            assert(w.is_buffered);
+            const slice = try w.gpa.realloc(w.interface.buffer, w.interface.end);
+            w.interface.buffer = &.{};
+            w.interface.end = 0;
+            return slice;
+        }
+
+        /// The size of what follows the written bytes in the node.
+        pub fn unusedNodeLen(w: *const Writer) usize {
+            return if (w.is_buffered) 0 else w.interface.unusedCapacityLen();
         }
 
         const vtable: Io.Writer.VTable = .{
@@ -900,6 +935,7 @@ pub const Node = extern struct {
                         return n;
                     }
                     const w: *Writer = @fieldParentPtr("interface", interface);
+                    assert(!w.is_buffered);
                     const n: usize = @intCast(w.mf.copyFileRange(
                         file_reader.file,
                         file_reader.pos,
@@ -935,6 +971,15 @@ pub const Node = extern struct {
         ) Io.Writer.Error!void {
             _ = preserve;
             const w: *Writer = @fieldParentPtr("interface", interface);
+            if (w.is_buffered) {
+                const min_len = interface.end + unused_capacity;
+                if (interface.buffer.len >= min_len) return;
+                interface.buffer = w.gpa.realloc(interface.buffer, @max(2 * min_len, 256)) catch |err| {
+                    w.err = err;
+                    return error.WriteFailed;
+                };
+                return;
+            }
             w.ni.ensureMinimumSize(w.gpa, w.mf, interface.end + unused_capacity) catch |err| {
                 w.err = err;
                 return error.WriteFailed;
@@ -2371,7 +2416,7 @@ fn updateWriters(mf: *MappedFile) void {
     var writers_it = mf.writers.first;
     while (writers_it) |writer_node| : (writers_it = writer_node.next) {
         const w: *Node.Writer = @fieldParentPtr("writer_node", writer_node);
-        w.interface.buffer = w.ni.slice(mf);
+        if (!w.is_buffered) w.interface.buffer = w.ni.slice(mf);
     }
 }
 

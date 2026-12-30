@@ -622,7 +622,10 @@ pub fn emitMir(emit: *Emit) Error!void {
                                             .nav => |nav| @unionInit(
                                                 DwarfLoc,
                                                 addr_loc,
-                                                try emit.bin_file.navSymbol(nav),
+                                                if (emit.bin_file.cast(.coff)) |coff|
+                                                    try link.File.Coff.Debug.navSymbol(coff, nav)
+                                                else
+                                                    try emit.bin_file.navSymbol(nav),
                                             ),
                                             .uav => |uav| @unionInit(
                                                 DwarfLoc,

@@ -1061,6 +1061,7 @@ pub const Coff = struct {
         if (@backingInt(IMAGE.DIRECTORY_ENTRY.DEBUG) >= data_dirs.len) return null;
 
         const debug_dir = data_dirs[@backingInt(IMAGE.DIRECTORY_ENTRY.DEBUG)];
+        if (debug_dir.size == 0) return null;
         var reader: std.Io.Reader = .fixed(self.data);
 
         if (self.is_loaded) {

@@ -962,7 +962,7 @@ pub const File = struct {
         assert(zcu.llvm_object == null);
         switch (base.tag) {
             else => {},
-            inline .elf2 => |tag| {
+            inline .elf2, .coff => |tag| {
                 dev.check(tag.devFeature());
                 return @as(*tag.Type(), @fieldParentPtr("base", base)).zcuFilesReady(zcu);
             },
@@ -1049,7 +1049,6 @@ pub const File = struct {
             .lld => unreachable,
             .plan9 => unreachable,
             .spirv => {},
-            .coff => {},
             .macho2 => {},
             inline else => |tag| {
                 dev.check(tag.devFeature());
@@ -1064,7 +1063,7 @@ pub const File = struct {
             .lld => unreachable,
             .plan9 => unreachable,
             else => {},
-            inline .elf2 => |tag| {
+            inline .elf2, .coff => |tag| {
                 dev.check(tag.devFeature());
                 return @as(*tag.Type(), @fieldParentPtr("base", base)).lostTracking(pt, ti_id);
             },

@@ -1,6 +1,7 @@
 //! Prints the resources of a Windows program, and what it imports from one DLL. Or prints what a DLL exports,
-//! and checks its tables of base relocations and exceptions. Or prints whether a DLL has an import table. Or
-//! prints what the exception table of a program says about saved registers.
+//! and checks its tables of base relocations and exceptions, and what its DWARF information says about `add`.
+//! Or prints whether a DLL has an import table. Or prints what the exception table of a program says about
+//! saved registers.
 
 const std = @import("std");
 const coff = std.coff;
@@ -50,10 +51,11 @@ fn printTable(image: Image, resources: []const u8, offset: u32, prefix: []const 
     }
 }
 
-fn printLibrary(image: Image, w: *std.Io.Writer) !void {
+fn printLibrary(image: Image, arena: std.mem.Allocator, w: *std.Io.Writer) !void {
     const directories = image.file.getDataDirectories();
     const exports = image.loaded(directories[@backingInt(coff.IMAGE.DIRECTORY_ENTRY.EXPORT)].virtual_address);
     const names = image.loaded(int(u32, exports, 32));
+    var add_rva: ?u32 = null;
     try w.writeAll("exports:");
     for (0..int(u32, exports, 24)) |i| {
         const name = image.string(int(u32, names, 4 * i));
@@ -61,6 +63,9 @@ fn printLibrary(image: Image, w: *std.Io.Writer) !void {
         for ([_][]const u8{ "add", "answer", "remainder", "zero" }) |known| {
             if (std.mem.eql(u8, name, known)) try w.print(" {s}", .{name});
         }
+        if (!std.mem.eql(u8, name, "add")) continue;
+        const ordinal = int(u16, image.loaded(int(u32, exports, 36)), 2 * i);
+        add_rva = int(u32, image.loaded(int(u32, exports, 28)), 4 * @as(usize, ordinal));
     }
 
     const image_base = image.file.getImageBase();
@@ -79,6 +84,7 @@ fn printLibrary(image: Image, w: *std.Io.Writer) !void {
             const relocation: coff.BaseRelocation = @bitCast(int(u16, blocks, entry));
             if (relocation.type == .ABSOLUTE) continue;
             if (relocation.type != .DIR64) return error.InvalidBaseRelocation;
+            if (isDebugInfo(image, int(u32, blocks, block))) return error.RelocatedDebugInfo;
             const address = int(u64, image.loaded(int(u32, blocks, block) + relocation.offset), 0);
             if (address < image_base or address - image_base >= size_of_image) return error.InvalidBaseRelocation;
             relocations_len += 1;
@@ -89,6 +95,37 @@ fn printLibrary(image: Image, w: *std.Io.Writer) !void {
 
     _ = try checkExceptions(image);
     try w.writeAll("exception table: valid\n");
+    try printSymbol(image, image_base + add_rva.?, arena, w);
+}
+
+fn isDebugInfo(image: Image, rva: u32) bool {
+    for (image.file.getSectionHeaders()) |header| {
+        if (rva < header.virtual_address or rva - header.virtual_address >= header.virtual_size) continue;
+        return header.flags.MEM_DISCARDABLE;
+    }
+    return false;
+}
+
+/// Prints the function at `address`, and its line. This finds the sections like `std.debug.SelfInfo`.
+fn printSymbol(image: Image, address: u64, arena: std.mem.Allocator, w: *std.Io.Writer) !void {
+    const Dwarf = std.debug.Dwarf;
+    if (image.file.getSectionByName(".debug_info") == null) return w.writeAll("no DWARF information\n");
+    var sections: Dwarf.SectionArray = @splat(null);
+    inline for (@typeInfo(Dwarf.Section.Id).@"enum".field_names, &sections) |name, *section| {
+        if (image.file.getSectionByName("." ++ name)) |header| {
+            if (!header.flags.MEM_DISCARDABLE) return error.LoadedDebugInfo;
+            section.* = .{ .data = image.file.getSectionData(header), .owned = false };
+        }
+    }
+    var dwarf: Dwarf = .{ .sections = sections };
+    try dwarf.open(arena, .little);
+    var symbols: std.ArrayList(std.debug.Symbol) = .empty;
+    try dwarf.getSymbols(arena, arena, .little, address, false, &symbols);
+    for (symbols.items) |symbol| {
+        const location = symbol.source_location orelse return error.NoLine;
+        const file_name = std.fs.path.basename(location.file_name);
+        try w.print("{s} is at {s}:{d}\n", .{ symbol.name orelse "?", file_name, location.line });
+    }
 }
 
 /// Returns whether there is a function that saves `xmm6` to `xmm15`.
@@ -143,7 +180,7 @@ pub fn main(init: std.process.Init) !void {
     const w = &stdout.interface;
 
     if (std.mem.eql(u8, args[1], "library")) {
-        try printLibrary(image, w);
+        try printLibrary(image, arena, w);
         return w.flush();
     }
 
