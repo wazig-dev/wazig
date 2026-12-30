@@ -816,7 +816,10 @@ test "tail call of a function that does not return the vector itself" {
 
 test "tail call of a function whose result does not fit in registers" {
     if (builtin.zig_backend != .stage2_llvm) return error.SkipZigTest;
-    if (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    switch (builtin.cpu.arch) {
+        .x86, .x86_64, .aarch64, .arm, .thumb => {},
+        else => return error.SkipZigTest,
+    }
 
     const S = struct {
         fn Functions(comptime T: type, comptime cc: std.lang.CallingConvention) type {
@@ -826,6 +829,10 @@ test "tail call of a function whose result does not fit in registers" {
                 }
                 fn tail(a: *const T, b: *const T, swap: bool) callconv(cc) T {
                     return @call(.always_tail, callee, .{ b, a, swap });
+                }
+                fn countDown(a: *const T, b: *const T, n: u32) callconv(cc) T {
+                    if (n == 0) return a.*;
+                    return @call(.always_tail, countDown, .{ b, a, n - 1 });
                 }
             };
         }
@@ -850,11 +857,16 @@ test "tail call of a function whose result does not fit in registers" {
                 const expected = if (swap) a else b;
                 try expect(if (@typeInfo(T) == .vector) @reduce(.And, result == expected) else result == expected);
             }
+            // More calls than frames fit on the stack.
+            const result = Functions(T, cc).countDown(&a, &b, 1_000_001);
+            try expect(if (@typeInfo(T) == .vector) @reduce(.And, result == b) else result == b);
         }
     };
-    inline for (.{ u256, f80 }) |T| try S.check(T, .auto);
+    inline for (.{ u128, u256, f80 }) |T| try S.check(T, .auto);
     inline for (.{
-        @Vector(2, u128), @Vector(16, f64), @Vector(32, u32), @Vector(9, f32), @Vector(12, u1), @Vector(9, u24), @Vector(65, bool),
+        @Vector(2, u128), @Vector(16, f64), @Vector(32, u32), @Vector(9, f32), @Vector(12, u1),  @Vector(9, u24), @Vector(65, bool),
+        // These do not fit in registers of 32 bits.
+        @Vector(3, u64),  @Vector(5, u32),  @Vector(5, u8),   @Vector(9, u12), @Vector(5, bool),
     }) |T| {
         try S.check(T, .auto);
         try S.check(T, .c);

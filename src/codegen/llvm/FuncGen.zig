@@ -790,10 +790,15 @@ fn checkTailCall(fg: *FuncGen, inst: Air.Inst.Index) TodoError!void {
         else => {},
     };
 
+    const args = fg.air.unwrapCall(inst).args;
+    // LLVM would do a normal call.
+    if (zcu.getTarget().cpu.arch == .sparc64 and try fg.sparc64ArgumentsSize(fn_info, ret_strat, args) > sparc64_argument_registers * 8) {
+        return fg.todo("tail call with arguments on the stack", .{});
+    }
+
     // The memory of this function does not exist any more when the callee reads its parameters. But this
     // function can pass on its own parameters, and constants.
     var it = iterateParamTypes(o, fn_info.cc, fn_info.is_var_args, fn_info.param_types, .fromInterned(fn_info.return_type), ret_strat);
-    const args = fg.air.unwrapCall(inst).args;
     while (try it.next()) |lowering| {
         switch (lowering) {
             .byref => if (it.byval_attr != null) continue, // LLVM copies it.
@@ -825,6 +830,53 @@ fn checkTailCall(fg: *FuncGen, inst: Air.Inst.Index) TodoError!void {
         if (can_pass_on and !is_shared) continue;
         return fg.todo("tail call with a new value of type '{f}', which is passed in memory", .{fg.typeOf(arg).fmt(zcu)});
     }
+}
+
+const sparc64_argument_registers = 6;
+
+/// The size that LLVM uses for the arguments of a call on SPARC V9, in registers and then on the stack. This is
+/// `CC_Sparc64_Full` and `CC_Sparc64_Half` in LLVM, with everything that `ParamTypeIterator` adds.
+fn sparc64ArgumentsSize(
+    fg: *FuncGen,
+    fn_info: Object.FuncInfo,
+    ret_strat: FnReturnStrat,
+    args: []const Air.Inst.Ref,
+) Allocator.Error!u64 {
+    const o = fg.object;
+    // There can be more arguments than parameters.
+    const arg_types = try fg.gpa.alloc(InternPool.Index, args.len);
+    defer fg.gpa.free(arg_types);
+    for (arg_types, args) |*arg_type, arg| arg_type.* = fg.typeOf(arg).toIntern();
+
+    var it = iterateParamTypes(o, fn_info.cc, fn_info.is_var_args, fn_info.param_types, .fromInterned(fn_info.return_type), ret_strat);
+    // The pointers for the result and for the error return trace.
+    var size: u64 = @as(u64, it.llvm_index) * 8;
+    while (try it.nextCall(arg_types)) |lowering| switch (lowering) {
+        .no_bits => {},
+        .byref, .byref_mut => size += 8,
+        .slice => size += 16,
+        .byval => {
+            const llvm_ty = try o.lowerAbiType(.fromInterned(arg_types[it.zig_index - 1]), fn_info.cc, .param);
+            const len: u64 = if (llvm_ty.isVector(&o.builder)) llvm_ty.vectorLen(&o.builder) else 1;
+            const scalar_ty = llvm_ty.scalarType(&o.builder);
+            if (scalar_ty == .fp128) {
+                size = std.mem.alignForward(u64, size, 16) + len * 16;
+                continue;
+            }
+            // Each element has its own registers.
+            const elem_registers = @divCeil(@as(u64, scalar_ty.scalarBits(&o.builder)), 64);
+            const registers = if (len > 1) len * std.math.ceilPowerOfTwoAssert(u64, elem_registers) else elem_registers;
+            if (registers > 1) size = std.mem.alignForward(u64, size, 16);
+            size += registers * 8;
+        },
+        .multiple_llvm_types => for (it.types_buffer[0..it.types_len], 0..) |llvm_ty, i| switch (llvm_ty) {
+            .fp128, .i128 => size = std.mem.alignForward(u64, size, 16) + 16,
+            .float, .i32 => size += if (i >= it.types_len - it.inreg_len) 4 else 8,
+            else => size += 8,
+        },
+        .abi_sized_int, .float_array, .i32_array, .i64_array => unreachable,
+    };
+    return size;
 }
 
 /// `Sema` takes the arguments of `@call` from a tuple. If it is built right there, this returns the value
@@ -9452,18 +9504,39 @@ pub fn fnReturnStrat(o: *Object, cc: std.lang.CallingConvention, is_var_args: bo
     // of 1, 2 and 4 bits. Of these vectors, C only has the ones of `bool`.
     const ints = try vectorAccessInts(o, ret_ty) orelse return strat;
     if (std.math.isPowerOfTwo(ret_ty.vectorLen(zcu)) or std.math.isPowerOfTwo(ret_ty.childType(zcu).bitSize(zcu))) return strat;
-    return if (ret_ty.abiSize(zcu) > 16) .sret else .{ .mem_cast = ints.memory };
+    const max_size: u64 = switch (zcu.getTarget().cpu.arch) {
+        .x86, .riscv32, .riscv32be => 8,
+        else => 16,
+    };
+    return if (ret_ty.abiSize(zcu) > max_size) .sret else .{ .mem_cast = ints.memory };
 }
 
 /// Returns whether LLVM returns a value in registers if the return type of the function is the type of the
 /// value. For C functions, returns true if that is not known, because then only LLVM can do it like C.
 fn fitsInReturnRegisters(zcu: *Zcu, cc: std.lang.CallingConvention, ty: Type) bool {
     switch (zcu.getTarget().cpu.arch) {
-        .x86_64, .aarch64, .aarch64_be => {},
+        .x86, .x86_64, .aarch64, .aarch64_be, .arm, .armeb, .thumb, .thumbeb, .riscv32, .riscv32be, .riscv64, .riscv64be => {},
         else => return true,
     }
     switch (cc) {
-        .auto, .x86_64_sysv, .x86_64_x32, .x86_64_win, .aarch64_aapcs, .aarch64_aapcs_darwin, .aarch64_aapcs_win => {},
+        .auto,
+        .x86_64_sysv,
+        .x86_64_x32,
+        .x86_64_win,
+        .x86_sysv,
+        .x86_win,
+        .x86_mingw,
+        .x86_stdcall,
+        .x86_fastcall,
+        .x86_thiscall,
+        .aarch64_aapcs,
+        .aarch64_aapcs_darwin,
+        .aarch64_aapcs_win,
+        .arm_aapcs,
+        .arm_aapcs_vfp,
+        .riscv32_ilp32,
+        .riscv64_lp64,
+        => {},
         else => return true,
     }
     if (!ty.isVector(zcu)) {
@@ -9493,6 +9566,13 @@ fn fitsInReturnRegistersOfTarget(zcu: *Zcu, target: *const std.Target, cc: std.l
     else
         target.ptrBitWidth();
 
+    switch (target.cpu.arch) {
+        .x86 => return fitsInReturnRegistersOfX86(target, cc, is_vector, len, elem_bits, is_float),
+        .arm, .armeb, .thumb, .thumbeb => return fitsInReturnRegistersOfArm(target, cc, is_vector, len, elem_bits, is_float),
+        .riscv32, .riscv32be, .riscv64, .riscv64be => return fitsInReturnRegistersOfRiscv(target, is_vector, len, elem_bits, is_float),
+        else => {},
+    }
+
     const is_x86 = target.cpu.arch == .x86_64;
     const int_regs: u64 = if (is_x86) 3 else 8;
     if (elem_bits > 64 and !is_float) {
@@ -9512,24 +9592,125 @@ fn fitsInReturnRegistersOfTarget(zcu: *Zcu, target: *const std.Target, cc: std.l
         else => if (is_x86) 2 else 8,
     });
 
-    const vector_size: u64 = if (is_x86 and target.cpu.has(.x86, .avx512f) and (elem_bits > 1 or target.cpu.has(.x86, .avx512bw)))
+    if (if (is_x86)
+        fitsInVectorRegistersOfX86(target, len, elem_bits)
+    else
+        fitsInVectorRegisters(len, elem_bits, 16, 8, true)) return true;
+    // One register for each element.
+    if (is_float) return len <= @as(u64, if (!is_x86) 8 else if (!has_x87) 2 else if (cc == .auto) 5 else 4);
+    return len <= int_regs;
+}
+
+fn fitsInVectorRegistersOfX86(target: *const std.Target, len: u64, elem_bits: u64) bool {
+    // LLVM has a type `v64i4`, and splits it instead of making the elements larger.
+    if (elem_bits == 4 and len == 64) return false;
+    const vector_size: u64 = if (target.cpu.has(.x86, .avx512f) and (elem_bits > 1 or target.cpu.has(.x86, .avx512bw)))
         64
-    else if (is_x86 and target.cpu.has(.x86, .avx))
+    else if (target.cpu.has(.x86, .avx))
         32
     else
         16;
-    const vector_regs: u64 = if (is_x86) 4 else 8;
+    return fitsInVectorRegisters(len, elem_bits, vector_size, 4, false);
+}
+
+/// Whether LLVM returns a vector in up to `vector_regs` registers of `vector_size` bytes.
+fn fitsInVectorRegisters(len: u64, elem_bits: u64, vector_size: u64, vector_regs: u64, has_small_regs: bool) bool {
     const elem_size = std.math.ceilPowerOfTwoAssert(u64, @max(elem_bits, 8)) / 8;
     const has_elem = elem_bits == elem_size * 8;
     const full_size = std.math.ceilPowerOfTwoAssert(u64, len) * elem_size;
     // One vector register. For this, LLVM can add elements or make them larger, but not both.
-    const can_add_elems = has_elem and (!is_x86 or len * elem_size > 8);
+    const can_add_elems = has_elem and (has_small_regs or len * elem_size > 8);
     if (full_size <= vector_size and (std.math.isPowerOfTwo(len) or can_add_elems)) return true;
     // More vector registers.
-    if (std.math.isPowerOfTwo(len) and has_elem) return full_size <= vector_regs * vector_size;
+    return std.math.isPowerOfTwo(len) and has_elem and full_size <= vector_regs * vector_size;
+}
+
+/// The registers for integers that a value needs without other registers. All elements have the same number.
+fn returnRegisterCount(is_vector: bool, len: u64, elem_bits: u64, register_bits: u64) u64 {
+    const elem_regs = @divCeil(elem_bits, register_bits);
+    return len * if (is_vector) std.math.ceilPowerOfTwoAssert(u64, elem_regs) else elem_regs;
+}
+
+/// For 32-bit x86.
+fn fitsInReturnRegistersOfX86(target: *const std.Target, cc: std.lang.CallingConvention, is_vector: bool, len: u64, elem_bits: u64, is_float: bool) bool {
+    const fits_int_regs = returnRegisterCount(is_vector, len, elem_bits, 32) <= 3;
+    if (target.cpu.has(.x86, .soft_float)) return fits_int_regs;
+
+    // LLVM turns off everything that needs a feature which is off.
+    const has_sse2 = target.cpu.hasAll(.x86, &.{ .sse, .sse2 });
+    const has_vectors = has_sse2 or (target.cpu.has(.x86, .sse) and is_float and elem_bits == 32);
+    if (has_vectors and len > 1 and elem_bits <= 64 and
+        fitsInVectorRegistersOfX86(target, len, elem_bits)) return true;
+    if (!is_float) return fits_int_regs;
+    // One register for each element: `st(0)` and `st(1)`, or three registers for vectors if it is an `f16`. Zig's
+    // own functions use all of them.
+    const x87_regs: u64 = if (target.cpu.has(.x86, .x87)) 2 else 0;
+    return switch (elem_bits) {
+        // Without SSE2, LLVM wants one register for up to 7 elements, and reports an error because it doesn't exist.
+        16 => len <= @as(u64, if (has_sse2) 3 else 7),
+        32, 64 => if (cc == .auto and has_sse2)
+            len <= 3 + x87_regs
+        else if (x87_regs > 0)
+            len <= x87_regs
+        else
+            fits_int_regs and (elem_bits == 32 or !has_sse2),
+        80 => if (x87_regs > 0) len <= x87_regs else fits_int_regs,
+        else => false,
+    };
+}
+
+fn fitsInReturnRegistersOfArm(target: *const std.Target, cc: std.lang.CallingConvention, is_vector: bool, len: u64, elem_bits: u64, is_float: bool) bool {
+    const fits_int_regs = returnRegisterCount(is_vector, len, elem_bits, 32) <= 4;
+    const is_soft_float = target.abi.float() == .soft or target.cpu.has(.arm, .soft_float);
+    const has_neon = target.cpu.has(.arm, .neon) and !is_soft_float;
+    const has_mve = target.cpu.has(.arm, .mve);
+    // LLVM never returns a value in the register for predicates.
+    if (has_mve and elem_bits == 1) return len == 1;
+
+    const has_float_regs = !is_soft_float and switch (cc) {
+        .arm_aapcs => false,
+        .auto => target.cpu.has(.arm, .vfp2sp),
+        else => target.cpu.has(.arm, .fpregs),
+    };
+    const has_vectors = has_mve or (has_neon and (!is_float or elem_bits != 16 or target.cpu.has(.arm, .fullfp16)));
+    if (has_vectors and is_vector and elem_bits <= 64 and
+        fitsInVectorRegisters(len, elem_bits, 16, if (has_float_regs) 4 else 1, has_neon)) return true;
     // One register for each element.
-    if (is_float) return len <= @as(u64, if (!is_x86) 8 else if (!has_x87) 2 else if (cc == .auto) 5 else 4);
-    return len <= int_regs;
+    if (has_float_regs and is_float) return len <= @as(u64, if (elem_bits == 64) 8 else 16);
+    if (has_float_regs and has_neon and elem_bits == 64) return len <= 8;
+    return fits_int_regs;
+}
+
+fn fitsInReturnRegistersOfRiscv(target: *const std.Target, is_vector: bool, len: u64, elem_bits: u64, is_float: bool) bool {
+    const register_bits = riscvVectorRegisterBits(target);
+    if (is_vector and register_bits >= 64) {
+        // There are 16 registers, and a value can have up to 8 of them. LLVM has no larger types than these.
+        const max_size = @min(register_bits, 1024);
+        if (elem_bits == 1) return len <= max_size or (std.math.isPowerOfTwo(len) and len <= 16 * max_size);
+        const has_elem = if (is_float) switch (elem_bits) {
+            16 => target.cpu.has(.riscv, .zvfhmin),
+            32 => target.cpu.has(.riscv, .zve32f),
+            64 => target.cpu.has(.riscv, .zve64d),
+            else => false,
+        } else elem_bits <= @as(u64, if (target.cpu.has(.riscv, .zve64x)) 64 else 32);
+        if (has_elem) {
+            const max_values = std.math.clamp(register_bits / 512, 2, 16);
+            if (fitsInVectorRegisters(len, elem_bits, max_size, max_values, true)) return true;
+            // One register for each element.
+            if (elem_bits == 64 and len <= 16) return true;
+        }
+    }
+    if (is_float and elem_bits == 64 and target.cpu.has(.riscv, .d)) return len <= 2;
+    return returnRegisterCount(is_vector, len, elem_bits, target.ptrBitWidth()) <= 2;
+}
+
+/// The size that each register for vectors has at least, or 0 if there are none.
+fn riscvVectorRegisterBits(target: *const std.Target) u64 {
+    if (!target.cpu.has(.riscv, .zve32x)) return 0;
+    inline for (.{ 65536, 32768, 16384, 8192, 4096, 2048, 1024, 512, 256, 128, 64 }) |bits| {
+        if (target.cpu.has(.riscv, @field(std.Target.riscv.Feature, std.fmt.comptimePrint("zvl{d}b", .{bits})))) return bits;
+    }
+    return 32;
 }
 
 fn fnReturnStratForAbi(o: *Object, cc: std.lang.CallingConvention, is_var_args: bool, ret_ty: Type) Allocator.Error!FnReturnStrat {

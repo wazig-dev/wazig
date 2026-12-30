@@ -328,13 +328,18 @@ jobs:
           "$zig" cc -target thumb-windows-gnu "${flags[@]}" -c thumb.c -o thumb.obj
 
       # Without optimization, LLVM uses another instruction selector for aarch64 than for other CPUs.
-      - name: Run the behavior tests for vectors with the LLVM backend for aarch64
+      - name: Run the behavior tests for vectors with the LLVM backend for aarch64, x86 and arm
         if: *after-setup
         run: |
           for file in vector_elementwise array_vector; do
             "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target aarch64-linux \
               --test-cmd qemu-aarch64-static --test-cmd-bin "test/behavior/$file.zig"
           done
+          # Fewer results fit in registers of 32 bits, and LLVM can only do tail calls if we know which ones.
+          "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target x86-linux \
+            --test-filter "tail call" test/behavior/vector_elementwise.zig
+          "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target arm-linux-musleabihf \
+            --test-filter "tail call" --test-cmd qemu-arm-static --test-cmd-bin test/behavior/vector_elementwise.zig
 
       # On these targets, LLVM has no `f80`. aarch64 has 128-bit atomics, on big-endian only with LSE, and s390x is big-endian.
       - name: Run the behavior tests for floats with the LLVM backend for aarch64 and s390x

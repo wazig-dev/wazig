@@ -618,6 +618,8 @@ pub fn lowerToBuildSteps(
             },
             .Error => |expected_msgs| {
                 assert(expected_msgs.len != 0);
+                // For errors of the code generation, which does not run without an output.
+                if (case.emit_asm) _ = artifact.getEmittedAsm();
                 artifact.expect_errors = .{ .exact = expected_msgs };
                 parent_step.dependOn(&artifact.step);
             },
