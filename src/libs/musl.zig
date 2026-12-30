@@ -90,7 +90,7 @@ pub fn buildCrtFile(comp: *Compilation, in_crt_file: CrtFile, prog_node: std.Pro
             var source_table: std.array_hash_map.String(Ext) = .empty;
             defer source_table.deinit(gpa);
 
-            try source_table.ensureTotalCapacity(gpa, compat_time32_files.len + long32_files.len + src_files.len);
+            try source_table.ensureTotalCapacity(gpa, compat_time32_files.len + long32_files.len + not_f128_long_double_files.len + src_files.len);
 
             for (src_files) |src_file| {
                 try addSrcFile(arena, &source_table, src_file);
@@ -107,6 +107,12 @@ pub fn buildCrtFile(comp: *Compilation, in_crt_file: CrtFile, prog_node: std.Pro
             if (target.cTypeBitSize(.long) == 32) {
                 for (long32_files) |long32_file| {
                     try addSrcFile(arena, &source_table, long32_file);
+                }
+            }
+
+            if (target.cTypeBitSize(.longdouble) != 128) {
+                for (not_f128_long_double_files) |src_file| {
+                    try addSrcFile(arena, &source_table, src_file);
                 }
             }
 
@@ -451,74 +457,74 @@ const src_files = [_][]const u8{
     // "musl/src/aio/aio.c", // migrated to lib/c/aio.zig; exports: aio_read,aio_write,aio_fsync,aio_return,aio_error,aio_cancel,__aio_close,__aio_atfork
     // "musl/src/aio/aio_suspend.c", // migrated to lib/c/aio.zig
     // "musl/src/aio/lio_listio.c", // migrated to lib/c/aio.zig
-    //"musl/src/complex/cabs.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/cabsf.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/cabsl.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/cacos.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/cacosf.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/cacosh.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/cacoshf.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/cacoshl.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/cacosl.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/carg.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/cargf.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/cargl.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/casin.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/casinf.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/casinh.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/casinhf.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/casinhl.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/casinl.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/catan.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/catanf.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/catanh.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/catanhf.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/catanhl.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/catanl.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/ccos.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/ccosf.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/ccosh.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/ccoshf.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/ccoshl.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/ccosl.c", // migrated to lib/c/complex.zig
-    // "musl/src/complex/__cexp.c", // migrated to lib/c/complex.zig; exports: __ldexp_cexp
-    //"musl/src/complex/cexp.c", // migrated to lib/c/complex.zig
-    // "musl/src/complex/__cexpf.c", // migrated to lib/c/complex.zig; exports: __ldexp_cexpf
-    //"musl/src/complex/cexpf.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/cexpl.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/cimag.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/cimagf.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/cimagl.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/clog.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/clogf.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/clogl.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/conj.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/conjf.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/conjl.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/cpow.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/cpowf.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/cpowl.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/cproj.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/cprojf.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/cprojl.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/creal.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/crealf.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/creall.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/csin.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/csinf.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/csinh.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/csinhf.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/csinhl.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/csinl.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/csqrt.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/csqrtf.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/csqrtl.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/ctan.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/ctanf.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/ctanh.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/ctanhf.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/ctanhl.c", // migrated to lib/c/complex.zig
-    //"musl/src/complex/ctanl.c", // migrated to lib/c/complex.zig
+    "musl/src/complex/cabs.c",
+    "musl/src/complex/cabsf.c",
+    "musl/src/complex/cabsl.c",
+    "musl/src/complex/cacos.c",
+    "musl/src/complex/cacosf.c",
+    "musl/src/complex/cacosh.c",
+    "musl/src/complex/cacoshf.c",
+    "musl/src/complex/cacoshl.c",
+    "musl/src/complex/cacosl.c",
+    "musl/src/complex/carg.c",
+    "musl/src/complex/cargf.c",
+    "musl/src/complex/cargl.c",
+    "musl/src/complex/casin.c",
+    "musl/src/complex/casinf.c",
+    "musl/src/complex/casinh.c",
+    "musl/src/complex/casinhf.c",
+    "musl/src/complex/casinhl.c",
+    "musl/src/complex/casinl.c",
+    "musl/src/complex/catan.c",
+    "musl/src/complex/catanf.c",
+    "musl/src/complex/catanh.c",
+    "musl/src/complex/catanhf.c",
+    "musl/src/complex/catanhl.c",
+    "musl/src/complex/catanl.c",
+    "musl/src/complex/ccos.c",
+    "musl/src/complex/ccosf.c",
+    "musl/src/complex/ccosh.c",
+    "musl/src/complex/ccoshf.c",
+    "musl/src/complex/ccoshl.c",
+    "musl/src/complex/ccosl.c",
+    "musl/src/complex/__cexp.c",
+    "musl/src/complex/cexp.c",
+    "musl/src/complex/__cexpf.c",
+    "musl/src/complex/cexpf.c",
+    "musl/src/complex/cexpl.c",
+    "musl/src/complex/cimag.c",
+    "musl/src/complex/cimagf.c",
+    "musl/src/complex/cimagl.c",
+    "musl/src/complex/clog.c",
+    "musl/src/complex/clogf.c",
+    "musl/src/complex/clogl.c",
+    "musl/src/complex/conj.c",
+    "musl/src/complex/conjf.c",
+    "musl/src/complex/conjl.c",
+    "musl/src/complex/cpow.c",
+    "musl/src/complex/cpowf.c",
+    "musl/src/complex/cpowl.c",
+    "musl/src/complex/cproj.c",
+    "musl/src/complex/cprojf.c",
+    "musl/src/complex/cprojl.c",
+    "musl/src/complex/creal.c",
+    "musl/src/complex/crealf.c",
+    "musl/src/complex/creall.c",
+    "musl/src/complex/csin.c",
+    "musl/src/complex/csinf.c",
+    "musl/src/complex/csinh.c",
+    "musl/src/complex/csinhf.c",
+    "musl/src/complex/csinhl.c",
+    "musl/src/complex/csinl.c",
+    "musl/src/complex/csqrt.c",
+    "musl/src/complex/csqrtf.c",
+    "musl/src/complex/csqrtl.c",
+    "musl/src/complex/ctan.c",
+    "musl/src/complex/ctanf.c",
+    "musl/src/complex/ctanh.c",
+    "musl/src/complex/ctanhf.c",
+    "musl/src/complex/ctanhl.c",
+    "musl/src/complex/ctanl.c",
     // "musl/src/conf/confstr.c", // migrated to lib/c/conf.zig
     // "musl/src/conf/fpathconf.c", // migrated to lib/c/conf.zig
     // "musl/src/conf/legacy.c", // migrated to lib/c/conf.zig; exports: get_nprocs_conf,get_nprocs,get_phys_pages,get_avphys_pages
@@ -781,237 +787,237 @@ const src_files = [_][]const u8{
     // "musl/src/locale/uselocale.c", // migrated to lib/c/locale.zig
     // "musl/src/locale/wcscoll.c", // migrated to lib/c/locale.zig
     // "musl/src/locale/wcsxfrm.c", // migrated to lib/c/locale.zig
-    //"musl/src/math/aarch64/fma.c", // migrated to lib/c/math.zig
-    //"musl/src/math/aarch64/fmaf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/aarch64/llrint.c", // migrated to lib/c/math.zig
-    //"musl/src/math/aarch64/llrintf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/aarch64/llround.c", // migrated to lib/c/math.zig
-    //"musl/src/math/aarch64/llroundf.c", // migrated to lib/c/math.zig
+    "musl/src/math/aarch64/fma.c",
+    "musl/src/math/aarch64/fmaf.c",
+    "musl/src/math/aarch64/llrint.c",
+    "musl/src/math/aarch64/llrintf.c",
+    "musl/src/math/aarch64/llround.c",
+    "musl/src/math/aarch64/llroundf.c",
     //"musl/src/math/aarch64/lround.c", // migrated to lib/c/math.zig
     //"musl/src/math/aarch64/lroundf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/aarch64/nearbyint.c", // migrated to lib/c/math.zig
-    //"musl/src/math/aarch64/nearbyintf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/acosh.c", // migrated to lib/c/math.zig
-    //"musl/src/math/acoshl.c", // migrated to lib/c/math.zig
-    //"musl/src/math/acosl.c", // migrated to lib/c/math.zig
-    //"musl/src/math/arm/fma.c", // migrated to lib/c/math.zig
-    //"musl/src/math/arm/fmaf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/asinf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/asinh.c", // migrated to lib/c/math.zig
-    //"musl/src/math/asinhf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/asinhl.c", // migrated to lib/c/math.zig
-    //"musl/src/math/asinl.c", // migrated to lib/c/math.zig
-    //"musl/src/math/atan2.c", // migrated to lib/c/math.zig
-    //"musl/src/math/atan2f.c", // migrated to lib/c/math.zig
-    //"musl/src/math/atan2l.c", // migrated to lib/c/math.zig
-    //"musl/src/math/atanh.c", // migrated to lib/c/math.zig
-    //"musl/src/math/atanhf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/atanhl.c", // migrated to lib/c/math.zig
-    //"musl/src/math/cbrtl.c", // migrated to lib/c/math.zig
-    //"musl/src/math/__cos.c", // migrated to lib/c/math.zig; exports: lgamma_r,tgamma
-    //"musl/src/math/__cosdf.c", // migrated to lib/c/math.zig; exports: lgammaf_r
-    //"musl/src/math/coshl.c", // migrated to lib/c/math.zig
-    //"musl/src/math/erf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/erff.c", // migrated to lib/c/math.zig
-    //"musl/src/math/erfl.c", // migrated to lib/c/math.zig
-    //"musl/src/math/exp10l.c", // migrated to lib/c/math.zig
-    //"musl/src/math/exp2f_data.c", // migrated to lib/c/math.zig; exports: powf
-    //"musl/src/math/exp2l.c", // migrated to lib/c/math.zig
-    //"musl/src/math/exp_data.c", // migrated to lib/c/math.zig; exports: pow
-    //"musl/src/math/expl.c", // migrated to lib/c/math.zig
-    //"musl/src/math/expm1.c", // migrated to lib/c/math.zig
-    //"musl/src/math/expm1f.c", // migrated to lib/c/math.zig
-    //"musl/src/math/expm1l.c", // migrated to lib/c/math.zig
-    //"musl/src/math/__expo2.c", // migrated to lib/c/math.zig; exports: cosh,sinh
-    //"musl/src/math/__expo2f.c", // migrated to lib/c/math.zig; exports: coshf,sinhf
-    //"musl/src/math/fma.c", // migrated to lib/c/math.zig
-    //"musl/src/math/fmaf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/fmal.c", // migrated to lib/c/math.zig
-    //"musl/src/math/__fpclassify.c", // migrated to lib/c/math.zig
-    //"musl/src/math/__fpclassifyf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/__fpclassifyl.c", // migrated to lib/c/math.zig
-    //"musl/src/math/i386/acosl.s", // migrated to lib/c/math.zig
-    //"musl/src/math/i386/asinf.s", // migrated to lib/c/math.zig
-    //"musl/src/math/i386/asinl.s", // migrated to lib/c/math.zig
-    //"musl/src/math/i386/atan2f.s", // migrated to lib/c/math.zig
-    //"musl/src/math/i386/atan2l.s", // migrated to lib/c/math.zig
-    //"musl/src/math/i386/atan2.s", // migrated to lib/c/math.zig
-    //"musl/src/math/i386/exp2l.s", // migrated to lib/c/math.zig
-    //"musl/src/math/i386/exp_ld.s", // migrated to lib/c/math.zig
-    //"musl/src/math/i386/expl.s", // migrated to lib/c/math.zig
-    //"musl/src/math/i386/expm1l.s", // migrated to lib/c/math.zig
-    //"musl/src/math/i386/__invtrigl.s", // migrated to lib/c/math.zig
-    //"musl/src/math/i386/ldexpf.s", // migrated to lib/c/math.zig
-    //"musl/src/math/i386/ldexpl.s", // migrated to lib/c/math.zig
-    //"musl/src/math/i386/ldexp.s", // migrated to lib/c/math.zig
-    //"musl/src/math/i386/llrint.c", // migrated to lib/c/math.zig
-    //"musl/src/math/i386/llrintf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/i386/llrintl.c", // migrated to lib/c/math.zig
-    //"musl/src/math/i386/log10l.s", // migrated to lib/c/math.zig
+    "musl/src/math/aarch64/nearbyint.c",
+    "musl/src/math/aarch64/nearbyintf.c",
+    "musl/src/math/acosh.c",
+    // "musl/src/math/acoshl.c", // not for 128-bit `long double`, see below
+    "musl/src/math/acosl.c",
+    "musl/src/math/arm/fma.c",
+    "musl/src/math/arm/fmaf.c",
+    "musl/src/math/asinf.c",
+    "musl/src/math/asinh.c",
+    "musl/src/math/asinhf.c",
+    // "musl/src/math/asinhl.c", // not for 128-bit `long double`, see below
+    "musl/src/math/asinl.c",
+    "musl/src/math/atan2.c",
+    "musl/src/math/atan2f.c",
+    "musl/src/math/atan2l.c",
+    "musl/src/math/atanh.c",
+    "musl/src/math/atanhf.c",
+    // "musl/src/math/atanhl.c", // not for 128-bit `long double`, see below
+    "musl/src/math/cbrtl.c",
+    "musl/src/math/__cos.c",
+    "musl/src/math/__cosdf.c",
+    // "musl/src/math/coshl.c", // not for 128-bit `long double`, see below
+    "musl/src/math/erf.c",
+    "musl/src/math/erff.c",
+    "musl/src/math/erfl.c",
+    "musl/src/math/exp10l.c",
+    "musl/src/math/exp2f_data.c",
+    // "musl/src/math/exp2l.c", // not for 128-bit `long double`, see below
+    "musl/src/math/exp_data.c",
+    // "musl/src/math/expl.c", // not for 128-bit `long double`, see below
+    "musl/src/math/expm1.c",
+    "musl/src/math/expm1f.c",
+    // "musl/src/math/expm1l.c", // not for 128-bit `long double`, see below
+    "musl/src/math/__expo2.c",
+    "musl/src/math/__expo2f.c",
+    "musl/src/math/fma.c",
+    "musl/src/math/fmaf.c",
+    "musl/src/math/fmal.c",
+    "musl/src/math/__fpclassify.c",
+    "musl/src/math/__fpclassifyf.c",
+    "musl/src/math/__fpclassifyl.c",
+    "musl/src/math/i386/acosl.s",
+    "musl/src/math/i386/asinf.s",
+    "musl/src/math/i386/asinl.s",
+    "musl/src/math/i386/atan2f.s",
+    "musl/src/math/i386/atan2l.s",
+    "musl/src/math/i386/atan2.s",
+    "musl/src/math/i386/exp2l.s",
+    "musl/src/math/i386/exp_ld.s",
+    "musl/src/math/i386/expl.s",
+    "musl/src/math/i386/expm1l.s",
+    "musl/src/math/i386/__invtrigl.s",
+    "musl/src/math/i386/ldexpf.s",
+    "musl/src/math/i386/ldexpl.s",
+    "musl/src/math/i386/ldexp.s",
+    "musl/src/math/i386/llrint.c",
+    "musl/src/math/i386/llrintf.c",
+    "musl/src/math/i386/llrintl.c",
+    "musl/src/math/i386/log10l.s",
     //"musl/src/math/i386/log1pf.s", // migrated to lib/c/math.zig
-    //"musl/src/math/i386/log1pl.s", // migrated to lib/c/math.zig
+    "musl/src/math/i386/log1pl.s",
     //"musl/src/math/i386/log1p.s", // migrated to lib/c/math.zig
-    //"musl/src/math/i386/log2l.s", // migrated to lib/c/math.zig
-    //"musl/src/math/i386/logl.s", // migrated to lib/c/math.zig
-    //"musl/src/math/i386/remainder.c", // migrated to lib/c/math.zig
-    //"musl/src/math/i386/remainderf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/i386/remainderl.c", // migrated to lib/c/math.zig
-    //"musl/src/math/i386/remquof.s", // migrated to lib/c/math.zig
-    //"musl/src/math/i386/remquol.s", // migrated to lib/c/math.zig
-    //"musl/src/math/i386/remquo.s", // migrated to lib/c/math.zig
-    //"musl/src/math/i386/scalblnf.s", // migrated to lib/c/math.zig
-    //"musl/src/math/i386/scalblnl.s", // migrated to lib/c/math.zig
-    //"musl/src/math/i386/scalbln.s", // migrated to lib/c/math.zig
-    //"musl/src/math/i386/scalbnf.s", // migrated to lib/c/math.zig
-    //"musl/src/math/i386/scalbnl.s", // migrated to lib/c/math.zig
-    //"musl/src/math/i386/scalbn.s", // migrated to lib/c/math.zig
-    //"musl/src/math/ilogb.c", // migrated to lib/c/math.zig
-    //"musl/src/math/ilogbf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/ilogbl.c", // migrated to lib/c/math.zig
-    //"musl/src/math/__invtrigl.c", // migrated to lib/c/math.zig; exports: acosl,asinl,atanl
-    //"musl/src/math/j0.c", // migrated to lib/c/math.zig
-    //"musl/src/math/j0f.c", // migrated to lib/c/math.zig
-    //"musl/src/math/j1.c", // migrated to lib/c/math.zig
-    //"musl/src/math/j1f.c", // migrated to lib/c/math.zig
-    //"musl/src/math/jn.c", // migrated to lib/c/math.zig
-    //"musl/src/math/jnf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/ldexp.c", // migrated to lib/c/math.zig
-    //"musl/src/math/ldexpf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/ldexpl.c", // migrated to lib/c/math.zig
-    //"musl/src/math/lgamma.c", // migrated to lib/c/math.zig
-    //"musl/src/math/lgammaf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/lgammaf_r.c", // migrated to lib/c/math.zig; exports: __lgammaf_r
-    //"musl/src/math/lgammal.c", // migrated to lib/c/math.zig
-    //"musl/src/math/lgamma_r.c", // migrated to lib/c/math.zig; exports: __lgamma_r
-    //"musl/src/math/llrint.c", // migrated to lib/c/math.zig
-    //"musl/src/math/llrintf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/llrintl.c", // migrated to lib/c/math.zig
-    //"musl/src/math/llround.c", // migrated to lib/c/math.zig
-    //"musl/src/math/llroundf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/llroundl.c", // migrated to lib/c/math.zig
-    //"musl/src/math/log10l.c", // migrated to lib/c/math.zig
+    "musl/src/math/i386/log2l.s",
+    "musl/src/math/i386/logl.s",
+    "musl/src/math/i386/remainder.c",
+    "musl/src/math/i386/remainderf.c",
+    "musl/src/math/i386/remainderl.c",
+    "musl/src/math/i386/remquof.s",
+    "musl/src/math/i386/remquol.s",
+    "musl/src/math/i386/remquo.s",
+    "musl/src/math/i386/scalblnf.s",
+    "musl/src/math/i386/scalblnl.s",
+    "musl/src/math/i386/scalbln.s",
+    "musl/src/math/i386/scalbnf.s",
+    "musl/src/math/i386/scalbnl.s",
+    "musl/src/math/i386/scalbn.s",
+    "musl/src/math/ilogb.c",
+    "musl/src/math/ilogbf.c",
+    "musl/src/math/ilogbl.c",
+    "musl/src/math/__invtrigl.c",
+    "musl/src/math/j0.c",
+    "musl/src/math/j0f.c",
+    "musl/src/math/j1.c",
+    "musl/src/math/j1f.c",
+    "musl/src/math/jn.c",
+    "musl/src/math/jnf.c",
+    "musl/src/math/ldexp.c",
+    "musl/src/math/ldexpf.c",
+    "musl/src/math/ldexpl.c",
+    "musl/src/math/lgamma.c",
+    "musl/src/math/lgammaf.c",
+    "musl/src/math/lgammaf_r.c",
+    "musl/src/math/lgammal.c",
+    "musl/src/math/lgamma_r.c",
+    "musl/src/math/llrint.c",
+    "musl/src/math/llrintf.c",
+    "musl/src/math/llrintl.c",
+    "musl/src/math/llround.c",
+    "musl/src/math/llroundf.c",
+    "musl/src/math/llroundl.c",
+    // "musl/src/math/log10l.c", // not for 128-bit `long double`, see below
     //"musl/src/math/log1p.c", // migrated to lib/c/math.zig
     //"musl/src/math/log1pf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/log1pl.c", // migrated to lib/c/math.zig
-    //"musl/src/math/log2l.c", // migrated to lib/c/math.zig
-    //"musl/src/math/logb.c", // migrated to lib/c/math.zig
-    //"musl/src/math/logbf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/logbl.c", // migrated to lib/c/math.zig
-    //"musl/src/math/logl.c", // migrated to lib/c/math.zig
+    // "musl/src/math/log1pl.c", // not for 128-bit `long double`, see below
+    // "musl/src/math/log2l.c", // not for 128-bit `long double`, see below
+    "musl/src/math/logb.c",
+    "musl/src/math/logbf.c",
+    "musl/src/math/logbl.c",
+    // "musl/src/math/logl.c", // not for 128-bit `long double`, see below
     //"musl/src/math/lround.c", // migrated to lib/c/math.zig
     //"musl/src/math/lroundf.c", // migrated to lib/c/math.zig
     //"musl/src/math/lroundl.c", // migrated to lib/c/math.zig
-    //"musl/src/math/__math_divzero.c", // migrated to lib/c/math.zig
-    //"musl/src/math/__math_divzerof.c", // migrated to lib/c/math.zig
-    //"musl/src/math/__math_invalid.c", // migrated to lib/c/math.zig
-    //"musl/src/math/__math_invalidf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/__math_invalidl.c", // migrated to lib/c/math.zig
-    //"musl/src/math/__math_oflow.c", // migrated to lib/c/math.zig
-    //"musl/src/math/__math_oflowf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/__math_uflow.c", // migrated to lib/c/math.zig
-    //"musl/src/math/__math_uflowf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/__math_xflow.c", // migrated to lib/c/math.zig
-    //"musl/src/math/__math_xflowf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/nearbyint.c", // migrated to lib/c/math.zig
-    //"musl/src/math/nearbyintf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/nearbyintl.c", // migrated to lib/c/math.zig
-    //"musl/src/math/nextafter.c", // migrated to lib/c/math.zig
-    //"musl/src/math/nextafterf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/nextafterl.c", // migrated to lib/c/math.zig
-    //"musl/src/math/nexttoward.c", // migrated to lib/c/math.zig
-    //"musl/src/math/nexttowardf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/nexttowardl.c", // migrated to lib/c/math.zig
-    //"musl/src/math/__polevll.c", // migrated to lib/c/math.zig; exports: erfl,expl,expm1l,lgammal,log1pl
-    //"musl/src/math/pow.c", // migrated to lib/c/math.zig
-    //"musl/src/math/pow_data.c", // migrated to lib/c/math.zig; exports: pow
-    //"musl/src/math/powerpc64/fma.c", // migrated to lib/c/math.zig
-    //"musl/src/math/powerpc64/fmaf.c", // migrated to lib/c/math.zig
+    "musl/src/math/__math_divzero.c",
+    "musl/src/math/__math_divzerof.c",
+    "musl/src/math/__math_invalid.c",
+    "musl/src/math/__math_invalidf.c",
+    "musl/src/math/__math_invalidl.c",
+    "musl/src/math/__math_oflow.c",
+    "musl/src/math/__math_oflowf.c",
+    "musl/src/math/__math_uflow.c",
+    "musl/src/math/__math_uflowf.c",
+    "musl/src/math/__math_xflow.c",
+    "musl/src/math/__math_xflowf.c",
+    "musl/src/math/nearbyint.c",
+    "musl/src/math/nearbyintf.c",
+    "musl/src/math/nearbyintl.c",
+    "musl/src/math/nextafter.c",
+    "musl/src/math/nextafterf.c",
+    "musl/src/math/nextafterl.c",
+    "musl/src/math/nexttoward.c",
+    "musl/src/math/nexttowardf.c",
+    "musl/src/math/nexttowardl.c",
+    "musl/src/math/__polevll.c",
+    "musl/src/math/pow.c",
+    "musl/src/math/pow_data.c",
+    "musl/src/math/powerpc64/fma.c",
+    "musl/src/math/powerpc64/fmaf.c",
     //"musl/src/math/powerpc64/lround.c", // migrated to lib/c/math.zig
     //"musl/src/math/powerpc64/lroundf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/powerpc/fma.c", // migrated to lib/c/math.zig
-    //"musl/src/math/powerpc/fmaf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/powf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/powf_data.c", // migrated to lib/c/math.zig; exports: powf
-    //"musl/src/math/powl.c", // migrated to lib/c/math.zig
-    //"musl/src/math/remainder.c", // migrated to lib/c/math.zig
-    //"musl/src/math/remainderf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/remainderl.c", // migrated to lib/c/math.zig
-    //"musl/src/math/__rem_pio2.c", // migrated to lib/c/math.zig; exports: j0,j1,jn
-    //"musl/src/math/__rem_pio2f.c", // migrated to lib/c/math.zig; exports: j0f,j1f,jnf
-    //"musl/src/math/__rem_pio2_large.c", // migrated to lib/c/math.zig; exports: j0,j1,jn
-    //"musl/src/math/__rem_pio2l.c", // migrated to lib/c/math.zig; exports: j0,j1,jn
-    //"musl/src/math/remquo.c", // migrated to lib/c/math.zig
-    //"musl/src/math/remquof.c", // migrated to lib/c/math.zig
-    //"musl/src/math/remquol.c", // migrated to lib/c/math.zig
-    //"musl/src/math/riscv32/fma.c", // migrated to lib/c/math.zig
-    //"musl/src/math/riscv32/fmaf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/riscv64/fma.c", // migrated to lib/c/math.zig
-    //"musl/src/math/riscv64/fmaf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/s390x/fma.c", // migrated to lib/c/math.zig
-    //"musl/src/math/s390x/fmaf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/s390x/nearbyint.c", // migrated to lib/c/math.zig
-    //"musl/src/math/s390x/nearbyintf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/s390x/nearbyintl.c", // migrated to lib/c/math.zig
-    //"musl/src/math/scalb.c", // migrated to lib/c/math.zig
-    //"musl/src/math/scalbf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/scalbln.c", // migrated to lib/c/math.zig
-    //"musl/src/math/scalblnf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/scalblnl.c", // migrated to lib/c/math.zig
-    //"musl/src/math/scalbn.c", // migrated to lib/c/math.zig
-    //"musl/src/math/scalbnf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/scalbnl.c", // migrated to lib/c/math.zig
-    //"musl/src/math/__signbit.c", // migrated to lib/c/math.zig
-    //"musl/src/math/__signbitf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/__signbitl.c", // migrated to lib/c/math.zig
-    //"musl/src/math/signgam.c", // migrated to lib/c/math.zig
-    //"musl/src/math/significand.c", // migrated to lib/c/math.zig
-    //"musl/src/math/significandf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/__sin.c", // migrated to lib/c/math.zig; exports: lgamma_r,tgamma
-    //"musl/src/math/__sindf.c", // migrated to lib/c/math.zig; exports: lgammaf_r
-    //"musl/src/math/sinh.c", // migrated to lib/c/math.zig
-    //"musl/src/math/sinhf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/sinhl.c", // migrated to lib/c/math.zig
-    //"musl/src/math/__tan.c", // migrated to lib/c/math.zig; exports: j0,j1,jn
-    //"musl/src/math/__tandf.c", // migrated to lib/c/math.zig; exports: j0f,j1f,jnf
-    //"musl/src/math/tanhl.c", // migrated to lib/c/math.zig
-    //"musl/src/math/tgamma.c", // migrated to lib/c/math.zig
-    //"musl/src/math/tgammaf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/tgammal.c", // migrated to lib/c/math.zig
-    //"musl/src/math/x32/acosl.s", // migrated to lib/c/math.zig
-    //"musl/src/math/x32/asinl.s", // migrated to lib/c/math.zig
-    //"musl/src/math/x32/atan2l.s", // migrated to lib/c/math.zig
-    //"musl/src/math/x32/exp2l.s", // migrated to lib/c/math.zig
-    //"musl/src/math/x32/expl.s", // migrated to lib/c/math.zig
-    //"musl/src/math/x32/expm1l.s", // migrated to lib/c/math.zig
-    //"musl/src/math/x32/fma.c", // migrated to lib/c/math.zig
-    //"musl/src/math/x32/fmaf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/x32/__invtrigl.s", // migrated to lib/c/math.zig
-    //"musl/src/math/x32/llrintf.s", // migrated to lib/c/math.zig
-    //"musl/src/math/x32/llrintl.s", // migrated to lib/c/math.zig
-    //"musl/src/math/x32/llrint.s", // migrated to lib/c/math.zig
-    //"musl/src/math/x32/log10l.s", // migrated to lib/c/math.zig
-    //"musl/src/math/x32/log1pl.s", // migrated to lib/c/math.zig
-    //"musl/src/math/x32/log2l.s", // migrated to lib/c/math.zig
-    //"musl/src/math/x32/logl.s", // migrated to lib/c/math.zig
-    //"musl/src/math/x32/remainderl.s", // migrated to lib/c/math.zig
-    //"musl/src/math/x86_64/acosl.s", // migrated to lib/c/math.zig
-    //"musl/src/math/x86_64/asinl.s", // migrated to lib/c/math.zig
-    //"musl/src/math/x86_64/atan2l.s", // migrated to lib/c/math.zig
-    //"musl/src/math/x86_64/exp2l.s", // migrated to lib/c/math.zig
-    //"musl/src/math/x86_64/expl.s", // migrated to lib/c/math.zig
-    //"musl/src/math/x86_64/expm1l.s", // migrated to lib/c/math.zig
-    //"musl/src/math/x86_64/fma.c", // migrated to lib/c/math.zig
-    //"musl/src/math/x86_64/fmaf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/x86_64/__invtrigl.s", // migrated to lib/c/math.zig
-    //"musl/src/math/x86_64/llrint.c", // migrated to lib/c/math.zig
-    //"musl/src/math/x86_64/llrintf.c", // migrated to lib/c/math.zig
-    //"musl/src/math/x86_64/llrintl.c", // migrated to lib/c/math.zig
-    //"musl/src/math/x86_64/log10l.s", // migrated to lib/c/math.zig
-    //"musl/src/math/x86_64/log1pl.s", // migrated to lib/c/math.zig
-    //"musl/src/math/x86_64/log2l.s", // migrated to lib/c/math.zig
-    //"musl/src/math/x86_64/logl.s", // migrated to lib/c/math.zig
-    //"musl/src/math/x86_64/remainderl.c", // migrated to lib/c/math.zig
-    //"musl/src/math/x86_64/remquol.c", // migrated to lib/c/math.zig
+    "musl/src/math/powerpc/fma.c",
+    "musl/src/math/powerpc/fmaf.c",
+    "musl/src/math/powf.c",
+    "musl/src/math/powf_data.c",
+    "musl/src/math/powl.c",
+    "musl/src/math/remainder.c",
+    "musl/src/math/remainderf.c",
+    "musl/src/math/remainderl.c",
+    "musl/src/math/__rem_pio2.c",
+    "musl/src/math/__rem_pio2f.c",
+    "musl/src/math/__rem_pio2_large.c",
+    "musl/src/math/__rem_pio2l.c",
+    "musl/src/math/remquo.c",
+    "musl/src/math/remquof.c",
+    "musl/src/math/remquol.c",
+    "musl/src/math/riscv32/fma.c",
+    "musl/src/math/riscv32/fmaf.c",
+    "musl/src/math/riscv64/fma.c",
+    "musl/src/math/riscv64/fmaf.c",
+    "musl/src/math/s390x/fma.c",
+    "musl/src/math/s390x/fmaf.c",
+    "musl/src/math/s390x/nearbyint.c",
+    "musl/src/math/s390x/nearbyintf.c",
+    "musl/src/math/s390x/nearbyintl.c",
+    "musl/src/math/scalb.c",
+    "musl/src/math/scalbf.c",
+    "musl/src/math/scalbln.c",
+    "musl/src/math/scalblnf.c",
+    "musl/src/math/scalblnl.c",
+    "musl/src/math/scalbn.c",
+    "musl/src/math/scalbnf.c",
+    "musl/src/math/scalbnl.c",
+    "musl/src/math/__signbit.c",
+    "musl/src/math/__signbitf.c",
+    "musl/src/math/__signbitl.c",
+    "musl/src/math/signgam.c",
+    "musl/src/math/significand.c",
+    "musl/src/math/significandf.c",
+    "musl/src/math/__sin.c",
+    "musl/src/math/__sindf.c",
+    "musl/src/math/sinh.c",
+    "musl/src/math/sinhf.c",
+    // "musl/src/math/sinhl.c", // not for 128-bit `long double`, see below
+    "musl/src/math/__tan.c",
+    "musl/src/math/__tandf.c",
+    // "musl/src/math/tanhl.c", // not for 128-bit `long double`, see below
+    "musl/src/math/tgamma.c",
+    "musl/src/math/tgammaf.c",
+    "musl/src/math/tgammal.c",
+    "musl/src/math/x32/acosl.s",
+    "musl/src/math/x32/asinl.s",
+    "musl/src/math/x32/atan2l.s",
+    "musl/src/math/x32/exp2l.s",
+    "musl/src/math/x32/expl.s",
+    "musl/src/math/x32/expm1l.s",
+    "musl/src/math/x32/fma.c",
+    "musl/src/math/x32/fmaf.c",
+    "musl/src/math/x32/__invtrigl.s",
+    "musl/src/math/x32/llrintf.s",
+    "musl/src/math/x32/llrintl.s",
+    "musl/src/math/x32/llrint.s",
+    "musl/src/math/x32/log10l.s",
+    "musl/src/math/x32/log1pl.s",
+    "musl/src/math/x32/log2l.s",
+    "musl/src/math/x32/logl.s",
+    "musl/src/math/x32/remainderl.s",
+    "musl/src/math/x86_64/acosl.s",
+    "musl/src/math/x86_64/asinl.s",
+    "musl/src/math/x86_64/atan2l.s",
+    "musl/src/math/x86_64/exp2l.s",
+    "musl/src/math/x86_64/expl.s",
+    "musl/src/math/x86_64/expm1l.s",
+    "musl/src/math/x86_64/fma.c",
+    "musl/src/math/x86_64/fmaf.c",
+    "musl/src/math/x86_64/__invtrigl.s",
+    "musl/src/math/x86_64/llrint.c",
+    "musl/src/math/x86_64/llrintf.c",
+    "musl/src/math/x86_64/llrintl.c",
+    "musl/src/math/x86_64/log10l.s",
+    "musl/src/math/x86_64/log1pl.s",
+    "musl/src/math/x86_64/log2l.s",
+    "musl/src/math/x86_64/logl.s",
+    "musl/src/math/x86_64/remainderl.c",
+    "musl/src/math/x86_64/remquol.c",
     // "musl/src/misc/a64l.c",
     // "musl/src/misc/basename.c",
     // "musl/src/misc/dirname.c",
@@ -1792,6 +1798,24 @@ const src_files = [_][]const u8{
 
 /// These functions have structs or arguments with 64 bits even if `long` has 32 bits, and need other
 /// syscalls or conversions then. `lib/c` has them only for targets whose `long` has 64 bits.
+/// With a 128-bit `long double`, these only have the precision of `double`, or the range of the 80-bit
+/// type. compiler_rt and lib/c/math_f128.zig have better versions.
+const not_f128_long_double_files = [_][]const u8{
+    "musl/src/math/acoshl.c",
+    "musl/src/math/asinhl.c",
+    "musl/src/math/atanhl.c",
+    "musl/src/math/coshl.c",
+    "musl/src/math/exp2l.c",
+    "musl/src/math/expl.c",
+    "musl/src/math/expm1l.c",
+    "musl/src/math/log10l.c",
+    "musl/src/math/log1pl.c",
+    "musl/src/math/log2l.c",
+    "musl/src/math/logl.c",
+    "musl/src/math/sinhl.c",
+    "musl/src/math/tanhl.c",
+};
+
 const long32_files = [_][]const u8{
     "musl/src/ipc/msgctl.c",
     "musl/src/ipc/semctl.c",

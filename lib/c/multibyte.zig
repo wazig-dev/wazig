@@ -387,225 +387,73 @@ fn wcstombs(s: ?[*]u8, ws_ptr: ?[*]const u32, n: usize) callconv(.c) usize {
 // mbsrtowcs — batch UTF-8 to wchar_t
 // ---------------------------------------------------------------------------
 
-fn mbsrtowcs(ws: ?[*]u32, src: *?[*]const u8, wn_arg: usize, st_ptr: ?*c_uint) callconv(.c) usize {
-    var s: [*]const u8 = src.* orelse return 0;
-    var wn = wn_arg;
-    const wn0 = wn;
-    var c: u32 = 0;
+/// Without `dest`, this only counts the characters.
+fn mbsrtowcs(dest: ?[*]u32, src: *?[*]const u8, n: usize, state: ?*c_uint) callconv(.c) usize {
+    var s = src.* orelse return 0;
+    if (dest != null and n == 0) return 0;
+    var i: usize = 0;
+    // The bits so far of an incomplete character.
+    var c: u32 = if (state) |st| st.* else 0;
 
-    if (st_ptr) |st| {
-        c = st.*;
-        if (c != 0) {
-            st.* = 0;
-            if (ws != null) {
-                return mbsrtowcs_ws_resume(ws.?, src, wn0, &wn, &c, &s);
-            } else {
-                return mbsrtowcs_count_resume(src, wn0, &wn, &c, &s);
+    if (c != 0) {
+        if (dest != null) state.?.* = 0;
+    } else if (!currentUtf8()) {
+        const d = dest orelse return std.mem.len(@as([*:0]const u8, @ptrCast(s)));
+        while (i < n) : (i += 1) {
+            d[i] = if (s[i] == 0) 0 else CODEUNIT(s[i]);
+            if (s[i] == 0) {
+                src.* = null;
+                return i;
             }
         }
+        src.* = s + n;
+        return n;
     }
 
-    // C locale fast path: single-byte encoding
-    if (!currentUtf8()) {
-        if (ws) |w| {
-            var wp = w;
-            while (wn > 0) {
-                if (s[0] == 0) {
-                    wp[0] = 0;
-                    src.* = null;
-                    return wn0 - wn;
-                }
-                wp[0] = CODEUNIT(s[0]);
-                wp += 1;
+    while (true) {
+        if (c == 0) {
+            if (dest != null and i == n) {
+                src.* = s;
+                return n;
+            }
+            const byte = s[0];
+            if (byte -% 1 < 0x7f) {
+                if (dest) |d| d[i] = byte;
+                i += 1;
                 s += 1;
-                wn -= 1;
+                continue;
             }
-            src.* = s;
-            return wn0;
-        } else {
-            return std.mem.len(@as([*:0]const u8, @ptrCast(s)));
-        }
-    }
-
-    if (ws) |ws_nonnull| {
-        return mbsrtowcs_ws(ws_nonnull, src, wn0, &wn, &c, &s);
-    } else {
-        return mbsrtowcs_count(src, wn0, &wn, &c, &s);
-    }
-}
-
-fn mbsrtowcs_count(src: *?[*]const u8, wn0: usize, wn: *usize, c: *u32, s: *[*]const u8) usize {
-    return mbsrtowcs_count_inner(src, wn0, wn, c, s, false);
-}
-
-fn mbsrtowcs_count_resume(src: *?[*]const u8, wn0: usize, wn: *usize, c: *u32, s: *[*]const u8) usize {
-    return mbsrtowcs_count_inner(src, wn0, wn, c, s, true);
-}
-
-fn mbsrtowcs_count_inner(_: *?[*]const u8, wn0: usize, wn: *usize, c: *u32, s: *[*]const u8, resume_first: bool) usize {
-    var first = resume_first;
-    while (true) {
-        if (first) {
-            first = false;
-            // resume0: validate continuation bytes
-            if (OOB(c.*, s.*[0])) {
-                s.* -= 1;
-                break;
-            }
-            s.* += 1;
-            if (c.* & (1 << 25) != 0) {
-                if (@as(u32, s.*[0]) -% 0x80 >= 0x40) {
-                    s.* -= 2;
-                    break;
+            if (byte == 0) {
+                if (dest) |d| {
+                    d[i] = 0;
+                    src.* = null;
                 }
-                s.* += 1;
-                if (c.* & (1 << 19) != 0) {
-                    if (@as(u32, s.*[0]) -% 0x80 >= 0x40) {
-                        s.* -= 3;
-                        break;
-                    }
-                    s.* += 1;
-                }
+                return i;
             }
-            wn.* -= 1;
-            c.* = 0;
-            continue;
+            if (byte -% SA > SB - SA) break;
+            c = bittab[byte - SA];
+            s += 1;
         }
 
-        if (s.*[0] -% 1 < 0x7f) {
-            s.* += 1;
-            wn.* -= 1;
-            continue;
-        }
-        if (s.*[0] -% SA > SB - SA) break;
-        c.* = bittab[s.*[0] - SA];
-        s.* += 1;
-        // resume0 logic inline
-        if (OOB(c.*, s.*[0])) {
-            s.* -= 1;
+        if (OOB(c, s[0])) {
+            s -= 1;
             break;
         }
-        s.* += 1;
-        if (c.* & (1 << 25) != 0) {
-            if (@as(u32, s.*[0]) -% 0x80 >= 0x40) {
-                s.* -= 2;
-                break;
-            }
-            s.* += 1;
-            if (c.* & (1 << 19) != 0) {
-                if (@as(u32, s.*[0]) -% 0x80 >= 0x40) {
-                    s.* -= 3;
-                    break;
-                }
-                s.* += 1;
-            }
-        }
-        wn.* -= 1;
-        c.* = 0;
-    }
-
-    if (c.* == 0 and s.*[0] == 0) {
-        return wn0 - wn.*;
-    }
-    setErrno();
-    return size_t_minus1;
-}
-
-fn mbsrtowcs_ws(ws_nonnull: [*]u32, src: *?[*]const u8, wn0: usize, wn: *usize, c: *u32, s: *[*]const u8) usize {
-    return mbsrtowcs_ws_inner(ws_nonnull, src, wn0, wn, c, s, false);
-}
-
-fn mbsrtowcs_ws_resume(ws_nonnull: [*]u32, src: *?[*]const u8, wn0: usize, wn: *usize, c: *u32, s: *[*]const u8) usize {
-    return mbsrtowcs_ws_inner(ws_nonnull, src, wn0, wn, c, s, true);
-}
-
-fn mbsrtowcs_ws_inner(ws_base: [*]u32, src: *?[*]const u8, wn0: usize, wn: *usize, c: *u32, s: *[*]const u8, resume_first: bool) usize {
-    var ws = ws_base + (wn0 - wn.*);
-    var first = resume_first;
-
-    while (true) {
-        if (first) {
-            first = false;
-            // resume: decode continuation bytes
-            if (OOB(c.*, s.*[0])) {
-                s.* -= 1;
-                break;
-            }
-            c.* = (c.* << 6) | (@as(u32, s.*[0]) -% 0x80);
-            s.* += 1;
-            if (c.* & (1 << 31) != 0) {
-                if (@as(u32, s.*[0]) -% 0x80 >= 0x40) {
-                    s.* -= 2;
-                    break;
-                }
-                c.* = (c.* << 6) | (@as(u32, s.*[0]) -% 0x80);
-                s.* += 1;
-                if (c.* & (1 << 31) != 0) {
-                    if (@as(u32, s.*[0]) -% 0x80 >= 0x40) {
-                        s.* -= 3;
-                        break;
-                    }
-                    c.* = (c.* << 6) | (@as(u32, s.*[0]) -% 0x80);
-                    s.* += 1;
-                }
-            }
-            ws[0] = c.*;
-            ws += 1;
-            wn.* -= 1;
-            c.* = 0;
-            continue;
-        }
-
-        if (wn.* == 0) {
-            src.* = s.*;
-            return wn0;
-        }
-        if (s.*[0] -% 1 < 0x7f) {
-            ws[0] = s.*[0];
-            ws += 1;
-            s.* += 1;
-            wn.* -= 1;
-            continue;
-        }
-        if (s.*[0] -% SA > SB - SA) break;
-        c.* = bittab[s.*[0] - SA];
-        s.* += 1;
-        // resume: decode continuation bytes
-        if (OOB(c.*, s.*[0])) {
-            s.* -= 1;
+        c = c << 6 | (s[0] - 0x80);
+        var len: usize = 1;
+        while (c & 1 << 31 != 0 and s[len] & 0xc0 == 0x80) : (len += 1) c = c << 6 | (s[len] - 0x80);
+        if (c & 1 << 31 != 0) {
+            s -= 1;
             break;
         }
-        c.* = (c.* << 6) | (@as(u32, s.*[0]) -% 0x80);
-        s.* += 1;
-        if (c.* & (1 << 31) != 0) {
-            if (@as(u32, s.*[0]) -% 0x80 >= 0x40) {
-                s.* -= 2;
-                break;
-            }
-            c.* = (c.* << 6) | (@as(u32, s.*[0]) -% 0x80);
-            s.* += 1;
-            if (c.* & (1 << 31) != 0) {
-                if (@as(u32, s.*[0]) -% 0x80 >= 0x40) {
-                    s.* -= 3;
-                    break;
-                }
-                c.* = (c.* << 6) | (@as(u32, s.*[0]) -% 0x80);
-                s.* += 1;
-            }
-        }
-        ws[0] = c.*;
-        ws += 1;
-        wn.* -= 1;
-        c.* = 0;
+        s += len;
+        if (dest) |d| d[i] = c;
+        i += 1;
+        c = 0;
     }
 
-    if (c.* == 0 and s.*[0] == 0) {
-        ws[0] = 0;
-        src.* = null;
-        return wn0 - wn.*;
-    }
     setErrno();
-    src.* = s.*;
+    if (dest != null) src.* = s;
     return size_t_minus1;
 }
 

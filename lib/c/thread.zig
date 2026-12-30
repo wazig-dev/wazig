@@ -758,7 +758,7 @@ fn pthread_spin_trylock(s: *c_int) callconv(.c) c_int {
 }
 
 fn pthread_spin_unlock(s: *c_int) callconv(.c) c_int {
-    @atomicStore(c_int, s, 0, .seq_cst);
+    @atomicStore(c_int, s, 0, .release);
     return 0;
 }
 

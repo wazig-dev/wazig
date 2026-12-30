@@ -1,12 +1,16 @@
 // Functions of musl that wazig has in Zig, and that were wrong on some targets or on all.
 #define _GNU_SOURCE
+#include <complex.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fenv.h>
+#include <float.h>
 #include <fnmatch.h>
 #include <ftw.h>
 #include <glob.h>
 #include <locale.h>
+#include <math.h>
 #include <mqueue.h>
 #include <poll.h>
 #include <pthread.h>
@@ -171,6 +175,83 @@ static void test_printf(void) {
     char text[64];
     snprintf(text, sizeof(text), "%p %p %6p", (void *)0x1234, NULL, (void *)1);
     CHECK(strcmp(text, "0x1234 0    0x1") == 0);
+}
+
+// The compiler doesn't know the result.
+static double number(double value) {
+    volatile double result = value;
+    return result;
+}
+
+static long double wide(long double value) {
+    volatile long double result = value;
+    return result;
+}
+
+#define CHECK_NEAR(value, expected, epsilon) CHECK(fabsl((value) - (expected)) <= 32 * (epsilon) * fabsl(expected))
+
+static void test_math(void) {
+    CHECK_NEAR(expl(wide(0.75)), 2.117000016612674668545369819837095610134L, LDBL_EPSILON);
+    CHECK_NEAR(expl(wide(-40.5)), 2.57675710915498094812440394748645151336e-18L, LDBL_EPSILON);
+    CHECK_NEAR(exp2l(wide(0.75)), 1.68179283050742908606225095246642979008L, LDBL_EPSILON);
+    CHECK_NEAR(expm1l(wide(0.75)), 1.117000016612674668545369819837095610134L, LDBL_EPSILON);
+    CHECK_NEAR(expm1l(wide(0x1p-40)), 9.094947017733418282213157017234997920852e-13L, LDBL_EPSILON);
+    CHECK_NEAR(logl(wide(0.75)), -0.2876820724517809274392190059938274315035L, LDBL_EPSILON);
+    CHECK_NEAR(log2l(wide(0.75)), -0.4150374992788438185462610560521834912402L, LDBL_EPSILON);
+    CHECK_NEAR(log10l(wide(0.75)), -0.1249387366082999531324498861938707443363L, LDBL_EPSILON);
+    CHECK_NEAR(log1pl(wide(0.75)), 0.5596157879354226862708885005268265934861L, LDBL_EPSILON);
+    CHECK_NEAR(log1pl(wide(0x1p-40)), 9.094947017725146476087627994346924709042e-13L, LDBL_EPSILON);
+    CHECK_NEAR(sinhl(wide(0.75)), 0.8223167319358299807036616344469138485821L, LDBL_EPSILON);
+    CHECK_NEAR(sinhl(wide(30.5)), 8.809508975677815706080492352087541457136e+12L, LDBL_EPSILON);
+    CHECK_NEAR(sinhl(wide(0x1p-40)), 9.094947017729282379150391878860640877107e-13L, LDBL_EPSILON);
+    CHECK_NEAR(coshl(wide(0.5)), 1.127625965206380785226225161402672012548L, LDBL_EPSILON);
+    CHECK_NEAR(coshl(wide(30.5)), 8.809508975677815706080492408844393783463e+12L, LDBL_EPSILON);
+    CHECK_NEAR(tanhl(wide(0.25)), 0.2449186624037091292778011314910169575066L, LDBL_EPSILON);
+    CHECK_NEAR(tanhl(wide(0.75)), 0.6351489523872873192144343573124964950925L, LDBL_EPSILON);
+    CHECK_NEAR(asinhl(wide(0.75)), 0.6931471805599453094172321214581765680755L, LDBL_EPSILON);
+    CHECK_NEAR(asinhl(wide(30.5)), 4.111142500863215824918025579618188520293L, LDBL_EPSILON);
+    CHECK_NEAR(acoshl(wide(1.25)), 0.6931471805599453094172321214581765680755L, LDBL_EPSILON);
+    CHECK_NEAR(acoshl(wide(30.5)), 4.110605010811753147295121616363358802947L, LDBL_EPSILON);
+    CHECK_NEAR(atanhl(wide(0.25)), 0.2554128118829953416027570481518309674391L, LDBL_EPSILON);
+    CHECK_NEAR(atanhl(wide(0.75)), 0.9729550745276566525526763717215898648185L, LDBL_EPSILON);
+
+    // Some of these only have the precision of `double` if `long double` has 128 bits.
+    CHECK_NEAR(powl(wide(1.5), 2.25L), 2.490034319325723582919778115240746209246L, DBL_EPSILON);
+    CHECK_NEAR(exp10l(wide(0.75)), 5.623413251903490803949510397764812314683L, DBL_EPSILON);
+    CHECK_NEAR(pow(number(1.1), 500), 4.9698419673124675375e+20, DBL_EPSILON);
+    CHECK_NEAR(pow(number(0.9999999), 1e9), 3.7200575714936368288e-44, DBL_EPSILON);
+    CHECK_NEAR(acosh(number(1.5)), 0.962423650119206895, DBL_EPSILON);
+    CHECK_NEAR(tgamma(number(5.5)), 52.342777784553520181, DBL_EPSILON);
+    CHECK_NEAR(jn(3, number(0.5)), 0.0025637299945872440754, DBL_EPSILON);
+    CHECK_NEAR(jn(5, number(20)), 0.15116976798239497461, DBL_EPSILON);
+    CHECK_NEAR(yn(2, number(3)), -0.16040039348492372968, DBL_EPSILON);
+    CHECK_NEAR(coshf(number(1.5)), 2.352409615, FLT_EPSILON);
+    CHECK_NEAR(coshf(number(50)), 2.592352764e+21, FLT_EPSILON);
+    CHECK_NEAR(j1f(number(20)), 0.06683312418, FLT_EPSILON);
+    CHECK_NEAR(y1f(number(20)), -0.1655116144, FLT_EPSILON);
+
+    double complex z = 1 + 0.5 * I;
+    double complex exp_z = cexp(z), log_z = clogf(z), sqrt_z = csqrtl(z);
+    CHECK_NEAR(creal(exp_z), 2.38551673095913557603694115075693165603, DBL_EPSILON);
+    CHECK_NEAR(cimag(exp_z), 1.303213729686995509272256581361882068175, DBL_EPSILON);
+    CHECK_NEAR(creal(log_z), 0.1115717756571048778831475451549172516873, FLT_EPSILON);
+    CHECK_NEAR(cimag(log_z), 0.4636476090008061162142562314612144020285, FLT_EPSILON);
+    CHECK_NEAR(creal(sqrt_z), 1.029085513635746125160990523790225210619, DBL_EPSILON);
+    CHECK_NEAR(cimag(sqrt_z), 0.2429341358783228390914319379472662810962, DBL_EPSILON);
+    CHECK(cabsl(3 + 4 * I) == 5);
+
+    feclearexcept(FE_ALL_EXCEPT);
+    CHECK(coshf(number(1e-10)) == 1 && !fetestexcept(FE_OVERFLOW));
+    CHECK(atanhl(wide(1)) == INFINITY && fetestexcept(FE_DIVBYZERO));
+    CHECK(exp2l(wide(LDBL_MAX_EXP)) == INFINITY && fetestexcept(FE_OVERFLOW));
+#ifndef __mips__ // Clang computes `-1 / 0.0` in musl's code at compile time.
+    feclearexcept(FE_ALL_EXCEPT);
+    CHECK(y1(number(0)) == -INFINITY && fetestexcept(FE_DIVBYZERO));
+#endif
+    // These also end if every addition changes the sum.
+    CHECK(fesetround(FE_UPWARD) == 0);
+    CHECK_NEAR(expm1l(wide(0.25)), 0.2840254166877414840734205680624364583362L, LDBL_EPSILON);
+    CHECK(fesetround(FE_TONEAREST) == 0);
 }
 
 static void *nothing(void *argument) {
@@ -398,6 +479,7 @@ int main(void) {
     test_processes();
     test_queued_signal();
     test_printf();
+    test_math();
     test_times();
     test_files();
     CHECK(fork_and_wait(test_cancellation) == 42 << 8);

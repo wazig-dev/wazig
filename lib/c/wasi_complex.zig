@@ -31,25 +31,6 @@ fn fromZLD(c: mc.Complex(math_ld)) CFLD {
 
 // --- Field accessors (musl-only) ---
 
-fn crealC(z: CF64) callconv(.c) f64 {
-    return z.re;
-}
-fn crealfC(z: CF32) callconv(.c) f32 {
-    return z.re;
-}
-fn creallC(z: CFLD) callconv(.c) long_double {
-    return z.re;
-}
-fn cimagC(z: CF64) callconv(.c) f64 {
-    return z.im;
-}
-fn cimagfC(z: CF32) callconv(.c) f32 {
-    return z.im;
-}
-fn cimaglC(z: CFLD) callconv(.c) long_double {
-    return z.im;
-}
-
 // --- Conjugate ---
 
 fn conjC(z: CF64) callconv(.c) CF64 {
@@ -324,7 +305,7 @@ fn catanhlC(z: CFLD) callconv(.c) CFLD {
 }
 
 comptime {
-    if (builtin.target.isMuslLibC() or builtin.target.isWasiLibC()) {
+    if (builtin.target.isWasiLibC()) {
         // abs
         symbol(&cabsC, "cabs");
         symbol(&cabsfC, "cabsf");
@@ -406,15 +387,7 @@ comptime {
         symbol(&catanhfC, "catanhf");
         symbol(&catanhlC, "catanhl");
     }
-    if (builtin.target.isMuslLibC()) {
-        symbol(&crealC, "creal");
-        symbol(&crealfC, "crealf");
-        symbol(&creallC, "creall");
-        symbol(&cimagC, "cimag");
-        symbol(&cimagfC, "cimagf");
-        symbol(&cimaglC, "cimagl");
-    }
-    if (builtin.target.isMuslLibC() or builtin.target.isWasiLibC()) {
+    if (builtin.target.isWasiLibC()) {
         symbol(&ldexp_cexpC, "__ldexp_cexp");
         symbol(&ldexp_cexpfC, "__ldexp_cexpf");
     }

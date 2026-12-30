@@ -791,6 +791,13 @@ fn ftell(f: *FILE) callconv(.c) c_long {
     return @intCast(pos);
 }
 
+extern "c" fn memcpy(noalias dest: [*]u8, noalias src: [*]const u8, len: usize) [*]u8;
+
+/// The libc is compiled without knowledge of its own functions, so `@memcpy` is a slow loop.
+fn copy(dest: [*]u8, src: [*]const u8, len: usize) void {
+    _ = memcpy(dest, src, len);
+}
+
 /// __fwritex from fwrite.c - internal write helper
 fn __fwritex(s: [*]const u8, l_arg: usize, f: *FILE) callconv(.c) usize {
     var l = l_arg;
@@ -808,13 +815,13 @@ fn __fwritex(s: [*]const u8, l_arg: usize, f: *FILE) callconv(.c) usize {
             if (n < i) return n;
             const rest = s + i;
             l -= i;
-            @memcpy(f.wpos.?[0..l], rest[0..l]);
+            copy(f.wpos.?, rest, l);
             f.wpos = f.wpos.? + l;
             return l + i;
         }
     }
 
-    @memcpy(f.wpos.?[0..l], s[0..l]);
+    copy(f.wpos.?, s, l);
     f.wpos = f.wpos.? + l;
     return l + 0; // +0 because no i prefix in this path
 }
@@ -843,7 +850,7 @@ fn fread(destv: [*]u8, size: usize, nmemb: usize, f: *FILE) callconv(.c) usize {
         // First exhaust the buffer.
         const avail = @intFromPtr(f.rend.?) - @intFromPtr(f.rpos.?);
         const k = @min(avail, l);
-        @memcpy(destv[0..k], f.rpos.?[0..k]);
+        copy(destv, f.rpos.?, k);
         f.rpos = f.rpos.? + k;
         l -= k;
         if (l == 0) {
@@ -892,7 +899,7 @@ fn fgets(s: [*]u8, n_arg: c_int, f: *FILE) callconv(.c) ?[*]u8 {
             const z = std.mem.indexOfScalar(u8, rpos[0..avail], '\n');
             const k_raw = if (z) |idx| idx + 1 else avail;
             const k = @min(k_raw, @as(usize, @intCast(n)));
-            @memcpy(p[0..k], rpos[0..k]);
+            copy(p, rpos, k);
             f.rpos = rpos + k;
             p += k;
             n -= @intCast(k);
@@ -1446,7 +1453,7 @@ fn getdelim_impl(s_raw: ?*[*]u8, n_raw: ?*usize, delim: c_int, f_opaque: ?*FILE)
                     // Copy as much as fits and ensure no pushback remains.
                     const nk = n.* -| i;
                     if (nk > 0) {
-                        @memcpy((s.*).?[i..][0..nk], f.rpos.?[0..nk]);
+                        copy((s.*).?[i..], f.rpos.?, nk);
                         f.rpos = f.rpos.? + nk;
                     }
                     setModeErr(f);
@@ -1458,7 +1465,7 @@ fn getdelim_impl(s_raw: ?*[*]u8, n_raw: ?*usize, delim: c_int, f_opaque: ?*FILE)
         }
 
         if (k > 0) {
-            @memcpy((s.*).?[i..][0..k], f.rpos.?[0..k]);
+            copy((s.*).?[i..], f.rpos.?, k);
             f.rpos = f.rpos.? + k;
             i += k;
         }
@@ -2592,13 +2599,7 @@ fn printf_core(
     return 1;
 }
 
-inline fn strnlen(s: [*]const u8, n: usize) usize {
-    var i: usize = 0;
-    while (i < n) : (i += 1) {
-        if (s[i] == 0) break;
-    }
-    return i;
-}
+extern "c" fn strnlen(s: [*]const u8, n: usize) usize;
 
 /// vfprintf.c: int vfprintf(FILE *restrict f, const char *restrict fmt, va_list ap)
 fn vfprintf_impl(f_opt: ?*FILE, fmt: [*:0]const u8, ap: CVaList) callconv(.c) c_int {
@@ -3047,13 +3048,13 @@ fn sn_write(f: *FILE, s: [*]const u8, l: usize) callconv(.c) usize {
     const len2 = @intFromPtr(wpos) - @intFromPtr(wbase);
     const k1 = @min(c.n, len2);
     if (k1 > 0) {
-        @memcpy(c.s[0..k1], @as([*]const u8, @ptrCast(wbase))[0..k1]);
+        copy(c.s, wbase, k1);
         c.s += k1;
         c.n -= k1;
     }
     const k2 = @min(c.n, l);
     if (k2 > 0) {
-        @memcpy(c.s[0..k2], s[0..k2]);
+        copy(c.s, s, k2);
         c.s += k2;
         c.n -= k2;
     }
@@ -3094,7 +3095,7 @@ fn string_read(f: *FILE, buf: [*]u8, len: usize) callconv(.c) usize {
     else
         k_limit;
     const actual = @min(len, k);
-    @memcpy(buf[0..actual], src[0..actual]);
+    copy(buf, src, actual);
     f.rpos = @ptrCast(@constCast(src + actual));
     f.rend = @ptrCast(@constCast(src + k));
     f.cookie = @ptrCast(@constCast(src + k));
@@ -4187,14 +4188,14 @@ fn mread_impl(f: *FILE, buf: [*]u8, len_arg: usize) callconv(.c) usize {
         len = rem;
         f.flags |= F_EOF;
     }
-    if (len > 0) @memcpy(buf[0..len], c.buf.?[c.pos..][0..len]);
+    if (len > 0) copy(buf, c.buf.? + c.pos, len);
     c.pos += len;
     rem -= len;
     if (rem > f.buf_size) rem = f.buf_size;
     f.rpos = f.buf;
     if (f.buf) |b| {
         f.rend = b + rem;
-        if (rem > 0) @memcpy(b[0..rem], c.buf.?[c.pos..][0..rem]);
+        if (rem > 0) copy(b, c.buf.? + c.pos, rem);
     }
     c.pos += rem;
     return len;
@@ -4214,7 +4215,7 @@ fn mwrite_impl(f: *FILE, buf: [*]const u8, len_arg: usize) callconv(.c) usize {
     const rem = c.size - c.pos;
     var len = len_arg;
     if (len > rem) len = rem;
-    if (len > 0) @memcpy(c.buf.?[c.pos..][0..len], buf[0..len]);
+    if (len > 0) copy(c.buf.? + c.pos, buf, len);
     c.pos += len;
     if (c.pos > c.len) {
         c.len = c.pos;
@@ -4347,7 +4348,7 @@ fn ms_write_impl(f: *FILE, buf: [*]const u8, len: usize) callconv(.c) usize {
         @memset(new_ptr[c.space..new_space], 0);
         c.space = new_space;
     }
-    if (len > 0) @memcpy(c.buf.?[c.pos..][0..len], buf[0..len]);
+    if (len > 0) copy(c.buf.? + c.pos, buf, len);
     c.pos += len;
     if (c.pos >= c.len) c.len = c.pos;
     c.sizep.* = c.pos;

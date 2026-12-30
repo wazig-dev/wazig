@@ -47,7 +47,10 @@ pub fn exp(x: f128) f128 {
     if (@abs(x) < 0x1p-114)
         return 1 + x;
 
-    return proc1(cfg_e, x);
+    const result = proc1(cfg_e, x);
+    if (math.isInf(result)) math.raiseOverflow();
+    if (result < math.floatMin(f128)) math.raiseUnderflow();
+    return result;
 }
 
 const cfg_e: Config = .{
@@ -111,7 +114,11 @@ pub fn exp2(x: f128) f128 {
     if (@abs(x) < 0x1p-114 * math.log2e)
         return 1 + x;
 
-    return proc1(cfg_2, x);
+    const result = proc1(cfg_2, x);
+    if (math.isInf(result)) math.raiseOverflow();
+    // Subnormal powers of 2 are exact.
+    if (result == 0 or (result < math.floatMin(f128) and x != @round(x))) math.raiseUnderflow();
+    return result;
 }
 
 /// Compute a^`x` or a^`x` - 1, depending on `cfg`.

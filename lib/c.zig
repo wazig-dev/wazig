@@ -134,7 +134,10 @@ comptime {
         _ = @import("c/malloc.zig");
     }
     _ = @import("c/math.zig");
-    _ = @import("c/complex.zig");
+    if (builtin.target.isWasiLibC()) {
+        _ = @import("c/wasi_math.zig");
+        _ = @import("c/wasi_complex.zig");
+    }
     _ = @import("c/pthread.zig");
     _ = @import("c/setjmp.zig");
     _ = @import("c/stdlib.zig");
