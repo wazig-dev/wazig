@@ -214,8 +214,8 @@ navs: std.array_hash_map.Auto(InternPool.Nav.Index, struct {
     /// The start index of the contiguous sequence of GOT relocations in this NAV.
     first_got_reloc: GotReloc.Index,
 }),
-/// The alignment of each NAV in a section with `Section.Contents.array`, whose node only has alignment 1.
-array_nav_alignments: std.array_hash_map.Auto(Node.NavMapIndex, Alignment),
+/// Everything in sections with `Section.Contents.array`. See `arrangeArraySections`.
+array_entries: std.array_hash_map.Auto(MappedFile.Node.Index, ArrayEntry),
 uavs: std.array_hash_map.Auto(InternPool.Index, struct {
     lsi: Symbol.LocalIndex,
     /// The start index of the contiguous sequence of symbol relocations in this UAV.
@@ -604,6 +604,21 @@ const InputArchive = struct {
     };
 };
 
+/// The node of an entry only has alignment 1, because its size has to be aligned, too.
+const ArrayEntry = struct {
+    alignment: Alignment,
+    /// The size of the contents of an input section. The symbol of a NAV has the size.
+    size: u64 = undefined,
+    /// The number in a name like `.init_array.101`. The function with the lowest one runs first.
+    priority: u32,
+
+    fn priorityFromName(section_name: []const u8) u32 {
+        const none = std.math.maxInt(u16) + 1;
+        const dot = std.mem.findScalarLast(u8, section_name, '.') orelse return none;
+        return std.fmt.parseInt(u16, section_name[dot + 1 ..], 10) catch none;
+    }
+};
+
 const Section = struct {
     /// The node corresponding to this section.
     ni: MappedFile.Node.Index,
@@ -651,9 +666,9 @@ const Section = struct {
         /// The section comes from an input or a `linksection`. Whoever reads it expects that it ends
         /// where its contents end, so `flushSectionEnds` sets its size.
         custom,
-        /// Like `custom`, but the name is a valid identifier in C. Programs use such a section as an
-        /// array, from `__start_name` to `__stop_name`. So there is no unused space at all, except for
-        /// alignment: everything in the section is a header child of `ni`.
+        /// Like `custom`, but the name is a valid identifier in C, or it contains constructors. Programs
+        /// use such a section as an array, from `__start_name` to `__stop_name`. So there is no unused
+        /// space at all, except for alignment: everything in the section is a header child of `ni`.
         array,
 
         fn fromName(name: []const u8) Contents {
@@ -5247,7 +5262,7 @@ fn create(
         .has_incomplete_member = false,
         .one_shot_fixups = .empty,
         .navs = .empty,
-        .array_nav_alignments = .empty,
+        .array_entries = .empty,
         .uavs = .empty,
         .lazy = comptime .initFill(.{
             .map = .empty,
@@ -5338,7 +5353,7 @@ pub fn deinit(elf: *Elf) void {
     elf.input_archive_member_by_symbol.deinit(gpa);
     elf.one_shot_fixups.deinit(gpa);
     elf.navs.deinit(gpa);
-    elf.array_nav_alignments.deinit(gpa);
+    elf.array_entries.deinit(gpa);
     elf.uavs.deinit(gpa);
     for (&elf.lazy.values) |*lazy| lazy.map.deinit(gpa);
     elf.pending_uavs.deinit(gpa);
@@ -7559,6 +7574,11 @@ fn navSection(elf: *Elf, zcu: *Zcu, nav_index: InternPool.Nav.Index) Error!Secti
     const ip = &zcu.intern_pool;
     const nav_resolved = ip.getNav(nav_index).resolved.?;
     if (nav_resolved.@"linksection".toSlice(ip)) |@"linksection"| {
+        if (initFiniArrayType(@"linksection")) |@"type"| {
+            if (!ip.isFunctionType(nav_resolved.type) and !nav_resolved.@"threadlocal") {
+                if (try elf.initFiniArraySection(@"linksection", @"type")) |shndx| return shndx;
+            }
+        }
         // In position-independent output, the dynamic linker has to write the addresses in a constant.
         const needs_write = !nav_resolved.@"const" or
             (zcu.navFileScope(nav_index).mod.?.pic and containsPointer(.fromInterned(nav_resolved.type), zcu));
@@ -7649,19 +7669,18 @@ fn updateNavPlacement(elf: *Elf, zcu: *Zcu, nav_index: InternPool.Nav.Index, nmi
     try shndx.ensureAligned(elf, alignment);
     const old_shndx = elf.getNodeShndx(old_ni);
     if (old_shndx == shndx) {
-        if (elf.array_nav_alignments.getPtr(nmi)) |ptr| {
-            ptr.* = alignment;
+        if (elf.array_entries.getPtr(old_ni)) |entry| {
+            entry.* = arrayEntryForNav(zcu, nav_index, alignment);
         } else if (alignment.order(old_ni.alignment(&elf.mf)).compare(.gt)) {
             try old_ni.realign(gpa, &elf.mf, alignment);
         }
         return;
     }
-    _ = elf.array_nav_alignments.swapRemove(nmi);
 
     try elf.nodes.ensureUnusedCapacity(gpa, 1);
     try elf.node_global_symbols.ensureUnusedCapacity(gpa, 1);
     elf.resetNodeRelocs(old_ni);
-    const new_ni = elf.addNodeAssumeCapacity(try elf.addNavChild(shndx, nmi, alignment), .{ .nav = nmi });
+    const new_ni = elf.addNodeAssumeCapacity(try elf.addNavChild(zcu, nav_index, shndx, alignment), .{ .nav = nmi });
     elf.moveSymbolToNode(symbol, new_ni, shndx, elf.navType(nav_resolved));
     if (elf.node_global_symbols.fetchSwapRemove(old_ni)) |kv| {
         elf.node_global_symbols.putAssumeCapacityNoClobber(new_ni, kv.value);
@@ -7680,27 +7699,39 @@ fn updateNavPlacement(elf: *Elf, zcu: *Zcu, nav_index: InternPool.Nav.Index, nmi
     }
     // Move the header children after it into its place.
     if (old_ni.position(&elf.mf) == .header) try old_ni.resizeLeaf(gpa, &elf.mf, 0);
+    _ = elf.array_entries.swapRemove(old_ni);
     var old_node = old_ni.toOptional();
     try elf.deleteNode(&old_node);
 }
 fn addNavChild(
     elf: *Elf,
+    zcu: *Zcu,
+    nav_index: InternPool.Nav.Index,
     shndx: Section.Index,
-    nmi: Node.NavMapIndex,
     alignment: Alignment,
 ) Error!MappedFile.Node.Index {
-    const gpa = elf.base.comp.gpa;
     const section = shndx.get(elf);
-    if (section.contents != .array) return section.ni.addFloatingChild(gpa, &elf.mf, .{ .alignment = alignment });
-
-    try elf.array_nav_alignments.put(gpa, nmi, alignment);
-    const last_oni = section.ni.last(&elf.mf);
-    if (last_oni.unwrap()) |last_ni| {
-        // `packArraySections` does this for all, but each change of a size moves everything after it.
-        // Something may still write to the node, for which its size does not count yet.
-        if (elf.mf.writers.first == null) try elf.packArrayNode(section, last_ni, alignment);
-    }
-    return section.ni.addHeaderChildAfter(gpa, &elf.mf, last_oni, .{});
+    return switch (section.contents) {
+        .known, .custom => section.ni.addFloatingChild(zcu.gpa, &elf.mf, .{ .alignment = alignment }),
+        .array => elf.addArrayChild(section, .{}, arrayEntryForNav(zcu, nav_index, alignment)),
+    };
+}
+fn arrayEntryForNav(zcu: *Zcu, nav_index: InternPool.Nav.Index, alignment: Alignment) ArrayEntry {
+    const ip = &zcu.intern_pool;
+    const section_name = ip.getNav(nav_index).resolved.?.@"linksection".toSlice(ip).?;
+    return .{ .alignment = alignment, .priority = ArrayEntry.priorityFromName(section_name) };
+}
+fn addArrayChild(
+    elf: *Elf,
+    section: *const Section,
+    add_node_opts: MappedFile.Node.AddOptions,
+    entry: ArrayEntry,
+) Error!MappedFile.Node.Index {
+    const gpa = elf.base.comp.gpa;
+    try elf.array_entries.ensureUnusedCapacity(gpa, 1);
+    const ni = try section.ni.addHeaderChildAfter(gpa, &elf.mf, section.ni.last(&elf.mf), add_node_opts);
+    elf.array_entries.putAssumeCapacity(ni, entry);
+    return ni;
 }
 /// Creates or deletes the runtime relocations of everything which targets `sym_id`, because the symbol
 /// became a TLS symbol or stopped being one, so `classifySymbolValue` has another result. Whatever still
@@ -7758,7 +7789,7 @@ fn navMapIndex(elf: *Elf, zcu: *Zcu, nav_index: InternPool.Nav.Index) Error!Node
         const alignment = navAlignment(zcu, nav_index);
         try shndx.ensureAligned(elf, alignment);
         try elf.nodes.ensureUnusedCapacity(gpa, 1); // `navSection` can add nodes, too
-        const node = elf.addNodeAssumeCapacity(try elf.addNavChild(shndx, nmi, alignment), .{ .nav = nmi });
+        const node = elf.addNodeAssumeCapacity(try elf.addNavChild(zcu, nav_index, shndx, alignment), .{ .nav = nmi });
         nav_gop.value_ptr.* = .{
             .lsi = try elf.addLocalSymbol(.{
                 .node = .wrap(node),
@@ -8650,6 +8681,7 @@ fn flushSectionEnds(elf: *Elf) std.mem.Allocator.Error!void {
             const last_ni = section.ni.last(&elf.mf).unwrap() orelse break :end 0;
             if (section.last_input_ni == last_ni.toOptional()) break :end section.inputs_end;
             const offset, const size = last_ni.location(&elf.mf).resolve(&elf.mf);
+            if (section.contents == .array) break :end offset + size;
             break :end offset + switch (elf.getNode(last_ni)) {
                 .nav => |nmi| nmi.size(elf),
                 else => size,
@@ -8665,57 +8697,138 @@ fn flushSectionEnds(elf: *Elf) std.mem.Allocator.Error!void {
             }),
         }
         if (section.contents != .array or elf.ehdrType() == .REL) continue;
-        const stop_gsi = try elf.arraySectionGlobal(shndx, "__stop_") orelse continue;
+        const stop_gsi = switch (@"type") {
+            inline .INIT_ARRAY, .FINI_ARRAY, .PREINIT_ARRAY => |init_fini_type| elf.globalByName(.{
+                .name = "__" ++ comptime initFiniArrayName(init_fini_type) ++ "_end",
+                .version = null,
+            }).?,
+            else => try elf.arraySectionGlobal(shndx, "__stop_") orelse continue,
+        };
         // Otherwise something else defines it.
         if (stop_gsi.ptr(elf).symtab_index.ptr(elf).node == section.ni.toOptional())
             Symbol.Id.global(stop_gsi).flushMoved(elf, shndx.vaddr(elf) + end);
     }
 }
-/// Sets the size of a header child of `section` so that it ends where its contents end, or if something
-/// comes after it, where that is aligned. There is no other space between header nodes.
-fn packArrayNode(
-    elf: *Elf,
-    section: *const Section,
-    ni: MappedFile.Node.Index,
-    next_alignment: Alignment,
-) Error!void {
-    const offset, _ = ni.location(&elf.mf).resolve(&elf.mf);
-    const end = if (section.last_input_ni == ni.toOptional())
-        section.inputs_end
-    else
-        offset + elf.getNode(ni).nav.size(elf);
-    try ni.resizeLeaf(elf.base.comp.gpa, &elf.mf, next_alignment.forward(end) - offset);
-}
-/// Removes the unused space from sections which a program uses as an array. Inputs do not have any, but
-/// the nodes of the ZCU do, and an incremental update can change their sizes.
-fn packArraySections(elf: *Elf) Error!void {
+/// Gives everything in sections which a program uses as an array its final place: in the order in which
+/// other linkers have it, and without unused space. Only the ZCU has unused space in its nodes, and
+/// an incremental update can change their sizes.
+fn arrangeArraySections(elf: *Elf) Error!void {
     const comp = elf.base.comp;
-    const zcu = comp.zcu orelse return;
+    const gpa = comp.gpa;
+
+    const Entry = struct {
+        ni: MappedFile.Node.Index,
+        size: u64,
+        alignment: Alignment,
+        priority: u32,
+        input_rank: u32,
+        /// The order in which the linker got what has the same priority and rank.
+        index: u32,
+
+        fn lessThan(_: void, lhs: @This(), rhs: @This()) bool {
+            if (lhs.priority != rhs.priority) return lhs.priority < rhs.priority;
+            if (lhs.input_rank != rhs.input_rank) return lhs.input_rank < rhs.input_rank;
+            return lhs.index < rhs.index;
+        }
+    };
+    var entries: std.ArrayList(Entry) = .empty;
+    defer entries.deinit(gpa);
+    var arrangement: std.ArrayList(MappedFile.Node.Index.Arrangement) = .empty;
+    defer arrangement.deinit(gpa);
+    var input_ranks: std.ArrayList(u32) = .empty;
+    defer input_ranks.deinit(gpa);
+
     for (elf.shdrs.items, 1..) |*section, i| {
         if (section.contents != .array) continue;
         const shndx: Section.Index = @fromBackingInt(@intCast(i));
 
         // In an incremental update, the program must not find what is not part of it any more.
-        const check_contents = zcu.generation > 0 and
+        const check_contents = if (comp.zcu) |zcu| zcu.generation > 0 and
             (elf.ehdrType() == .REL or // whoever links it can use the section
+                initFiniArrayType(shndx.name(elf).slice(elf)) != null or
                 try elf.arraySectionGlobal(shndx, "__start_") != null or
-                try elf.arraySectionGlobal(shndx, "__stop_") != null);
+                try elf.arraySectionGlobal(shndx, "__stop_") != null) else false;
         if (check_contents and section.ni.first(&elf.mf) == .none) comp.restart_required = true;
 
-        var next_oni = section.last_input_ni;
-        if (next_oni == .none) next_oni = section.ni.first(&elf.mf);
-        while (next_oni.unwrap()) |ni| {
-            next_oni = ni.next(&elf.mf);
-            if (check_contents and section.last_input_ni != ni.toOptional()) {
-                if (!try isNavReachable(zcu, elf.getNode(ni).nav.nav(elf))) comp.restart_required = true;
-            }
-            const next_alignment: Alignment = if (next_oni.unwrap()) |next_ni|
-                elf.array_nav_alignments.get(elf.getNode(next_ni).nav).?
-            else
-                .@"1";
-            try elf.packArrayNode(section, ni, next_alignment);
+        entries.clearRetainingCapacity();
+        var next_oni = section.ni.first(&elf.mf);
+        while (next_oni.unwrap()) |ni| : (next_oni = ni.next(&elf.mf)) {
+            const array_entry = elf.array_entries.get(ni).?;
+            try entries.append(gpa, switch (elf.getNode(ni)) {
+                .nav => |nmi| entry: {
+                    if (check_contents and !try isNavReachable(comp.zcu.?, nmi.nav(elf))) comp.restart_required = true;
+                    break :entry .{
+                        .ni = ni,
+                        .size = nmi.size(elf),
+                        .alignment = array_entry.alignment,
+                        .priority = array_entry.priority,
+                        .input_rank = std.math.maxInt(u32),
+                        .index = @backingInt(nmi),
+                    };
+                },
+                .input_section => |isi| entry: {
+                    if (input_ranks.items.len == 0) try elf.rankInputs(&input_ranks);
+                    break :entry .{
+                        .ni = ni,
+                        .size = array_entry.size,
+                        .alignment = array_entry.alignment,
+                        .priority = array_entry.priority,
+                        .input_rank = input_ranks.items[@backingInt(isi.input(elf))],
+                        .index = @backingInt(isi),
+                    };
+                },
+                else => unreachable,
+            });
         }
+        std.mem.sortUnstable(Entry, entries.items, {}, Entry.lessThan);
+
+        arrangement.clearRetainingCapacity();
+        try arrangement.ensureTotalCapacity(gpa, entries.items.len);
+        var offset: u64 = 0;
+        for (entries.items, 1..) |entry, next_index| {
+            var end = offset + entry.size;
+            if (next_index < entries.items.len) end = entries.items[next_index].alignment.forward(end);
+            arrangement.appendAssumeCapacity(.{ .ni = entry.ni, .size = end - offset });
+            offset = end;
+        }
+        try section.ni.arrangeHeaderChildren(gpa, &elf.mf, arrangement.items);
     }
+}
+/// Appends the place of each input in the order in which `Lld` gets them: startup code of libc, objects
+/// and libraries of the user, C files, Zig code. Members which `loadNeededMembers` has added come last.
+/// Only the C files are not in this order, because the linker gets each one as soon as it is compiled.
+fn rankInputs(elf: *const Elf, ranks: *std.ArrayList(u32)) std.mem.Allocator.Error!void {
+    const comp = elf.base.comp;
+    const gpa = comp.gpa;
+
+    const Path = std.Build.Cache.Path;
+    const PathSet = std.array_hash_map.Custom(Path, void, Path.TableAdapter, false);
+    var user_inputs: PathSet = .empty;
+    defer user_inputs.deinit(gpa);
+    try user_inputs.ensureTotalCapacity(gpa, comp.link_inputs.len);
+    for (comp.link_inputs) |input| user_inputs.putAssumeCapacity(input.path(), {});
+    var c_objects: PathSet = .empty;
+    defer c_objects.deinit(gpa);
+    try c_objects.ensureTotalCapacity(gpa, comp.c_objects.items.len);
+    for (comp.c_objects.items) |c_object| switch (c_object.status) {
+        .success => |success| c_objects.putAssumeCapacity(success.object_path, {}),
+        else => {},
+    };
+    const llvm_object_name: ?[]const u8 = if (comp.zcu) |zcu|
+        if (zcu.llvm_object) |llvm_object| llvm_object.out_bin_basename else null
+    else
+        null;
+
+    try ranks.ensureUnusedCapacity(gpa, elf.inputs.items.len);
+    for (elf.inputs.items, 0..) |input, i| ranks.appendAssumeCapacity(@intCast(rank: {
+        if (i >= elf.first_member_input) break :rank c_objects.count() + 3;
+        if (user_inputs.contains(input.path)) break :rank 1;
+        if (c_objects.getIndex(input.path)) |index| break :rank index + 2;
+        if (llvm_object_name) |name| {
+            if (std.mem.eql(u8, std.fs.path.basename(input.path.sub_path), name)) break :rank c_objects.count() + 2;
+        }
+        break :rank 0;
+    }));
 }
 /// Allocates the common symbols which nothing else defines. Weak definitions do not count.
 fn defineCommonGlobals(elf: *Elf, plan: *const MemberPlan) Error!void {
@@ -9072,15 +9185,6 @@ fn loadObject(
                     },
                     inline .INIT_ARRAY, .FINI_ARRAY, .PREINIT_ARRAY => |@"type"| .{
                         .shndx = shndx: {
-                            // TODO: the input section name may include a "priority" value between 1
-                            // and 65535 which should affect the order we assemble input sections in
-                            const init_fini_section_name = switch (@"type") {
-                                .INIT_ARRAY => "init_array",
-                                .FINI_ARRAY => "fini_array",
-                                .PREINIT_ARRAY => "preinit_array",
-                                else => comptime unreachable,
-                            };
-                            const shndx: *Section.Index = &@field(elf.shndx, init_fini_section_name);
                             const need_addralign: u8 = switch (class) {
                                 .NONE, _ => unreachable,
                                 .@"32" => 4,
@@ -9089,49 +9193,11 @@ fn loadObject(
                             if (section.shdr.addralign != need_addralign) {
                                 return diags.failParse(path, "bad addralign on {t} shdr", .{@"type"});
                             }
-                            if (elf.ehdrType() == .REL) {
-                                // The name can have a priority, which matters for what links the output.
-                                const section_name = try elf.string(.shstrtab, name);
-                                const gop = try elf.section_by_name.getOrPut(gpa, section_name);
-                                if (gop.found_existing) {
-                                    const existing: Section.Index = @fromBackingInt(@intCast(gop.index + 1));
-                                    if (existing.type(elf) != @"type") return diags.failParse(
-                                        path,
-                                        "type of section '{s}' conflicts with other inputs",
-                                        .{name},
-                                    );
-                                    break :shndx existing;
-                                }
-                                errdefer assert(elf.section_by_name.pop().?.key == section_name);
-                                const new = try elf.addSection(elf.ni.elf, .{
-                                    .name = name,
-                                    .type = @"type",
-                                    .flags = .{ .WRITE = true, .ALLOC = true },
-                                    .node_align = .fromByteUnits(need_addralign),
-                                    .manual_size = true,
-                                });
-                                new.get(elf).contents = .custom;
-                                break :shndx new;
-                            }
-                            if (shndx.* == .UNDEF) {
-                                const section_name = try elf.string(.shstrtab, "." ++ init_fini_section_name);
-                                // A `linksection` of the ZCU has already created a normal section.
-                                if (elf.section_by_name.contains(section_name)) return diags.failParse(
-                                    path,
-                                    "type of section '{s}' conflicts with other inputs",
-                                    .{name},
-                                );
-                                try elf.createInitFiniArraySection(shndx, init_fini_section_name, @"type");
-                            }
-                            switch (elf.shdrPtr(shndx.*)) {
-                                inline else => |shdr| {
-                                    const old_size = elf.targetLoad(&shdr.size);
-                                    const new_size = old_size + section.shdr.size;
-                                    elf.targetStore(&shdr.size, @intCast(new_size));
-                                    elf.updateInitFiniArraySectionSize(shndx.*, init_fini_section_name);
-                                },
-                            }
-                            break :shndx shndx.*;
+                            break :shndx try elf.initFiniArraySection(name, @"type") orelse return diags.failParse(
+                                path,
+                                "type of section '{s}' conflicts with other inputs",
+                                .{name},
+                            );
                         },
                         // This node must be fixed to prevent padding from being added between different
                         // INIT_ARRAY/FINI_ARRAY/PREINIT_ARRAY input sections.
@@ -9142,7 +9208,7 @@ fn loadObject(
                     std.math.ceilPowerOfTwoAssert(usize, @intCast(@max(section.shdr.addralign, 1))),
                 );
                 try opts.shndx.ensureAligned(elf, need_align);
-                // Then the node ends where its contents end, and `packArrayNode` aligns what comes next.
+                // Then the node ends where its contents end, and what comes next is aligned separately.
                 const is_packed = opts.node_fixed and opts.shndx.get(elf).contents != .known;
                 const add_node_opts: MappedFile.Node.AddOptions = if (is_packed) .{
                     .size = section.shdr.size,
@@ -9156,8 +9222,20 @@ fn loadObject(
                 const ni = elf.addNodeAssumeCapacity(
                     if (opts.node_fixed) ni: {
                         const dest_section = opts.shndx.get(elf);
-                        if (is_packed) if (dest_section.last_input_ni.unwrap()) |last_input_ni|
-                            try elf.packArrayNode(dest_section, last_input_ni, need_align);
+                        if (dest_section.contents == .array) break :ni try elf.addArrayChild(
+                            dest_section,
+                            add_node_opts,
+                            .{
+                                .alignment = need_align,
+                                .size = section.shdr.size,
+                                .priority = ArrayEntry.priorityFromName(name),
+                            },
+                        );
+                        if (is_packed) if (dest_section.last_input_ni.unwrap()) |last_input_ni| {
+                            const last_offset, _ = last_input_ni.location(&elf.mf).resolve(&elf.mf);
+                            const aligned_end = need_align.forward(dest_section.inputs_end);
+                            try last_input_ni.resizeLeaf(gpa, &elf.mf, aligned_end - last_offset);
+                        };
                         // Other header nodes must be after all input sections: see `prelinkInner`.
                         const input_ni = try dest_section.ni.addHeaderChildAfter(
                             gpa,
@@ -9874,6 +9952,7 @@ fn createInitFiniArraySection(
         .node_align = addr_align,
         .manual_size = true,
     });
+    shndx.get(elf).contents = .array;
     elf.section_by_name.putAssumeCapacityNoClobber(shndx.name(elf), {});
     // These symbols definitely already exist with strong definitions, because we added them
     // alongside the other linker-defined symbols, all the way back in `initHeaders`.
@@ -9903,19 +9982,57 @@ fn createInitFiniArraySection(
     });
     try elf.updateGlobalDynamic(end_gsi, true);
 }
-fn updateInitFiniArraySectionSize(
-    elf: *Elf,
-    shndx: Section.Index,
-    comptime name: []const u8,
-) void {
-    const end_vaddr: u64 = switch (elf.shdrPtr(shndx)) {
-        inline else => |shdr| shndx.vaddr(elf) + elf.targetLoad(&shdr.size),
+fn initFiniArrayName(comptime @"type": std.elf.SHT) []const u8 {
+    return switch (@"type") {
+        .INIT_ARRAY => "init_array",
+        .FINI_ARRAY => "fini_array",
+        .PREINIT_ARRAY => "preinit_array",
+        else => comptime unreachable,
     };
-    const end_sym_gsi = elf.globalByName(.{
-        .name = "__" ++ name ++ "_end",
-        .version = null,
-    }).?;
-    Symbol.Id.global(end_sym_gsi).flushMoved(elf, end_vaddr);
+}
+/// The type of a section with a name like `.init_array` or `.init_array.101`, which contains functions
+/// that libc calls before or after `main`.
+fn initFiniArrayType(section_name: []const u8) ?std.elf.SHT {
+    inline for (.{ std.elf.SHT.INIT_ARRAY, std.elf.SHT.FINI_ARRAY, std.elf.SHT.PREINIT_ARRAY }) |@"type"| {
+        if (std.mem.cutPrefix(u8, section_name, "." ++ comptime initFiniArrayName(@"type"))) |rest| {
+            if (rest.len == 0 or rest[0] == '.') return @"type";
+        }
+    }
+    return null;
+}
+/// Returns the section for functions which libc calls before or after `main`, or null if there is another
+/// section with the name.
+fn initFiniArraySection(elf: *Elf, section_name: []const u8, @"type": std.elf.SHT) Error!?Section.Index {
+    if (elf.ehdrType() != .REL) switch (@"type") {
+        inline .INIT_ARRAY, .FINI_ARRAY, .PREINIT_ARRAY => |init_fini_type| {
+            const name = comptime initFiniArrayName(init_fini_type);
+            const shndx: *Section.Index = &@field(elf.shndx, name);
+            if (shndx.* == .UNDEF) {
+                if (elf.section_by_name.contains(try elf.string(.shstrtab, "." ++ name))) return null;
+                try elf.createInitFiniArraySection(shndx, name, init_fini_type);
+            }
+            return shndx.*;
+        },
+        else => unreachable,
+    };
+
+    // The name can have a priority, which matters for what links the output.
+    const name = try elf.string(.shstrtab, section_name);
+    const gop = try elf.section_by_name.getOrPut(elf.base.comp.gpa, name);
+    if (gop.found_existing) {
+        const existing: Section.Index = @fromBackingInt(@intCast(gop.index + 1));
+        return if (existing.type(elf) == @"type") existing else null;
+    }
+    errdefer assert(elf.section_by_name.pop().?.key == name);
+    const shndx = try elf.addSection(elf.ni.elf, .{
+        .name = section_name,
+        .type = @"type",
+        .flags = .{ .WRITE = true, .ALLOC = true },
+        .node_align = .fromByteUnits(elf.targetPtrSize()),
+        .manual_size = true,
+    });
+    shndx.get(elf).contents = .array;
+    return shndx;
 }
 
 pub fn prelink(elf: *Elf, prog_node: std.Progress.Node) link.Error!void {
@@ -12201,7 +12318,7 @@ fn flushInner(
     }
 
     try elf.prepareDynamic();
-    try elf.packArraySections();
+    try elf.arrangeArraySections();
 
     while (try elf.idle()) {}
     try elf.flushSectionEnds();

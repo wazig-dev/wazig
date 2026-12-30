@@ -717,6 +717,63 @@ pub const Node = extern struct {
             mf.updateWriters();
         }
 
+        pub const Arrangement = struct { ni: Node.Index, size: u64 };
+
+        /// Sets the order and the sizes of all children of `parent_ni`, which must be header and leaf
+        /// nodes. This moves each of them only once, unlike `resizeLeaf` for each child.
+        pub fn arrangeHeaderChildren(
+            parent_ni: Node.Index,
+            gpa: Allocator,
+            mf: *MappedFile,
+            children: []const Arrangement,
+        ) Error!void {
+            mf.nodes_lock.assertUnlocked();
+
+            var old_end: u64 = 0;
+            var new_end: u64 = 0;
+            var any_changed = false;
+            var cur_oni = parent_ni.first(mf);
+            for (children) |child| {
+                const cur_ni = cur_oni.unwrap().?;
+                assert(cur_ni.position(mf) == .header);
+                assert(cur_ni.first(mf) == .none);
+                const cur_offset, const cur_size = cur_ni.location(mf).resolve(mf);
+                assert(cur_offset == old_end);
+                any_changed = any_changed or cur_ni != child.ni or cur_size != child.size;
+                old_end += cur_size;
+                new_end += child.size;
+                cur_oni = cur_ni.next(mf);
+            }
+            assert(cur_oni == .none); // `children` has all of them
+            if (!any_changed) return;
+
+            try parent_ni.ensureMinimumSize(gpa, mf, new_end);
+            try mf.large.ensureUnusedCapacity(gpa, 2 * children.len);
+            try mf.updates.ensureUnusedCapacity(gpa, 3 * children.len);
+            const parent_slice = parent_ni.slice(mf);
+            const old_contents = try gpa.dupe(u8, parent_slice[0..@intCast(old_end)]);
+            defer gpa.free(old_contents);
+            @memset(parent_slice[0..@intCast(@max(old_end, new_end))], 0);
+
+            // Nothing can fail from here on, so the list of children is always complete.
+            var offset: u64 = 0;
+            var prev_oni: Node.Index.Optional = .none;
+            for (children, 0..) |child, i| {
+                const old_offset, const old_size = child.ni.location(mf).resolve(mf);
+                const len: usize = @intCast(@min(old_size, child.size));
+                @memcpy(parent_slice[@intCast(offset)..][0..len], old_contents[@intCast(old_offset)..][0..len]);
+                child.ni.get(mf).prev = prev_oni;
+                child.ni.setNext(gpa, mf, if (i + 1 < children.len) .wrap(children[i + 1].ni) else .none) catch
+                    unreachable; // capacity is reserved above
+                child.ni.setLocation(gpa, mf, offset, child.size) catch unreachable; // likewise
+                offset += child.size;
+                prev_oni = .wrap(child.ni);
+            }
+            parent_ni.get(mf).first = .wrap(children[0].ni);
+            parent_ni.get(mf).last = prev_oni;
+            mf.updateWriters();
+        }
+
         pub fn writer(ni: Node.Index, gpa: Allocator, mf: *MappedFile, w: *Writer) void {
             w.* = .{
                 .gpa = gpa,

@@ -1,0 +1,186 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip aarch64-macos-incremental-selfhosted-old-pie
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+#skip wasm32-wasi-none-incremental-llvm-old-nopic
+
+#exe {
+-Mroot=main.zig
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const Function = *const fn () callconv(.c) u32;
+export const first: Function linksection(".init_array") = &one;
+extern const __init_array_start: Function;
+extern const __init_array_end: Function;
+
+fn one() callconv(.c) u32 {
+    return 1;
+}
+fn two() callconv(.c) u32 {
+    return 2;
+}
+fn three() callconv(.c) u32 {
+    return 3;
+}
+
+pub fn main() !void {
+    const functions: [*]const Function = @ptrCast(&__init_array_start);
+    var number: u32 = 0;
+    for (functions[0..@divExact(@intFromPtr(&__init_array_end) - @intFromPtr(functions), @sizeOf(Function))]) |function| {
+        number = number * 10 + function();
+    }
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{number});
+}
+#}
+#update {
+one constructor#}
+#check stdout {
+1
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const Function = *const fn () callconv(.c) u32;
+export const first: Function linksection(".init_array") = &one;
+export const second: Function linksection(".init_array.200") = &two;
+export const third: Function linksection(".init_array.101") = &three;
+extern const __init_array_start: Function;
+extern const __init_array_end: Function;
+
+fn one() callconv(.c) u32 {
+    return 1;
+}
+fn two() callconv(.c) u32 {
+    return 2;
+}
+fn three() callconv(.c) u32 {
+    return 3;
+}
+
+pub fn main() !void {
+    const functions: [*]const Function = @ptrCast(&__init_array_start);
+    var number: u32 = 0;
+    for (functions[0..@divExact(@intFromPtr(&__init_array_end) - @intFromPtr(functions), @sizeOf(Function))]) |function| {
+        number = number * 10 + function();
+    }
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{number});
+}
+#}
+#update {
+constructors with priorities#}
+#check stdout {
+321
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const Function = *const fn () callconv(.c) u32;
+export const first: Function linksection(".init_array") = &one;
+export const second: Function linksection(".init_array.100") = &two;
+export const third: Function linksection(".init_array.101") = &three;
+extern const __init_array_start: Function;
+extern const __init_array_end: Function;
+
+fn one() callconv(.c) u32 {
+    return 1;
+}
+fn two() callconv(.c) u32 {
+    return 2;
+}
+fn three() callconv(.c) u32 {
+    return 3;
+}
+
+pub fn main() !void {
+    const functions: [*]const Function = @ptrCast(&__init_array_start);
+    var number: u32 = 0;
+    for (functions[0..@divExact(@intFromPtr(&__init_array_end) - @intFromPtr(functions), @sizeOf(Function))]) |function| {
+        number = number * 10 + function();
+    }
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{number});
+}
+#}
+#update {
+another priority#}
+#check stdout {
+231
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const Function = *const fn () callconv(.c) u32;
+export const first: Function linksection(".init_array") = &one;
+export const third: Function linksection(".init_array.101") = &three;
+extern const __init_array_start: Function;
+extern const __init_array_end: Function;
+
+fn one() callconv(.c) u32 {
+    return 1;
+}
+fn two() callconv(.c) u32 {
+    return 2;
+}
+fn three() callconv(.c) u32 {
+    return 3;
+}
+
+pub fn main() !void {
+    const functions: [*]const Function = @ptrCast(&__init_array_start);
+    var number: u32 = 0;
+    for (functions[0..@divExact(@intFromPtr(&__init_array_end) - @intFromPtr(functions), @sizeOf(Function))]) |function| {
+        number = number * 10 + function();
+    }
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{number});
+}
+#}
+#update {
+without the first one#}
+#check stdout {
+31
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const Function = *const fn () callconv(.c) u32;
+export const first: Function = &one;
+export const third: Function linksection(".init_array.101") = &three;
+extern const __init_array_start: Function;
+extern const __init_array_end: Function;
+
+fn one() callconv(.c) u32 {
+    return 1;
+}
+fn two() callconv(.c) u32 {
+    return 2;
+}
+fn three() callconv(.c) u32 {
+    return 3;
+}
+
+pub fn main() !void {
+    const functions: [*]const Function = @ptrCast(&__init_array_start);
+    var number: u32 = 0;
+    for (functions[0..@divExact(@intFromPtr(&__init_array_end) - @intFromPtr(functions), @sizeOf(Function))]) |function| {
+        number = number * 10 + function();
+    }
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{number});
+}
+#}
+#update {
+one of them is only a constant#}
+#check stdout {
+3
+#}

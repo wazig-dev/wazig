@@ -34,6 +34,7 @@ pub fn build(b: *Build) void {
             addWeakExterns(b, test_step, b.graph.host, .dynamic, use_new_linker, pie);
     };
     for ([_]bool{ false, true }) |use_llvm| addStackTrace(b, test_step, x86_64_linux_target, use_llvm);
+    for ([_]bool{ false, true }) |use_llvm| addConstructors(b, test_step, x86_64_linux_target, use_llvm);
 }
 
 /// Object files of the new linker are for other linkers, too.
@@ -228,6 +229,29 @@ fn addOne(
     run.expectStdOutEqual("Hello, World!\n");
     run.skip_foreign_checks = true;
 
+    test_step.dependOn(&run.step);
+}
+
+/// The priority of constructors counts first, and then the order of the files.
+fn addConstructors(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget, use_llvm: bool) void {
+    const exe = b.addExecutable(.{
+        .name = if (use_llvm) "elf2-constructors-llvm" else "elf2-constructors-selfhosted",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("constructors/main.zig"),
+            .target = target,
+            .optimize = .debug,
+            .link_libc = true,
+        }),
+        .linkage = .static,
+    });
+    exe.use_llvm = use_llvm;
+    exe.use_new_linker = true;
+    exe.root_module.addCSourceFiles(.{ .files = &.{ "constructors/first.c", "constructors/second.c" } });
+
+    const run = b.addRunArtifact(exe);
+    run.expectExitCode(0);
+    run.expectStdOutEqual("101 102 103 104 first second zig main end\n");
+    run.skip_foreign_checks = true;
     test_step.dependOn(&run.step);
 }
 
