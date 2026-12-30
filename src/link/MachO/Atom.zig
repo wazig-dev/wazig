@@ -716,7 +716,7 @@ fn resolveRelocInner(
             assert(rel.tag == .@"extern");
             assert(rel.meta.length == 2);
             assert(rel.meta.pcrel);
-            try writer.writeInt(i32, @intCast(G + A - P), .little);
+            try writer.writeInt(i32, math.cast(i32, G + A - P) orelse return error.Overflow, .little);
         },
 
         .branch => {
@@ -725,9 +725,11 @@ fn resolveRelocInner(
             assert(rel.tag == .@"extern");
 
             switch (cpu_arch) {
-                .x86_64 => try writer.writeInt(i32, @intCast(S + A - P), .little),
+                .x86_64 => try writer.writeInt(i32, math.cast(i32, S + A - P) orelse return error.Overflow, .little),
                 .aarch64 => {
                     const disp: i28 = math.cast(i28, S + A - P) orelse blk: {
+                        // Only input objects have thunks.
+                        if (self.getFile(macho_file) == .zig_object) return error.Overflow;
                         const thunk = self.getThunk(macho_file);
                         const S_: i64 = @intCast(thunk.getTargetAddress(rel.getTargetSymbolRef(self, macho_file), macho_file));
                         break :blk math.cast(i28, S_ + A - P) orelse return error.Overflow;
@@ -744,10 +746,10 @@ fn resolveRelocInner(
             assert(rel.meta.pcrel);
             if (rel.getTargetSymbol(self, macho_file).getSectionFlags().has_got) {
                 x86_64.unrelax(code[rel_offset - 2 ..]);
-                try writer.writeInt(i32, @intCast(G + A - P), .little);
+                try writer.writeInt(i32, math.cast(i32, G + A - P) orelse return error.Overflow, .little);
             } else {
                 try x86_64.relaxGotLoad(self, code[rel_offset - 3 ..], rel, macho_file);
-                try writer.writeInt(i32, @intCast(S + A - P), .little);
+                try writer.writeInt(i32, math.cast(i32, S + A - P) orelse return error.Overflow, .little);
             }
         },
 
@@ -759,17 +761,17 @@ fn resolveRelocInner(
             if (sym.getSectionFlags().tlv_ptr) {
                 const S_: i64 = @intCast(sym.getTlvPtrAddress(macho_file));
                 x86_64.unrelax(code[rel_offset - 2 ..]);
-                try writer.writeInt(i32, @intCast(S_ + A - P), .little);
+                try writer.writeInt(i32, math.cast(i32, S_ + A - P) orelse return error.Overflow, .little);
             } else {
                 try x86_64.relaxTlv(code[rel_offset - 3 ..], t);
-                try writer.writeInt(i32, @intCast(S + A - P), .little);
+                try writer.writeInt(i32, math.cast(i32, S + A - P) orelse return error.Overflow, .little);
             }
         },
 
         .signed, .signed1, .signed2, .signed4 => {
             assert(rel.meta.length == 2);
             assert(rel.meta.pcrel);
-            try writer.writeInt(i32, @intCast(S + A - P), .little);
+            try writer.writeInt(i32, math.cast(i32, S + A - P) orelse return error.Overflow, .little);
         },
 
         .page,

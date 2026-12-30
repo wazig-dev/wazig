@@ -191,6 +191,8 @@ pub fn flushStaticLib(macho_file: *MachO, comp: *Compilation) link.Error!void {
                 else => unreachable,
             }
         }
+        // Also the last member has to end at an even offset.
+        pos = mem.alignForward(usize, pos, 2);
 
         break :blk pos;
     };
@@ -221,6 +223,7 @@ pub fn flushStaticLib(macho_file: *MachO, comp: *Compilation) link.Error!void {
             return diags.fail("failed to write archive: {t}", .{err});
     }
 
+    if (writer.end % 2 != 0) writer.writeByte(0) catch unreachable;
     assert(writer.end == total_size);
 
     if (macho_file.getZigObject() != null) macho_file.zig_object_overwritten = true;
@@ -477,6 +480,7 @@ fn allocateSections(macho_file: *MachO) !void {
 
     var fileoff: u32 = 0;
     for (slice.items(.header)) |header| {
+        if (header.isZerofill()) continue;
         fileoff = @max(fileoff, header.offset + @as(u32, @intCast(header.size)));
     }
 

@@ -19,8 +19,8 @@ pub fn unpack(self: *Archive, macho_file: *MachO, path: Path, handle_index: File
 
     var pos: usize = offset + macho.ARMAG.len;
     while (true) {
+        if (!mem.isAligned(pos, 2)) pos += 1; // also after the last member
         if (pos >= end_pos) break;
-        if (!mem.isAligned(pos, 2)) pos += 1;
 
         var hdr_buffer: [@sizeOf(ar_hdr)]u8 = undefined;
         {

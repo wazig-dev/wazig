@@ -2336,6 +2336,17 @@ fn allocateSections(self: *MachO) !void {
         prev_seg_id = curr_seg_id;
     }
 
+    // `initMetadata` leaves 64 MiB for the other segments. If they need more, move the Zig segments
+    // behind them. Each link resolves all relocations after this.
+    if (last_index < slice.len) {
+        const zig_vmaddr = slice.items(.header)[last_index].addr;
+        const needed = mem.alignForward(u64, vmaddr, page_size) -| zig_vmaddr;
+        for (slice.items(.header)[last_index..], slice.items(.segment_id)[last_index..]) |*header, seg_id| {
+            header.addr += needed;
+            self.segments.items[seg_id].vmaddr += needed;
+        }
+    }
+
     fileoff = mem.alignForward(u32, fileoff, page_size);
     for (slice.items(.header)[last_index..], slice.items(.segment_id)[last_index..]) |*header, seg_id| {
         if (header.isZerofill()) continue;
