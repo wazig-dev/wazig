@@ -67,6 +67,11 @@ pub fn collectTypeDefRefs(
             if (c.type) |vt| try collectValTypeRefs(arena, vt, out, depth);
         },
         .list => |l| try collectValTypeRefs(arena, l.element, out, depth),
+        .fixed_list => |l| try collectValTypeRefs(arena, l.element, out, depth),
+        .map => |m| {
+            try collectValTypeRefs(arena, m.key, out, depth);
+            try collectValTypeRefs(arena, m.value, out, depth);
+        },
         .tuple => |t| for (t.fields) |f| try collectValTypeRefs(arena, f, out, depth),
         .flags, .enum_ => {},
         .option => |o| try collectValTypeRefs(arena, o.inner, out, depth),
@@ -195,10 +200,12 @@ pub fn cloneDecl(
         .import => |im| .{ .import = .{
             .name = try arena.dupe(u8, im.name),
             .desc = try cloneExternDesc(arena, im.desc, type_remap, 0),
+            .attributes = im.attributes,
         } },
         .@"export" => |e| .{ .@"export" = .{
             .name = try arena.dupe(u8, e.name),
             .desc = try cloneExternDesc(arena, e.desc, type_remap, 0),
+            .attributes = e.attributes,
             .sort_idx = e.sort_idx,
         } },
     };
@@ -264,6 +271,14 @@ pub fn cloneTypeDef(
             break :blk .{ .variant = .{ .cases = cases } };
         },
         .list => |l| .{ .list = .{ .element = try cloneValType(arena, l.element, type_remap, depth) } },
+        .fixed_list => |l| .{ .fixed_list = .{
+            .element = try cloneValType(arena, l.element, type_remap, depth),
+            .len = l.len,
+        } },
+        .map => |m| .{ .map = .{
+            .key = try cloneValType(arena, m.key, type_remap, depth),
+            .value = try cloneValType(arena, m.value, type_remap, depth),
+        } },
         .tuple => |t| blk: {
             const fields = try arena.alloc(ctypes.ValType, t.fields.len);
             for (t.fields, fields) |src, *dst| dst.* = try cloneValType(arena, src, type_remap, depth);

@@ -193,13 +193,18 @@ To build a component from your own WIT, pass `-mexec-model=reactor`, `-fwit-path
 | --- | --- |
 | `export add: func(...)` | `add` |
 | `export ops`, where the interface `ops` of `example:math@0.1.0` has `mul` | `example:math/ops@0.1.0#mul` |
+| `export extra: interface { ... }` that has `mul`, or `export extra: ops` | `extra#mul` |
 | A synchronous lift of `async func` | The same plain name |
 | An asynchronous lift with a callback | `[async-lift]` before the plain name, plus `[callback][async-lift]` before the callback's plain name |
 | A stackful asynchronous lift | `[async-lift-stackful]` before the plain name |
 
 Your WIT does not have to define the interfaces of WASI that the program or libc needs, because `wazig` brings WASI 0.2.6, 0.2.12, and 0.3.0. If your WIT defines a part of one of these packages, such as only `run` of `wasi:cli@0.3.0`, that part is used, and the interfaces and worlds that it lacks come from `wazig`. Each interface has to be complete, though: if yours lacks a function or a type that is needed, the build fails and names it. In a directory, only the `.wit` files directly in it are read, not those in `deps`.
 
-Functions that the world exports directly can only use numbers, `bool`, and `char`. Put functions with other types, such as `string`, in an interface.
+What is before the `#` is also the module of functions that the program imports, such as `example:math/ops@0.1.0` for `mul`. Functions that the world imports directly are in the module `$root`, and so are the functions of a resource that the world itself has.
+
+On `wasm32-wasip2`, most programs with libc need an adapter for Preview 1. For them, the world cannot import functions directly, and functions that it exports directly can only use numbers, `bool`, and `char`. Put other functions in an interface.
+
+Two newer features of WIT need a flag of Wasmtime: `list<T, N>` needs `-W component-model-fixed-length-lists=y`, and an interface with another name, such as `export extra: ops`, needs `-W component-model-implements=y`.
 
 An `[async-lift]` function returns `i32`, and its callback has the core signature `(i32, i32, i32) -> i32`. An `[async-lift-stackful]` function returns nothing. An async WIT function that uses the plain core name is synchronous and must return its result normally; if it imports `task.return`, the build fails and tells you to use `[async-lift-stackful]`.
 

@@ -88,11 +88,12 @@ pub const AdapterWorld = struct {
     /// the outer wrapper).
     body_decls: []const ctypes.Decl,
     /// Number of slots in the world body's type indexspace —
-    /// produced by every `.type` def, `.core_type` def, and `.alias`
-    /// of sort `.type`. Equal to the type-idx the next type-producing
+    /// produced by every `.type` def, `.core_type` def, and `.alias`,
+    /// import or export of sort `.type`. Equal to the type-idx the next type-producing
     /// decl would occupy.
     body_type_count: u32,
-    /// All imports declared by the world body, in declaration order.
+    /// All imports declared by the world body, in declaration order. This
+    /// does not include types of the world itself.
     imports: []const ImportEntry,
     /// All exports declared by the world body. Adapters typically
     /// have exactly one export (`wasi:cli/run@0.2.6` for the command
@@ -185,6 +186,10 @@ pub fn parse(arena: Allocator, ct_payload: []const u8) DecodeError!AdapterWorld 
                 if (sort == .type) type_idx += 1;
             },
             .import => |im| {
+                if (im.desc == .type) {
+                    type_idx += 1;
+                    continue;
+                }
                 const inst_type_idx: u32 = switch (im.desc) {
                     .instance => |idx| idx,
                     else => 0,
@@ -195,9 +200,10 @@ pub fn parse(arena: Allocator, ct_payload: []const u8) DecodeError!AdapterWorld 
                     .body_type_idx = inst_type_idx,
                     .body_instance_idx = inst_idx,
                 });
-                inst_idx += 1;
+                if (im.desc == .instance) inst_idx += 1;
             },
             .@"export" => |e| {
+                if (e.desc == .type) type_idx += 1;
                 const inst_type_idx: u32 = switch (e.desc) {
                     .instance => |idx| idx,
                     else => 0,

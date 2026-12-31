@@ -163,7 +163,8 @@ pub fn gcWorld(
     for (pruned_body_decls, 0..) |d, i| {
         switch (d) {
             .import => |im| {
-                if (containsName(live_namespaces, im.name)) live_decls.set(i);
+                // Like wit-component, keep all types of the world itself.
+                if (im.desc == .type or containsName(live_namespaces, im.name)) live_decls.set(i);
             },
             .@"export" => |e| {
                 if (containsName(live_export_names, e.name)) live_decls.set(i);
@@ -271,42 +272,47 @@ pub fn mergeWorlds(
     return buildAndEncodePayload(arena, base, merged.decls.items);
 }
 
-/// Finds the types of the instances and functions in `extra` that `base` has too.
+/// Finds the types in `extra` that only imports and exports use that `base` has too.
 fn findUnusedTypes(
     arena: Allocator,
     base: decode.AdapterWorld,
     extra: decode.AdapterWorld,
     unused_types: *std.AutoHashMapUnmanaged(u32, void),
 ) Error!void {
-    var type_count: u32 = 0;
-    // The types of a function are directly before it.
-    var function_types_start: u32 = 0;
-    for (extra.body_decls) |d| {
-        const desc, const is_known = switch (d) {
-            .import => |im| .{ im.desc, for (base.imports) |known| {
-                if (std.mem.eql(u8, known.name, im.name)) break true;
-            } else false },
-            .@"export" => |ex| .{ ex.desc, for (base.exports) |known| {
-                if (std.mem.eql(u8, known.name, ex.name)) break true;
-            } else false },
-            else => {
-                if (allocatesTypeSlot(d)) type_count += 1;
-                if (d != .type) function_types_start = type_count;
-                continue;
-            },
+    const meta = try buildDeclMeta(arena, extra.body_decls);
+    const used = try arena.alloc(bool, extra.body_type_count);
+    @memset(used, false);
+    // A declaration can only refer to earlier ones.
+    var i = extra.body_decls.len;
+    while (i > 0) {
+        i -= 1;
+        const is_used = switch (extra.body_decls[i]) {
+            .import => |im| !hasExtern(base, .import, im.name),
+            .@"export" => |ex| !hasExtern(base, .@"export", ex.name),
+            else => if (meta[i].type_slot) |slot| used[slot] else true,
         };
-        if (is_known) switch (desc) {
-            .instance => |type_index| try unused_types.put(arena, type_index, {}),
-            .func => for (function_types_start..type_count) |i| try unused_types.put(arena, @intCast(i), {}),
-            else => {},
+        if (is_used) {
+            for (meta[i].type_refs) |slot| used[slot] = true;
+        } else if (meta[i].type_slot) |slot| switch (extra.body_decls[i]) {
+            // `MergedWorld` uses the type of `base`.
+            .import, .@"export" => {},
+            else => try unused_types.put(arena, slot, {}),
         };
-        if (allocatesTypeSlot(d)) type_count += 1;
-        function_types_start = type_count;
     }
 }
 
+fn hasExtern(world: decode.AdapterWorld, kind: std.meta.Tag(ctypes.Decl), name: []const u8) bool {
+    for (world.body_decls) |d| switch (d) {
+        inline .import, .@"export" => |ext, tag| if (tag == kind and std.mem.eql(u8, ext.name, name)) return true,
+        else => {},
+    };
+    return false;
+}
+
 fn importsEnd(world: decode.AdapterWorld) usize {
-    return if (world.imports.len == 0) 0 else world.imports[world.imports.len - 1].body_decl_idx + 1;
+    var end = world.body_decls.len;
+    while (end > 0 and world.body_decls[end - 1] != .import) end -= 1;
+    return end;
 }
 
 const MergedWorld = struct {
@@ -317,6 +323,8 @@ const MergedWorld = struct {
     /// Instances that were appended from the base.
     imports: std.StringHashMapUnmanaged(u32) = .empty,
     exports: std.StringHashMapUnmanaged(u32) = .empty,
+    /// The same for types of the world itself.
+    type_imports: std.StringHashMapUnmanaged(u32) = .empty,
     /// The same for functions, which have no slots.
     function_imports: std.StringHashMapUnmanaged(void) = .empty,
     function_exports: std.StringHashMapUnmanaged(void) = .empty,
@@ -335,6 +343,10 @@ const MergedWorld = struct {
             .import => |im| if (im.desc == .func) {
                 const gop = try merged.function_imports.getOrPut(arena, im.name);
                 if (gop.found_existing) return;
+            } else if (im.desc == .type) {
+                const gop = try merged.type_imports.getOrPut(arena, im.name);
+                if (gop.found_existing) return slots.types.append(arena, gop.value_ptr.*);
+                gop.value_ptr.* = merged.type_count;
             },
             .@"export" => |ex| if (ex.desc == .func) {
                 const gop = try merged.function_exports.getOrPut(arena, ex.name);
@@ -351,7 +363,7 @@ const MergedWorld = struct {
             .@"export" => |ex| try merged.exports.put(arena, ex.name, merged.inst_count),
             else => {},
         };
-        if (allocatesTypeSlot(d)) {
+        if (allocatesWorldBodyTypeSlot(d)) {
             if (slots.unused_types.contains(@intCast(slots.types.items.len)))
                 return slots.types.append(arena, SENTINEL);
             try slots.types.append(arena, merged.type_count);
@@ -364,14 +376,6 @@ const MergedWorld = struct {
         try merged.decls.append(arena, try type_walk.cloneDecl(arena, d, slots.types.items, slots.insts.items));
     }
 };
-
-fn allocatesTypeSlot(d: ctypes.Decl) bool {
-    return switch (d) {
-        .import => |im| im.desc == .type,
-        .@"export" => |ex| ex.desc == .type,
-        else => allocatesWorldBodyTypeSlot(d),
-    };
-}
 
 // ── Per-decl metadata pre-pass ─────────────────────────────────────────────
 
@@ -439,6 +443,9 @@ fn buildDeclMeta(arena: Allocator, decls: []const ctypes.Decl) Error![]const Dec
                 if (im.desc == .instance) {
                     inst_slot = inst_cursor;
                     inst_cursor += 1;
+                } else if (im.desc == .type) {
+                    type_slot = type_cursor;
+                    type_cursor += 1;
                 }
                 try type_walk.collectExternDescRefs(arena, im.desc, &trefs);
             },
@@ -446,6 +453,9 @@ fn buildDeclMeta(arena: Allocator, decls: []const ctypes.Decl) Error![]const Dec
                 if (e.desc == .instance) {
                     inst_slot = inst_cursor;
                     inst_cursor += 1;
+                } else if (e.desc == .type) {
+                    type_slot = type_cursor;
+                    type_cursor += 1;
                 }
                 try type_walk.collectExternDescRefs(arena, e.desc, &trefs);
             },
@@ -483,8 +493,9 @@ fn pruneInstanceBodies(
     if (live_methods_by_namespace.len == 0) return body_decls;
 
     // Map world-body type slot → idx of decl that produces it. Only
-    // type-producing decls (`.type`, `.alias` of sort=type) populate
-    // the world-body type indexspace — match `buildDeclMeta`.
+    // type-producing decls (`.type`, and `.alias`, `.import` and
+    // `.@"export"` of sort=type) populate the world-body type indexspace —
+    // match `buildDeclMeta`.
     var type_cursor: u32 = 0;
     var slot_count: u32 = 0;
     for (body_decls) |d| if (allocatesWorldBodyTypeSlot(d)) {
@@ -643,7 +654,8 @@ fn allocatesWorldBodyTypeSlot(d: ctypes.Decl) bool {
             .instance_export => |ie| ie.sort == .type,
             .outer => |o| o.sort == .type,
         },
-        else => false,
+        inline .import, .@"export" => |ext| ext.desc == .type,
+        .core_type => false,
     };
 }
 
@@ -1188,6 +1200,49 @@ test "mergeWorlds: uses instances that both worlds have for both" {
         .@"export" => |@"export"| try testing.expectEqual(types - 1, @"export".desc.instance),
         else => types += 1,
     };
+}
+
+test "mergeWorlds and gcWorld: types and functions of the world itself" {
+    const source =
+        \\package mock:app@0.1.0;
+        \\interface t { type num = u32; }
+        \\interface unused { f: func(); }
+        \\world base { use t.{num}; record r { x: num } import f: func(a: r); export g: func(a: r); }
+        \\world extra {
+        \\    use t.{num};
+        \\    record r { x: num }
+        \\    resource s { m: func(a: r); }
+        \\    import unused;
+        \\    import f: func(a: r);
+        \\    import h: func(a: r, b: s);
+        \\    export g: func(a: r);
+        \\}
+    ;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try decode.parse(arena, try buildMockEncodedWorld(arena, source, "base"));
+    const extra = try decode.parse(arena, try buildMockEncodedWorld(arena, source, "extra"));
+    const merged = try decode.parse(arena, try mergeWorlds(arena, base, extra));
+    const live: LiveMethodSet = .{ .namespace = "", .methods = &.{}, .type_exports = &.{} };
+    const result = try gcWorld(arena, merged, &.{ "f", "h" }, &.{live}, &.{"g"});
+
+    const world = try metadata_decode.decode(arena, result.payload_bytes);
+    try testing.expectEqual(1, world.externs.len);
+    var type_names: std.ArrayList([]const u8) = .empty;
+    for (world.type_slots) |slot| switch (slot) {
+        .export_eq => |named| try type_names.append(arena, named.name),
+        .sub_resource => |name| try type_names.append(arena, name),
+        else => {},
+    };
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "num", "r", "s" }), type_names.items);
+    try testing.expectEqual(3, world.func_externs.len);
+    for (world.func_externs, [_][]const u8{ "f", "h", "g" }) |func, name| {
+        try testing.expectEqualStrings(name, func.name);
+        // All use the same record, which has the type of the interface.
+        const record = world.type_slots[func.sig.params[0].type.type_idx].typedef.record;
+        try testing.expectEqualStrings("num", world.type_slots[record.fields[0].type.type_idx].export_eq.name);
+    }
 }
 
 test "gcWorld: payload bytes round-trip through replaceEncodedWorldSection" {

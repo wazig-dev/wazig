@@ -1,0 +1,15 @@
+package test:nested-futures;
+
+interface futures {
+  record pair {
+    first: future<u8>,
+    second: stream<u16>,
+  }
+  nested: func(x: future<future<u8>>);
+  in-record: func(x: stream<pair>);
+}
+
+world nested-futures {
+  export futures;
+  export test: async func() -> u32;
+}

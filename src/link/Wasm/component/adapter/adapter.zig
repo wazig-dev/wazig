@@ -1881,6 +1881,7 @@ fn assemble(in: Inputs) ![]u8 {
             try b.addExport(.{
                 .name = ext.qualified_name,
                 .desc = .{ .instance = 0 },
+                .attributes = ext.attributes,
                 .sort_idx = .{ .sort = .instance, .idx = iface_inst_idx },
             });
         }
@@ -2670,6 +2671,7 @@ fn buildEmbedExtraImports(
             break :blk try b.addImport(.{
                 .name = namespace.name,
                 .desc = .{ .instance = inst_type_idx },
+                .attributes = if (namespace.metadata_ext) |ext| ext.attributes else &.{},
             });
         };
         try iface_inst_idx_for_ns.put(a, namespace.name, imp_inst_idx);

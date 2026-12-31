@@ -160,14 +160,13 @@ fn resolveTypeIdxInScoped(
                     cursor += 1;
                 }
             },
-            .@"export" => |e| switch (e.desc) {
+            inline .import, .@"export" => |e| switch (e.desc) {
                 .type => |bound| {
                     if (cursor == target) return resolveTypeBoundScoped(bound, decls, outer_decls, depth + 1);
                     cursor += 1;
                 },
                 else => {},
             },
-            else => {},
         }
     }
     return null;
@@ -245,9 +244,10 @@ fn resolveTypeIdxIn(
                     cursor += 1;
                 }
             },
-            .@"export" => |e| {
+            inline .import, .@"export" => |e| {
                 // Exports of types in an instance body contribute to
-                // the type indexspace too (type re-exports).
+                // the type indexspace too (type re-exports), and so do
+                // the types of a world itself, which are imports.
                 switch (e.desc) {
                     .type => |bound| {
                         if (cursor == target) {
@@ -258,7 +258,6 @@ fn resolveTypeIdxIn(
                     else => {},
                 }
             },
-            else => {},
         }
     }
     return null;
@@ -492,6 +491,20 @@ fn flattenTypeDef(td: ctypes.TypeDef, resolver: TypeResolver, depth: u32) FlatIn
                 .needs_realloc_alloc = true,
                 .contains_string = elem_info.contains_string,
             };
+        },
+        // The same as a list of tuples.
+        .map => |m| .{
+            .flat = 2,
+            .needs_memory = true,
+            .needs_realloc_alloc = true,
+            .contains_string = flattenInner(m.key, resolver, depth).contains_string or
+                flattenInner(m.value, resolver, depth).contains_string,
+        },
+        // The same as a tuple.
+        .fixed_list => |l| blk: {
+            var info = flattenInner(l.element, resolver, depth);
+            info.flat = @min(@as(u64, info.flat) * l.len, 32);
+            break :blk info;
         },
         .tuple => |t| blk: {
             var info = FlatInfo{};
@@ -976,10 +989,14 @@ fn flattenTypeDefSlots(
             }
             try out.appendSlice(arena, payload.items);
         },
-        .list => |l| {
+        .list, .map => {
             try out.append(arena, ptr_ty);
             try out.append(arena, ptr_ty);
-            _ = l;
+        },
+        .fixed_list => |l| for (0..l.len) |_| {
+            // The caller only needs to know that there are too many.
+            if (out.items.len > MAX_FLAT_PARAMS) break;
+            try flattenSlots(arena, l.element, resolver, ptr_ty, depth, out);
         },
         .resource => try out.append(arena, .i32),
         .future, .stream => try out.append(arena, .i32),

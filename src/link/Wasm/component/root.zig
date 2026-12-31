@@ -79,6 +79,7 @@ pub const encodeWorld = wit.metadata_encode.encodeWorld;
 pub const encodeWorldFromResolver = wit.metadata_encode.encodeWorldFromResolver;
 pub const encodeWorldFromResolverWithDiag = wit.metadata_encode.encodeWorldFromResolverWithDiag;
 pub const embedCustomSection = wit.embed.embedCustomSection;
+const root_name = wit.metadata_decode.root_name;
 
 pub const buildComponent = build_component.buildComponent;
 pub const coreImportsModule = build_component.coreImportsModule;
@@ -161,6 +162,10 @@ const WorldDiagnostic = struct {
         diag: *const WorldDiagnostic,
         unusable: wit.metadata_encode.UnusableType,
     ) error{ OutOfMemory, IncompleteWit } {
+        if (unusable.consumer_is_world) return diag.fail(
+            "the world '{s}' uses the type '{s}' of '{s}', but that interface does not have it",
+            .{ unusable.consumer, unusable.name, unusable.source },
+        );
         if (!unusable.consumer_is_bundled) return diag.fail(
             "the interface '{s}' uses the type '{s}' of '{s}', but that interface does not have it",
             .{ unusable.consumer, unusable.name, unusable.source },
@@ -181,6 +186,10 @@ const WorldDiagnostic = struct {
         name: []const u8,
         is_in_world: bool,
     ) error{ OutOfMemory, IncompleteWit } {
+        if (std.mem.eql(u8, interface, root_name)) return diag.fail(
+            "the program imports '{s}' from the WIT world, but the world does not have it",
+            .{name},
+        );
         const ref = parseQualifiedInterfaceRef(interface).?;
         const found = if (diag.resolver) |resolver| resolver.findInterfaceWithPkg(ref) else null;
         if (!is_in_world) {
@@ -458,16 +467,20 @@ fn collectLiveMethodsForCore(
     for (core_iface.imports) |imp| {
         if (std.mem.eql(u8, imp.module_name, "env") or
             std.mem.eql(u8, imp.module_name, "__main_module__") or
-            std.mem.eql(u8, imp.module_name, "wasi_snapshot_preview1") or
-            std.mem.eql(u8, imp.module_name, "$root"))
+            std.mem.eql(u8, imp.module_name, "wasi_snapshot_preview1"))
         {
             continue;
         }
         if (std.mem.startsWith(u8, imp.module_name, "[")) {
             if (parseAsyncChannelFuncRef(imp.module_name)) |ref| {
                 if (ref.is_export) continue;
-                try appendUniqueString(arena, &ns_list, ref.iface);
+                try appendUniqueString(arena, &ns_list, if (std.mem.eql(u8, ref.iface, root_name)) ref.func_name else ref.iface);
             }
+            continue;
+        }
+        if (std.mem.eql(u8, imp.module_name, root_name)) {
+            // The world itself has the function, so there is no interface to prune.
+            try appendUniqueString(arena, &ns_list, std.mem.cutPrefix(u8, imp.field_name, "[async-lower]") orelse imp.field_name);
             continue;
         }
         try appendUniqueString(arena, &ns_list, imp.module_name);
@@ -665,11 +678,12 @@ fn checkWorld(
     diag: *const WorldDiagnostic,
 ) !void {
     const meta = (try wit.metadata_decode.extractFromCoreWasm(core_wasm)) orelse return;
-    const world = try wit.metadata_decode.decode(arena, meta.payload);
+    const externs = try (try wit.metadata_decode.decode(arena, meta.payload)).externsWithRoot(arena);
 
     for (diag.encoder.unusable_types.items) |unusable| {
-        for (world.externs) |ext| {
-            if (std.mem.eql(u8, ext.qualified_name, unusable.consumer) and hasType(ext, unusable.visible_name))
+        const consumer = if (unusable.consumer_is_world) root_name else unusable.consumer;
+        for (externs) |ext| {
+            if (std.mem.eql(u8, ext.qualified_name, consumer) and hasType(ext, unusable.visible_name))
                 return diag.failUnusableType(unusable);
         }
     }
@@ -680,11 +694,14 @@ fn checkWorld(
         if (channel != null and channel.?.is_export) continue;
         const interface = if (channel) |ref| ref.iface else imp.module_name;
         const field = if (channel) |ref| ref.func_name else imp.field_name;
-        if (std.mem.startsWith(u8, interface, "[") or parseQualifiedInterfaceRef(interface) == null) continue;
+        if (std.mem.eql(u8, interface, root_name)) {
+            // An intrinsic, such as `[context-get-0]`.
+            if (std.mem.endsWith(u8, field, "]")) continue;
+        } else if (std.mem.startsWith(u8, interface, "[") or parseQualifiedInterfaceRef(interface) == null) continue;
 
         const name = std.mem.cutPrefix(u8, field, "[async-lower]") orelse field;
         var is_in_world = false;
-        for (world.externs) |ext| {
+        for (externs) |ext| {
             // Without `[export]`, a channel can still belong to an exported function.
             if (ext.is_export and channel == null) continue;
             if (!std.mem.eql(u8, ext.qualified_name, interface)) continue;
@@ -976,6 +993,18 @@ pub fn linkComponent(
     try checkWorld(ar, working_core, core_iface, &diag);
 
     if (use_adapter_splice) {
+        if (try wit.metadata_decode.extractFromCoreWasm(working_core)) |meta| {
+            const world = try wit.metadata_decode.decode(ar, meta.payload);
+            for (world.func_externs) |func| {
+                if (func.is_export and build_component.topLevelFuncSigIsSimple(func.sig)) continue;
+                if (opts.component_error) |out| out.* = try std.fmt.allocPrint(
+                    gpa,
+                    "the program needs the adapter for WASI Preview 1, which does not support the function '{s}' of the WIT world; put it in an interface",
+                    .{func.name},
+                );
+                return error.UnsupportedImport;
+            }
+        }
         const adapter_bytes = opts.custom_adapter_bytes orelse switch (opts.exec_model) {
             .command => wasi_preview1_command_wasm,
             .reactor => wasi_preview1_reactor_wasm,
@@ -1700,6 +1729,41 @@ test "linkComponent: provides imports with compound types that do not need memor
             try testing.expectEqual(1, instance.instantiate.args.len);
             try testing.expectEqualStrings("t:t/i", instance.instantiate.args[0].name);
         }
+    }
+}
+
+test "linkComponent: functions of the world itself that cannot be linked" {
+    const testing = std.testing;
+    // Imports a function `f` from `$root`, or `proc_exit` from preview1, which selects the adapter.
+    const root_core = "\x00asm\x01\x00\x00\x00" ++
+        "\x01\x05\x01\x60\x01\x7f\x00" ++
+        "\x02\x0b\x01\x05$root\x01f\x00\x00";
+    const preview1_core = "\x00asm\x01\x00\x00\x00" ++
+        "\x01\x05\x01\x60\x01\x7f\x00" ++
+        "\x02\x24\x01\x16wasi_snapshot_preview1\x09proc_exit\x00\x00";
+    for ([_]struct { core: []const u8, wit: []const u8, err: anyerror, message: []const u8 }{
+        .{
+            .core = root_core,
+            .wit = "package t:t; world w { import g: func(a: u32); }",
+            .err = error.IncompleteWit,
+            .message = "the program imports 'f' from the WIT world, but the world does not have it",
+        },
+        .{
+            .core = preview1_core,
+            .wit = "package t:t; world w { export f: func(a: string); }",
+            .err = error.UnsupportedImport,
+            .message = "the program needs the adapter for WASI Preview 1, which does not support the function 'f' of the WIT world; put it in an interface",
+        },
+    }) |case| {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        var component_error: []const u8 = "";
+        try testing.expectError(case.err, linkComponent(arena.allocator(), case.core, .{
+            .exec_model = .reactor,
+            .wit_source = case.wit,
+            .component_error = &component_error,
+        }));
+        try testing.expectEqualStrings(case.message, component_error);
     }
 }
 

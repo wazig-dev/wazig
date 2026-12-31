@@ -629,7 +629,7 @@ fn parseTypeDef(reader: *BinaryReader, allocator: std.mem.Allocator) LoadError!c
     // Peek the first byte and dispatch without consuming if not recognized.
     const tag = try reader.peekByte();
     return switch (tag) {
-        0x72, 0x71, 0x70, 0x6F, 0x6E, 0x6D, 0x6B, 0x6A, 0x66, 0x65, 0x3F, 0x40, 0x43, 0x41, 0x42 => parseCompoundTypeDef(reader, allocator),
+        0x72, 0x71, 0x70, 0x6F, 0x6E, 0x6D, 0x6B, 0x6A, 0x67, 0x66, 0x65, 0x63, 0x3F, 0x40, 0x43, 0x41, 0x42 => parseCompoundTypeDef(reader, allocator),
         else => .{ .val = try readValType(reader) },
     };
 }
@@ -668,6 +668,14 @@ fn parseCompoundTypeDef(reader: *BinaryReader, allocator: std.mem.Allocator) Loa
             // list
             const elem = try readValType(reader);
             break :blk .{ .list = .{ .element = elem } };
+        },
+        0x67 => blk: {
+            const elem = try readValType(reader);
+            break :blk .{ .fixed_list = .{ .element = elem, .len = try reader.readU32() } };
+        },
+        0x63 => blk: {
+            const key = try readValType(reader);
+            break :blk .{ .map = .{ .key = key, .value = try readValType(reader) } };
         },
         0x6F => blk: {
             // tuple

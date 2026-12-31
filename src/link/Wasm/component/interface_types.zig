@@ -73,6 +73,11 @@ pub const World = struct {
     ar: Allocator,
     section: TypeSection,
     interfaces: []Interface,
+    /// The types of the world itself. The interface index `interfaces.len` stands for them.
+    root_slots: []const Slot,
+    /// The functions that the world itself imports, and those that it exports. As in
+    /// `DecodedWorld.externsWithRoot`, their indices are `interfaces.len` and the one after it.
+    root_funcs: [2][]const Interface.Func,
     /// Indices in the component of types that were already added.
     known: std.AutoHashMapUnmanaged(Ref, u32) = .empty,
     /// The same types, seen through the instance that exports them.
@@ -80,44 +85,40 @@ pub const World = struct {
 
     pub fn init(ar: Allocator, section: TypeSection, world_decls: []const ctypes.Decl) Error!World {
         var interfaces: std.ArrayList(Interface) = .empty;
-        // What each type index in the world refers to. Only interfaces and
-        // aliases of their types matter here.
-        const WorldType = union(enum) { instance: []const ctypes.Decl, alias: Ref, other };
-        var types: std.ArrayList(WorldType) = .empty;
+        // What each type index in the world refers to.
+        var types: std.ArrayList(Slot) = .empty;
+        var root_funcs: [2]std.ArrayList(Interface.Func) = @splat(.empty);
         for (world_decls) |decl| switch (decl) {
-            .type => |td| try types.append(ar, if (td == .instance) .{ .instance = td.instance.decls } else .other),
+            .type => |td| try types.append(ar, .{ .def = td }),
             .core_type => {},
             .alias => |alias| switch (alias) {
                 .instance_export => |ie| if (ie.sort == .type) {
                     if (ie.instance_idx >= interfaces.items.len) return error.UnresolvedType;
                     const slot = findNamed(interfaces.items[ie.instance_idx].slots, ie.name) orelse
                         return error.UnresolvedType;
-                    try types.append(ar, .{ .alias = .{ .interface = ie.instance_idx, .slot = slot } });
+                    try types.append(ar, .{ .use = .{ .interface = ie.instance_idx, .slot = slot } });
                 },
-                .outer => |o| if (o.sort == .type) try types.append(ar, .other),
+                .outer => |o| if (o.sort == .type) return error.UnresolvedType,
             },
             inline .import, .@"export" => |ext, tag| switch (ext.desc) {
                 .instance => |type_idx| {
-                    if (type_idx >= types.items.len or types.items[type_idx] != .instance)
-                        return error.UnresolvedType;
+                    if (type_idx >= types.items.len or types.items[type_idx] != .def or
+                        types.items[type_idx].def != .instance) return error.UnresolvedType;
                     var slots: std.ArrayList(Slot) = .empty;
                     var funcs: std.ArrayList(Interface.Func) = .empty;
-                    for (types.items[type_idx].instance) |d| switch (d) {
+                    for (types.items[type_idx].def.instance.decls) |d| switch (d) {
                         .type => |td| try slots.append(ar, .{ .def = td }),
                         .alias => |alias| {
                             const world_idx = switch (alias) {
                                 .outer => |o| if (o.sort == .type and o.outer_count == 1) o.idx else return error.UnresolvedType,
                                 .instance_export => return error.UnresolvedType,
                             };
-                            if (world_idx >= types.items.len or types.items[world_idx] != .alias)
+                            if (world_idx >= types.items.len or types.items[world_idx] != .use)
                                 return error.UnresolvedType;
-                            try slots.append(ar, .{ .use = types.items[world_idx].alias });
+                            try slots.append(ar, types.items[world_idx]);
                         },
                         .@"export" => |e| switch (e.desc) {
-                            .type => |bound| try slots.append(ar, switch (bound) {
-                                .eq => |slot| .{ .named = .{ .name = e.name, .slot = slot } },
-                                .sub_resource => .{ .resource = e.name },
-                            }),
+                            .type => |bound| try slots.append(ar, namedSlot(e.name, bound)),
                             .func => |slot| try funcs.append(ar, .{ .name = e.name, .slot = slot }),
                             else => return error.UnresolvedType,
                         },
@@ -129,11 +130,29 @@ pub const World = struct {
                         .funcs = funcs.items,
                     });
                 },
-                .type => try types.append(ar, .other),
+                .type => |bound| try types.append(ar, namedSlot(ext.name, bound)),
+                .func => |slot| try root_funcs[@intFromBool(tag == .@"export")].append(ar, .{ .name = ext.name, .slot = slot }),
                 else => {},
             },
         };
-        return .{ .ar = ar, .section = section, .interfaces = interfaces.items };
+        return .{
+            .ar = ar,
+            .section = section,
+            .interfaces = interfaces.items,
+            .root_slots = types.items,
+            .root_funcs = .{ root_funcs[0].items, root_funcs[1].items },
+        };
+    }
+
+    fn namedSlot(name: []const u8, bound: ctypes.TypeBound) Slot {
+        return switch (bound) {
+            .eq => |slot| .{ .named = .{ .name = name, .slot = slot } },
+            .sub_resource => .{ .resource = name },
+        };
+    }
+
+    fn slotsOf(w: *const World, interface: u32) []const Slot {
+        return if (interface == w.interfaces.len) w.root_slots else w.interfaces[interface].slots;
     }
 
     fn findNamed(slots: []const Slot, name: []const u8) ?u32 {
@@ -146,9 +165,31 @@ pub const World = struct {
     }
 
     fn get(w: *const World, ref: Ref) Error!Slot {
-        const slots = w.interfaces[ref.interface].slots;
+        const slots = w.slotsOf(ref.interface);
         if (ref.slot >= slots.len) return error.UnresolvedType;
         return slots[ref.slot];
+    }
+
+    /// Import the types of the world itself. The component has to have imported the interfaces.
+    pub fn importRootTypes(w: *World, imports: *std.ArrayList(ctypes.ImportDecl)) Error!void {
+        for (w.root_slots, 0..) |slot, i| {
+            const name, const bound: ctypes.TypeBound = switch (slot) {
+                .named => |n| .{ n.name, .{ .eq = try w.typeIdx(w.rootRef(n.slot)) } },
+                .resource => |name| .{ name, .sub_resource },
+                .def, .use => continue,
+            };
+            try imports.append(w.ar, .{ .name = name, .desc = .{ .type = bound } });
+            try w.known.put(w.ar, w.rootRef(@intCast(i)), try w.section.added(.import, imports.items.len));
+        }
+    }
+
+    fn rootRef(w: *const World, slot: u32) Ref {
+        return .{ .interface = @intCast(w.interfaces.len), .slot = slot };
+    }
+
+    /// The component's index of a resource that the world itself imports.
+    pub fn rootResource(w: *World, name: []const u8) Error!u32 {
+        return w.typeIdx(w.rootRef(findNamed(w.root_slots, name) orelse return error.UnresolvedType));
     }
 
     /// Set the component's type for a resource that an exported interface
@@ -161,11 +202,10 @@ pub const World = struct {
     /// The component's index of a type.
     fn typeIdx(w: *World, ref: Ref) Error!u32 {
         if (w.known.get(ref)) |idx| return idx;
-        const interface = w.interfaces[ref.interface];
         const idx = switch (try w.get(ref)) {
             .def => |td| try w.section.add(try w.mapRefs(td, ref, w, typeIdx)),
             .use => |source| try w.typeIdx(source),
-            .named => |n| if (interface.is_export)
+            .named => |n| if (ref.interface < w.interfaces.len and w.interfaces[ref.interface].is_export)
                 try w.typeIdx(.{ .interface = ref.interface, .slot = n.slot })
             else
                 try w.exportedTypeIdx(ref),
@@ -180,6 +220,8 @@ pub const World = struct {
     /// for the component's WIT to say that they use the same type.
     fn exportedTypeIdx(w: *World, ref: Ref) Error!u32 {
         if (w.known_exported.get(ref)) |idx| return idx;
+        // `importRootTypes` adds the types of the world itself.
+        if (ref.interface == w.interfaces.len) return error.UnresolvedType;
         const instance_idx = w.interfaces[ref.interface].instance_idx orelse return error.UnresolvedType;
         const idx = try w.section.aliasExport(instance_idx, switch (try w.get(ref)) {
             .named => |n| n.name,
@@ -192,7 +234,10 @@ pub const World = struct {
 
     /// The component's version of a value type in an interface.
     pub fn valType(w: *World, interface: usize, v: ctypes.ValType) Error!ctypes.ValType {
-        const mapped = try w.mapRefs(.{ .val = v }, .{ .interface = @intCast(interface), .slot = 0 }, w, typeIdx);
+        const mapped = try w.mapRefs(.{ .val = v }, .{
+            .interface = @intCast(@min(interface, w.interfaces.len)),
+            .slot = 0,
+        }, w, typeIdx);
         return switch (mapped.val) {
             .own, .borrow => .{ .type_idx = try w.section.add(mapped) },
             else => |value| value,
@@ -201,6 +246,8 @@ pub const World = struct {
 
     /// The component's type of an interface's function.
     pub fn funcType(w: *World, interface: usize, func: usize) Error!u32 {
+        if (interface >= w.interfaces.len)
+            return w.typeIdx(w.rootRef(w.root_funcs[interface - w.interfaces.len][func].slot));
         return w.typeIdx(.{ .interface = @intCast(interface), .slot = w.interfaces[interface].funcs[func].slot });
     }
 
@@ -215,7 +262,7 @@ pub const World = struct {
         var refs: std.ArrayList(u32) = .empty;
         try type_walk.collectTypeDefRefs(w.ar, td, &refs, 0);
         if (refs.items.len == 0) return td;
-        const slots = w.interfaces[ref.interface].slots;
+        const slots = w.slotsOf(ref.interface);
         const table = try w.ar.alloc(u32, slots.len);
         for (refs.items) |slot| {
             if (slot >= slots.len) return error.UnresolvedType;

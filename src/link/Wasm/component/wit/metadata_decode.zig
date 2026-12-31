@@ -55,12 +55,13 @@ pub const FuncExtern = struct {
     is_export: bool,
     /// Plain extern name on the wire, e.g. `run`.
     name: []const u8,
-    /// Component-level func signature. For the shapes supported today
-    /// (primitive / simple value types) the sig is self-contained; a
-    /// `ValType.type_idx` payload would reference the world body's type
-    /// space (`DecodedWorld.world_decls`).
+    /// Component-level func signature, like `FuncRef.sig`. It refers to `DecodedWorld.type_slots`.
     sig: ctypes.FuncType,
 };
+
+/// The module that a guest imports a world's own functions and resources from. It also stands for
+/// the interface that has them.
+pub const root_name = "$root";
 
 /// Per-slot view of an interface body's type-index space.
 ///
@@ -132,8 +133,9 @@ pub fn ResourceIdentityMap(comptime Value: type) type {
 
 pub const WorldExtern = struct {
     is_export: bool,
-    /// Qualified name on the wire (e.g. `docs:adder/add@0.1.0`).
+    /// Name on the wire (e.g. `docs:adder/add@0.1.0`, or the plain name of an inline interface).
     qualified_name: []const u8,
+    attributes: []const ctypes.ExternNameAttribute = &.{},
     /// Interface-body type-index space, in slot-allocation order.
     /// `ValType.type_idx` / `.own` / `.borrow` payloads inside
     /// `funcs[].sig` reference indices into this slice.
@@ -182,6 +184,37 @@ pub const DecodedWorld = struct {
     /// `.alias instance_export sort=type` decls the encoder splices
     /// in for `use src.{T};` clauses.
     world_decls: []const ctypes.Decl,
+    /// The type-index space of `world_decls`. The types that belong to the world itself are the
+    /// `.export_eq` and `.sub_resource` slots.
+    type_slots: []const TypeSlot,
+
+    /// `externs`, followed by the world's own imports and exports as if they were in two interfaces
+    /// with the name `root_name`.
+    pub fn externsWithRoot(world: DecodedWorld, arena: Allocator) error{OutOfMemory}![]const WorldExtern {
+        var root: [2]WorldExtern = undefined;
+        for (&root, [_]bool{ false, true }) |*ext, is_export| {
+            var funcs: std.ArrayList(FuncRef) = .empty;
+            for (world.func_externs) |func| if (func.is_export == is_export) {
+                try funcs.append(arena, .{ .name = func.name, .sig = func.sig });
+            };
+            ext.* = .{
+                .is_export = is_export,
+                .qualified_name = root_name,
+                .type_slots = world.type_slots,
+                .funcs = funcs.items,
+                .inst_decls = world.world_decls,
+            };
+        }
+        return std.mem.concat(arena, WorldExtern, &.{ world.externs, &root });
+    }
+
+    /// Whether the world itself has types, and not only the interfaces in it.
+    pub fn hasOwnTypes(world: DecodedWorld) bool {
+        return for (world.type_slots) |slot| switch (slot) {
+            .export_eq, .sub_resource => break true,
+            else => {},
+        } else false;
+    }
 };
 
 pub const ResourceRegistryError = error{
@@ -200,8 +233,9 @@ pub const ResourceRegistry = struct {
         ar: Allocator,
         decoded: DecodedWorld,
     ) ResourceRegistryError!ResourceRegistry {
+        const externs = try decoded.externsWithRoot(ar);
         var definitions = ResourceIdentityMap(void).empty;
-        for (decoded.externs) |ext| {
+        for (externs) |ext| {
             for (ext.type_slots) |slot| switch (slot) {
                 .sub_resource => |name| try definitions.put(ar, .{
                     .provider = ext.qualified_name,
@@ -220,7 +254,7 @@ pub const ResourceRegistry = struct {
         var made_progress = true;
         while (made_progress) {
             made_progress = false;
-            for (decoded.externs) |ext| {
+            for (externs) |ext| {
                 for (ext.type_slots, 0..) |slot, i| {
                     const visible_name = switch (slot) {
                         .export_eq => |e| e.name,
@@ -374,7 +408,7 @@ fn worldResourceIdentity(
         .import => |im| if (im.desc == .type) {
             if (type_idx == target) return switch (im.desc.type) {
                 .eq => |idx| worldResourceIdentity(world_decls, idx),
-                .sub_resource => null,
+                .sub_resource => .{ .provider = root_name, .name = im.name },
             };
             type_idx += 1;
         },
@@ -432,83 +466,38 @@ pub fn decode(arena: Allocator, ct_payload: []const u8) DecodeError!DecodedWorld
 
     const world_body = outer.decls[0].type.component;
 
-    // Walk world body. Logical content is (type=instance,
-    // import|export) pairs, but the encoder also splices `.alias`
-    // instance-export decls between pairs whenever a consuming
-    // interface has a `use src.{T};` clause
-    // (metadata_encode.zig:190-201). Those aliases are transparent
-    // to this decoder — they bump the on-wire type-index but don't
-    // introduce a new world extern.
+    // Walk world body. Every import and export names its type by slot
+    // index, so the order of the decls only matters for the slots.
     var externs = std.ArrayList(WorldExtern).empty;
     var func_externs = std.ArrayList(FuncExtern).empty;
-    var i: usize = 0;
-    while (i < world_body.decls.len) {
-        const decl = world_body.decls[i];
-        if (decl == .alias) {
-            i += 1;
-            continue;
-        }
-        // Every extern is preceded by one or more `.type` decls (the
-        // instance type for an interface extern, or the hoisted
-        // compound + func type decls for a top-level func extern).
-        if (decl != .type) return error.UnsupportedShape;
-        // Find the matching import|export decl, skipping any alias or
-        // intervening type decls (a top-level func extern may emit
-        // compound type decls before its func-type decl).
-        var j: usize = i + 1;
-        while (j < world_body.decls.len and
-            world_body.decls[j] != .@"export" and
-            world_body.decls[j] != .import) : (j += 1)
-        {}
-        if (j >= world_body.decls.len) return error.UnsupportedShape;
-        const next = world_body.decls[j];
-        var is_export: bool = undefined;
-        var extern_name: []const u8 = undefined;
-        var desc: ctypes.ExternDesc = undefined;
-        switch (next) {
-            .@"export" => |e| {
-                is_export = true;
-                extern_name = e.name;
-                desc = e.desc;
-            },
-            .import => |im| {
-                is_export = false;
-                extern_name = im.name;
-                desc = im.desc;
-            },
-            else => return error.UnsupportedShape,
-        }
-        switch (desc) {
+    var slots = std.ArrayList(TypeSlot).empty;
+    for (world_body.decls) |decl| switch (decl) {
+        .type, .alias => try slots.append(arena, try typeSlot(decl)),
+        inline .import, .@"export" => |ext, tag| switch (ext.desc) {
+            .type => try slots.append(arena, try typeSlot(decl)),
             // Interface / inline-interface extern: an instance type.
-            .instance => {
-                if (decl.type != .instance) return error.UnsupportedShape;
-                const inst_type = decl.type.instance;
+            .instance => |slot| {
+                const inst_type = (try slotTypeDef(slots.items, slot, .instance)).instance;
                 const body = try decodeInterfaceBody(arena, inst_type);
                 try externs.append(arena, .{
-                    .is_export = is_export,
-                    .qualified_name = extern_name,
+                    .is_export = tag == .@"export",
+                    .qualified_name = ext.name,
+                    .attributes = ext.attributes,
                     .type_slots = body.type_slots,
                     .funcs = body.funcs,
                     .inst_decls = inst_type.decls,
                 });
             },
-            // Top-level world func extern (`named_func`). The func-type
-            // decl is the type decl immediately preceding the extern
-            // decl (the encoder appends the func type last among the
-            // func's hoisted type decls).
-            .func => {
-                const ftype_decl = world_body.decls[j - 1];
-                if (ftype_decl != .type or ftype_decl.type != .func) return error.UnsupportedShape;
-                try func_externs.append(arena, .{
-                    .is_export = is_export,
-                    .name = extern_name,
-                    .sig = ftype_decl.type.func,
-                });
-            },
+            // Top-level world func extern (`named_func`).
+            .func => |slot| try func_externs.append(arena, .{
+                .is_export = tag == .@"export",
+                .name = ext.name,
+                .sig = try resolveFuncSig(arena, slots.items, (try slotTypeDef(slots.items, slot, .func)).func),
+            }),
             else => return error.UnsupportedShape,
-        }
-        i = j + 1;
-    }
+        },
+        .core_type => return error.UnsupportedShape,
+    };
 
     // Bare world name is the part after `/` (and before `@`) of the
     // qualified name. Top-level export's name *would* give us the
@@ -521,7 +510,35 @@ pub fn decode(arena: Allocator, ct_payload: []const u8) DecodeError!DecodedWorld
         .externs = try externs.toOwnedSlice(arena),
         .func_externs = try func_externs.toOwnedSlice(arena),
         .world_decls = world_body.decls,
+        .type_slots = slots.items,
     };
+}
+
+/// The slot that a declaration adds to the type-index space.
+fn typeSlot(decl: ctypes.Decl) DecodeError!TypeSlot {
+    switch (decl) {
+        .type => |td| return if (td == .val) .{ .val = td.val } else .{ .typedef = td },
+        .alias => |alias| switch (alias) {
+            .outer => |o| if (o.sort == .type) return .{ .alias_outer = o.idx },
+            .instance_export => |ie| if (ie.sort == .type)
+                return .{ .alias_instance_export = .{ .instance_idx = ie.instance_idx, .name = ie.name } },
+        },
+        inline .import, .@"export" => |ext| if (ext.desc == .type) return switch (ext.desc.type) {
+            .eq => |target| .{ .export_eq = .{ .name = ext.name, .target = target } },
+            .sub_resource => .{ .sub_resource = ext.name },
+        },
+        .core_type => {},
+    }
+    return error.UnsupportedShape;
+}
+
+fn slotTypeDef(
+    slots: []const TypeSlot,
+    slot: u32,
+    kind: std.meta.Tag(ctypes.TypeDef),
+) DecodeError!ctypes.TypeDef {
+    if (slot >= slots.len or slots[slot] != .typedef or slots[slot].typedef != kind) return error.UnsupportedShape;
+    return slots[slot].typedef;
 }
 
 const DecodedInterface = struct {
@@ -547,77 +564,24 @@ fn decodeInterfaceBody(arena: Allocator, inst: ctypes.InstanceTypeDecl) DecodeEr
     const FuncExport = struct { name: []const u8, slot: u32 };
     var func_exports = std.ArrayList(FuncExport).empty;
 
-    var j: usize = 0;
-    while (j < inst.decls.len) {
-        const d = inst.decls[j];
-        switch (d) {
-            .alias => |a| {
-                switch (a) {
-                    .outer => |o| {
-                        if (o.sort != .type) return error.UnsupportedShape;
-                        try slots.append(arena, .{ .alias_outer = o.idx });
-                    },
-                    .instance_export => |ie| {
-                        if (ie.sort != .type) return error.UnsupportedShape;
-                        try slots.append(arena, .{ .alias_instance_export = .{
-                            .instance_idx = ie.instance_idx,
-                            .name = ie.name,
-                        } });
-                    },
-                }
-                j += 1;
-            },
-            .@"export" => |e| {
-                switch (e.desc) {
-                    .type => |tb| switch (tb) {
-                        .eq => |target| {
-                            try slots.append(arena, .{ .export_eq = .{
-                                .name = e.name,
-                                .target = target,
-                            } });
-                        },
-                        .sub_resource => {
-                            try slots.append(arena, .{ .sub_resource = e.name });
-                        },
-                    },
-                    .func => |func_type_idx| {
-                        // The export names a func type by slot index. A func
-                        // type may be shared by multiple exports and need not
-                        // immediately follow its type def, so just record the
-                        // (name, slot) pair; resolve after the walk.
-                        try func_exports.append(arena, .{ .name = e.name, .slot = func_type_idx });
-                    },
-                    else => return error.UnsupportedShape,
-                }
-                j += 1;
-            },
-            .type => |td| {
-                switch (td) {
-                    .val => |v| try slots.append(arena, .{ .val = v }),
-                    else => try slots.append(arena, .{ .typedef = td }),
-                }
-                j += 1;
-            },
-            else => return error.UnsupportedShape,
-        }
+    for (inst.decls) |d| {
+        if (d == .@"export" and d.@"export".desc == .func) {
+            // The export names a func type by slot index. A func
+            // type may be shared by multiple exports and need not
+            // immediately follow its type def, so just record the
+            // (name, slot) pair; resolve after the walk.
+            try func_exports.append(arena, .{ .name = d.@"export".name, .slot = d.@"export".desc.func });
+        } else if (d == .import) {
+            return error.UnsupportedShape;
+        } else try slots.append(arena, try typeSlot(d));
     }
 
     // Resolve each func export's sig from its func-type slot.
     var funcs = try arena.alloc(FuncRef, func_exports.items.len);
-    for (func_exports.items, 0..) |fe, idx| {
-        if (fe.slot >= slots.items.len) return error.UnsupportedShape;
-        const sig = switch (slots.items[fe.slot]) {
-            .typedef => |slot_td| switch (slot_td) {
-                .func => |f| f,
-                else => return error.UnsupportedShape,
-            },
-            else => return error.UnsupportedShape,
-        };
-        funcs[idx] = .{
-            .name = fe.name,
-            .sig = try resolveFuncSig(arena, slots.items, sig),
-        };
-    }
+    for (func_exports.items, 0..) |fe, idx| funcs[idx] = .{
+        .name = fe.name,
+        .sig = try resolveFuncSig(arena, slots.items, (try slotTypeDef(slots.items, fe.slot, .func)).func),
+    };
 
     return .{
         .type_slots = try slots.toOwnedSlice(arena),

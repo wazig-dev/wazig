@@ -52,6 +52,7 @@ const metadata_decode = wit_mod.metadata_decode;
 const core_imports = adapter_mod.core_imports;
 const component_abi = adapter_mod.abi;
 const core_wtypes = core_types;
+const root_name = metadata_decode.root_name;
 const ResourceIdentity = metadata_decode.ResourceIdentity;
 const ResourceRegistry = metadata_decode.ResourceRegistry;
 
@@ -421,8 +422,8 @@ const ResolvedIntrinsic = struct {
     field: []const u8,
     resource: ResourceIdentity,
     kind: resource_intrinsics.Kind,
-    /// Component-instance index of `resource.provider`.
-    owner_inst_idx: u32,
+    /// Component-instance index of `resource.provider`. Null if the world itself has the resource.
+    owner_inst_idx: ?u32,
 };
 
 /// Group resource intrinsics by the import shape whose qualified name
@@ -464,7 +465,7 @@ fn resolveResourceIntrinsicsByShape(
             );
             return error.UnresolvedResourceIntrinsic;
         };
-        const owner_inst_idx = import_inst_idx_for.get(identity.provider) orelse {
+        const owner_inst_idx = import_inst_idx_for.get(identity.provider) orelse if (std.mem.eql(u8, identity.provider, root_name)) null else {
             std.debug.print(
                 "error: core import `{s}` of `{s}` references resource `{s}`, " ++
                     "whose providing interface `{s}` was not wired as an import instance\n",
@@ -578,33 +579,33 @@ fn taskReturnResults(
     decoded: metadata_decode.DecodedWorld,
     export_ref: []const u8,
 ) !?ctypes.FuncType.ResultList {
-    if (std.mem.lastIndexOfScalar(u8, export_ref, '#')) |hash| {
-        const iface_name = export_ref[0..hash];
-        const fn_name = export_ref[hash + 1 ..];
-        for (decoded.externs, 0..) |ext, ext_idx| {
-            if (!ext.is_export or !std.mem.eql(u8, ext.qualified_name, iface_name)) continue;
-            for (ext.funcs) |fn_ref| {
-                if (!std.mem.eql(u8, fn_ref.name, fn_name)) continue;
-                return switch (fn_ref.sig.results) {
-                    .none => .none,
-                    .unnamed => |v| .{ .unnamed = try world_types.valType(ext_idx, v) },
-                    .named => |named| n: {
-                        const dst = try arena.alloc(ctypes.NamedValType, named.len);
-                        for (named, 0..) |nv, i| dst[i] = .{
-                            .name = nv.name,
-                            .type = try world_types.valType(ext_idx, nv.type),
-                        };
-                        break :n .{ .named = dst };
-                    },
-                };
-            }
+    const iface_name, const fn_name = splitExportRef(export_ref);
+    for (try decoded.externsWithRoot(arena), 0..) |ext, ext_idx| {
+        if (!ext.is_export or !std.mem.eql(u8, ext.qualified_name, iface_name)) continue;
+        for (ext.funcs) |fn_ref| {
+            if (!std.mem.eql(u8, fn_ref.name, fn_name)) continue;
+            return switch (fn_ref.sig.results) {
+                .none => .none,
+                .unnamed => |v| .{ .unnamed = try world_types.valType(ext_idx, v) },
+                .named => |named| n: {
+                    const dst = try arena.alloc(ctypes.NamedValType, named.len);
+                    for (named, 0..) |nv, i| dst[i] = .{
+                        .name = nv.name,
+                        .type = try world_types.valType(ext_idx, nv.type),
+                    };
+                    break :n .{ .named = dst };
+                },
+            };
         }
-        return null;
-    }
-    for (decoded.func_externs) |fext| {
-        if (fext.is_export and std.mem.eql(u8, fext.name, export_ref)) return fext.sig.results;
     }
     return null;
+}
+
+/// The interface and the function in `<iface>#<fn>`, or in `<fn>` for a function that the world
+/// itself exports.
+fn splitExportRef(export_ref: []const u8) struct { []const u8, []const u8 } {
+    const hash = std.mem.lastIndexOfScalar(u8, export_ref, '#') orelse return .{ root_name, export_ref };
+    return .{ export_ref[0..hash], export_ref[hash + 1 ..] };
 }
 
 fn sigEqualsCore(a: core_imports.FuncSig, b: component_abi.LoweredCoreSig) bool {
@@ -1016,21 +1017,29 @@ fn addCoreImports(
 }
 
 /// The types of the world's interfaces in a component that already has its
-/// imports and the resources that it exports.
+/// imports.
 fn initInterfaceTypes(
     ar: std.mem.Allocator,
     section: interface_types.TypeSection,
     decoded: metadata_decode.DecodedWorld,
     import_inst_idx_for: *const std.StringHashMapUnmanaged(u32),
-    exported_resource_type_idx: *const ResourceMap(u32),
 ) !interface_types.World {
-    var world = try interface_types.World.init(ar, section, decoded.world_decls);
+    const world = try interface_types.World.init(ar, section, decoded.world_decls);
     if (world.interfaces.len != decoded.externs.len) return error.UnsupportedShape;
-    for (decoded.externs, world.interfaces, 0..) |ext, *interface, i| {
-        if (!ext.is_export) {
-            interface.instance_idx = import_inst_idx_for.get(ext.qualified_name);
-            continue;
-        }
+    for (decoded.externs, world.interfaces) |ext, *interface| {
+        if (!ext.is_export) interface.instance_idx = import_inst_idx_for.get(ext.qualified_name);
+    }
+    return world;
+}
+
+/// Set the types of the resources that the component exports.
+fn defineExportedResources(
+    world: *interface_types.World,
+    decoded: metadata_decode.DecodedWorld,
+    exported_resource_type_idx: *const ResourceMap(u32),
+) !void {
+    for (decoded.externs, 0..) |ext, i| {
+        if (!ext.is_export) continue;
         for (ext.type_slots) |slot| switch (slot) {
             .sub_resource => |name| if (exported_resource_type_idx.get(.{
                 .provider = ext.qualified_name,
@@ -1039,7 +1048,6 @@ fn initInterfaceTypes(
             else => {},
         };
     }
-    return world;
 }
 
 /// Export the world's interfaces. Their lifted functions have to be next to
@@ -1076,6 +1084,7 @@ fn exportInterfaces(
         try exports.append(ar, .{
             .name = ext.qualified_name,
             .desc = .{ .instance = 0 },
+            .attributes = ext.attributes,
             .sort_idx = .{ .sort = .instance, .idx = instance_idx },
         });
     }
@@ -1101,10 +1110,16 @@ const async_intrinsic_prefixes = [_][]const u8{
     "[thread]",
 };
 
-fn isAsyncIntrinsicModule(module: []const u8) bool {
-    if (std.mem.eql(u8, module, "$root")) return true;
+fn isAsyncIntrinsic(im: core_imports.ImportEntry) bool {
+    if (im.kind != .func) return false;
+    // The other imports from `$root` are functions and resources of the world, such as `f` and
+    // `[resource-drop]r`. Unlike those, intrinsics such as `[context-get-0]` have nothing after the `]`.
+    if (std.mem.eql(u8, im.module_name, root_name)) return std.mem.endsWith(u8, im.field_name, "]");
+    if (std.mem.eql(u8, im.module_name, export_intrinsic_prefix ++ root_name)) return true;
+    if (std.mem.startsWith(u8, im.module_name, export_intrinsic_prefix))
+        return std.mem.startsWith(u8, im.field_name, "[task-return]");
     for (async_intrinsic_prefixes) |p| {
-        if (std.mem.startsWith(u8, module, p)) return true;
+        if (std.mem.startsWith(u8, im.module_name, p)) return true;
     }
     return false;
 }
@@ -1372,7 +1387,7 @@ fn parseStreamCancelField(field: []const u8) ?StreamCancelField {
 /// rebase to resolve.
 fn instProvidesType(decls: []const ctypes.Decl) bool {
     for (decls) |d| switch (d) {
-        .@"export" => |e| if (e.desc == .type and e.desc.type == .eq) return true,
+        inline .import, .@"export" => |e| if (e.desc == .type and e.desc.type == .eq) return true,
         else => {},
     };
     return false;
@@ -1416,76 +1431,79 @@ fn parseAsyncElement(spec: []const u8) ?ctypes.ValType {
 // is a **function reference**: `[future]<iface>@<ver>#<fn>#<async-idx>` (and
 // `[stream]…`), naming the function whose signature already contains the type.
 // wabt walks `<fn>`'s sig, takes the `<async-idx>`-th stream/future (in
-// appearance order — params then results, depth-first), and transcribes its
-// element resource-aware. This mirrors `[task-return]<iface>#<fn>`, and the
-// numbering matches wit-bindgen's `[<op>-N][static]<fn>` intrinsic indices.
+// appearance order — params then results, and what is in the element of
+// another one comes before it), and transcribes its element resource-aware.
+// This mirrors `[task-return]<iface>#<fn>`, and the numbering matches
+// wit-bindgen's `[<op>-N][static]<fn>` intrinsic indices.
 
-/// A stream/future type located while walking a function signature, plus the
-/// element value type (in the enclosing extern's `type_slots` space).
-const AsyncTypeRef = struct {
-    is_future: bool,
-    element: ?ctypes.ValType,
-};
-
-/// Append every stream/future reachable from `v` (already in resolved
-/// `FuncRef.sig` form: a compound is a `.type_idx` pointing at a
-/// `TypeSlot.typedef`), depth-first in appearance order.
-fn collectAsyncInValType(
+/// Finds the streams and futures in a function signature, in the order in which
+/// wit-bindgen numbers them, see `Function::find_futures_and_streams` of
+/// wit-parser.
+const AsyncTypes = struct {
     ar: std.mem.Allocator,
-    slots: []const metadata_decode.TypeSlot,
-    v: ctypes.ValType,
-    out: *std.ArrayList(AsyncTypeRef),
-) error{OutOfMemory}!void {
-    switch (v) {
-        .type_idx => |slot| {
-            if (slot >= slots.len) return;
-            switch (slots[slot]) {
-                .val => |vv| try collectAsyncInValType(ar, slots, vv, out),
-                .typedef => |td| switch (td) {
-                    .future => |f| {
-                        try out.append(ar, .{ .is_future = true, .element = f.element });
-                        if (f.element) |e| try collectAsyncInValType(ar, slots, e, out);
-                    },
-                    .stream => |s| {
-                        try out.append(ar, .{ .is_future = false, .element = s.element });
-                        if (s.element) |e| try collectAsyncInValType(ar, slots, e, out);
-                    },
-                    .option => |o| try collectAsyncInValType(ar, slots, o.inner, out),
-                    .result => |r| {
-                        if (r.ok) |okv| try collectAsyncInValType(ar, slots, okv, out);
-                        if (r.err) |errv| try collectAsyncInValType(ar, slots, errv, out);
-                    },
-                    .list => |l| try collectAsyncInValType(ar, slots, l.element, out),
-                    .tuple => |t| for (t.fields) |fty| try collectAsyncInValType(ar, slots, fty, out),
-                    .record => |rec| for (rec.fields) |fld| try collectAsyncInValType(ar, slots, fld.type, out),
-                    .variant => |vv| for (vv.cases) |c| {
-                        if (c.type) |ct| try collectAsyncInValType(ar, slots, ct, out);
-                    },
-                    else => {},
+    externs: []const metadata_decode.WorldExtern,
+    found: std.ArrayList(AsyncElemRef) = .empty,
+
+    fn addSig(a: *AsyncTypes, ext_idx: usize, sig: ctypes.FuncType) error{OutOfMemory}!void {
+        for (sig.params) |p| try a.add(ext_idx, p.type);
+        switch (sig.results) {
+            .none => {},
+            .unnamed => |v| try a.add(ext_idx, v),
+            .named => |named| for (named) |nv| try a.add(ext_idx, nv.type),
+        }
+    }
+
+    /// `v` belongs to the types of `externs[ext_idx]`.
+    fn add(a: *AsyncTypes, ext_idx: usize, v: ctypes.ValType) error{OutOfMemory}!void {
+        const ext = a.externs[ext_idx];
+        const slot = switch (v) {
+            .type_idx => |slot| slot,
+            else => return,
+        };
+        if (slot >= ext.type_slots.len) return;
+        switch (ext.type_slots[slot]) {
+            .val => |vv| try a.add(ext_idx, vv),
+            .export_eq => |e| try a.add(ext_idx, .{ .type_idx = e.target }),
+            // A type of the world, or one that the world has from another interface.
+            .alias_outer => |world_slot| for (a.externs, 0..) |root, root_idx| {
+                if (!std.mem.eql(u8, root.qualified_name, root_name)) continue;
+                return a.add(root_idx, .{ .type_idx = world_slot });
+            },
+            .alias_instance_export => |ie| if (ie.instance_idx < a.externs.len) {
+                for (a.externs[ie.instance_idx].type_slots, 0..) |source, i| {
+                    if (source != .export_eq or !std.mem.eql(u8, source.export_eq.name, ie.name)) continue;
+                    return a.add(ie.instance_idx, .{ .type_idx = @intCast(i) });
+                }
+            },
+            .sub_resource => {},
+            .typedef => |td| switch (td) {
+                inline .future, .stream => |channel, tag| {
+                    if (channel.element) |e| try a.add(ext_idx, e);
+                    try a.found.append(a.ar, .{
+                        .is_future = tag == .future,
+                        .element = channel.element,
+                        .slots = ext.type_slots,
+                        .owner = ext.qualified_name,
+                    });
+                },
+                .option => |o| try a.add(ext_idx, o.inner),
+                .result => |r| {
+                    if (r.ok) |okv| try a.add(ext_idx, okv);
+                    if (r.err) |errv| try a.add(ext_idx, errv);
+                },
+                .list => |l| try a.add(ext_idx, l.element),
+                .fixed_list => |l| try a.add(ext_idx, l.element),
+                .map => |m| try a.add(ext_idx, m.value),
+                .tuple => |t| for (t.fields) |fty| try a.add(ext_idx, fty),
+                .record => |rec| for (rec.fields) |fld| try a.add(ext_idx, fld.type),
+                .variant => |vv| for (vv.cases) |c| {
+                    if (c.type) |ct| try a.add(ext_idx, ct);
                 },
                 else => {},
-            }
-        },
-        else => {},
+            },
+        }
     }
-}
-
-/// All stream/future types in a function signature (params then results),
-/// in appearance order.
-fn collectAsyncInSig(
-    ar: std.mem.Allocator,
-    slots: []const metadata_decode.TypeSlot,
-    sig: ctypes.FuncType,
-) error{OutOfMemory}![]AsyncTypeRef {
-    var out = std.ArrayList(AsyncTypeRef).empty;
-    for (sig.params) |p| try collectAsyncInValType(ar, slots, p.type, &out);
-    switch (sig.results) {
-        .none => {},
-        .unnamed => |v| try collectAsyncInValType(ar, slots, v, &out),
-        .named => |named| for (named) |nv| try collectAsyncInValType(ar, slots, nv.type, &out),
-    }
-    return out.toOwnedSlice(ar);
-}
+};
 
 /// A resolved complex async element: its element value type still references
 /// `slots`, so a caller transcribes it (resource-aware) with that slot space.
@@ -1506,8 +1524,9 @@ fn packageOf(qualified: []const u8) []const u8 {
 
 /// Resolve a function-reference async spec `<iface>#<fn>#<idx>` (the part of a
 /// `[future]`/`[stream]` module after the family prefix) against the decoded
-/// world externs to the `<idx>`-th stream/future of `<fn>`. Returns null when
-/// the spec isn't a function reference (no `#`) or doesn't resolve.
+/// world externs, from `DecodedWorld.externsWithRoot`, to the `<idx>`-th
+/// stream/future of `<fn>`. Returns null when the spec isn't a function
+/// reference (no `#`) or doesn't resolve.
 fn resolveAsyncRef(
     ar: std.mem.Allocator,
     externs: []const metadata_decode.WorldExtern,
@@ -1535,14 +1554,14 @@ fn resolveAsyncRefSide(
     idx: u32,
     is_export: bool,
 ) error{OutOfMemory}!?AsyncElemRef {
-    for (externs) |ext| {
+    for (externs, 0..) |ext, ext_idx| {
         if (ext.is_export != is_export) continue;
         if (!std.mem.eql(u8, ext.qualified_name, iface)) continue;
         for (ext.funcs) |fn_ref| {
             if (!std.mem.eql(u8, fn_ref.name, fn_name)) continue;
-            const list = try collectAsyncInSig(ar, ext.type_slots, fn_ref.sig);
-            if (idx >= list.len) return null;
-            return .{ .is_future = list[idx].is_future, .element = list[idx].element, .slots = ext.type_slots, .owner = ext.qualified_name };
+            var types: AsyncTypes = .{ .ar = ar, .externs = externs };
+            try types.addSig(ext_idx, fn_ref.sig);
+            return if (idx < types.found.items.len) types.found.items[idx] else null;
         }
     }
     return null;
@@ -1593,9 +1612,7 @@ fn taskReturnNeedsMemory(
     world_decls: []const ctypes.Decl,
     export_ref: []const u8,
 ) bool {
-    const hash = std.mem.lastIndexOfScalar(u8, export_ref, '#') orelse return false;
-    const iface = export_ref[0..hash];
-    const fn_name = export_ref[hash + 1 ..];
+    const iface, const fn_name = splitExportRef(export_ref);
     for (externs) |ext| {
         if (!ext.is_export) continue;
         if (!std.mem.eql(u8, ext.qualified_name, iface)) continue;
@@ -1667,14 +1684,6 @@ pub fn buildComponentWithOptions(
 
     const decoded = try metadata_decode.decode(ar, found.payload);
 
-    // Top-level world func *imports* (`import name: func(...);`) are not
-    // yet wired by `component new` — rejecting here (before path
-    // selection) avoids silently dropping the guest's matching core
-    // import. Func *exports* are handled on the fast path below.
-    for (decoded.func_externs) |fext| {
-        if (!fext.is_export) return error.UnsupportedShape;
-    }
-
     // Strip the `component-type:*` custom sections from the core
     // module — they're metadata for `component new`, not part of the
     // module that goes inside the wrapping component.
@@ -1700,8 +1709,12 @@ pub fn buildComponentWithOptions(
         funcs: []const metadata_decode.FuncRef,
         ext_slots: []const metadata_decode.TypeSlot,
         inst_decls: []const ctypes.Decl,
+        attributes: []const ctypes.ExternNameAttribute,
     };
-    var any_func_needs_opts = false;
+    // The fast path has only simple functions for what the world itself imports and exports.
+    var any_func_needs_opts = decoded.hasOwnTypes() or for (decoded.func_externs) |fext| {
+        if (!fext.is_export or !topLevelFuncSigIsSimple(fext.sig)) break true;
+    } else false;
     var import_shapes = std.ArrayList(ImportShape).empty;
     for (decoded.externs) |ext| {
         if (ext.is_export) continue;
@@ -1721,6 +1734,7 @@ pub fn buildComponentWithOptions(
             .funcs = ext.funcs,
             .ext_slots = ext.type_slots,
             .inst_decls = ext.inst_decls,
+            .attributes = ext.attributes,
         });
     }
 
@@ -1924,6 +1938,7 @@ pub fn buildComponentWithOptions(
         try imports.append(ar, .{
             .name = shape.qualified_name,
             .desc = .{ .instance = inst_type_idx },
+            .attributes = shape.attributes,
         });
         try order.append(ar, .{ .kind = .import, .start = @intCast(imports.items.len - 1), .count = 1 });
         try import_inst_idx_for.put(ar, shape.qualified_name, @intCast(i));
@@ -2081,7 +2096,7 @@ pub fn buildComponentWithOptions(
             const type_idx = intrinsic_resource_alias.get(d.resource) orelse blk: {
                 try aliases.append(ar, .{ .instance_export = .{
                     .sort = .type,
-                    .instance_idx = d.owner_inst_idx,
+                    .instance_idx = d.owner_inst_idx.?,
                     .name = d.resource.name,
                 } });
                 try Section.appendAlias(&order, ar, aliases.items.len);
@@ -2144,7 +2159,8 @@ pub fn buildComponentWithOptions(
         .aliases = &aliases,
         .order = &order,
         .next_idx = &comp_type_idx,
-    }, decoded, &import_inst_idx_for, &exported_resource_type_idx);
+    }, decoded, &import_inst_idx_for);
+    try defineExportedResources(&world_types, decoded, &exported_resource_type_idx);
 
     // ── P3 async-intrinsic bundles (cataggar/wabt#263).
     //    Synthetic intrinsic import modules the guest core uses for the
@@ -2178,11 +2194,7 @@ pub fn buildComponentWithOptions(
         };
         var groups = std.ArrayList(ModuleGroup).empty;
         for (core_iface.imports) |im| {
-            if (im.kind != .func) continue;
-            if (!isAsyncIntrinsicModule(im.module_name) and
-                !(std.mem.startsWith(u8, im.module_name, "[export]") and
-                    std.mem.startsWith(u8, im.field_name, "[task-return]")) and
-                !std.mem.eql(u8, im.module_name, "[export]$root")) continue;
+            if (!isAsyncIntrinsic(im)) continue;
             var gi: ?usize = null;
             for (groups.items, 0..) |grp, k| {
                 if (std.mem.eql(u8, grp.module, im.module_name)) {
@@ -2591,20 +2603,10 @@ pub fn buildComponentWithOptions(
     };
     var captured_top_funcs = std.ArrayList(CapturedTopFunc).empty;
     for (decoded.func_externs) |fext| {
-        if (!fext.is_export) continue; // imports rejected before path selection
-        // Only top-level funcs whose signature is composed entirely of
+        // Only exported top-level funcs whose signature is composed entirely of
         // no-memory inline scalar primitives (and stays within the
-        // canonical flat-param/result limits) ride the fast path. Any
-        // `string` / compound (`list`/`tuple`/…) / handle / async value
-        // type would need its type hoisted+rebased into the wrapping
-        // component's type space and/or `(memory)`/`(realloc)` lift opts
-        // — neither of which this path emits for top-level funcs. The
-        // signature is appended verbatim below, so emitting a non-simple
-        // sig would dangle a `type_idx` into the wrong type space (an
-        // invalid component). Reject cleanly instead (a later phase may
-        // transcribe these). Func *imports* were already rejected.
-        if (!topLevelFuncSigIsSimple(fext.sig)) return error.UnsupportedShape;
-
+        // canonical flat-param/result limits) ride the fast path. For any other
+        // func, the shim path was selected above.
         try types.append(ar, .{ .func = fext.sig });
         try Section.appendType(&order, ar, types.items.len);
         const func_type_idx = comp_type_idx;
@@ -2860,13 +2862,9 @@ fn buildComponentShimFixup(
 
     const core_exports = try probeCoreExports(stripped_core);
 
-    // The shim/fixup path lifts top-level world func exports whose
-    // signature consists of simple inline scalars (matching the fast
-    // path). Func imports are already rejected before path selection;
-    // non-simple top-level func exports are rejected cleanly.
-    for (decoded.func_externs) |fext| {
-        if (!fext.is_export or !topLevelFuncSigIsSimple(fext.sig)) return error.UnsupportedShape;
-    }
+    // The functions that the world itself imports or exports are handled like
+    // those of two more interfaces, which come last.
+    const externs = try decoded.externsWithRoot(ar);
 
     // ── Phase 1: re-collect import shapes (same as the fast path).
     const resource_registry = try ResourceRegistry.init(ar, decoded);
@@ -2876,9 +2874,14 @@ fn buildComponentShimFixup(
         funcs: []const metadata_decode.FuncRef,
         ext_slots: []const metadata_decode.TypeSlot,
         inst_decls: []const ctypes.Decl,
+        attributes: []const ctypes.ExternNameAttribute,
+
+        fn isRoot(shape: @This()) bool {
+            return std.mem.eql(u8, shape.qualified_name, root_name);
+        }
     };
     var import_shapes = std.ArrayList(ImportShape).empty;
-    for (decoded.externs) |ext| {
+    for (externs) |ext| {
         if (ext.is_export) continue;
         var rs = std.ArrayList([]const u8).empty;
         for (ext.type_slots) |slot| switch (slot) {
@@ -2893,6 +2896,7 @@ fn buildComponentShimFixup(
             .funcs = ext.funcs,
             .ext_slots = ext.type_slots,
             .inst_decls = ext.inst_decls,
+            .attributes = ext.attributes,
         });
     }
 
@@ -3035,11 +3039,7 @@ fn buildComponentShimFixup(
         var modnames = std.ArrayList([]const u8).empty;
         var modfields = std.ArrayList(std.ArrayList([]const u8)).empty;
         for (core_iface.imports) |im| {
-            if (im.kind != .func) continue;
-            if (!isAsyncIntrinsicModule(im.module_name) and
-                !(std.mem.startsWith(u8, im.module_name, "[export]") and
-                    std.mem.startsWith(u8, im.field_name, "[task-return]")) and
-                !std.mem.eql(u8, im.module_name, "[export]$root")) continue;
+            if (!isAsyncIntrinsic(im)) continue;
             var gi: ?usize = null;
             for (modnames.items, 0..) |m, k| if (std.mem.eql(u8, m, im.module_name)) {
                 gi = k;
@@ -3059,7 +3059,7 @@ fn buildComponentShimFixup(
                 for (fsrc, 0..) |f, k| {
                     if (std.mem.startsWith(u8, f, "[task-return]")) {
                         const export_ref = f["[task-return]".len..];
-                        const needs_mem = taskReturnNeedsMemory(decoded.externs, decoded.world_decls, export_ref);
+                        const needs_mem = taskReturnNeedsMemory(externs, decoded.world_decls, export_ref);
                         fields[k] = .{
                             .name = f,
                             .is_mem_op = needs_mem,
@@ -3122,7 +3122,7 @@ fn buildComponentShimFixup(
                         else
                             try std.fmt.allocPrint(ar, "{s}#{s}", .{ namespace, fn_name });
                     } else module["[task-return]".len..];
-                    const needs_mem = taskReturnNeedsMemory(decoded.externs, decoded.world_decls, export_ref);
+                    const needs_mem = taskReturnNeedsMemory(externs, decoded.world_decls, export_ref);
                     fields[k] = .{ .name = f, .is_mem_op = needs_mem, .export_ref = export_ref };
                     if (needs_mem) {
                         fields[k].mem_op_slot = @intCast(async_memop_slots.items.len);
@@ -3151,7 +3151,7 @@ fn buildComponentShimFixup(
                     .fields = fields,
                 });
             } else if (std.mem.startsWith(u8, module, "[stream]")) {
-                const re = (try resolveElemSpec(ar, decoded.externs, module["[stream]".len..])) orelse
+                const re = (try resolveElemSpec(ar, externs, module["[stream]".len..])) orelse
                     return error.UnsupportedAsyncIntrinsic;
                 for (fsrc, 0..) |f, k| {
                     const mem_op = std.mem.eql(u8, f, "read") or std.mem.eql(u8, f, "write") or
@@ -3177,7 +3177,7 @@ fn buildComponentShimFixup(
                     .fields = fields,
                 });
             } else if (std.mem.startsWith(u8, module, "[future]")) {
-                const re = (try resolveElemSpec(ar, decoded.externs, module["[future]".len..])) orelse
+                const re = (try resolveElemSpec(ar, externs, module["[future]".len..])) orelse
                     return error.UnsupportedAsyncIntrinsic;
                 for (fsrc, 0..) |f, k| {
                     const mem_op = std.mem.eql(u8, f, "read") or std.mem.eql(u8, f, "write") or
@@ -3459,7 +3459,7 @@ fn buildComponentShimFixup(
             }
         }
     }
-    for (decoded.externs) |ext| {
+    for (externs) |ext| {
         if (!ext.is_export) continue;
         const lift_res = abi.TypeResolver{
             .inst_decls = ext.inst_decls,
@@ -3547,7 +3547,7 @@ fn buildComponentShimFixup(
     // first.
     var import_inst_idx_for = std.StringHashMapUnmanaged(u32).empty;
     for (import_shapes.items, 0..) |shape, i| {
-        try import_inst_idx_for.put(ar, shape.qualified_name, @intCast(i));
+        if (!shape.isRoot()) try import_inst_idx_for.put(ar, shape.qualified_name, @intCast(i));
     }
 
     // World-body resolution tables. The metadata's encoded world
@@ -3579,12 +3579,9 @@ fn buildComponentShimFixup(
                 try world_type_kind.append(ar, .other);
             },
         },
-        .import => |im| switch (im.desc) {
-            .instance => try world_inst_qname.append(ar, im.name),
-            else => {},
-        },
-        .@"export" => |e| switch (e.desc) {
-            .instance => try world_inst_qname.append(ar, e.name),
+        inline .import, .@"export" => |ext| switch (ext.desc) {
+            .instance => try world_inst_qname.append(ar, ext.name),
+            .type => try world_type_kind.append(ar, .other),
             else => {},
         },
     };
@@ -3689,6 +3686,7 @@ fn buildComponentShimFixup(
     };
 
     for (import_shapes.items) |shape| {
+        if (shape.isRoot()) continue;
         const rebased = try rebase_ctx.rebaseInstDecls(shape.inst_decls);
         try types.append(ar, .{ .instance = .{ .decls = rebased } });
         try Section.appendType(&order, ar, types.items.len);
@@ -3697,10 +3695,28 @@ fn buildComponentShimFixup(
         try imports.append(ar, .{
             .name = shape.qualified_name,
             .desc = .{ .instance = inst_type_idx },
+            .attributes = shape.attributes,
         });
         try order.append(ar, .{ .kind = .import, .start = @intCast(imports.items.len - 1), .count = 1 });
     }
     const import_inst_count: u32 = @intCast(imports.items.len);
+
+    // Import the types and functions of the world itself. Its types can come
+    // from the interfaces.
+    var world_types = try initInterfaceTypes(ar, .{
+        .ar = ar,
+        .types = &types,
+        .aliases = &aliases,
+        .order = &order,
+        .next_idx = &comp_type_idx,
+    }, decoded, &import_inst_idx_for);
+    try world_types.importRootTypes(&imports);
+    const root_func_count: u32 = @intCast(world_types.root_funcs[0].len);
+    for (world_types.root_funcs[0], 0..) |func, i| {
+        const type_idx = try world_types.funcType(decoded.externs.len, i);
+        try imports.append(ar, .{ .name = func.name, .desc = .{ .func = type_idx } });
+        try order.append(ar, .{ .kind = .import, .start = @intCast(imports.items.len - 1), .count = 1 });
+    }
 
     // ── #248/#250: resolve resource built-in intrinsic imports.
     //    Import-side group by import shape; export-side (`[export]…`)
@@ -3727,14 +3743,19 @@ fn buildComponentShimFixup(
 
     // ── Phase 4b: alias each wired imported func into the
     //    component-level func indexspace. These slots become the
-    //    `func_idx` operand of `canon.lower` in Phase 4f.
-    var comp_func_idx: u32 = 0;
+    //    `func_idx` operand of `canon.lower` in Phase 4f. The functions
+    //    that the world itself imports have the first slots already.
+    var comp_func_idx: u32 = root_func_count;
     const FuncAlias = struct { comp_func_idx: u32 };
     var func_alias_by_shape = try ar.alloc([]FuncAlias, import_shapes.items.len);
-    for (import_shapes.items, 0..) |_, i| {
+    for (import_shapes.items, 0..) |shape, i| {
         const wired = wired_by_shape[i];
         var slots = try ar.alloc(FuncAlias, wired.len);
         for (wired, 0..) |w, fi| {
+            if (shape.isRoot()) {
+                slots[fi] = .{ .comp_func_idx = @intCast(fi) };
+                continue;
+            }
             try aliases.append(ar, .{ .instance_export = .{
                 .sort = .func,
                 .instance_idx = @intCast(i),
@@ -3831,9 +3852,10 @@ fn buildComponentShimFixup(
         const idxs = try ar.alloc(u32, drops.len);
         for (drops, 0..) |d, di| {
             const type_idx = intrinsic_resource_alias.get(d.resource) orelse blk: {
+                const owner_inst_idx = d.owner_inst_idx orelse break :blk try world_types.rootResource(d.resource.name);
                 try aliases.append(ar, .{ .instance_export = .{
                     .sort = .type,
-                    .instance_idx = d.owner_inst_idx,
+                    .instance_idx = owner_inst_idx,
                     .name = d.resource.name,
                 } });
                 try Section.appendAlias(&order, ar, aliases.items.len);
@@ -3867,13 +3889,7 @@ fn buildComponentShimFixup(
         export_group_core_idxs[gi] = idxs;
     }
 
-    var world_types = try initInterfaceTypes(ar, .{
-        .ar = ar,
-        .types = &types,
-        .aliases = &aliases,
-        .order = &order,
-        .next_idx = &comp_type_idx,
-    }, decoded, &import_inst_idx_for, &exported_resource_type_idx);
+    try defineExportedResources(&world_types, decoded, &exported_resource_type_idx);
 
     // ── #263: async-intrinsic canons. No-memory ops (task.return,
     //    stream.{new,drop-readable,drop-writable}) are emitted now as
@@ -3886,7 +3902,7 @@ fn buildComponentShimFixup(
             .stream => {
                 const element: ?ctypes.ValType = if (grp.elem_slots) |eslots|
                     if (grp.elem_raw) |raw|
-                        try world_types.valType(externOfSlots(decoded.externs, eslots), raw)
+                        try world_types.valType(externOfSlots(externs, eslots), raw)
                     else
                         null
                 else
@@ -3922,7 +3938,7 @@ fn buildComponentShimFixup(
             .future => {
                 const element: ?ctypes.ValType = if (grp.elem_slots) |eslots|
                     if (grp.elem_raw) |raw|
-                        try world_types.valType(externOfSlots(decoded.externs, eslots), raw)
+                        try world_types.valType(externOfSlots(externs, eslots), raw)
                     else
                         null
                 else
@@ -4472,7 +4488,7 @@ fn buildComponentShimFixup(
     };
     var captured_funcs = std.ArrayList(CapturedFunc).empty;
 
-    for (decoded.externs, 0..) |ext, ext_idx| {
+    for (externs, 0..) |ext, ext_idx| {
         if (!ext.is_export) continue;
         const lift_resolver = abi.TypeResolver{
             .inst_decls = ext.inst_decls,
@@ -4480,7 +4496,10 @@ fn buildComponentShimFixup(
         };
         for (ext.funcs, 0..) |fn_ref, fn_idx| {
             const func_type_idx = try world_types.funcType(ext_idx, fn_idx);
-            const core_func_export_name = try std.fmt.allocPrint(ar, "{s}#{s}", .{ ext.qualified_name, fn_ref.name });
+            const core_func_export_name = if (ext_idx < decoded.externs.len)
+                try std.fmt.allocPrint(ar, "{s}#{s}", .{ ext.qualified_name, fn_ref.name })
+            else
+                fn_ref.name;
             const selected = try selectExportLift(
                 ar,
                 alloc,
@@ -4536,77 +4555,6 @@ fn buildComponentShimFixup(
         }
     }
 
-    const CapturedTopFunc = struct {
-        name: []const u8,
-        func_type_idx: u32,
-        core_func_alias_idx: u32,
-        lift_kind: ExportLiftKind,
-        callback_core_idx: ?u32,
-        post_return_core_idx: ?u32,
-    };
-    var captured_top_funcs = std.ArrayList(CapturedTopFunc).empty;
-    for (decoded.func_externs) |fext| {
-        if (!fext.is_export) continue;
-        if (!topLevelFuncSigIsSimple(fext.sig)) return error.UnsupportedShape;
-
-        try types.append(ar, .{ .func = fext.sig });
-        try Section.appendType(&order, ar, types.items.len);
-        const func_type_idx = comp_type_idx;
-        comp_type_idx += 1;
-
-        const selected = try selectExportLift(
-            ar,
-            alloc,
-            build_opts,
-            core,
-            fext.name,
-            .{ .func = fext.sig, .resolver = .{
-                .inst_decls = &.{},
-                .world_decls = decoded.world_decls,
-            } },
-            export_core_info.is_memory64,
-        );
-        try aliases.append(ar, .{ .instance_export = .{
-            .sort = .{ .core = .func },
-            .instance_idx = main_core_inst_idx,
-            .name = selected.core_name,
-        } });
-        try Section.appendAlias(&order, ar, aliases.items.len);
-        const cf_idx = core_func_idx;
-        core_func_idx += 1;
-        const callback_core_idx: ?u32 = if (selected.callback_name) |name| blk: {
-            try aliases.append(ar, .{ .instance_export = .{
-                .sort = .{ .core = .func },
-                .instance_idx = main_core_inst_idx,
-                .name = name,
-            } });
-            try Section.appendAlias(&order, ar, aliases.items.len);
-            const idx = core_func_idx;
-            core_func_idx += 1;
-            break :blk idx;
-        } else null;
-        const post_return_core_idx: ?u32 = if (selected.post_return_name) |name| blk: {
-            try aliases.append(ar, .{ .instance_export = .{
-                .sort = .{ .core = .func },
-                .instance_idx = main_core_inst_idx,
-                .name = name,
-            } });
-            try Section.appendAlias(&order, ar, aliases.items.len);
-            const idx = core_func_idx;
-            core_func_idx += 1;
-            break :blk idx;
-        } else null;
-
-        try captured_top_funcs.append(ar, .{
-            .name = fext.name,
-            .func_type_idx = func_type_idx,
-            .core_func_alias_idx = cf_idx,
-            .lift_kind = selected.kind,
-            .callback_core_idx = callback_core_idx,
-            .post_return_core_idx = post_return_core_idx,
-        });
-    }
-
     const lifts_start: u32 = @intCast(canons.items.len);
     for (captured_funcs.items) |cf| {
         var opts = try wabt.component.adapter.adapter.buildCanonLiftOpts(
@@ -4636,19 +4584,6 @@ fn buildComponentShimFixup(
             .opts = opts,
         } });
     }
-    for (captured_top_funcs.items) |cf| {
-        const opts = try buildFastLiftOpts(
-            ar,
-            cf.lift_kind,
-            cf.callback_core_idx,
-            cf.post_return_core_idx,
-        );
-        try canons.append(ar, .{ .lift = .{
-            .core_func_idx = cf.core_func_alias_idx,
-            .type_idx = cf.func_type_idx,
-            .opts = opts,
-        } });
-    }
     const lifts_count: u32 = @as(u32, @intCast(canons.items.len)) - lifts_start;
     if (lifts_count > 0) {
         try order.append(ar, .{ .kind = .canon, .start = lifts_start, .count = lifts_count });
@@ -4666,14 +4601,14 @@ fn buildComponentShimFixup(
         &exports,
     );
 
-    for (captured_top_funcs.items) |cf| {
-        const cfi = comp_func_idx;
-        comp_func_idx += 1;
+    // The functions that the world itself exports were lifted last.
+    for (world_types.root_funcs[1]) |func| {
         try exports.append(ar, .{
-            .name = cf.name,
+            .name = func.name,
             .desc = .{ .func = 0 },
-            .sort_idx = .{ .sort = .func, .idx = cfi },
+            .sort_idx = .{ .sort = .func, .idx = comp_func_idx },
         });
+        comp_func_idx += 1;
     }
 
     if (exports.items.len > 0) {
@@ -4809,9 +4744,7 @@ pub fn normalizeAsyncImportNames(arena: std.mem.Allocator, core_bytes: []const u
 
             const import = try imports.addOne(arena);
             import.* = .{ .names = names, .desc = body[desc_start..p] };
-            if (std.mem.startsWith(u8, names[0], "[export]") or
-                (std.mem.indexOfScalar(u8, names[0], '/') != null and names[0][0] != '['))
-            {
+            if (std.mem.startsWith(u8, names[0], "[export]") or (names[0].len != 0 and names[0][0] != '[')) {
                 import.intrinsic = parseAsyncFuncIntrinsic(names[1]);
                 if (import.intrinsic != null) any_renamed = true;
             }
@@ -5686,6 +5619,96 @@ test "buildComponent: top-level async exports resolve task.return on both paths"
             }
         }
     }
+}
+
+test "buildComponent: types, resources and functions of the world itself (#556)" {
+    const wit_source =
+        \\package t:t;
+        \\interface i { record p { x: u32 } resource q; f: func() -> q; }
+        \\world w {
+        \\    use i.{p, q};
+        \\    resource r { constructor(name: string); }
+        \\    record both { a: p, b: r }
+        \\    import take: func(a: both, b: borrow<q>) -> list<p>;
+        \\    import named: i;
+        \\    export give: func(a: list<p>) -> string;
+        \\}
+    ;
+    const core = try buildExportTestCore(testing.allocator, wit_source, "w", &.{
+        .{ .module = "$root", .field = "[constructor]r", .params = &.{ .i32, .i32 }, .results = &.{.i32} },
+        .{ .module = "$root", .field = "[resource-drop]r", .params = &.{.i32}, .results = &.{} },
+        .{ .module = "$root", .field = "take", .params = &.{ .i32, .i32, .i32, .i32 }, .results = &.{} },
+        .{ .module = "$root", .field = "[context-get-0]", .params = &.{}, .results = &.{.i32} },
+        .{ .module = "named", .field = "f", .params = &.{}, .results = &.{.i32} },
+    }, &.{
+        .{ .name = "give", .params = &.{ .i32, .i32 }, .results = &.{.i32} },
+        .{ .name = "cabi_post_give", .params = &.{.i32}, .results = &.{} },
+        .{ .name = "cabi_realloc", .params = &.{ .i32, .i32, .i32, .i32 }, .results = &.{.i32} },
+    }, true);
+    defer testing.allocator.free(core);
+    const bytes = try buildComponent(testing.allocator, core);
+    defer testing.allocator.free(bytes);
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const component = try loader.load(bytes, arena.allocator());
+    const names = [_][]const u8{ "t:t/i", "named", "p", "q", "r", "both", "[constructor]r", "take" };
+    try testing.expectEqual(names.len, component.imports.len);
+    for (component.imports, names) |import, name| try testing.expectEqualStrings(name, import.name);
+    try testing.expectEqualStrings("t:t/i", component.imports[1].attributes[0].implements);
+    try testing.expectEqual(1, component.exports.len);
+    try testing.expectEqualStrings("give", component.exports[0].name);
+
+    const main = for (component.core_instances) |instance| {
+        if (instance == .instantiate and instance.instantiate.module_idx == 0) break instance.instantiate;
+    } else unreachable;
+    try testing.expectEqual(3, main.args.len);
+    try testing.expectEqualStrings("named", main.args[1].name);
+    try testing.expectEqualStrings("$root", main.args[2].name);
+    var fields: std.StringHashMapUnmanaged(void) = .empty;
+    for (component.core_instances[main.args[2].instance_idx].exports) |func| try fields.put(arena.allocator(), func.name, {});
+    for ([_][]const u8{ "[constructor]r", "[resource-drop]r", "take", "[context-get-0]" }) |field| {
+        try testing.expect(fields.contains(field));
+    }
+}
+
+test "buildComponent: streams and futures in others have the numbers of wit-bindgen" {
+    const wit_source =
+        \\package t:t;
+        \\interface i { record r { a: future<u64> } }
+        \\world w { use i.{r}; import f: async func(a: future<stream<u8>>, b: stream<r>); }
+    ;
+    const core = try buildExportTestCore(testing.allocator, wit_source, "w", &.{
+        .{ .module = "$root", .field = "[stream-drop-readable-0]f", .params = &.{.i32}, .results = &.{} },
+        .{ .module = "$root", .field = "[future-drop-readable-1]f", .params = &.{.i32}, .results = &.{} },
+        .{ .module = "$root", .field = "[future-drop-readable-2]f", .params = &.{.i32}, .results = &.{} },
+        .{ .module = "$root", .field = "[stream-drop-readable-3]f", .params = &.{.i32}, .results = &.{} },
+    }, &.{}, true);
+    defer testing.allocator.free(core);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const component = try loader.load(
+        try buildComponent(arena.allocator(), try normalizeAsyncImportNames(arena.allocator(), core)),
+        arena.allocator(),
+    );
+    const Channel = struct { is_future: bool, element: ctypes.ValType };
+    var channels: std.ArrayList(Channel) = .empty;
+    for (component.canons) |canon| {
+        const type_idx = switch (canon) {
+            .future_drop_readable, .stream_drop_readable => |type_idx| type_idx,
+            else => continue,
+        };
+        try channels.append(arena.allocator(), switch (component.types[component.type_indexspace[type_idx].type_def]) {
+            .future => |future| .{ .is_future = true, .element = future.element.? },
+            .stream => |stream| .{ .is_future = false, .element = stream.element.? },
+            else => unreachable,
+        });
+    }
+    try testing.expectEqual(4, channels.items.len);
+    try testing.expectEqualDeep(Channel{ .is_future = false, .element = .u8 }, channels.items[0]);
+    try testing.expect(channels.items[1].is_future and channels.items[1].element == .type_idx);
+    try testing.expectEqualDeep(Channel{ .is_future = true, .element = .u64 }, channels.items[2]);
+    try testing.expect(!channels.items[3].is_future and channels.items[3].element == .type_idx);
 }
 
 test "buildComponent: top-level plain async export that calls task.return gets migration error" {
@@ -7851,14 +7874,15 @@ test "buildComponent: import and export channel intrinsics stay distinct with re
 
         const metadata = (try metadata_decode.extractFromCoreWasm(normalized)).?;
         const decoded = try metadata_decode.decode(arena.allocator(), metadata.payload);
+        const externs = try decoded.externsWithRoot(arena.allocator());
         const import_elem = (try resolveAsyncRef(
             arena.allocator(),
-            decoded.externs,
+            externs,
             "test:both/api@0.1.0#st#0",
         )).?;
         const export_elem = (try resolveAsyncRef(
             arena.allocator(),
-            decoded.externs,
+            externs,
             "[export]test:both/api@0.1.0#st#0",
         )).?;
         try testing.expect(import_elem.slots.ptr != export_elem.slots.ptr);
@@ -7867,6 +7891,48 @@ test "buildComponent: import and export channel intrinsics stay distinct with re
         defer testing.allocator.free(component);
         try expectLiftOpts(component, true, true);
     }
+}
+
+test "resolveAsyncRef: streams and futures have the numbers of wit-bindgen" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const payload = try wabt.component.wit.metadata_encode.encodeWorldFromSource(arena,
+        \\package t:t;
+        \\interface types {
+        \\  record r { a: future<u8>, b: list<stream<string>> }
+        \\  type optional = option<r>;
+        \\}
+        \\interface api {
+        \\  use types.{r, optional as o};
+        \\  variant v { none, a(stream<u16>), b(result<future<char>, stream<bool>>) }
+        \\  type alias = v;
+        \\  nested: func(x: future<future<u32>>, y: u32) -> stream<u8>;
+        \\  compound: func(x: stream<alias>, y: tuple<future<s8>, future<s8>>) -> option<stream<stream>>;
+        \\  used: async func(x: future<r>) -> o;
+        \\}
+        \\world w { import api; export api; }
+    , "w");
+    const decoded = try metadata_decode.decode(arena, payload);
+    const externs = try decoded.externsWithRoot(arena);
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "nested", "future u32, future type_idx, stream u8" },
+        .{ "compound", "stream u16, future char, stream bool, stream type_idx, future s8, future s8, stream, stream type_idx" },
+        .{ "used", "future u8, stream string, future type_idx, future u8, stream string" },
+    }) |case| for ([_][]const u8{ "", "[export]" }) |side| {
+        const func, const expected = case;
+        var found: std.Io.Writer.Allocating = .init(arena);
+        const w = &found.writer;
+        for (0..100) |i| {
+            const spec = try std.fmt.allocPrint(arena, "{s}t:t/api#{s}#{d}", .{ side, func, i });
+            const ref = try resolveAsyncRef(arena, externs, spec) orelse break;
+            if (i != 0) try w.writeAll(", ");
+            try w.writeAll(if (ref.is_future) "future" else "stream");
+            if (ref.element) |element| try w.print(" {t}", .{element});
+        }
+        try testing.expectEqualStrings(expected, found.written());
+    };
 }
 
 test "validateGuestImportSigs: all-i32 error-code import is rejected (#244)" {

@@ -78,6 +78,17 @@ pub const ListType = struct {
     element: ValType,
 };
 
+/// `(list T N)`, a list that always has `len` elements.
+pub const FixedListType = struct {
+    element: ValType,
+    len: u32,
+};
+
+pub const MapType = struct {
+    key: ValType,
+    value: ValType,
+};
+
 pub const TupleType = struct {
     fields: []const ValType,
 };
@@ -193,6 +204,8 @@ pub const TypeDef = union(enum) {
     record: RecordType,
     variant: VariantType,
     list: ListType,
+    fixed_list: FixedListType,
+    map: MapType,
     tuple: TupleType,
     flags: FlagsType,
     enum_: EnumType,

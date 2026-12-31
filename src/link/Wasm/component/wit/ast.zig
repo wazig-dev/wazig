@@ -45,6 +45,15 @@ pub const Type = union(enum) {
     char,
     string,
     list: *const Type,
+    /// `list<T, N>`, a list that always has `len` elements.
+    fixed_list: struct {
+        element: *const Type,
+        len: u32,
+    },
+    map: struct {
+        key: *const Type,
+        value: *const Type,
+    },
     option: *const Type,
     result: struct {
         ok: ?*const Type,
@@ -199,6 +208,9 @@ pub const WorldExtern = union(enum) {
     /// `import pkg:name/iface@semver;` — an interface ref import.
     interface_ref: struct {
         docs: []const u8 = "",
+        /// The name in `import name: iface;`. The world can have the same interface under
+        /// several names.
+        name: ?[]const u8 = null,
         ref: InterfaceRef,
     },
 };
@@ -219,8 +231,18 @@ pub const World = struct {
 pub const TopLevelItem = union(enum) {
     interface: Interface,
     world: World,
-    /// `use pkg:name/iface.{a, b};` at the package level.
-    use: Use,
+    /// `use pkg:name/iface as name;` at the package level.
+    use: TopLevelUse,
+};
+
+/// Gives an interface or world a name in the rest of the package.
+pub const TopLevelUse = struct {
+    from: InterfaceRef,
+    rename: ?[]const u8 = null,
+
+    pub fn visibleName(use: TopLevelUse) []const u8 {
+        return use.rename orelse use.from.name;
+    }
 };
 
 pub const Document = struct {

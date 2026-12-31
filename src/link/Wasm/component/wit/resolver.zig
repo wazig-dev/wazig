@@ -156,50 +156,47 @@ pub const Resolver = struct {
     /// Falls back to `self.main` if `ctx_pkg` is null or doesn't
     /// contain the named interface. Same package matched (relaxed
     /// version compare) as `findInterfaceWithPkg`.
-    pub fn findInterfaceWithPkgCtx(self: Resolver, ref: ast.InterfaceRef, ctx_pkg: ?ast.PackageId) ?Lookup {
-        if (ref.package == null) {
-            if (ctx_pkg) |cp| {
-                if (self.main.package) |mp| {
-                    if (packageMatches(mp, cp)) {
-                        if (lookupInDoc(self.main, ref.name)) |hit| return hit;
-                    }
-                }
-                for (self.deps) |dep| {
-                    if (dep.package) |dp| {
-                        if (packageMatches(dp, cp)) {
-                            if (lookupInDoc(dep, ref.name)) |hit| return hit;
-                        }
-                    }
-                }
-                // Fall through to the original main-only lookup.
-            }
-            if (lookupInDoc(self.main, ref.name)) |hit| return hit;
-            if (self.main.package) |mp| {
-                for (self.deps) |dep| {
-                    if (dep.package) |dp| {
-                        if (packageMatches(dp, mp)) {
-                            if (lookupInDoc(dep, ref.name)) |hit| return hit;
-                        }
-                    }
-                }
-            }
-            return null;
-        }
+    pub fn findInterfaceWithPkgCtx(self: Resolver, short_ref: ast.InterfaceRef, ctx_pkg: ?ast.PackageId) ?Lookup {
+        return self.find(Lookup, short_ref, ctx_pkg, lookupInDoc);
+    }
 
-        const target_pkg = ref.package.?;
-        if (self.main.package) |mp| {
-            if (packageMatches(mp, target_pkg)) {
-                if (lookupInDoc(self.main, ref.name)) |hit| return hit;
-            }
-        }
-        for (self.deps) |dep| {
-            if (dep.package) |dp| {
-                if (packageMatches(dp, target_pkg)) {
-                    if (lookupInDoc(dep, ref.name)) |hit| return hit;
-                }
-            }
+    /// Looks up an interface or a world.
+    fn find(
+        self: Resolver,
+        comptime T: type,
+        short_ref: ast.InterfaceRef,
+        ctx_pkg: ?ast.PackageId,
+        comptime findInDoc: fn (ast.Document, []const u8) ?T,
+    ) ?T {
+        const ref = self.followUse(short_ref, ctx_pkg);
+        if (ref.package) |pkg| return self.findInPackage(T, pkg, ref.name, findInDoc);
+        if (ctx_pkg) |pkg| if (self.findInPackage(T, pkg, ref.name, findInDoc)) |hit| return hit;
+        if (findInDoc(self.main, ref.name)) |hit| return hit;
+        return self.findInPackage(T, self.main.package orelse return null, ref.name, findInDoc);
+    }
+
+    fn findInPackage(
+        self: Resolver,
+        comptime T: type,
+        pkg: ast.PackageId,
+        name: []const u8,
+        comptime findInDoc: fn (ast.Document, []const u8) ?T,
+    ) ?T {
+        for ([_]Match{ .exact, .relaxed }) |match| {
+            if (documentMatches(self.main, pkg, match)) if (findInDoc(self.main, name)) |hit| return hit;
+            for (self.deps) |dep| if (documentMatches(dep, pkg, match)) {
+                if (findInDoc(dep, name)) |hit| return hit;
+            };
         }
         return null;
+    }
+
+    /// What `ref` stands for if it is a name that a `use` gives to an interface or world of another
+    /// package, else `ref`.
+    pub fn followUse(self: Resolver, ref: ast.InterfaceRef, ctx_pkg: ?ast.PackageId) ast.InterfaceRef {
+        if (ref.package != null) return ref;
+        const pkg = ctx_pkg orelse self.main.package orelse return ref;
+        return self.findInPackage(ast.InterfaceRef, pkg, ref.name, findUseInDoc) orelse ref;
     }
 
     pub const Lookup = struct {
@@ -256,50 +253,8 @@ pub const Resolver = struct {
         return self.findWorldCtx(ref, null);
     }
 
-    pub fn findWorldCtx(self: Resolver, ref: ast.InterfaceRef, ctx_pkg: ?ast.PackageId) ?WorldLookup {
-        if (ref.package == null) {
-            if (ctx_pkg) |cp| {
-                if (self.main.package) |mp| {
-                    if (packageMatches(mp, cp)) {
-                        if (findWorldInDoc(self.main, ref.name)) |w| return .{ .world = w, .pkg = mp };
-                    }
-                }
-                for (self.deps) |dep| {
-                    if (dep.package) |dp| {
-                        if (packageMatches(dp, cp)) {
-                            if (findWorldInDoc(dep, ref.name)) |w| return .{ .world = w, .pkg = dp };
-                        }
-                    }
-                }
-            }
-            if (findWorldInDoc(self.main, ref.name)) |w| {
-                return .{ .world = w, .pkg = self.main.package orelse return null };
-            }
-            if (self.main.package) |mp| {
-                for (self.deps) |dep| {
-                    if (dep.package) |dp| {
-                        if (packageMatches(dp, mp)) {
-                            if (findWorldInDoc(dep, ref.name)) |w| return .{ .world = w, .pkg = dp };
-                        }
-                    }
-                }
-            }
-            return null;
-        }
-        const target_pkg = ref.package.?;
-        if (self.main.package) |mp| {
-            if (packageMatches(mp, target_pkg)) {
-                if (findWorldInDoc(self.main, ref.name)) |w| return .{ .world = w, .pkg = mp };
-            }
-        }
-        for (self.deps) |dep| {
-            if (dep.package) |dp| {
-                if (packageMatches(dp, target_pkg)) {
-                    if (findWorldInDoc(dep, ref.name)) |w| return .{ .world = w, .pkg = dp };
-                }
-            }
-        }
-        return null;
+    pub fn findWorldCtx(self: Resolver, short_ref: ast.InterfaceRef, ctx_pkg: ?ast.PackageId) ?WorldLookup {
+        return self.find(WorldLookup, short_ref, ctx_pkg, findWorldInDoc);
     }
 
     pub const WorldLookup = struct {
@@ -308,9 +263,20 @@ pub const Resolver = struct {
     };
 };
 
-fn findWorldInDoc(doc: ast.Document, name: []const u8) ?ast.World {
+fn findWorldInDoc(doc: ast.Document, name: []const u8) ?Resolver.WorldLookup {
     for (doc.items) |it| {
-        if (it == .world and std.mem.eql(u8, it.world.name, name)) return it.world;
+        if (it == .world and std.mem.eql(u8, it.world.name, name))
+            return .{ .world = it.world, .pkg = doc.package orelse return null };
+    }
+    return null;
+}
+
+fn findUseInDoc(doc: ast.Document, name: []const u8) ?ast.InterfaceRef {
+    for (doc.items) |it| {
+        if (it != .use or !std.mem.eql(u8, it.use.visibleName(), name)) continue;
+        var target = it.use.from;
+        if (target.package == null) target.package = doc.package;
+        return target;
     }
     return null;
 }
@@ -376,6 +342,10 @@ const TypeScope = struct {
         return switch (a_type) {
             .bool, .u8, .u16, .u32, .u64, .s8, .s16, .s32, .s64, .f32, .f64, .char, .string, .error_context => true,
             .list => |element| a.sameType(element.*, b, b_type.list.*, depth - 1),
+            .fixed_list => |list| list.len == b_type.fixed_list.len and
+                a.sameType(list.element.*, b, b_type.fixed_list.element.*, depth - 1),
+            .map => |map| a.sameType(map.key.*, b, b_type.map.key.*, depth - 1) and
+                a.sameType(map.value.*, b, b_type.map.value.*, depth - 1),
             .option => |payload| a.sameType(payload.*, b, b_type.option.*, depth - 1),
             .result => |result| a.sameOptionalType(result.ok, b, b_type.result.ok, depth - 1) and
                 a.sameOptionalType(result.err, b, b_type.result.err, depth - 1),
@@ -453,6 +423,19 @@ fn packageMatches(have: ast.PackageId, want: ast.PackageId) bool {
     const have_v = have.version orelse return true;
     const want_v = want.version orelse return true;
     return std.mem.eql(u8, have_v, want_v);
+}
+
+/// The WIT of the user can have a package with several versions and without one, so `exact` is tried
+/// before `relaxed`. A package of the user is preferred to a bundled one, also if it has no version.
+const Match = enum { exact, relaxed };
+
+fn documentMatches(doc: ast.Document, want: ast.PackageId, match: Match) bool {
+    const have = doc.package orelse return false;
+    if (!packageMatches(have, want)) return false;
+    return switch (match) {
+        .exact => !doc.is_bundled and (have.version == null) == (want.version == null),
+        .relaxed => true,
+    };
 }
 
 // ── source combiner ─────────────────────────────────────────────────────────
@@ -1147,6 +1130,36 @@ test "resolver: a WASI package of the user is merged with the bundled one" {
     const any_version: ast.PackageId = .{ .namespace = "wasi", .name = "cli" };
     const stdout = res.findInterfaceWithPkg(.{ .package = any_version, .name = "stdout" }).?;
     try std.testing.expectEqualStrings("0.2.6", stdout.pkg.version.?);
+}
+
+test "resolver: a package with a version next to one without" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const allocator = ar.allocator();
+
+    const main = try parser.parse(allocator, "package a:b; world w { }", null);
+    var deps: [3]ast.Document = undefined;
+    for (&deps, [_][]const u8{
+        "package a:c; use a:d/other as o; interface i { none: func(); } interface only-here { } world v { import i; }",
+        "package a:c@1.0.0; interface i { one: func(); } world v { import i; }",
+        "package a:c@2.0.0; use a:e/other as o; interface i { two: func(); } world v { import i; }",
+    }) |*dep, source| dep.* = try parser.parse(allocator, source, null);
+    const res = try finishWithEmbedded(allocator, main, &deps);
+
+    for ([_]?[]const u8{ null, "1.0.0", "2.0.0" }, [_][]const u8{ "none", "one", "two" }) |version, func| {
+        const pkg: ast.PackageId = .{ .namespace = "a", .name = "c", .version = version };
+        const world = res.findWorld(.{ .package = pkg, .name = "v" }).?;
+        try std.testing.expectEqualDeep(pkg, world.pkg);
+        // Also if the package is only known from where the name is.
+        for ([_]?Resolver.Lookup{
+            res.findInterfaceWithPkg(.{ .package = pkg, .name = "i" }),
+            res.findInterfaceWithPkgCtx(world.world.items[0].import.interface_ref.ref, world.pkg),
+        }) |hit| try std.testing.expectEqualStrings(func, hit.?.iface.items[0].func.name);
+    }
+    const second: ast.PackageId = .{ .namespace = "a", .name = "c", .version = "2.0.0" };
+    try std.testing.expectEqualStrings("e", res.followUse(.{ .name = "o" }, second).package.?.name);
+    // If only the package without a version has it, that one is used.
+    try std.testing.expect(res.findInterface(.{ .package = second, .name = "only-here" }) != null);
 }
 
 test "resolver: types that a bundled interface can use" {

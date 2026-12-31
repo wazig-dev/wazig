@@ -419,6 +419,16 @@ fn writeTypeDef(w: *Writer, td: ctypes.TypeDef) EncodeError!void {
             try w.appendByte(0x70);
             try writeValType(w, l.element);
         },
+        .fixed_list => |l| {
+            try w.appendByte(0x67);
+            try writeValType(w, l.element);
+            try w.writeU32Leb(l.len);
+        },
+        .map => |m| {
+            try w.appendByte(0x63);
+            try writeValType(w, m.key);
+            try writeValType(w, m.value);
+        },
         .tuple => |t| {
             try w.appendByte(0x6F);
             if (t.fields.len > std.math.maxInt(u32)) return error.ValueTooLarge;

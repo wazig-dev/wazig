@@ -1,0 +1,39 @@
+package test:items;
+
+interface shapes {
+  record point { x: s32, y: s32 }
+  center: func(points: list<point>) -> point;
+}
+
+world exporter {
+  use shapes.{point};
+  enum mood { glad, sad }
+  record person { name: string, place: point }
+
+  export greet: func(who: person, how: mood) -> string;
+  export sum: func(points: list<point>) -> point;
+  export tally: interface {
+    resource counter {
+      constructor(start: s32) -> result<counter, string>;
+      next: func() -> s32;
+    }
+  }
+}
+
+world importer {
+  use shapes.{point as spot};
+  resource log {
+    constructor(name: string) -> result<log, string>;
+    write: func(place: spot);
+  }
+  record entry { place: spot, to: log }
+
+  import add: func(what: entry) -> list<spot>;
+  import other: interface {
+    use shapes.{point};
+    move: func(by: point) -> point;
+  }
+  import second-shapes: shapes;
+  import count: func(words: map<string, u32>, limits: list<u32, 2>) -> u32;
+  export run: func();
+}
