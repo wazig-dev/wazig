@@ -124,6 +124,7 @@ pub fn build(b: *std.Build) void {
         for ([_][]const u8{ "-DNAME=first", "-DNAME=second" }) |define| externs.root_module.linkLibrary(
             addLibrary(b, target, optimize, "library.c", &.{ "-ffunction-sections", define }),
         );
+        for ([_][]const u8{ "names.s", "symbols.s" }) |path| externs.root_module.addAssemblyFile(b.path(path));
         externs.root_module.addObjectFile(counter.getEmittedBin());
         _ = externs.getEmittedBin();
         test_step.dependOn(&externs.step);
@@ -132,6 +133,7 @@ pub fn build(b: *std.Build) void {
             \\weak 5 true
             \\import true
             \\thread-local 4 5
+            \\symbols 3999 5999
             \\
         );
 

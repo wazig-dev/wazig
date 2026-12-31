@@ -3,6 +3,7 @@ const std = @import("std");
 extern fn first() c_int;
 extern fn second() c_int;
 extern fn next() i32;
+extern const last_symbols: extern struct { weak: *const u32, local: *const u32 };
 extern "kernel32" fn GetCurrentThreadId() callconv(.winapi) u32;
 
 const Function = fn () callconv(.c) c_int;
@@ -36,5 +37,6 @@ pub fn main() !void {
     });
     try stdout.interface.print("import {}\n", .{imported() == GetCurrentThreadId()});
     try stdout.interface.print("thread-local {d} {d}\n", .{ next(), next() });
+    try stdout.interface.print("symbols {d} {d}\n", .{ last_symbols.weak.*, last_symbols.local.* });
     try stdout.interface.flush();
 }

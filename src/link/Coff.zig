@@ -4363,6 +4363,8 @@ fn loadObject(
     };
     defer gpa.free(string_table);
 
+    // This is only an estimate. In the string table, a name can be the end of a longer one, like `name` and
+    // `.text$name`.
     try coff.ensureManyUnusedStringCapacity(
         header.number_of_sections + header.number_of_symbols,
         header.number_of_sections * 9 +
@@ -4452,8 +4454,8 @@ fn loadObject(
                 const name = try gpa.dupe(u8, section_name_slice);
                 defer gpa.free(name);
                 name[".ctors".len] = '$';
-                break :name coff.getOrPutStringAssumeCapacity(name);
-            } else coff.getOrPutStringAssumeCapacity(section_name_slice);
+                break :name try coff.getOrPutString(name);
+            } else try coff.getOrPutString(section_name_slice);
 
             if (section.header.pointer_to_linenumbers +
                 @as(u32, section.header.number_of_linenumbers) * std.coff.LineNumber.sizeOf() > fl.size)
@@ -4590,7 +4592,7 @@ fn loadObject(
                 .WEAK_EXTERNAL => true,
                 .EXTERNAL => symbol.section_number != .UNDEFINED,
                 else => false,
-            }) try coff.ensureMemberSymbol(mi, coff.getOrPutStringAssumeCapacity(name));
+            }) try coff.ensureMemberSymbol(mi, try coff.getOrPutString(name));
 
             continue;
         }
@@ -4747,7 +4749,8 @@ fn loadObject(
         };
 
         for (values, 0..) |value, i| {
-            if (section_number == .ABSOLUTE)
+            // Other symbols are counted with their section, if that is included.
+            if (section_number == .ABSOLUTE or value == .weak_external)
                 num_included_symbols += 1;
 
             switch (value) {
@@ -4767,7 +4770,7 @@ fn loadObject(
                 .weak_external_aux => {},
             }
 
-            const symbol_name = coff.getOrPutStringAssumeCapacity(name);
+            const symbol_name = try coff.getOrPutString(name);
             pending_symbols.putAssumeCapacity(symbol_i + @as(u32, @intCast(i)), .{
                 .name = symbol_name,
                 .value = value,
