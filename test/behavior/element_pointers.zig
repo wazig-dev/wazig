@@ -165,3 +165,24 @@ test "comptime-known pointers far from a global" {
         try expectEqual(base + offset, @intFromPtr(table.from_global[i]));
     }
 }
+
+test "fields far from the start of a struct" {
+    if (@bitSizeOf(usize) < 64) return error.SkipZigTest;
+
+    const base = 1 << 40;
+    inline for (.{ (1 << 24) - 64, 1 << 24, 1 << 28 }) |size| {
+        const Large = extern struct { bytes: [size]u8, first: u64, last: [4]u32 };
+        const S = struct {
+            noinline fn last(large: *Large) *[4]u32 {
+                return &large.last;
+            }
+            noinline fn parent(field: *[4]u32) *Large {
+                return @alignCast(@fieldParentPtr("last", field));
+            }
+        };
+        const large: *Large = @ptrFromInt(base);
+        try expectEqual(base + size + 8, @intFromPtr(S.last(large)));
+        try expectEqual(base, @intFromPtr(S.parent(S.last(large))));
+        try expectEqual(base + size + 12, @intFromPtr(&S.last(large)[1]));
+    }
+}
