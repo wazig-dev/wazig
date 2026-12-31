@@ -68,6 +68,7 @@ pub fn build(b: *std.Build) void {
     addStdinTests(b, optimize, link_step, run_step);
     addFilesTests(b, optimize, link_step, run_step);
     addFcloseThreadsTest(b, optimize, link_step, run_step);
+    addExitTests(b, optimize, link_step, run_step);
 
     @import("headers.zig").addTests(b, link_step);
     run_step.dependOn(link_step);
@@ -655,6 +656,35 @@ fn addFcloseThreadsTest(
     run.addArtifactArg(exe);
     run.expectStdOutEqual("ok\n");
     run_step.dependOn(&run.step);
+}
+
+/// With the same files as the test for musl.
+fn addExitTests(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    link_step: *std.Build.Step,
+    run_step: *std.Build.Step,
+) void {
+    for ([_]std.Target.Os.Tag{ .wasi, .wasip2, .wasip3 }) |os_tag| {
+        const exe = b.addExecutable(.{
+            .name = b.fmt("exit-{t}", .{os_tag}),
+            .root_module = b.createModule(.{
+                .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = os_tag }),
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        });
+        exe.root_module.addCSourceFile(.{ .file = b.path("../musl_start/exit.c") });
+        exe.root_module.addCSourceFile(.{
+            .file = b.path("../musl_start/exit.cpp"),
+            .flags = &.{ "-fno-exceptions", "-fno-threadsafe-statics" },
+        });
+        link_step.dependOn(&exe.step);
+
+        const run = if (os_tag == .wasip3) addRunPreview3(b, exe, null) else b.addRunArtifact(exe);
+        run.expectStdOutEqual("ok\n");
+        run_step.dependOn(&run.step);
+    }
 }
 
 fn addSetjmpTests(

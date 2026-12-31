@@ -115,19 +115,19 @@ fn at_quick_exit(func: ?*const fn () callconv(.c) void) callconv(.c) c_int {
 
 fn __funcs_on_exit() callconv(.c) void {
     lock(&ae_lock);
-    var head = ae_head;
-    var slot = ae_slot;
-    while (head) |h| {
-        while (slot > 0) {
-            slot -= 1;
-            const func = h.f[@intCast(slot)];
-            const arg = h.a[@intCast(slot)];
-            unlock(&ae_lock);
-            if (func) |f| f(arg);
-            lock(&ae_lock);
+    // A function can register other ones, or call `exit`. So each iteration reads the variables again.
+    while (ae_head) |head| {
+        if (ae_slot == 0) {
+            ae_head = head.next orelse break;
+            ae_slot = COUNT;
+            continue;
         }
-        head = h.next;
-        slot = COUNT;
+        ae_slot -= 1;
+        const func = head.f[@intCast(ae_slot)];
+        const arg = head.a[@intCast(ae_slot)];
+        unlock(&ae_lock);
+        if (func) |f| f(arg);
+        lock(&ae_lock);
     }
     unlock(&ae_lock);
 }

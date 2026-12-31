@@ -22,12 +22,13 @@ pub fn build(b: *std.Build) void {
         addFunctionsTest(b, test_step, "soft_float", arch, .musl, &.{});
         addFunctionsTest(b, test_step, "old_kernel", arch, .musl, &.{});
         addFunctionsTest(b, test_step, "on_demand", arch, .musl, &.{});
+        addFunctionsTest(b, test_step, "exit", arch, .musl, &.{});
     }
     if (b.option(bool, "qemu-user-static", "Also run programs for aarch64 and mips with QEMU") orelse false) {
         // Some kernels for aarch64 have pages of 64 KiB. Without a reserved address range, QEMU looks for
         // free addresses by trial and error. If its pages are larger than those of the host, it sometimes
         // finds none, and `mmap` fails.
-        for ([_][]const u8{ "functions", "on_demand" }) |name| {
+        for ([_][]const u8{ "functions", "on_demand", "exit" }) |name| {
             addFunctionsTest(b, test_step, name, .aarch64, .musl, &.{ "qemu-aarch64-static", "-R", "8G", "-p", "65536" });
             addFunctionsTest(b, test_step, name, .mips, .musleabihf, &.{"qemu-mips-static"});
         }
@@ -96,6 +97,7 @@ fn addFunctionsTest(
     emulator: []const []const u8,
 ) void {
     const is_soft_float = std.mem.eql(u8, name, "soft_float");
+    const is_exit = std.mem.eql(u8, name, "exit");
     const target = b.resolveTargetQuery(.{
         .cpu_arch = arch,
         .cpu_features_add = if (is_soft_float) std.Target.x86.featureSet(&.{.soft_float}) else .empty,
@@ -126,10 +128,16 @@ fn addFunctionsTest(
 
     for ([_]*std.Build.Step.Compile{ c_program, zig_program }) |program| {
         if (is_soft_float) program.root_module.addCSourceFile(.{ .file = b.path("variadic.cpp") });
+        // So it needs nothing from libc++.
+        if (is_exit) program.root_module.addCSourceFile(.{
+            .file = b.path("exit.cpp"),
+            .flags = &.{ "-fno-exceptions", "-fno-threadsafe-statics" },
+        });
         const run = std.Build.Step.Run.create(b, b.fmt("run {s}", .{program.name}));
         run.addArgs(emulator);
         run.addArtifactArg(program);
         run.expectExitCode(0);
+        if (is_exit) run.expectStdOutEqual("ok\n");
         test_step.dependOn(&run.step);
     }
 }
