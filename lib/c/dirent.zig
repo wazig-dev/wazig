@@ -93,6 +93,8 @@ extern "c" fn strcoll(a: [*:0]const u8, b: [*:0]const u8) c_int;
 extern "c" fn strverscmp(a: [*:0]const u8, b: [*:0]const u8) c_int;
 extern "c" fn memcpy(dest: *anyopaque, src: *const anyopaque, n: usize) *anyopaque;
 extern "c" fn qsort(base: *anyopaque, nmemb: usize, size: usize, compar: *const anyopaque) void;
+extern "c" fn __lock(lock: *c_int) void;
+extern "c" fn __unlock(lock: *c_int) void;
 
 const FD_CLOEXEC = 1;
 const SEEK_SET = 0;
@@ -137,7 +139,8 @@ fn fdopendir(fd: c_int) callconv(.c) ?*DIR {
 }
 
 fn readdir_r(dir: *DIR, buf: *dirent, result: *?*dirent) callconv(.c) c_int {
-    // Simplified: no lock (matching musl's LOCK/UNLOCK which is a spin lock)
+    __lock(&dir.lock[0]);
+    defer __unlock(&dir.lock[0]);
     const errno_save = std.c._errno().*;
     std.c._errno().* = 0;
     const de = readdir(dir);
@@ -154,6 +157,8 @@ fn readdir_r(dir: *DIR, buf: *dirent, result: *?*dirent) callconv(.c) c_int {
 }
 
 fn rewinddir(dir: *DIR) callconv(.c) void {
+    __lock(&dir.lock[0]);
+    defer __unlock(&dir.lock[0]);
     _ = lseek(dir.fd, 0, SEEK_SET);
     dir.buf_pos = 0;
     dir.buf_end = 0;
@@ -161,6 +166,8 @@ fn rewinddir(dir: *DIR) callconv(.c) void {
 }
 
 fn seekdir(dir: *DIR, off: c_long) callconv(.c) void {
+    __lock(&dir.lock[0]);
+    defer __unlock(&dir.lock[0]);
     dir.tell = lseek(dir.fd, @intCast(off), SEEK_SET);
     dir.buf_pos = 0;
     dir.buf_end = 0;

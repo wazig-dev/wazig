@@ -25,12 +25,13 @@ pub fn build(b: *std.Build) void {
         addFunctionsTest(b, test_step, "exit", arch, .musl, &.{});
         addFunctionsTest(b, test_step, "exit_too_late", arch, .musl, &.{});
         addFunctionsTest(b, test_step, "weak", arch, .musl, &.{});
+        addFunctionsTest(b, test_step, "locks", arch, .musl, &.{});
     }
     if (b.option(bool, "qemu-user-static", "Also run programs for aarch64 and mips with QEMU") orelse false) {
         // Some kernels for aarch64 have pages of 64 KiB. Without a reserved address range, QEMU looks for
         // free addresses by trial and error. If its pages are larger than those of the host, it sometimes
         // finds none, and `mmap` fails.
-        for ([_][]const u8{ "functions", "on_demand", "exit", "weak" }) |name| {
+        for ([_][]const u8{ "functions", "on_demand", "exit", "weak", "locks" }) |name| {
             addFunctionsTest(b, test_step, name, .aarch64, .musl, &.{ "qemu-aarch64-static", "-R", "8G", "-p", "65536" });
             addFunctionsTest(b, test_step, name, .mips, .musleabihf, &.{"qemu-mips-static"});
         }

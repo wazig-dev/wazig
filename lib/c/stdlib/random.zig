@@ -4,11 +4,13 @@ const builtin = @import("builtin");
 const symbol = @import("../../c.zig").symbol;
 
 comptime {
-    if (builtin.target.isMuslLibC() or builtin.target.isWasiLibC()) {
+    if ((builtin.target.isMuslLibC() or builtin.target.isWasiLibC()) and builtin.link_libc) {
         symbol(&srandom, "srandom");
         symbol(&initstate, "initstate");
         symbol(&setstate, "setstate");
         symbol(&random, "random");
+        // `fork` takes this lock.
+        if (builtin.target.isMuslLibC()) symbol(@ptrCast(&lockptr), "__random_lockptr");
     }
 }
 
@@ -28,6 +30,21 @@ var n: usize = 31;
 var fi: usize = 3;
 var fj: usize = 0;
 var x_base: [*]u32 = &init_data;
+
+var state_lock: c_int = 0;
+const lockptr: *c_int = &state_lock;
+
+extern "c" fn __lock(l: *c_int) void;
+extern "c" fn __unlock(l: *c_int) void;
+
+// On WASI, the other threads only run when this one waits.
+fn lock() void {
+    if (!builtin.target.isWasiLibC()) __lock(&state_lock);
+}
+
+fn unlock() void {
+    if (!builtin.target.isWasiLibC()) __unlock(&state_lock);
+}
 
 fn lcg31(x: u32) u32 {
     return (1103515245 *% x +% 12345) & 0x7fffffff;
@@ -65,11 +82,15 @@ fn doSrandom(seed: c_uint) void {
 }
 
 fn srandom(seed: c_uint) callconv(.c) void {
+    lock();
+    defer unlock();
     doSrandom(seed);
 }
 
 fn initstate(seed: c_uint, state_buf: [*]u8, size: usize) callconv(.c) ?[*]u8 {
     if (size < 8) return null;
+    lock();
+    defer unlock();
     const old: [*]u8 = @ptrCast(savestate());
     if (size < 32) {
         n = 0;
@@ -89,12 +110,16 @@ fn initstate(seed: c_uint, state_buf: [*]u8, size: usize) callconv(.c) ?[*]u8 {
 }
 
 fn setstate(new_state: [*]u8) callconv(.c) ?[*]u8 {
+    lock();
+    defer unlock();
     const old: [*]u8 = @ptrCast(savestate());
     loadstate(@ptrCast(@alignCast(new_state)));
     return old;
 }
 
 fn random() callconv(.c) c_long {
+    lock();
+    defer unlock();
     if (n == 0) {
         const k = lcg31(x_base[1]);
         x_base[1] = k;
@@ -102,9 +127,7 @@ fn random() callconv(.c) c_long {
     }
     x_base[fi + 1] +%= x_base[fj + 1];
     const k = x_base[fi + 1] >> 1;
-    fi += 1;
-    if (fi == n) fi = 0;
-    fj += 1;
-    if (fj == n) fj = 0;
+    fi = if (fi + 1 < n) fi + 1 else 0;
+    fj = if (fj + 1 < n) fj + 1 else 0;
     return @intCast(k);
 }

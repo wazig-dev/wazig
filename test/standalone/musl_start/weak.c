@@ -84,6 +84,10 @@ static int set_text_domain(void) {
     return bindtextdomain("name", "/") != NULL;
 }
 
+static int take_random_number(void) {
+    return random() >= 0;
+}
+
 static volatile int stop;
 
 static void *call_often(void *function) {
@@ -118,6 +122,7 @@ int main(void) {
     else if (!interrupt_wait()) result = 3;
     else if (!fork_while_locked(set_locale)) result = 4;
     else if (!fork_while_locked(set_text_domain)) result = 5;
+    else if (!fork_while_locked(take_random_number)) result = 6;
     // `exit` would wait for the stream of the thread that ended.
     _exit(result);
 }
