@@ -101,7 +101,13 @@ static void test_append(void) {
     check_file(path, "02345xxyaef");
     CHECK(close(fd) == 0);
     CHECK_FAILS(fcntl(fd, F_SETFL, O_APPEND), EBADF);
+#ifdef __wasip3__
+    CHECK(fcntl(STDOUT_FILENO, F_SETFL, O_APPEND) == 0 && appends(STDOUT_FILENO));
+    CHECK(fcntl(STDOUT_FILENO, F_SETFL, 0) == 0 && !appends(STDOUT_FILENO));
+    CHECK_FAILS(fcntl(STDIN_FILENO, F_SETFL, O_NONBLOCK), ENOTSUP);
+#else
     CHECK_FAILS(fcntl(STDOUT_FILENO, F_SETFL, O_APPEND), EBADF);
+#endif
 
     // The next file can get the same descriptor, but not the flag.
     fd = open(path, O_WRONLY);
@@ -155,6 +161,11 @@ static void test_freopen(void) {
     CHECK(freopen(NULL, "r+", file) == file && fseek(file, 0, SEEK_SET) == 0 && fputs("O", file) >= 0);
     CHECK(fclose(file) == 0);
     check_file("/files/first", "One+");
+
+    // Standard output stays open, and `main` prints to it later.
+    CHECK(freopen(NULL, "ab", stdout) == stdout && freopen(NULL, "wb", stdout) == stdout);
+    file = fopen("/files/second", "w");
+    CHECK(file != NULL && fileno(file) > STDERR_FILENO && fclose(file) == 0);
 
     file = fopen("/files/first", "r");
     CHECK(file != NULL && freopen("/files/missing", "r", file) == NULL);
@@ -302,8 +313,6 @@ static void test_folders(void) {
     }
 }
 
-#ifndef __wasip3__
-/// Preview 3 only has 128 descriptors.
 static void test_many_files(void) {
     int fds[300];
     write_file("/files/many", "12345");
@@ -320,6 +329,7 @@ static void test_many_files(void) {
     CHECK_FAILS(close(fds[299]), EBADF);
 }
 
+#ifndef __wasip3__
 static __wasi_subscription_t clock_subscription(__wasi_clockid_t clock, uint64_t timeout) {
     return (__wasi_subscription_t){
         .userdata = 1,
@@ -469,6 +479,14 @@ static void test_closed_standard_streams(void) {
     CHECK(puts("five") >= 0 && fclose(stdout) == 0);
     check_file("/files/out", "five\n");
     CHECK(fflush(NULL) == 0);
+
+    // Another file can get the descriptor of a stream, but not what is written to the stream.
+    CHECK(freopen("/files/missing/out", "w", stdout) == NULL);
+    for (int i = 0; i < 3; i++) CHECK(open("/files/other", O_RDWR | O_CREAT, 0666) >= 0);
+    CHECK_FAILS(fileno(stdout), EBADF);
+    CHECK(fputs("lost", stdout) >= 0);
+    CHECK_FAILS(fflush(stdout), EBADF);
+    check_file("/files/other", "");
 }
 
 #ifdef REACTOR
@@ -484,8 +502,8 @@ int test_files(void) {
     test_error_codes();
     test_access_modes();
     test_folders();
-#ifndef __wasip3__
     test_many_files();
+#ifndef __wasip3__
     test_poll_oneoff();
 #endif
     puts("ok");

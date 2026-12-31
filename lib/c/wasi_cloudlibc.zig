@@ -443,7 +443,8 @@ fn faccessatWasi(fd: c_int, path: [*]const u8, amode: c_int, flag: c_int) callco
         },
     }
 
-    if (amode != 0) {
+    // On Preview 3, each folder allows everything, and `fd_fdstat_get` needs interfaces for terminals.
+    if (builtin.os.tag != .wasip3 and amode != 0) {
         var directory: wasi.fdstat_t = undefined;
         switch (wasi.fd_fdstat_get(@intCast(fd), &directory)) {
             .SUCCESS => {},
@@ -622,13 +623,17 @@ fn openatWasi(fd: c_int, path: [*]const u8, oflag: c_int) callconv(.c) c_int {
         },
     }
 
-    var fsb_cur: wasi.fdstat_t = undefined;
-    switch (wasi.fd_fdstat_get(@intCast(fd), &fsb_cur)) {
-        .SUCCESS => {},
-        else => |e| {
-            setErrno(e);
-            return -1;
-        },
+    // As in `faccessatWasi`, not on Preview 3.
+    var fs_rights_inheriting: wasi.rights_t = @bitCast(@as(u64, std.math.maxInt(u64)));
+    if (builtin.os.tag != .wasip3) {
+        var fsb_cur: wasi.fdstat_t = undefined;
+        switch (wasi.fd_fdstat_get(@intCast(fd), &fsb_cur)) {
+            .SUCCESS => fs_rights_inheriting = fsb_cur.fs_rights_inheriting,
+            else => |e| {
+                setErrno(e);
+                return -1;
+            },
+        }
     }
 
     const path_len = cStrLen(path);
@@ -638,12 +643,12 @@ fn openatWasi(fd: c_int, path: [*]const u8, oflag: c_int) callconv(.c) c_int {
 
     const fs_flags: wasi.fdflags_t = @bitCast(@as(u16, @truncate(@as(u32, @bitCast(oflag)) & 0xfff)));
     const max_int: u64 = @bitCast(max);
-    const inheriting_int: u64 = @bitCast(fsb_cur.fs_rights_inheriting);
+    const inheriting_int: u64 = @bitCast(fs_rights_inheriting);
     const fs_rights_base: wasi.rights_t = @bitCast(max_int & inheriting_int);
     const oflags: wasi.oflags_t = @bitCast(@as(u16, @truncate((@as(u32, @bitCast(oflag)) >> 12) & 0xfff)));
 
     var newfd: wasi.fd_t = 0;
-    var err = wasi.path_open(@intCast(fd), lookup_flags, path, path_len, oflags, fs_rights_base, fsb_cur.fs_rights_inheriting, fs_flags, &newfd);
+    var err = wasi.path_open(@intCast(fd), lookup_flags, path, path_len, oflags, fs_rights_base, fs_rights_inheriting, fs_flags, &newfd);
     if (err == .SUCCESS) {
         if (socketOps(newfd)) |ops| err = ops.renumber_file(&newfd);
     }

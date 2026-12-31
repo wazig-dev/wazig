@@ -54,6 +54,7 @@ pub fn build(b: *std.Build) void {
     }
 
     addPosixTests(b, optimize, files.getDirectory(), link_step, run_step);
+    addDescriptorsTests(b, optimize, files.getDirectory(), link_step, run_step);
     addTimerTests(b, optimize, link_step, run_step);
     addMathTests(b, optimize, link_step, run_step);
     addArgumentsTests(b, optimize, link_step, run_step);
@@ -432,6 +433,41 @@ fn addPosixTests(
         };
         run.expectStdOutEqual("ok\n");
         run_step.dependOn(&run.step);
+    }
+}
+
+fn addDescriptorsTests(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    files: std.Build.LazyPath,
+    link_step: *std.Build.Step,
+    run_step: *std.Build.Step,
+) void {
+    for ([_]std.Target.Os.Tag{ .wasi, .wasip3 }) |os_tag| {
+        const exe = b.addExecutable(.{
+            .name = b.fmt("descriptors-{t}", .{os_tag}),
+            .root_module = b.createModule(.{
+                .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = os_tag }),
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        });
+        exe.root_module.addCSourceFile(.{ .file = b.path("descriptors.c") });
+        link_step.dependOn(&exe.step);
+
+        const run = b.addSystemCommand(&wasmtime_preview3);
+        const run_in_terminal = b.addSystemCommand(&([_][]const u8{
+            "python3", "-c", "import os, pty, sys; sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))",
+        } ++ wasmtime_preview3));
+        for ([_]*std.Build.Step.Run{ run, run_in_terminal }) |step| {
+            step.addArg("--dir");
+            step.addDirectoryArg2(files, .{ .suffix = "::/files" });
+            step.addArtifactArg(exe);
+            run_step.dependOn(&step.step);
+        }
+        run.expectStdOutEqual("ok\n");
+        run_in_terminal.addArg("terminal");
+        run_in_terminal.expectStdOutEqual("ok\r\n");
     }
 }
 

@@ -5631,9 +5631,11 @@ fn fclose_impl(f: *FILE) callconv(.c) c_int {
     const need_unlock = flock(f);
     var r = fflush_fn(f);
     r |= f.close_fn.?(f);
+    // The standard streams are static variables, which programs can still use. Another file can get the same
+    // descriptor, so only `freopen` may use it from now on.
+    if (builtin.os.tag.isWasi() and f.flags & F_PERM != 0 and f.fd >= 0) f.fd = ~f.fd;
     funlock(f, need_unlock);
 
-    // The standard streams are static variables, which programs can still use, for example with `freopen`.
     if (f.flags & F_PERM != 0) return r;
 
     if (builtin.os.tag == .wasip3) unlist_locked_file_impl(f);
@@ -5709,7 +5711,10 @@ fn freopen_impl(filename_opt: ?[*:0]const u8, mode: [*:0]const u8, f: *FILE) cal
     _ = fflush_fn(f);
     if (filename_opt == null) {
         fl &= ~@as(c_int, @bitCast(@as(u32, @bitCast(std.c.O{ .CREAT = true, .TRUNC = true, .EXCL = true }))));
-        if (fcntl_fn(f.fd, std.c.F.SETFL, fl) < 0) {
+        // WASI does not need to support this for the standard streams, which are not files. They are still open.
+        if (fcntl_fn(f.fd, std.c.F.SETFL, fl) < 0 and
+            (!builtin.os.tag.isWasi() or fcntl_fn(f.fd, std.c.F.GETFL) < 0))
+        {
             funlock(f, need_unlock);
             _ = fclose_impl(f);
             return null;
@@ -5721,14 +5726,16 @@ fn freopen_impl(filename_opt: ?[*:0]const u8, mode: [*:0]const u8, f: *FILE) cal
             _ = fclose_impl(f);
             return null;
         };
-        if (f2.fd == f.fd) {
+        const fd = if (builtin.os.tag.isWasi() and f.fd < 0) ~f.fd else f.fd;
+        if (f2.fd == fd) {
             f2.fd = -1;
-        } else if (wasilibc_fd_renumber_fn(f2.fd, f.fd) < 0) {
+        } else if (wasilibc_fd_renumber_fn(f2.fd, fd) < 0) {
             _ = fclose_impl(f2);
             funlock(f, need_unlock);
             _ = fclose_impl(f);
             return null;
         }
+        f.fd = fd;
         f.flags = (f.flags & F_PERM) | f2.flags;
         f.read_fn = f2.read_fn;
         f.write_fn = f2.write_fn;

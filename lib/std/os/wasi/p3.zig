@@ -178,6 +178,15 @@ pub const stderr_mod = struct {
     pub extern "wasi:cli/stderr@0.3.0" fn @"write-via-stream"(data: i32) i32;
 };
 
+// wasi:cli/terminal-*@0.3.0
+pub const terminal = struct {
+    pub extern "wasi:cli/terminal-stdin@0.3.0" fn @"get-terminal-stdin"(ret_area: *[2]i32) void;
+    pub extern "wasi:cli/terminal-stdout@0.3.0" fn @"get-terminal-stdout"(ret_area: *[2]i32) void;
+    pub extern "wasi:cli/terminal-stderr@0.3.0" fn @"get-terminal-stderr"(ret_area: *[2]i32) void;
+    pub extern "wasi:cli/terminal-input@0.3.0" fn @"[resource-drop]terminal-input"(handle: i32) void;
+    pub extern "wasi:cli/terminal-output@0.3.0" fn @"[resource-drop]terminal-output"(handle: i32) void;
+};
+
 // wasi:clocks/monotonic-clock@0.3.0
 pub const monotonic_clock = struct {
     pub extern "wasi:clocks/monotonic-clock@0.3.0" fn now() u64;
@@ -2260,8 +2269,12 @@ fn awaitFsFuture(comptime Fut: type, fut_handle: i32) wasi.errno_t {
 // Descriptor Table State
 // ============================================================================
 
-const max_fds = 128;
+/// Enough for small programs. `growFdTable` adds more.
+const static_fds = 128;
+/// There can be about a million descriptors.
+const max_fd_blocks = 13;
 
+/// The defaults are 0, so that `State` does not make programs larger. No handle is 0.
 const FdEntry = extern struct {
     in_use: bool = false,
     reserved: bool = false,
@@ -2269,12 +2282,12 @@ const FdEntry = extern struct {
     append: bool = false,
     nonblocking: bool = false,
     kind: FdKind = .file,
-    handle: i32 = -1,
+    handle: i32 = 0,
     position: u64 = 0,
-    preopen_name_ptr: [*]const u8 = undefined,
+    preopen_name_ptr: ?[*]const u8 = null,
     preopen_name_len: usize = 0,
-    read_stream: i32 = -1,
-    read_fut: i32 = -1,
+    read_stream: i32 = 0,
+    read_fut: i32 = 0,
     read_stream_offset: u64 = 0,
     lock: u32 = 0,
     sock: ?*SocketState = null,
@@ -2283,7 +2296,9 @@ const FdEntry = extern struct {
 const filesystem_device: wasi.device_t = 1;
 
 pub const State = extern struct {
-    fd_table: [max_fds]FdEntry = @splat(.{}),
+    fd_table: [static_fds]FdEntry = @splat(.{}),
+    /// The entries after `fd_table`, see `fdSlot`.
+    fd_blocks: [max_fd_blocks]?[*]FdEntry = @splat(null),
     preopens_initialized: bool = false,
     preopens_count: usize = 0,
     cached_args: CanonStringList = .{ .ptr = 0, .len = 0 },
@@ -2291,7 +2306,7 @@ pub const State = extern struct {
     cached_env: CanonEnvList = .{ .ptr = 0, .len = 0 },
     env_initialized: bool = false,
     active_task: ?*TaskContext = null,
-    root_waitable_set: i32 = -1,
+    root_waitable_set: i32 = 0,
     futex_buckets: [futex_bucket_count]?*WaitNode = @splat(null),
     task_context_main: ?*anyopaque = null,
     task_context_slots: [64]?*anyopaque = @splat(null),
@@ -2309,9 +2324,9 @@ pub const State = extern struct {
     async_polls: ?*AsyncPoll = null,
     async_poll_lock: u32 = 0,
     stdin_peek: StdinPeek = .{},
-    /// Whether `fd_renumber` has replaced standard input, output, or error. If so, only `fd_table` counts for
-    /// this descriptor, also after it has been closed.
-    replaced_streams: [3]bool = @splat(false),
+    /// Whether standard input, output, or error has been closed or replaced. If so, only `fd_table` counts for this
+    /// descriptor.
+    closed_streams: [3]bool = @splat(false),
 };
 
 /// A read from standard input that `poll` started. If the time is over before there is input, it
@@ -2414,7 +2429,7 @@ fn initPreopens() void {
     var list: CanonPreopenList = .{ .ptr = 0, .len = 0 };
     if (builtin.os.tag == .wasip3) @"get-directories"(&list);
 
-    const count = @min(@as(usize, list.len), max_fds - 3);
+    const count = @min(@as(usize, list.len), static_fds - 3);
     s.preopens_count = count;
     const entries = list.ptrSlice();
     for (0..count) |i| {
@@ -2432,20 +2447,69 @@ fn initPreopens() void {
     }
 }
 
-/// Whether this is standard input, output, or error, and not a descriptor that has replaced it.
+/// Whether this is standard input, output, or error, and not a descriptor that got its number later.
 fn isStdStream(fd: wasi.fd_t) bool {
-    return fd >= 0 and fd <= 2 and !globalState().replaced_streams[@intCast(fd)];
+    return fd >= 0 and fd <= 2 and !globalState().closed_streams[@intCast(fd)];
+}
+
+/// If another thread has the lock, it reads or polls. As on Linux, it still does that with standard input, so this does
+/// not wait for it.
+fn discardStdinPeek() void {
+    const peek = &globalState().stdin_peek;
+    if (!tryLockWord(&peek.lock)) return;
+    defer unlockWord(&peek.lock);
+    endAsyncPoll(&peek.poll);
+    if (peek.discard_fn) |discard| discard(peek);
+}
+
+/// If this is not a terminal, WASI does not tell what it is.
+fn stdStreamFiletype(fd: wasi.fd_t) wasi.filetype_t {
+    var ret: [2]i32 = .{ 0, 0 };
+    switch (fd) {
+        0 => terminal.@"get-terminal-stdin"(&ret),
+        1 => terminal.@"get-terminal-stdout"(&ret),
+        else => terminal.@"get-terminal-stderr"(&ret),
+    }
+    if (ret[0] & 0xff == 0) return .UNKNOWN;
+    if (fd == 0) {
+        terminal.@"[resource-drop]terminal-input"(ret[1]);
+    } else {
+        terminal.@"[resource-drop]terminal-output"(ret[1]);
+    }
+    return .CHARACTER_DEVICE;
+}
+
+/// Each block has as many entries as there are before it. Entries never move, because threads wait for their locks.
+fn fdBlockIndex(idx: usize) usize {
+    return std.math.log2_int(usize, idx / static_fds);
+}
+
+/// Returns null if the table has no entry for this descriptor.
+fn fdSlot(idx: usize) ?*FdEntry {
+    const s = globalState();
+    if (idx < static_fds) return &s.fd_table[idx];
+    const block_idx = fdBlockIndex(idx);
+    if (block_idx >= max_fd_blocks) return null;
+    const block = s.fd_blocks[block_idx] orelse return null;
+    return &block[idx - (@as(usize, static_fds) << @intCast(block_idx))];
+}
+
+/// Adds the block that starts with this descriptor.
+fn growFdTable(idx: usize) ?*FdEntry {
+    const block_idx = fdBlockIndex(idx);
+    if (block_idx >= max_fd_blocks) return null;
+    const block = std.heap.wasm_allocator.alloc(FdEntry, idx) catch return null;
+    @memset(block, .{});
+    globalState().fd_blocks[block_idx] = block.ptr;
+    return &block[0];
 }
 
 /// Returns null for the standard streams too.
 fn getFdEntry(fd: wasi.fd_t) ?*FdEntry {
     initPreopens();
     if (fd < 0) return null;
-    const idx: usize = @intCast(fd);
-    if (idx >= max_fds) return null;
-    const s = globalState();
-    if (!s.fd_table[idx].in_use) return null;
-    return &s.fd_table[idx];
+    const entry = fdSlot(@intCast(fd)) orelse return null;
+    return if (entry.in_use) entry else null;
 }
 
 fn tryLockWord(word: *u32) bool {
@@ -2509,12 +2573,12 @@ fn clearFdEntryFields(entry: *FdEntry) void {
     entry.append = false;
     entry.nonblocking = false;
     entry.kind = .file;
-    entry.handle = -1;
+    entry.handle = 0;
     entry.position = 0;
-    entry.preopen_name_ptr = undefined;
+    entry.preopen_name_ptr = null;
     entry.preopen_name_len = 0;
-    entry.read_stream = -1;
-    entry.read_fut = -1;
+    entry.read_stream = 0;
+    entry.read_fut = 0;
     entry.read_stream_offset = 0;
     entry.sock = null;
 }
@@ -2542,31 +2606,25 @@ fn dropFuture(comptime Fut: type, fut_handle: i32) void {
 }
 
 fn dropReadStream(entry: *FdEntry) void {
-    if (entry.read_stream >= 0) {
+    if (entry.read_stream != 0) {
         if (builtin.os.tag == .wasip3) stream_u8.@"drop-readable"(entry.read_stream);
-        entry.read_stream = -1;
+        entry.read_stream = 0;
     }
-    if (entry.read_fut >= 0) {
+    if (entry.read_fut != 0) {
         dropFuture(future_fs_read, entry.read_fut);
-        entry.read_fut = -1;
+        entry.read_fut = 0;
     }
     entry.read_stream_offset = 0;
 }
 
+/// No other descriptor has the same handle.
 fn invalidateReadStreamsForEntry(target: *FdEntry) void {
-    if (target.kind != .file) return;
-    dropReadStream(target);
-    const s = globalState();
-    for (&s.fd_table) |*entry| {
-        if (entry.in_use and entry.kind == .file and entry.handle == target.handle) {
-            dropReadStream(entry);
-        }
-    }
+    if (target.kind == .file) dropReadStream(target);
 }
 
 fn invalidateAllReadStreams() void {
-    const s = globalState();
-    for (&s.fd_table) |*entry| {
+    var idx: usize = 0;
+    while (fdSlot(idx)) |entry| : (idx += 1) {
         if (entry.in_use and entry.kind == .file) {
             dropReadStream(entry);
         }
@@ -2613,7 +2671,7 @@ fn resolvePathEntry(fd: wasi.fd_t, path: [*]const u8, path_len: usize) ?Resolved
     for (0..s.preopens_count) |i| {
         const pre = &s.fd_table[3 + i];
         if (!pre.in_use or !pre.is_preopen) continue;
-        const raw_name = pre.preopen_name_ptr[0..pre.preopen_name_len];
+        const raw_name = pre.preopen_name_ptr.?[0..pre.preopen_name_len];
         const prefix = stripPreopenPrefix(raw_name);
         if (prefix.len == 0) {
             // Only match root "/" preopen (not ".") as a fallback for absolute paths.
@@ -2635,22 +2693,22 @@ fn resolvePathEntry(fd: wasi.fd_t, path: [*]const u8, path_len: usize) ?Resolved
     return .{ .entry = matched, .path = rel.ptr, .path_len = rel.len };
 }
 
+/// Reserves the lowest descriptor that is not open, as POSIX requires.
 fn allocUserFdSlot() ?usize {
     initPreopens();
-    const s = globalState();
-    const start = 3 + s.preopens_count;
-    for (start..max_fds) |idx| {
-        if (!s.fd_table[idx].in_use and !s.fd_table[idx].reserved) {
-            s.fd_table[idx].reserved = true;
+    var idx: usize = 0;
+    while (true) : (idx += 1) {
+        if (isStdStream(@intCast(idx))) continue;
+        const entry = fdSlot(idx) orelse growFdTable(idx) orelse return null;
+        if (!entry.in_use and !entry.reserved) {
+            entry.reserved = true;
             return idx;
         }
     }
-    return null;
 }
 
 fn releaseUserFdSlot(idx: usize) void {
-    const s = globalState();
-    s.fd_table[idx].reserved = false;
+    fdSlot(idx).?.reserved = false;
 }
 
 // ============================================================================
@@ -2787,7 +2845,11 @@ pub fn fd_allocate(fd: wasi.fd_t, offset: wasi.filesize_t, len: wasi.filesize_t)
 }
 
 pub fn fd_close(fd: wasi.fd_t) callconv(.c) wasi.errno_t {
-    if (isStdStream(fd)) return .SUCCESS;
+    if (isStdStream(fd)) {
+        globalState().closed_streams[@intCast(fd)] = true;
+        if (fd == 0) discardStdinPeek();
+        return .SUCCESS;
+    }
     const entry = lockFd(fd) orelse return .BADF;
     if (entry.kind != .file) {
         const sock = entry.sock;
@@ -2820,8 +2882,8 @@ pub fn fd_datasync(fd: wasi.fd_t) callconv(.c) wasi.errno_t {
 pub fn fd_fdstat_get(fd: wasi.fd_t, buf: *wasi.fdstat_t) callconv(.c) wasi.errno_t {
     if (isStdStream(fd)) {
         buf.* = .{
-            .fs_filetype = .CHARACTER_DEVICE,
-            .fs_flags = .{},
+            .fs_filetype = stdStreamFiletype(fd),
+            .fs_flags = .{ .APPEND = globalState().fd_table[@intCast(fd)].append },
             .fs_rights_base = if (fd == 0) .{ .FD_READ = true } else .{ .FD_WRITE = true },
             .fs_rights_inheriting = .{},
         };
@@ -2868,7 +2930,10 @@ pub fn fd_fdstat_get(fd: wasi.fd_t, buf: *wasi.fdstat_t) callconv(.c) wasi.errno
     };
 
     var rights_base: wasi.rights_t = @bitCast(@as(u64, std.math.maxInt(u64)));
-    if ((dflags & 1) == 0) rights_base.FD_READ = false;
+    if ((dflags & 1) == 0) {
+        rights_base.FD_READ = false;
+        rights_base.FD_READDIR = false;
+    }
     if ((dflags & 2) == 0) rights_base.FD_WRITE = false;
 
     buf.* = .{
@@ -2881,6 +2946,13 @@ pub fn fd_fdstat_get(fd: wasi.fd_t, buf: *wasi.fdstat_t) callconv(.c) wasi.errno
 }
 
 pub fn fd_fdstat_set_flags(fd: wasi.fd_t, flags: wasi.fdflags_t) callconv(.c) wasi.errno_t {
+    if (isStdStream(fd)) {
+        // Reading and writing would still wait.
+        if (flags.NONBLOCK) return .OPNOTSUPP;
+        // This makes no difference for a stream, but `fd_fdstat_get` reports it.
+        globalState().fd_table[@intCast(fd)].append = flags.APPEND;
+        return .SUCCESS;
+    }
     const entry = getFdEntry(fd) orelse return .BADF;
     if (entry.kind != .file) {
         if (entry.sock) |sk| sk.nonblocking = flags.NONBLOCK;
@@ -2904,7 +2976,7 @@ pub fn fd_filestat_get(fd: wasi.fd_t, buf: *wasi.filestat_t) callconv(.c) wasi.e
         buf.* = .{
             .dev = 0,
             .ino = 0,
-            .filetype = .CHARACTER_DEVICE,
+            .filetype = stdStreamFiletype(fd),
             .nlink = 1,
             .size = 0,
             .atim = 0,
@@ -3043,7 +3115,7 @@ pub fn fd_prestat_dir_name(fd: wasi.fd_t, path: [*]u8, path_len: usize) callconv
     if (!entry.is_preopen) return .BADF;
     const copy_len = @min(path_len, entry.preopen_name_len);
     if (copy_len > 0) {
-        @memcpy(path[0..copy_len], entry.preopen_name_ptr[0..copy_len]);
+        @memcpy(path[0..copy_len], entry.preopen_name_ptr.?[0..copy_len]);
     }
     return .SUCCESS;
 }
@@ -3146,7 +3218,7 @@ pub fn fd_read(
         return ops.read(sock, iovs, iovs_len, nread);
     }
     defer unlockFdEntry(entry);
-    if (entry.read_stream < 0 or entry.read_stream_offset != entry.position) {
+    if (entry.read_stream == 0 or entry.read_stream_offset != entry.position) {
         dropReadStream(entry);
         var pair: [2]i32 = .{ 0, 0 };
         @"[method]descriptor.read-via-stream"(entry.handle, entry.position, &pair);
@@ -3185,9 +3257,9 @@ pub fn fd_read(
     entry.read_stream_offset += total;
 
     if (saw_end) {
-        if (total == 0 and entry.read_fut >= 0) {
+        if (total == 0 and entry.read_fut != 0) {
             const fut = entry.read_fut;
-            entry.read_fut = -1;
+            entry.read_fut = 0;
             dropReadStream(entry);
             const err = awaitFsFuture(future_fs_read, fut);
             if (err != .SUCCESS) return err;
@@ -3307,22 +3379,20 @@ pub fn fd_renumber(from: wasi.fd_t, to: wasi.fd_t) callconv(.c) wasi.errno_t {
     if (from < 0 or to < 0) return .BADF;
     const from_idx: usize = @intCast(from);
     const to_idx: usize = @intCast(to);
-    if (from_idx >= max_fds or to_idx >= max_fds) return .BADF;
     initPreopens();
     const s = globalState();
+    const from_entry = fdSlot(from_idx) orelse return .BADF;
+    const to_entry = fdSlot(to_idx) orelse return .BADF;
     // Lock in index order to avoid deadlock with concurrent renumber.
-    const first_idx = @min(from_idx, to_idx);
-    const second_idx = @max(from_idx, to_idx);
+    const first_entry, const second_entry = if (from_idx < to_idx) .{ from_entry, to_entry } else .{ to_entry, from_entry };
     var replaced_sock: ?*SocketState = null;
     var replaced_stdin = false;
     {
-        lockFdEntry(&s.fd_table[first_idx]);
-        defer unlockFdEntry(&s.fd_table[first_idx]);
-        lockFdEntry(&s.fd_table[second_idx]);
-        defer unlockFdEntry(&s.fd_table[second_idx]);
+        lockFdEntry(first_entry);
+        defer unlockFdEntry(first_entry);
+        lockFdEntry(second_entry);
+        defer unlockFdEntry(second_entry);
 
-        const from_entry = &s.fd_table[from_idx];
-        const to_entry = &s.fd_table[to_idx];
         if (!from_entry.in_use) return .BADF;
         if (from_entry.is_preopen or to_entry.is_preopen) return .OPNOTSUPP;
 
@@ -3341,21 +3411,14 @@ pub fn fd_renumber(from: wasi.fd_t, to: wasi.fd_t) callconv(.c) wasi.errno_t {
         to_entry.lock = saved_to_lock;
         clearFdEntryFields(from_entry);
         if (isStdStream(to)) {
-            s.replaced_streams[to_idx] = true;
+            s.closed_streams[to_idx] = true;
             replaced_stdin = to == 0;
         }
     }
     if (replaced_sock) |sk| {
         if (s.sock_ops) |o| o.close(sk);
     }
-    // If another thread has the lock, it reads or polls. As on Linux, it still does that with standard input, so
-    // this must not wait for it.
-    const peek = &s.stdin_peek;
-    if (replaced_stdin and tryLockWord(&peek.lock)) {
-        defer unlockWord(&peek.lock);
-        endAsyncPoll(&peek.poll);
-        if (peek.discard_fn) |discard| discard(peek);
-    }
+    if (replaced_stdin) discardStdinPeek();
     return .SUCCESS;
 }
 
@@ -3627,18 +3690,18 @@ pub fn path_open(
     if (ret[0] != 0) return descriptorResult20ToErrno(&ret);
 
     const new_handle = std.mem.readInt(i32, ret[4..8], .little);
-    const s = globalState();
-    lockFdEntry(&s.fd_table[slot_idx]);
-    s.fd_table[slot_idx].in_use = true;
-    s.fd_table[slot_idx].reserved = false;
-    s.fd_table[slot_idx].is_preopen = false;
-    s.fd_table[slot_idx].append = fs_flags.APPEND;
-    s.fd_table[slot_idx].nonblocking = fs_flags.NONBLOCK;
-    s.fd_table[slot_idx].kind = .file;
-    s.fd_table[slot_idx].handle = new_handle;
-    s.fd_table[slot_idx].position = 0;
-    s.fd_table[slot_idx].sock = null;
-    unlockFdEntry(&s.fd_table[slot_idx]);
+    const entry = fdSlot(slot_idx).?;
+    lockFdEntry(entry);
+    entry.in_use = true;
+    entry.reserved = false;
+    entry.is_preopen = false;
+    entry.append = fs_flags.APPEND;
+    entry.nonblocking = fs_flags.NONBLOCK;
+    entry.kind = .file;
+    entry.handle = new_handle;
+    entry.position = 0;
+    entry.sock = null;
+    unlockFdEntry(entry);
     published = true;
     fd.* = @intCast(slot_idx);
     return .SUCCESS;
@@ -4710,17 +4773,17 @@ fn sockAcceptState(
         }
     }
 
-    const s = globalState();
-    lockFdEntry(&s.fd_table[slot_idx]);
-    s.fd_table[slot_idx].in_use = true;
-    s.fd_table[slot_idx].reserved = false;
-    s.fd_table[slot_idx].is_preopen = false;
-    s.fd_table[slot_idx].append = false;
-    s.fd_table[slot_idx].nonblocking = false;
-    s.fd_table[slot_idx].kind = .tcp_socket;
-    s.fd_table[slot_idx].handle = accepted_handle;
-    s.fd_table[slot_idx].sock = new_sock;
-    unlockFdEntry(&s.fd_table[slot_idx]);
+    const entry = fdSlot(slot_idx).?;
+    lockFdEntry(entry);
+    entry.in_use = true;
+    entry.reserved = false;
+    entry.is_preopen = false;
+    entry.append = false;
+    entry.nonblocking = false;
+    entry.kind = .tcp_socket;
+    entry.handle = accepted_handle;
+    entry.sock = new_sock;
+    unlockFdEntry(entry);
     out_fd.* = @intCast(slot_idx);
     return .SUCCESS;
 }
@@ -6512,7 +6575,7 @@ pub const AsyncPoll = extern struct {
             future_u8.@"drop-readable"(poll.wake_rx);
             poll.wake_rx = -1;
         }
-        var link = &gs.async_polls;
+        var link: *?*AsyncPoll = &gs.async_polls;
         while (link.* != poll) link = &link.*.?.next;
         link.* = poll.next;
         unlockWord(&gs.async_poll_lock);
@@ -7060,18 +7123,18 @@ pub fn sockCreate(
         .handle = handle,
     };
 
-    const s = globalState();
-    s.sock_ops = &sock_ops_impl;
-    lockFdEntry(&s.fd_table[slot_idx]);
-    s.fd_table[slot_idx].in_use = true;
-    s.fd_table[slot_idx].reserved = false;
-    s.fd_table[slot_idx].is_preopen = false;
-    s.fd_table[slot_idx].append = false;
-    s.fd_table[slot_idx].nonblocking = false;
-    s.fd_table[slot_idx].kind = kind;
-    s.fd_table[slot_idx].handle = handle;
-    s.fd_table[slot_idx].sock = sock;
-    unlockFdEntry(&s.fd_table[slot_idx]);
+    globalState().sock_ops = &sock_ops_impl;
+    const entry = fdSlot(slot_idx).?;
+    lockFdEntry(entry);
+    entry.in_use = true;
+    entry.reserved = false;
+    entry.is_preopen = false;
+    entry.append = false;
+    entry.nonblocking = false;
+    entry.kind = kind;
+    entry.handle = handle;
+    entry.sock = sock;
+    unlockFdEntry(entry);
     published = true;
     out_fd.* = @intCast(slot_idx);
     return .SUCCESS;
@@ -8191,8 +8254,8 @@ test "TaskContext waitable_set persistence and FdEntry read stream invalidation"
     };
 
     invalidateReadStreamsForEntry(&s.fd_table[5]);
-    try std.testing.expectEqual(@as(i32, -1), s.fd_table[5].read_stream);
-    try std.testing.expectEqual(@as(i32, -1), s.fd_table[5].read_fut);
+    try std.testing.expectEqual(@as(i32, 0), s.fd_table[5].read_stream);
+    try std.testing.expectEqual(@as(i32, 0), s.fd_table[5].read_fut);
     try std.testing.expectEqual(@as(u64, 0), s.fd_table[5].read_stream_offset);
     try std.testing.expectEqual(@as(i32, 401), s.fd_table[6].read_stream);
 
@@ -8203,7 +8266,7 @@ test "TaskContext waitable_set persistence and FdEntry read stream invalidation"
 
     try std.testing.expectEqual(wasi.errno_t.SUCCESS, fd_seek(6, 32, .CUR, &newoffset));
     try std.testing.expectEqual(@as(wasi.filesize_t, 160), newoffset);
-    try std.testing.expectEqual(@as(i32, -1), s.fd_table[6].read_stream);
+    try std.testing.expectEqual(@as(i32, 0), s.fd_table[6].read_stream);
 }
 
 test "CoopStartArgs layout and cooperative futex waitlist FIFO dequeue" {
