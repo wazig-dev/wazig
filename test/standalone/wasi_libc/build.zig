@@ -113,6 +113,7 @@ pub fn build(b: *std.Build) void {
     addPollStartTests(b, optimize, link_step, run_step);
     addStreamNamesTests(b, optimize, files.getDirectory(), link_step, run_step);
     addNestedFuturesTest(b, optimize, link_step, run_step);
+    addErrorContextTests(b, optimize, link_step, run_step);
 
     for ([_]std.Target.Os.Tag{ .wasip2, .wasip3 }) |os_tag| {
         const getsockopt = b.addExecutable(.{
@@ -294,6 +295,45 @@ fn addNestedFuturesTest(
     run.addArtifactArg(exe);
     run.expectStdOutEqual("0\n");
     run_step.dependOn(&run.step);
+}
+
+fn addErrorContextTests(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    link_step: *std.Build.Step,
+    run_step: *std.Build.Step,
+) void {
+    for ([_]struct { cpu_arch: std.Target.Cpu.Arch, use_lld: bool }{
+        .{ .cpu_arch = .wasm32, .use_lld = false },
+        .{ .cpu_arch = .wasm32, .use_lld = true },
+        .{ .cpu_arch = .wasm64, .use_lld = false },
+    }) |case| {
+        const exe = b.addExecutable(.{
+            .name = b.fmt("error-context-{t}{s}", .{ case.cpu_arch, if (case.use_lld) "-lld" else "" }),
+            .root_module = b.createModule(.{
+                .target = b.resolveTargetQuery(.{ .cpu_arch = case.cpu_arch, .os_tag = .wasip3 }),
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+            .use_lld = case.use_lld,
+        });
+        exe.root_module.addCSourceFile(.{ .file = b.path("error_context.c") });
+        link_step.dependOn(&exe.step);
+
+        if (case.cpu_arch == .wasm64) {
+            // Wasmtime 52 writes messages as if pointers had 32 bits, so this only checks that the component is valid.
+            const compile = b.addSystemCommand(&.{ "wasmtime", "compile", "-W", "component-model-async=y," ++
+                "component-model-more-async-builtins=y,component-model-error-context=y,component-model-memory64=y", "-o" });
+            _ = compile.addOutputFileArg("error_context.cwasm");
+            compile.addArtifactArg(exe);
+            run_step.dependOn(&compile.step);
+            continue;
+        }
+        const run = b.addSystemCommand(&(wasmtime_preview3 ++ [_][]const u8{ "-W", "component-model-error-context=y" }));
+        run.addArtifactArg(exe);
+        run.expectStdOutEqual("ok\n");
+        run_step.dependOn(&run.step);
+    }
 }
 
 fn addErrnoTests(

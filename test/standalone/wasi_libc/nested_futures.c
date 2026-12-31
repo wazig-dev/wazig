@@ -19,6 +19,13 @@ IMPORT(FUTURES, "[stream-drop-readable-1]in-record") void drop_u16(uint32_t);
 IMPORT(FUTURES, "[stream-new-2]in-record") uint64_t new_pairs(void);
 IMPORT(FUTURES, "[stream-drop-readable-2]in-record") void drop_pairs(uint32_t);
 IMPORT(FUTURES, "[stream-drop-writable-2]in-record") void drop_writable_pairs(uint32_t);
+// Bindings import these from `$root` for a stream without a type.
+IMPORT("$root", "[stream-new-unit]") uint64_t new_unit(void);
+IMPORT("$root", "[async-lower][stream-write-unit]") size_t write_unit(uint32_t, const void *, size_t);
+IMPORT("$root", "[async-lower][stream-read-unit]") size_t read_unit(uint32_t, void *, size_t);
+IMPORT("$root", "[stream-cancel-write-unit]") uint32_t cancel_write_unit(uint32_t);
+IMPORT("$root", "[stream-drop-readable-unit]") void drop_unit(uint32_t);
+IMPORT("$root", "[stream-drop-writable-unit]") void drop_writable_unit(uint32_t);
 
 __attribute__((export_name("test:nested-futures/futures#nested"))) void nested(uint32_t x) { (void)x; }
 __attribute__((export_name("test:nested-futures/futures#in-record"))) void in_record(uint32_t x) { (void)x; }
@@ -45,5 +52,12 @@ __attribute__((export_name("test"))) uint32_t test(void) {
     const uint64_t pairs = new_pairs();
     drop_pairs((uint32_t)pairs);
     drop_writable_pairs((uint32_t)(pairs >> 32));
+
+    const uint64_t unit = new_unit();
+    if ((uint32_t)write_unit((uint32_t)(unit >> 32), NULL, 3) != BLOCKED) return __LINE__;
+    if (read_unit((uint32_t)unit, NULL, 2) >> 4 != 2) return __LINE__;
+    if (cancel_write_unit((uint32_t)(unit >> 32)) >> 4 != 2) return __LINE__;
+    drop_writable_unit((uint32_t)(unit >> 32));
+    drop_unit((uint32_t)unit);
     return 0;
 }

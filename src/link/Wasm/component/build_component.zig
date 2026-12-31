@@ -103,12 +103,54 @@ pub fn validateGuestImportSigs(
     for (expected) |e| {
         const declared = findDeclaredImportSig(core_iface, e.module, e.field) orelse continue;
         if (valTypesEql(declared.params, e.params) and valTypesEql(declared.results, e.results)) continue;
-        if (opts.diagnostic) |out| out.* = try std.fmt.allocPrint(
+        const is_channel = std.mem.startsWith(u8, e.module, "[stream]") or std.mem.startsWith(u8, e.module, "[future]");
+        if (opts.diagnostic) |out| out.* = if (is_channel) try std.fmt.allocPrint(
+            alloc,
+            "the program imports the built-in function '{s}' of '{s}' as {f}, but its type is {f}",
+            .{ e.field, e.module, CoreSigText{ .sig = declared }, CoreSigText{ .sig = .{ .params = e.params, .results = e.results } } },
+        ) else try std.fmt.allocPrint(
             alloc,
             "the program imports '{s}' of '{s}' as {f}, but the WIT world declares it as {f}",
             .{ e.field, e.module, CoreSigText{ .sig = declared }, CoreSigText{ .sig = .{ .params = e.params, .results = e.results } } },
         );
         return error.CoreImportSignatureMismatch;
+    }
+}
+
+/// Adds the types of the built-in functions for streams and futures that the module imports.
+fn addChannelSigs(
+    ar: std.mem.Allocator,
+    expected: *std.ArrayList(ExpectedImportSig),
+    core_iface: core_imports.CoreInterface,
+    is_memory64: bool,
+) error{OutOfMemory}!void {
+    const Sig = struct { params: []const wabt.types.ValType, results: []const wabt.types.ValType };
+    for (core_iface.imports) |im| {
+        const is_stream = std.mem.startsWith(u8, im.module_name, "[stream]");
+        if (!is_stream and !std.mem.startsWith(u8, im.module_name, "[future]")) continue;
+        const op = std.mem.cutSuffix(u8, im.field_name, "-async") orelse im.field_name;
+        const is_transfer = std.mem.eql(u8, op, "read") or std.mem.eql(u8, op, "write");
+        const sig: Sig = if (is_transfer and is_stream)
+            if (is_memory64)
+                .{ .params = &.{ .i32, .i64, .i64 }, .results = &.{.i64} }
+            else
+                .{ .params = &.{ .i32, .i32, .i32 }, .results = &.{.i32} }
+        else if (is_transfer)
+            .{ .params = if (is_memory64) &.{ .i32, .i64 } else &.{ .i32, .i32 }, .results = &.{.i32} }
+        else if (std.mem.eql(u8, op, "new"))
+            .{ .params = &.{}, .results = &.{.i64} }
+        else if (std.mem.eql(u8, op, "cancel-read") or std.mem.eql(u8, op, "cancel-write"))
+            .{ .params = &.{.i32}, .results = &.{.i32} }
+        else if (std.mem.eql(u8, op, "drop-readable") or std.mem.eql(u8, op, "drop-writable"))
+            .{ .params = &.{.i32}, .results = &.{} }
+        else
+            continue;
+        try expected.append(ar, .{
+            .module = im.module_name,
+            .field = im.field_name,
+            .params = sig.params,
+            .results = sig.results,
+        });
     }
 }
 
@@ -1219,7 +1261,7 @@ fn parseRootNoMemCanon(field: []const u8, sig: ?core_imports.FuncSig) ?ctypes.Ca
         return if (sigEquals(sig, &one_i32, &none)) .subtask_drop else null;
     if (std.mem.eql(u8, field, "[subtask-cancel]"))
         return if (sigEquals(sig, &one_i32, &one_i32)) .{ .subtask_cancel = false } else null;
-    if (std.mem.eql(u8, field, "[subtask-cancel-async]"))
+    if (std.mem.eql(u8, field, "[subtask-cancel-async]") or std.mem.eql(u8, field, "[async-lower][subtask-cancel]"))
         return if (sigEquals(sig, &one_i32, &one_i32)) .{ .subtask_cancel = true } else null;
     if (std.mem.eql(u8, field, "[waitable-set-new]"))
         return if (sigEquals(sig, &none, &one_i32)) .waitable_set_new else null;
@@ -1232,55 +1274,28 @@ fn parseRootNoMemCanon(field: []const u8, sig: ?core_imports.FuncSig) ?ctypes.Ca
     return null;
 }
 
-const RootUnitFutureNoMem = enum {
-    new,
-    drop_readable,
-    drop_writable,
-    cancel_read,
-    cancel_write,
-
-    fn toCanon(self: RootUnitFutureNoMem, unit_future_ty_idx: u32) ctypes.Canon {
-        return switch (self) {
-            .new => .{ .future_new = unit_future_ty_idx },
-            .drop_readable => .{ .future_drop_readable = unit_future_ty_idx },
-            .drop_writable => .{ .future_drop_writable = unit_future_ty_idx },
-            .cancel_read => .{ .future_cancel_read = .{ .type_idx = unit_future_ty_idx, .is_async = false } },
-            .cancel_write => .{ .future_cancel_write = .{ .type_idx = unit_future_ty_idx, .is_async = false } },
-        };
-    }
-};
-
-fn parseRootUnitFutureNoMem(field: []const u8, sig: ?core_imports.FuncSig) ?RootUnitFutureNoMem {
-    const none = [_]wabt.types.ValType{};
-    const one_i32 = [_]wabt.types.ValType{.i32};
-    const one_i64 = [_]wabt.types.ValType{.i64};
-    if (std.mem.eql(u8, field, "[future-new-unit]"))
-        return if (sigEquals(sig, &none, &one_i64)) .new else null;
-    if (std.mem.eql(u8, field, "[future-drop-readable-unit]"))
-        return if (sigEquals(sig, &one_i32, &none)) .drop_readable else null;
-    if (std.mem.eql(u8, field, "[future-drop-writable-unit]"))
-        return if (sigEquals(sig, &one_i32, &none)) .drop_writable else null;
-    if (std.mem.eql(u8, field, "[future-cancel-read-unit]"))
-        return if (sigEquals(sig, &one_i32, &one_i32)) .cancel_read else null;
-    if (std.mem.eql(u8, field, "[future-cancel-write-unit]"))
-        return if (sigEquals(sig, &one_i32, &one_i32)) .cancel_write else null;
-    return null;
-}
-
-const RootMemOp = enum {
+const RootMemOp = union(enum) {
     none,
     thread_new_indirect,
     waitable_set_wait,
     waitable_set_poll,
-    future_read_unit,
-    future_write_unit,
+    /// The encoding of the string.
+    error_context_new: ctypes.StringEncoding,
+    error_context_debug_message: ctypes.StringEncoding,
 };
 
 fn parseRootMemOp(field: []const u8) ?RootMemOp {
     if (std.mem.eql(u8, field, "[waitable-set-wait]")) return .waitable_set_wait;
     if (std.mem.eql(u8, field, "[waitable-set-poll]")) return .waitable_set_poll;
-    if (std.mem.eql(u8, field, "[async-lower][future-read-unit]")) return .future_read_unit;
-    if (std.mem.eql(u8, field, "[async-lower][future-write-unit]")) return .future_write_unit;
+    const encodings: std.StaticStringMap(ctypes.StringEncoding) = .initComptime(.{
+        .{ "utf8]", .utf8 },
+        .{ "utf16]", .utf16 },
+        .{ "latin1+utf16]", .latin1_utf16 },
+    });
+    if (std.mem.cutPrefix(u8, field, "[error-context-new-")) |encoding|
+        return .{ .error_context_new = encodings.get(encoding) orelse return null };
+    if (std.mem.cutPrefix(u8, field, "[error-context-debug-message-")) |encoding|
+        return .{ .error_context_debug_message = encodings.get(encoding) orelse return null };
     return null;
 }
 
@@ -1398,11 +1413,11 @@ fn instProvidesType(decls: []const ctypes.Decl) bool {
 fn primValType(name: []const u8) ?ctypes.ValType {
     const Pair = struct { n: []const u8, v: ctypes.ValType };
     const prims = [_]Pair{
-        .{ .n = "bool", .v = .bool },     .{ .n = "s8", .v = .s8 },   .{ .n = "u8", .v = .u8 },
-        .{ .n = "s16", .v = .s16 },       .{ .n = "u16", .v = .u16 }, .{ .n = "s32", .v = .s32 },
-        .{ .n = "u32", .v = .u32 },       .{ .n = "s64", .v = .s64 }, .{ .n = "u64", .v = .u64 },
-        .{ .n = "f32", .v = .f32 },       .{ .n = "f64", .v = .f64 }, .{ .n = "char", .v = .char },
-        .{ .n = "string", .v = .string },
+        .{ .n = "bool", .v = .bool },     .{ .n = "s8", .v = .s8 },                       .{ .n = "u8", .v = .u8 },
+        .{ .n = "s16", .v = .s16 },       .{ .n = "u16", .v = .u16 },                     .{ .n = "s32", .v = .s32 },
+        .{ .n = "u32", .v = .u32 },       .{ .n = "s64", .v = .s64 },                     .{ .n = "u64", .v = .u64 },
+        .{ .n = "f32", .v = .f32 },       .{ .n = "f64", .v = .f64 },                     .{ .n = "char", .v = .char },
+        .{ .n = "string", .v = .string }, .{ .n = "error-context", .v = .error_context },
     };
     for (prims) |p| if (std.mem.eql(u8, p.n, name)) return p.v;
     return null;
@@ -1587,7 +1602,9 @@ fn resolveElemSpec(
     externs: []const metadata_decode.WorldExtern,
     spec: []const u8,
 ) error{OutOfMemory}!?ResolvedElem {
-    if (std.mem.indexOfScalar(u8, spec, '#') != null) {
+    if (std.mem.lastIndexOfScalar(u8, spec, '#')) |hash| {
+        // A stream or future without an element. `normalizeAsyncImportNames` can add a zero.
+        if (std.mem.eql(u8, std.mem.trimStart(u8, spec[hash + 1 ..], "0"), "unit")) return .{ .elem_slots = &.{} };
         const r = (try resolveAsyncRef(ar, externs, spec)) orelse return null;
         return .{ .elem_raw = r.element, .elem_slots = r.slots, .elem_owner = r.owner };
     }
@@ -1976,6 +1993,7 @@ pub fn buildComponentWithOptions(
                 });
             }
         }
+        try addChannelSigs(ar, &expected, core_iface, fast_core_exports.is_memory64);
         try validateGuestImportSigs(alloc, build_opts, core_iface, expected.items);
     }
     const import_inst_count: u32 = @intCast(imports.items.len);
@@ -2224,7 +2242,6 @@ pub fn buildComponentWithOptions(
         var stream_type_idx = std.StringHashMapUnmanaged(u32).empty;
         // `future<T>` spec → component `(future T)` type idx (same sharing).
         var future_type_idx = std.StringHashMapUnmanaged(u32).empty;
-        var fast_unit_future_ty_idx: ?u32 = null;
         var fast_context_ty: ?ctypes.CoreValType = null;
 
         for (groups.items) |grp| {
@@ -2451,16 +2468,6 @@ pub fn buildComponentWithOptions(
                             ctypes.Canon{ .context_set = .{ .ty = cf.ty, .slot = cf.slot } }
                         else
                             ctypes.Canon{ .context_get = .{ .ty = cf.ty, .slot = cf.slot } };
-                    } else if (parseRootUnitFutureNoMem(field, fe.sig)) |uf| blk: {
-                        const ty_idx = fast_unit_future_ty_idx orelse ty_blk: {
-                            try types.append(ar, .{ .future = .{ .element = null } });
-                            try Section.appendType(&order, ar, types.items.len);
-                            const idx = comp_type_idx;
-                            comp_type_idx += 1;
-                            fast_unit_future_ty_idx = idx;
-                            break :ty_blk idx;
-                        };
-                        break :blk uf.toCanon(ty_idx);
                     } else if (parseRootNoMemCanon(field, fe.sig)) |dc|
                         dc
                     else
@@ -2965,6 +2972,7 @@ fn buildComponentShimFixup(
                 }
             }
         }
+        try addChannelSigs(ar, &expected, core_iface, core_exports.is_memory64);
         try validateGuestImportSigs(alloc, build_opts, core_iface, expected.items);
     }
 
@@ -3002,10 +3010,8 @@ fn buildComponentShimFixup(
         context_field: ?ContextField = null,
         /// For non-thread `$root` no-mem intrinsics (`[backpressure-inc]`, etc.).
         direct_canon: ?ctypes.Canon = null,
-        /// For `$root` unit-future no-mem intrinsics (`[future-new-unit]`, etc.).
-        root_unit_future_nomem: ?RootUnitFutureNoMem = null,
-        /// For `$root` / `[thread]` mem-op intrinsics (`thread.new-indirect`,
-        /// `[waitable-set-wait]`, `[async-lower][future-read-unit]`, etc.).
+        /// For mem-op intrinsics of `$root`, `[thread]`, and `[error-context]`
+        /// (`thread.new-indirect`, `[waitable-set-wait]`, etc.).
         root_mem_op: RootMemOp = .none,
         /// Resolved `core_types` index for `thread.new-indirect`'s start func type.
         thread_start_type_idx: u32 = 0,
@@ -3214,9 +3220,11 @@ fn buildComponentShimFixup(
                     if (!is_new and !is_dm and !is_drop) return error.UnsupportedAsyncIntrinsic;
                     fields[k] = .{ .name = f, .is_mem_op = is_new or is_dm };
                     if (is_new) {
+                        fields[k].root_mem_op = .{ .error_context_new = .utf8 };
                         fields[k].mem_op_slot = @intCast(async_memop_slots.items.len);
                         try async_memop_slots.append(ar, .{ .params = &ptrx2_params, .results = &i32_results });
                     } else if (is_dm) {
+                        fields[k].root_mem_op = .{ .error_context_debug_message = .utf8 };
                         fields[k].mem_op_slot = @intCast(async_memop_slots.items.len);
                         try async_memop_slots.append(ar, .{ .params = &handle_ptr_params, .results = &.{} });
                     }
@@ -3371,17 +3379,19 @@ fn buildComponentShimFixup(
                         }
                     } else if (is_root) {
                         if (parseRootMemOp(f)) |rmo| {
-                            if (!sigEquals(imp_sig, &handle_ptr_params, &i32_results))
-                                return error.UnsupportedAsyncIntrinsic;
+                            const slot: shim_mod.Slot = switch (rmo) {
+                                .error_context_new => .{ .params = &ptrx2_params, .results = &i32_results },
+                                .error_context_debug_message => .{ .params = &handle_ptr_params, .results = &.{} },
+                                else => .{ .params = &handle_ptr_params, .results = &i32_results },
+                            };
+                            if (!sigEquals(imp_sig, slot.params, slot.results)) return error.UnsupportedAsyncIntrinsic;
                             fields[k] = .{
                                 .name = f,
                                 .is_mem_op = true,
                                 .mem_op_slot = @intCast(async_memop_slots.items.len),
                                 .root_mem_op = rmo,
                             };
-                            try async_memop_slots.append(ar, .{ .params = &handle_ptr_params, .results = &i32_results });
-                        } else if (parseRootUnitFutureNoMem(f, imp_sig)) |uf| {
-                            fields[k] = .{ .name = f, .is_mem_op = false, .root_unit_future_nomem = uf };
+                            try async_memop_slots.append(ar, slot);
                         } else if (parseRootContextField(f, imp_sig)) |cf| {
                             fields[k] = .{ .name = f, .is_mem_op = false, .context_field = cf };
                         } else if (parseRootNoMemCanon(f, imp_sig)) |dc| {
@@ -3447,13 +3457,10 @@ fn buildComponentShimFixup(
                     if (is_read and (grp.elem_raw != null or grp.elem == .string))
                         needs_realloc = true;
                 },
-                .error_context => {
-                    needs_memory = true;
-                    needs_realloc = true;
-                },
                 .waitable_set, .task_return => needs_memory = true,
-                .thread, .root => {
+                .error_context, .thread, .root => {
                     if (field.root_mem_op != .thread_new_indirect) needs_memory = true;
+                    if (field.root_mem_op == .error_context_debug_message) needs_realloc = true;
                 },
                 else => {},
             }
@@ -3896,7 +3903,6 @@ fn buildComponentShimFixup(
     //    direct core funcs; memory-opt ops (stream.read/.write) are
     //    satisfied by their shim stub here, with the real `(memory)`
     //    canon emitted in Phase 4f.2 and patched in by the fixup.
-    var unit_future_ty_idx: ?u32 = null;
     for (async_groups) |*grp| {
         switch (grp.family) {
             .stream => {
@@ -4089,25 +4095,12 @@ fn buildComponentShimFixup(
                         field.results = try taskReturnResults(ar, &world_types, decoded, field.export_ref) orelse
                             return error.UnsupportedAsyncIntrinsic;
                     }
-                    if (field.root_unit_future_nomem != null or
-                        field.root_mem_op == .future_read_unit or
-                        field.root_mem_op == .future_write_unit)
-                    {
-                        if (grp.stream_type_idx == 0 and unit_future_ty_idx == null) {
-                            try types.append(ar, .{ .future = .{ .element = null } });
-                            try Section.appendType(&order, ar, types.items.len);
-                            unit_future_ty_idx = comp_type_idx;
-                            comp_type_idx += 1;
-                        }
-                    }
                     if (field.is_mem_op) {
                         field.satisfy_core_idx = async_memop_stub_core_base + field.mem_op_slot;
                         continue;
                     }
                     const canon: ctypes.Canon = if (field.is_task_return)
                         .{ .task_return = .{ .results = field.results, .opts = &.{} } }
-                    else if (field.root_unit_future_nomem) |uf|
-                        uf.toCanon(unit_future_ty_idx.?)
                     else if (field.direct_canon) |dc|
                         dc
                     else if (field.context_field) |cf|
@@ -4344,13 +4337,6 @@ fn buildComponentShimFixup(
                         else
                             .{ .future_read = .{ .type_idx = grp.stream_type_idx, .opts = opts } };
                     },
-                    .error_context => blk: {
-                        const opts = try ar.dupe(ctypes.CanonOpt, &mem_realloc);
-                        break :blk if (std.mem.eql(u8, field.name, "new"))
-                            .{ .error_context_new = opts }
-                        else
-                            .{ .error_context_debug_message = opts };
-                    },
                     .waitable_set => if (std.mem.eql(u8, field.name, "poll"))
                         // wait/poll carry a bare memory index (not a CanonOpt
                         // list); cancellable=false for a plain blocking wait.
@@ -4372,7 +4358,7 @@ fn buildComponentShimFixup(
                     .subtask => unreachable, // subtask.drop/cancel are never mem-op
                     .context => unreachable, // context.get/set are never mem-op
                     .yield => unreachable, // thread.yield is never mem-op
-                    .thread, .root => if (field.is_task_return) blk: {
+                    .error_context, .thread, .root => if (field.is_task_return) blk: {
                         const opts = try ar.dupe(ctypes.CanonOpt, &.{
                             .{ .memory = memory_core_idx },
                             .{ .string_encoding = .utf8 },
@@ -4385,14 +4371,15 @@ fn buildComponentShimFixup(
                         } },
                         .waitable_set_wait => .{ .waitable_set_wait = .{ .cancellable = false, .memory = memory_core_idx } },
                         .waitable_set_poll => .{ .waitable_set_poll = .{ .cancellable = false, .memory = memory_core_idx } },
-                        .future_read_unit => blk: {
-                            const opts = try ar.dupe(ctypes.CanonOpt, &.{ .{ .memory = memory_core_idx }, .async_ });
-                            break :blk .{ .future_read = .{ .type_idx = unit_future_ty_idx.?, .opts = opts } };
-                        },
-                        .future_write_unit => blk: {
-                            const opts = try ar.dupe(ctypes.CanonOpt, &.{ .{ .memory = memory_core_idx }, .async_ });
-                            break :blk .{ .future_write = .{ .type_idx = unit_future_ty_idx.?, .opts = opts } };
-                        },
+                        .error_context_new => |encoding| .{ .error_context_new = try ar.dupe(ctypes.CanonOpt, &.{
+                            .{ .memory = memory_core_idx },
+                            .{ .string_encoding = encoding },
+                        }) },
+                        .error_context_debug_message => |encoding| .{ .error_context_debug_message = try ar.dupe(ctypes.CanonOpt, &.{
+                            .{ .memory = memory_core_idx },
+                            .{ .realloc = realloc_core_idx },
+                            .{ .string_encoding = encoding },
+                        }) },
                         .none => unreachable,
                     },
                 };
@@ -4674,13 +4661,16 @@ const AsyncFuncIntrinsic = struct {
 };
 
 /// Parses `[stream-<op>-<index>]<func>` and `[future-<op>-<index>]<func>`, with an optional `[async-lower]` prefix.
+/// For streams and futures without an element, the index is `unit`, and `<func>` can be empty.
 fn parseAsyncFuncIntrinsic(field: []const u8) ?AsyncFuncIntrinsic {
     const lowered = std.mem.cutPrefix(u8, field, "[async-lower]");
     const rest = std.mem.cutPrefix(u8, lowered orelse field, "[") orelse return null;
     const name, const func = std.mem.cutScalar(u8, rest, ']') orelse return null;
     const op_name, const index = std.mem.cutScalarLast(u8, name, '-') orelse return null;
-    if (func.len == 0 or index.len == 0) return null;
-    for (index) |c| if (!std.ascii.isDigit(c)) return null;
+    if (!std.mem.eql(u8, index, "unit")) {
+        if (func.len == 0 or index.len == 0) return null;
+        for (index) |c| if (!std.ascii.isDigit(c)) return null;
+    }
     const family, const op = std.mem.cutScalar(u8, op_name, '-') orelse return null;
     if (!std.mem.eql(u8, family, "stream") and !std.mem.eql(u8, family, "future")) return null;
 
@@ -4699,7 +4689,8 @@ fn parseAsyncFuncIntrinsic(field: []const u8) ?AsyncFuncIntrinsic {
 /// wit-bindgen and wit-component import the stream and future intrinsics of a function from the
 /// module of its interface, such as `[async-lower][stream-read-0][static]request.new`. This renames
 /// them to `[stream]<interface>#[static]request.new#0` and `read-async`, which the rest of this file
-/// uses. Returns `core_bytes` if there are none.
+/// uses. `[stream-new-unit]` from `$root`, for streams without an element, becomes `new` from
+/// `[stream]$root##unit`. Returns `core_bytes` if there are none.
 ///
 /// If the module also imports the same intrinsic by that name, as libc and the standard library do,
 /// the index of the renamed one gets a leading zero. A component can't have two imports with the same
@@ -7530,6 +7521,10 @@ test "normalizeAsyncImportNames: stream and future intrinsics as named by wit-bi
             .field = "[async-lower][future-read-1]load",
             .expected = .{ "[future][export]test:api/exports@0.1.0#load#1", "read-async" },
         },
+        // Without an element.
+        .{ .module = "$root", .field = "[future-new-unit]", .expected = .{ "[future]$root##unit", "new" } },
+        .{ .module = "$root", .field = "[async-lower][stream-read-unit]", .expected = .{ "[stream]$root##unit", "read-async" } },
+        .{ .field = "[future-write-unit][static]request.new", .expected = .{ "[future]" ++ renamed_module ++ "unit", "write" } },
         .{
             .module = "[export]$root",
             .field = "[task-cancel]",
@@ -7544,7 +7539,7 @@ test "normalizeAsyncImportNames: stream and future intrinsics as named by wit-bi
         .{ .field = "[static]request.new", .expected = .{ iface, "[static]request.new" } },
         .{ .field = "[async-lower][future-new-1][static]request.new", .expected = .{ iface, "[async-lower][future-new-1][static]request.new" } },
         .{ .field = "[resource-drop]request", .expected = .{ iface, "[resource-drop]request" } },
-        .{ .module = "$root", .field = "[future-new-unit]", .expected = .{ "$root", "[future-new-unit]" } },
+        .{ .module = "$root", .field = "[future-new-]", .expected = .{ "$root", "[future-new-]" } },
         .{ .module = "[stream]stream<u8>", .field = "read-async", .expected = .{ "[stream]stream<u8>", "read-async" } },
     };
     for (cases) |case| {
@@ -7691,6 +7686,119 @@ test "buildComponent: wit-bindgen export-side async intrinsics work on both path
             defer testing.allocator.free(component);
             try expectLiftOpts(component, true, true);
         }
+    }
+}
+
+test "buildComponent: error-context functions for each encoding (#607)" {
+    const encodings = [_][]const u8{ "utf8", "utf16", "latin1+utf16" };
+    for ([_]bool{ false, true }) |memory64| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const ptr_ty: core_wtypes.ValType = if (memory64) .i64 else .i32;
+        const new_params = [_]core_wtypes.ValType{ ptr_ty, ptr_ty };
+        const message_params = [_]core_wtypes.ValType{ .i32, ptr_ty };
+        var imports: std.ArrayList(ExportTestImport) = .empty;
+        try imports.append(arena, .{ .module = "[future]future<error-context>", .field = "new", .params = &.{}, .results = &.{.i64} });
+        for (encodings) |encoding| try imports.append(arena, .{
+            .module = "$root",
+            .field = try std.fmt.allocPrint(arena, "[error-context-new-{s}]", .{encoding}),
+            .params = &new_params,
+            .results = &.{.i32},
+        });
+        const cabi_realloc = [_]ExportTestFunc{.{
+            .name = "cabi_realloc",
+            .params = &@as([4]core_wtypes.ValType, @splat(ptr_ty)),
+            .results = &.{ptr_ty},
+        }};
+        // Only `debug-message` allocates.
+        for ([_]bool{ false, true }) |has_message| {
+            if (has_message) for (encodings) |encoding| try imports.append(arena, .{
+                .module = "$root",
+                .field = try std.fmt.allocPrint(arena, "[error-context-debug-message-{s}]", .{encoding}),
+                .params = &message_params,
+                .results = &.{},
+            });
+            const core = try buildExportTestCoreWithOptions(
+                arena,
+                "package test:errors; world w {}",
+                "w",
+                imports.items,
+                if (has_message) &cabi_realloc else &.{},
+                .{ .export_memory = true, .memory64 = memory64 },
+            );
+            const loaded = try loader.load(try buildComponent(arena, core), arena);
+            var found: std.Io.Writer.Allocating = .init(arena);
+            for (loaded.canons) |canon| {
+                const opts = switch (canon) {
+                    .error_context_new, .error_context_debug_message => |opts| opts,
+                    .future_new => |type_idx| {
+                        try testing.expectEqual(.error_context, loaded.types[type_idx].future.element.?);
+                        continue;
+                    },
+                    else => return error.TestUnexpectedResult,
+                };
+                try found.writer.print("{t}:", .{canon});
+                for (opts) |opt| switch (opt) {
+                    .string_encoding => |encoding| try found.writer.print(" {t}", .{encoding}),
+                    else => try found.writer.print(" {t}", .{opt}),
+                };
+                try found.writer.writeByte('\n');
+            }
+            const expected_new =
+                \\error_context_new: memory utf8
+                \\error_context_new: memory utf16
+                \\error_context_new: memory latin1_utf16
+                \\
+            ;
+            const expected_message =
+                \\error_context_debug_message: memory realloc utf8
+                \\error_context_debug_message: memory realloc utf16
+                \\error_context_debug_message: memory realloc latin1_utf16
+                \\
+            ;
+            try testing.expectEqualStrings(if (has_message) expected_new ++ expected_message else expected_new, found.written());
+        }
+    }
+}
+
+test "buildComponent: types of the functions for streams and futures" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const i32_1 = [_]core_wtypes.ValType{.i32};
+    const i64_1 = [_]core_wtypes.ValType{.i64};
+    const wit_source = "package t:t; interface i { f: func(x: stream); } world w { import i; }";
+    for ([_]struct { ?[]const u8, []const ExportTestImport }{
+        // The same function with both of its names.
+        .{ null, &.{
+            .{ .module = "[stream]t:t/i#f#unit", .field = "new", .params = &.{}, .results = &i64_1 },
+            .{ .module = "t:t/i", .field = "[stream-new-unit]f", .params = &.{}, .results = &i64_1 },
+        } },
+        .{
+            "the program imports the built-in function 'new' of '[future]$root##unit' as (func (result i32)), but its type is (func (result i64))",
+            &.{.{ .module = "$root", .field = "[future-new-unit]", .params = &.{}, .results = &i32_1 }},
+        },
+        .{
+            "the program imports the built-in function 'read-async' of '[stream]t:t/i#f#0' as (func (param i32) (param i32) (param i32) (result i32)), " ++
+                "but its type is (func (param i32) (param i64) (param i64) (result i64))",
+            &.{.{ .module = "t:t/i", .field = "[async-lower][stream-read-0]f", .params = &@as([3]core_wtypes.ValType, @splat(.i32)), .results = &i32_1 }},
+        },
+        .{
+            "the program imports the built-in function 'drop-readable' of '[stream]stream<u8>' as (func (param i64)), but its type is (func (param i32))",
+            &.{.{ .module = "[stream]stream<u8>", .field = "drop-readable", .params = &i64_1, .results = &.{} }},
+        },
+    }) |case| {
+        const expected, const imports = case;
+        const core = try buildExportTestCoreWithOptions(arena, wit_source, "w", imports, &.{}, .{ .export_memory = true, .memory64 = true });
+        var message: []const u8 = "";
+        const component = buildComponentWithOptions(arena, try normalizeAsyncImportNames(arena, core), .{ .diagnostic = &message });
+        if (expected) |text| {
+            try testing.expectError(error.CoreImportSignatureMismatch, component);
+            try testing.expectEqualStrings(text, message);
+        } else _ = try component;
     }
 }
 
@@ -8328,10 +8436,10 @@ test "buildComponent: WASI 0.3.3 [thread] + [context] slot 1 + $root + table32/t
         try Helpers.appendSection(&core, testing.allocator, 10, &.{ 1, 6, 0, 0x41, 0x00, 0x10, 0x00, 0x0b });
         try Helpers.appendComponentType(&core, testing.allocator, ct_payload);
 
-        const comp_bytes = try buildComponent(testing.allocator, core.items);
-        defer testing.allocator.free(comp_bytes);
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
+        const comp_bytes = try buildComponent(testing.allocator, try normalizeAsyncImportNames(arena.allocator(), core.items));
+        defer testing.allocator.free(comp_bytes);
         const loaded = try loader.load(comp_bytes, arena.allocator());
         var saw_unit_new = false;
         var saw_unit_read = false;

@@ -204,7 +204,7 @@ What is before the `#` is also the module of functions that the program imports,
 
 On `wasm32-wasip2`, most programs with libc need an adapter for Preview 1. For them, the world cannot import functions directly or define types, and functions that it exports directly can only use numbers, `bool`, and `char`. Put other functions and types in an interface.
 
-Two newer features of WIT need a flag of Wasmtime: `list<T, N>` needs `-W component-model-fixed-length-lists=y`, and an interface with another name, such as `export extra: ops`, needs `-W component-model-implements=y`.
+Some newer features of WIT need a flag of Wasmtime: `list<T, N>` needs `-W component-model-fixed-length-lists=y`, an interface with another name, such as `export extra: ops`, needs `-W component-model-implements=y`, and `error-context` needs `-W component-model-error-context=y`. Wasmtime 52 cannot read the message of an `error-context` on `wasm64-wasip3`.
 
 An `[async-lift]` function returns `i32`, and its callback has the core signature `(i32, i32, i32) -> i32`. An `[async-lift-stackful]` function returns nothing. An async WIT function that uses the plain core name is synchronous and must return its result normally; if it imports `task.return`, the build fails and tells you to use `[async-lift-stackful]`.
 
