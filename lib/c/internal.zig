@@ -76,7 +76,10 @@ comptime {
         @export(&libc_version, .{ .name = "__libc_version", .linkage = .weak, .visibility = .hidden });
     }
     if (builtin.target.isMuslLibC() or builtin.target.isWasiLibC()) {
-        @export(&sysinfo, .{ .name = "__sysinfo", .linkage = .weak, .visibility = .hidden });
+        // For x86, musl has another one, which `__libc_start_main` only changes if the kernel has a vDSO.
+        if (!(builtin.target.isMuslLibC() and builtin.cpu.arch == .x86)) {
+            @export(&sysinfo, .{ .name = "__sysinfo", .linkage = .weak, .visibility = .hidden });
+        }
         @export(&libc_struct, .{ .name = "__libc", .linkage = .weak, .visibility = .hidden });
         @export(&hwcap, .{ .name = "__hwcap", .linkage = .weak, .visibility = .hidden });
         @export(&progname, .{ .name = "__progname", .linkage = .weak, .visibility = if (builtin.object_format == .wasm) .hidden else .default });

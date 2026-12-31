@@ -1,5 +1,6 @@
 const builtin = @import("builtin");
 const symbol = @import("../c.zig").symbol;
+const strongSymbol = @import("../c.zig").strongSymbol;
 extern fn __tls_get_addr(v: *const [2]usize) callconv(.c) ?*anyopaque;
 extern "c" fn __getauxval(item: c_ulong) c_ulong;
 const RTLD_DI_LINKMAP = 2;
@@ -41,7 +42,7 @@ comptime {
             symbol(&__dlsym_stub, "__dlsym");
             symbol(&dlerror_impl, "dlerror");
             symbol(&dl_seterr_impl, "__dl_seterr");
-            symbol(&dl_thread_cleanup_impl, "__dl_thread_cleanup");
+            strongSymbol(&dl_thread_cleanup_impl, "__dl_thread_cleanup");
             symbol(&stub_invalid_handle, "__dl_invalid_handle");
             symbol(&dl_iterate_phdr_impl, "dl_iterate_phdr");
             symbol(&gnu_Unwind_Find_exidx, "__gnu_Unwind_Find_exidx");

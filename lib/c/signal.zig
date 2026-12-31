@@ -132,7 +132,7 @@ comptime {
         symbol(&__libc_sigaction, "__libc_sigaction");
         symbol(&__sigaction, "__sigaction");
         symbol(&sigaction, "sigaction");
-        @export(&__eintr_valid_flag, .{ .name = "__eintr_valid_flag", .linkage = .weak, .visibility = .hidden });
+        c.strongSymbol(&__eintr_valid_flag, "__eintr_valid_flag");
         if (@hasDecl(linux.SA, "RESTORER")) {
             @export(&linux.restore, .{ .name = "__restore", .linkage = .weak, .visibility = .hidden });
             @export(&linux.restore_rt, .{ .name = "__restore_rt", .linkage = .weak, .visibility = .hidden });

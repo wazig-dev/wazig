@@ -1,12 +1,43 @@
 // While a program exits, functions and C++ destructors can still register other ones. `exit` then calls those
-// before the older ones. `main` returns 1, so the program only succeeds if `finish` runs.
+// before the older ones. `main` returns 1, so the program only succeeds if `finish` runs. After the last function,
+// it is too late: `atexit` fails, also if no function was registered before.
 
+#define _GNU_SOURCE
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 void use_static_object(void); // in exit.cpp
+
+static void too_late(void) {
+    _Exit(7);
+}
+
+#ifndef __wasi__ // There, `exit` calls it together with the other functions.
+__attribute__((destructor)) static void destructor(void) {
+    if (!atexit(too_late)) _Exit(8);
+}
+#endif
+
+// `exit` flushes the streams at the end.
+static ssize_t write_at_exit(void *cookie, const char *text, size_t len) {
+    if (!atexit(too_late)) _Exit(9);
+    return write(STDOUT_FILENO, text, len);
+}
+
+static void print_at_exit(const char *text) {
+    FILE *stream = fopencookie(NULL, "w", (cookie_io_functions_t){ .write = write_at_exit });
+    if (!stream || fputs(text, stream) < 0) _Exit(10);
+}
+
+#ifdef FIRST_CALL_IS_TOO_LATE
+int main(void) {
+    print_at_exit("ok\n");
+    return 0;
+}
+#else
 
 static char calls[128];
 
@@ -70,7 +101,7 @@ static void finish(void) {
         fprintf(stderr, "%s\n", calls);
         _Exit(5);
     }
-    puts("ok");
+    print_at_exit("ok\n");
     exit(0);
 }
 
@@ -88,3 +119,4 @@ int main(void) {
     use_static_object();
     return 1;
 }
+#endif

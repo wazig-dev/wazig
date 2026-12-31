@@ -23,12 +23,14 @@ pub fn build(b: *std.Build) void {
         addFunctionsTest(b, test_step, "old_kernel", arch, .musl, &.{});
         addFunctionsTest(b, test_step, "on_demand", arch, .musl, &.{});
         addFunctionsTest(b, test_step, "exit", arch, .musl, &.{});
+        addFunctionsTest(b, test_step, "exit_too_late", arch, .musl, &.{});
+        addFunctionsTest(b, test_step, "weak", arch, .musl, &.{});
     }
     if (b.option(bool, "qemu-user-static", "Also run programs for aarch64 and mips with QEMU") orelse false) {
         // Some kernels for aarch64 have pages of 64 KiB. Without a reserved address range, QEMU looks for
         // free addresses by trial and error. If its pages are larger than those of the host, it sometimes
         // finds none, and `mmap` fails.
-        for ([_][]const u8{ "functions", "on_demand", "exit" }) |name| {
+        for ([_][]const u8{ "functions", "on_demand", "exit", "weak" }) |name| {
             addFunctionsTest(b, test_step, name, .aarch64, .musl, &.{ "qemu-aarch64-static", "-R", "8G", "-p", "65536" });
             addFunctionsTest(b, test_step, name, .mips, .musleabihf, &.{"qemu-mips-static"});
         }
@@ -98,6 +100,8 @@ fn addFunctionsTest(
 ) void {
     const is_soft_float = std.mem.eql(u8, name, "soft_float");
     const is_exit = std.mem.eql(u8, name, "exit");
+    const is_too_late = std.mem.eql(u8, name, "exit_too_late");
+    const source = b.path(if (is_too_late) "exit.c" else b.fmt("{s}.c", .{name}));
     const target = b.resolveTargetQuery(.{
         .cpu_arch = arch,
         .cpu_features_add = if (is_soft_float) std.Target.x86.featureSet(&.{.soft_float}) else .empty,
@@ -111,7 +115,7 @@ fn addFunctionsTest(
         .name = b.fmt("{s}-c-{t}", .{ name, arch }),
         .root_module = b.createModule(.{ .target = target, .optimize = .safe, .link_libc = true }),
     });
-    c_program.root_module.addCSourceFile(.{ .file = b.path(b.fmt("{s}.c", .{name})) });
+    c_program.root_module.addCSourceFile(.{ .file = source });
 
     const zig_program = b.addExecutable(.{
         .name = b.fmt("{s}-zig-{t}", .{ name, arch }),
@@ -124,9 +128,10 @@ fn addFunctionsTest(
             .link_libc = true,
         }),
     });
-    zig_program.root_module.addCSourceFile(.{ .file = b.path(b.fmt("{s}.c", .{name})), .flags = &.{"-Dmain=c_main"} });
+    zig_program.root_module.addCSourceFile(.{ .file = source, .flags = &.{"-Dmain=c_main"} });
 
     for ([_]*std.Build.Step.Compile{ c_program, zig_program }) |program| {
+        if (is_too_late) program.root_module.addCMacro("FIRST_CALL_IS_TOO_LATE", "1");
         if (is_soft_float) program.root_module.addCSourceFile(.{ .file = b.path("variadic.cpp") });
         // So it needs nothing from libc++.
         if (is_exit) program.root_module.addCSourceFile(.{
@@ -137,7 +142,7 @@ fn addFunctionsTest(
         run.addArgs(emulator);
         run.addArtifactArg(program);
         run.expectExitCode(0);
-        if (is_exit) run.expectStdOutEqual("ok\n");
+        if (is_exit or is_too_late) run.expectStdOutEqual("ok\n");
         test_step.dependOn(&run.step);
     }
 }

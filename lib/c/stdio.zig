@@ -1,6 +1,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const symbol = @import("../c.zig").symbol;
+const strongSymbol = @import("../c.zig").strongSymbol;
 const Hook = @import("../c.zig").Hook;
 
 /// Musl internal FILE struct layout (struct _IO_FILE from stdio_impl.h).
@@ -388,8 +389,8 @@ comptime {
             symbol(&funlockfile_impl, "funlockfile");
             symbol(&lockfile_impl, "__lockfile");
             symbol(&unlockfile_impl, "__unlockfile");
-            symbol(&do_orphaned_stdio_locks_impl, "__do_orphaned_stdio_locks");
-            symbol(&unlist_locked_file_impl, "__unlist_locked_file");
+            strongSymbol(&do_orphaned_stdio_locks_impl, "__do_orphaned_stdio_locks");
+            strongSymbol(&unlist_locked_file_impl, "__unlist_locked_file");
             symbol(&register_locked_file_impl, "__register_locked_file");
         } else {
             // Preview 1 and 2 have no threads.

@@ -705,17 +705,20 @@ fn addExitTests(
     link_step: *std.Build.Step,
     run_step: *std.Build.Step,
 ) void {
-    for ([_]std.Target.Os.Tag{ .wasi, .wasip2, .wasip3 }) |os_tag| {
+    for ([_]std.Target.Os.Tag{ .wasi, .wasip2, .wasip3 }) |os_tag| for ([_]bool{ false, true }) |is_too_late| {
         const exe = b.addExecutable(.{
-            .name = b.fmt("exit-{t}", .{os_tag}),
+            .name = b.fmt("{s}-{t}", .{ if (is_too_late) "exit-too-late" else "exit", os_tag }),
             .root_module = b.createModule(.{
                 .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = os_tag }),
                 .optimize = optimize,
                 .link_libc = true,
             }),
         });
-        exe.root_module.addCSourceFile(.{ .file = b.path("../musl_start/exit.c") });
         exe.root_module.addCSourceFile(.{
+            .file = b.path("../musl_start/exit.c"),
+            .flags = if (is_too_late) &.{"-DFIRST_CALL_IS_TOO_LATE"} else &.{},
+        });
+        if (!is_too_late) exe.root_module.addCSourceFile(.{
             .file = b.path("../musl_start/exit.cpp"),
             .flags = &.{ "-fno-exceptions", "-fno-threadsafe-statics" },
         });
@@ -724,7 +727,7 @@ fn addExitTests(
         const run = if (os_tag == .wasip3) addRunPreview3(b, exe, null) else b.addRunArtifact(exe);
         run.expectStdOutEqual("ok\n");
         run_step.dependOn(&run.step);
-    }
+    };
 }
 
 fn addSetjmpTests(

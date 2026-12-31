@@ -186,6 +186,7 @@ fn __mo_lookup(p: *const anyopaque, size: usize, s: [*:0]const u8) callconv(.c) 
 // ============================================================================
 
 var __locale_lock: c_int = 0;
+const __locale_lockptr: *c_int = &__locale_lock;
 
 const envvars = [6][12:0]u8{
     "LC_CTYPE\x00\x00\x00\x00".*,
@@ -876,6 +877,7 @@ const Binding = struct {
 
 var bindings: ?*Binding = null;
 var gettext_lock: c_int = 0;
+const gettext_lockptr: *c_int = &gettext_lock;
 
 fn gettextdir(domainname: [*:0]const u8, dirlen: *usize) ?[*:0]u8 {
     var p = @atomicLoad(?*Binding, &bindings, .seq_cst);
@@ -7564,5 +7566,10 @@ comptime {
         symbol(&catopenImpl, "catopen");
         symbol(&catgetsImpl, "catgets");
         symbol(&catcloseImpl, "catclose");
+    }
+    if (builtin.target.isMuslLibC() and builtin.link_libc) {
+        // `fork` takes these locks.
+        symbol(@ptrCast(&__locale_lockptr), "__locale_lockptr");
+        symbol(@ptrCast(&gettext_lockptr), "__gettext_lockptr");
     }
 }

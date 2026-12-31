@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
@@ -22,6 +23,7 @@
 #include <sys/membarrier.h>
 #include <sys/msg.h>
 #include <sys/prctl.h>
+#include <sys/ptrace.h>
 #include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/sem.h>
@@ -30,6 +32,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/timex.h>
+#include <sys/user.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -245,8 +248,37 @@ static void test_newer_arguments(void) {
     CHECK(pthread_join(thread, &result) == 0 && result == NULL);
 }
 
+#ifdef __i386__
+// Old kernels, and some emulators and debuggers, don't tell the program where the vDSO is. musl uses it for syscalls.
+static void test_without_vdso(void) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        CHECK(ptrace(PTRACE_TRACEME, 0, NULL, NULL) == 0);
+        execle("/proc/self/exe", "program", NULL, (char *[]){"WITHOUT_VDSO=1", NULL});
+        _exit(1);
+    }
+    int status;
+    struct user_regs_struct registers;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFSTOPPED(status));
+    CHECK(ptrace(PTRACE_GETREGS, pid, NULL, &registers) == 0);
+    // The arguments, the environment and the auxiliary vector follow each other, with a zero after each.
+    long *address = (long *)registers.esp + 1;
+    for (int zeros = 0; zeros < 2;) zeros += ptrace(PTRACE_PEEKDATA, pid, address++, NULL) == 0;
+    for (long type; (type = ptrace(PTRACE_PEEKDATA, pid, address, NULL)) != AT_NULL; address += 2) {
+        if (type != AT_SYSINFO && type != AT_SYSINFO_EHDR) continue;
+        CHECK(ptrace(PTRACE_POKEDATA, pid, address, AT_IGNORE) == 0);
+    }
+    CHECK(ptrace(PTRACE_DETACH, pid, NULL, NULL) == 0);
+    CHECK(waitpid(pid, &status, 0) == pid && status == 0);
+}
+#endif
+
 int main(void) {
     alarm(60);
+#ifdef __i386__
+    if (getenv("WITHOUT_VDSO")) return !!getauxval(AT_SYSINFO);
+    test_without_vdso();
+#endif
     forget_syscalls_after(LINUX_2_6_26);
     test_files();
     test_events();

@@ -42,6 +42,13 @@ pub inline fn symbol(comptime func: *const anyopaque, comptime name: []const u8)
     });
 }
 
+/// Like `symbol`, for what C files of musl also define as a weak function that does nothing, or as a weak zero.
+/// Those are for programs that don't need the real one. The linker takes the first of several weak definitions,
+/// so the real one has to be strong. These names are reserved, so a program has no own definition of them.
+pub inline fn strongSymbol(comptime pointer: *const anyopaque, comptime name: []const u8) void {
+    @export(pointer, .{ .name = name, .linkage = .strong, .visibility = .hidden });
+}
+
 /// A function that another one only has to call if the program uses some part of the libc. For example,
 /// `exit` calls `__stdio_exit` only if there can be a stream to flush. In musl, that is a weak reference.
 /// Here, almost the whole libc is one object file, in which such a reference always finds its function.

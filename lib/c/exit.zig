@@ -40,6 +40,8 @@ var ae_slot: c_int = 0;
 var ae_lock: c_int = 0;
 /// For `__funcs_on_exit`.
 var ae_hook: Hook(fn () callconv(.c) void) = .{};
+/// 1 from the call of `exit` on.
+var ae_exiting: c_int = 0;
 const ae_lockptr: *c_int = &ae_lock;
 extern "c" fn raise(sig: c_int) c_int;
 extern "c" fn __block_all_sigs(set: ?*anyopaque) void;
@@ -79,8 +81,16 @@ comptime {
 }
 
 fn __wasm_call_dtors() callconv(.c) void {
-    if (ae_hook.get()) |call_functions| call_functions();
+    callExitFunctions();
     if (stdio_exit.get()) |flush| flush();
+    // If a module is neither a command nor a reactor, this runs after each call of an exported function.
+    @atomicStore(c_int, &ae_exiting, 0, .release);
+}
+
+/// The functions can still register other ones.
+inline fn callExitFunctions() void {
+    _ = @atomicRmw(c_int, &ae_exiting, .Xchg, 1, .acq_rel);
+    if (ae_hook.get()) |call_functions| call_functions();
 }
 
 fn _ExitLinux(exit_code: c_int) callconv(.c) noreturn {
@@ -118,8 +128,9 @@ fn __funcs_on_exit() callconv(.c) void {
     // A function can register other ones, or call `exit`. So each iteration reads the variables again.
     while (ae_head) |head| {
         if (ae_slot == 0) {
-            ae_head = head.next orelse break;
-            ae_slot = COUNT;
+            // At the end, there is no list, so that `__cxa_atexit` fails.
+            ae_head = head.next;
+            if (ae_head != null) ae_slot = COUNT;
             continue;
         }
         ae_slot -= 1;
@@ -166,8 +177,11 @@ fn __cxa_atexit(
 
     // Defer initialization of head so it can be in BSS.
     if (ae_head == null) {
-        ae_head = &ae_builtin;
         ae_hook.set(__funcs_on_exit);
+        // It is too late after `exit` has called the last function, or if it had nothing to call. `exit` can also
+        // run in another thread now. Both change `ae_exiting`, so either this fails, or `exit` sees the hook.
+        if (@atomicRmw(c_int, &ae_exiting, .Or, 0, .acq_rel) != 0) return -1;
+        ae_head = &ae_builtin;
     }
 
     // If the current function list is full, add a new one.
@@ -260,7 +274,7 @@ fn exitImpl(code: c_int) callconv(.c) noreturn {
         __wasm_call_dtors();
         _Exit(code);
     } else {
-        if (ae_hook.get()) |call_functions| call_functions();
+        callExitFunctions();
         libc_exit_fini();
         if (stdio_exit.get()) |flush| flush();
         _ExitImpl(code);

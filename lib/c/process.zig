@@ -257,8 +257,6 @@ comptime {
         symbol(&dummyForkHandler, "__ldso_atfork");
         symbol(&dummy0, "__tl_lock");
         symbol(&dummy0, "__tl_unlock");
-        symbol(@ptrCast(&dummyLockPtr), "__gettext_lockptr");
-        symbol(@ptrCast(&dummyLockPtr), "__locale_lockptr");
         symbol(@ptrCast(&dummyLockPtr), "__random_lockptr");
         symbol(@ptrCast(&dummyLockPtr), "__sem_open_lockptr");
         symbol(@ptrCast(&dummyLockPtr), "__stdio_ofl_lockptr");
