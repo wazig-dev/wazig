@@ -3,7 +3,8 @@ name: LLVM Compiler CI
 # "WASI Component CI" builds a compiler without LLVM. This one builds `wazig` as released, with LLVM,
 # Clang, and LLD, and runs the same tests on it as a release. It also runs the behavior tests with
 # the self-hosted x86_64 backend, which is the default for Debug builds on Linux, and with the
-# self-hosted WebAssembly backend, which `wazigb` and `wazigi` always use for WebAssembly.
+# self-hosted WebAssembly backend, which `wazigb` and `wazigi` always use for WebAssembly. The tests of the
+# standard library run for x86_64 Linux.
 #
 # One job builds the compiler, and the others test it at the same time. The organization can run 20
 # jobs at once, for all pull requests together, so add tests to one of these jobs, not a new job.
@@ -433,6 +434,12 @@ jobs:
           # Weak and strong exports with the same name.
           "$zig" test --zig-lib-dir lib -fno-llvm -target x86_64-windows --test-no-exec test/behavior/extern.zig || failed=1
           exit "$failed"
+
+      # This analyzes code for other targets too, such as `std.os.wasi`. LLVM would take twice as long.
+      - name: Run the tests of the standard library
+        if: *after-setup
+        run: |
+          timeout 10m "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fno-llvm -target x86_64-linux lib/std/std.zig
 
       - name: Run the behavior tests with the self-hosted WebAssembly backend
         if: *after-setup

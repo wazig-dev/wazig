@@ -3539,7 +3539,7 @@ test "canonical ABI struct layouts and timestamp decoding" {
     err_ret_canon[1] = 20; // no-entry at offset 1
     try std.testing.expectEqual(wasi.errno_t.NOENT, descriptorErrorOnlyResult(&err_ret_canon));
 
-    if (builtin.os.tag.isWasi()) {
+    if (builtin.os.tag == .wasip2) {
         var n: usize = 0;
         try std.testing.expectEqual(wasi.errno_t.SPIPE, fd_pread(0, undefined, 0, 0, &n));
         try std.testing.expectEqual(wasi.errno_t.SPIPE, fd_pwrite(1, undefined, 0, 0, &n));

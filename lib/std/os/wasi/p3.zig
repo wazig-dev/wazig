@@ -6581,6 +6581,7 @@ pub const AsyncPoll = extern struct {
     }
 
     fn endByOther(owner: *?*AsyncPoll) callconv(.c) void {
+        if (comptime builtin.os.tag != .wasip3) unreachable;
         const lock = &globalState().async_poll_lock;
         lockWord(lock);
         defer unlockWord(lock);
@@ -7787,7 +7788,7 @@ test "canonical ABI 0.3.0 struct layouts and spilled async parameter packing" {
     err_ret[4] = 19; // no-entry at offset 4
     try std.testing.expectEqual(wasi.errno_t.NOENT, descriptorResult20ToErrno(&err_ret));
 
-    if (builtin.os.tag.isWasi()) {
+    if (builtin.os.tag == .wasip3) {
         var n: usize = 0;
         try std.testing.expectEqual(wasi.errno_t.SPIPE, fd_pread(0, undefined, 0, 0, &n));
         try std.testing.expectEqual(wasi.errno_t.SPIPE, fd_pwrite(1, undefined, 0, 0, &n));

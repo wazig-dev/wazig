@@ -745,8 +745,13 @@ pub fn rotr(comptime T: type, x: T, r: anytype) T {
         if (@typeInfo(C).int.signedness == .signed) {
             @compileError("cannot rotate signed integers");
         }
-        const ar: Log2Int(C) = @intCast(@mod(r, @typeInfo(C).int.bits));
-        return (x >> @splat(ar)) | (x << @splat(1 + ~ar));
+        if (comptime isPowerOfTwo(@typeInfo(C).int.bits)) {
+            const ar: Log2Int(C) = @intCast(@mod(r, @typeInfo(C).int.bits));
+            return (x >> @splat(ar)) | (x << @splat(-%ar));
+        } else {
+            const ar = @mod(r, @typeInfo(C).int.bits);
+            return shr(T, x, ar) | shl(T, x, @typeInfo(C).int.bits - ar);
+        }
     } else if (@typeInfo(T).int.signedness == .signed) {
         @compileError("cannot rotate signed integer");
     } else {
@@ -754,7 +759,7 @@ pub fn rotr(comptime T: type, x: T, r: anytype) T {
 
         if (comptime isPowerOfTwo(@typeInfo(T).int.bits)) {
             const ar: Log2Int(T) = @intCast(@mod(r, @typeInfo(T).int.bits));
-            return x >> ar | x << (1 +% ~ar);
+            return x >> ar | x << -%ar;
         } else {
             const ar = @mod(r, @typeInfo(T).int.bits);
             return shr(T, x, ar) | shl(T, x, @typeInfo(T).int.bits - ar);
@@ -774,6 +779,13 @@ test rotr {
     try testing.expect(rotr(u12, 0o7777, 1) == 0o7777);
     try testing.expect(rotr(@Vector(1, u32), .{1}, @as(usize, 1))[0] == @as(u32, 1) << 31);
     try testing.expect(rotr(@Vector(1, u32), .{1}, @as(isize, -1))[0] == @as(u32, 1) << 1);
+    try testing.expect(rotr(u1, 1, @as(usize, 3)) == 1);
+    try testing.expectEqual(@Vector(2, u32){ 1, 2 }, rotr(@Vector(2, u32), .{ 1, 2 }, @as(usize, 0)));
+    try testing.expectEqual(@Vector(2, u32){ 1, 2 }, rotr(@Vector(2, u32), .{ 1, 2 }, @as(isize, -64)));
+    try testing.expectEqual(@Vector(2, u1){ 1, 0 }, rotr(@Vector(2, u1), .{ 1, 0 }, @as(usize, 3)));
+    try testing.expectEqual(@Vector(2, u5){ 1, 2 }, rotr(@Vector(2, u5), .{ 1, 2 }, @as(usize, 10)));
+    try testing.expectEqual(@Vector(2, u5){ 0b10000, 1 }, rotr(@Vector(2, u5), .{ 1, 2 }, @as(usize, 1)));
+    try testing.expectEqual(@Vector(2, u5){ 2, 4 }, rotr(@Vector(2, u5), .{ 1, 2 }, @as(isize, -1)));
     try std.testing.expect(@reduce(.And, rotr(@Vector(2, u0), .{ 0, 0 }, @as(usize, 42)) ==
         @Vector(2, u0){ 0, 0 }));
 }
@@ -788,8 +800,13 @@ pub fn rotl(comptime T: type, x: T, r: anytype) T {
         if (@typeInfo(C).int.signedness == .signed) {
             @compileError("cannot rotate signed integers");
         }
-        const ar: Log2Int(C) = @intCast(@mod(r, @typeInfo(C).int.bits));
-        return (x << @splat(ar)) | (x >> @splat(1 +% ~ar));
+        if (comptime isPowerOfTwo(@typeInfo(C).int.bits)) {
+            const ar: Log2Int(C) = @intCast(@mod(r, @typeInfo(C).int.bits));
+            return (x << @splat(ar)) | (x >> @splat(-%ar));
+        } else {
+            const ar = @mod(r, @typeInfo(C).int.bits);
+            return shl(T, x, ar) | shr(T, x, @typeInfo(C).int.bits - ar);
+        }
     } else if (@typeInfo(T).int.signedness == .signed) {
         @compileError("cannot rotate signed integer");
     } else {
@@ -797,7 +814,7 @@ pub fn rotl(comptime T: type, x: T, r: anytype) T {
 
         if (comptime isPowerOfTwo(@typeInfo(T).int.bits)) {
             const ar: Log2Int(T) = @intCast(@mod(r, @typeInfo(T).int.bits));
-            return x << ar | x >> 1 +% ~ar;
+            return x << ar | x >> -%ar;
         } else {
             const ar = @mod(r, @typeInfo(T).int.bits);
             return shl(T, x, ar) | shr(T, x, @typeInfo(T).int.bits - ar);
@@ -817,6 +834,13 @@ test rotl {
     try testing.expect(rotl(u12, 0o7777, 1) == 0o7777);
     try testing.expect(rotl(@Vector(1, u32), .{1 << 31}, @as(usize, 1))[0] == 1);
     try testing.expect(rotl(@Vector(1, u32), .{1 << 31}, @as(isize, -1))[0] == @as(u32, 1) << 30);
+    try testing.expect(rotl(u1, 1, @as(usize, 3)) == 1);
+    try testing.expectEqual(@Vector(2, u32){ 1, 2 }, rotl(@Vector(2, u32), .{ 1, 2 }, @as(usize, 0)));
+    try testing.expectEqual(@Vector(2, u32){ 1, 2 }, rotl(@Vector(2, u32), .{ 1, 2 }, @as(isize, -64)));
+    try testing.expectEqual(@Vector(2, u1){ 1, 0 }, rotl(@Vector(2, u1), .{ 1, 0 }, @as(usize, 3)));
+    try testing.expectEqual(@Vector(2, u5){ 1, 2 }, rotl(@Vector(2, u5), .{ 1, 2 }, @as(usize, 10)));
+    try testing.expectEqual(@Vector(2, u5){ 2, 1 }, rotl(@Vector(2, u5), .{ 1, 0b10000 }, @as(usize, 1)));
+    try testing.expectEqual(@Vector(2, u5){ 0b10000, 1 }, rotl(@Vector(2, u5), .{ 1, 2 }, @as(isize, -1)));
     try std.testing.expect(@reduce(.And, rotl(@Vector(2, u0), .{ 0, 0 }, @as(usize, 42)) ==
         @Vector(2, u0){ 0, 0 }));
 }
