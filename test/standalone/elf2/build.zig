@@ -37,10 +37,30 @@ pub fn build(b: *Build) void {
     for ([_]bool{ false, true }) |use_llvm| addConstructors(b, test_step, x86_64_linux_target, use_llvm);
 
     addSectionFlags(b, test_step, x86_64_linux_target);
+    addImageBase(b, test_step, x86_64_linux_target);
     for ([_]std.Target.Cpu.Arch{ .x86_64, .loongarch64 }) |cpu_arch| addPlt(b, test_step, cpu_arch);
 }
 
 /// For example, constant pointers need a writable section with `-fPIC`, and a read-only one without.
+fn addImageBase(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget) void {
+    const exe = b.addExecutable(.{
+        .name = "elf2-image-base",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("image_base.zig"),
+            .target = target,
+            .optimize = .debug,
+        }),
+    });
+    exe.use_new_linker = true;
+    exe.use_llvm = false;
+    exe.image_base = 0x10000000;
+
+    const run = b.addRunArtifact(exe);
+    run.expectExitCode(0);
+    run.skip_foreign_checks = true;
+    test_step.dependOn(&run.step);
+}
+
 fn addSectionFlags(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget) void {
     var objects: [2]*Build.Step.Compile = undefined;
     for (&objects, [_][]const u8{ "read_only", "writable" }, [_]bool{ false, true }) |*object, name, pic| {
