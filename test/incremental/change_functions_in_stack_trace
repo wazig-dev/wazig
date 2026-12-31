@@ -8,7 +8,7 @@
 --dep module --dep inner
 -Mroot=main.zig
 -OReleaseSafe
--Mmodule=module/module.zig
+--dep inner -Mmodule=module/module.zig
 -Minner=module/sub/inner.zig
 #}
 
@@ -273,6 +273,69 @@ move the file back#}
 #check stdout {
 inner module/sub/file.zig:6
 call module/sub/file.zig:2
+first other.zig:4
+main main.zig:33
+#}
+
+#write module/module.zig {
+pub noinline fn call(callback: *const fn () anyerror!void) !void {
+    try @import("inner").call(callback);
+}
+#}
+#write module/sub/inner.zig {
+pub inline fn call(callback: *const fn () anyerror!void) !void {
+    try callback();
+}
+#}
+#write other.zig {
+const main = @import("main.zig");
+
+pub noinline fn first() !void {
+    try @import("module").call(&main.trace);
+}
+#}
+#update {
+call an inline function of another module in the module#}
+#check stdout {
+call module/sub/inner.zig:2
+call module/module.zig:2
+first other.zig:4
+main main.zig:33
+#}
+
+#write module/sub/inner.zig {
+pub inline fn call(callback: *const fn () anyerror!void) !void {
+    if (@intFromPtr(callback) == 0) return error.Null;
+    try callback();
+}
+#}
+#write other.zig {
+const main = @import("main.zig");
+
+pub noinline fn first() !void {
+    try @import("inner").call(&main.trace);
+}
+#}
+#update {
+remove the only import of the module, and change the inline function#}
+#check stdout {
+call module/sub/inner.zig:3
+first other.zig:4
+main main.zig:33
+#}
+
+#write other.zig {
+const main = @import("main.zig");
+
+pub noinline fn first() !void {
+    try @import("module").call(&main.trace);
+}
+#}
+#update {
+import the module again#}
+#check stdout {
+call module/sub/inner.zig:3
+call module/module.zig:2
 first other.zig:4
 main main.zig:33
 #}

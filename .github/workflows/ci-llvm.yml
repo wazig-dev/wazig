@@ -227,7 +227,10 @@ jobs:
             -Dtest-filter=change_section_flags \
             -Dtest-filter=change_threadlocal \
             -Dtest-filter=change_undefined_symbols \
-            -Dtest-filter=change_constructors
+            -Dtest-filter=change_constructors \
+            -Dtest-filter=change_functions_in_stack_trace \
+            -Dtest-filter=remove_import \
+            -Dtest-filter=remove_module
 
       - name: Run the incremental tests for WebAssembly
         # Run each step even if another one failed, so that one run shows all problems.
