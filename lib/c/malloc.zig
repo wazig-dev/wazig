@@ -140,7 +140,8 @@ fn realloc(opt_old_base: ?[*]align(alignment_bytes) u8, n: usize) callconv(.c) ?
     )) |new_ptr| @alignCast(new_ptr + old_alignment_bytes) else b: {
         const new_ptr: [*]align(alignment_bytes) u8 = @alignCast(
             vtable.alloc(no_context, n + old_alignment_bytes, old_alignment, no_ra) orelse
-                return nomem(),
+                // Making a block smaller works without memory. The header keeps its size, for `free`.
+                return if (new_size <= old_size) old_base else nomem(),
         );
         const new_base: [*]align(alignment_bytes) u8 = @alignCast(new_ptr + old_alignment_bytes);
         const copy_len = @min(new_size, old_size);

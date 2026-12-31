@@ -259,6 +259,12 @@ test "listen on an in use port" {
     };
     defer server1.deinit(io);
 
+    if (builtin.os.tag.isWasi()) {
+        // It has nothing like `SO_REUSEPORT`.
+        try testing.expectError(error.AddressInUse, server1.socket.address.listen(io, .{ .reuse_address = true }));
+        return;
+    }
+
     var server2 = try server1.socket.address.listen(io, .{ .reuse_address = true });
     defer server2.deinit(io);
 }

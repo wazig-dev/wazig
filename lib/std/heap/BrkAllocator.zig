@@ -107,8 +107,7 @@ fn alloc(ctx: *anyopaque, len: usize, alignment: Alignment, return_address: usiz
         };
         return @ptrFromInt(addr);
     }
-    const bigpages_needed = bigPagesNeeded(actual_len);
-    return @ptrFromInt(allocBigPages(bigpages_needed));
+    return @ptrFromInt(allocBigPages(slot_size / bigpage_size));
 }
 
 fn resize(
@@ -121,22 +120,14 @@ fn resize(
     _ = ctx;
     _ = return_address;
     // We don't want to move anything from one size class to another, but we
-    // can recover bytes in between powers of two.
+    // can recover bytes in between powers of two. `free` finds the size class
+    // with the new length, so the slot has to have the same size.
     const buf_align = alignment.toByteUnits();
     const old_actual_len = @max(buf.len + @sizeOf(usize), buf_align);
     const new_actual_len = @max(new_len +| @sizeOf(usize), buf_align);
-    const old_small_slot_size = math.ceilPowerOfTwoAssert(usize, old_actual_len);
-    const old_small_class = math.log2(old_small_slot_size) - min_class;
-    if (old_small_class < size_class_count) {
-        const new_small_slot_size = math.ceilPowerOfTwo(usize, new_actual_len) catch return false;
-        return old_small_slot_size == new_small_slot_size;
-    } else {
-        const old_bigpages_needed = bigPagesNeeded(old_actual_len);
-        const old_big_slot_pages = math.ceilPowerOfTwoAssert(usize, old_bigpages_needed);
-        const new_bigpages_needed = bigPagesNeeded(new_actual_len);
-        const new_big_slot_pages = math.ceilPowerOfTwo(usize, new_bigpages_needed) catch return false;
-        return old_big_slot_pages == new_big_slot_pages;
-    }
+    const old_slot_size = math.ceilPowerOfTwoAssert(usize, old_actual_len);
+    const new_slot_size = math.ceilPowerOfTwo(usize, new_actual_len) catch return false;
+    return old_slot_size == new_slot_size;
 }
 
 fn remap(
@@ -170,22 +161,16 @@ fn free(
         node.* = s.frees[class];
         s.frees[class] = addr;
     } else {
-        const bigpages_needed = bigPagesNeeded(actual_len);
-        const pow2_pages = math.ceilPowerOfTwoAssert(usize, bigpages_needed);
-        const big_slot_size_bytes = pow2_pages * bigpage_size;
-        const node: *usize = @ptrFromInt(addr + (big_slot_size_bytes - @sizeOf(usize)));
-        const big_class = math.log2(pow2_pages);
+        const node: *usize = @ptrFromInt(addr + (slot_size - @sizeOf(usize)));
+        const big_class = math.log2(slot_size / bigpage_size);
         node.* = s.big_frees[big_class];
         s.big_frees[big_class] = addr;
     }
 }
 
-inline fn bigPagesNeeded(byte_count: usize) usize {
-    return (byte_count + (bigpage_size + (@sizeOf(usize) - 1))) / bigpage_size;
-}
-
-fn allocBigPages(n: usize) usize {
-    const pow2_pages = math.ceilPowerOfTwoAssert(usize, n);
+/// Asserts that `pow2_pages` is a power of two.
+fn allocBigPages(pow2_pages: usize) usize {
+    assert(math.isPowerOfTwo(pow2_pages));
     const slot_size_bytes = pow2_pages * bigpage_size;
     const class = math.log2(pow2_pages);
     const s = state();
@@ -315,11 +300,43 @@ test "large object - grow" {
     defer test_ally.free(slice1);
 
     const old = slice1;
-    slice1 = try test_ally.realloc(slice1, bigpage_size * 2 - 10);
+    // The slot only has room for the pointer of the free list.
+    slice1 = try test_ally.realloc(slice1, bigpage_size * 2 - @sizeOf(usize));
     try std.testing.expectEqual(slice1.ptr, old.ptr);
+    try std.testing.expect(!test_ally.resize(slice1, bigpage_size * 2 - @sizeOf(usize) + 1));
+    try std.testing.expect(!test_ally.resize(slice1, math.maxInt(usize)));
 
     slice1 = try test_ally.realloc(slice1, bigpage_size * 2);
     slice1 = try test_ally.realloc(slice1, bigpage_size * 2 + 1);
+}
+
+test "resize only in the same size class" {
+    // `free` gets the new length. If this finds another size class than `alloc`, the next `alloc` of the old length
+    // does not get the same memory.
+    const first_bit = math.log2(@sizeOf(usize)) + 1;
+    const last_bit = math.log2(bigpage_size) + 3;
+    var lens: [3 * (last_bit - first_bit + 1)]usize = undefined;
+    for (0..lens.len / 3) |i| {
+        const max_len = (@as(usize, 1) << @intCast(first_bit + i)) - @sizeOf(usize);
+        lens[3 * i ..][0..3].* = .{ max_len - 1, max_len, max_len + 1 };
+    }
+    for ([_]Alignment{ .@"1", .@"64", .fromByteUnits(bigpage_size) }) |alignment| {
+        for (lens) |old_len| for (lens) |new_len| {
+            const ptr = test_ally.rawAlloc(old_len, alignment, @returnAddress()).?;
+            const is_resized = test_ally.rawResize(ptr[0..old_len], alignment, new_len, @returnAddress());
+            const old_size = @max(old_len + @sizeOf(usize), alignment.toByteUnits());
+            const new_size = @max(new_len + @sizeOf(usize), alignment.toByteUnits());
+            try std.testing.expectEqual(
+                try math.ceilPowerOfTwo(usize, old_size) == try math.ceilPowerOfTwo(usize, new_size),
+                is_resized,
+            );
+            test_ally.rawFree(ptr[0..if (is_resized) new_len else old_len], alignment, @returnAddress());
+
+            const again = test_ally.rawAlloc(old_len, alignment, @returnAddress()).?;
+            defer test_ally.rawFree(again[0..old_len], alignment, @returnAddress());
+            try std.testing.expectEqual(ptr, again);
+        };
+    }
 }
 
 test "realloc small object to large object" {

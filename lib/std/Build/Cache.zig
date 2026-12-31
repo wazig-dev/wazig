@@ -2567,7 +2567,7 @@ test "check that changing a file causes cache miss" {
 }
 
 test "files with other contents than those that a process uses" {
-    if (builtin.os.tag == .wasi) return error.SkipZigTest; // It has no locks.
+    if (builtin.os.tag.isWasi()) return error.SkipZigTest; // It has no locks.
     const io = testing.io;
 
     var tmp = testing.tmpDir(.{ .iterate = true });

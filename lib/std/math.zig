@@ -738,6 +738,7 @@ test shr {
 /// Rotates right. Only unsigned values can be rotated.  Negative shift
 /// values result in shift modulo the bit count.
 pub fn rotr(comptime T: type, x: T, r: anytype) T {
+    if (@TypeOf(r) == comptime_int and r < 0) return rotl(T, x, -r);
     if (@typeInfo(T) == .vector) {
         const C = @typeInfo(T).vector.child;
         if (C == u0) return @splat(0);
@@ -776,6 +777,8 @@ test rotr {
     try testing.expect(rotr(u8, 0b00000001, @as(usize, 8)) == 0b00000001);
     try testing.expect(rotr(u8, 0b00000001, @as(usize, 4)) == 0b00010000);
     try testing.expect(rotr(u8, 0b00000001, @as(isize, -1)) == 0b00000010);
+    try testing.expect(rotr(u8, 0b00000001, -1) == 0b00000010);
+    try testing.expect(rotr(u5, 0b00001, -7) == 0b00100);
     try testing.expect(rotr(u12, 0o7777, 1) == 0o7777);
     try testing.expect(rotr(@Vector(1, u32), .{1}, @as(usize, 1))[0] == @as(u32, 1) << 31);
     try testing.expect(rotr(@Vector(1, u32), .{1}, @as(isize, -1))[0] == @as(u32, 1) << 1);
@@ -786,6 +789,7 @@ test rotr {
     try testing.expectEqual(@Vector(2, u5){ 1, 2 }, rotr(@Vector(2, u5), .{ 1, 2 }, @as(usize, 10)));
     try testing.expectEqual(@Vector(2, u5){ 0b10000, 1 }, rotr(@Vector(2, u5), .{ 1, 2 }, @as(usize, 1)));
     try testing.expectEqual(@Vector(2, u5){ 2, 4 }, rotr(@Vector(2, u5), .{ 1, 2 }, @as(isize, -1)));
+    try testing.expectEqual(@Vector(2, u32){ 2, 4 }, rotr(@Vector(2, u32), .{ 1, 2 }, -33));
     try std.testing.expect(@reduce(.And, rotr(@Vector(2, u0), .{ 0, 0 }, @as(usize, 42)) ==
         @Vector(2, u0){ 0, 0 }));
 }
@@ -793,6 +797,7 @@ test rotr {
 /// Rotates left. Only unsigned values can be rotated.  Negative shift
 /// values result in shift modulo the bit count.
 pub fn rotl(comptime T: type, x: T, r: anytype) T {
+    if (@TypeOf(r) == comptime_int and r < 0) return rotr(T, x, -r);
     if (@typeInfo(T) == .vector) {
         const C = @typeInfo(T).vector.child;
         if (C == u0) return @splat(0);
@@ -831,6 +836,8 @@ test rotl {
     try testing.expect(rotl(u8, 0b00000001, @as(usize, 8)) == 0b00000001);
     try testing.expect(rotl(u8, 0b00000001, @as(usize, 4)) == 0b00010000);
     try testing.expect(rotl(u8, 0b00000001, @as(isize, -1)) == 0b10000000);
+    try testing.expect(rotl(u8, 0b00000001, -1) == 0b10000000);
+    try testing.expect(rotl(u5, 0b00001, -7) == 0b01000);
     try testing.expect(rotl(u12, 0o7777, 1) == 0o7777);
     try testing.expect(rotl(@Vector(1, u32), .{1 << 31}, @as(usize, 1))[0] == 1);
     try testing.expect(rotl(@Vector(1, u32), .{1 << 31}, @as(isize, -1))[0] == @as(u32, 1) << 30);
@@ -841,6 +848,7 @@ test rotl {
     try testing.expectEqual(@Vector(2, u5){ 1, 2 }, rotl(@Vector(2, u5), .{ 1, 2 }, @as(usize, 10)));
     try testing.expectEqual(@Vector(2, u5){ 2, 1 }, rotl(@Vector(2, u5), .{ 1, 0b10000 }, @as(usize, 1)));
     try testing.expectEqual(@Vector(2, u5){ 0b10000, 1 }, rotl(@Vector(2, u5), .{ 1, 2 }, @as(isize, -1)));
+    try testing.expectEqual(@Vector(2, u32){ 1, 2 }, rotl(@Vector(2, u32), .{ 2, 4 }, -33));
     try std.testing.expect(@reduce(.And, rotl(@Vector(2, u0), .{ 0, 0 }, @as(usize, 42)) ==
         @Vector(2, u0){ 0, 0 }));
 }

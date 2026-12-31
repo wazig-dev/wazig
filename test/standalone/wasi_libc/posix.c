@@ -175,7 +175,24 @@ static void test_sleep(void) {
     CHECK_SLEEPS(sleep(1));
 }
 
+static void test_realloc(void) {
+    // Each block has pages of its own, until it is small.
+    static const size_t sizes[] = {40000, 100, 70000, 40000, 300000, 100000, 20};
+    size_t pages = __builtin_wasm_memory_size(0);
+    for (int i = 0; i < 200; i++) {
+        char *block = NULL;
+        for (int j = 0; j < 7; j++) {
+            CHECK((block = realloc(block, sizes[j])) != NULL && (j == 0 || memcmp(block, "content", 8) == 0));
+            strcpy(block, "content");
+            block[sizes[j] - 1] = 0;
+        }
+        free(block);
+    }
+    CHECK(__builtin_wasm_memory_size(0) - pages < 40);
+}
+
 int main(void) {
+    test_realloc();
     test_descriptors();
     test_standard_streams();
     test_hostname();
