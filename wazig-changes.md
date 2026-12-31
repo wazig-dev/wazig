@@ -2,6 +2,90 @@
 
 This document catalogs the compiler, linker, standard library, and C library (`lib/c`) changes on the `wazig` branch, originally branched from the Zig 0.17.0 release ([`7647adab80`](https://github.com/cataggar/zig/commit/7647adab80dd088f4de3610fd245915a912eb6ad)) and updated to the Zig 0.17.1 release ([`be248cc1fd`](https://codeberg.org/ziglang/zig/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe)). Changes are grouped into self-contained functional areas with their commits, pull requests, and affected files.
 
+## v1.0.0-beta.5
+
+Changes since `v1.0.0-beta.4`. Numbers such as (#593) are pull requests of [wazig-dev/wazig](https://github.com/wazig-dev/wazig/pulls?q=is%3Apr).
+
+### Security
+
+- **Rights of threads in static programs for musl:** `setgroups`, `initgroups`, `setreuid`, and `setregid` change the groups and users of all threads again. Before, they only changed those of the thread that calls them. If a program started threads as root and then gave up its rights with these functions, the other threads could keep the groups or the user of root. All earlier releases of wazig have this bug, also those in `cataggar/zig` from `0.17.0-libc.1` on. The official Zig 0.17.1 does not. Build such programs again. (#622)
+- **`setfsuid` and `setfsgid` on 32-bit x86 and arm** use all 32 bits of a user or group. Before, `setfsuid(65536)` in a static program for musl set the user 0, which is root. The same releases have this bug. (#622)
+
+### Changes that can break existing builds
+
+- Some mistakes in WIT files are an error now: a function, parameter, field, or type that is there twice, a `record` without fields, more than 32 `flags`, a missing comma between two items, and `with { a }` without `as`. wazig accepted them before, and most of them gave an invalid component. (#608)
+- If the path of your WIT files is a folder, the packages in its folder `deps` are read. They were ignored before. So a mistake in one of them is an error, and so is a package that is there twice with the same version. A package in `deps` is preferred to the one that wazig brings for the same version of WASI. (#600)
+- Some components have other types than before, those of the WIT file: if a resource has a constructor that returns a `result`, and if there are packages with and without a version, such as `a:c` and `a:c@1.0.0`. If a stream or future contains another one, their functions have other numbers in their names: those that wit-bindgen uses. (#608)
+- On WASI Preview 2 and 3, `close` of the descriptors 0, 1, and 2 closes them, and the next file or socket gets the lowest one that is free. (#593, #595)
+- On WASI Preview 3, `stdout` is no longer flushed after each line if it is a pipe or a file. On Preview 2, this is the same for `/dev/null`, and for `/dev/tty` if a program opens it by its path. (#593, #595)
+- On WASI Preview 3, components that use `stdio.h`, `isatty`, `fstat`, or `fcntl` also import `wasi:cli/terminal-*@0.3.0`. These interfaces belong to the world `wasi:cli/command`. (#593)
+- With LTO, an `always_tail` call of a C function that returns its result in memory is a compile error. On RISC-V, it already was one, also without LTO. (#621)
+- For x86_64 Windows, an `always_tail` call with a `@Vector(3, f128)` is a compile error with LLVM, and so is `@cVaArg` of a `@Vector(2, f128)` on a CPU with AVX, with and without LLVM. (#591)
+- If you mix objects from different versions of wazig, compile all of them again. Small vectors are passed in another way for x86_64 Windows with `-fno-llvm`, and so are vectors of integers of more than 128 bits on aarch64 with LLVM, and results in memory with LTO. (#585, #591, #621)
+- In programs for musl, `vfork` is a real one again on x86, x86_64, aarch64, arm, riscv64, and s390x: the new process uses the memory of its parent, as with Zig 0.17.1. It was a `fork` before. (#622)
+
+### WebAssembly and WASI
+
+- **More WIT files work** with `-fwit-path` and `--component-type`: worlds with inline interfaces, types, and resources, an interface with another name, such as `import a: t;`, `list<T, N>`, `map<K, V>`, and `use` at the top level of a package. For 112 of the 113 WIT files in the tests `codegen` of wit-bindgen, a program with all imports and exports of the world gives a valid component with the right types. It was 68 with `v1.0.0-beta.4`. For programs that print something with libc on Preview 2, it is 40, because they need an adapter for Preview 1. With its default options, Wasmtime 52 rejects `list<T, N>` and interfaces with another name. The [installation guide](doc/installation.md#targeting-wasi) has the flags. (#600, #608)
+- **Functions of the world itself:** a program can import functions that the world imports directly, from the module `$root`. Functions that the world exports directly can use all types, not only numbers, `bool`, and `char`. Neither works for programs that need the adapter for Preview 1. (#608)
+- **Mistakes in WIT files** have a message with the file, the line, and the column, such as `` app.wit:4:19: expected the name of a parameter or `)`, found `->` ``. It was only `InvalidWit` before. (#608)
+- **Packages in `deps`:** wazig reads `deps/<name>.wit` and `deps/<name>/*.wit`, where `wasm-tools`, `wit-bindgen`, and `wkg` put them. Packages in the binary format are ignored. (#600)
+- **`wazig build` notices changes in WIT files.** It gave the old component before. `--watch` starts a new build if a WIT file changes, or if one is added or removed. A WIT file or an adapter that a step of `build.zig` writes no longer crashes `wazig build`. If a component cannot be made, LLD no longer leaves a core module at its path. (#600)
+- **Streams and futures of wit-bindgen:** a program can use its bindings for the same streams and futures as libc, such as those of `wasi:filesystem/types@0.3.0`. The component was invalid before, without an error. If a program declares a function for streams or futures with a wrong type, there is an error that shows both types. This also gave an invalid component. (#586, #627)
+- **`error-context`:** programs with C or Rust bindings from wit-bindgen for a WIT file with `error-context` link, except for those that need the adapter for Preview 1. wit-bindgen 0.64.1 cannot generate C# for `error-context` yet. Streams and futures without a type, which the bindings for Rust use, work too. Wasmtime needs `-W component-model-error-context=y`, and version 52 cannot read the message on `wasm64-wasip3`. (#627)
+- **UTF-16 strings:** C bindings from `wit-bindgen c --string-encoding utf16` work, without an option for wazig. wazig always told the runtime that strings are UTF-8, so programs got wrong strings or stopped. If the WIT file comes from an option, `-Wl,--string-encoding,utf16` belongs to `-Wl,--component-type,<file>`, and `-fwit-string-encoding=utf16` to `-fwit-path`. Bindings for C# always use UTF-8, so do not use these options for them. libc and the standard library keep UTF-8. If they and the bindings call the same function of WASI with different encodings, there is an error that names it. (#628)
+- **Closing and redirecting standard streams:** on Preview 2 and 3, `close(1); open("out", O_WRONLY | O_CREAT, 0644);` writes what the program prints to the file, as POSIX says. On Preview 1, Wasmtime chooses the descriptors, so this only works if the program closed no other file before. `freopen` works for a closed standard stream and with `NULL` as the path, on all versions of WASI. After `fclose` or a failed `freopen`, a standard stream no longer writes to another file that got its descriptor. (#593, #595)
+- **Files on Preview 3 with libc:** a program can open more than 128 files and sockets, up to about a million. `isatty` returns 0 for standard streams that are pipes or files. `fcntl` with `F_GETFL` returns the right access mode, and `F_SETFL` with `O_APPEND` works for the standard streams. `O_NONBLOCK` fails with `ENOTSUP` there. (#593)
+- **Files on Preview 2 with libc:** `write` to a full disk fails with `ENOSPC` instead of `EIO`, `fcntl` with `F_GETFL` returns the right access mode, and `isatty` is 0 for `/dev/null`. (#595)
+- **Zig code without libc on Preview 2:** a write of more than 4096 bytes to a full disk no longer reports success. Closing the standard descriptors works as with libc, and socket functions return `NOTSOCK` for a file. (#595)
+- **`realloc`** of a large block to a small size no longer loses 64 KB each time. Allocations that just fit into 2^n pages of 64 KB no longer take twice as much. If there is no memory for a new block, `realloc` to a smaller size returns the old one instead of `NULL`, also in static programs for musl. (#594)
+- **Size:** a small C program for Preview 3 with `-OReleaseSmall` has 19 instead of 26 KB for `wasm32`, and 21 instead of 30 KB for `wasm64`. For Preview 2, it has 0.5 KB more. (#593, #595)
+- All tests of the standard library pass on Preview 2 and 3. On Preview 3, this is without `-fno-single-threaded`, with which one test hangs. (#594)
+
+### Linux and musl
+
+- **Memory that processes share:** `munmap`, and `mmap` with `MAP_FIXED`, wait for `pthread_barrier_wait` and `pthread_mutex_unlock` in other threads again. These could change the memory when something else was already at its address. (#622)
+- **`fork`, `vfork`, and `forkpty`:** `setlocale` and `bindtextdomain` no longer hang in a new process if another thread was in one of them during the `fork`. After a `vfork`, `setuid` and `setgroups` no longer wait forever if another thread was just starting or ending a thread. A signal no longer makes `forkpty` report success without a terminal. `posix_spawn` with `POSIX_SPAWN_RESETIDS` keeps users and groups above 65535 on 32-bit x86 and arm. (#602, #622)
+- **Threads:** several threads can use `random`, and read the same directory with `readdir_r`. They got wrong numbers and entries, and `random` could change memory that does not belong to it. `fclose` of a stream that is locked with `flockfile` leaves no pointer to freed memory, and a new thread no longer gets the lock of a stream from a thread that ended. (#602)
+- **Signals** interrupt `sem_timedwait` and similar functions, also if the program uses `pthread_cond_timedwait`. (#602)
+- Static programs for 32-bit x86 start without a vDSO, for example in some emulators and debuggers. They crashed before. (#602)
+- **`atexit`** and `__cxa_atexit` return an error if `exit` has already called the last function. They returned 0 before, and nothing called the function. This is new for musl and WASI. (#602)
+- **LTO for RISC-V:** static programs for `riscv64-linux-musl` link with `-flto` again, and so do those for `riscv32-linux-musl`. On riscv32, `strtod` and `sscanf` returned 0 with LTO. There is no warning about the ABI any more, which `wazig build` treated as an error. (#621)
+
+Most of these bugs, and those under [Security](#security), are not in Zig 0.17.1.
+
+### Linkers
+
+- **New ELF linker** (`-fnew-linker`, and the default for `-fincremental` on x86_64 Linux without LLVM):
+  - Thread-local variables that start with a pointer, a slice, or a function pointer work in programs with `-fPIE` and in shared libraries. Such programs crashed at the start, and shared libraries had null pointers or crashed the program. Thread-local variables with a `linksection` have the right values, and so do all of them on LoongArch. (#626)
+  - It uses the address from `--image-base`. As with the older one, the option has no effect for PIE programs and shared libraries. Zig 0.17.1 has the same bug. (#551, #571)
+  - After an incremental update that adds or removes the last import of a module, stack traces have lines, and gdb finds the source files and no longer stops with `cannot follow reference to DIE`. (#554)
+- **Incremental updates** no longer crash the compiler if a module was new in an update with an error and the next one removes it, or if something that a function uses changes in the update that removes its module. (#554, #613)
+
+### Windows
+
+- The compiler no longer stops with `reached unreachable code` for objects with many weak symbols, or with long names such as those of C++ templates. With `wazigb`, this happened for a program that writes to stdout, with `-fstrip`. (#592)
+
+### Compiler, build system, and standard library
+
+- **Incremental updates:** if a file changes in the update that removes its last import, the compiler no longer crashes, and functions no longer get the code of other ones. This could happen without an error, also when the import came back. Zig 0.17.1 has the same bug. (#609)
+- **`wazig build`** no longer prints `failed command:` for a command that succeeds and writes to stderr. Zig 0.17.1 has the same bug. (#552, #571)
+- `std.math.rotr` and `rotl` compile with a negative literal, such as `std.math.rotr(u8, 1, -1)`. (#594)
+
+### LLVM backend
+
+- **Vectors of large integers on aarch64:** in Debug mode, functions got or returned wrong elements for many vectors of integers with more than 128 bits, such as `@Vector(2, u192)`. (#585)
+- **Atomic operations on 96 bits on aarch64:** with `lse` and in release modes, `.Max` and `.Min` of a `packed struct(u96)`, and loops with `@cmpxchgWeak` or `@cmpxchgStrong` on a `u96`, were wrong if the padding in memory was not zero. (#585)
+- **C functions with LTO:** if one returns its result in memory, Zig code passes the right arguments. They were wrong for example with `__float128` on x86, with vectors of 128 bytes on x86_64, and with `long double` on riscv32. (#621)
+
+### Self-hosted backends
+
+- **Atomic operations ignore the padding** of small integers, enums, and `bool` on x86_64. Before, `@cmpxchgStrong` could fail for the expected value, and `.Max`, `.Min`, and results could be wrong. On aarch64, and for WebAssembly without `atomics`, only `bool` had this problem. (#588)
+- **More atomic operations on x86_64:** `.Min` of integers of 65 to 128 bits could keep the larger value. An `.Xchg` whose result is not used is a full `xchg` for `.seq_cst`, `.acq_rel`, and `.acquire`. It was a `mov`, which later loads could pass. (#588)
+- **Many values in use on aarch64:** `@errorName` could return a wrong pointer, and operations such as `+%` of `@Vector(3, u100)` could give wrong elements. (#584)
+- **Large structs:** on aarch64, the address of a field 16 MiB or more after the start of a struct could be wrong. On x86_64, the compiler crashed for one 2 GiB or more after it. In Zig 0.17.1, that address is wrong on x86_64. (#553, #596)
+- **C ABI on x86_64 Windows:** small vectors are passed like clang does it. A parameter after a `@Vector(1, f64)` on the stack could be wrong, and a function that returns a `@Vector(5, u8)` wrote more bytes than a C caller has room for. (#591)
+
 ## v1.0.0-beta.4
 
 Changes since `v1.0.0-beta.3`. Numbers such as (#360) are pull requests of [wazig-dev/wazig](https://github.com/wazig-dev/wazig/pulls?q=is%3Apr).
