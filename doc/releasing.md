@@ -4,7 +4,7 @@
 
 ## Build a candidate
 
-1. Update the versions in the README, the [installation guide](installation.md), and the [changelog](../wazig-changes.md) first. The archives contain the README, and the tag keeps the guide as it is.
+1. Update the version in the [changelog](../wazig-changes.md) first. The README and the [installation guide](installation.md) install the latest release, so they need no new version.
 2. Choose a reviewed commit on `main` with passing CI. Push a tag for it named `vMAJOR.MINOR.PATCH`, optionally followed by `-beta.N` or `-rc.N`.
 3. Run the staging workflow on that tag:
 

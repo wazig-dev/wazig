@@ -21,11 +21,11 @@ AI tools are used in the development of this project. Upstream Zig does not acce
 Install a release with [`ghr`](https://cataggar.github.io/ghr/) v0.11.1 or later:
 
 ```sh
-ghr install wazig-dev/wazig@v1.0.0-beta.3
+ghr install wazig-dev/wazig
 wazig env
 ```
 
-Then use `wazig` where you would use `zig`. If you installed an earlier `wazig`, [uninstall it first](doc/installation.md#upgrading).
+Then use `wazig` where you would use `zig`.
 
 The [installation guide](doc/installation.md) has the commands for `wazigb` and `wazigi`, and explains what each compiler supports.
 

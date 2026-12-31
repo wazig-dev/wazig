@@ -6,7 +6,7 @@
 | [`wazigb`](#wazigb) | Linux x86_64 and aarch64, and macOS aarch64 | No | Projects without C or C++, in a smaller download |
 | [`wazigi`](#wazigi) | [Wasmtime](https://wasmtime.dev/) 52 | No | Compiling Zig to WebAssembly in a sandbox |
 
-Download a [release](https://github.com/wazig-dev/wazig/releases), or install one with [`ghr`](https://cataggar.github.io/ghr/) v0.11.1 or later. All three compilers can be installed next to each other and next to `zig`.
+Download a [release](https://github.com/wazig-dev/wazig/releases), or install one with [`ghr`](https://cataggar.github.io/ghr/) v0.11.1 or later. All three compilers can be installed next to each other and next to `zig`. The commands below install the latest release. For another one, add its tag, such as `wazig-dev/wazig@v1.0.0-beta.3`.
 
 Each archive is a tar file compressed with zstd, named after the compiler and the computer it runs on, such as `wazig-x86_64-windows.tzst`. To extract one without `ghr`, run `zstd -dc wazig-x86_64-windows.tzst | tar -xf -`. Releases up to `v1.0.0-beta.2` have the version in each name, and use `.tar.zst`, or `.zip` for Windows.
 
@@ -46,7 +46,7 @@ In `v1.0.0-beta.1`, `wazig version` and `version` in `wazig env` give the wazig 
 ## `wazig`
 
 ```sh
-ghr install wazig-dev/wazig@v1.0.0-beta.3
+ghr install wazig-dev/wazig
 wazig env
 ```
 
@@ -57,6 +57,33 @@ On Macs with Intel processors, do not pass `-fno-llvm` for native programs: macO
 C++ exceptions work on WASI when the target enables the `exception_handling` CPU feature. Pass `-mcpu=generic+exception_handling` to any command, or `-fwasm-exceptions` to `wazig cc` or `wazig c++`; each of them turns on the other for C++ files. `-fno-exceptions` and `-fignore-exceptions` still win. libc++, libc++abi, and libunwind are then built with exceptions, using the standard (exnref) encoding that Wasmtime runs. Pass the same option when linking objects, and link libc++: code with a `catch` needs these libraries.
 
 Without that feature, direct wazig commands compile C++ files for WASI with `-fno-exceptions`, matching libc++. Standard library operations that would throw abort, and any `throw` or `try`, even in unused code, is a compile error. Pass `-fexceptions` for the earlier behavior, which links while no throwing code is reachable, or `-fwasm-exceptions` for working exceptions. RTTI and the C++ ABI are unchanged.
+
+### Using it as `zig`
+
+To try wazig with a project without changing the project, give it the name `zig`.
+
+A shell alias is enough for commands that you type in the current terminal:
+
+```sh
+alias zig=wazig      # bash and zsh
+Set-Alias zig wazig  # PowerShell
+```
+
+Scripts and other programs that run `zig` don't see it. For those, let `ghr` install the command under that name:
+
+```sh
+ghr install wazig-dev/wazig "?alias=wazig:zig"
+zig env
+```
+
+If `zig env` shows a `wazig_version`, `zig` is wazig. If `ghr` already installed another `zig`, uninstall that one first: `ghr list` shows which you have.
+
+There is no `wazig` command then. `ghr install wazig-dev/wazig` brings it back and removes `zig`. To have both commands, install wazig a second time with its own ID, and uninstall it by that ID later:
+
+```sh
+ghr install wazig-dev/wazig "?id=wazig-as-zig&alias=wazig:zig"
+ghr uninstall wazig-as-zig
+```
 
 ### Using wazig as a WASI SDK
 
@@ -98,7 +125,7 @@ Both linkers support LTO for WebAssembly, with `-flto` and `-flto=thin`. wazig's
 `wazigb` uses only Zig's self-hosted backends. On Linux it is a static executable. It used to be called `wazigc`.
 
 ```sh
-ghr install wazig-dev/wazig/wazigb@v1.0.0-beta.3
+ghr install wazig-dev/wazig/wazigb
 wazigb env
 ```
 
@@ -107,7 +134,7 @@ It cannot compile C or C++ source or build projects that ask for LLVM, for examp
 ## `wazigi`
 
 ```sh
-ghr install wazig-dev/wazig/wazigi@v1.0.0-beta.3
+ghr install wazig-dev/wazig/wazigi
 wazigi env
 ```
 
