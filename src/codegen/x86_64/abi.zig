@@ -146,13 +146,18 @@ pub fn classifyWindows(init_ty: Type, zcu: *Zcu, target: *const std.Target, ctx:
             // Unlike the integer itself, `@Vector(1, u128)` is in two registers.
             if (elem_ty.isAbiInt(zcu) and elem_ty.abiSize(zcu) > 8)
                 return if (ctx == .ret and elem_ty.abiSize(zcu) * len > 16) .memory else .integer_per_element;
+            const float_bits = if (elem_ty.isRuntimeFloat()) elem_ty.floatBits(target) else 0;
+            // LLVM uses a whole register for these, so unlike the float itself, `@Vector(1, f16)` is in memory.
+            if (float_bits == 16 and len < 8 and !target.cpu.has(.x86, .soft_float))
+                return if (ctx == .arg) .memory else .sse;
             if (len == 1) {
                 ty = elem_ty;
                 continue;
             }
             // Each element is in memory, like the float itself.
-            if (elem_ty.isRuntimeFloat() and elem_ty.floatBits(target) == 80)
-                return if (ctx == .ret) .memory else .sse_per_xword;
+            if (float_bits == 80) return if (ctx == .ret) .memory else .sse_per_xword;
+            if (float_bits == 128 and !target.cpu.has(.x86, .soft_float))
+                return if (ctx == .ret and len > 2) .memory else .sse_per_xword;
             const reg_size: u64, const split_class: Class = if (target.cpu.has(.x86, .avx512f))
                 .{ 64, .sse_per_zword }
             else if (target.cpu.has(.x86, .avx))

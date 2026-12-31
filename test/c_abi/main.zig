@@ -17749,7 +17749,7 @@ const VariadicVectors = struct {
     /// Clang passes some vectors in a different way than `va_arg` expects. Often this is because LLVM has no
     /// registers for them, and splits them.
     fn clangReadsWhatItPasses(len: comptime_int, T: type) bool {
-        const size = @sizeOf(@Vector(len, T));
+        const size = std.math.ceilPowerOfTwoAssert(usize, len * @sizeOf(T)); // in C, and with some backends not in Zig
         const is_big_endian = builtin.cpu.arch.endian() == .big;
         const is_power_of_two = std.math.isPowerOfTwo(len);
         return switch (builtin.cpu.arch) {
@@ -17850,15 +17850,10 @@ const VariadicVectors = struct {
 };
 
 test "vectors as variadic arguments" {
-    // Clang passes small vectors in memory, but reads them from the argument itself.
-    if (builtin.zig_backend != .stage2_llvm and builtin.cpu.arch == .x86_64 and builtin.os.tag == .windows) return error.SkipZigTest;
-
     try VariadicVectors.check(1, u8);
-    try VariadicVectors.check(3, u8);
     try VariadicVectors.check(4, u8);
     try VariadicVectors.check(8, u8);
     try VariadicVectors.check(16, u8);
-    try VariadicVectors.check(32, u8);
     try VariadicVectors.check(6, u16);
     try VariadicVectors.check(2, u32);
     try VariadicVectors.check(3, u32);
@@ -17867,8 +17862,13 @@ test "vectors as variadic arguments" {
     try VariadicVectors.check(2, f32);
     try VariadicVectors.check(4, f32);
     try VariadicVectors.check(2, f64);
-    try VariadicVectors.check(4, f64);
-    try VariadicVectors.check(8, f64);
+    // TODO: The self-hosted backend can't read a vector that is split into more than one argument.
+    if (builtin.zig_backend == .stage2_llvm or builtin.cpu.arch != .x86_64 or builtin.os.tag != .windows) {
+        try VariadicVectors.check(3, u8);
+        try VariadicVectors.check(32, u8);
+        try VariadicVectors.check(4, f64);
+        try VariadicVectors.check(8, f64);
+    }
     if (!builtin.cpu.arch.isWasm()) return; // TODO
     try VariadicVectors.check(1, f16);
     try VariadicVectors.check(4, f16);
@@ -18047,6 +18047,82 @@ test "vectors of bools after other arguments" {
     }
 }
 
+test "vectors between other arguments" {
+    if (builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+
+    const S = struct {
+        const Small = extern struct { a: [3]u8 };
+
+        fn check(comptime len: comptime_int, comptime T: type) !void {
+            const V = @Vector(len, T);
+            const Between = fn (c_int, V, f64, V, V, u64, V, Small, u8) callconv(.c) V;
+            const name = std.fmt.comptimePrint("vectors_between_{d}_{s}", .{ len, @typeName(T) });
+            const c_between = @extern(*const Between, .{ .name = "c_" ++ name });
+            const c_call_between = @extern(*const fn (*const Between, c_int, V) callconv(.c) V, .{ .name = "c_call_" ++ name });
+            const static = struct {
+                fn between(index: c_int, a: V, b: f64, c: V, d: V, e: u64, f: V, g: Small, h: u8) callconv(.c) V {
+                    if (b != 1 or e != 2 or g.a[2] != 3 or h != 4) return @splat(0);
+                    return switch (index) {
+                        0 => a,
+                        1 => c,
+                        2 => d,
+                        else => f,
+                    };
+                }
+            };
+            var x: [len]T = undefined;
+            for (&x, 5..) |*elem, i| elem.* = if (@typeInfo(T) == .float) @floatFromInt(i) else @intCast(i);
+            for (0..4) |index| {
+                var v: [4]V = @splat(@splat(0));
+                v[index] = x;
+                try expectEqual(x, @as([len]T, c_between(@intCast(index), v[0], 1, v[1], v[2], 2, v[3], .{ .a = .{ 0, 0, 3 } }, 4)));
+                try expectEqual(x, @as([len]T, c_call_between(&static.between, @intCast(index), x)));
+            }
+        }
+    };
+    try S.check(1, u8);
+    try S.check(3, u8);
+    try S.check(5, u8);
+    try S.check(8, u8);
+    try S.check(32, u8);
+    try S.check(1, u16);
+    try S.check(1, u32);
+    try S.check(2, u32);
+    try S.check(1, u64);
+    try S.check(4, u64);
+    try S.check(1, f32);
+    try S.check(3, f32);
+    try S.check(1, f64);
+    try S.check(4, f64);
+    if (!x86_soft_float) {
+        try S.check(1, f16);
+        try S.check(3, f16);
+        try S.check(4, f16);
+    }
+}
+
+test "vector that is smaller in C as the result in memory" {
+    if (std.lang.CallingConvention.c != .x86_64_win) return error.SkipZigTest;
+
+    // In C, the size of `V` is 8. This is how a C program calls these functions.
+    const V = @Vector(5, u8);
+    const InMemory = fn (result: *[2]u64, *const V) callconv(.c) *[2]u64;
+    const S = struct {
+        fn copy(x: *const V) callconv(.c) V {
+            return x.*;
+        }
+        fn swap(x: *const V) callconv(.c) V {
+            return .{ x[4], x[3], x[2], x[1], x[0] };
+        }
+    };
+    for ([_]*const InMemory{ @ptrCast(&S.copy), @ptrCast(&S.swap) }, [_][5]u8{ .{ 1, 2, 3, 4, 5 }, .{ 5, 4, 3, 2, 1 } }) |f, expected| {
+        var out: [2]u64 = @splat(0x0123456789abcdef);
+        try expectEqual(&out, f(&out, &.{ 1, 2, 3, 4, 5 }));
+        try expectEqual(expected, std.mem.asBytes(&out)[0..5].*);
+        try expectEqual(0x0123456789abcdef, out[1]);
+    }
+}
+
 test "structs of a function that returns a large vector" {
     if (builtin.cpu.arch != .x86_64) return error.SkipZigTest;
 
@@ -18159,7 +18235,7 @@ test "structs with padding or f80, and vectors of large elements or bools" {
         try S.check(@Vector(3, bool), "vector_3_bool", .{ true, true, true }, .{ false, false, false }, .{ true, false, true });
         try S.check(@Vector(5, bool), "vector_5_bool", @splat(true), @splat(false), .{ true, false, false, true, true });
     }
-    if (builtin.cpu.arch == .x86_64 and builtin.os.tag != .windows and have_f128)
+    if (builtin.cpu.arch == .x86_64 and have_f128)
         try S.check(@Vector(2, f128), "vector_2_f128", .{ 1, 2 }, .{ 3, 4 }, .{ 5, 6 });
     if (builtin.cpu.arch == .x86_64) {
         const x: u128 = 0x0123456789abcdef_fedcba9876543210;

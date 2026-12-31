@@ -17299,7 +17299,7 @@ typedef bool Vector_5_bool __attribute__((ext_vector_type(5)));
 LAST(vector_3_bool, Vector_3_bool)
 LAST(vector_5_bool, Vector_5_bool)
 #endif
-#if defined __x86_64__ && !defined _WIN32 && !defined ZIG_NO_F128
+#if defined __x86_64__ && !defined _MSC_VER && !defined ZIG_NO_F128
 typedef __float128 Vector_2_f128 __attribute__((ext_vector_type(2)));
 LAST(vector_2_f128, Vector_2_f128)
 #endif
@@ -17327,10 +17327,48 @@ FIFTH(vector_16_bool, Vector_16_bool)
 FIFTH(vector_32_bool, Vector_32_bool)
 FIFTH(vector_64_bool, Vector_64_bool)
 
-// LLVM adds a pointer for the result, and clang does not count it when it decides where the structs are.
 typedef struct {
     uint8_t a[3];
 } Small;
+
+// These return one of the vectors. The other arguments show if the size of a vector is wrong.
+#define VECTORS_BETWEEN(name, type) \
+    type c_vectors_between_##name(int index, type a, double b, type c, type d, uint64_t e, type f, Small g, uint8_t h) { \
+        if (b != 1 || e != 2 || g.a[2] != 3 || h != 4) return (type){0}; \
+        return index == 0 ? a : index == 1 ? c : index == 2 ? d : f; \
+    } \
+    type c_call_vectors_between_##name( \
+        type (*between)(int, type, double, type, type, uint64_t, type, Small, uint8_t), int index, type x \
+    ) { \
+        type v[4] = {{0}}; \
+        v[index] = x; \
+        return between(index, v[0], 1, v[1], v[2], 2, v[3], (Small){{0, 0, 3}}, 4); \
+    }
+typedef uint8_t Vector_5_u8 __attribute__((ext_vector_type(5)));
+VECTORS_BETWEEN(1_u8, Vector_1_u8)
+VECTORS_BETWEEN(3_u8, Vector_3_u8)
+VECTORS_BETWEEN(5_u8, Vector_5_u8)
+VECTORS_BETWEEN(8_u8, Vector_8_u8)
+VECTORS_BETWEEN(32_u8, Vector_32_u8)
+VECTORS_BETWEEN(1_u16, Vector_1_u16)
+VECTORS_BETWEEN(1_u32, Vector_1_u32)
+VECTORS_BETWEEN(2_u32, Vector_2_u32)
+VECTORS_BETWEEN(1_u64, Vector_1_u64)
+VECTORS_BETWEEN(4_u64, Vector_4_u64)
+VECTORS_BETWEEN(1_f32, Vector_1_f32)
+VECTORS_BETWEEN(3_f32, Vector_3_f32)
+VECTORS_BETWEEN(1_f64, Vector_1_f64)
+VECTORS_BETWEEN(4_f64, Vector_4_f64)
+#if defined __SSE2__
+typedef _Float16 Vector_1_f16 __attribute__((ext_vector_type(1)));
+typedef _Float16 Vector_3_f16 __attribute__((ext_vector_type(3)));
+typedef _Float16 Vector_4_f16 __attribute__((ext_vector_type(4)));
+VECTORS_BETWEEN(1_f16, Vector_1_f16)
+VECTORS_BETWEEN(3_f16, Vector_3_f16)
+VECTORS_BETWEEN(4_f16, Vector_4_f16)
+#endif
+
+// LLVM adds a pointer for the result, and clang does not count it when it decides where the structs are.
 #define LARGE_RESULT(name, ...) \
     typedef struct { \
         __VA_ARGS__ \

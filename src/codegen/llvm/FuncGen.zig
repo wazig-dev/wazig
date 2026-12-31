@@ -809,9 +809,7 @@ fn checkTailCall(fg: *FuncGen, inst: Air.Inst.Index) TodoError!void {
                 if (fn_info.cc != .x86_64_win or !param_ty.isVector(zcu)) continue;
                 const len = param_ty.vectorLen(zcu);
                 switch (x86_64_abi.classifyWindows(param_ty, zcu, zcu.getTarget(), .arg)) {
-                    .integer, .integer_per_element => continue,
-                    .sse, .sse_per_element => if (len > 3 or param_ty.childType(zcu).toIntern() != .f16_type or
-                        zcu.getTarget().cpu.has(.x86, .soft_float)) continue,
+                    .integer, .integer_per_element, .sse, .sse_per_element => continue,
                     .bool_vector_mask => if (!std.math.isPowerOfTwo(len)) continue,
                     else => {},
                 }

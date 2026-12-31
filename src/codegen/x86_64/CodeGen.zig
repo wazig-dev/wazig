@@ -58803,7 +58803,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
             .inferred_alloc, .inferred_alloc_comptime => unreachable,
             .ret_ptr => {
                 const ty = air_datas[@backingInt(inst)].ty;
-                const ret_long: MCValue = if (cg.isPackedResult(cg.fn_type)) .none else cg.ret_mcv.long;
+                const ret_long: MCValue = if (cg.isPackedResult(cg.fn_type) or cg.smallResultType() != null)
+                    .none
+                else
+                    cg.ret_mcv.long;
                 var slot = switch (ret_long) {
                     else => unreachable,
                     .none => try cg.tempInit(ty, .{ .lea_frame = .{
@@ -174533,7 +174536,7 @@ fn airArg(cg: *CodeGen, inst: Air.Inst.Index) !void {
         const arg_ty = cg.typeOfIndex(inst);
         switch (src_mcv) {
             .load_frame => |frame_addr| {
-                if (zcu.typeToFunc(cg.fn_type).?.cc != .x86_64_sysv) break :result src_mcv;
+                if (zcu.typeToFunc(cg.fn_type).?.cc == .auto) break :result src_mcv;
                 if (cg.isPackedSystemVArg(arg_ty)) {
                     const reg_locks = cg.lockParamRegs();
                     defer cg.unlockRegs(&reg_locks);
@@ -174548,7 +174551,7 @@ fn airArg(cg: *CodeGen, inst: Air.Inst.Index) !void {
                     );
                     break :result dst_mcv;
                 }
-                const stack_arg: StackArg = .initSystemV(cg, arg_ty);
+                const stack_arg: StackArg = .init(cg, arg_ty);
                 // C has less space for a small vector, and less alignment. Vectors of `f128` can also have less.
                 if (stack_arg.size >= arg_ty.abiSize(zcu) and
                     cg.getFrameAddrAlignment(frame_addr).compare(.gte, arg_ty.abiAlignment(zcu))) break :result src_mcv;
@@ -175383,10 +175386,7 @@ fn genCall(cg: *CodeGen, info: union(enum) {
             );
         },
         .load_frame => {
-            const copy_ty = switch (fn_info.cc) {
-                else => arg_ty,
-                .x86_64_sysv => StackArg.initSystemV(cg, arg_ty).copy_ty,
-            };
+            const copy_ty = if (fn_info.cc == .auto) arg_ty else StackArg.init(cg, arg_ty).copy_ty;
             if (fn_info.cc == .x86_64_sysv and cg.isPackedSystemVArg(arg_ty)) {
                 const src_frame = (try cg.copyToTmpFrame(arg_ty, src_arg, opts)).load_frame;
                 const dst_frame = dst_arg.load_frame;
@@ -175822,7 +175822,7 @@ fn airRet(cg: *CodeGen, inst: Air.Inst.Index, safety: bool) !void {
             } else try cg.genSetMem(
                 .{ .reg = reg_off.reg },
                 reg_off.off,
-                ret_ty,
+                cg.smallResultType() orelse ret_ty,
                 .{ .air_ref = un_op },
                 .{ .safety = safety },
             );
@@ -175874,6 +175874,16 @@ fn isPackedResult(cg: *CodeGen, fn_ty: Type) bool {
         .x86_64_sysv => abi.classifySystemV(ret_ty, zcu, cg.target, .ret)[0] == .memory,
         .x86_64_win => abi.classifyWindows(ret_ty, zcu, cg.target, .ret) == .memory,
     };
+}
+
+/// Returns the type to copy the result with if this is a C function that returns a vector in memory, and the vector
+/// is smaller there than in Zig. The bytes after it belong to the caller.
+fn smallResultType(cg: *CodeGen) ?Type {
+    const zcu = cg.pt.zcu;
+    if (cg.ret_mcv.short != .indirect or zcu.typeToFunc(cg.fn_type).?.cc == .auto) return null;
+    const ret_ty = cg.fn_type.fnReturnType(zcu);
+    const copy_ty = StackArg.init(cg, ret_ty).copy_ty;
+    return if (copy_ty.toIntern() == ret_ty.toIntern()) null else copy_ty;
 }
 
 /// Copies a vector for which `isF80Vector` is true. Clang does not put padding between the elements.
@@ -175972,7 +175982,7 @@ fn airRetLoad(cg: *CodeGen, inst: Air.Inst.Index) !void {
             try src.die(cg);
             try dst.die(cg);
         },
-        .indirect => |dst_reg_off| if (cg.isPackedResult(cg.fn_type)) {
+        .indirect => |dst_reg_off| if (cg.isPackedResult(cg.fn_type) or cg.smallResultType() != null) {
             try cg.register_manager.getReg(dst_reg_off.reg, null);
             const dst_lock = cg.register_manager.lockRegAssumeUnused(dst_reg_off.reg);
             defer cg.register_manager.unlockReg(dst_lock);
@@ -175980,7 +175990,13 @@ fn airRetLoad(cg: *CodeGen, inst: Air.Inst.Index) !void {
             const src_lock = cg.register_manager.lockRegAssumeUnused(src_reg);
             defer cg.register_manager.unlockReg(src_lock);
             try cg.genSetReg(dst_reg_off.reg, .usize, cg.ret_mcv.long, .{});
-            try cg.copyF80Vector(
+            if (cg.smallResultType()) |copy_ty| try cg.genSetMem(
+                .{ .reg = dst_reg_off.reg },
+                dst_reg_off.off,
+                copy_ty,
+                .{ .indirect = .{ .reg = src_reg } },
+                .{},
+            ) else try cg.copyF80Vector(
                 .to_c,
                 cg.fn_type.fnReturnType(zcu),
                 .{ .reg = dst_reg_off.reg },
@@ -181862,7 +181878,7 @@ fn airVaArg(self: *CodeGen, inst: Air.Inst.Index) !void {
                 .none => break true,
                 else => return self.fail("TODO implement c_va_arg for {f} on SysV", .{promote_ty.fmt(zcu)}),
             } else unreachable;
-            const stack_arg: StackArg = .initSystemV(self, promote_ty);
+            const stack_arg: StackArg = .init(self, promote_ty);
 
             var copy_frame_index: ?FrameIndex = null;
             const done_reloc = if (in_regs) done_reloc: {
@@ -182174,7 +182190,8 @@ const StackArg = struct {
     /// Copies only bytes that belong to the argument.
     copy_ty: Type,
 
-    fn initSystemV(cg: *CodeGen, ty: Type) StackArg {
+    /// On Windows, this is always 8 bytes. What does not fit is passed by reference.
+    fn init(cg: *CodeGen, ty: Type) StackArg {
         const zcu = cg.pt.zcu;
         if (!ty.isVector(zcu)) return .{
             .size = std.mem.alignForward(u64, ty.abiSize(zcu), 8),
@@ -182687,19 +182704,9 @@ fn resolveCallingConventionValues(
                 param_gpr_index = save_param_gpr_index;
                 param_sse_index = save_param_sse_index;
 
-                const stack_arg: StackArg = switch (cc) {
-                    else => unreachable,
-                    .x86_64_sysv => stack_arg: {
-                        var stack_arg: StackArg = .initSystemV(cg, ty);
-                        if (is_sse_per_f128 or is_128_bit_value) stack_arg.alignment = .@"16";
-                        break :stack_arg stack_arg;
-                    },
-                    .x86_64_win => .{
-                        .size = ty.abiSize(zcu),
-                        .alignment = ty.abiAlignment(zcu).max(.@"8"),
-                        .copy_ty = ty,
-                    },
-                };
+                var stack_arg: StackArg = .init(cg, ty);
+                if (is_sse_per_f128 or is_128_bit_value) stack_arg.alignment = .@"16";
+                assert(cc != .x86_64_win or stack_arg.size == 8);
                 result.stack_byte_count = @intCast(stack_arg.alignment.forward(result.stack_byte_count));
                 result.stack_align = result.stack_align.max(stack_arg.alignment);
                 arg.* = .{ .load_frame = .{
