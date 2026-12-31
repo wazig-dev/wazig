@@ -12,6 +12,7 @@ world exporter {
 
   export greet: func(who: person, how: mood) -> string;
   export sum: func(points: list<point>) -> point;
+  export next-two: func(start: s32) -> result<s32, string>;
   export tally: interface {
     resource counter {
       constructor(start: s32) -> result<counter, string>;

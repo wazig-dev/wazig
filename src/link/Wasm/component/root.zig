@@ -1043,6 +1043,14 @@ pub fn linkComponent(
                 );
                 return error.UnsupportedImport;
             }
+            if (ownTypeName(world)) |name| {
+                if (opts.component_error) |out| out.* = try std.fmt.allocPrint(
+                    gpa,
+                    "the program needs the adapter for WASI Preview 1, which does not support the type '{s}' of the WIT world itself; put it in an interface",
+                    .{name},
+                );
+                return error.UnsupportedImport;
+            }
         }
         const adapter_bytes = opts.custom_adapter_bytes orelse switch (opts.exec_model) {
             .command => wasi_preview1_command_wasm,
@@ -1080,6 +1088,15 @@ pub fn linkComponent(
     return build_component.buildComponentWithOptions(gpa, working_core, .{
         .diagnostic = opts.component_error,
     });
+}
+
+/// The name of a type that the world itself defines. Those from `use` are not included.
+fn ownTypeName(world: wit.metadata_decode.DecodedWorld) ?[]const u8 {
+    return for (world.type_slots) |slot| switch (slot) {
+        .sub_resource => |name| break name,
+        .export_eq => |own| if (world.type_slots[own.target] != .alias_instance_export) break own.name,
+        else => {},
+    } else null;
 }
 
 fn missingExport(gpa: Allocator, opts: LinkComponentOptions, name: []const u8) error{ OutOfMemory, MissingWorldExport } {
@@ -1704,7 +1721,19 @@ test "worldExportSymbols: says where a mistake in the WIT is" {
         .{ "world w { record a { b: b } record b { c: c } }", "w.wit:1:43: the type 'c' does not exist" },
         .{ "world w { record a { b: b } record b { a: a } }", "w.wit:1:25: the type 'b' contains itself" },
         .{ "world w { type t = u8; import f: func(x: borrow<t>); }", "w.wit:1:49: the type 't' is not a resource" },
-        .{ "world w { type t = u8; type t = u8; }", "w.wit:1:29: there is more than one type 't'" },
+        .{ "world w { type t = u8; type t = u8; }", "w.wit:1:29: the world imports or defines more than one 't'" },
+        .{ "world w { import f: func(); import F: func(); }", "w.wit:1:36: the world imports or defines more than one 'F' (upper and lower case are the same)" },
+        .{ "world w { type f = u8; import f: func(); }", "w.wit:1:31: the world imports or defines more than one 'f'" },
+        .{ "world w { import f: i; import f: interface { } }", "w.wit:1:31: the world imports or defines more than one 'f'" },
+        .{ "world w { export f: func(); export f: i; }", "w.wit:1:36: the world exports more than one 'f'" },
+        .{ "world w { import j: interface { a: func(); a: func(); } }", "w.wit:1:44: the interface has more than one 'a'" },
+        .{ "world w { resource r { a: func(); a: static func(); } }", "w.wit:1:35: the world imports or defines more than one 'a'" },
+        .{ "world w { import f: func(a: u8, a: u8); }", "w.wit:1:33: there is more than one 'a'" },
+        .{ "world w { record r { a: u8, A: u8 } }", "w.wit:1:29: there is more than one 'A' (upper and lower case are the same)" },
+        .{ "world w { enum e { } }", "w.wit:1:16: the type 'e' is empty" },
+        .{ "world w { flags f { a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32 } }", "w.wit:1:171: flags can only have 32 members" },
+        .{ "world w { record r { a: u8 b: u8 } }", "w.wit:1:28: expected `,` or `}`, found `b`" },
+        .{ "interface i { } world w { }", "w.wit:1:11: there is more than one interface or world 'i'" },
         .{ "world w { resource r; import f: func() -> borrow<r>; }", "w.wit:1:30: the result of the function 'f' has a `borrow`" },
         .{ "world w { include w; }", "w.wit:1:19: the world 'w' includes itself" },
         .{ "world w { include v; }", "w.wit:1:19: the world 'a:b/v' is neither in the WIT files nor in the bundled WASI packages" },
@@ -1752,6 +1781,31 @@ test "linkComponent: keeps functions that the world exports directly when splici
     const component = try loader.load(bytes, arena.allocator());
     try testing.expectEqual(1, component.exports.len);
     try testing.expectEqualStrings("add", component.exports[0].name);
+
+    // It does not keep types that the world itself defines. `use` does not matter.
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "use t.{n};", null },
+        .{ "type a = s32;", "a" },
+        .{ "use t.{n}; type a = n;", "a" },
+        .{ "use t.{n}; resource r;", "r" },
+    }) |case| {
+        const item, const type_name = case;
+        var message: []const u8 = "";
+        const result = linkComponent(arena.allocator(), core, .{
+            .exec_model = .reactor,
+            .wit_source = try std.fmt.allocPrint(
+                arena.allocator(),
+                "package a:b; interface t {{ type n = s32; }} world w {{ {s} export add: func(a: s32, b: s32) -> s32; }}",
+                .{item},
+            ),
+            .component_error = &message,
+        });
+        if (type_name) |name| {
+            try testing.expectError(error.UnsupportedImport, result);
+            const text = try std.fmt.allocPrint(arena.allocator(), "does not support the type '{s}' of the WIT world itself", .{name});
+            try testing.expect(std.mem.find(u8, message, text) != null);
+        } else _ = try result;
+    }
 
     // A command only gets `wasi:cli/run`, so this must not silently drop `add`.
     options.exec_model = .command;

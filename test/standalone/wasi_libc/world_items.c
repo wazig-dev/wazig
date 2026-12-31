@@ -51,9 +51,15 @@ EXPORT("sum") point *sum(const point *points, size_t len) {
 }
 
 IMPORT("[export]tally", "[resource-new]counter") int32_t new_counter(int32_t *counter);
+IMPORT("[export]tally", "[resource-rep]counter") int32_t *counter_of(int32_t handle);
+IMPORT("[export]tally", "[resource-drop]counter") void drop_handle(int32_t handle);
 
-EXPORT("tally#[constructor]counter") void *construct_counter(int32_t start) {
-    static struct { uint8_t is_err; union { int32_t counter; string message; }; } result;
+static int counters;
+
+typedef struct { uint8_t is_err; union { int32_t value; string message; }; } value_or_message;
+
+EXPORT("tally#[constructor]counter") value_or_message *construct_counter(int32_t start) {
+    static value_or_message result;
     result.is_err = start < 0;
     if (start < 0) {
         result.message = (string){"negative", strlen("negative")};
@@ -61,7 +67,8 @@ EXPORT("tally#[constructor]counter") void *construct_counter(int32_t start) {
     }
     int32_t *counter = malloc(sizeof *counter);
     *counter = start;
-    result.counter = new_counter(counter);
+    counters++;
+    result.value = new_counter(counter);
     return &result;
 }
 
@@ -70,6 +77,21 @@ EXPORT("tally#[method]counter.next") int32_t next(int32_t *counter) {
 }
 
 EXPORT("tally#[dtor]counter") void drop_counter(int32_t *counter) {
+    counters--;
     free(counter);
+}
+
+// Uses the resource, because Wasmtime can't call its functions from the command line.
+EXPORT("next-two") value_or_message *next_two(int32_t start) {
+    value_or_message *result = construct_counter(start);
+    if (result->is_err) return result;
+    const int32_t handle = result->value;
+    next(counter_of(handle));
+    result->value = next(counter_of(handle));
+    // This calls the destructor.
+    if (counters != 1) abort();
+    drop_handle(handle);
+    if (counters != 0) abort();
+    return result;
 }
 #endif

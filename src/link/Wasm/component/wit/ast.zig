@@ -242,11 +242,19 @@ pub const World = struct {
 pub const TopLevelItem = union(enum) {
     interface: Interface,
     world: World,
-    /// `use pkg:name/iface as name;` at the package level.
+    /// `use pkg:name/iface as name;` outside of interfaces and worlds. The parser has already
+    /// replaced the name where it is used.
     use: TopLevelUse,
+
+    pub fn name(item: TopLevelItem) []const u8 {
+        return switch (item) {
+            .use => |use| use.visibleName(),
+            inline else => |definition| definition.name,
+        };
+    }
 };
 
-/// Gives an interface or world a name in the rest of the package.
+/// Gives an interface a name in the rest of the file.
 pub const TopLevelUse = struct {
     from: InterfaceRef,
     rename: ?[]const u8 = null,
@@ -267,3 +275,27 @@ pub const Document = struct {
     /// One of the WASI packages that come with the compiler, see `wasi_canon.zig`.
     is_bundled: bool = false,
 };
+
+/// Returns a copy of `items` with all references to interfaces replaced by what `ctx.map` returns.
+pub fn mapInterfaceItems(arena: std.mem.Allocator, items: []const InterfaceItem, ctx: anytype) error{OutOfMemory}![]const InterfaceItem {
+    const out = try arena.dupe(InterfaceItem, items);
+    for (out) |*item| if (item.* == .use) {
+        item.use.from = ctx.map(item.use.from);
+    };
+    return out;
+}
+
+/// Like `mapInterfaceItems`. The target of an `include` is a world, so it stays.
+pub fn mapWorldItem(arena: std.mem.Allocator, item: WorldItem, ctx: anytype) error{OutOfMemory}!WorldItem {
+    var out = item;
+    switch (out) {
+        .import, .@"export" => |*ext| switch (ext.*) {
+            .interface_ref => |*interface| interface.ref = ctx.map(interface.ref),
+            .named_interface => |*interface| interface.items = try mapInterfaceItems(arena, interface.items, ctx),
+            .named_func => {},
+        },
+        .use => |*use| use.from = ctx.map(use.from),
+        .type, .include => {},
+    }
+    return out;
+}

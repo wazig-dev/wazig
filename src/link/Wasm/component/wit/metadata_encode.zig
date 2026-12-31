@@ -352,7 +352,8 @@ pub fn encodeResolvedWorld(
                 // (`body.type_idx`), never the instance index space.
                 if (we == .named_func) {
                     const func_type_idx = try body.lowerFunc(we.named_func.func, .{});
-                    try body.declare(occurrence, we.named_func.name, .{ .func = func_type_idx }, &.{});
+                    const name = we.named_func.name;
+                    try body.declare(occurrence, name, name, .{ .func = func_type_idx }, &.{});
                     continue;
                 }
 
@@ -382,7 +383,7 @@ pub fn encodeResolvedWorld(
                     })
                 else
                     &.{};
-                try body.declare(occurrence, iface_name, .{ .instance = iface_type_idx }, attributes);
+                try body.declare(occurrence, iface_name, iface_name, .{ .instance = iface_type_idx }, attributes);
                 const imported_inst_idx = inst_idx;
                 inst_idx += 1;
 
@@ -716,8 +717,8 @@ pub fn encodeWorldFromDocument(
     world_name: []const u8,
     diag: ?*EncodeDiagnostic,
 ) EncodeError![]u8 {
-    // Most worlds only need their own package.
-    return encodeWorldFromResolverWithDiag(allocator, .init(doc, &.{}), world_name, diag) catch |err| switch (err) {
+    // Most worlds only need the packages of their own file.
+    return encodeWorldFromResolverWithDiag(allocator, .init(doc, doc.nested), world_name, diag) catch |err| switch (err) {
         error.UnknownWorld, error.UnknownInterface => {
             var arena = std.heap.ArenaAllocator.init(allocator);
             defer arena.deinit();
@@ -912,8 +913,6 @@ fn typeAllDepsBound(t: ast.Type, bound: std.StringHashMapUnmanaged(void), self_n
 
 /// Recursively expand `world.items`, splicing in the contents of any
 /// `.include` items into `out`. `.include` cycles surface as `error.IncludeCycle`.
-/// Names that a package-level `use` gives to interfaces are replaced with the
-/// interfaces.
 ///
 /// `ctx_pkg` is the consuming world's package, used as the fallback
 /// when an `include` target ref has no explicit package qualifier
@@ -930,19 +929,14 @@ fn expandWorldItems(
 ) EncodeError!void {
     for (world.items) |item| {
         switch (item) {
-            .import, .@"export", .type, .use => try out.append(ar, try mapInterfaceRefs(ar, item, .{
-                .resolver = resolver,
-                .pkg = ctx_pkg,
-            }, InterfaceRefContext.followUse)),
+            .import, .@"export", .type, .use => try out.append(ar, item),
             .include => |inc| {
                 const target = resolver.findWorldCtx(inc.target, ctx_pkg) orelse
                     return failUnknownWorld(gpa, diag, refQualifiedName(ar, .{
                         .package = inc.target.package orelse ctx_pkg,
                         .name = inc.target.name,
                     }), inc.target.name);
-                const ns = if (target.pkg.namespace.len > 0) target.pkg.namespace else "<anon>";
-                const pn = target.pkg.name;
-                const key = try std.fmt.allocPrint(ar, "{s}:{s}/{s}", .{ ns, pn, target.world.name });
+                const key = try interfaceName(ar, .{ .name = target.world.name }, target.pkg);
                 const gop = try visited.getOrPut(ar, key);
                 if (gop.found_existing) {
                     try explain(gpa, diag, inc.target.name, "the world '{s}' includes itself", .{target.world.name});
@@ -952,14 +946,24 @@ fn expandWorldItems(
                 var inner = std.ArrayList(ast.WorldItem).empty;
                 try expandWorldItems(ar, resolver, target.world, target.pkg, visited, &inner, gpa, diag);
                 _ = visited.remove(key);
+                // The included world is complete before it is included, as in wit-parser. It still
+                // imports what its exports use, also if this world exports that.
+                try addImplicitImports(ar, resolver, target.pkg, &inner, gpa, diag, target.world.name);
 
+                for (inc.with) |with| {
+                    for (inner.items) |inner_item| {
+                        if (hasRenamableName(inner_item, with.name)) break;
+                    } else {
+                        try explain(gpa, diag, with.name, "the world '{s}' has no '{s}' that can get another name; interfaces keep their names", .{
+                            target.world.name, with.name,
+                        });
+                        return error.InvalidWit;
+                    }
+                }
                 for (inner.items) |inner_item| {
                     const renamed = try applyWithRenames(ar, inner_item, inc.with);
                     const qualified = if (!target.pkg.eql(ctx_pkg))
-                        try mapInterfaceRefs(ar, renamed, .{
-                            .resolver = resolver,
-                            .pkg = target.pkg,
-                        }, InterfaceRefContext.qualify)
+                        try ast.mapWorldItem(ar, renamed, PackageContext{ .pkg = target.pkg })
                     else
                         renamed;
                     if (qualified == .use) {
@@ -974,42 +978,13 @@ fn expandWorldItems(
     }
 }
 
-const InterfaceRefContext = struct {
-    resolver: wit_resolver.Resolver,
+const PackageContext = struct {
     pkg: ast.PackageId,
 
-    fn followUse(ctx: InterfaceRefContext, ref: ast.InterfaceRef) ast.InterfaceRef {
-        return ctx.resolver.followUse(ref, ctx.pkg);
-    }
-
-    fn qualify(ctx: InterfaceRefContext, ref: ast.InterfaceRef) ast.InterfaceRef {
+    pub fn map(ctx: PackageContext, ref: ast.InterfaceRef) ast.InterfaceRef {
         return .{ .package = ref.package orelse ctx.pkg, .name = ref.name };
     }
 };
-
-/// Changes all references to interfaces in an item of a world.
-fn mapInterfaceRefs(
-    ar: Allocator,
-    item: ast.WorldItem,
-    ctx: InterfaceRefContext,
-    map: *const fn (InterfaceRefContext, ast.InterfaceRef) ast.InterfaceRef,
-) EncodeError!ast.WorldItem {
-    switch (item) {
-        inline .import, .@"export" => |we, tag| return @unionInit(ast.WorldItem, @tagName(tag), switch (we) {
-            .interface_ref => |ir| .{ .interface_ref = .{ .docs = ir.docs, .name = ir.name, .ref = map(ctx, ir.ref) } },
-            .named_interface => |ni| named: {
-                const items = try ar.dupe(ast.InterfaceItem, ni.items);
-                for (items) |*it| if (it.* == .use) {
-                    it.use.from = map(ctx, it.use.from);
-                };
-                break :named .{ .named_interface = .{ .docs = ni.docs, .name = ni.name, .items = items } };
-            },
-            .named_func => we,
-        }),
-        .use => |u| return .{ .use = .{ .from = map(ctx, u.from), .names = u.names } },
-        .type, .include => return item,
-    }
-}
 
 fn sameUse(a: ast.Use, b: ast.Use) bool {
     if (!std.mem.eql(u8, a.from.name, b.from.name)) return false;
@@ -1022,6 +997,22 @@ fn sameUse(a: ast.Use, b: ast.Use) bool {
         if (!std.mem.eql(u8, a_name.rename orelse a_name.name, b_name.rename orelse b_name.name)) return false;
     }
     return true;
+}
+
+/// Whether `include ... with { name as ... }` renames something in `item`.
+fn hasRenamableName(item: ast.WorldItem, name: []const u8) bool {
+    return switch (item) {
+        .import, .@"export" => |ext| std.mem.eql(u8, name, switch (ext) {
+            .named_func => |func| func.name,
+            .named_interface => |interface| interface.name,
+            .interface_ref => |interface| interface.name orelse return false,
+        }),
+        .type => |td| std.mem.eql(u8, name, td.name),
+        .use => |use| for (use.names) |used| {
+            if (std.mem.eql(u8, name, used.rename orelse used.name)) break true;
+        } else false,
+        .include => false,
+    };
 }
 
 fn applyWithRenames(ar: Allocator, item: ast.WorldItem, mapping: []const ast.UseName) EncodeError!ast.WorldItem {
@@ -1041,8 +1032,6 @@ fn applyWithRenames(ar: Allocator, item: ast.WorldItem, mapping: []const ast.Use
             } },
             .interface_ref => |ir| if (ir.name) |name|
                 .{ .interface_ref = .{ .docs = ir.docs, .name = renames.get(name), .ref = ir.ref } }
-            else if (ir.ref.package == null)
-                .{ .interface_ref = .{ .docs = ir.docs, .ref = .{ .name = renames.get(ir.ref.name) } } }
             else
                 we,
         }),
@@ -1201,7 +1190,9 @@ const ImplicitImports = struct {
         if (we == .named_func) return v.out.append(v.ar, item);
         const qn = try qualifiedName(v.ar, we, v.world_pkg);
         const gop = try v.visited.getOrPut(v.ar, try occurrence.key(v.ar, qn));
-        if (gop.found_existing) return;
+        // Several included worlds can have the same interface. It is a mistake to have more than one
+        // with the same name in the world, see `BodyBuilder.declare`.
+        if (gop.found_existing and we == .interface_ref and we.interface_ref.name == null) return;
 
         const items, const pkg = switch (we) {
             .interface_ref => |ir| lookup: {
@@ -1356,7 +1347,7 @@ fn emitItems(
         .resource => |td| try builder.declareResource(td.name),
         .members => |td| try builder.emitResourceMembers(td.name, td.kind.resource),
         .item => |it| switch (it) {
-            .func => |f| try builder.emitFunc(f.name, f.func, .{}),
+            .func => |f| try builder.emitFunc(f.name, f.name, f.func, .{}),
             .type => |td| try builder.emitTypeDef(td),
             .use => |u| try emitUse(ctx, builder, u, pkg_ctx, occurrence, consumer),
         },
@@ -1439,6 +1430,8 @@ const BodyBuilder = struct {
     diag: ?*EncodeDiagnostic,
     /// For error messages.
     items: []const ast.InterfaceItem = &.{},
+    /// What the imports and exports in `decls` are called in the WIT source. The keys are from `uniqueName`.
+    declared: std.enums.EnumArray(Occurrence, std.StringHashMapUnmanaged([]const u8)) = .initFill(.empty),
     /// The types of a world are imports. Those of an interface are exports.
     is_world: bool = false,
     decls: std.ArrayList(ctypes.Decl) = .empty,
@@ -1588,6 +1581,15 @@ const BodyBuilder = struct {
     }
 
     fn emitTypeDef(self: *BodyBuilder, td: ast.TypeDef) EncodeError!void {
+        switch (td.kind) {
+            .alias, .resource => {},
+            inline else => |members, kind| {
+                if (members.len == 0) return self.fail(td.name, "the type '{s}' is empty", .{td.name});
+                try self.checkNames(members);
+                if (kind == .flags and members.len > 32)
+                    return self.fail(members[32], "flags can only have 32 members", .{});
+            },
+        }
         const body: ctypes.TypeDef = switch (td.kind) {
             .alias => |inner| {
                 const resource: ?ctypes.ValType = switch (inner) {
@@ -1638,8 +1640,8 @@ const BodyBuilder = struct {
     /// that export allocates a fresh slot in the surrounding type space.
     /// In the world body, it is an `import` decl.
     fn declareResource(self: *BodyBuilder, name: []const u8) EncodeError!void {
-        try self.declareOwn(name, .{ .type = .sub_resource });
-        try self.bindName(name, .{ .type_idx = self.type_idx });
+        try self.declareOwn(name, name, .{ .type = .sub_resource });
+        try self.name_map.putNoClobber(self.ar, name, .{ .type_idx = self.type_idx });
         self.type_idx += 1;
         // Track that `name` is a resource so a bare `.name` reference to it
         // in a value-type position (tuple element, list element, record
@@ -1663,7 +1665,7 @@ const BodyBuilder = struct {
         const resource_idx = self.name_map.get(name).?.type_idx;
         for (methods) |m| {
             const ext_name = try formatResourceMemberName(self.ar, m.kind, name, m.name);
-            try self.emitFunc(ext_name, m.func, .{
+            try self.emitFunc(ext_name, if (m.kind == .constructor) name else m.name, m.func, .{
                 .self_param = switch (m.kind) {
                     .method => .{ .name = "self", .type = try self.handleSlot(resource_idx, .borrow) },
                     .static, .constructor => null,
@@ -1695,6 +1697,7 @@ const BodyBuilder = struct {
         for (func.params, 0..) |p, i| {
             params[i + extra] = .{ .name = p.name, .type = try self.lowerType(p.type) };
         }
+        try self.checkNames(params);
 
         const result = if (func.result) |t| try self.lowerType(t) else inj.default_result;
         return (try self.appendCompound(.{ .func = .{
@@ -1704,8 +1707,14 @@ const BodyBuilder = struct {
         } })).type_idx;
     }
 
-    fn emitFunc(self: *BodyBuilder, name: []const u8, func: ast.Func, inj: FuncInjection) EncodeError!void {
-        try self.declareOwn(name, .{ .func = try self.lowerFunc(func, inj) });
+    fn emitFunc(
+        self: *BodyBuilder,
+        name: []const u8,
+        at: []const u8,
+        func: ast.Func,
+        inj: FuncInjection,
+    ) EncodeError!void {
+        try self.declareOwn(name, at, .{ .func = try self.lowerFunc(func, inj) });
     }
 
     fn appendAlias(self: *BodyBuilder, alias: ctypes.Alias) EncodeError!u32 {
@@ -1721,12 +1730,6 @@ const BodyBuilder = struct {
         return .{ .type_idx = idx };
     }
 
-    fn bindName(self: *BodyBuilder, name: []const u8, vt: ctypes.ValType) EncodeError!void {
-        const gop = try self.name_map.getOrPut(self.ar, name);
-        if (gop.found_existing) return self.fail(name, "there is more than one type '{s}'", .{name});
-        gop.value_ptr.* = vt;
-    }
-
     /// Emit an `export <name> (type (eq <body_slot>))` decl, or an import in
     /// the world, and bind `name` to that decl's slot (not the underlying
     /// typedef slot). Per the component-model spec, exports and imports of
@@ -1735,29 +1738,70 @@ const BodyBuilder = struct {
     /// referenced types must be named" validator finds the type id in the
     /// import/export name set.
     fn declareType(self: *BodyBuilder, name: []const u8, body_slot: u32) EncodeError!void {
-        try self.declareOwn(name, .{ .type = .{ .eq = body_slot } });
-        try self.bindName(name, .{ .type_idx = self.type_idx });
+        try self.declareOwn(name, name, .{ .type = .{ .eq = body_slot } });
+        try self.name_map.putNoClobber(self.ar, name, .{ .type_idx = self.type_idx });
         self.type_idx += 1;
     }
 
     /// Declare a type or function that belongs to the interface or world.
-    fn declareOwn(self: *BodyBuilder, name: []const u8, desc: ctypes.ExternDesc) EncodeError!void {
-        try self.declare(if (self.is_world) .import else .@"export", name, desc, &.{});
+    fn declareOwn(self: *BodyBuilder, name: []const u8, at: []const u8, desc: ctypes.ExternDesc) EncodeError!void {
+        try self.declare(if (self.is_world) .import else .@"export", name, at, desc, &.{});
     }
 
+    /// `at` is the name in the WIT source, for error messages.
     fn declare(
         self: *BodyBuilder,
         occurrence: Occurrence,
         name: []const u8,
+        at: []const u8,
         desc: ctypes.ExternDesc,
         attributes: []const ctypes.ExternNameAttribute,
     ) EncodeError!void {
+        const gop = try self.declared.getPtr(occurrence).getOrPut(self.ar, try uniqueName(self.ar, name));
+        if (gop.found_existing) return self.failDuplicate(at, gop.value_ptr.*, if (!self.is_world)
+            "the interface has"
+        else switch (occurrence) {
+            .import => "the world imports or defines",
+            .@"export" => "the world exports",
+        });
+        gop.value_ptr.* = at;
         try self.decls.append(self.ar, switch (occurrence) {
             .import => .{ .import = .{ .name = name, .desc = desc, .attributes = attributes } },
             .@"export" => .{ .@"export" = .{ .name = name, .desc = desc, .attributes = attributes } },
         });
     }
+
+    fn failDuplicate(self: *BodyBuilder, name: []const u8, other: []const u8, where: []const u8) EncodeError {
+        return self.fail(name, "{s} more than one '{s}'{s}", .{
+            where, name, if (std.mem.eql(u8, name, other)) "" else " (upper and lower case are the same)",
+        });
+    }
+
+    /// Checks the names of parameters, or of the members of a type.
+    fn checkNames(self: *BodyBuilder, items: anytype) EncodeError!void {
+        for (items, 0..) |item, i| {
+            const name = memberName(item);
+            for (items[0..i]) |other| {
+                if (std.ascii.eqlIgnoreCase(name, memberName(other)))
+                    return self.failDuplicate(name, memberName(other), "there is");
+            }
+        }
+    }
+
+    fn memberName(item: anytype) []const u8 {
+        return if (@TypeOf(item) == []const u8) item else item.name;
+    }
 };
+
+/// Two names in a component type for which this returns the same are in conflict.
+fn uniqueName(ar: Allocator, name: []const u8) Allocator.Error![]const u8 {
+    const lower = try std.ascii.allocLowerString(ar, name);
+    if (lower[0] != '[' or std.mem.startsWith(u8, lower, "[constructor]")) return lower;
+    // A method and a static function, or a method with the name of its resource and the resource.
+    const label = lower[std.mem.findScalar(u8, lower, ']').? + 1 ..];
+    const resource, const member = std.mem.cutScalar(u8, label, '.').?;
+    return if (std.mem.eql(u8, resource, member)) resource else label;
+}
 
 // ── tests ──────────────────────────────────────────────────────────────────
 
@@ -3612,32 +3656,62 @@ test "metadata_encode #195p3: include cycle is detected" {
     try testing.expectError(error.IncludeCycle, r);
 }
 
-test "metadata_encode #195p3: include with { N as A } rename" {
-    const source =
-        \\package docs:demo@0.1.0;
-        \\interface a { f: func(); }
-        \\interface a-renamed { f: func(); }
-        \\world base { import a; }
-        \\world consumer { include base with { a as a-renamed }; }
-    ;
-    // The rename should rebind the imported name `a` to `a-renamed`.
-    // Since both interfaces exist in the package, the encoder uses
-    // the renamed local name to look up the interface body. Both
-    // should encode without error.
-    const ct = try encodeWorldFromSource(testing.allocator, source, "consumer");
-    defer testing.allocator.free(ct);
+test "metadata_encode: include with new names" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // An interface keeps its name, also if a function has the same one.
+    _ = try expectWorldNames(arena,
+        \\package a:b;
+        \\interface log { f: func(); }
+        \\world v { import log; import log: func(); import x: log; export log: func(); }
+        \\world w { include v with { log as logger, x as y } }
+    , "a:b/log y logger => logger");
+    for ([_][]const u8{ "import log;", "import other: func();" }) |item| {
+        const source = try std.fmt.allocPrint(arena, "package a:b; interface log {{ }} world v {{ {s} }} world w {{ include v with {{ log as logger }} }}", .{item});
+        try testing.expectError(error.InvalidWit, encodeWorldFromSource(arena, source, "w"));
+    }
+}
 
-    const loader = @import("../loader.zig");
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const comp = try loader.load(ct, arena.allocator());
-    const wb = comp.types[0].component.decls[0].type.component;
-    var found_renamed = false;
-    for (wb.decls) |d| switch (d) {
-        .import => |im| {
-            if (std.mem.indexOf(u8, im.name, "/a-renamed@") != null) found_renamed = true;
-        },
-        else => {},
-    };
-    try testing.expect(found_renamed);
+test "metadata_encode: an included world keeps its imports" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const interfaces =
+        \\package a:b;
+        \\interface t { type a = u32; }
+        \\interface i { use t.{a}; f: func(x: a); }
+        \\
+    ;
+    // `v` imports `t`, because `i` needs it, and `v` does not export it.
+    _ = try expectWorldNames(
+        arena_state.allocator(),
+        interfaces ++ "world v { export i; } world w { export t; include v; }",
+        "a:b/t (a) => a:b/t (a) => a:b/i",
+    );
+    _ = try expectWorldNames(
+        arena_state.allocator(),
+        interfaces ++ "world v { export i; export t; } world w { include v; }",
+        "=> a:b/t (a) => a:b/i",
+    );
+}
+
+test "metadata_encode: versions of a package" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A world that includes the one of another version does not include itself.
+    _ = try expectWorldNames(arena,
+        \\package a:b;
+        \\world w { include a:c/v@2.0.0; }
+        \\package a:c@1.0.0 { world v { import one: func(); } }
+        \\package a:c@2.0.0 { world v { include a:c/v@1.0.0; import two: func(); } }
+    , "one two");
+    // The exact version comes first, also in one file.
+    const world = try expectWorldNames(arena,
+        \\package a:b;
+        \\interface i { f: func(a: u32); }
+        \\world w { import a:b/i@1.0.0; }
+        \\package a:b@1.0.0 { interface i { f: func(a: u8); } }
+    , "a:b/i@1.0.0");
+    try testing.expectEqual(.u8, world.externs[0].funcs[0].sig.params[0].type);
 }

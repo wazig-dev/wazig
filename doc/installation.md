@@ -202,7 +202,7 @@ Your WIT does not have to define the interfaces of WASI that the program or libc
 
 What is before the `#` is also the module of functions that the program imports, such as `example:math/ops@0.1.0` for `mul`. Functions that the world imports directly are in the module `$root`, and so are the functions of a resource that the world itself has.
 
-On `wasm32-wasip2`, most programs with libc need an adapter for Preview 1. For them, the world cannot import functions directly, and functions that it exports directly can only use numbers, `bool`, and `char`. Put other functions in an interface.
+On `wasm32-wasip2`, most programs with libc need an adapter for Preview 1. For them, the world cannot import functions directly or define types, and functions that it exports directly can only use numbers, `bool`, and `char`. Put other functions and types in an interface.
 
 Two newer features of WIT need a flag of Wasmtime: `list<T, N>` needs `-W component-model-fixed-length-lists=y`, and an interface with another name, such as `export extra: ops`, needs `-W component-model-implements=y`.
 

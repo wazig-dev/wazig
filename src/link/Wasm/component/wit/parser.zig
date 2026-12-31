@@ -56,6 +56,8 @@ pub const ParseError = lexer.LexError || error{
     UnexpectedToken,
     /// The files are not of the same package.
     PackageDeclConflict,
+    /// Two interfaces or worlds have the same name.
+    DuplicateName,
 };
 
 pub const ParseDiagnostic = struct {
@@ -118,7 +120,14 @@ pub fn parseFiles(
     var nested: std.ArrayList(ast.Document) = .empty;
     if (first_package) |first| std.mem.rotate(ast.Document, documents[0 .. first + 1], first);
     for (documents) |document| {
-        try items.appendSlice(allocator, document.items);
+        for (document.items) |item| {
+            for (items.items) |other| {
+                if (item == .use or other == .use or !std.mem.eql(u8, item.name(), other.name())) continue;
+                if (diag) |d| d.* = .{ .at = item.name(), .msg = try duplicateMessage(allocator, item) };
+                return error.DuplicateName;
+            }
+            try items.append(allocator, item);
+        }
         try nested.appendSlice(allocator, document.nested);
     }
     return .{
@@ -127,6 +136,23 @@ pub fn parseFiles(
         .nested = nested.items,
     };
 }
+
+fn duplicateMessage(allocator: Allocator, item: ast.TopLevelItem) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(allocator, "there is more than one interface or world '{s}'", .{item.name()});
+}
+
+/// The names that `use` gives to interfaces outside of interfaces and worlds.
+const FileUses = struct {
+    items: []const ast.TopLevelItem,
+
+    pub fn map(uses: FileUses, ref: ast.InterfaceRef) ast.InterfaceRef {
+        if (ref.package != null) return ref;
+        for (uses.items) |item| {
+            if (item == .use and std.mem.eql(u8, item.name(), ref.name)) return item.use.from;
+        }
+        return ref;
+    }
+};
 
 const Parser = struct {
     allocator: Allocator,
@@ -309,6 +335,7 @@ const Parser = struct {
             .gt => "`>`",
             .slash => "`/`",
             .kw_func => "`func`",
+            .kw_as => "`as`",
             .integer => "a number",
             else => unreachable,
         });
@@ -321,6 +348,16 @@ const Parser = struct {
             return true;
         }
         return false;
+    }
+
+    /// Reads what is after an item of a list in braces, and the `}` if there is no comma.
+    fn isLastInBraces(self: *Parser) ParseError!bool {
+        const t = try self.nextNonDoc();
+        return switch (t.tag) {
+            .comma => false,
+            .rbrace => true,
+            else => self.failExpected(t, "`,` or `}`"),
+        };
     }
 
     fn parseDocument(self: *Parser) ParseError!ast.Document {
@@ -366,10 +403,31 @@ const Parser = struct {
             }
         }
 
+        try self.finishItems(items.items);
         return .{
             .package = package,
             .items = try items.toOwnedSlice(self.allocator),
             .nested = try nested.toOwnedSlice(self.allocator),
+        };
+    }
+
+    /// Handles what can only be done when all items of a file or nested package are known. A `use`
+    /// is only for these items, and not for other files of the package.
+    fn finishItems(self: *Parser, items: []ast.TopLevelItem) ParseError!void {
+        for (items, 0..) |item, i| for (items[0..i]) |other| {
+            if (!std.mem.eql(u8, item.name(), other.name())) continue;
+            if (self.diag) |d| d.* = .{ .at = item.name(), .msg = try duplicateMessage(self.allocator, item) };
+            return error.DuplicateName;
+        };
+        const uses: FileUses = .{ .items = items };
+        for (items) |*item| switch (item.*) {
+            .use => {},
+            .interface => |*interface| interface.items = try ast.mapInterfaceItems(self.allocator, interface.items, uses),
+            .world => |*world| {
+                const world_items = try self.allocator.dupe(ast.WorldItem, world.items);
+                for (world_items) |*world_item| world_item.* = try ast.mapWorldItem(self.allocator, world_item.*, uses);
+                world.items = world_items;
+            },
         };
     }
 
@@ -384,6 +442,7 @@ const Parser = struct {
                 else => try self.parseTopLevelItem(t, &items),
             }
         }
+        try self.finishItems(items.items);
         return .{ .package = id, .items = try items.toOwnedSlice(self.allocator) };
     }
 
@@ -544,8 +603,7 @@ const Parser = struct {
             _ = try self.expect(.colon);
             const ty = try self.parseType();
             try fields.append(self.allocator, .{ .docs = field_docs, .name = field_name, .type = ty });
-            // Optional trailing comma.
-            _ = try self.eatIf(.comma);
+            if (try self.isLastInBraces()) break;
         }
         return .{
             .docs = docs,
@@ -569,7 +627,7 @@ const Parser = struct {
                 _ = try self.expect(.rparen);
             }
             try cases.append(self.allocator, .{ .docs = case_docs, .name = case_name, .type = payload });
-            _ = try self.eatIf(.comma);
+            if (try self.isLastInBraces()) break;
         }
         return .{
             .docs = docs,
@@ -587,7 +645,7 @@ const Parser = struct {
             if (t.tag == .rbrace) break;
             const n = try self.identText(t, "the name of a case or `}`");
             try names.append(self.allocator, n);
-            _ = try self.eatIf(.comma);
+            if (try self.isLastInBraces()) break;
         }
         return .{
             .docs = docs,
@@ -605,7 +663,7 @@ const Parser = struct {
             if (t.tag == .rbrace) break;
             const n = try self.identText(t, "the name of a flag or `}`");
             try names.append(self.allocator, n);
-            _ = try self.eatIf(.comma);
+            if (try self.isLastInBraces()) break;
         }
         return .{
             .docs = docs,
@@ -867,9 +925,7 @@ const Parser = struct {
             const n = try self.identText(t, "the name of a type or `}`");
             const rename = if (try self.eatIf(.kw_as)) try self.parseId() else null;
             try names.append(self.allocator, .{ .name = n, .rename = rename });
-            if (try self.eatIf(.comma)) continue;
-            _ = try self.expect(.rbrace);
-            break;
+            if (try self.isLastInBraces()) break;
         }
         _ = try self.expect(.semicolon);
         return .{
@@ -1049,11 +1105,9 @@ const Parser = struct {
             const t = try self.nextNonDoc();
             if (t.tag == .rbrace) break;
             const n = try self.identText(t, "a name or `}`");
-            const rename = if (try self.eatIf(.kw_as)) try self.parseId() else null;
-            try with.append(self.allocator, .{ .name = n, .rename = rename });
-            if (try self.eatIf(.comma)) continue;
-            _ = try self.expect(.rbrace);
-            break;
+            _ = try self.expect(.kw_as);
+            try with.append(self.allocator, .{ .name = n, .rename = try self.parseId() });
+            if (try self.isLastInBraces()) break;
         }
         // WIT has no `;` here, but older versions needed one.
         _ = try self.eatIf(.semicolon);
@@ -1679,6 +1733,54 @@ test "parse #556: basic syntax" {
     try testing.expectEqualStrings("r", items[6].type.name);
 }
 
+test "parse: a `use` is only for its file or nested package" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const doc = try parseFiles(arena.allocator(), &.{
+        .{ .path = "a.wit", .text =
+        \\package a:b;
+        \\interface i { use types.{t}; }
+        \\world w { import types; import types: types; export x: interface { use types.{t}; } use types.{t}; include types; }
+        \\use x:y/types;
+        },
+        .{ .path = "b.wit", .text =
+        \\interface types { type t = u32; }
+        \\interface j { use types.{t}; use q.{u}; }
+        \\use local as q;
+        },
+        .{ .path = "c.wit", .text = "package n:n { use x:z/types; interface k { use types.{t}; } } package n:m { interface l { use types.{t}; } }" },
+    }, null);
+
+    const world = doc.items[1].world.items;
+    for ([_]ast.InterfaceRef{
+        doc.items[0].interface.items[0].use.from,
+        world[0].import.interface_ref.ref,
+        world[1].import.interface_ref.ref,
+        world[2].@"export".named_interface.items[0].use.from,
+        world[3].use.from,
+        world[4].include.target,
+        doc.items[4].interface.items[0].use.from,
+        doc.items[4].interface.items[1].use.from,
+        doc.nested[0].items[1].interface.items[0].use.from,
+        doc.nested[1].items[0].interface.items[0].use.from,
+    }, [_][2]?[]const u8{
+        .{ "y", "types" },
+        .{ "y", "types" },
+        .{ "y", "types" },
+        .{ "y", "types" },
+        .{ "y", "types" },
+        // A `use` is only for interfaces.
+        .{ null, "types" },
+        .{ null, "types" },
+        .{ null, "local" },
+        .{ "z", "types" },
+        .{ null, "types" },
+    }) |ref, expected| {
+        try testing.expectEqualStrings(expected[1].?, ref.name);
+        if (expected[0]) |package| try testing.expectEqualStrings(package, ref.package.?.name) else try testing.expectEqual(null, ref.package);
+    }
+}
+
 test "parse #556: types that WIT does not have" {
     for ([_][]const u8{
         "interface t { type a = map<f32, u8>; }",
@@ -1718,6 +1820,11 @@ test "parse #513: messages for wrong syntax" {
         .{ "interface $ { }", "1:11: unexpected character `$`" },
         .{ "// \u{fc}\ninterface \u{201c}i\u{201d} { }", "2:11: unexpected character U+201C" },
         .{ "\xff\xfei\x00", "1:1: expected UTF-8, found the byte 0xff" },
+        .{ "interface a { } interface a { }", "1:27: there is more than one interface or world 'a'" },
+        .{ "use x:y/a; interface a { }", "1:22: there is more than one interface or world 'a'" },
+        .{ "interface c { } package x:y { interface i { } world i { } }", "1:53: there is more than one interface or world 'i'" },
+        .{ "world w { include v with { a } }", "1:30: expected `as`, found `}`" },
+        .{ "interface i { enum e { a b } }", "1:26: expected `,` or `}`, found `b`" },
     }) |case| {
         const text, const expected = case;
         errdefer std.debug.print("{s}\n", .{text});

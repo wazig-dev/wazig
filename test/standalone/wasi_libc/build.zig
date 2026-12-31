@@ -546,6 +546,8 @@ fn addWorldItemsTests(
         for ([_][2][]const u8{
             .{ "greet({name: \"Zig\", place: {x: 3, y: 4}}, sad)", "\"Zig is sad at 3, 4\"\n" },
             .{ "sum([{x: 1, y: 2}, {x: 30, y: 40}])", "{x: 31, y: 42}\n" },
+            .{ "next-two(5)", "ok(7)\n" },
+            .{ "next-two(-1)", "err(\"negative\")\n" },
         }) |call| {
             const run = b.addSystemCommand(&(wasmtime_preview3 ++ [_][]const u8{ "--invoke", call[0] }));
             run.addArtifactArg(exe);

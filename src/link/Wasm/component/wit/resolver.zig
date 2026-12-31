@@ -66,19 +66,18 @@ pub const Resolver = struct {
     /// Falls back to `self.main` if `ctx_pkg` is null or doesn't
     /// contain the named interface. Same package matched (relaxed
     /// version compare) as `findInterfaceWithPkg`.
-    pub fn findInterfaceWithPkgCtx(self: Resolver, short_ref: ast.InterfaceRef, ctx_pkg: ?ast.PackageId) ?Lookup {
-        return self.find(Lookup, short_ref, ctx_pkg, lookupInDoc);
+    pub fn findInterfaceWithPkgCtx(self: Resolver, ref: ast.InterfaceRef, ctx_pkg: ?ast.PackageId) ?Lookup {
+        return self.find(Lookup, ref, ctx_pkg, lookupInDoc);
     }
 
     /// Looks up an interface or a world.
     fn find(
         self: Resolver,
         comptime T: type,
-        short_ref: ast.InterfaceRef,
+        ref: ast.InterfaceRef,
         ctx_pkg: ?ast.PackageId,
         comptime findInDoc: fn (ast.Document, []const u8) ?T,
     ) ?T {
-        const ref = self.followUse(short_ref, ctx_pkg);
         if (ref.package) |pkg| return self.findInPackage(T, pkg, ref.name, findInDoc);
         if (ctx_pkg) |pkg| if (self.findInPackage(T, pkg, ref.name, findInDoc)) |hit| return hit;
         if (findInDoc(self.main, ref.name)) |hit| return hit;
@@ -99,14 +98,6 @@ pub const Resolver = struct {
             };
         }
         return null;
-    }
-
-    /// What `ref` stands for if it is a name that a `use` gives to an interface or world of another
-    /// package, else `ref`.
-    pub fn followUse(self: Resolver, ref: ast.InterfaceRef, ctx_pkg: ?ast.PackageId) ast.InterfaceRef {
-        if (ref.package != null) return ref;
-        const pkg = ctx_pkg orelse self.main.package orelse return ref;
-        return self.findInPackage(ast.InterfaceRef, pkg, ref.name, findUseInDoc) orelse ref;
     }
 
     pub const Lookup = struct {
@@ -163,8 +154,8 @@ pub const Resolver = struct {
         return self.findWorldCtx(ref, null);
     }
 
-    pub fn findWorldCtx(self: Resolver, short_ref: ast.InterfaceRef, ctx_pkg: ?ast.PackageId) ?WorldLookup {
-        return self.find(WorldLookup, short_ref, ctx_pkg, findWorldInDoc);
+    pub fn findWorldCtx(self: Resolver, ref: ast.InterfaceRef, ctx_pkg: ?ast.PackageId) ?WorldLookup {
+        return self.find(WorldLookup, ref, ctx_pkg, findWorldInDoc);
     }
 
     pub const WorldLookup = struct {
@@ -177,16 +168,6 @@ fn findWorldInDoc(doc: ast.Document, name: []const u8) ?Resolver.WorldLookup {
     for (doc.items) |it| {
         if (it == .world and std.mem.eql(u8, it.world.name, name))
             return .{ .world = it.world, .pkg = doc.package orelse return null };
-    }
-    return null;
-}
-
-fn findUseInDoc(doc: ast.Document, name: []const u8) ?ast.InterfaceRef {
-    for (doc.items) |it| {
-        if (it != .use or !std.mem.eql(u8, it.use.visibleName(), name)) continue;
-        var target = it.use.from;
-        if (target.package == null) target.package = doc.package;
-        return target;
     }
     return null;
 }
@@ -387,7 +368,11 @@ pub const WitSourceIterator = struct {
             it.rest = null;
             return .{ .path = "", .text = rest };
         }
-        const path, const texts = std.mem.cut(u8, rest, path_end).?;
+        const path, const texts = std.mem.cut(u8, rest, path_end) orelse {
+            // This is not from `combineWitSources`, but in the WIT, which can't have a NUL.
+            it.rest = null;
+            return .{ .path = "", .text = path_start };
+        };
         const text, it.rest = std.mem.cut(u8, texts, path_start) orelse .{ texts, null };
         return .{ .path = path, .text = std.mem.cutPrefix(u8, text, "\u{feff}") orelse text };
     }
@@ -906,6 +891,13 @@ test "resolver: a WASI package of the user is merged with the bundled one" {
     try std.testing.expectEqualStrings("0.2.6", stdout.pkg.version.?);
 }
 
+test "resolver: a WIT file with the text that is between files" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const source = try combineWitSources(ar.allocator(), &.{.{ .path = "a.wit", .text = "package a:b;" ++ path_start }});
+    try std.testing.expectError(error.UnexpectedChar, parser.parse(ar.allocator(), source, null));
+}
+
 test "resolver: a package with a version next to one without" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
@@ -914,9 +906,9 @@ test "resolver: a package with a version next to one without" {
     const main = try parser.parse(allocator, "package a:b; world w { }", null);
     var deps: [3]ast.Document = undefined;
     for (&deps, [_][]const u8{
-        "package a:c; use a:d/other as o; interface i { none: func(); } interface only-here { } world v { import i; }",
+        "package a:c; interface i { none: func(); } interface only-here { } world v { import i; }",
         "package a:c@1.0.0; interface i { one: func(); } world v { import i; }",
-        "package a:c@2.0.0; use a:e/other as o; interface i { two: func(); } world v { import i; }",
+        "package a:c@2.0.0; interface i { two: func(); } world v { import i; }",
     }) |*dep, source| dep.* = try parser.parse(allocator, source, null);
     const res = try finishWithEmbedded(allocator, main, &deps);
 
@@ -931,7 +923,6 @@ test "resolver: a package with a version next to one without" {
         }) |hit| try std.testing.expectEqualStrings(func, hit.?.iface.items[0].func.name);
     }
     const second: ast.PackageId = .{ .namespace = "a", .name = "c", .version = "2.0.0" };
-    try std.testing.expectEqualStrings("e", res.followUse(.{ .name = "o" }, second).package.?.name);
     // If only the package without a version has it, that one is used.
     try std.testing.expect(res.findInterface(.{ .package = second, .name = "only-here" }) != null);
 }
