@@ -2958,3 +2958,28 @@ test "vectors in different registers as arguments of a function with the C calli
     try expectEqual(1, f[0][0]);
     try expectEqual([3]f32{ 2, 3, 4 }, @as([3]f32, f[1]));
 }
+
+test "vectors of floats as fields and elements of constants" {
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        // With soft float, these have no padding in memory, but vectors of LLVM have it.
+        fn check(comptime T: type) !void {
+            const V = @Vector(3, T);
+            const Pair = struct { a: V, b: ?V };
+            const static = struct {
+                var vectors: [2]V = .{ .{ 1, 2, 3 }, .{ 4, 5, 6 } };
+                var pairs: [2]Pair = .{ .{ .a = .{ 1, 2, 3 }, .b = null }, .{ .a = @splat(4), .b = .{ 5, 6, 7 } } };
+            };
+            var i: usize = 1;
+            _ = &i;
+            try expectEqual([3]T{ 4, 5, 6 }, @as([3]T, static.vectors[i]));
+            try expectEqual([3]T{ 4, 4, 4 }, @as([3]T, static.pairs[i].a));
+            try expectEqual([3]T{ 5, 6, 7 }, @as([3]T, static.pairs[i].b.?));
+            try expect(static.pairs[i - 1].b == null);
+        }
+    };
+    try S.check(f16);
+    try S.check(f32);
+    try S.check(f64);
+}

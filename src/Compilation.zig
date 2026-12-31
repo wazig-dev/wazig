@@ -7699,10 +7699,40 @@ pub fn addCCArgs(
 
     try comp.addCommonCCArgs(arena, argv, ext, out_dep_path, mod, comp.config.c_frontend);
 
+    const is_x86_soft_float = target.cpu.has(.x86, .soft_float);
+
     // Non-preprocessed assembly files don't support these flags.
     if (ext != .assembly) {
-        if (target_util.clangSupportsNoImplicitFloatArg(target) and target.abi.float() == .soft) {
+        if (target_util.clangSupportsNoImplicitFloatArg(target) and
+            (target.abi.float() == .soft or is_x86_soft_float))
+        {
             try argv.append("-mno-implicit-float");
+        }
+        if (is_x86_soft_float) {
+            // See `std.Target.cTypeBitSize`.
+            try argv.append("-mlong-double-64");
+
+            // For x86_64, LLVM passes floats in registers for integers, but Clang still generates code for `va_arg`
+            // that reads them from where the registers for floats would be. So let it read an integer. This does not
+            // help for structs with floats.
+            if (target.cpu.arch == .x86_64 and target.os.tag != .windows and target.os.tag != .uefi) {
+                // C++ has no `__typeof_unqual__`, so list the qualifiers. The type can contain commas in C++.
+                const float_cases = comptime cases: {
+                    var cases: []const u8 = "";
+                    for (.{ "double", "long double" }) |float_type| {
+                        for (.{ "", "const ", "volatile ", "const volatile " }) |qualifiers| {
+                            cases = cases ++ qualifiers ++ float_type ++
+                                ":__builtin_bit_cast(" ++ float_type ++ ",__builtin_va_arg(list,long long)),";
+                        }
+                    }
+                    break :cases cases;
+                };
+                try argv.appendSlice(&.{
+                    "-Wno-variadic-macros",
+                    "-D__builtin_va_arg(list,...)=__extension__ _Generic(__typeof__(__VA_ARGS__)," ++ float_cases ++
+                        "default:__builtin_va_arg(list,__VA_ARGS__))",
+                });
+            }
         }
 
         if (target_util.hasRedZone(target)) {
@@ -7783,11 +7813,14 @@ pub fn addCCArgs(
                 try argv.ensureUnusedCapacity(all_features_list.len * 4);
                 for (all_features_list, 0..) |feature, index_usize| {
                     const index = @as(std.Target.Cpu.Feature.Set.Index, @intCast(index_usize));
-                    const is_enabled = target.cpu.features.isEnabled(index);
+                    // `Module.create` also turns off SSE for LLVM.
+                    const is_enabled = target.cpu.features.isEnabled(index) and
+                        !(is_x86_soft_float and index == @backingInt(std.Target.x86.Feature.sse));
 
                     if (feature.llvm_name) |llvm_name| {
-                        // We communicate these to Clang through the dedicated options.
-                        if (std.mem.startsWith(u8, llvm_name, "soft-float") or
+                        // We communicate these to Clang through the dedicated options. For soft float on x86, there
+                        // is only an option without an effect on the ABI, but the feature does everything.
+                        if ((std.mem.startsWith(u8, llvm_name, "soft-float") and !is_x86_soft_float) or
                             std.mem.startsWith(u8, llvm_name, "hard-float") or
                             (target.cpu.arch.isPowerPC() and std.mem.startsWith(u8, llvm_name, "64bit")) or
                             (target.cpu.arch.isX86() and std.mem.startsWith(u8, llvm_name, "x32")) or

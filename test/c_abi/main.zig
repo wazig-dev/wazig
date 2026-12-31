@@ -16,7 +16,12 @@ const have_i128 = builtin.cpu.arch != .x86 and !builtin.cpu.arch.isArm() and
     builtin.cpu.arch != .s390x;
 
 const have_f128 = builtin.cpu.arch == .sparc64 or builtin.cpu.arch.isWasm() or (builtin.cpu.arch.isX86() and !builtin.os.tag.isDarwin() and builtin.abi != .msvc);
-const have_f80 = builtin.cpu.arch.isX86() and builtin.abi != .msvc;
+const have_f80 = builtin.cpu.arch.isX86() and builtin.abi != .msvc and !x86_soft_float;
+const x86_soft_float = builtin.cpu.has(.x86, .soft_float);
+
+/// A bug in clang: `va_arg` reads the floats in a struct from where the registers for floats would be, but LLVM passes
+/// them in registers for integers. This also fails if C calls the C function.
+const clang_reads_variadic_structs_of_floats = !(x86_soft_float and builtin.cpu.arch == .x86_64 and builtin.os.tag != .windows);
 
 /// A bug in clang: on these targets, a function returns a vector of less than 8 `bool` with the padding in
 /// the upper bits, but its caller expects it in the lower bits. This also fails if C calls the C function.
@@ -17010,6 +17015,8 @@ export fn zig_f128(x: f128) f128 {
 extern fn c_f128(f128) f128;
 test "f128 bare" {
     if (!have_f128) return error.SkipZigTest;
+    // On the stack, clang aligns it to 16 bytes, but we only do that for hard float.
+    if (x86_soft_float and builtin.cpu.arch == .x86) return error.SkipZigTest;
 
     const a = c_f128(12.34);
     try expect(@as(f64, @floatCast(a)) == 56.78);
@@ -17032,6 +17039,16 @@ test "f128 struct" {
     const b = c_f128_f128_struct(.{ .a = 12.34, .b = 87.65 });
     try expect(@as(f64, @floatCast(b.a)) == 56.78);
     try expect(@as(f64, @floatCast(b.b)) == 43.21);
+}
+
+test "f128 in memory" {
+    if (!have_f128) return error.SkipZigTest;
+
+    const S = extern struct { a: u8, b: f128 };
+    const static = struct {
+        extern fn c_f128_in_memory(*const [2]S) c_int;
+    };
+    try expectEqual(1, static.c_f128_in_memory(&.{ .{ .a = 1, .b = 2 }, .{ .a = 3, .b = 4 } }));
 }
 
 const f128_f128_struct = extern struct {
@@ -17353,7 +17370,16 @@ const variadic_structs = struct {
     const ThreeBytes = extern struct { a: [3]u8 };
 };
 
+test "doubles as variadic arguments" {
+    const S = struct {
+        extern fn c_variadic_doubles(count: c_int, ...) void;
+    };
+    S.c_variadic_doubles(4, @as(f64, 1), @as(f64, 2), @as(f64, 3), @as(c_int, 4));
+}
+
 test "structs as variadic arguments" {
+    if (!clang_reads_variadic_structs_of_floats) return error.SkipZigTest;
+
     // The rest is on the stack, and clang reads it from the wrong address.
     const count = if (builtin.cpu.arch.isPowerPC32()) 1 else 2;
 
@@ -17467,7 +17493,8 @@ test "each struct read by a variadic function" {
             }) return;
             const c_read = @extern(*const Read, .{ .name = "c_read_variadic_" ++ name });
             const c_pass = @extern(*const fn (*const Read, *const T, usize) callconv(.c) c_int, .{ .name = "c_pass_variadic_" ++ name });
-            try expectEqual(0, functions.pass(c_read, &x, size));
+            const has_float = comptime std.mem.findScalar(u8, name, 'f') != null;
+            if (clang_reads_variadic_structs_of_floats or !has_float) try expectEqual(0, functions.pass(c_read, &x, size));
 
             // Clang passes an `f32` in a register that `va_arg` does not read.
             if (builtin.cpu.arch == .sparc64 and @sizeOf(T) <= 16 and @FieldType(T, last) == f32) return;
@@ -17746,9 +17773,11 @@ const VariadicVectors = struct {
             .wasm32, .wasm64 => @bitSizeOf(@Vector(len, T)) <= 128,
             .x86 => if (len == 1 or size == 8 and T != f32)
                 true
+            else if (x86_soft_float)
+                false
             else
                 size == 16 and builtin.cpu.has(.x86, .sse2) or size == 32 and builtin.cpu.has(.x86, .avx),
-            .x86_64 => builtin.os.tag != .windows or len == 1 or
+            .x86_64 => if (x86_soft_float) size <= 4 else builtin.os.tag != .windows or len == 1 or
                 size == 16 or size > 16 and size <= 32 and builtin.cpu.has(.x86, .avx),
             else => true,
         };
@@ -18158,7 +18187,7 @@ test "vector of f80 as the result" {
 }
 
 test "struct after a vector of f80 and other floats" {
-    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows or !have_f80) return error.SkipZigTest;
 
     const S = struct {
         const Two = extern struct { a: f64, b: f64 };
@@ -18201,10 +18230,12 @@ test "struct or small vector after a rare vector and other floats" {
             return x;
         }
     };
-    try S.check(@Vector(1, f80), Mixed, "1_f80_struct", .{ .a = 9, .b = 10 });
-    try S.check(@Vector(1, f80), @Vector(2, f32), "1_f80_vector", .{ 9, 10 });
-    if (builtin.os.tag == .linux) try S.check(@Vector(1, f80), @Vector(1, u128), "1_f80_int128", .{10 << 64 | 9});
-    try S.check(@Vector(2, f80), @Vector(2, f32), "2_f80_vector", .{ 9, 10 });
+    if (have_f80) {
+        try S.check(@Vector(1, f80), Mixed, "1_f80_struct", .{ .a = 9, .b = 10 });
+        try S.check(@Vector(1, f80), @Vector(2, f32), "1_f80_vector", .{ 9, 10 });
+        if (builtin.os.tag == .linux) try S.check(@Vector(1, f80), @Vector(1, u128), "1_f80_int128", .{10 << 64 | 9});
+        try S.check(@Vector(2, f80), @Vector(2, f32), "2_f80_vector", .{ 9, 10 });
+    }
     try S.check(@Vector(128, bool), Two, "128_bool_struct", .{ .a = 9, .b = 10 });
     try S.check(@Vector(128, bool), @Vector(2, f32), "128_bool_vector", .{ 9, 10 });
 
@@ -18228,7 +18259,7 @@ test "variadic arguments after a vector" {
         }
     };
     // There is still a register for the struct, so `va_arg` reads it from there. Clang passes it in memory, which is wrong.
-    try expectEqual(S.Mixed{ .a = 9, .b = 10 }, S.c_variadic_after_vector_1_f80(.{0}, 1, 2, 3, 4, 5, 6, 7, S.Mixed{ .a = 9, .b = 10 }));
+    if (have_f80) try expectEqual(S.Mixed{ .a = 9, .b = 10 }, S.c_variadic_after_vector_1_f80(.{0}, 1, 2, 3, 4, 5, 6, 7, S.Mixed{ .a = 9, .b = 10 }));
 
     try expectEqual(54, S.c_variadic_after_vector_4_f64(.{ 1, 2, 3, 4 }, @as(f64, 5)));
     try expectEqual(54, S.c_call_variadic_after_vector_4_f64(&S.read));

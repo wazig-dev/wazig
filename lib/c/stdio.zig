@@ -202,7 +202,7 @@ inline fn cVaArg(ap: *VaList, comptime T: type) T {
         }
         return @as(*align(1) const T, @ptrFromInt(cur)).*;
     }
-    if (builtin.cpu.arch == .x86_64 and T == c_longdouble) {
+    if (builtin.cpu.arch == .x86_64 and T == c_longdouble and @bitSizeOf(T) == 80) {
         const va: *std.builtin.VaListX86_64 = ap;
         const raw = @intFromPtr(va.overflow_arg_area);
         const aligned = std.mem.alignForward(usize, raw, 16);

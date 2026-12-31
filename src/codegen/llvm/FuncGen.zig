@@ -1453,7 +1453,9 @@ fn airCVaArg(self: *FuncGen, inst: Air.Inst.Index) TodoError!Builder.Value {
         // it had more alignment than it has on x86.
         .x86_64_win, .x86_win, .x86_mingw, .sparc64_sysv => return self.loadVaArgSlot(list, arg_ty, try self.vaArgSlot(cc, arg_ty)),
         // LLVM reads everything that is not a float from the registers for integers.
-        .x86_64_sysv, .x86_64_x32 => if (is_aggregate or arg_ty.isVector(zcu) or arg_size > 8) {
+        .x86_64_sysv, .x86_64_x32 => if (is_aggregate or arg_ty.isVector(zcu) or arg_size > 8 or
+            (arg_ty.isRuntimeFloat() and target.cpu.has(.x86, .soft_float)))
+        {
             return self.airCVaArgX86_64SysV(list, arg_ty);
         },
         else => {},
@@ -1681,7 +1683,11 @@ fn airCVaArgX86_64SysV(self: *FuncGen, list: Builder.Value, arg_ty: Type) TodoEr
     const reg_save_area_ptr = try self.ptraddConst(list, 8 + ptr_size);
     const memory_slot: VaArgSlot = .{ .size = 8, .alignment = arg_ty.abiAlignment(zcu) };
 
-    const classes = x86_64_abi.classifySystemV(arg_ty, zcu, target, .arg);
+    var soft_float_registers = try X86_64SoftFloatRegisters.init(o, arg_ty, .arg);
+    const classes = if (soft_float_registers != null and soft_float_registers.?.len == 0)
+        x86_64_abi.Class.stack
+    else
+        x86_64_abi.classifySystemV(arg_ty, zcu, target, .arg);
     var gp_count: u32 = 0;
     var fp_count: u32 = 0;
     // As a variadic argument, a larger vector is never passed in a register.
@@ -1694,6 +1700,13 @@ fn airCVaArgX86_64SysV(self: *FuncGen, list: Builder.Value, arg_ty: Type) TodoEr
         else => unreachable,
     } else false;
     if (in_memory) return self.loadVaArgSlot(overflow_arg_area_ptr, arg_ty, memory_slot);
+    if (soft_float_registers) |registers| if (registers.used.fpr > 0) {
+        // Clang counts the registers for floats, so we have to do it too. LLVM counts the ones that it uses.
+        gp_count = 0;
+        fp_count = registers.used.fpr;
+    } else {
+        soft_float_registers = null;
+    };
     // Without registers for vectors, each element is passed on its own.
     if (fp_count > 0 and arg_ty.isVector(zcu) and !hasX86VectorRegisters(arg_ty, zcu)) return self.failCVaArg(arg_ty);
 
@@ -1703,7 +1716,9 @@ fn airCVaArgX86_64SysV(self: *FuncGen, list: Builder.Value, arg_ty: Type) TodoEr
     const new_fp_offset = try self.wip.bin(.add, fp_offset, try o.builder.intValue(.i32, 16 * fp_count), "");
     const gp_fits = try self.wip.icmp(.ule, new_gp_offset, try o.builder.intValue(.i32, 6 * 8), "");
     const fp_fits = try self.wip.icmp(.ule, new_fp_offset, try o.builder.intValue(.i32, 6 * 8 + 8 * 16), "");
-    const fits = if (gp_count == 0) fp_fits else if (fp_count == 0) gp_fits else try self.wip.bin(.@"and", gp_fits, fp_fits, "");
+    const fits = if (soft_float_registers != null and arg_ty.isRuntimeFloat())
+        Builder.Value.true // Clang does not put a scalar in memory, but LLVM can do it.
+    else if (gp_count == 0) fp_fits else if (fp_count == 0) gp_fits else try self.wip.bin(.@"and", gp_fits, fp_fits, "");
 
     const registers_block = try self.wip.block(1, "VaArgRegisters");
     const memory_block = try self.wip.block(1, "VaArgMemory");
@@ -1720,7 +1735,12 @@ fn airCVaArgX86_64SysV(self: *FuncGen, list: Builder.Value, arg_ty: Type) TodoEr
     );
     var gp_index: u64 = 0;
     var fp_index: u64 = 0;
-    for (classes, 0..) |class, i| {
+    if (soft_float_registers) |registers| {
+        for (registers.types[0..registers.len], registers.offsets[0..registers.len]) |llvm_ty, offset| {
+            const val = try self.wip.vaArg(list, llvm_ty, "");
+            _ = try self.wip.store(.normal, val, try self.ptraddConst(registers_ptr, offset), .fromByteUnits(4));
+        }
+    } else for (classes, 0..) |class, i| {
         const src_ptr = switch (class) {
             .integer => src_ptr: {
                 defer gp_index += 1;
@@ -2261,11 +2281,23 @@ fn airCVaEnd(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Value
 fn airCVaStart(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Value {
     const o = self.object;
     const zcu = o.zcu;
+    const ip = &zcu.intern_pool;
     const va_list_ty = self.typeOfIndex(inst);
 
     const dest_list = try self.buildZigAlloca(va_list_ty, .none);
 
     _ = try self.wip.callIntrinsic(.normal, .none, .va_start, &.{dest_list.typeOfWip(&self.wip)}, &.{dest_list}, "");
+
+    const fn_info = zcu.typeToFunc(.fromInterned(ip.getNav(self.nav_index).resolved.?.type)).?;
+    if (zcu.getTarget().cpu.has(.x86, .soft_float) and (fn_info.cc == .x86_64_sysv or fn_info.cc == .x86_64_x32)) {
+        // LLVM has no registers for the named floats, but clang counts them, see `airCVaArgX86_64SysV`.
+        const ret_strat = try fnReturnStrat(o, fn_info.cc, fn_info.is_var_args, .fromInterned(fn_info.return_type));
+        var it = iterateParamTypes(o, fn_info.cc, fn_info.is_var_args, fn_info.param_types.get(ip), .fromInterned(fn_info.return_type), ret_strat);
+        while (try it.next()) |_| {}
+        const fp_offset = 6 * 8 + 16 * (8 - it.llvm_free_regs.fpr);
+        _ = try self.wip.store(.normal, try o.builder.intValue(.i32, fp_offset), try self.ptraddConst(dest_list, 4), .fromByteUnits(4));
+    }
+
     return if (isByRef(va_list_ty, zcu))
         dest_list
     else
@@ -9266,13 +9298,16 @@ pub const ParamTypeIterator = struct {
         const is_vector = ty.isVector(zcu);
 
         var used_regs: ParamTypeIterator.Regs = .{ .gpr = 0, .fpr = 0 };
-        const classes = if (it.is_variadic and is_vector and ty.abiSize(zcu) > 16)
+        const soft_float_registers = try X86_64SoftFloatRegisters.init(o, ty, .arg);
+        const classes = if (soft_float_registers != null)
+            (if (soft_float_registers.?.len > 0) x86_64_abi.Class.zero_bit else x86_64_abi.Class.stack)
+        else if (it.is_variadic and is_vector and ty.abiSize(zcu) > 16)
             x86_64_abi.Class.stack
         else
             x86_64_abi.classifySystemV(ty, zcu, target, .arg);
         const classes_len = std.mem.findScalar(x86_64_abi.Class, classes[0..], .none) orelse classes.len;
         const is_direct_x87_vector = !it.is_variadic and isDirectX87Vector(ty, zcu);
-        const early_lowering: ?Lowering = if (is_direct_x87_vector)
+        const early_lowering: ?Lowering = if (is_direct_x87_vector or (soft_float_registers != null and !isByRef(ty, zcu)))
             .byval
         else for (classes[0..classes_len], 0..) |class, index| switch (class) {
             .integer => {
@@ -9347,12 +9382,18 @@ pub const ParamTypeIterator = struct {
         } else null;
 
         var len: u32 = used_regs.total();
+        if (soft_float_registers) |registers| if (registers.len > 0) {
+            used_regs = registers.used;
+            len = registers.len;
+            it.types_buffer[0..registers.types.len].* = registers.types;
+            it.offsets_buffer[0..registers.offsets.len].* = registers.offsets;
+        };
         const is_int128 = used_regs.gpr == 2 and x86_64_abi.isInt128SystemV(ty, zcu);
         if (is_int128) {
             it.types_buffer[0] = .i128;
             len = 1;
         }
-        it.offsets_buffer[len] = 8 * classes_len;
+        it.offsets_buffer[len] = if (soft_float_registers == null) 8 * classes_len else ty.abiSize(zcu);
 
         // Clang counts one vector register for a vector that is not larger than the registers of the CPU, even if LLVM
         // passes the elements on the stack or in other registers.
@@ -9364,8 +9405,11 @@ pub const ParamTypeIterator = struct {
             }),
         };
         // `va_arg` only finds an argument that is completely in registers or completely on the stack.
+        // With soft float, `airCVaArgX86_64SysV` only looks at the number of floats if there are any.
+        const is_soft_float = target.cpu.has(.x86, .soft_float);
         const fits = if (it.is_variadic)
-            it.llvm_free_regs.gpr >= used_regs.gpr and it.llvm_free_regs.fpr >= used_regs.fpr
+            (it.llvm_free_regs.gpr >= used_regs.gpr or (is_soft_float and used_regs.fpr > 0)) and
+                it.llvm_free_regs.fpr >= used_regs.fpr
         else
             it.free_regs.tryTake(clang_regs);
 
@@ -9373,7 +9417,7 @@ pub const ParamTypeIterator = struct {
         const is_indirect = if (is_vector)
             x86_64_abi.isIndirectVectorSystemV(ty, zcu, target)
         else
-            early_lowering == null and (isByRef(ty, zcu) or len > 1);
+            early_lowering == null and (isByRef(ty, zcu) or len > 1) and !ty.isRuntimeFloat();
         var lowering: Lowering = if (!fits and is_indirect)
             .byref
         else if (early_lowering) |early|
@@ -9400,7 +9444,13 @@ pub const ParamTypeIterator = struct {
         it.types_len = len;
 
         if (lowering != .byref and (!is_int128 or it.llvm_free_regs.gpr >= 2)) {
-            it.llvm_free_regs.gpr -|= used_regs.gpr;
+            // With soft float, LLVM uses one register for integers for each part and for each element of a vector.
+            it.llvm_free_regs.gpr -|= if (!is_soft_float or is_int128)
+                used_regs.gpr
+            else if (is_vector and lowering == .byval)
+                @intCast(@min(ty.vectorLen(zcu) * @divCeil(ty.childType(zcu).abiSize(zcu), 8), 6))
+            else
+                @intCast(len);
             it.llvm_free_regs.fpr -|= used_regs.fpr;
         }
 
@@ -10190,8 +10240,97 @@ fn isDirectX87Vector(ty: Type, zcu: *const Zcu) bool {
     return ty.vectorLen(zcu) <= max_len;
 }
 
+/// How a float, struct or union is split into registers with soft float. Clang chooses the same types, and
+/// counts the same registers, as if the CPU could calculate with floats. LLVM then uses a register for integers
+/// for each float, so this can be two registers for eight bytes.
+const X86_64SoftFloatRegisters = struct {
+    types: [4]Builder.Type,
+    offsets: [4]u64,
+    /// This is 0 if the value is in memory.
+    len: u32,
+    /// What clang counts.
+    used: ParamTypeIterator.Regs,
+
+    /// Returns `null` for other types and other CPUs.
+    fn init(o: *Object, ty: Type, ctx: x86_64_abi.Context) Allocator.Error!?X86_64SoftFloatRegisters {
+        const zcu = o.zcu;
+        if (!zcu.getTarget().cpu.has(.x86, .soft_float)) return null;
+        if (!ty.isRuntimeFloat() and !isAggregate(ty, zcu)) return null;
+        var hard_target = zcu.getTarget().*;
+        hard_target.cpu.features.removeFeature(@backingInt(std.Target.x86.Feature.soft_float));
+
+        const memory: X86_64SoftFloatRegisters = .{ .types = undefined, .offsets = undefined, .len = 0, .used = .{} };
+        var registers = memory;
+        for (x86_64_abi.classifySystemV(ty, zcu, &hard_target, ctx), 0..) |class, i| {
+            const offset = 8 * i;
+            switch (class) {
+                .none => break,
+                .memory => return memory,
+                .sse, .float, .float_combine => {
+                    registers.used.fpr += 1;
+                    if (hasF32At(ty, offset, zcu) and hasF32At(ty, offset + 4, zcu)) {
+                        registers.add(.i32, offset);
+                        registers.add(.i32, offset + 4);
+                        continue;
+                    }
+                },
+                .sseup => {},
+                // C has no `f80` with soft float, but compiler_rt has.
+                .integer, .x87, .x87up => registers.used.gpr += 1,
+                else => unreachable, // only for vectors
+            }
+            registers.add(try o.builder.intType(@intCast(@min(8 * (ty.abiSize(zcu) - offset), 64))), offset);
+        }
+        return registers;
+    }
+
+    fn add(registers: *X86_64SoftFloatRegisters, llvm_ty: Builder.Type, offset: u64) void {
+        registers.types[registers.len] = llvm_ty;
+        registers.offsets[registers.len] = offset;
+        registers.len += 1;
+    }
+
+    fn hasF32At(ty: Type, offset: u64, zcu: *Zcu) bool {
+        if (offset >= ty.abiSize(zcu)) return false;
+        switch (ty.zigTypeTag(zcu)) {
+            .float => return offset == 0 and ty.floatBits(zcu.getTarget()) == 32,
+            .array => {
+                const elem_ty = ty.childType(zcu);
+                return hasF32At(elem_ty, offset % elem_ty.abiSize(zcu), zcu);
+            },
+            .@"struct" => for (0..ty.structFieldCount(zcu)) |field_index| {
+                const field_offset = ty.structFieldOffset(field_index, zcu);
+                if (field_offset > offset) continue;
+                if (hasF32At(ty.fieldType(field_index, zcu), offset - field_offset, zcu)) return true;
+            },
+            .@"union" => {
+                // Clang only looks at the field with the largest alignment, and then the largest size.
+                var largest_ty = ty.fieldType(0, zcu);
+                for (1..zcu.typeToUnion(ty).?.field_types.len) |field_index| {
+                    const field_ty = ty.fieldType(field_index, zcu);
+                    switch (field_ty.abiAlignment(zcu).order(largest_ty.abiAlignment(zcu))) {
+                        .lt => continue,
+                        .eq => if (field_ty.abiSize(zcu) <= largest_ty.abiSize(zcu)) continue,
+                        .gt => {},
+                    }
+                    largest_ty = field_ty;
+                }
+                return hasF32At(largest_ty, offset, zcu);
+            },
+            else => {},
+        }
+        return false;
+    }
+};
+
 fn fnReturnStrat_x86_64_sysv(o: *Object, ret_ty: Type) Allocator.Error!FnReturnStrat {
     const zcu = o.zcu;
+    if (try X86_64SoftFloatRegisters.init(o, ret_ty, .ret)) |registers| {
+        if (registers.len == 0) return .sret;
+        if (!isByRef(ret_ty, zcu)) return .by_val;
+        if (registers.len == 1) return .{ .mem_cast = registers.types[0] };
+        return .{ .mem_cast = try o.builder.structType(.normal, registers.types[0..registers.len]) };
+    }
     const classes = x86_64_abi.classifySystemV(ret_ty, zcu, zcu.getTarget(), .ret);
     var types_buffer: [8]Builder.Type = undefined;
     var types_len: u32 = 0;

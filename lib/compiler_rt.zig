@@ -319,7 +319,9 @@ pub const @"f16" = switch (std.zig.target.compilerRtFloatAbi(&builtin.target, 16
 };
 pub const @"f32" = switch (std.zig.target.compilerRtFloatAbi(&builtin.target, 32)) {
     .hard => hardFloatAbi(f32),
-    .soft => softFloatAbi(f32),
+    // Only x86 with `soft_float` gets here. There, an `f32` on its own is passed like a `u32`. But on x86_64, two of
+    // them in a struct are in two registers.
+    .soft => if (builtin.zig_backend == .stage2_c) softFloatAbi(f32) else hardFloatAbi(f32),
 };
 pub const @"f64" = switch (std.zig.target.compilerRtFloatAbi(&builtin.target, 64)) {
     .hard => hardFloatAbi(f64),

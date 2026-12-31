@@ -3295,6 +3295,10 @@ pub fn cTypeByteSize(t: *const Target, c_type: CType) ?u16 {
 
 /// Returns `null` if no C ABI is defined for this target.
 pub fn cTypeBitSize(target: *const Target, c_type: CType) ?u16 {
+    // With soft float, LLVM can't calculate with the 80-bit type, so `long double` is `double`, like with the
+    // option `-mlong-double-64` of C compilers.
+    if (c_type == .longdouble and target.cpu.has(.x86, .soft_float)) return 64;
+
     return switch (target.os.tag) {
         .freestanding,
         .other,
@@ -3571,8 +3575,8 @@ pub fn cTypeAlignment(target: *const Target, c_type: CType) ?u16 {
         .x86 => switch (target.os.tag) {
             .windows, .uefi => switch (c_type) {
                 .longlong, .ulonglong, .double => return 8,
-                .longdouble => switch (target.abi) {
-                    .gnu => return 4,
+                .longdouble => switch (cTypeBitSize(target, c_type).?) {
+                    80 => return 4,
                     else => return 8,
                 },
                 else => {},

@@ -19,6 +19,7 @@ pub fn build(b: *std.Build) void {
 
     for ([_]std.Target.Cpu.Arch{ .x86_64, .x86 }) |arch| {
         addFunctionsTest(b, test_step, "functions", arch, .musl, &.{});
+        addFunctionsTest(b, test_step, "soft_float", arch, .musl, &.{});
         addFunctionsTest(b, test_step, "old_kernel", arch, .musl, &.{});
         addFunctionsTest(b, test_step, "on_demand", arch, .musl, &.{});
     }
@@ -94,7 +95,13 @@ fn addFunctionsTest(
     abi: std.Target.Abi,
     emulator: []const []const u8,
 ) void {
-    const target = b.resolveTargetQuery(.{ .cpu_arch = arch, .os_tag = .linux, .abi = abi });
+    const is_soft_float = std.mem.eql(u8, name, "soft_float");
+    const target = b.resolveTargetQuery(.{
+        .cpu_arch = arch,
+        .cpu_features_add = if (is_soft_float) std.Target.x86.featureSet(&.{.soft_float}) else .empty,
+        .os_tag = .linux,
+        .abi = abi,
+    });
     const host = &b.graph.host.result;
     if (host.os.tag != .linux or host.cpu.arch != .x86_64) return;
 
@@ -118,6 +125,7 @@ fn addFunctionsTest(
     zig_program.root_module.addCSourceFile(.{ .file = b.path(b.fmt("{s}.c", .{name})), .flags = &.{"-Dmain=c_main"} });
 
     for ([_]*std.Build.Step.Compile{ c_program, zig_program }) |program| {
+        if (is_soft_float) program.root_module.addCSourceFile(.{ .file = b.path("variadic.cpp") });
         const run = std.Build.Step.Run.create(b, b.fmt("run {s}", .{program.name}));
         run.addArgs(emulator);
         run.addArtifactArg(program);

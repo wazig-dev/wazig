@@ -16649,6 +16649,14 @@ f128_f128_struct c_f128_f128_struct(f128_f128_struct a) {
     assert_or_panic((double)b.b == 68);
     return (f128_f128_struct){56.78, 43.21};
 }
+
+struct AfterByte_f128 {
+    uint8_t a;
+    __float128 b;
+};
+int c_f128_in_memory(const struct AfterByte_f128 *x) {
+    return x[0].a == 1 && (double)x[0].b == 2 && x[1].a == 3 && (double)x[1].b == 4;
+}
 #endif
 
 void ZIG_STDCALL stdcall_scalars(char a, short b, int c, float d, double e) {
@@ -16912,6 +16920,18 @@ void c_pass_variadic_structs(void (*read)(int count, ...)) {
     read(
         2, 1, byte, byte, big, ints, floats, mixed, 11.0, 1, byte, byte, big, ints, floats, mixed, 11.0
     );
+}
+struct VariadicList {
+    va_list u;
+};
+void c_variadic_doubles(int count, ...) {
+    struct VariadicList list, *u = &list;
+    va_start(u->u, count);
+    assert_or_panic(va_arg(u->u, double) == 1.0);
+    assert_or_panic(va_arg(u->u, const double) == 2.0);
+    assert_or_panic(va_arg(u->u, volatile double) == 3.0);
+    assert_or_panic(va_arg(u->u, int) == 4);
+    va_end(u->u);
 }
 struct VariadicFloats c_variadic_result(int a, ...) {
     va_list ap;

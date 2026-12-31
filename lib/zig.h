@@ -5945,7 +5945,10 @@ typedef zig_u128 zig_f80;
 #define zig_init_special_f128(sign, name, arg, repr) zig_make_special_f128(sign, name, arg, repr)
 #ifdef ZIG_TARGET_SOFT_COMPILER_RT_F128_ABI
 #undef zig_has_f128
-#if zig_little_endian
+#if defined(zig_x86)
+/* with the alignment of `__float128` */
+typedef struct { zig_align(16) uint64_t lo; uint64_t hi; } zig_f128;
+#elif zig_little_endian
 typedef struct { uint64_t lo, hi; } zig_f128;
 #else
 typedef struct { uint64_t hi, lo; } zig_f128;
@@ -6535,10 +6538,12 @@ typedef enum memory_order zig_memory_order;
 #define    zig_atomic_load(res, obj,      order, Type, ReprType) res = atomic_load_explicit      (obj,      order)
 #undef  zig_atomicrmw_xchg_float
 #define zig_atomicrmw_xchg_float zig_atomicrmw_xchg
+#ifndef ZIG_TARGET_SOFT_COMPILER_RT_F32_ABI /* else floats are integers here */
 #undef  zig_atomicrmw_add_float
 #define zig_atomicrmw_add_float zig_atomicrmw_add
 #undef  zig_atomicrmw_sub_float
 #define zig_atomicrmw_sub_float zig_atomicrmw_sub
+#endif
 #elif defined(zig_gnuc)
 typedef int zig_memory_order;
 #define zig_memory_order_relaxed __ATOMIC_RELAXED

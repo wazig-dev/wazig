@@ -1061,11 +1061,10 @@ pub fn abiAlignment(ty: Type, zcu: *const Zcu) Alignment {
                 }),
             .f128 => if (target.cTypeBitSize(.longdouble) == 128)
                 cTypeAlign(target, .longdouble) // abi: c_longdouble,
+            else if (target.cpu.arch.isX86())
+                .@"16" // abi: c___float128,
             else switch (std.zig.target.compilerRtFloatAbi(target, 128)) {
-                .hard => if (target.cpu.arch.isX86())
-                    .@"16" // abi: c___float128,
-                else
-                    .fromByteUnits(std.zig.target.intAlignment(target, 128)), // repr: u128,
+                .hard => .fromByteUnits(std.zig.target.intAlignment(target, 128)), // repr: u128,
                 .soft => .fromByteUnits(std.zig.target.intAlignment(target, 64)), // lo: u64, hi: u64,
             },
 

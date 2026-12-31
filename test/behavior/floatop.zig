@@ -2032,6 +2032,8 @@ test "runtime isNan(inf * 0)" {
 test "optimized float mode" {
     if (builtin.zig_backend != .stage2_llvm) return error.SkipZigTest;
     if (builtin.mode == .debug) return error.SkipZigTest;
+    // Each operation is a call of a function in compiler_rt, which LLVM can't combine with others.
+    if (builtin.cpu.has(.x86, .soft_float)) return error.SkipZigTest;
 
     const big = 0x1p40;
     const small = 0.001;

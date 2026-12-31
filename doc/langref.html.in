@@ -6986,6 +6986,11 @@ pub extern fn do_something(foo: enum_FOO) c_int;{#end_shell_samp#}
         Variadic functions can be implemented using {#link|@cVaStart#}, {#link|@cVaEnd#}, {#link|@cVaArg#} and {#link|@cVaCopy#}.
       </p>
       {#code|test_defining_variadic_function.zig#}
+      <p>
+        On x86_64 with the CPU feature {#syntax#}soft_float{#endsyntax#}, Clang's <code class="c">va_arg</code> can read
+        wrong values for structs and vectors of up to 16 bytes, for <code class="c">_Complex</code> types, and for
+        <code class="c">__float128</code>. Pass pointers to them instead.
+      </p>
 
       {#header_close#}
       {#header_open|Exporting a C Library#}

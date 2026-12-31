@@ -217,7 +217,7 @@ pub fn classifySystemV(ty: Type, zcu: *Zcu, target: *const std.Target, ctx: Cont
             else => unreachable,
             16, 32, 64 => return Class.one_integer,
             80, 128 => return Class.two_integers,
-        } else switch (ty.floatBits(target)) {
+        } else switch (ty.floatBits(zcu.getTarget())) { // `target` can have other features, which `c_longdouble` depends on
             else => unreachable,
             16 => {
                 if (ctx == .other) return Class.stack;

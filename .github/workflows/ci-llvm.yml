@@ -368,6 +368,10 @@ jobs:
           # Not every runner has AVX-512.
           "$zig" test --zig-lib-dir lib -fno-llvm -OReleaseFast -lc test/c_abi/main.zig test/c_abi/cfuncs.c \
             -target x86_64-linux-musl -mcpu=x86_64_v4 --test-no-exec
+          # With soft float, floats are in other registers. This only uses the headers of musl.
+          "$zig" test --zig-lib-dir lib -fllvm -OReleaseFast -target x86_64-linux -mcpu=baseline+soft_float \
+            -cflags -isystem lib/libc/include/x86_64-linux-musl -isystem lib/libc/include/generic-musl -- \
+            test/c_abi/main.zig test/c_abi/cfuncs.c
 
       # There is no musl for sparc64, so this only uses the headers of glibc. QEMU 8 can't start what our own linker links.
       - name: Run the C ABI tests for sparc64
@@ -402,7 +406,12 @@ jobs:
           # With soft float, LLVM has no registers for vectors. It never finished for some comparisons of them, and
           # copied only every second byte of structs.
           timeout 10m "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target x86-linux -mcpu=baseline+soft_float test/behavior/vector_elementwise.zig
+          timeout 10m "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target x86-linux -mcpu=baseline+soft_float test/behavior/vector.zig
           timeout 10m "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target x86_64-linux -mcpu=baseline+soft_float -OReleaseFast test/behavior/memcpy.zig
+          # In C code, soft floats are integers.
+          for name in atomics floatop; do
+            timeout 10m "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -ofmt=c -target x86_64-linux -mcpu=baseline+soft_float "test/behavior/$name.zig"
+          done
 
       # The two CPUs use different instructions, so each can fail tests that pass on the other.
       # Debug info changes how code is generated, so run the tests without it too.

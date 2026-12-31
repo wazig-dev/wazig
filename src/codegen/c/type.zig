@@ -439,7 +439,11 @@ pub const CType = union(enum) {
                 },
 
                 .float => return .{ .float = switch (cur_ty.toIntern()) {
-                    .c_longdouble_type => .@"long double",
+                    // For x86 with soft float, `zig_f64` is an integer, so C would convert the value.
+                    .c_longdouble_type => if (std.zig.target.compilerRtFloatAbi(zcu.getTarget(), 64) == .soft)
+                        .zig_f64
+                    else
+                        .@"long double",
                     .f16_type => .zig_f16,
                     .f32_type => .zig_f32,
                     .f64_type => .zig_f64,

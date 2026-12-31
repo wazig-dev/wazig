@@ -92,7 +92,14 @@ pub fn buildCrtFile(comp: *Compilation, in_crt_file: CrtFile, prog_node: std.Pro
 
             try source_table.ensureTotalCapacity(gpa, compat_time32_files.len + long32_files.len + not_f128_long_double_files.len + src_files.len);
 
+            const has_float_registers = !target.cpu.has(.x86, .soft_float);
             for (src_files) |src_file| {
+                if (!has_float_registers) {
+                    // The files for one architecture have arguments and results in registers for floats.
+                    if (mem.cutPrefix(u8, src_file, "musl/src/math/")) |math_file| {
+                        if (mem.findScalar(u8, math_file, '/') != null) continue;
+                    }
+                }
                 try addSrcFile(arena, &source_table, src_file);
             }
 

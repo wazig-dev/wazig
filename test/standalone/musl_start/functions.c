@@ -18,6 +18,7 @@
 #include <regex.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -175,6 +176,8 @@ static void test_printf(void) {
     char text[64];
     snprintf(text, sizeof(text), "%p %p %6p", (void *)0x1234, NULL, (void *)1);
     CHECK(strcmp(text, "0x1234 0    0x1") == 0);
+    snprintf(text, sizeof(text), "%.2f %.2Lf %d %g", 1.25, 2.5L, 3, 4.5);
+    CHECK(strcmp(text, "1.25 2.50 3 4.5") == 0);
 }
 
 // The compiler doesn't know the result.
@@ -277,6 +280,7 @@ static void test_math(void) {
     CHECK(remquol(wide(0x1p50L + 1), 3, &quotient) == -1 && (quotient & 7) == 6);
     CHECK(remainderl(wide(0x1p50L + 1), 3) == -1);
 
+#ifndef SOFT_FLOAT // compiler_rt has no exceptions and only one rounding mode.
     feclearexcept(FE_ALL_EXCEPT);
     CHECK(coshf(number(1e-10)) == 1 && !fetestexcept(FE_OVERFLOW));
     CHECK(atanhl(wide(1)) == INFINITY && fetestexcept(FE_DIVBYZERO));
@@ -289,6 +293,7 @@ static void test_math(void) {
     CHECK(fesetround(FE_UPWARD) == 0);
     CHECK_NEAR(expm1l(wide(0.25)), 0.2840254166877414840734205680624364583362L, LDBL_EPSILON);
     CHECK(fesetround(FE_TONEAREST) == 0);
+#endif
 }
 
 static void *nothing(void *argument) {
@@ -528,7 +533,14 @@ static void test_texts(void) {
     CHECK(strftime(text, sizeof(text), "[%Z]", &time) == 2 && strcmp(text, "[]") == 0);
 }
 
+#ifdef SOFT_FLOAT
+bool variadic_cpp(void);
+#endif
+
 int main(void) {
+#ifdef SOFT_FLOAT
+    CHECK(variadic_cpp());
+#endif
     test_terminal();
     test_patterns();
     test_processes();

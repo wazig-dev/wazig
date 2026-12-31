@@ -3208,7 +3208,15 @@ pub const Object = struct {
                     if (padding_len == 0) return child_llvm_ty;
                     return o.structType(&.{ child_llvm_ty, try o.builder.arrayType(padding_len, .i8) });
                 } else {
-                    const child_llvm_ty = try o.lowerType(.fromInterned(vector_type.child), .as_value);
+                    const child_ty: Type = .fromInterned(vector_type.child);
+                    const child_llvm_ty = try o.lowerType(child_ty, .as_value);
+                    // In memory, a vector of soft floats has the layout of an array. LLVM would add padding if the
+                    // length is not a power of two.
+                    if (repr == .in_memory and child_ty.isRuntimeFloat() and
+                        std.zig.target.compilerRtFloatAbi(target, child_ty.floatBits(target)) == .soft)
+                    {
+                        return o.builder.arrayType(vector_type.len, child_llvm_ty);
+                    }
                     return o.builder.vectorType(.normal, vector_type.len, child_llvm_ty);
                 },
                 .opt_type => |child_ty| {
@@ -3837,6 +3845,7 @@ pub const Object = struct {
                     var bfa: std.heap.BufferFirstAllocator = .init(@ptrCast(&bfa_buf), o.gpa);
                     const allocator = bfa.allocator();
                     const is_by_ref = isByRef(ty, zcu);
+                    const is_array = !vector_ty.isVector(&o.builder);
                     switch (aggregate.storage) {
                         .bytes, .elems => {
                             const vals = try allocator.alloc(Builder.Constant, vector_type.len);
@@ -3851,15 +3860,15 @@ pub const Object = struct {
                                 },
                                 .repeated_elem => unreachable,
                             }
-                            return if (is_by_ref)
+                            return if (is_array)
                                 o.builder.arrayConst(vector_ty, vals)
                             else
                                 o.builder.vectorConst(vector_ty, vals);
                         },
-                        .repeated_elem => |elem| if (is_by_ref) {
+                        .repeated_elem => |elem| if (is_array) {
                             const vals = try allocator.alloc(Builder.Constant, vector_type.len);
                             defer allocator.free(vals);
-                            @memset(vals, try o.lowerValue(elem, repr));
+                            @memset(vals, try o.lowerValue(elem, if (is_by_ref) repr else .as_value));
                             return o.builder.arrayConst(vector_ty, vals);
                         } else return o.builder.splatConst(vector_ty, try o.lowerValue(elem, .as_value)),
                     }
