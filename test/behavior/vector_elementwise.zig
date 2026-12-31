@@ -766,6 +766,45 @@ test "vectors in memory whose elements don't fill whole bytes" {
     }
 }
 
+test "call functions with vectors of large integers" {
+    // The two instruction selectors of LLVM for aarch64 use different registers for some of these.
+    const S = struct {
+        fn Functions(comptime T: type, comptime len: usize) type {
+            return struct {
+                noinline fn result(a: *const [len]T) @Vector(len, T) {
+                    return a.*;
+                }
+                noinline fn params(before: u32, v: @Vector(len, T), between: u32, w: @Vector(len, T), after: u32, out: *[2][len]T) u32 {
+                    out.* = .{ v, w };
+                    return before * 100 + between * 10 + after;
+                }
+            };
+        }
+        fn check(comptime T: type, comptime len: usize) !void {
+            // Each part of 32 bits is different.
+            var arrays: [2][len]T = undefined;
+            var part: u32 = 0x12345678;
+            for (&arrays) |*array| for (array) |*elem| {
+                elem.* = 0;
+                for (0..@divCeil(@bitSizeOf(T), 32)) |_| {
+                    elem.* = elem.* << 32 | part;
+                    part +%= 0x9e3779b9;
+                }
+            };
+            const F = Functions(T, len);
+            const result: [len]T = F.result(&arrays[0]);
+            try expect(std.mem.eql(T, &result, &arrays[0]));
+            var out: [2][len]T = undefined;
+            try expect(F.params(1, arrays[0], 2, arrays[1], 3, &out) == 123);
+            try expect(std.mem.eql(T, &out[0], &arrays[0]));
+            try expect(std.mem.eql(T, &out[1], &arrays[1]));
+        }
+    };
+    inline for (.{ u128, u129, u160, u192, u256, u320, i384, u448 }) |T| {
+        inline for (.{ 1, 2, 3, 4 }) |len| try S.check(T, len);
+    }
+}
+
 test "undefined elements of a shuffle don't change the others" {
     const S = struct {
         noinline fn truncate(p: *@Vector(2, u5), v: @Vector(2, u8)) void {
@@ -871,6 +910,27 @@ test "tail call of a function whose result does not fit in registers" {
         try S.check(T, .auto);
         try S.check(T, .c);
     }
+}
+
+test "tail call with vectors of large integers as arguments" {
+    if (builtin.zig_backend != .stage2_llvm) return error.SkipZigTest;
+    if (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+
+    const V = @Vector(2, u192);
+    const S = struct {
+        fn subtract(a: V, b: V, swap: bool) V {
+            return if (swap) b -% a else a -% b;
+        }
+        fn tail(a: V, b: V, swap: bool) V {
+            return @call(.always_tail, subtract, .{ b, a, swap });
+        }
+    };
+    var tail: *const @TypeOf(S.tail) = &S.tail;
+    _ = &tail;
+    const a: V = .{ 7 << 128 | 5 << 64 | 3, 6 << 128 | 4 << 64 | 2 };
+    const b: V = .{ 1 << 128 | 2 << 64 | 3, 3 << 128 | 2 << 64 | 1 };
+    try expect(@reduce(.And, tail(a, b, false) == b -% a));
+    try expect(@reduce(.And, tail(a, b, true) == a -% b));
 }
 
 test "tail call of a function that returns a struct" {

@@ -180,6 +180,21 @@ fn isVectorOf(ty: Builder.Type, elem_ty: Builder.Type, builder: *const Builder) 
     return ty.isVector(builder) and ty.vectorLen(builder) == 1 and ty.childType(builder) == elem_ty;
 }
 
+/// Returns the number of bits that each element of a vector gets if the vector is a by-value parameter or result.
+/// Returns null if the elements don't need more bits than they have.
+///
+/// For aarch64 without optimization, LLVM uses GlobalISel, but SelectionDAG for each function that GlobalISel does
+/// not support. So the caller and the callee can have different ones, and they only use the same registers for a
+/// vector if the number of registers for each element is a power of two. C has no vectors with such large elements.
+pub fn abiElementBits(ty: Type, zcu: *const Zcu) ?u24 {
+    if (zcu.getTarget().cpu.arch != .aarch64 or elementCount(ty, zcu) == null) return null;
+    const elem_ty = ty.childType(zcu);
+    if (!elem_ty.isAbiInt(zcu)) return null;
+    const registers: u24 = @divCeil(elem_ty.intInfo(zcu).bits, 64);
+    if (std.math.isPowerOfTwo(registers)) return null;
+    return std.math.ceilPowerOfTwoAssert(u24, registers) * 64;
+}
+
 /// Converts a by-value argument or result from `Object.lowerAbiType`.
 fn fromAbiValue(fg: *FuncGen, val: Builder.Value, ty: Type) Allocator.Error!Builder.Value {
     const o = fg.object;
@@ -187,6 +202,7 @@ fn fromAbiValue(fg: *FuncGen, val: Builder.Value, ty: Type) Allocator.Error!Buil
     const abi_ty = val.typeOfWip(&fg.wip);
     const llvm_ty = try o.lowerType(ty, .as_value);
     if (abi_ty == llvm_ty) return val;
+    if (abiElementBits(ty, o.zcu) != null) return fg.wip.cast(.trunc, val, llvm_ty, "");
     if (isVectorOf(abi_ty, llvm_ty, &o.builder)) return fg.wip.extractElement(val, .@"0", "");
 
     const ptr = try fg.buildAlloca(abi_ty, .fromByteUnits(16));
@@ -204,6 +220,7 @@ fn toAbiValue(
     const o = fg.object;
     const llvm_ty = val.typeOfWip(&fg.wip);
     if (llvm_ty == abi_ty) return val;
+    if (abiElementBits(ty, o.zcu) != null) return fg.wip.cast(.zext, val, abi_ty, "");
     if (isVectorOf(abi_ty, llvm_ty, &o.builder)) {
         return fg.wip.insertElement(try o.builder.poisonValue(abi_ty), val, .@"0", "");
     }
@@ -6584,9 +6601,8 @@ fn airCmpxchg(
     const llvm_abi_ty = try self.getAtomicAbiType(operand_ty, false);
     if (llvm_abi_ty != .none) {
         // operand needs widening and truncating
-        const tag = paddedIntCast(operand_ty, zcu);
-        expected_value = try self.wip.cast(tag, expected_value, llvm_abi_ty, "");
-        new_value = try self.wip.cast(tag, new_value, llvm_abi_ty, "");
+        expected_value = try self.toAtomicAbiType(expected_value, operand_ty, llvm_abi_ty);
+        new_value = try self.toAtomicAbiType(new_value, operand_ty, llvm_abi_ty);
     }
 
     self.maybeMarkAllowZeroAccess(ptr_ty.ptrInfo(zcu));
@@ -10596,12 +10612,53 @@ fn getAtomicAbiType(fg: *const FuncGen, ty: Type, is_rmw_xchg: bool) Allocator.E
 fn toAtomicAbiType(fg: *FuncGen, val: Builder.Value, ty: Type, llvm_abi_ty: Builder.Type) Allocator.Error!Builder.Value {
     const o = fg.object;
     const zcu = o.zcu;
-    if (!ty.isRuntimeFloat()) return fg.wip.cast(paddedIntCast(ty, zcu), val, llvm_abi_ty, "");
+    if (!ty.isRuntimeFloat()) {
+        const tag = paddedIntCast(ty, zcu);
+        if (tag == .zext and ty.bitSize(zcu) == 96 and zcu.getTarget().cpu.arch.isAarch64() and val.toConst() == null) {
+            return fg.zeroExtend96(val, llvm_abi_ty);
+        }
+        return fg.wip.cast(tag, val, llvm_abi_ty, "");
+    }
     const bits = if (isByRef(ty, zcu))
         try fg.bitsFromSoftFloat(val, ty)
     else
         try fg.wip.cast(.bitcast, val, try o.builder.intType(ty.floatBits(zcu.getTarget())), "");
     return fg.wip.conv(.unsigned, bits, .unsigned, llvm_abi_ty, "");
+}
+
+/// Extends an `i96` to an `i128` for an atomic operation on aarch64.
+///
+/// `casp` has its operands in pairs of registers. In the upper one, the zero extension is an instruction like
+/// `mov w5, w1`. If `x1` is a copy of the old `x5`, LLVM 22 with optimization thinks that this does nothing and removes
+/// it, so the upper 32 bits keep the padding from memory. LLVM does not do that with inline assembly. For all other
+/// sizes it uses other instructions. Only functions with LSE have this problem, but LLVM can inline this one into them.
+fn zeroExtend96(fg: *FuncGen, val: Builder.Value, llvm_abi_ty: Builder.Type) Allocator.Error!Builder.Value {
+    const o = fg.object;
+    const val_ty = val.typeOfWip(&fg.wip);
+    const upper = try fg.wip.cast(.trunc, try fg.wip.bin(.lshr, val, try o.builder.intValue(val_ty, 64), ""), .i32, "");
+
+    var attributes: Builder.FunctionAttributes.Wip = .{};
+    defer attributes.deinit(&o.builder);
+    try attributes.addFnAttr(.nounwind, &o.builder);
+    try attributes.addFnAttr(.{ .memory = .{} }, &o.builder);
+    const extended_upper = try fg.wip.callAsm(
+        try attributes.finish(&o.builder),
+        try o.builder.fnType(.i64, &.{.i32}, .normal),
+        .{},
+        try o.builder.string("mov ${0:w}, ${1:w}"),
+        try o.builder.string("=r,r"),
+        &.{upper},
+        "",
+    );
+
+    const lower = try fg.wip.cast(.zext, try fg.wip.cast(.trunc, val, .i64, ""), llvm_abi_ty, "");
+    const shifted_upper = try fg.wip.bin(
+        .@"shl nuw",
+        try fg.wip.cast(.zext, extended_upper, llvm_abi_ty, ""),
+        try o.builder.intValue(llvm_abi_ty, 64),
+        "",
+    );
+    return fg.wip.bin(.@"or", shifted_upper, lower, "");
 }
 
 /// The opposite of `toAtomicAbiType`.

@@ -615,6 +615,42 @@ test "atomic operations with integers of 65 to 127 bits ignore the padding" {
     inline for (.{ u65, i65, u80, i80, u96, i96, i100, u127 }) |T| try testAtomicsIgnorePadding(T);
 }
 
+test "loops with integers of 65 to 127 bits ignore the padding" {
+    if (!supports_128_bit_atomics) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_c) return error.SkipZigTest; // C compilers have no atomics of this size.
+
+    inline for (.{ u65, u95, u96, i96, u97, u127 }) |T| {
+        const S = struct {
+            const Packed = packed struct(T) { x: T };
+
+            noinline fn max(ptr: *T, operand: T) T {
+                var old = @atomicLoad(T, ptr, .monotonic);
+                while (@cmpxchgWeak(T, ptr, old, @max(old, operand), .seq_cst, .monotonic)) |actual| old = actual;
+                return old;
+            }
+            // This is also a loop with `@cmpxchgWeak`.
+            noinline fn packedMax(ptr: *Packed, operand: Packed) Packed {
+                return @atomicRmw(Packed, ptr, .Max, operand, .seq_cst);
+            }
+        };
+        const all_padding = ~@as(u128, std.math.maxInt(@Int(.unsigned, @bitSizeOf(T))));
+        for ([_]u128{ 0, all_padding, all_padding & -%all_padding }) |padding| {
+            var memory: u128 = 1 | padding;
+            const ptr: *T = @ptrCast(&memory);
+            try expect(S.max(ptr, 5) == 1);
+            try expect(ptr.* == 5);
+            memory = 5 | padding;
+            try expect(S.max(ptr, 1) == 5);
+            try expect(ptr.* == 5);
+
+            memory = 1 | padding;
+            const packed_ptr: *S.Packed = @ptrCast(&memory);
+            try expect(S.packedMax(packed_ptr, .{ .x = 5 }).x == 1);
+            try expect(packed_ptr.x == 5);
+        }
+    }
+}
+
 test "atomic operations with small integers, enums and bool ignore the padding" {
     switch (builtin.zig_backend) {
         .stage2_llvm, .stage2_aarch64 => {},

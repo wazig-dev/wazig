@@ -3031,6 +3031,9 @@ pub const Object = struct {
             // With `simd128`, LLVM splits a vector of `half` into its elements, but not a vector of `i16`.
             return o.builder.vectorType(.normal, ty.vectorLen(zcu), .i16);
         }
+        if (FuncGen.abiElementBits(ty, zcu)) |bits| {
+            return o.builder.vectorType(.normal, ty.vectorLen(zcu), try o.builder.intType(bits));
+        }
         if (cc == .auto or !isSingleElementVector(ty, zcu)) return llvm_ty;
 
         const size = ty.abiSize(zcu);

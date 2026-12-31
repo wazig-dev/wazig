@@ -348,6 +348,9 @@ jobs:
         run: |
           "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target aarch64-linux \
             --test-cmd qemu-aarch64-static --test-cmd-bin test/behavior/atomics.zig
+          # With LSE, 128-bit atomics are one instruction. LLVM has a bug with it that needs optimizations.
+          "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target aarch64-linux -mcpu=baseline+lse -OReleaseFast \
+            --test-cmd qemu-aarch64-static --test-cmd-bin test/behavior/atomics.zig
           "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target aarch64_be-linux -mcpu=baseline+lse \
             --test-cmd qemu-aarch64_be-static --test-cmd-bin test/behavior/atomics.zig
           "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target s390x-linux \
