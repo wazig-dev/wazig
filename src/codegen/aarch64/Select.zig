@@ -9320,6 +9320,7 @@ fn emitLiteral(isel: *Select, bytes: []const u8) !void {
 }
 
 fn atomicIntInfo(isel: *Select, ty: ZigType) !?std.lang.Type.Int {
+    if (ty.toIntern() == .bool_type) return .{ .signedness = .unsigned, .bits = 1 };
     if (!ty.isAbiInt(isel.pt.zcu)) return null;
     const int_info = ty.intInfo(isel.pt.zcu);
     assert(int_info.bits > 0);

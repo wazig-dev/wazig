@@ -12803,6 +12803,13 @@ fn atomicResult(cg: *CodeGen, ty: Type) InnerError!void {
     }
 }
 
+/// Loads a value for an operation that doesn't use the 'atomics' feature.
+fn nonAtomicLoad(cg: *CodeGen, ptr: WValue, ty: Type) InnerError!WValue {
+    const value = try cg.load(ptr, ty, .{});
+    // `load` ignores the padding of integers, but not of `bool`.
+    return if (ty.toIntern() == .bool_type) cg.intWrap(.fromType(cg, ty), value) else value;
+}
+
 /// Leaves an integer for `atomicResult` on the stack.
 fn emitAtomicLoad(cg: *CodeGen, ptr: WValue, ty: Type) InnerError!void {
     try cg.emitMemBase(ptr);
@@ -12849,7 +12856,7 @@ fn airCmpxchg(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
         if (ty.abiSize(zcu) > 8) {
             return cg.fail("TODO: Implement `@cmpxchg` for types larger than abi size of 8 bytes", .{});
         }
-        const ptr_val = try WValue.toLocal(try cg.load(ptr_operand, ty, .{}), cg, ty);
+        const ptr_val = try WValue.toLocal(try cg.nonAtomicLoad(ptr_operand, ty), cg, ty);
 
         try cg.emitMemBase(ptr_operand);
         try cg.emitWValue(new_val);
@@ -12940,7 +12947,7 @@ fn airAtomicLoad(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
         try cg.emitAtomicLoad(ptr, ty);
         try cg.atomicResult(ty);
     } else {
-        _ = try cg.load(ptr, ty, .{});
+        _ = try cg.nonAtomicLoad(ptr, ty);
     }
 
     return cg.finishAir(inst, .stack, &.{atomic_load.ptr});
@@ -13034,7 +13041,7 @@ fn airAtomicRmw(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
     const op: std.lang.AtomicRmwOp = extra.op();
 
     const result: WValue = if (!cg.useAtomicFeature()) result: {
-        const loaded = try cg.load(ptr, ty, .{});
+        const loaded = try cg.nonAtomicLoad(ptr, ty);
         const old = try loaded.toLocal(cg, ty);
 
         try cg.emitMemBase(ptr);

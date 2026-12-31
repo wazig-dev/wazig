@@ -412,6 +412,13 @@ test "atomics with negative integers and with integers that do not fill their by
     if (supports_128_bit_atomics) {
         try testAllAtomics(i100, -3, std.math.minInt(i100));
         try testAllAtomics(u100, std.math.maxInt(u100), 0x123456789abcdef);
+        // The high half of the difference is zero, although the high halves can be different.
+        try testAllAtomics(u128, 5, 3);
+        try testAllAtomics(u128, 1 << 64, (1 << 64) - 1);
+        try testAllAtomics(i128, -3, -5);
+        try testAllAtomics(i128, 0, -1);
+        try testAllAtomics(u65, 1 << 64 | 5, 1 << 64 | 3);
+        try testAllAtomics(i127, std.math.minInt(i127) + 5, std.math.minInt(i127) + 3);
     }
 }
 
@@ -453,6 +460,56 @@ test "result of a comparison is used after an atomic operation" {
     try expect(S.max(1, 2) == 5);
     try expect(S.max(2, 1) == 0);
     try expect(S.x == 1000);
+}
+
+test "loads do not pass an exchange before them with an unused result" {
+    // An emulator can have its own order of loads and stores.
+    if (builtin.single_threaded or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+
+    try expect(!try exchangesAreReordered(.seq_cst));
+    try expect(!try exchangesAreReordered(.acq_rel));
+}
+
+/// Two threads write a variable each, and then read the one of the other thread. One of them must see the write.
+fn exchangesAreReordered(comptime order: std.lang.AtomicOrder) !bool {
+    const S = struct {
+        const Variable = struct { value: u32 align(128) = 0 };
+        var own: [2]Variable = @splat(.{});
+        var shared: Variable = .{};
+        var steps: [2]Variable = @splat(.{});
+        var loaded: [2]u32 = undefined;
+        var reordered = false;
+
+        fn waitForOther(me: u1) void {
+            const step = @atomicRmw(u32, &steps[me].value, .Add, 1, .seq_cst) + 1;
+            var spins: u32 = 0;
+            while (@atomicLoad(u32, &steps[~me].value, .seq_cst) < step) {
+                spins += 1;
+                if (spins % 1000 == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            }
+        }
+        fn run(me: u1) void {
+            for (0..20_000) |_| {
+                own[me].value = 0;
+                waitForOther(me);
+                if (order == .seq_cst) {
+                    _ = @atomicRmw(u32, &own[me].value, .Xchg, 1, order);
+                    loaded[me] = @atomicLoad(u32, &own[~me].value, order);
+                } else {
+                    @atomicStore(u32, &own[me].value, 1, .monotonic);
+                    // The second exchange reads the value of the first one, and so sees what is before it.
+                    _ = @atomicRmw(u32, &shared.value, .Xchg, me, order);
+                    loaded[me] = @atomicLoad(u32, &own[~me].value, .monotonic);
+                }
+                waitForOther(me);
+                if (me == 0 and loaded[0] == 0 and loaded[1] == 0) reordered = true;
+            }
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, S.run, .{1});
+    S.run(0);
+    thread.join();
+    return S.reordered;
 }
 
 test "atomic store to a pointer which a function returns" {
@@ -617,7 +674,7 @@ test "atomic operations with integers of 65 to 127 bits ignore the padding" {
 
 test "atomic operations with small integers, enums and bool ignore the padding" {
     switch (builtin.zig_backend) {
-        .stage2_llvm, .stage2_aarch64 => {},
+        .stage2_llvm, .stage2_aarch64, .stage2_wasm, .stage2_x86_64 => {},
         else => return error.SkipZigTest, // TODO
     }
 
@@ -632,11 +689,16 @@ test "atomic operations with small integers, enums and bool ignore the padding" 
     try expect(@atomicRmw(E, e, .Xchg, .c, .seq_cst) == .b);
     try expect(e.* == .c);
 
-    if (builtin.zig_backend == .stage2_aarch64) return; // TODO
-    memory = 0xfe;
     const b: *bool = @ptrCast(&memory);
-    try expect(@cmpxchgStrong(bool, b, false, true, .seq_cst, .seq_cst) == null);
-    try expect(b.*);
+    for ([_]bool{ false, true }) |value| {
+        memory = @as(u8, 0xfe) | @intFromBool(value);
+        try expect(@atomicLoad(bool, b, .seq_cst) == value);
+        try expect(@cmpxchgStrong(bool, b, !value, value, .seq_cst, .seq_cst).? == value);
+        try expect(@atomicRmw(bool, b, .Xchg, value, .seq_cst) == value);
+        memory |= 0xfe;
+        try expect(@cmpxchgStrong(bool, b, value, !value, .seq_cst, .seq_cst) == null);
+        try expect(b.* == !value);
+    }
 }
 
 fn testAtomicsIgnorePadding(comptime T: type) !void {

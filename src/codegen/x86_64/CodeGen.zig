@@ -169053,12 +169053,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 var ops = try cg.tempsFromOperands(inst, .{ extra.ptr, extra.expected_value, extra.new_value });
                 var res: [2]Temp = undefined;
                 const elem_ty = ty_pl.ty.childType(zcu);
-                // The same bytes can also be an `f80`, whose padding has any value.
-                const is_padded_wide_int = elem_ty.isAbiInt(zcu) and elem_ty.bitSize(zcu) > 64 and elem_ty.bitSize(zcu) < 128;
-                const has_undefined_bits = is_padded_wide_int or switch (elem_ty.zigTypeTag(zcu)) {
-                    .@"struct", .@"union" => elem_ty.bitSize(zcu) != elem_ty.abiSize(zcu) * 8,
-                    else => false,
-                };
+                const has_padding = cg.atomicHasPadding(elem_ty);
                 (if (ty_pl.ty.optionalReprIsPayload(zcu))
                     cg.select(res[0..1], &.{ty_pl.ty}, &ops, comptime &.{.{
                         .required_features = .{ .@"64bit", .cmov, null, null },
@@ -169087,9 +169082,9 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             .{ ._, ._e, .cmov, .dst0q, .tmp0q, ._, ._ },
                         } },
                     }})
-                else if (has_undefined_bits)
-                    // The bits above the fields can be different in memory and in the expected value. If only
-                    // they are different, try again with those that memory has.
+                else if (has_padding)
+                    // The padding can be different in memory and in the expected value. If only the padding is
+                    // different, try again with the one that memory has.
                     cg.select(&res, &.{ ty_pl.ty.childType(zcu), .u1 }, &ops, comptime &.{ .{
                         .required_features = .{ .@"64bit", null, null, null },
                         .src_constraints = .{ .any, .{ .int = .byte }, .{ .int = .byte } },
@@ -169319,19 +169314,16 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     }),
                     else => |e| return e,
                 };
-                if (is_padded_wide_int) {
-                    const pair = res[0].tracking(cg).short.register_pair;
-                    const pair_locks = cg.register_manager.lockRegs(2, pair);
-                    defer for (pair_locks) |pair_lock| if (pair_lock) |lock| cg.register_manager.unlockReg(lock);
+                if (has_padding) {
+                    const val_mcv = res[0].tracking(cg).short;
+                    const val_regs = val_mcv.getRegs();
+                    var val_locks: [2]?RegisterLock = @splat(null);
+                    for (val_regs, val_locks[0..val_regs.len]) |val_reg, *val_lock| val_lock.* = cg.register_manager.lockReg(val_reg);
+                    defer for (val_locks) |val_lock| if (val_lock) |lock| cg.register_manager.unlockReg(lock);
                     // The shifts change the flags, which are a part of the result.
                     const flag_reg = (try cg.register_manager.allocReg(null, abi.RegisterClass.gp)).to8();
-                    const shift: Immediate = .u(128 - elem_ty.bitSize(zcu));
                     try cg.asmSetccRegister(.ne, flag_reg, .none);
-                    try cg.asmRegisterImmediate(.{ ._l, .sh }, pair[1].to64(), shift);
-                    try cg.asmRegisterImmediate(.{ ._r, switch (elem_ty.intInfo(zcu).signedness) {
-                        .signed => .sa,
-                        .unsigned => .sh,
-                    } }, pair[1].to64(), shift);
+                    try cg.atomicWrap(elem_ty, val_regs[val_regs.len - 1]);
                     try cg.asmRegisterRegister(.{ ._, .@"test" }, flag_reg, flag_reg);
                 }
                 if (!ty_pl.ty.optionalReprIsPayload(zcu))
@@ -180186,16 +180178,23 @@ fn airBitCast(self: *CodeGen, inst: Air.Inst.Index) !void {
     return self.finishAir(inst, result, .{ ty_op.operand, .none, .none });
 }
 
+/// Whether a value of an atomic operation has padding. In memory, it can have any value: it can be undefined for a
+/// packed struct, and the memory can have been written as another type.
+fn atomicHasPadding(self: *CodeGen, ty: Type) bool {
+    const int_info = self.intInfo(ty) orelse return false;
+    return int_info.bits != ty.abiSize(self.pt.zcu) * 8;
+}
+
 /// Like `truncateRegister` for the highest 64 bits of a value, but it can be used in a loop, because it
 /// doesn't spill or allocate anything.
 fn atomicWrap(self: *CodeGen, ty: Type, reg: Register) !void {
-    const int_info = ty.intInfo(self.pt.zcu);
-    const shift: MCValue = .{ .immediate = 64 - int_info.bits % 64 };
-    try self.genShiftBinOpMir(.{ ._l, .sh }, .u64, .{ .register = reg }, .u8, shift);
-    try self.genShiftBinOpMir(.{ ._r, switch (int_info.signedness) {
+    const int_info = self.intInfo(ty).?;
+    const shift: Immediate = .u(64 - int_info.bits % 64);
+    try self.asmRegisterImmediate(.{ ._l, .sh }, reg.to64(), shift);
+    try self.asmRegisterImmediate(.{ ._r, switch (int_info.signedness) {
         .signed => .sa,
         .unsigned => .sh,
-    } }, .u64, .{ .register = reg }, .u8, shift);
+    } }, reg.to64(), shift);
 }
 
 fn atomicOp(
@@ -180244,12 +180243,12 @@ fn atomicOp(
     };
     defer if (mem_lock) |lock| self.register_manager.unlockReg(lock);
 
+    const has_padding = self.atomicHasPadding(val_ty);
     // Whether the result can have other bits set than the ones of a type like `u5`.
-    const needs_wrap = val_ty.isAbiInt(zcu) and val_ty.intInfo(zcu).bits != val_abi_size * 8 and
-        switch (rmw_op orelse .Xchg) {
-            .Add, .Sub, .Nand => true,
-            .Xchg, .And, .Or, .Xor, .Min, .Max => false,
-        };
+    const needs_wrap = has_padding and switch (rmw_op orelse .Xchg) {
+        .Add, .Sub, .Nand => true,
+        .Xchg, .And, .Or, .Xor, .Min, .Max => false,
+    };
 
     const use_sse = rmw_op orelse .Xchg != .Xchg and val_ty.isRuntimeFloat();
     const strat: enum { lock, loop, libcall } = if (use_sse) .loop else switch (rmw_op orelse .Xchg) {
@@ -180269,7 +180268,13 @@ fn atomicOp(
     switch (strat) {
         .lock => {
             const mir_tag: Mir.Inst.FixedTag = if (rmw_op) |op| switch (op) {
-                .Xchg => if (unused) .{ ._, .mov } else .{ ._g, .xch },
+                .Xchg => if (unused) switch (order) {
+                    .unordered => unreachable,
+                    // The load is not needed.
+                    .monotonic, .release => .{ ._, .mov },
+                    // Later loads must not pass this, but they can pass a `mov`.
+                    .acquire, .acq_rel, .seq_cst => .{ ._g, .xch },
+                } else .{ ._g, .xch },
                 .Add => .{ .@"lock _", if (unused) .add else .xadd },
                 .Sub => .{ .@"lock _", if (unused) .sub else .xadd },
                 .And => .{ .@"lock _", .@"and" },
@@ -180293,7 +180298,9 @@ fn atomicOp(
             }
             try self.asmMemoryRegister(mir_tag, ptr_mem, registerAlias(dst_reg, val_abi_size));
 
-            return if (unused) .unreach else dst_mcv;
+            if (unused) return .unreach;
+            if (has_padding) try self.atomicWrap(val_ty, dst_reg);
+            return dst_mcv;
         },
         .loop => _ = if (val_abi_size <= 8) {
             const sse_reg: Register = if (use_sse)
@@ -180399,6 +180406,7 @@ fn atomicOp(
                         },
                     };
 
+                    if (has_padding) try self.atomicWrap(val_ty, tmp_reg);
                     const cmov_abi_size = @max(val_abi_size, 2);
                     switch (val_mcv) {
                         .register => |val_reg| {
@@ -180444,7 +180452,9 @@ fn atomicOp(
                 registerAlias(tmp_reg, val_abi_size),
             );
             _ = try self.asmJccReloc(.ne, loop);
-            return if (unused) .unreach else .{ .register = .rax };
+            if (unused) return .unreach;
+            if (has_padding) try self.atomicWrap(val_ty, .rax);
+            return .{ .register = .rax };
         } else {
             try self.asmRegisterMemory(.{ ._, .mov }, .rax, .{
                 .base = ptr_mem.base,
@@ -180515,24 +180525,24 @@ fn atomicOp(
                     try self.asmRegisterMemory(.{ ._, .xor }, .rcx, val_hi_mem);
                 },
                 .Min, .Max => {
+                    // The zero flag is only for the high half of the difference, so this can't use `.a` and `.g`.
                     const cc: Condition = switch (if (val_ty.isAbiInt(zcu))
                         val_ty.intInfo(zcu).signedness
                     else
                         .unsigned) {
                         .unsigned => switch (op) {
-                            .Min => .a,
+                            .Min => .ae,
                             .Max => .b,
                             else => unreachable,
                         },
                         .signed => switch (op) {
-                            .Min => .g,
+                            .Min => .ge,
                             .Max => .l,
                             else => unreachable,
                         },
                     };
 
-                    // The padding in memory can have any value.
-                    if (val_ty.isAbiInt(zcu) and val_ty.intInfo(zcu).bits % 64 != 0) try self.atomicWrap(val_ty, .rcx);
+                    if (has_padding) try self.atomicWrap(val_ty, .rcx);
                     const tmp_reg = try self.copyToTmpRegister(.usize, .{ .register = .rcx });
                     const tmp_lock = self.register_manager.lockRegAssumeUnused(tmp_reg);
                     defer self.register_manager.unlockReg(tmp_lock);
@@ -180548,8 +180558,7 @@ fn atomicOp(
             _ = try self.asmJccReloc(.ne, loop);
 
             if (unused) return .unreach;
-            // The padding in memory can have any value.
-            if (val_ty.isAbiInt(zcu) and val_ty.intInfo(zcu).bits % 64 != 0) try self.atomicWrap(val_ty, .rdx);
+            if (has_padding) try self.atomicWrap(val_ty, .rdx);
             const dst_mcv = try self.allocTempRegOrMem(val_ty, false);
             try self.asmMemoryRegister(.{ ._, .mov }, .{
                 .base = .{ .frame = dst_mcv.load_frame.index },
@@ -180615,7 +180624,17 @@ fn airAtomicLoad(self: *CodeGen, inst: Air.Inst.Index) !void {
 
         try self.load(dst_mcv, ptr_ty, ptr_mcv);
 
-        break :result if (unused) .unreach else dst_mcv;
+        if (unused) break :result .unreach;
+        const val_ty = ptr_ty.childType(self.pt.zcu);
+        if (self.atomicHasPadding(val_ty)) switch (dst_mcv) {
+            .register => |dst_reg| try self.truncateRegister(val_ty, dst_reg),
+            else => {
+                const tmp_reg = try self.copyToTmpRegister(val_ty, dst_mcv);
+                try self.truncateRegister(val_ty, tmp_reg);
+                try self.genCopy(val_ty, dst_mcv, .{ .register = tmp_reg }, .{});
+            },
+        };
+        break :result dst_mcv;
     };
     return self.finishAir(inst, result, .{ atomic_load.ptr, .none, .none });
 }
@@ -180624,7 +180643,6 @@ fn atomicLoad128(self: *CodeGen, inst: Air.Inst.Index, ptr_ref: Air.Inst.Ref) !M
     const zcu = self.pt.zcu;
     const ptr_ty = self.typeOf(ptr_ref);
     const val_ty = ptr_ty.childType(zcu);
-    const needs_wrap = val_ty.isAbiInt(zcu) and val_ty.intInfo(zcu).bits % 64 != 0;
 
     try self.spillEflagsIfOccupied();
     try self.spillRegisters(&.{ .rax, .rdx, .rbx, .rcx });
@@ -180648,7 +180666,7 @@ fn atomicLoad128(self: *CodeGen, inst: Air.Inst.Index, ptr_ref: Air.Inst.Ref) !M
         try self.asmMemory(.{ .@"lock _16b", .cmpxchg }, ptr_mem);
     }
     if (self.liveness.isUnused(inst)) return .unreach;
-    if (needs_wrap) try self.atomicWrap(val_ty, .rdx);
+    if (self.atomicHasPadding(val_ty)) try self.atomicWrap(val_ty, .rdx);
 
     const dst_mcv = try self.allocRegOrMem(inst, false);
     for ([_]Register{ .rax, .rdx }, 0..) |reg, limb_index| try self.asmMemoryRegister(.{ ._, .mov }, .{
