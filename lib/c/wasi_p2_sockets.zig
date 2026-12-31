@@ -121,8 +121,8 @@ fn filePoll(fd: wasi.fd_t, events: i16) ?i16 {
         .BADF => return POLLNVAL,
         else => return POLLERR,
     }
-    // `freopen` can replace the standard streams with files.
-    const ready: i16 = if (stat.fs_filetype == .REGULAR_FILE) POLLRDNORM | POLLWRNORM else switch (fd) {
+    // Files can have the descriptors of the standard streams. Only standard streams do not have this right.
+    const ready: i16 = if (stat.fs_rights_base.FD_FILESTAT_GET) POLLRDNORM | POLLWRNORM else switch (fd) {
         0 => if (events & POLLRDNORM != 0 and p2.stdinReady()) POLLRDNORM else 0,
         1, 2 => POLLWRNORM,
         else => POLLRDNORM | POLLWRNORM,

@@ -602,11 +602,14 @@ const SocketState = struct {
 /// With libc, files belong to the Preview 1 adapter. It uses the lowest free descriptor, after the
 /// standard streams and the preopened directories. Many programs do not accept descriptors from 1024
 /// (`FD_SETSIZE`) on for `select`, so sockets start well below that. If there are so many files that
-/// both would get the same descriptor, `allocSocketFdAtLeast` and `SocketOps.renumber_file` avoid that.
+/// both would get the same descriptor, `allocSocketFd` and `SocketOps.renumber_file` avoid that.
+///
+/// Standard streams can be closed. Then a file or a socket gets their descriptor first.
 pub const first_socket_fd: wasi.fd_t = 512;
 const socket_fd_base = first_socket_fd;
 const max_socket_descriptors = 4096;
 const SocketGlobalState = struct {
+    /// The first slots are for the descriptors of the standard streams, the next one is for `first_socket_fd`.
     socket_slots: ?[*]?*SocketState = null,
     network_handle: i32 = -1,
 };
@@ -693,49 +696,56 @@ fn ensureNetwork() i32 {
     return state.network_handle;
 }
 
-fn allocSocketFdAtLeast(sock: *SocketState, min_fd: wasi.fd_t) ?wasi.fd_t {
+fn allocSocketFd(sock: *SocketState) ?wasi.fd_t {
     const state = socketState();
     if (state.socket_slots == null) {
         const slots = std.heap.wasm_allocator.alloc(?*SocketState, max_socket_descriptors) catch return null;
         @memset(slots, null);
         state.socket_slots = slots.ptr;
     }
-    const start: usize = @intCast(@max(socket_fd_base, min_fd) - socket_fd_base);
-    const slots = state.socket_slots.?[0..max_socket_descriptors];
-    if (start >= slots.len) return null;
-    for (slots[start..], start..) |slot, i| {
-        if (slot == null) {
-            const fd = socket_fd_base + @as(wasi.fd_t, @intCast(i));
-            if (builtin.link_libc and isAdapterFd(fd)) continue;
-            slots[i] = sock;
-            return fd;
-        }
+    for (state.socket_slots.?[0..max_socket_descriptors], 0..) |*slot, i| {
+        const fd: wasi.fd_t = @intCast(if (i < closed_streams.len) i else i - closed_streams.len + socket_fd_base);
+        if (slot.* != null or isAdapterFd(fd)) continue;
+        // With libc, only the adapter knew this.
+        if (i < closed_streams.len) closed_streams[i] = true;
+        slot.* = sock;
+        return fd;
     }
     return null;
 }
 
-/// Whether the Preview 1 adapter has a file or directory with this descriptor.
+/// Whether a standard stream, a file or a directory has this descriptor. With libc, the Preview 1 adapter has them.
 pub fn isAdapterFd(fd: wasi.fd_t) bool {
     return wasi.fd_renumber(fd, fd) == .SUCCESS;
 }
 
-fn allocSocketFd(sock: *SocketState) ?wasi.fd_t {
-    return allocSocketFdAtLeast(sock, socket_fd_base);
+fn socketSlot(fd: wasi.fd_t) ?*?*SocketState {
+    const slots = socketState().socket_slots orelse return null;
+    if (fd < 0) return null;
+    var idx: usize = @intCast(fd);
+    if (idx >= closed_streams.len) {
+        if (fd < socket_fd_base) return null;
+        idx = idx - socket_fd_base + closed_streams.len;
+    }
+    return if (idx < max_socket_descriptors) &slots[idx] else null;
 }
 
 fn getSocket(fd: wasi.fd_t) ?*SocketState {
-    if (fd < socket_fd_base) return null;
-    const slots_ptr = socketState().socket_slots orelse return null;
-    const slots = slots_ptr[0..max_socket_descriptors];
-    const idx: usize = @intCast(fd - socket_fd_base);
-    if (idx >= slots.len) return null;
-    return slots[idx];
+    const slot = socketSlot(fd) orelse return null;
+    return slot.*;
+}
+
+/// The error of a socket function for a descriptor that `getSocket` does not know. With libc, the callers check
+/// whether it is a file, because the Preview 1 adapter has the files then.
+fn notSocketErrno(fd: wasi.fd_t) wasi.errno_t {
+    if (builtin.link_libc) return .BADF;
+    return if (isStdStream(fd) or getFdEntry(fd) != null) .NOTSOCK else .BADF;
 }
 
 fn removeSocket(fd: wasi.fd_t) ?*SocketState {
-    const sock = getSocket(fd) orelse return null;
-    const idx: usize = @intCast(fd - socket_fd_base);
-    socketState().socket_slots.?[idx] = null;
+    const slot = socketSlot(fd) orelse return null;
+    const sock = slot.*;
+    slot.* = null;
     return sock;
 }
 
@@ -890,9 +900,9 @@ var stdout_handle: i32 = -1;
 var stderr_handle: i32 = -1;
 
 var fd_table: [max_fds]FdEntry = @splat(.{});
-/// Whether `fd_renumber` has replaced standard input, output, or error. If so, only `fd_table` counts for this
-/// descriptor, also after it has been closed.
-var replaced_streams: [3]bool = @splat(false);
+/// Whether standard input, output, or error was closed, or replaced by `fd_renumber`. If so, the descriptor belongs to
+/// what is in `fd_table`, or to a socket, or it is free.
+var closed_streams: [3]bool = @splat(false);
 var preopens_initialized: bool = false;
 var preopens_count: usize = 0;
 
@@ -946,9 +956,9 @@ fn initPreopens() void {
     }
 }
 
-/// Whether this is standard input, output, or error, and not a descriptor that has replaced it.
+/// Whether this is standard input, output, or error, not closed, and not a descriptor that has replaced it.
 fn isStdStream(fd: wasi.fd_t) bool {
-    return fd >= 0 and fd <= 2 and !replaced_streams[@intCast(fd)];
+    return fd >= 0 and fd <= 2 and !closed_streams[@intCast(fd)];
 }
 
 /// Returns null for the standard streams too.
@@ -1060,11 +1070,12 @@ fn resolvePathEntry(fd: wasi.fd_t, path: [*]const u8, path_len: usize) ?Resolved
     return .{ .entry = matched, .path = rel.ptr, .path_len = rel.len };
 }
 
+/// The lowest free one, as in POSIX.
 fn allocUserFdSlot() ?usize {
     initPreopens();
-    const start = 3 + preopens_count;
-    for (start..max_fds) |idx| {
-        if (!fd_table[idx].in_use) return idx;
+    for (&fd_table, 0..) |*entry, idx| {
+        const fd: wasi.fd_t = @intCast(idx);
+        if (!entry.in_use and !isStdStream(fd) and getSocket(fd) == null) return idx;
     }
     return null;
 }
@@ -1220,7 +1231,10 @@ pub fn fd_allocate(fd: wasi.fd_t, offset: wasi.filesize_t, len: wasi.filesize_t)
 }
 
 pub fn fd_close(fd: wasi.fd_t) callconv(.c) wasi.errno_t {
-    if (isStdStream(fd)) return .SUCCESS;
+    if (isStdStream(fd)) {
+        closed_streams[@intCast(fd)] = true;
+        return .SUCCESS;
+    }
     if (getSocket(fd) != null) return socketClose(fd);
     const entry = getFdEntry(fd) orelse return .BADF;
     invalidateStreams(entry);
@@ -1468,6 +1482,17 @@ pub fn fd_prestat_dir_name(fd: wasi.fd_t, path: [*]u8, path_len: usize) callconv
     return .SUCCESS;
 }
 
+/// The reason why writing to a stream failed, from its `stream-error`.
+fn writeErrorToErrno(stream_error: *const [8]u8) wasi.errno_t {
+    if (stream_error[0] == 1) return .PIPE; // closed
+    const handle = std.mem.readInt(i32, stream_error[4..8], .little);
+    defer @"[resource-drop]error"(handle);
+    var code: [2]u8 = undefined;
+    @"filesystem-error-code"(handle, &code);
+    return if (code[0] == 1) errorCodeToErrno(code[1]) else .IO;
+}
+
+/// After an error, `nwritten` is how much was written before it.
 fn writeOutputStreamIovs(stream: i32, iovs: [*]const wasi.ciovec_t, iovs_len: usize, nwritten: *usize) wasi.errno_t {
     var non_empty_count: usize = 0;
     var single_iov: wasi.ciovec_t = .{ .base = undefined, .len = 0 };
@@ -1486,11 +1511,8 @@ fn writeOutputStreamIovs(stream: i32, iovs: [*]const wasi.ciovec_t, iovs_len: us
         var write_ret: [12]u8 align(4) = @splat(0);
         @"[method]output-stream.blocking-write-and-flush"(stream, single_iov.base, single_iov.len, &write_ret);
         if (write_ret[0] != 0) {
-            if (write_ret[4] == 0) {
-                @"[resource-drop]error"(std.mem.readInt(i32, write_ret[8..12], .little));
-            }
             nwritten.* = 0;
-            return if (write_ret[4] == 1) .PIPE else .IO;
+            return writeErrorToErrno(write_ret[4..12]);
         }
         nwritten.* = single_iov.len;
         return .SUCCESS;
@@ -1503,13 +1525,7 @@ fn writeOutputStreamIovs(stream: i32, iovs: [*]const wasi.ciovec_t, iovs_len: us
         while (off < iov.len) {
             var check_ret: [16]u8 align(8) = @splat(0);
             @"[method]output-stream.check-write"(stream, &check_ret);
-            if (check_ret[0] != 0) {
-                if (check_ret[8] == 0) {
-                    @"[resource-drop]error"(std.mem.readInt(i32, check_ret[12..16], .little));
-                }
-                nwritten.* = total;
-                return if (check_ret[8] == 1) .PIPE else .IO;
-            }
+            if (check_ret[0] != 0) return writeErrorToErrno(check_ret[8..16]);
             const permit = std.mem.readInt(u64, check_ret[8..16], .little);
             if (permit == 0) {
                 const pollable = @"[method]output-stream.subscribe"(stream);
@@ -1517,16 +1533,12 @@ fn writeOutputStreamIovs(stream: i32, iovs: [*]const wasi.ciovec_t, iovs_len: us
                 @"[resource-drop]pollable"(pollable);
                 continue;
             }
+            // Only now it is known that the writes before this one did not fail.
+            nwritten.* = total;
             const chunk: usize = @intCast(@min(@as(u64, iov.len - off), permit));
             var write_ret: [12]u8 align(4) = @splat(0);
             @"[method]output-stream.write"(stream, iov.base + off, chunk, &write_ret);
-            if (write_ret[0] != 0) {
-                if (write_ret[4] == 0) {
-                    @"[resource-drop]error"(std.mem.readInt(i32, write_ret[8..12], .little));
-                }
-                nwritten.* = total;
-                return if (write_ret[4] == 1) .PIPE else .IO;
-            }
+            if (write_ret[0] != 0) return writeErrorToErrno(write_ret[4..12]);
             off += chunk;
             total += chunk;
         }
@@ -1534,13 +1546,7 @@ fn writeOutputStreamIovs(stream: i32, iovs: [*]const wasi.ciovec_t, iovs_len: us
     if (total > 0) {
         var flush_ret: [12]u8 align(4) = @splat(0);
         @"[method]output-stream.blocking-flush"(stream, &flush_ret);
-        if (flush_ret[0] != 0) {
-            if (flush_ret[4] == 0) {
-                @"[resource-drop]error"(std.mem.readInt(i32, flush_ret[8..12], .little));
-            }
-            nwritten.* = total;
-            return if (flush_ret[4] == 1) .PIPE else .IO;
-        }
+        if (flush_ret[0] != 0) return writeErrorToErrno(flush_ret[4..12]);
     }
     nwritten.* = total;
     return .SUCCESS;
@@ -1758,7 +1764,10 @@ pub fn fd_renumber(from: wasi.fd_t, to: wasi.fd_t) callconv(.c) wasi.errno_t {
 
     fd_table[to_idx] = from_entry.*;
     from_entry.* = .{};
-    if (to_idx < replaced_streams.len) replaced_streams[to_idx] = true;
+    if (to_idx < closed_streams.len) {
+        closed_streams[to_idx] = true;
+        _ = socketClose(to);
+    }
     return .SUCCESS;
 }
 
@@ -2686,11 +2695,11 @@ pub fn sockCreate(kind: FdKind, family: IpAddressFamily, nonblocking: bool, out_
 }
 
 pub fn sockBind(fd: wasi.fd_t, addr: IpSocketAddress) wasi.errno_t {
-    return bindSocket(getSocket(fd) orelse return .BADF, addr);
+    return bindSocket(getSocket(fd) orelse return notSocketErrno(fd), addr);
 }
 
 pub fn sockConnect(fd: wasi.fd_t, addr: IpSocketAddress) wasi.errno_t {
-    const sock = getSocket(fd) orelse return .BADF;
+    const sock = getSocket(fd) orelse return notSocketErrno(fd);
     if (addr.family != sock.family) return .AFNOSUPPORT;
     if (sock.kind == .udp_socket) {
         const bind_err = bindUdpImplicit(sock);
@@ -2735,7 +2744,7 @@ pub fn sockConnect(fd: wasi.fd_t, addr: IpSocketAddress) wasi.errno_t {
 }
 
 pub fn sockDisconnect(fd: wasi.fd_t) wasi.errno_t {
-    const sock = getSocket(fd) orelse return .BADF;
+    const sock = getSocket(fd) orelse return notSocketErrno(fd);
     if (sock.kind != .udp_socket) return .AFNOSUPPORT;
     if (sock.udp_peek_data) |data| std.heap.wasm_allocator.free(data);
     sock.udp_peek_data = null;
@@ -2750,7 +2759,7 @@ pub fn sockDisconnect(fd: wasi.fd_t) wasi.errno_t {
 }
 
 pub fn sockListen(fd: wasi.fd_t, backlog: u64) wasi.errno_t {
-    const sock = getSocket(fd) orelse return .BADF;
+    const sock = getSocket(fd) orelse return notSocketErrno(fd);
     if (sock.kind != .tcp_socket) return .OPNOTSUPP;
     if (sock.state == .listening) return .SUCCESS;
     if (sock.state == .unbound) {
@@ -2772,7 +2781,7 @@ pub fn sockListen(fd: wasi.fd_t, backlog: u64) wasi.errno_t {
 }
 
 pub fn sockAcceptAddr(fd: wasi.fd_t, flags: wasi.fdflags_t, out_fd: *wasi.fd_t, out_addr: ?*IpSocketAddress) wasi.errno_t {
-    const sock = getSocket(fd) orelse return .BADF;
+    const sock = getSocket(fd) orelse return notSocketErrno(fd);
     if (sock.kind != .tcp_socket) return .OPNOTSUPP;
     if (sock.state != .listening) return .INVAL;
     while (true) {
@@ -2822,7 +2831,7 @@ pub fn sockSendTo(
     dest_addr: ?IpSocketAddress,
     out_written: *usize,
 ) wasi.errno_t {
-    const sock = getSocket(fd) orelse return .BADF;
+    const sock = getSocket(fd) orelse return notSocketErrno(fd);
     return if (sock.kind == .tcp_socket)
         tcpWrite(sock, iovs, iovs_len, flags, out_written)
     else
@@ -2838,7 +2847,7 @@ pub fn sockRecvFrom(
     out_flags: *SockMsgFlags,
     out_source: ?*IpSocketAddress,
 ) wasi.errno_t {
-    const sock = getSocket(fd) orelse return .BADF;
+    const sock = getSocket(fd) orelse return notSocketErrno(fd);
     return if (sock.kind == .tcp_socket)
         tcpRead(sock, iovs, iovs_len, flags, out_read)
     else
@@ -2846,7 +2855,7 @@ pub fn sockRecvFrom(
 }
 
 pub fn sockShutdown(fd: wasi.fd_t, how: wasi.sdflags_t) wasi.errno_t {
-    const sock = getSocket(fd) orelse return .BADF;
+    const sock = getSocket(fd) orelse return notSocketErrno(fd);
     if (sock.kind == .udp_socket) return .OPNOTSUPP;
     if (sock.state == .connecting) _ = finishTcpConnect(sock, false);
     if (sock.state != .connected) return .NOTCONN;
@@ -2888,17 +2897,17 @@ fn getSocketAddress(sock: *SocketState, remote: bool, out_addr: *IpSocketAddress
 }
 
 pub fn sockGetLocalAddr(fd: wasi.fd_t, out_addr: *IpSocketAddress) wasi.errno_t {
-    return getSocketAddress(getSocket(fd) orelse return .BADF, false, out_addr);
+    return getSocketAddress(getSocket(fd) orelse return notSocketErrno(fd), false, out_addr);
 }
 
 pub fn sockGetRemoteAddr(fd: wasi.fd_t, out_addr: *IpSocketAddress) wasi.errno_t {
-    const sock = getSocket(fd) orelse return .BADF;
+    const sock = getSocket(fd) orelse return notSocketErrno(fd);
     if (sock.kind == .tcp_socket and sock.state == .connecting) _ = finishTcpConnect(sock, false);
     return getSocketAddress(sock, true, out_addr);
 }
 
 pub fn sockGetFamily(fd: wasi.fd_t, out_family: *IpAddressFamily) wasi.errno_t {
-    const sock = getSocket(fd) orelse return .BADF;
+    const sock = getSocket(fd) orelse return notSocketErrno(fd);
     out_family.* = sock.family;
     return .SUCCESS;
 }
@@ -2982,7 +2991,7 @@ fn getSocketOptResult(sock: *SocketState, opt: SockOpt, out_val: *u64) wasi.errn
 }
 
 pub fn sockGetOptU64(fd: wasi.fd_t, opt: SockOpt, out_val: *u64) wasi.errno_t {
-    const sock = getSocket(fd) orelse return .BADF;
+    const sock = getSocket(fd) orelse return notSocketErrno(fd);
     switch (opt) {
         .so_type => out_val.* = if (sock.kind == .tcp_socket) @backingInt(wasi.filetype_t.SOCKET_STREAM) else @backingInt(wasi.filetype_t.SOCKET_DGRAM),
         .so_domain => out_val.* = if (sock.family == .ipv4) 1 else 2,
@@ -3060,7 +3069,7 @@ fn setSocketOptResult(sock: *SocketState, opt: SockOpt, val: u64) wasi.errno_t {
 }
 
 pub fn sockSetOptU64(fd: wasi.fd_t, opt: SockOpt, val: u64) wasi.errno_t {
-    const sock = getSocket(fd) orelse return .BADF;
+    const sock = getSocket(fd) orelse return notSocketErrno(fd);
     switch (opt) {
         .so_reuseaddr => sock.reuseaddr = val != 0,
         .so_rcvtimeo_ns => sock.rcvtimeo_ns = val,
@@ -3373,18 +3382,6 @@ pub fn random_get(buf: [*]u8, buf_len: usize) callconv(.c) wasi.errno_t {
 
 pub fn sched_yield() callconv(.c) wasi.errno_t {
     return .SUCCESS;
-}
-
-fn validateSocketFd(sock: wasi.fd_t) wasi.errno_t {
-    if (sock < 0) return .BADF;
-    if (sock <= 2) return .NOTSOCK;
-    if (getSocket(sock) != null) return .SUCCESS;
-    const entry = getFdEntry(sock) orelse return .BADF;
-    var type_ret: [8]u8 align(4) = @splat(0);
-    @"[method]descriptor.get-type"(entry.handle, &type_ret);
-    if (type_ret[0] != 0) return errorCodeToErrno(type_ret[1]);
-    if (type_ret[1] != 7) return .NOTSOCK;
-    return .OPNOTSUPP;
 }
 
 pub fn sock_accept(sock: wasi.fd_t, flags: wasi.fdflags_t, fd: *wasi.fd_t) callconv(.c) wasi.errno_t {

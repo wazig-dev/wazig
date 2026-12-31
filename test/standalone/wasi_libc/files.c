@@ -284,6 +284,11 @@ static void test_error_codes(void) {
     CHECK(remove("/files/folder/inner") == 0 && remove("/files/folder") == 0 && remove("/files/other") == 0);
 }
 
+static void check_access_mode(const char *path, int flags) {
+    int fd = open(path, flags);
+    CHECK(fd >= 0 && (fcntl(fd, F_GETFL) & (O_ACCMODE | O_APPEND)) == flags && !isatty(fd) && close(fd) == 0);
+}
+
 static void test_access_modes(void) {
     const char *path = "/files/mode";
     char byte;
@@ -301,6 +306,29 @@ static void test_access_modes(void) {
         CHECK(read(fd, &byte, 1) == 1 && byte == '1' && close(fd) == 0);
     }
     check_file(path, "12345");
+
+    const char *const paths[] = {path, "/dev/null"};
+    for (int i = 0; i < 2; i++) {
+        check_access_mode(paths[i], O_RDONLY);
+        check_access_mode(paths[i], O_WRONLY);
+        check_access_mode(paths[i], O_WRONLY | O_APPEND);
+        check_access_mode(paths[i], O_RDWR);
+    }
+    check_access_mode("/files", O_RDONLY);
+}
+
+/// Each write to `/dev/full` fails. Only Linux has this file.
+static void test_full_disk(void) {
+    static char data[10000];
+    for (int i = 0; i < 2; i++) {
+        int fd = open("/dev/full", i == 0 ? O_WRONLY : O_WRONLY | O_APPEND);
+        if (fd == -1 && errno == ENOENT) return;
+        CHECK(fd >= 0);
+        CHECK_FAILS(write(fd, data, 1), ENOSPC);
+        CHECK_FAILS(write(fd, data, sizeof(data)), ENOSPC);
+        CHECK_FAILS(pwrite(fd, data, 1, 0), ENOSPC);
+        CHECK(close(fd) == 0);
+    }
 }
 
 /// `build.zig` gives the folder these names, too.
@@ -446,14 +474,11 @@ static void test_closed_standard_streams(void) {
     CHECK(freopen(NULL, "r", stdin) == NULL && errno == EBADF);
 
     write_file("/files/in", "one\ntwo");
-#ifdef __wasip1__
-    // Here, Wasmtime can't move a file to a descriptor that is closed, so the next file must get it.
-    int fd;
-    do CHECK((fd = open("/files/in", O_RDONLY)) >= 0);
-    while (fd != STDIN_FILENO);
-    CHECK(close(STDIN_FILENO) == 0);
+    CHECK(freopen("/files/in", "r", stdin) == stdin);
+#ifndef __wasip1__
+    // With Preview 1, Wasmtime can't move a file to a descriptor that is closed.
+    CHECK(fileno(stdin) == STDIN_FILENO);
 #endif
-    CHECK(freopen("/files/in", "r", stdin) == stdin && fileno(stdin) == STDIN_FILENO);
     CHECK(fgets(line, sizeof(line), stdin) == line && strcmp(line, "one\n") == 0);
     // This allocates memory, which the stream keeps.
     size_t len;
@@ -465,28 +490,36 @@ static void test_closed_standard_streams(void) {
 
     // This closes the stream, too.
     CHECK(freopen("/files/in", "r", stdin) == stdin);
+    int fd = fileno(stdin);
     CHECK(freopen("/files/missing", "r", stdin) == NULL && errno == ENOENT);
-    CHECK_FAILS(read(STDIN_FILENO, line, 1), EBADF);
+    CHECK_FAILS(read(fd, line, 1), EBADF);
     check_not_free(stdin);
     check_not_free(last);
     CHECK(freopen("/files/in", "r", stdin) == stdin);
     CHECK(fgets(line, sizeof(line), stdin) == line && strcmp(line, "one\n") == 0);
 
-#ifdef __wasip1__
-    CHECK(close(STDOUT_FILENO) == 0);
+    CHECK(freopen("/files/out", "w", stdout) == stdout);
+#ifndef __wasip1__
+    CHECK(fileno(stdout) == STDOUT_FILENO);
 #endif
-    CHECK(freopen("/files/out", "w", stdout) == stdout && fileno(stdout) == STDOUT_FILENO);
     CHECK(puts("five") >= 0 && fclose(stdout) == 0);
     check_file("/files/out", "five\n");
     CHECK(fflush(NULL) == 0);
 
     // Another file can get the descriptor of a stream, but not what is written to the stream.
     CHECK(freopen("/files/missing/out", "w", stdout) == NULL);
-    for (int i = 0; i < 3; i++) CHECK(open("/files/other", O_RDWR | O_CREAT, 0666) >= 0);
+    int others[3];
+    for (int i = 0; i < 3; i++) CHECK((others[i] = open("/files/other", O_RDWR | O_CREAT, 0666)) >= 0);
     CHECK_FAILS(fileno(stdout), EBADF);
     CHECK(fputs("lost", stdout) >= 0);
     CHECK_FAILS(fflush(stdout), EBADF);
     check_file("/files/other", "");
+    // The stream does not take the descriptor back.
+    CHECK(freopen("/files/out", "w", stdout) == stdout && puts("six") >= 0);
+    for (int i = 0; i < 3; i++) CHECK(pwrite(others[i], "x", 1, i) == 1);
+    CHECK(fclose(stdout) == 0);
+    check_file("/files/other", "xxx");
+    check_file("/files/out", "six\n");
 }
 
 #ifdef REACTOR
@@ -501,6 +534,7 @@ int test_files(void) {
     test_paths();
     test_error_codes();
     test_access_modes();
+    test_full_disk();
     test_folders();
     test_many_files();
 #ifndef __wasip3__

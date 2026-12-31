@@ -70,6 +70,7 @@ pub fn build(b: *std.Build) void {
     addPollReadTests(b, optimize, .wasip2, link_step, run_step);
     addStdinTests(b, optimize, link_step, run_step);
     addFilesTests(b, optimize, link_step, run_step);
+    addClosedStreamTests(b, optimize, link_step, run_step);
     addFcloseThreadsTest(b, optimize, link_step, run_step);
     addExitTests(b, optimize, link_step, run_step);
 
@@ -568,7 +569,7 @@ fn addDescriptorsTests(
     link_step: *std.Build.Step,
     run_step: *std.Build.Step,
 ) void {
-    for ([_]std.Target.Os.Tag{ .wasi, .wasip3 }) |os_tag| {
+    for ([_]std.Target.Os.Tag{ .wasi, .wasip2, .wasip3 }) |os_tag| {
         const exe = b.addExecutable(.{
             .name = b.fmt("descriptors-{t}", .{os_tag}),
             .root_module = b.createModule(.{
@@ -779,21 +780,53 @@ fn addFilesTests(
     }
 }
 
-/// Runs the program with an empty folder, which has 41 names, and with the arguments that `files.c` expects unless
-/// `$2` is empty.
+/// `closed_streams.c`, and `preview1_functions.zig` without libc.
+fn addClosedStreamTests(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    link_step: *std.Build.Step,
+    run_step: *std.Build.Step,
+) void {
+    for ([_]std.Target.Os.Tag{ .wasi, .wasip2, .wasip3 }) |os_tag| {
+        for ([_]bool{ false, true }) |link_libc| {
+            const exe = b.addExecutable(.{
+                .name = b.fmt("{s}-{t}", .{ if (link_libc) "closed-streams" else "preview1-functions", os_tag }),
+                .root_module = b.createModule(.{
+                    .root_source_file = if (link_libc) null else b.path("preview1_functions.zig"),
+                    .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = os_tag }),
+                    .optimize = optimize,
+                    .link_libc = link_libc,
+                }),
+            });
+            if (link_libc) exe.root_module.addCSourceFile(.{ .file = b.path("closed_streams.c") });
+            link_step.dependOn(&exe.step);
+
+            const run = b.addSystemCommand(&.{ "sh", "-c", run_with_folder, "sh" });
+            run.addArtifactArg(exe);
+            run.addArg("");
+            run.addArgs(if (os_tag == .wasip3) &wasmtime_preview3 else &.{ "wasmtime", "run", "-S", "tcp=y,udp=y" });
+            run.expectStdOutEqual(if (link_libc and os_tag != .wasi) "ok\nfrom exit\n" else "ok\n");
+            run_step.dependOn(&run.step);
+        }
+    }
+}
+
+/// Runs the program with an empty folder, which has 41 names, with `/dev`, and with the arguments that `files.c`
+/// expects unless `$2` is empty. Then prints the file `result`, if there is one.
 const run_with_folder =
     \\exe=$1; arguments=$2; shift 2
     \\dir=$(mktemp -d) || exit 1
     \\set -- "$@" --dir "$dir::/files"
     \\for i in $(seq 40); do set -- "$@" --dir "$dir::/folder$i"; done
-    \\set -- "$@" "$exe"
+    \\set -- "$@" --dir /dev "$exe"
     \\if [ "$arguments" ]; then
     \\    long=$(printf %01000d 0)
     \\    for i in $(seq 150); do set -- "$@" "$long"; done
     \\    set -- "$@" $(seq 40000)
     \\fi
     \\echo "standard input" | "$@"
-    \\status=$?; rm -r "$dir"; exit $status
+    \\status=$?; [ ! -e "$dir/result" ] || cat "$dir/result"
+    \\rm -r "$dir"; exit $status
 ;
 
 fn addFcloseThreadsTest(

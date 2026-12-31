@@ -126,14 +126,11 @@ fn fdReadPreview2Libc(
 ) callconv(.c) errno_t {
     const result = preview1.fd_read(fd, iovs, iovs_len, nread);
     if (fd != 0 or result != .BADF) return result;
-    // `freopen` can have replaced standard input with a file, which can be closed.
+    // Standard input can be closed, and a file can have its descriptor. Only standard streams do not have this right.
     var fdstat: fdstat_t = undefined;
     const fdstat_result = preview1.fd_fdstat_get(fd, &fdstat);
     if (fdstat_result != .SUCCESS) return fdstat_result;
-    return switch (fdstat.fs_filetype) {
-        .UNKNOWN, .CHARACTER_DEVICE => p2.readStdin(iovs, iovs_len, nread),
-        else => result,
-    };
+    return if (fdstat.fs_rights_base.FD_FILESTAT_GET) result else p2.readStdin(iovs, iovs_len, nread);
 }
 
 pub const fd_advise = if (use_p3) p3.fd_advise else if (use_p2) p2.fd_advise else preview1.fd_advise;

@@ -5727,14 +5727,21 @@ fn freopen_impl(filename_opt: ?[*:0]const u8, mode: [*:0]const u8, f: *FILE) cal
             _ = fclose_impl(f);
             return null;
         };
-        const fd = if (builtin.os.tag.isWasi() and f.fd < 0) ~f.fd else f.fd;
-        if (f2.fd == fd) {
-            f2.fd = -1;
-        } else if (wasilibc_fd_renumber_fn(f2.fd, fd) < 0) {
-            _ = fclose_impl(f2);
-            funlock(f, need_unlock);
-            _ = fclose_impl(f);
-            return null;
+        // See `fclose_impl`. Streams without a descriptor, as from `fmemopen`, have -1, too.
+        const is_closed = builtin.os.tag.isWasi() and f.flags & F_PERM != 0 and f.fd < 0;
+        var fd = if (is_closed) ~f.fd else f.fd;
+        if (is_closed and f2.fd != fd and fcntl_fn(fd, std.c.F.GETFL) >= 0) {
+            // Another file has this descriptor now.
+            fd = f2.fd;
+        } else if (f2.fd != fd and wasilibc_fd_renumber_fn(f2.fd, fd) < 0) {
+            // With Preview 1, Wasmtime can't move a file to a closed descriptor, so the stream gets another one.
+            if (builtin.os.tag != .wasi or fd < 0 or std.c._errno().* != @backingInt(std.c.E.BADF)) {
+                _ = fclose_impl(f2);
+                funlock(f, need_unlock);
+                _ = fclose_impl(f);
+                return null;
+            }
+            fd = f2.fd;
         }
         f.fd = fd;
         f.flags = (f.flags & F_PERM) | f2.flags;

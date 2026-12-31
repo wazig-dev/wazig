@@ -909,6 +909,32 @@ static void test_descriptor_reuse(void) {
     }
 }
 
+/// Sockets and files get the descriptor of a standard stream that is closed.
+static void test_closed_stdin(void) {
+#ifdef __wasip2__
+    char text[8];
+    struct stat info;
+    check(close(STDIN_FILENO) == 0, "close stdin");
+    struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    int fd = bound_socket(&address), other = socket(AF_INET, SOCK_DGRAM, 0);
+    check(fd == STDIN_FILENO && other > STDERR_FILENO, "socket for stdin");
+    check(poll_one(fd, POLLIN, 0) == 0, "no input");
+    check(sendto(other, "text", 4, 0, (struct sockaddr *)&address, sizeof(address)) == 4, "send to stdin");
+    check(poll_one(fd, POLLIN, 5000) == POLLIN, "poll stdin");
+    check(read(fd, text, sizeof(text)) == 4 && memcmp(text, "text", 4) == 0, "read from stdin");
+    // A file does not get the same descriptor.
+    int file = open("/files/regular.txt", O_RDONLY);
+    check(file > STDERR_FILENO && read(file, text, 7) == 7 && memcmp(text, "regular", 7) == 0, "file next to stdin");
+    check(fstat(fd, &info) == 0 && S_ISSOCK(info.st_mode) && socket_error(fd) == 0, "stdin is still a socket");
+    check(__wasilibc_fd_renumber(file, fd) == 0, "file replaces socket");
+    check_replaced_socket(fd, &address);
+    check(close(fd) == 0 && socket(AF_INET, SOCK_STREAM, 0) == fd && close(fd) == 0, "socket for stdin again");
+    errno = 0;
+    check(close(fd) == -1 && errno == EBADF && close(other) == 0, "stdin is closed");
+    check(open("/files/regular.txt", O_RDONLY) == fd && getchar() == 'r', "file for stdin");
+#endif
+}
+
 static void test_network_denied(void) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     check(fd >= 0, "denied socket");
@@ -1166,6 +1192,7 @@ int main(int argc, char **argv) {
     test_close_with_pending_data();
     test_udp_family(AF_INET);
     test_udp_family(AF_INET6);
+    test_closed_stdin();
     puts("ok");
     return 0;
 }
