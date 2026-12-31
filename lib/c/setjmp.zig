@@ -454,7 +454,10 @@ comptime {
                 \\.hidden __sigsetjmp_tail
                 \\    b __sigsetjmp_tail
             ),
+            // With LTO, LLVM assembles this without the CPU features of the module.
             .riscv32 => if (std.Target.riscv.featureSetHas(builtin.cpu.features, .d)) asm (
+                \\.option push
+                \\.option arch, +d
                 \\.global __setjmp
                 \\.global _setjmp
                 \\.global setjmp
@@ -551,6 +554,7 @@ comptime {
                 \\    lw ra, 152(a0)
                 \\.hidden __sigsetjmp_tail
                 \\    tail __sigsetjmp_tail
+                \\.option pop
             ) else asm (
                 \\.global __setjmp
                 \\.global _setjmp
@@ -626,6 +630,8 @@ comptime {
                 \\    tail __sigsetjmp_tail
             ),
             .riscv64 => if (std.Target.riscv.featureSetHas(builtin.cpu.features, .d)) asm (
+                \\.option push
+                \\.option arch, +d
                 \\.global __setjmp
                 \\.global _setjmp
                 \\.global setjmp
@@ -722,6 +728,7 @@ comptime {
                 \\    ld ra, 208(a0)
                 \\.hidden __sigsetjmp_tail
                 \\    tail __sigsetjmp_tail
+                \\.option pop
             ) else asm (
                 \\.global __setjmp
                 \\.global _setjmp

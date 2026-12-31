@@ -806,6 +806,9 @@ fn checkTailCall(fg: *FuncGen, inst: Air.Inst.Index) TodoError!void {
         .riscv32, .riscv32be, .riscv64, .riscv64be, .loongarch32, .loongarch64 => return fg.todo("tail call with a result in memory", .{}),
         else => {},
     };
+    if (ret_strat == .by_val and llvmAddsResultPointer(zcu, fn_info.cc, .fromInterned(fn_info.return_type))) {
+        return fg.todo("tail call with a result in memory and LTO", .{});
+    }
 
     const args = fg.air.unwrapCall(inst).args;
     // LLVM would do a normal call.
@@ -9497,6 +9500,8 @@ pub fn iterateParamTypes(
 ) ParamTypeIterator {
     const has_sret = ret_strat == .sret;
     const has_err_ret_trace = cc == .auto and object.zcu.comp.config.any_error_tracing;
+    // This includes a pointer that LLVM adds itself. It never does that for `mem_cast`.
+    const has_result_pointer = has_sret or (ret_strat == .by_val and llvmAddsResultPointer(object.zcu, cc, ret_ty));
 
     return .{
         .object = object,
@@ -9519,13 +9524,13 @@ pub fn iterateParamTypes(
                 .fpr = 8,
             },
             .riscv64_lp64, .riscv32_ilp32, .loongarch32_ilp32, .loongarch64_lp64 => .{
-                .gpr = 8 - @as(u8, @intFromBool(has_sret)),
+                .gpr = 8 - @as(u8, @intFromBool(has_result_pointer)),
                 .fpr = 8,
             },
             .hexagon_sysv, .hexagon_sysv_hvx => .{ .gpr = 6 },
             else => undefined,
         },
-        .llvm_free_regs = .{ .gpr = 6 - @as(u8, @intFromBool(has_sret)), .fpr = 8 },
+        .llvm_free_regs = .{ .gpr = 6 - @as(u8, @intFromBool(has_result_pointer)), .fpr = 8 },
         .has_sret = has_sret,
         .has_err_ret_trace = has_err_ret_trace,
     };
@@ -9562,7 +9567,7 @@ pub fn fnReturnStrat(o: *Object, cc: std.lang.CallingConvention, is_var_args: bo
     }
     // LLVM would use memory by itself, in the same way. But then it can't do tail calls, because it does not
     // know that the caller and the callee have the same pointer to that memory.
-    if (!fitsInReturnRegisters(zcu, cc, ret_ty)) strat = .sret;
+    if (!fitsInReturnRegisters(zcu, cc, ret_ty) and !llvmAddsResultPointer(zcu, cc, ret_ty)) strat = .sret;
     // If a vector does not fit in registers, LLVM returns it through memory, with the bugs that we avoid
     // in `load` and `store`. This only goes wrong if the length is not a power of two, and not for elements
     // of 1, 2 and 4 bits. Of these vectors, C only has the ones of `bool`.
@@ -9573,6 +9578,13 @@ pub fn fnReturnStrat(o: *Object, cc: std.lang.CallingConvention, is_var_args: bo
         else => 16,
     };
     return if (ret_ty.abiSize(zcu) > max_size) .sret else .{ .mem_cast = ints.memory };
+}
+
+/// Clang always leaves it to LLVM to return such a value in memory. With LTO, LLVM sees C functions and their
+/// callers in Zig together. If only the caller had a parameter for the pointer to the result, LLVM would adapt
+/// the call to the callee, and pass this pointer as the first argument.
+fn llvmAddsResultPointer(zcu: *Zcu, cc: std.lang.CallingConvention, ret_ty: Type) bool {
+    return cc != .auto and zcu.comp.config.lto != .none and !fitsInReturnRegisters(zcu, cc, ret_ty);
 }
 
 /// Returns whether LLVM returns a value in registers if the return type of the function is the type of the

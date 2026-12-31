@@ -27,7 +27,10 @@ pub fn build(b: *std.Build) void {
         addFunctionsTest(b, test_step, "weak", arch, .musl, &.{});
         addFunctionsTest(b, test_step, "locks", arch, .musl, &.{});
     }
-    if (b.option(bool, "qemu-user-static", "Also run programs for aarch64 and mips with QEMU") orelse false) {
+    for ([_]std.Target.Cpu.Arch{ .x86_64, .x86 }) |arch| addLtoTest(b, test_step, arch, &.{});
+    if (b.option(bool, "qemu-user-static", "Also run programs for aarch64, mips and riscv with QEMU") orelse false) {
+        addLtoTest(b, test_step, .riscv64, &.{"qemu-riscv64-static"});
+        addLtoTest(b, test_step, .riscv32, &.{"qemu-riscv32-static"});
         // Some kernels for aarch64 have pages of 64 KiB. Without a reserved address range, QEMU looks for
         // free addresses by trial and error. If its pages are larger than those of the host, it sometimes
         // finds none, and `mmap` fails.
@@ -144,6 +147,41 @@ fn addFunctionsTest(
         run.addArtifactArg(program);
         run.expectExitCode(0);
         if (is_exit or is_too_late) run.expectStdOutEqual("ok\n");
+        test_step.dependOn(&run.step);
+    }
+}
+
+/// With link-time optimization, LLVM needs the CPU features also for global assembly, and the same types for
+/// functions in C and Zig.
+fn addLtoTest(
+    b: *std.Build,
+    test_step: *std.Build.Step,
+    arch: std.Target.Cpu.Arch,
+    emulator: []const []const u8,
+) void {
+    const host = &b.graph.host.result;
+    if (host.os.tag != .linux or host.cpu.arch != .x86_64) return;
+
+    for ([_][]const u8{ "c", "zig" }) |language| {
+        const is_zig = std.mem.eql(u8, language, "zig");
+        const program = b.addExecutable(.{
+            .name = b.fmt("lto-{s}-{t}", .{ language, arch }),
+            .root_module = b.createModule(.{
+                .root_source_file = if (is_zig) b.path("lto.zig") else null,
+                .target = b.resolveTargetQuery(.{ .cpu_arch = arch, .os_tag = .linux, .abi = .musl }),
+                .optimize = .fast,
+                .link_libc = true,
+            }),
+        });
+        program.lto = .full;
+        program.root_module.addCSourceFile(.{
+            .file = b.path("lto.c"),
+            .flags = if (is_zig) &.{"-Dmain=c_main"} else &.{},
+        });
+        const run = std.Build.Step.Run.create(b, b.fmt("run {s}", .{program.name}));
+        run.addArgs(emulator);
+        run.addArtifactArg(program);
+        run.expectExitCode(0);
         test_step.dependOn(&run.step);
     }
 }

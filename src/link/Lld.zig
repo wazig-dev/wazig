@@ -1002,6 +1002,12 @@ fn elfLink(lld: *Lld, arena: Allocator) !void {
                 "-mllvm",
                 try arena.print("-target-abi={s}", .{mabi}),
             });
+            // For LTO, LLVM ignores an ABI, with a warning, if it does not know that the CPU has the registers.
+            if (target.cpu.arch.isRISCV()) for ([_]std.Target.riscv.Feature{ .d, .f }) |feature| {
+                if (!target.cpu.has(.riscv, feature)) continue;
+                try argv.appendSlice(&.{ "-mllvm", try arena.print("-mattr=+{t}", .{feature}) });
+                break;
+            };
         }
 
         try argv.appendSlice(&.{
