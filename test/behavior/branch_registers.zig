@@ -193,6 +193,32 @@ test "@tagName of a wide enum under register pressure" {
     try check(Choice, &.{ .first, .second, .third, .last });
 }
 
+test "@errorName under register pressure" {
+    const Choice = struct {
+        const Arg = anyerror;
+        inline fn pick(arg: Arg, dst: *u64, a: u64, b: u64, c: u64) void {
+            _ = .{ a, b, c };
+            const name = @errorName(arg);
+            dst.* = name.len;
+            for (name) |byte| dst.* = dst.* *% 31 +% byte;
+        }
+    };
+    try check(Choice, &.{ error.First, error.Second, error.AnotherOne });
+}
+
+test "sum of vectors of wide integers under register pressure" {
+    const Choice = struct {
+        const Arg = [2]@Vector(3, u100);
+        inline fn pick(arg: Arg, dst: *u64, a: u64, b: u64, c: u64) void {
+            _ = .{ a, b, c };
+            dst.* = @truncate((arg[0] +% arg[1])[1]);
+        }
+    };
+    try check(Choice, &.{
+        .{ .{ 1 << 90 | 3, 1 << 64 | 5, 7 }, .{ 1 << 70 | 9, 2 << 64 | 11, 0xfff << 60 } },
+    });
+}
+
 test "wide integer to enum under register pressure" {
     const Tag = enum(u128) { first = 5, second = 1 << 90, third = 0x12345678 << 70, last = 9 };
     const Choice = struct {

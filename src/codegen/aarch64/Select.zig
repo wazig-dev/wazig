@@ -4323,7 +4323,11 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index, block_pred: ?Air.In
                 const ptr_def_ra = try ptr_part_vi.?.defReg(isel);
                 var len_part_it = name_vi.value.field(.slice_const_u8_sentinel_0, 8, 8);
                 const len_part_vi = try len_part_it.only(isel);
-                const len_def_ra = try len_part_vi.?.defReg(isel);
+                const len_def_ra = len_def_ra: {
+                    const ptr_lock: RegLock = if (ptr_def_ra) |ra| isel.tryLockReg(ra) else .empty;
+                    defer ptr_lock.unlock(isel);
+                    break :len_def_ra try len_part_vi.?.defReg(isel);
+                };
                 if (ptr_def_ra == null and len_def_ra == null) break :unused;
                 // A part of an aggregate that also holds floats can be defined
                 // in a vector register: compute it in a general register.
@@ -11236,6 +11240,8 @@ fn vectorMemoryDynamic(
         if (wide) {
             var hi_it = vi.field(elem_ty, 8, 8);
             dst_ras[1] = try (try hi_it.only(isel)).?.defReg(isel);
+            const hi_lock = if (dst_ras[1]) |ra| isel.tryLockReg(ra) else RegLock.empty;
+            defer hi_lock.unlock(isel);
             var lo_it = vi.field(elem_ty, 0, 8);
             dst_ras[0] = try (try lo_it.only(isel)).?.defReg(isel);
         } else dst_ras[0] = try vi.defReg(isel);
