@@ -2708,6 +2708,7 @@ pub fn addCliTests(b: *std.Build) *Step {
             \\const std = @import("std");
             \\pub fn build(b: *std.Build) void {
             \\    const good = b.addSystemCommand(&.{ "sh", "-c", "echo some warning >&2" });
+            \\    good.has_side_effects = true; // a cached step prints nothing
             \\    good.expectExitCode(0);
             \\    b.step("good", "").dependOn(&good.step);
             \\    const bad = b.addSystemCommand(&.{ "sh", "-c", "echo some error >&2; exit 3" });
