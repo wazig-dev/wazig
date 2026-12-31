@@ -1795,6 +1795,8 @@ const BodyBuilder = struct {
 
 /// Two names in a component type for which this returns the same are in conflict.
 fn uniqueName(ar: Allocator, name: []const u8) Allocator.Error![]const u8 {
+    // Upper and lower case are different in the ID of an interface.
+    if (std.mem.findScalar(u8, name, ':') != null) return name;
     const lower = try std.ascii.allocLowerString(ar, name);
     if (lower[0] != '[' or std.mem.startsWith(u8, lower, "[constructor]")) return lower;
     // A method and a static function, or a method with the name of its resource and the resource.
@@ -1807,6 +1809,22 @@ fn uniqueName(ar: Allocator, name: []const u8) Allocator.Error![]const u8 {
 
 const testing = std.testing;
 const metadata_decode = @import("metadata_decode.zig");
+
+test "metadata_encode: upper and lower case are different in the ID of an interface" {
+    for ([_][]const u8{
+        "package a:b; interface i { a: func(); } interface I { b: func(); } world w { import i; import I; }",
+        \\package a:b;
+        \\package c:d@1.0.0-rc { interface i { a: func(); } }
+        \\package c:d@1.0.0-RC { interface i { b: func(); } }
+        \\world w { import c:d/i@1.0.0-rc; import c:d/i@1.0.0-RC; }
+    }) |source| {
+        const bytes = try encodeWorldFromSource(testing.allocator, source, "w");
+        defer testing.allocator.free(bytes);
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        try testing.expectEqual(2, (try metadata_decode.decode(arena.allocator(), bytes)).externs.len);
+    }
+}
 
 test "metadata_encode: zig-adder world round-trips through loader" {
     const source =
