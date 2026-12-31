@@ -105,6 +105,7 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&run_waitables.step);
 
     addPollStartTests(b, optimize, link_step, run_step);
+    addStreamNamesTests(b, optimize, files.getDirectory(), link_step, run_step);
 
     for ([_]std.Target.Os.Tag{ .wasip2, .wasip3 }) |os_tag| {
         const getsockopt = b.addExecutable(.{
@@ -222,6 +223,45 @@ fn addPollStartTests(
     run_callback.addArtifactArg(callback);
     run_callback.expectStdOutEqual(b.fmt("{d}\n", .{'x'}));
     run_step.dependOn(&run_callback.step);
+}
+
+fn addStreamNamesTests(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    files: std.Build.LazyPath,
+    link_step: *std.Build.Step,
+    run_step: *std.Build.Step,
+) void {
+    for ([_]struct { cpu_arch: std.Target.Cpu.Arch, use_lld: bool }{
+        .{ .cpu_arch = .wasm32, .use_lld = false },
+        .{ .cpu_arch = .wasm32, .use_lld = true },
+        .{ .cpu_arch = .wasm64, .use_lld = false },
+    }) |case| {
+        const target = b.resolveTargetQuery(.{ .cpu_arch = case.cpu_arch, .os_tag = .wasip3 });
+        const wit_bindgen_names = b.addObject(.{
+            .name = "wit_bindgen_names",
+            .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
+        });
+        wit_bindgen_names.root_module.addCSourceFile(.{
+            .file = b.path("stream_names.c"),
+            .flags = &.{"-DWIT_BINDGEN"},
+        });
+        const exe = b.addExecutable(.{
+            .name = b.fmt("stream-names-{t}{s}", .{ case.cpu_arch, if (case.use_lld) "-lld" else "" }),
+            .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
+            .use_lld = case.use_lld,
+        });
+        exe.root_module.addCSourceFile(.{ .file = b.path("stream_names.c") });
+        exe.root_module.addObject(wit_bindgen_names);
+        link_step.dependOn(&exe.step);
+
+        const run = b.addSystemCommand(&wasmtime_preview3);
+        run.addArgs(&.{ "-W", "component-model-memory64=y", "--dir" });
+        run.addDirectoryArg2(files, .{ .suffix = "::/files" });
+        run.addArtifactArg(exe);
+        run.expectStdOutEqual("ok\n");
+        run_step.dependOn(&run.step);
+    }
 }
 
 fn addErrnoTests(

@@ -4765,6 +4765,10 @@ fn parseAsyncFuncIntrinsic(field: []const u8) ?AsyncFuncIntrinsic {
 /// module of its interface, such as `[async-lower][stream-read-0][static]request.new`. This renames
 /// them to `[stream]<interface>#[static]request.new#0` and `read-async`, which the rest of this file
 /// uses. Returns `core_bytes` if there are none.
+///
+/// If the module also imports the same intrinsic by that name, as libc and the standard library do,
+/// the index of the renamed one gets a leading zero. A component can't have two imports with the same
+/// name, and to merge them would change the index of each function.
 pub fn normalizeAsyncImportNames(arena: std.mem.Allocator, core_bytes: []const u8) ![]const u8 {
     if (core_bytes.len < 8) return error.InvalidCoreModule;
 
@@ -4780,11 +4784,16 @@ pub fn normalizeAsyncImportNames(arena: std.mem.Allocator, core_bytes: []const u
         i += sz.value;
         if (id != 2) continue;
 
-        var renamed = false;
+        const Import = struct {
+            names: [2][]const u8,
+            desc: []const u8,
+            /// Set if the import has a name from wit-bindgen.
+            intrinsic: ?AsyncFuncIntrinsic = null,
+        };
+        var imports: std.ArrayList(Import) = .empty;
+        var any_renamed = false;
         var is_memory64 = false;
-        var section: std.ArrayList(u8) = .empty;
         const n = try readU32Leb(body, 0);
-        try section.appendSlice(arena, body[0..n.bytes_read]);
         var p: usize = n.bytes_read;
         for (0..n.value) |_| {
             var names: [2][]const u8 = undefined;
@@ -4798,37 +4807,41 @@ pub fn normalizeAsyncImportNames(arena: std.mem.Allocator, core_bytes: []const u
             const desc_start = p;
             p = try skipImportDesc(body, p, &is_memory64);
 
-            if (std.mem.startsWith(u8, names[0], "[export]")) {
-                if (parseAsyncFuncIntrinsic(names[1])) |intrinsic| {
-                    renamed = true;
-                    names = .{
-                        try std.fmt.allocPrint(arena, "[{s}][export]{s}#{s}#{s}", .{
-                            intrinsic.family,
-                            names[0]["[export]".len..],
-                            intrinsic.func,
-                            intrinsic.index,
-                        }),
-                        intrinsic.op,
-                    };
-                }
-            } else if (std.mem.indexOfScalar(u8, names[0], '/') != null and names[0][0] != '[') {
-                if (parseAsyncFuncIntrinsic(names[1])) |intrinsic| {
-                    renamed = true;
-                    names = .{
-                        try std.fmt.allocPrint(arena, "[{s}]{s}#{s}#{s}", .{
-                            intrinsic.family, names[0], intrinsic.func, intrinsic.index,
-                        }),
-                        intrinsic.op,
-                    };
-                }
+            const import = try imports.addOne(arena);
+            import.* = .{ .names = names, .desc = body[desc_start..p] };
+            if (std.mem.startsWith(u8, names[0], "[export]") or
+                (std.mem.indexOfScalar(u8, names[0], '/') != null and names[0][0] != '['))
+            {
+                import.intrinsic = parseAsyncFuncIntrinsic(names[1]);
+                if (import.intrinsic != null) any_renamed = true;
+            }
+        }
+        if (!any_renamed) return core_bytes;
+
+        var section: std.ArrayList(u8) = .empty;
+        try section.appendSlice(arena, body[0..n.bytes_read]);
+        for (imports.items) |import| {
+            var names = import.names;
+            if (import.intrinsic) |intrinsic| {
+                const prefix = try std.fmt.allocPrint(arena, "[{s}]{s}#{s}#", .{
+                    intrinsic.family, names[0], intrinsic.func,
+                });
+                const zero = for (imports.items) |other| {
+                    if (other.intrinsic != null or !std.mem.eql(u8, other.names[1], intrinsic.op)) continue;
+                    const index = std.mem.cutPrefix(u8, other.names[0], prefix) orelse continue;
+                    if (std.mem.eql(u8, index, intrinsic.index)) break "0";
+                } else "";
+                names = .{
+                    try std.fmt.allocPrint(arena, "{s}{s}{s}", .{ prefix, zero, intrinsic.index }),
+                    intrinsic.op,
+                };
             }
             for (names) |name| {
                 try writeU32Leb(arena, &section, @intCast(name.len));
                 try section.appendSlice(arena, name);
             }
-            try section.appendSlice(arena, body[desc_start..p]);
+            try section.appendSlice(arena, import.desc);
         }
-        if (!renamed) return core_bytes;
 
         var out: std.ArrayList(u8) = .empty;
         try out.appendSlice(arena, core_bytes[0..section_start]);
@@ -7523,6 +7536,59 @@ test "normalizeAsyncImportNames: stream and future intrinsics as named by wit-bi
         try testing.expectEqualStrings(case.expected[0], import.module_name);
         try testing.expectEqualStrings(case.expected[1], import.field_name);
         try testing.expectEqualSlices(wabt.types.ValType, &.{.i32}, import.sig.?.params);
+    }
+}
+
+test "normalizeAsyncImportNames: intrinsics that are also imported by their other name" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const func = "[method]file.read";
+    const ops = [_]struct { name: []const u8, has_async: bool }{
+        .{ .name = "new", .has_async = false },
+        .{ .name = "read", .has_async = true },
+        .{ .name = "write", .has_async = true },
+        .{ .name = "cancel-read", .has_async = true },
+        .{ .name = "cancel-write", .has_async = true },
+        .{ .name = "drop-readable", .has_async = false },
+        .{ .name = "drop-writable", .has_async = false },
+    };
+    var imports: std.ArrayList(ExportTestImport) = .empty;
+    var expected: std.ArrayList([2][]const u8) = .empty;
+    for ([_][]const u8{ "test:api/files@0.1.0", "[export]test:api/files@0.1.0" }) |iface| {
+        for ([_][]const u8{ "stream", "future" }) |family| for (ops) |op| for ([_]bool{ false, true }) |is_async| {
+            if (is_async and !op.has_async) continue;
+            const field = try std.fmt.allocPrint(arena, "{s}{s}", .{ op.name, if (is_async) "-async" else "" });
+            const lower = if (is_async) "[async-lower]" else "";
+            // The name from wit-bindgen comes first or last.
+            for ([2]bool{ is_async, !is_async }) |from_wit_bindgen| {
+                const index = if (from_wit_bindgen) "01" else "1";
+                const module = try std.fmt.allocPrint(arena, "[{s}]{s}#{s}#{s}", .{ family, iface, func, index });
+                try expected.append(arena, .{ module, field });
+                try imports.append(arena, .{
+                    .module = if (from_wit_bindgen) iface else module,
+                    .field = if (from_wit_bindgen)
+                        try std.fmt.allocPrint(arena, "{s}[{s}-{s}-1]{s}", .{ lower, family, op.name, func })
+                    else
+                        field,
+                    .params = &.{},
+                    .results = &.{},
+                });
+            }
+        };
+    }
+    // With another index, it is another type.
+    try imports.append(arena, .{ .module = "test:api/files@0.1.0", .field = "[stream-new-0]" ++ func, .params = &.{}, .results = &.{} });
+    try expected.append(arena, .{ "[stream]test:api/files@0.1.0#" ++ func ++ "#0", "new" });
+
+    const core = try buildExportTestCoreWithOptions(arena, "package test:api; world w {}", "w", imports.items, &.{}, .{});
+    var extracted = try core_imports.extract(testing.allocator, try normalizeAsyncImportNames(arena, core));
+    defer extracted.deinit();
+    try testing.expectEqual(expected.items.len, extracted.interface.imports.len);
+    for (expected.items, extracted.interface.imports) |names, import| {
+        try testing.expectEqualStrings(names[0], import.module_name);
+        try testing.expectEqualStrings(names[1], import.field_name);
     }
 }
 
