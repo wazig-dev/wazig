@@ -41,7 +41,6 @@ pub fn build(b: *Build) void {
     for ([_]std.Target.Cpu.Arch{ .x86_64, .loongarch64 }) |cpu_arch| addPlt(b, test_step, cpu_arch);
 }
 
-/// For example, constant pointers need a writable section with `-fPIC`, and a read-only one without.
 fn addImageBase(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget) void {
     const exe = b.addExecutable(.{
         .name = "elf2-image-base",
@@ -61,6 +60,7 @@ fn addImageBase(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget)
     test_step.dependOn(&run.step);
 }
 
+/// For example, constant pointers need a writable section with `-fPIC`, and a read-only one without.
 fn addSectionFlags(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget) void {
     var objects: [2]*Build.Step.Compile = undefined;
     for (&objects, [_][]const u8{ "read_only", "writable" }, [_]bool{ false, true }) |*object, name, pic| {
