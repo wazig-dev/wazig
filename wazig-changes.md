@@ -2,6 +2,117 @@
 
 This document catalogs the compiler, linker, standard library, and C library (`lib/c`) changes on the `wazig` branch, originally branched from the Zig 0.17.0 release ([`7647adab80`](https://github.com/cataggar/zig/commit/7647adab80dd088f4de3610fd245915a912eb6ad)) and updated to the Zig 0.17.1 release ([`be248cc1fd`](https://codeberg.org/ziglang/zig/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe)). Changes are grouped into self-contained functional areas with their commits, pull requests, and affected files.
 
+## v1.0.0-beta.4
+
+Changes since `v1.0.0-beta.3`. Numbers such as (#360) are pull requests of [wazig-dev/wazig](https://github.com/wazig-dev/wazig/pulls?q=is%3Apr).
+
+### Changes that can break existing builds
+
+- `@mod` of floats with a negative divisor gives other values with LLVM and at comptime. (#374)
+- Code that needs to know at comptime whether a weak extern is null is an error, for example `const f = @extern(..., .{ .linkage = .weak }).?;` outside of functions. Leave out `.linkage = .weak` if the symbol always exists, or use `.?` in a function. (#384)
+- On big-endian targets, an `f80` has its bytes in another order in memory: those of a `u80`. (#391)
+- With `-fno-llvm` for WebAssembly, all modules of a program are compiled for the CPU features of all modules together. (#377)
+- 128-bit atomic operations are a compile error on big-endian aarch64 without `lse`. Their values were silently wrong. The check for such operations uses the CPU of the module with the code, so on x86_64, a module without `cx16` gets an error even if the root module has it. (#418)
+- On hexagon, an `always_tail` call with a vector of more than 64 `bool` as a parameter is a compile error. (#430)
+- At comptime, floats in optionals are compared as at run time: NaN is not equal to itself, and `-0.0` is equal to `0.0`. (#406)
+- With the ELF linker for Debug, a weak use of a symbol does not add a member of a static library, as with LLD. (#379)
+- On RISC-V, an `always_tail` call with a result that does not fit in registers is a compile error, and so is one with arguments on the stack on sparc64. The compiler crashed on RISC-V, and sparc64 did a normal call. (#538)
+- C functions that Zig code defines or calls get and return some values in another way, as clang does it: on x86_64, also for Windows, on aarch64 with `-fno-llvm`, on sparc64 and riscv32, and on x86 with `soft_float`. If you mix objects from different versions of wazig, compile all of them again. (#344, #356, #404, #417, #424, #431, #506, #538, #544)
+
+### WebAssembly and WASI
+
+- **Binaryen can read the debug information:** `wasm-merge` and `wasm-opt` stopped with `Fatal: TODO: DW_LNE_define_file` or `Fatal: unknown debug line opcode`, so .NET could only publish ReadyToRun apps with `-Wl,--strip-debug`. This is no longer needed. Line numbers in optimized code have no discriminators any more, which makes them 7 to 13 % smaller. Objects from an older version have to be compiled again. (#359)
+- **Threads on Preview 3:** if an object from another compiler or from assembly takes the address of a thread-local variable from the GOT, each thread gets its own variable. A thread could get the variable of another one before. With more than 8 KiB of thread-local data before the variable, linking fails with an error. (#368)
+- **Sockets in async exports on Preview 3:** `__wasip3_poll_start` and `__wasip3_poll_finish` in `<wasi/poll-waitables.h>` wait for sockets and standard input without blocking the instance, so an export with a callback can return to the host while it waits. They are experimental. (#436)
+- **Files on Preview 2 with libc:** writes of more than 4096 bytes no longer crash, and files that are opened for appending are no longer overwritten from the start. `freopen` and `fcntl` with `F_SETFL` work, `nftw` finds the files in subfolders, and `mkdir`, `unlink`, and `rename` set the right `errno`. Paths that are not valid UTF-8 and long arguments no longer end the program. Programs see all folders from `--dir`, not only the first 31, and can open 4224 files at once instead of 128. `poll_oneoff` works with several subscriptions. (#452, #479)
+- **Standard streams:** `freopen` works for `stdin`, `stdout`, and `stderr` on Preview 3. On all versions of WASI, `fclose` of one of them freed a static variable, so a later `malloc` or `freopen` could crash. It no longer does. (#456, #498)
+- **`atexit`:** functions that a program registers while it already exits run now, and so do the destructors of C++ variables that are created then. If such a function calls `exit`, it does not run again without end, and if several threads call `exit`, each function runs once. This is also right in static programs for musl. (#547)
+- **WIT files that define a part of a WASI package,** such as only `run` of `wasi:cli@0.3.0`, no longer hide the rest of it. `wazig` adds what is missing in the package. If an interface itself lacks something that the program needs, the link fails and names it. (#514)
+- **Modules with different CPU features** work with `-fno-llvm`. Before, the program was invalid or had wrong values without a message. If one module has `simd128`, a call that passes a vector to C code without it traps, as with LLVM. The linker warns about it. (#377)
+- **Exports:** with `-fno-llvm`, a strong export wins over weak ones with the same name. (#386)
+- **Math functions on WASI:** the functions for `float` and `double` give the same bits as with Zig 0.17.1 again, except for `acosh` below 1, and `log2` and `log10` of subnormal numbers, which was a bug there. `pow` was off by up to 1,900 units in the last place and 3 times slower, `jn` and `yn` never returned for a negative order and a large argument, and `asinh`, `acosh`, and `tgamma` were 140 to 240 times slower. Functions for `long double`, such as `expl` and `logl`, have the full precision now, and are 2 to 5 times faster than in `v1.0.0-beta.3`, but slower than in Zig 0.17.1. `powl`, `erfl`, `lgammal`, and `tgammal` also have the full precision, but take 1 to 14 µs. (#426, #480)
+- **`strftime` on WASI:** `%Z` writes the name in `tm_zone` again, also one that the program sets, as Python does. `strerror(0)` is `Success` again. With musl and WASI, `asctime` and `ctime` write years before 1000 without zeros again. (#445)
+- **`@round`** with `-fno-llvm` for WebAssembly rounds 2.5 to 3, not to 2. Zig 0.17.1 has the same bug. (#426)
+
+### Linux and musl
+
+- **Math functions in static programs:** 128 math functions and all complex functions are those of musl again, as in Zig 0.17.1. Those of wazig were partly wrong: `pow` by up to 12,630 units in the last place, and `powl`, `coshf`, `sinhl`, and `exp10l` could be completely wrong. `jn` never returned for some arguments, and `sinh`, `tgamma`, `acosh`, and `asinh` were 50 to 180 times slower. Where `long double` has 128 bits, such as on aarch64, functions such as `expl`, `logl`, `powl`, and `tgammal` are more precise than in musl, and slower. On x86 and x86_64, `log10l` is still exact for powers of 10, and `expm1l` and `sinhl` no longer return NaN near the largest result. (#410, #442, #480)
+- **Size:** small static programs are about as small as with Zig 0.17.1 again. With `-Os` on x86_64, a C program that calls `printf` has 19 instead of 32 KB. With `-O3`, it is still 4 to 8 KB larger than with 0.17.1. A small Zig program that is compiled with LLVM and links musl has 4 instead of 490 KB. (#510)
+- **Speed:** `clock_gettime`, `time`, and `gettimeofday` use the vDSO again: 27 ns instead of 669 ns on x86_64. `printf` with long strings and `mbstowcs` are as fast as in Zig 0.17.1 again. (#369, #410)
+- **Old kernels, and sandboxes that answer `ENOSYS`:** static programs work there again. `shmget`, `semget`, `msgget`, `stat`, `faccessat`, `rename`, `getrlimit`, `pipe2`, `popen`, `posix_spawn`, `epoll_create1`, `open`, `select`, and others only used the newest syscall. (#369)
+- `getaddrinfo` works without `/etc/hosts`, for example in an empty container. `mknod` creates the right devices on mips, powerpc, and arm. `membarrier` works without a registration. `printf("%p")` has no leading zeros. `sigqueue` sends the right value on 32-bit PowerPC. (#369)
+- Programs without libc for mips and mipsel no longer crash soon after their start in QEMU before 10.1. (#475)
+
+### Linkers
+
+- **Weak externs with ELF:** without LLVM, one that nothing defines is null. It was an error before. In dynamic programs, a shared library that the program links can still define it. (#379)
+- **New ELF linker** (`-fnew-linker`, and the default for `-fincremental` on x86_64 Linux without LLVM):
+  - It only adds the members of static libraries that something needs, in the order of LLD, and supports common symbols. Programs with the thread sanitizer link with it. A small C++ program in Debug has 18 instead of 30 MB. (#351)
+  - Calls of C objects to weak functions, and those in plugins to functions of the program, no longer jump to address 0. (#379)
+  - Stack traces of static programs with C or C++ code have source locations. (#396)
+  - `__start_name` and `__stop_name` work for sections that a program uses as arrays. Constructors run in the order of LLD, and those of Zig code, which are variables with `linksection(".init_array")`, run at all. (#405, #421)
+  - Object files work with LLD and GNU ld, also with constructors and common symbols. (#413)
+  - `environ` of glibc is no longer null in Zig programs, and glibc can load a shared library that does not use libc. (#414)
+  - Sections with the same name but different flags are merged, for example constants of C objects with and without `-fPIC`. Contents that cannot be together, such as code and variables, are an error. (#519)
+  - Dynamic C programs for LoongArch link, and `-z lazy` works for them. C++ and Zig programs still do not. (#519)
+  - Incremental updates no longer crash the compiler if a module is imported for the first time or no longer used, or if a file moves to another module. (#541)
+- **Sections as arrays with the ELF linker for Debug builds:** entries of Zig code follow each other without unused space. Before, programs read zeros between them, and two entries in `.init_array` crashed the program before `main`. Zig 0.17.1 has the same bug. (#415)
+- **Incremental updates with the older ELF linker** (`-fincremental -fno-new-linker`): a symbol that an update defines is no longer reported as undefined. (#519)
+- **Mach-O:** with `wazig build --watch -fincremental`, the compiler no longer crashes when it builds a static library, an object, or a dynamic library for x86_64 again, and programs get the new code of their libraries. (#395)
+- **Mach-O:** more than 64 MiB of C code and data no longer overlap the Zig code of a program. (#416)
+- **Mach-O:** objects and static libraries from the self-hosted backends have debug information. It was all zeros before. This was not tested on a Mac. (#470)
+
+### Windows
+
+- **Stack traces with `-fno-llvm` on x86_64:** a panic has one now, with the names of functions, files, and lines in Debug, and gdb shows variables. The debug information is part of the program: a hello world has 6.1 instead of 3.8 MB in Debug, and the same size as before in release modes and with `-fstrip`. C++ exceptions can pass through Zig functions. (#381, #541)
+- **`wazig build --watch`** goes on if many files change during an update, for example during a `git checkout`, or if a watched directory is deleted. On Linux too, it now notices changes in a directory that was deleted and created again. (#363, #428)
+- **`@cVaArg` of `f128`** is right again on 32-bit Windows. (#350)
+
+### Compiler, build system, and standard library
+
+- **`@mod` of floats** gives the same result everywhere: `@mod(5.0, -3.0)` is `-1`, as for integers and in the language reference. It was `2` with LLVM and at comptime. A zero has the same sign with all backends. (#374)
+- **Weak externs in constants:** the compiler assumed that they are never null, and removed the checks. It no longer does, with all backends. (#384)
+- **Parallel compilers** no longer wait for each other forever if one of them is killed while it builds a library such as libc, or if they use different library folders with one global cache. (#409)
+- **`wazig build`** always shows the message of a compiler that ends right after its start, instead of `BrokenPipe`. (#357)
+- **Build server:** a message that arrives while `build.zig` runs again is no longer lost. (#363)
+- **`log2` and `log10`** are right for subnormal numbers, such as `log2(1e-308)`. Zig 0.17.1 has the same bug. (#439)
+- **`@min` and `@max`** of a float and an integer that the float cannot represent, such as `@min(x, 16777217)` with an `f32`, are a compile error. They crashed the compiler, as in Zig 0.17.1. (#522)
+- **`std.math.rotr`** of a vector by 0 no longer panics, and `rotr` and `rotl` are right for vectors of integers such as `u5`. The tests of the standard library compile for Linux and Windows again. (#546)
+- **`wazig build --watch` on the BSDs** notices changes in a directory that was deleted and created again, and no longer panics on FreeBSD in the directory of `build.zig`. (#497)
+- wazig can be compiled for hosts with 32 bits again. (#454, #469)
+
+### LLVM backend
+
+- `@extern` of a thread-local variable that the program exports has the right address. (#387)
+- **`soft_float` on x86 and x86_64** works. The compiler did not finish for some code, and copied only every second byte of structs for x86_64. C code is compiled for it too now, and `-lc` works with musl, with a `long double` of 64 bits. `va_arg` in C cannot read some small structs and vectors, `_Complex`, and `__float128`, and on 32-bit x86, C functions read an `f128` argument from the wrong place. (#366, #544)
+- Atomic operations on integers with padding, such as `u24`, ignore the padding. Before, some never ended if it was not zero. (#496)
+- Atomic operations of `f80` work with an alignment of 16, and so do those of `f16` on mips and powerpc. `.Max` and `.Min` of `f128` are right on x86_64 with musl. (#391)
+- On big-endian targets, a packed struct with only an `f80` keeps all bits. (#391)
+- Comparing two vectors of optional pointers, or two optionals of vectors, no longer crashes the compiler. (#384, #406)
+- Tail calls of functions whose result does not fit in registers work on x86, x86_64, arm, and aarch64. The compiler crashed before. (#403, #538)
+- C ABI: structs are passed like clang does it on sparc64, and so are, on x86_64 Linux and macOS, `@Vector(2, f80)`, structs and small vectors after such rare vectors and many floats, and a 128-bit integer after four integers if the function returns a large vector. They were silently wrong. (#417, #431, #506)
+- Constants with vectors such as `@Vector(3, f16)` are right on mips and powerpc. (#544)
+- On hexagon, vectors of `bool` and `u1` have the right values, and so do rotates of `u32` by 32 or more, also in C. (#430, #530)
+- On s390x, comparing vectors of 6 or 12 `f16` and using vectors of 5 to 7 `f16` no longer crash the compiler. (#431, #530)
+
+### Self-hosted backends
+
+- **C ABI on x86_64:** more structs and vectors are passed like clang does it, also on Windows, and `@cVaStart` on Windows is right after large arguments. (#344, #404, #424, #431, #506)
+- **Atomic operations** work with `f16`, and with 128 bits, on x86_64 only if the CPU has `cmpxchg16b`. (#435)
+- **C ABI on aarch64:** unions of floats, structs with aligned floats, and vectors of `bool` are passed like clang does it. (#356)
+- **Wrong code on aarch64:** a tail call with arguments on the stack could overwrite a variable of the caller's caller. Large vectors could lose elements if all registers were in use. (#356)
+- **Wrong code after `try`:** on aarch64, a second use of an error union could read a wrong error. On x86_64, `try` could return a wrong value for arrays such as `[2]u13`, or for small payloads when many other values were in use. (#520, #521)
+- **Comparing optionals:** optionals with more than one level, such as `??u32`, compile. On aarch64, a comparison could change other variables or crash the program, and comparing a `?f64` that is a parameter or a result crashed the compiler. (#455, #529)
+- **`@shlWithOverflow`** on x86_64 could overwrite another variable. Zig 0.17.1 has the same bug. (#507)
+- A `u80` that is read from the address of an `f80` ignores the unused bytes, with all backends. (#374)
+
+### C backend
+
+- On mips, `@reduce(.Max)`, `@reduce(.Min)`, and `std.math.nan` are right for values that are known at compile time. (#376)
+- Comparing optionals with more than one level compiles, and an optional NaN is not equal to itself. (#432)
+- Programs for Windows on Arm link again. (#464)
+- It works for x86_64 with `soft_float`. (#544)
+
 ## v1.0.0-beta.3
 
 Changes since `v1.0.0-beta.2`. Numbers such as (#190) are pull requests of [wazig-dev/wazig](https://github.com/wazig-dev/wazig/pulls?q=is%3Apr).

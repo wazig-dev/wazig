@@ -110,7 +110,7 @@ It includes target-prefixed compiler names such as `wasm32-wasip2-clang` and `wa
 
 Programs for Preview 2 and 3 can use sockets and DNS, if the runtime allows it. For Wasmtime, pass `-S inherit-network=y,allow-ip-name-lookup=y`.
 
-.NET console apps and `HttpClient` work for WASI 0.2 with this layout. `System.Net.Sockets` does not: on WASI 0.2, .NET waits for sockets with internal functions of wasi-libc that wazig does not have. Use WASI 0.3 for sockets, with the experimental support in [cataggar/dotnet-runtime#2](https://github.com/cataggar/dotnet-runtime/pull/2). To publish a ReadyToRun app for WASI 0.2, link with `-Wl,--strip-debug` ([#334](https://github.com/wazig-dev/wazig/issues/334)).
+.NET console apps and `HttpClient` work for WASI 0.2 with this layout. `System.Net.Sockets` does not: on WASI 0.2, .NET waits for sockets with internal functions of wasi-libc that wazig does not have. Use WASI 0.3 for sockets, with the experimental support in [cataggar/dotnet-runtime#2](https://github.com/cataggar/dotnet-runtime/pull/2).
 
 ### Choosing the linker
 
