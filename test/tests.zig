@@ -2701,6 +2701,43 @@ pub fn addCliTests(b: *std.Build) *Step {
         step.dependOn(&run_bad.step);
     }
 
+    if (builtin.os.tag != .windows) {
+        // Test what `zig build` prints for commands that write to stderr.
+        const project = b.addWriteFiles();
+        _ = project.add("build.zig",
+            \\const std = @import("std");
+            \\pub fn build(b: *std.Build) void {
+            \\    const good = b.addSystemCommand(&.{ "sh", "-c", "echo some warning >&2" });
+            \\    good.expectExitCode(0);
+            \\    b.step("good", "").dependOn(&good.step);
+            \\    const bad = b.addSystemCommand(&.{ "sh", "-c", "echo some error >&2; exit 3" });
+            \\    bad.expectExitCode(0);
+            \\    b.step("bad", "").dependOn(&bad.step);
+            \\}
+        );
+
+        const run_good = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "good" });
+        run_good.setCwd(project.getDirectory());
+        run_good.setName("zig build with a warning of a command that succeeds");
+        run_good.expectExitCode(0);
+        run_good.expectStdErrEqual(
+            \\good
+            \\+- run sh stderr
+            \\some warning
+            \\
+            \\
+        );
+        step.dependOn(&run_good.step);
+
+        const run_bad = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "bad" });
+        run_bad.setCwd(project.getDirectory());
+        run_bad.setName("zig build with a command that fails");
+        run_bad.expectExitCode(1);
+        run_bad.expectStdErrMatch("some error");
+        run_bad.expectStdErrMatch("failed command:");
+        step.dependOn(&run_bad.step);
+    }
+
     {
         // Test `zig init -m`.
         const tmp_path = b.tmpPath();
