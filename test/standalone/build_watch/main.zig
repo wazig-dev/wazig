@@ -81,6 +81,27 @@ const macho_build_zig =
     \\}
 ;
 
+const wit_build_zig =
+    \\pub fn build(b: *@import("std").Build) void {
+    \\    for ([_]bool{ false, true }) |incremental| {
+    \\        const app = b.addExecutable(.{
+    \\            .name = if (incremental) "incremental" else "app",
+    \\            .use_llvm = false,
+    \\            .use_lld = false,
+    \\            .root_module = b.createModule(.{
+    \\                .root_source_file = b.path("src/main.zig"),
+    \\                .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasip3 }),
+    \\            }),
+    \\        });
+    \\        app.incremental = incremental;
+    \\        app.entry = .disabled;
+    \\        app.wasi_exec_model = .reactor;
+    \\        app.wit_path = b.path("wit");
+    \\        b.getInstallStep().dependOn(&b.addInstallFile(app.getEmittedBin(), app.name).step);
+    \\    }
+    \\}
+;
+
 const refused_count = 200;
 const refused_build_zig = std.fmt.comptimePrint(
     \\pub fn build(b: *@import("std").Build) void {{
@@ -111,6 +132,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, test_name, "library")) return testLibrary(init, maker, real_compiler, zig_lib);
     if (std.mem.eql(u8, test_name, "macho")) return testMachO(init, maker, real_compiler, zig_lib);
+    if (std.mem.eql(u8, test_name, "wit")) return testWit(init, maker, real_compiler, zig_lib);
     try init.environ_map.put("REAL_COMPILER", real_compiler);
     if (std.mem.eql(u8, test_name, "exit")) return testExit(init, maker, compiler, zig_lib);
     if (std.mem.eql(u8, test_name, "refused")) {
@@ -184,6 +206,62 @@ fn testMachO(init: std.process.Init, maker: []const u8, compiler: []const u8, zi
         } else return fail(io, arena, try arena.print("no result of version {d}", .{version}));
     }
     try checkCompiler(io, arena);
+}
+
+/// The names of parameters are only in the WIT files and in the component.
+fn testWit(init: std.process.Init, maker: []const u8, compiler: []const u8, zig_lib: []const u8) !void {
+    const io = init.io;
+    const arena = init.arena.allocator();
+
+    const cwd: Io.Dir = .cwd();
+    try cwd.createDirPath(io, "src");
+    try cwd.createDirPath(io, "wit/deps");
+    try cwd.writeFile(io, .{ .sub_path = "build.zig", .data = wit_build_zig });
+    try cwd.writeFile(io, .{ .sub_path = "src/main.zig", .data =
+        \\export fn f(_: u32) void {}
+        \\export fn @"a:file/i#f"(_: u32) void {}
+        \\export fn @"a:folder/i#f"(_: u32) void {}
+    });
+    try cwd.writeFile(io, .{ .sub_path = "wit/world.wit", .data = "package a:b; world w { export f: func(world-1: u32); }" });
+    try cwd.writeFile(io, .{ .sub_path = "wit/deps/file.wit", .data = "package a:file; interface i { f: func(file-1: u32); }" });
+
+    var child = try start(init, maker, compiler, zig_lib, .watch, &.{});
+    defer child.kill(io);
+    if (!try areInComponents(io, "world-1", 3000)) return fail(io, arena, "the first update failed");
+    try changeWit(io, arena, "wit/world.wit", "package a:b; world w { export a:file/i; }", "file-1");
+    try changeWit(io, arena, "wit/deps/file.wit", "package a:file; interface i { f: func(file-2: u32); }", "file-2");
+
+    // It needs a package that does not exist yet.
+    try writeFile(io, "wit/world.wit", "package a:b; world w { export a:folder/i; }");
+    try io.sleep(.fromSeconds(3), .awake);
+    try cwd.createDirPath(io, "wit/deps/folder");
+    try changeWit(io, arena, "wit/deps/folder/i.wit", "package a:folder; interface i { f: func(folder-1: u32); }", "folder-1");
+    try changeWit(io, arena, "wit/deps/folder/i.wit", "package a:folder; interface i { f: func(folder-2: u32); }", "folder-2");
+    try checkCompiler(io, arena);
+}
+
+fn changeWit(io: Io, arena: std.mem.Allocator, path: []const u8, data: []const u8, name: []const u8) !void {
+    for (0..100) |_| {
+        try writeFile(io, path, data);
+        if (try areInComponents(io, name, 10)) return;
+    }
+    return fail(io, arena, try arena.print("no result after a change of {s} to: {s}", .{ path, data }));
+}
+
+fn areInComponents(io: Io, name: []const u8, tenths: usize) !bool {
+    next: for (0..tenths) |_| {
+        try io.sleep(.fromMilliseconds(100), .awake);
+        for ([_][]const u8{ "zig-out/app", "zig-out/incremental" }) |path| {
+            const data = Io.Dir.cwd().readFileAlloc(io, path, std.heap.page_allocator, .unlimited) catch |err| switch (err) {
+                error.FileNotFound => continue :next,
+                else => |e| return e,
+            };
+            defer std.heap.page_allocator.free(data);
+            if (std.mem.find(u8, data, name) == null) continue :next;
+        }
+        return true;
+    }
+    return false;
 }
 
 /// A new compiler replaces one that ended, so the results are also right if it crashed.

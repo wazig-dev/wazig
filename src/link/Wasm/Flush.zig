@@ -7,6 +7,7 @@ const Lto = @import("Lto.zig");
 const Object = @import("Object.zig");
 const Report = @import("Report.zig");
 const CustomSections = @import("CustomSections.zig");
+const WitFiles = @import("WitFiles.zig");
 const Optimizer = Wasm.component.Optimizer;
 const MergedStrings = @import("MergedStrings.zig");
 const Compilation = @import("../../Compilation.zig");
@@ -2916,7 +2917,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     } else if (!is_obj and (target.os.tag == .wasip2 or target.os.tag == .wasip3)) {
         var wit_arena_allocator = std.heap.ArenaAllocator.init(gpa);
         defer wit_arena_allocator.deinit();
-        const wit_sources = try readWitSources(wasm, wit_arena_allocator.allocator());
+        const wit_sources = try WitFiles.read(comp, wit_arena_allocator.allocator(), wasm.wit_path, wasm.component_types);
 
         const custom_adapter_bytes = if (wasm.wasi_adapter_path) |adapter_path|
             std.Io.Dir.cwd().readFileAlloc(io, adapter_path, gpa, .unlimited) catch |err|
@@ -2933,6 +2934,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             .wit_source = wit_sources.wit_source,
             .wit_world = wasm.wit_world,
             .component_types = wit_sources.component_types,
+            .wit_deps = wit_sources.wit_deps,
             .custom_adapter_bytes = custom_adapter_bytes,
             .missing_export = &missing_export,
             .component_error = &component_error,
@@ -6128,76 +6130,6 @@ fn appendLeb128(gpa: Allocator, bytes: *ArrayList(u8), value: anytype) Allocator
     defer bytes.* = aw.toArrayList();
     return aw.writer.writeLeb128(value) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
-    };
-}
-
-const WitSources = struct {
-    wit_source: ?[]const u8,
-    component_types: []const []const u8,
-};
-
-/// Reads the files that decide which WIT world a component has.
-pub fn readWitSources(wasm: *const Wasm, arena: Allocator) error{ OutOfMemory, AlreadyReported }!WitSources {
-    const comp = wasm.base.comp;
-    const component_types = try arena.alloc([]const u8, wasm.component_types.len);
-    for (component_types, wasm.component_types) |*source, path| source.* = try readWitPath(comp, arena, path);
-    return .{
-        .wit_source = if (wasm.wit_path) |path| try readWitPath(comp, arena, path) else null,
-        .component_types = component_types,
-    };
-}
-
-fn readWitPath(comp: *Compilation, arena: Allocator, path: []const u8) error{ OutOfMemory, AlreadyReported }![]const u8 {
-    return readWitPathAlloc(comp.io, arena, path) catch |err| switch (err) {
-        error.OutOfMemory => |e| return e,
-        else => |e| return comp.link_diags.fail("failed to read WIT path '{s}': {t}", .{ path, e }),
-    };
-}
-
-fn readWitPathAlloc(io: std.Io, gpa: Allocator, wit_path: []const u8) ![]u8 {
-    return std.Io.Dir.cwd().readFileAlloc(io, wit_path, gpa, .unlimited) catch |err| switch (err) {
-        error.IsDir => {
-            var dir = try std.Io.Dir.cwd().openDir(io, wit_path, .{ .iterate = true });
-            defer dir.close(io);
-            var it = dir.iterate();
-            var names: ArrayList([]u8) = .empty;
-            defer {
-                for (names.items) |n| gpa.free(n);
-                names.deinit(gpa);
-            }
-            while (try it.next(io)) |entry| {
-                if (entry.kind == .file and mem.endsWith(u8, entry.name, ".wit")) {
-                    const duped_name = try gpa.dupe(u8, entry.name);
-                    errdefer gpa.free(duped_name);
-                    try names.append(gpa, duped_name);
-                }
-            }
-            if (names.items.len == 0) return error.FileNotFound;
-            mem.sort([]u8, names.items, {}, struct {
-                fn lessThan(_: void, a: []u8, b: []u8) bool {
-                    return mem.lessThan(u8, a, b);
-                }
-            }.lessThan);
-            const WitSource = Wasm.component.wit.resolver.WitSource;
-            var sources: ArrayList(WitSource) = .empty;
-            defer {
-                for (sources.items) |s| gpa.free(s.text);
-                sources.deinit(gpa);
-            }
-            for (names.items) |name| {
-                const text = try dir.readFileAlloc(io, name, gpa, .unlimited);
-                errdefer gpa.free(text);
-                try sources.append(gpa, .{
-                    .path = name,
-                    .text = text,
-                });
-            }
-            const combined = try Wasm.component.wit.resolver.combineWitSources(gpa, sources.items, wit_path, null);
-            for (combined.paths) |p| gpa.free(p);
-            gpa.free(combined.paths);
-            return combined.text;
-        },
-        else => return err,
     };
 }
 

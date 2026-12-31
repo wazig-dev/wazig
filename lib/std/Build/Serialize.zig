@@ -1317,9 +1317,12 @@ fn addOptionalResolvedTarget(
 }
 
 /// If the given `Step` is a `Step.Compile`, adds any dependencies for that step which
-/// are implied by the module graph rooted at `step.cast(Step.Compile).?.root_module`.
+/// are implied by the module graph rooted at `step.cast(Step.Compile).?.root_module`,
+/// or by fields that `build.zig` sets without a function.
 fn createModuleDependenciesForStep(step: *Step) Allocator.Error!void {
     const root_module = if (step.cast(Step.Compile)) |cs| root: {
+        if (cs.wit_path) |lp| lp.addStepDependencies(step);
+        if (cs.wasi_adapter) |lp| lp.addStepDependencies(step);
         break :root cs.root_module;
     } else return; // not a compile step so no module dependencies
 

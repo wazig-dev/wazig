@@ -2021,26 +2021,15 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
             .{},
         );
     } else {
-        const wit_source = if (wasm.wit_path) |wit_path|
-            readWitPathAlloc(io, gpa, wit_path) catch |err|
-                return diags.fail("failed to read WIT path '{s}': {s}", .{ wit_path, @errorName(err) })
-        else
-            null;
-        defer if (wit_source) |s| gpa.free(s);
-
-        const component_types = try arena.alloc([]const u8, wasm.component_types.len);
-        for (component_types, wasm.component_types) |*source, path| {
-            source.* = readWitPathAlloc(io, arena, path) catch |err|
-                return diags.fail("failed to read WIT path '{s}': {s}", .{ path, @errorName(err) });
-        }
-
+        const wit_sources = try WitFiles.read(comp, arena, wasm.wit_path, wasm.component_types);
         var component_error: []const u8 = undefined;
         var component_options: wasm_component.LinkComponentOptions = .{
             .exec_model = if (comp.config.output_mode == .Lib) .reactor else comp.config.wasi_exec_model,
             .wasi_version = if (target.os.tag == .wasip3) .p3 else .p2,
-            .wit_source = wit_source,
+            .wit_source = wit_sources.wit_source,
             .wit_world = wasm.wit_world,
-            .component_types = component_types,
+            .component_types = wit_sources.component_types,
+            .wit_deps = wit_sources.wit_deps,
             .component_error = &component_error,
         };
 
@@ -2200,7 +2189,7 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
             if (comp.config.wasi_exec_model == .reactor) {
                 try argv.append("--export-if-defined=_initialize");
             }
-            if (wit_source != null or wasm.wit_world != null or component_types.len != 0) {
+            if (wasm.wit_path != null or wasm.wit_world != null or wasm.component_types.len != 0) {
                 const symbols = wasm_component.worldExportSymbols(arena, component_options) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.IncompleteWit => return diags.fail("{s}", .{component_error}),
@@ -2279,6 +2268,8 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
         const shorten_numbers = comp.config.debug_format == .strip;
         const make_component = target.os.tag == .wasip2 or target.os.tag == .wasip3;
         if (shorten_numbers or make_component) component: {
+            // Until the component is written, it is only the core module.
+            errdefer if (make_component) Io.Dir.cwd().deleteFile(io, full_out_path) catch {};
             const linked_bytes = Io.Dir.cwd().readFileAlloc(io, full_out_path, gpa, .unlimited) catch |err|
                 return diags.fail("failed to read core wasm '{s}': {s}", .{ full_out_path, @errorName(err) });
             defer gpa.free(linked_bytes);
@@ -2430,53 +2421,6 @@ fn spawnLldExtra(
     if (result.stderr.len > 0) log.warn("unexpected LLD stderr:\n{s}", .{result.stderr});
 }
 
-fn readWitPathAlloc(io: Io, gpa: Allocator, wit_path: []const u8) ![]u8 {
-    return Io.Dir.cwd().readFileAlloc(io, wit_path, gpa, .unlimited) catch |err| switch (err) {
-        error.IsDir => {
-            var dir = try Io.Dir.cwd().openDir(io, wit_path, .{ .iterate = true });
-            defer dir.close(io);
-            var it = dir.iterate();
-            var names: std.ArrayList([]u8) = .empty;
-            defer {
-                for (names.items) |n| gpa.free(n);
-                names.deinit(gpa);
-            }
-            while (try it.next(io)) |entry| {
-                if (entry.kind == .file and mem.endsWith(u8, entry.name, ".wit")) {
-                    const duped_name = try gpa.dupe(u8, entry.name);
-                    errdefer gpa.free(duped_name);
-                    try names.append(gpa, duped_name);
-                }
-            }
-            if (names.items.len == 0) return error.FileNotFound;
-            mem.sort([]u8, names.items, {}, struct {
-                fn lessThan(_: void, a: []u8, b: []u8) bool {
-                    return mem.lessThan(u8, a, b);
-                }
-            }.lessThan);
-            const WitSource = wasm_component.wit.resolver.WitSource;
-            var sources: std.ArrayList(WitSource) = .empty;
-            defer {
-                for (sources.items) |s| gpa.free(s.text);
-                sources.deinit(gpa);
-            }
-            for (names.items) |name| {
-                const text = try dir.readFileAlloc(io, name, gpa, .unlimited);
-                errdefer gpa.free(text);
-                try sources.append(gpa, .{
-                    .path = name,
-                    .text = text,
-                });
-            }
-            const combined = try wasm_component.wit.resolver.combineWitSources(gpa, sources.items, wit_path, null);
-            for (combined.paths) |p| gpa.free(p);
-            gpa.free(combined.paths);
-            return combined.text;
-        },
-        else => return err,
-    };
-}
-
 const builtin = @import("builtin");
 const std = @import("std");
 const Io = std.Io;
@@ -2495,6 +2439,7 @@ const glibc = @import("../libs/glibc.zig");
 const mingw = @import("../libs/mingw.zig");
 const netbsd = @import("../libs/netbsd.zig");
 const openbsd = @import("../libs/openbsd.zig");
+const WitFiles = @import("Wasm/WitFiles.zig");
 const wasm_component = @import("Wasm/component/root.zig");
 const wasi_libc = @import("../libs/wasi_libc.zig");
 const link = @import("../link.zig");

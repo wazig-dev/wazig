@@ -18,6 +18,7 @@ const Lto = @import("Wasm/Lto.zig");
 const SharedLibrary = @import("Wasm/SharedLibrary.zig");
 pub const StubLibrary = @import("Wasm/StubLibrary.zig");
 const Report = @import("Wasm/Report.zig");
+const WitFiles = @import("Wasm/WitFiles.zig");
 pub const Object = @import("Wasm/Object.zig");
 pub const Flush = @import("Wasm/Flush.zig");
 pub const component = @import("Wasm/component/root.zig");
@@ -5745,7 +5746,7 @@ fn findOptionalExports(wasm: *Wasm) link.Error!void {
     var arena_allocator: std.heap.ArenaAllocator = .init(gpa);
     defer arena_allocator.deinit();
     const arena = arena_allocator.allocator();
-    const sources = try Flush.readWitSources(wasm, arena);
+    const sources = try WitFiles.read(comp, arena, wasm.wit_path, wasm.component_types);
     var component_error: []const u8 = undefined;
     const names = component.worldExportSymbols(arena, .{
         .exec_model = exec_model,
@@ -5753,6 +5754,7 @@ fn findOptionalExports(wasm: *Wasm) link.Error!void {
         .wit_source = sources.wit_source,
         .wit_world = wasm.wit_world,
         .component_types = sources.component_types,
+        .wit_deps = sources.wit_deps,
         .component_error = &component_error,
     }) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,

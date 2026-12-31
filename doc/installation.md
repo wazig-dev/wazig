@@ -187,7 +187,7 @@ Threads on Preview 3 need an option for compiling and linking: `-pthread` for `w
 
 WASI's libc has `dup`, `dup2`, `dup3`, `pipe`, and `pipe2`, but does not support them: they fail with `ENOTSUP`.
 
-To build a component from your own WIT, pass `-mexec-model=reactor`, `-fwit-path=<file or directory>`, and `-fwit-world=<name>`. Name the program's exports like this:
+To build a component from your own WIT, pass `-mexec-model=reactor`, `-fwit-path=<file or directory>`, and `-fwit-world=<name>`. In a directory, the packages that yours needs can be in `deps/<name>.wit` or `deps/<name>/*.wit`. Packages in the binary format (`.wasm` and `.wat`) are ignored there. Name the program's exports like this:
 
 | In the WIT world | Export |
 | --- | --- |

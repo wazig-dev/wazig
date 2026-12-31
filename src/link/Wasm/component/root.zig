@@ -124,6 +124,8 @@ pub const LinkComponentOptions = struct {
     /// WIT sources that each declare a package with one world. The worlds are added to the one that
     /// the options above select, like `wasm-component-ld` does for `--component-type`.
     component_types: []const []const u8 = &.{},
+    /// The packages that the sources above need.
+    wit_deps: []const wit.resolver.WitSource = &.{},
     custom_adapter_bytes: ?[]const u8 = null,
     /// When `linkComponent` fails with `error.MissingWorldExport`, set to the name of the
     /// function that the world exports and the core module does not. Allocated with `gpa`.
@@ -267,12 +269,14 @@ const SelectedWorld = struct {
     is_bundled: bool = true,
     name: []const u8,
     component_types: []const []const u8 = &.{},
+    wit_deps: []const wit.resolver.WitSource = &.{},
 };
 
 /// The world that `opts` names, or the default one for its execution model.
 fn selectWorld(arena: Allocator, opts: LinkComponentOptions, is_p3: bool) !SelectedWorld {
     var world = try selectBaseWorld(arena, opts, is_p3);
     world.component_types = opts.component_types;
+    world.wit_deps = opts.wit_deps;
     return world;
 }
 
@@ -603,7 +607,7 @@ fn encodeWorldWithImports(
     diag: *WorldDiagnostic,
 ) ![]u8 {
     const encode = wit.metadata_encode;
-    if (extra_imports.len == 0 and world.component_types.len == 0) {
+    if (extra_imports.len == 0 and world.component_types.len == 0 and world.wit_deps.len == 0) {
         return encode.encodeWorldFromSourceWithDiag(arena, world.wit_source, world.name, &diag.encoder);
     }
 
@@ -623,6 +627,14 @@ fn encodeWorldWithImports(
         } } });
         try packages.append(arena, component_type);
         try packages.appendSlice(arena, component_type.nested);
+    }
+    for (world.wit_deps) |source| {
+        const package = wit.parser.parse(arena, source.text, null) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            else => |e| return diag.fail("failed to read the WIT package '{s}': {t}", .{ source.path, e }),
+        };
+        try packages.append(arena, package);
+        try packages.appendSlice(arena, package.nested);
     }
 
     var doc = wit.parser.parse(arena, world.wit_source, null) catch return error.InvalidWit;
@@ -1570,6 +1582,37 @@ test "encodeSelectedWorld: adds the worlds of component types to the default wor
 
     options.component_types = &.{"package docs:adder@0.1.0;\nworld a {}\nworld b {}"};
     try testing.expectError(error.ComponentTypeNeedsOneWorld, worldExportSymbols(arena, options));
+}
+
+test "worldExportSymbols: packages that a world needs" {
+    var arena_allocator: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_allocator.deinit();
+    const arena = arena_allocator.allocator();
+
+    const deps = [_]wit.resolver.WitSource{
+        .{ .path = "deps/b-1", .text = "package a:b@1.0.0; interface i { first: func(); }" },
+        .{ .path = "deps/b-2", .text = "package a:b@2.0.0; interface i { second: func(); }" },
+        .{ .path = "deps/c.wit", .text = "package a:c; package a:nested { interface i { third: func(); } }" },
+    };
+    const source = "package a:d; world w { export a:b/i@1.0.0; export a:b/i@2.0.0; export a:nested/i; }";
+    for ([_]LinkComponentOptions{
+        .{ .wit_source = source, .wit_deps = &deps },
+        .{ .component_types = &.{source}, .wit_deps = &deps },
+    }) |options| {
+        const symbols = try worldExportSymbols(arena, options);
+        next: for ([_][]const u8{ "a:b/i@1.0.0#first", "a:b/i@2.0.0#second", "a:nested/i#third" }) |expected| {
+            for (symbols) |symbol| if (std.mem.eql(u8, symbol, expected)) continue :next;
+            return error.TestExpectedEqual;
+        }
+    }
+
+    var message: []const u8 = undefined;
+    try std.testing.expectError(error.IncompleteWit, worldExportSymbols(arena, .{
+        .wit_source = source,
+        .wit_deps = &.{.{ .path = "deps/b.wit", .text = "package a:b@1.0.0; interface i {" }},
+        .component_error = &message,
+    }));
+    try std.testing.expectEqualStrings("failed to read the WIT package 'deps/b.wit': UnexpectedToken", message);
 }
 
 test "linkComponent: keeps functions that the world exports directly when splicing an adapter" {

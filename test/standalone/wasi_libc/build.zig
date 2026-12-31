@@ -64,6 +64,8 @@ pub fn build(b: *std.Build) void {
     addErrnoTests(b, optimize, link_step, run_step);
     addMetadataTests(b, optimize, link_step, run_step);
     addPartOfWasiTests(b, optimize, link_step, run_step);
+    addWitDepsTests(b, optimize, link_step, run_step);
+    addFailedComponentTest(b, run_step);
     addPollReadTests(b, optimize, .wasip2, link_step, run_step);
     addStdinTests(b, optimize, link_step, run_step);
     addFilesTests(b, optimize, link_step, run_step);
@@ -381,6 +383,89 @@ fn addPartOfWasiTests(
         run.expectStdOutEqual("ok\n");
         run_step.dependOn(&run.step);
     }
+}
+
+/// The packages that a WIT package needs are in its folder `deps`. Here, another step writes the files.
+fn addWitDepsTests(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    link_step: *std.Build.Step,
+    run_step: *std.Build.Step,
+) void {
+    const wit = b.addWriteFiles();
+    _ = wit.add("world.wit",
+        \\package test:deps;
+        \\world deps {
+        \\  export test:file/api;
+        \\  export test:versions/api@1.0.0;
+        \\  export test:versions/api@2.0.0;
+        \\  export version: func() -> u32;
+        \\}
+    );
+    _ = wit.add("deps/file.wit", "package test:file; interface api { use test:folder/types.{number}; f: func(n: number); }");
+    _ = wit.add("deps/folder/package.wit", "package test:folder; interface unused {}");
+    _ = wit.add("deps/folder/types.wit", "interface types { type number = u32; }");
+    _ = wit.add("deps/versions-1.0.0.wit", "package test:versions@1.0.0; interface api { version: func() -> u32; }");
+    _ = wit.add("deps/versions-2.0.0/api.wit", "package test:versions@2.0.0; interface api { version: func() -> u64; }");
+    _ = wit.add("deps/README.md", "This is ignored.");
+
+    for ([_]bool{ false, true }) |use_lld| {
+        const exe = b.addExecutable(.{
+            .name = if (use_lld) "wit-deps-lld" else "wit-deps",
+            .root_module = b.createModule(.{
+                .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasip3 }),
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+            .use_lld = use_lld,
+        });
+        exe.wasi_exec_model = .reactor;
+        exe.wit_path = wit.getDirectory();
+        exe.root_module.addCSourceFile(.{ .file = b.path("wit_deps.c") });
+        link_step.dependOn(&exe.step);
+
+        const run = b.addSystemCommand(&(wasmtime_preview3 ++ [_][]const u8{ "--invoke", "version()" }));
+        run.addArtifactArg(exe);
+        run.expectStdOutEqual("3\n");
+        run_step.dependOn(&run.step);
+    }
+
+    const duplicate_wit = b.addWriteFiles();
+    _ = duplicate_wit.add("world.wit", "package test:deps; world deps { export version: func() -> u32; }");
+    _ = duplicate_wit.add("deps/file.wit", "package test:file@1.0.0; interface a {}");
+    _ = duplicate_wit.add("deps/folder/file.wit", "package test:file@1.0.0; interface b {}");
+    const duplicate = b.addExecutable(.{
+        .name = "wit-deps-duplicate",
+        .root_module = b.createModule(.{
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasip3 }),
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    duplicate.wasi_exec_model = .reactor;
+    duplicate.wit_path = duplicate_wit.getDirectory();
+    duplicate.root_module.addCSourceFile(.{ .file = b.path("wit_deps.c") });
+    // Without it, the program is not linked.
+    _ = duplicate.getEmittedBin();
+    duplicate.expect_errors = .{ .contains = "error: the WIT package 'test:file@1.0.0' is defined in two places: '/?/deps/folder'" };
+    link_step.dependOn(&duplicate.step);
+}
+
+/// If making the component fails, LLD's output must not stay there.
+fn addFailedComponentTest(b: *std.Build, run_step: *std.Build.Step) void {
+    const script =
+        \\dir=$(mktemp -d) || exit 1
+        \\"$@" "-femit-bin=$dir/out.wasm" 2>&1 | grep -o "the WIT world exports.*"
+        \\ls "$dir"; rm -r "$dir"
+    ;
+    const run = b.addSystemCommand(&.{
+        "sh",            "-c",                   script, "sh",    b.graph.zig_exe,     "build-exe", "-target",
+        "wasm32-wasip3", "-mexec-model=reactor", "-lc",  "-flld", "-fwit-world=files",
+    });
+    run.addPrefixedFileArg("-fwit-path=", b.path("files.wit"));
+    run.addFileArg(b.path("wit_deps.c"));
+    run.expectStdOutEqual("the WIT world exports 'test-files', but the program does not\n");
+    run_step.dependOn(&run.step);
 }
 
 /// Standard error is the other end of standard input, so the program decides when there is input.

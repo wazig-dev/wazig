@@ -45,6 +45,7 @@ const Builtin = @import("Builtin.zig");
 const LlvmObject = @import("codegen/llvm.zig").Object;
 const dev = @import("dev.zig");
 const Module = @import("Module.zig");
+const WitFiles = @import("link/Wasm/WitFiles.zig");
 
 pub const Config = @import("Compilation/Config.zig");
 
@@ -186,6 +187,11 @@ verbose_llvm_bc: ?[]const u8,
 verbose_llvm_cpu_features: bool,
 verbose_link: bool,
 link_depfile: ?[]const u8,
+/// The paths of `-fwit-path` and `--component-type`.
+wit_paths: []const []const u8,
+/// The files of `wit_paths`. The linker uses what was read for the key in the cache, because the files
+/// can change during an update.
+wit_files: []const WitFiles = &.{},
 disable_c_depfile: bool,
 stack_report: bool,
 debug_compiler_runtime_libs: ?std.lang.Optimize,
@@ -2475,6 +2481,10 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .verbose_llvm_ir = options.verbose_llvm_ir,
             .verbose_llvm_bc = options.verbose_llvm_bc,
             .link_depfile = options.link_depfile,
+            .wit_paths = if (options.wit_path) |wit_path|
+                try mem.concat(arena, []const u8, &.{ &.{wit_path}, options.component_types })
+            else
+                options.component_types,
             .verbose_llvm_cpu_features = options.verbose_llvm_cpu_features,
             .verbose_link = options.verbose_link,
             .disable_c_depfile = options.disable_c_depfile,
@@ -3198,6 +3208,11 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
         tr.* = .init;
     }
 
+    const wit_files = try arena.alloc(WitFiles, comp.wit_paths.len);
+    for (wit_files, comp.wit_paths) |*files, wit_path| files.* = try WitFiles.find(arena, io, wit_path);
+    comp.wit_files = wit_files;
+    defer comp.wit_files = &.{};
+
     var tmp_dir_rand_int: u64 = undefined;
     var tmp_dir_needs_delete = false;
     var man: Cache.Manifest = undefined;
@@ -3250,6 +3265,7 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
             if (status == .hit and !ignore_hit) {
                 // In this case the cache hit contains the full set of file system inputs. Nice!
                 if (comp.file_system_inputs) |buf| try man.populateFileSystemInputs(buf);
+                try comp.appendWitInputs(arena);
                 if (comp.parent_whole_cache) |pwc| {
                     try pwc.mutex.lock(io);
                     defer pwc.mutex.unlock(io);
@@ -3345,6 +3361,7 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
     if (comp.bin_file) |lf| if (lf.cast(.wasm)) |wasm| {
         for (wasm.thin_members.items) |member| try comp.appendLinkerFileSystemInput(member.path);
     };
+    try comp.appendWitInputs(arena);
 
     // For compiling Win32 resources, we rely on the cache hash system to avoid duplicating work.
     // Add a Job for each Win32 resource file.
@@ -3493,6 +3510,7 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
         .none, .incremental => try flush(comp, arena),
         .whole => |whole| {
             if (comp.file_system_inputs) |buf| try man.populateFileSystemInputs(buf);
+            try comp.appendWitInputs(arena);
             if (comp.parent_whole_cache) |pwc| {
                 try pwc.mutex.lock(io);
                 defer pwc.mutex.unlock(io);
@@ -3651,6 +3669,26 @@ pub fn appendLinkerFileSystemInput(comp: *Compilation, path: Cache.Path) Allocat
     });
     defer resolved.deinit(comp.gpa);
     try comp.appendFileSystemInput(resolved);
+}
+
+/// Appends the WIT files that the linker reads, and the folders in which it looks for them.
+fn appendWitInputs(comp: *Compilation, arena: Allocator) Allocator.Error!void {
+    if (comp.file_system_inputs == null) return;
+    for (comp.wit_files) |wit_files| {
+        for (wit_files.packages) |package| {
+            for (package.files) |file| try comp.appendLinkerFileSystemInput(.initCwd(file.path));
+        }
+        // The linker reports it, and `zig build` waits for a change.
+        if (wit_files.failure) |failure| try comp.appendLinkerFileSystemInput(.initCwd(failure.path));
+        // A dependency file has no use for a folder, because the output can be in it.
+        if (comp.link_depfile != null) continue;
+        for (wit_files.directories) |directory| {
+            const resolved: Path = try .fromUnresolved(arena, comp.dirs, &.{directory});
+            // For `zig build`, the file `.` stands for everything in the folder.
+            const sub_path = try fs.path.join(arena, &.{ resolved.sub_path, "." });
+            try comp.appendFileSystemInput(.{ .root = resolved.root, .sub_path = sub_path });
+        }
+    }
 }
 
 fn queueCObjects(comp: *Compilation) Allocator.Error!void {
@@ -3989,10 +4027,10 @@ fn replaceExistingCacheDirFiles(
 /// to remind the programmer to update multiple related pieces of code that
 /// are in different locations. Bump this number when adding or deleting
 /// anything from the link cache manifest.
-pub const link_hash_implementation_version = 15;
+pub const link_hash_implementation_version = 16;
 
 fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifest) !void {
-    comptime assert(link_hash_implementation_version == 15);
+    comptime assert(link_hash_implementation_version == 16);
 
     if (comp.zcu) |zcu| {
         // No need to hash the actual file contents here because it is
@@ -4079,12 +4117,18 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
         _ = try man.addInputPath(linker_script, .{});
     }
     try man.addInputPathOptional(opts.version_script, .{});
-    man.hash.addOptionalBytes(opts.wit_path);
-    man.hash.addOptionalBytes(opts.wit_world);
-    man.hash.add(opts.component_types.len);
-    for (opts.component_types) |component_type| {
-        _ = try man.addInputPath(.initCwd(component_type), .{});
+    man.hash.add(opts.wit_path != null);
+    man.hash.add(comp.wit_files.len);
+    for (comp.wit_files) |wit_files| {
+        // The linker reports a failure, and errors are not cached.
+        man.hash.add(wit_files.failure != null);
+        man.hash.add(wit_files.packages.len);
+        for (wit_files.packages) |package| {
+            man.hash.add(package.files.len);
+            for (package.files) |file| man.hash.addBytes(file.text);
+        }
     }
+    man.hash.addOptionalBytes(opts.wit_world);
     try man.addInputPathOptional(if (opts.wasi_adapter_path) |p| .initCwd(p) else null, .{});
     man.hash.add(opts.allow_undefined_version);
     man.hash.addOptional(opts.enable_new_dtags);

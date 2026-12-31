@@ -25,6 +25,8 @@ root_module: *Module,
 name: []const u8,
 linker_script: ?LazyPath = null,
 version_script: ?LazyPath = null,
+/// (WASI) A WIT file, or a folder with the WIT files of a package. The packages that it needs can be
+/// in its folder `deps`, as `deps/<name>.wit` or `deps/<name>/*.wit`, but not as `.wasm` or `.wat`.
 wit_path: ?LazyPath = null,
 wit_world: ?[]const u8 = null,
 wasi_adapter: ?LazyPath = null,
