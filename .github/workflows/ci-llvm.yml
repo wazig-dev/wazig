@@ -225,6 +225,7 @@ jobs:
             -Dtest-filter=change_needed_archive_members \
             -Dtest-filter=change_section_array \
             -Dtest-filter=change_section_flags \
+            -Dtest-filter=change_threadlocal \
             -Dtest-filter=change_undefined_symbols \
             -Dtest-filter=change_constructors
 

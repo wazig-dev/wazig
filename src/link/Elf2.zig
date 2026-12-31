@@ -483,6 +483,7 @@ const Node = union(enum) {
 const InputSection = struct {
     input: Node.InputIndex,
     file_location: MappedFile.Node.FileLocation,
+    /// See `computeNodeVAddr`.
     vaddr: u64,
     /// The node corresponding to this input section.
     node: MappedFile.Node.Index,
@@ -1809,19 +1810,12 @@ const SymbolReloc = struct {
                         });
                     },
                     .sparc_le_hix22 => {
-                        const tls_phndx = elf.getNode(elf.ni.tls.unwrap().?).segment;
-                        const tls_size: u64 = switch (elf.phdrSlice()) {
-                            inline else => |phdr| tls_size: {
-                                assert(elf.targetLoad(&phdr[tls_phndx].type) == .TLS);
-                                break :tls_size elf.targetLoad(&phdr[tls_phndx].memsz);
-                            },
-                        };
                         const dest_ptr: *align(1) packed struct(u32) {
                             imm22: u22,
                             b22_31: u10,
                         } = @ptrCast(dest_slice);
                         elf.targetStore(dest_ptr, .{
-                            .imm22 = @truncate(~(target.value(elf) +% normal_addend -% tls_size) >> 10),
+                            .imm22 = @truncate(~elf.tpOffset(target.value(elf) +% normal_addend) >> 10),
                             .b22_31 = elf.targetLoad(dest_ptr).b22_31,
                         });
                     },
@@ -1990,20 +1984,7 @@ const SymbolReloc = struct {
                 break :type plt_entry_addr +% addend -% dest_vaddr;
             },
             .dtpoff => reloc.target.value(elf) +% addend,
-            .tpoff => switch (elf.targetTlsVariant()) {
-                .I_original => |tls| tls.tcb_size +% reloc.target.value(elf) +% addend,
-                .I_modified => |tls| 0 -% tls.tp_off +% reloc.target.value(elf) +% addend,
-                .II => {
-                    const tls_phndx = elf.getNode(elf.ni.tls.unwrap().?).segment;
-                    const tls_size: u64 = switch (elf.phdrSlice()) {
-                        inline else => |phdr| tls_size: {
-                            assert(elf.targetLoad(&phdr[tls_phndx].type) == .TLS);
-                            break :tls_size elf.targetLoad(&phdr[tls_phndx].memsz);
-                        },
-                    };
-                    break :type reloc.target.value(elf) +% addend -% tls_size;
-                },
-            },
+            .tpoff => elf.tpOffset(reloc.target.value(elf) +% addend),
             .size => reloc.target.size(elf) +% addend,
             .special => return reloc.type.action.special.applyInner(
                 elf,
@@ -5695,8 +5676,10 @@ fn initHeaders(
         elf.phdrs.items[phndx.relro] = .wrap(elf.ni.data_rel_ro);
 
         if (comp.config.any_non_single_threaded) {
+            // Only relocations at runtime write to the initial values of thread-local variables.
+            const parent_ni = if (have_dynamic) elf.ni.data_rel_ro else elf.ni.rodata;
             elf.ni.tls = .wrap(elf.addNodeAssumeCapacity(
-                try elf.ni.rodata.addFloatingChild(gpa, &elf.mf, .{
+                try parent_ni.addFloatingChild(gpa, &elf.mf, .{
                     .alignment = node_block_align,
                     .moved = true,
                     .bubbles_moved = false,
@@ -6808,6 +6791,8 @@ fn getNodeShndx(elf: *const Elf, ni: MappedFile.Node.Index) Section.Index {
         },
     };
 }
+/// Returns the address of `ni`. In a TLS section, that is where the initial value is, so a relocation in
+/// `ni` needs this address. `computeNodeVAddr` is for the symbols in `ni`.
 fn getNodeVAddr(elf: *Elf, ni: MappedFile.Node.Index) u64 {
     return switch (elf.getNode(ni)) {
         .deleted,
@@ -6822,12 +6807,12 @@ fn getNodeVAddr(elf: *Elf, ni: MappedFile.Node.Index) u64 {
         .copied_global,
         => unreachable,
         .section, .section_manual_size => |shndx| shndx.vaddr(elf),
-        .input_section => |isi| isi.ptrConst(elf).vaddr,
+        .input_section => |isi| elf.tlsBaseVAddr(elf.getNodeShndx(ni)) + isi.ptrConst(elf).vaddr,
         inline .nav,
         .uav,
         .lazy_code,
         .lazy_const_data,
-        => |i| Symbol.Id.local(i.symbol(elf)).value(elf),
+        => |i| elf.tlsBaseVAddr(elf.getNodeShndx(ni)) + Symbol.Id.local(i.symbol(elf)).value(elf),
         .debug_shared,
         .debug_addr,
         .eh_frame_footer,
@@ -6850,6 +6835,20 @@ fn getNodeVAddr(elf: *Elf, ni: MappedFile.Node.Index) u64 {
         => elf.computeNodeVAddr(ni),
     };
 }
+/// If `shndx` is a TLS section, returns the address of the TLS segment, because the values of symbols in
+/// the section are relative to that. Otherwise, returns 0.
+fn tlsBaseVAddr(elf: *Elf, shndx: Section.Index) u64 {
+    if (!shndx.flags(elf).TLS) return 0;
+    return switch (elf.getNode(elf.ni.tls.unwrap().?)) {
+        else => unreachable,
+        .elf => 0, // relocatables have no segments, and no addresses
+        .segment => |phndx| switch (elf.phdrSlice()) {
+            inline else => |phdr| elf.targetLoad(&phdr[phndx].vaddr),
+        },
+    };
+}
+/// Returns the value of a symbol at the start of `ni`: the address, or the offset in the TLS block if
+/// `ni` is in a TLS section.
 fn computeNodeVAddr(elf: *Elf, ni: MappedFile.Node.Index) u64 {
     const parent_ni = ni.parent(&elf.mf).unwrap().?;
     const parent_vaddr = parent_vaddr: switch (elf.getNode(parent_ni)) {
@@ -6864,7 +6863,11 @@ fn computeNodeVAddr(elf: *Elf, ni: MappedFile.Node.Index) u64 {
         .segment => |phndx| switch (elf.phdrSlice()) {
             inline else => |phdr| elf.targetLoad(&phdr[phndx].vaddr),
         },
-        .section, .section_manual_size => |shndx| if (shndx == elf.shndx.tdata) 0 else shndx.vaddr(elf),
+        .section, .section_manual_size => |shndx| {
+            if (!shndx.flags(elf).TLS or elf.ehdrType() == .REL) break :parent_vaddr shndx.vaddr(elf);
+            const segment_offset, _ = parent_ni.location(&elf.mf).resolve(&elf.mf);
+            break :parent_vaddr segment_offset;
+        },
         .input_section, .copied_global => unreachable,
         inline .nav,
         .uav,
@@ -7212,12 +7215,28 @@ fn targetTlsVariant(elf: *const Elf) union(enum) {
 } {
     return switch (elf.ehdrMachine()) {
         .AARCH64 => .{ .I_original = .{ .tcb_size = 2 * elf.targetPtrSize() } },
-        .LOONGARCH => .{ .I_original = .{ .tcb_size = elf.targetPtrSize() } },
         .PPC64 => .{ .I_modified = .{ .tp_off = 0x7000 } },
-        .RISCV => .{ .I_modified = .{ .tp_off = 0 } },
+        .LOONGARCH, .RISCV => .{ .I_modified = .{ .tp_off = 0 } },
         .SPARCV9 => .II,
         .X86_64 => .II,
     };
+}
+/// Turns an offset in the TLS block of the executable, such as the value of a TLS symbol, into the
+/// offset from the thread pointer.
+fn tpOffset(elf: *Elf, tls_offset: u64) u64 {
+    switch (elf.targetTlsVariant()) {
+        .I_original => |tls| return tls_offset +% tls.tcb_size,
+        .I_modified => |tls| return tls_offset -% tls.tp_off,
+        .II => {
+            const tls_phndx = elf.getNode(elf.ni.tls.unwrap().?).segment;
+            switch (elf.phdrSlice()) {
+                inline else => |phdr| {
+                    assert(elf.targetLoad(&phdr[tls_phndx].type) == .TLS);
+                    return tls_offset -% elf.targetLoad(&phdr[tls_phndx].memsz);
+                },
+            }
+        },
+    }
 }
 const PltInfo = struct {
     /// If not `null`, there is a `.got.plt` section containing the target addresses, and the PLT
@@ -10825,7 +10844,6 @@ fn addRelocAssumeCapacity(
                 // Relaxable versions of other relocations. Since we don't yet implement relaxation,
                 // just use the handling for the non-relaxable versions.
                 .TLS_LE_LO12_R => continue :rel_type .TLS_LE_LO12,
-                .TLS_LE_HI20_R => continue :rel_type .TLS_LE_HI20,
 
                 // zig fmt: off
                 .@"32"        => try elf.addSymbolRelocAssumeCapacity(node, offset, target, addend, .simple(.abs, .{ .dest = .@"32",        .cast = .unsigned, .shift = .@"0" })),
@@ -10848,6 +10866,8 @@ fn addRelocAssumeCapacity(
 
                 .TLS_LE_LO12   => try elf.addSymbolRelocAssumeCapacity(node, offset, target, addend, .simple(.tpoff, .{ .dest = .@"32[21:10]", .cast = .trunc,    .shift = .@"0" })),
                 .TLS_LE_HI20   => try elf.addSymbolRelocAssumeCapacity(node, offset, target, addend, .simple(.tpoff, .{ .dest = .@"32[24:5]",  .cast = .trunc,    .shift = .@"12" })),
+                // `TLS_LE_LO12_R` is for an instruction which sign-extends it, unlike `TLS_LE_LO12`.
+                .TLS_LE_HI20_R => try elf.addSymbolRelocAssumeCapacity(node, offset, target, addend + 0x800, .simple(.tpoff, .{ .dest = .@"32[24:5]", .cast = .trunc, .shift = .@"12" })),
                 .TLS_LE64_LO20 => try elf.addSymbolRelocAssumeCapacity(node, offset, target, addend, .simple(.tpoff, .{ .dest = .@"32[24:5]",  .cast = .trunc,    .shift = .@"32" })),
                 .TLS_LE64_HI12 => try elf.addSymbolRelocAssumeCapacity(node, offset, target, addend, .simple(.tpoff, .{ .dest = .@"32[21:10]", .cast = .unsigned, .shift = .@"52" })),
 
@@ -11548,15 +11568,7 @@ fn updateGotEntry(elf: *Elf, got_index: usize) void {
         .tpoff => |sym_id| val: {
             // Only the executable's per-module TLS block is at a known offset from the TLS pointer.
             if (elf.base.comp.config.output_mode == .Exe and elf.classifySymbolValue(sym_id) != .dynamic) {
-                const tls_phndx = elf.getNode(elf.ni.tls.unwrap().?).segment;
-                const tls_size: u64 = switch (elf.phdrSlice()) {
-                    inline else => |phdr| tls_size: {
-                        assert(elf.targetLoad(&phdr[tls_phndx].type) == .TLS);
-                        break :tls_size elf.targetLoad(&phdr[tls_phndx].memsz);
-                    },
-                };
-                const sym_value = sym_id.value(elf);
-                break :val .{ .signed = @bitCast(sym_value -% tls_size) };
+                break :val .{ .signed = @bitCast(elf.tpOffset(sym_id.value(elf))) };
             }
             switch (sym_id.unwrap()) {
                 .global => |gsi| if (gsi.dynsymIndex(elf)) |dynsym_index| {
@@ -13179,7 +13191,7 @@ fn flushMoved(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!void
                 }
             }
 
-            elf.flushMovedNodeRelocs(ni, new_section_addr, .{
+            elf.flushMovedNodeRelocs(ni, elf.getNodeVAddr(ni), .{
                 .first_symbol_reloc = isi.ptrConst(elf).first_symbol_reloc,
                 .first_got_reloc = isi.ptrConst(elf).first_got_reloc,
             });
@@ -13206,7 +13218,7 @@ fn flushMoved(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!void
                     Symbol.Id.global(gsi).flushMoved(elf, new_addr);
                 }
             }
-            elf.flushMovedNodeRelocs(ni, new_addr, .{
+            elf.flushMovedNodeRelocs(ni, elf.getNodeVAddr(ni), .{
                 .first_symbol_reloc = mi.firstSymbolReloc(elf),
                 .skip_symbol_relocs = switch (tag) {
                     else => comptime unreachable,

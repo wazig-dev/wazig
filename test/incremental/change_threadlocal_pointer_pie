@@ -1,0 +1,136 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+#skip wasm32-wasi-none-incremental-llvm-old-nopic
+
+#exe {
+-fPIC
+-fPIE
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const variables = @import("variables.zig");
+
+pub fn main() !void {
+    try print();
+    const thread = try std.Thread.spawn(.{}, print, .{});
+    thread.join();
+}
+
+fn print() !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{d} {s} {d}", .{ variables.pointer.*, variables.slice, variables.function() });
+    for (&variables.array) |pointer| try stdout.interface.print(" {d}", .{pointer.*});
+    try stdout.interface.writeAll("\n");
+}
+#}
+
+#write variables.zig {
+pub threadlocal var pointer: *const u32 = &one;
+pub threadlocal var slice: []const u8 = "one";
+pub threadlocal var function: *const fn () u32 = &first;
+pub threadlocal var array = [_]*const u32{&one};
+
+const one: u32 = 1;
+var two: u32 = 2;
+fn first() u32 {
+    return 1;
+}
+fn second() u32 {
+    return 2;
+}
+#}
+#update
+#check stdout {
+1 one 1 1
+1 one 1 1
+#}
+
+#write variables.zig {
+pub threadlocal var pointer: *const u32 = &two;
+pub threadlocal var slice: []const u8 = "the second";
+pub threadlocal var function: *const fn () u32 = &second;
+pub threadlocal var array = [_]*const u32{&two};
+
+const one: u32 = 1;
+var two: u32 = 2;
+fn first() u32 {
+    return 1;
+}
+fn second() u32 {
+    return 2;
+}
+#}
+#update {
+change all pointers#}
+#check stdout {
+2 the second 2 2
+2 the second 2 2
+#}
+
+#write variables.zig {
+pub threadlocal var pointer: *const u32 = &two;
+pub threadlocal var slice: []const u8 = "the second";
+pub threadlocal var function: *const fn () u32 = &second;
+pub threadlocal var array: [1024]*const u32 = @splat(&two);
+
+const one: u32 = 1;
+var two: u32 = 3;
+fn first() u32 {
+    return 1;
+}
+fn second() u32 {
+    return 2;
+}
+#}
+#write main.zig {
+const std = @import("std");
+const variables = @import("variables.zig");
+
+pub fn main() !void {
+    try print();
+    const thread = try std.Thread.spawn(.{}, print, .{});
+    thread.join();
+}
+
+fn print() !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{d} {s} {d}", .{ variables.pointer.*, variables.slice, variables.function() });
+    var sum: u32 = 0;
+    for (&variables.array) |pointer| sum += pointer.*;
+    try stdout.interface.print(" {d}\n", .{sum});
+}
+#}
+#update {
+make the array much larger#}
+#check stdout {
+3 the second 2 3072
+3 the second 2 3072
+#}
+
+#write variables.zig {
+pub threadlocal var pointer: *const u32 linksection("threads") = &one;
+pub threadlocal var slice: []const u8 linksection("threads") = "third";
+pub threadlocal var function: *const fn () u32 = &first;
+pub threadlocal var array = [_]*const u32{&two};
+
+const one: u32 = 1;
+var two: u32 = 2;
+fn first() u32 {
+    return 1;
+}
+fn second() u32 {
+    return 2;
+}
+#}
+#update {
+move variables to another section#}
+#check stdout {
+1 third 1 2
+1 third 1 2
+#}
