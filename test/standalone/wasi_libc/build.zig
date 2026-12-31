@@ -68,6 +68,7 @@ pub fn build(b: *std.Build) void {
     addWitDepsTests(b, optimize, link_step, run_step);
     addFailedComponentTest(b, run_step);
     addWorldItemsTests(b, optimize, link_step, run_step);
+    addWitErrorTests(b, optimize, link_step);
     addPollReadTests(b, optimize, .wasip2, link_step, run_step);
     addStdinTests(b, optimize, link_step, run_step);
     addFilesTests(b, optimize, link_step, run_step);
@@ -551,6 +552,31 @@ fn addWorldItemsTests(
             run.expectStdOutEqual(call[1]);
             run_step.dependOn(&run.step);
         }
+    }
+}
+
+/// A message says where the mistake in the WIT files is.
+fn addWitErrorTests(b: *std.Build, optimize: std.builtin.OptimizeMode, link_step: *std.Build.Step) void {
+    const files = b.addWriteFiles();
+    _ = files.add("wit/interface.wit", "interface i {\n    f: func( -> s32;\n}\n");
+    _ = files.add("wit/world.wit", "package a:b;\n\nworld w {\n    export i;\n}\n");
+    for ([_]bool{ false, true }) |use_lld| {
+        const exe = b.addExecutable(.{
+            .name = if (use_lld) "wit-error-lld" else "wit-error",
+            .root_module = b.createModule(.{
+                .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasip3 }),
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+            .use_lld = use_lld,
+        });
+        exe.wasi_exec_model = .reactor;
+        exe.wit_path = files.getDirectory().path(b, "wit");
+        exe.root_module.addCSourceFile(.{ .file = b.path("world_items.c") });
+        // Without it, the program is not linked.
+        _ = exe.getEmittedBin();
+        exe.expect_errors = .{ .contains = "interface.wit:2:14: expected the name of a parameter or `)`, found `->`" };
+        link_step.dependOn(&exe.step);
     }
 }
 

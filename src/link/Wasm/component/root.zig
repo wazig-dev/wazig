@@ -150,6 +150,42 @@ const WorldDiagnostic = struct {
         return error.IncompleteWit;
     }
 
+    /// Like `fail`, but starts with the position of `part` if it is a part of the WIT files.
+    fn failAt(
+        diag: *const WorldDiagnostic,
+        part: []const u8,
+        comptime fmt: []const u8,
+        args: anytype,
+    ) error{ OutOfMemory, IncompleteWit } {
+        const location = diag.locate(part) orelse return diag.fail(fmt, args);
+        return diag.fail("{s}:{d}:{d}: " ++ fmt, .{ location.path, location.line, location.column } ++ args);
+    }
+
+    fn locate(diag: *const WorldDiagnostic, part: []const u8) ?wit.resolver.Location {
+        if (diag.opts.wit_source) |source| if (wit.resolver.locate(source, part)) |location| return location;
+        for (diag.opts.component_types) |source| if (wit.resolver.locate(source, part)) |location| return location;
+        for (diag.opts.wit_deps) |source| if (wit.resolver.locate(source.text, part)) |location| return location;
+        return null;
+    }
+
+    /// Parses one of the WIT sources of `opts`, or a bundled one.
+    fn parse(diag: *const WorldDiagnostic, arena: Allocator, source: []const u8) !wit.ast.Document {
+        var syntax: wit.parser.ParseDiagnostic = .{};
+        const doc = wit.parser.parse(arena, source, &syntax) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            else => return diag.failAt(syntax.at, "{s}", .{syntax.msg}),
+        };
+        if (doc.package == null and doc.items.len != 0) {
+            const name = switch (doc.items[0]) {
+                .interface => |interface| interface.name,
+                .world => |world| world.name,
+                .use => |use| use.from.name,
+            };
+            return diag.failAt(name, "the WIT needs `package <namespace>:<name>;` at the start", .{});
+        }
+        return doc;
+    }
+
     /// Where a world or an interface is that was not found.
     fn searched(diag: *const WorldDiagnostic) []const u8 {
         return if (diag.opts.wit_source == null and diag.opts.component_types.len == 0)
@@ -162,15 +198,18 @@ const WorldDiagnostic = struct {
         diag: *const WorldDiagnostic,
         unusable: wit.metadata_encode.UnusableType,
     ) error{ OutOfMemory, IncompleteWit } {
-        if (unusable.consumer_is_world) return diag.fail(
+        if (unusable.consumer_is_world) return diag.failAt(
+            unusable.at,
             "the world '{s}' uses the type '{s}' of '{s}', but that interface does not have it",
             .{ unusable.consumer, unusable.name, unusable.source },
         );
-        if (!unusable.consumer_is_bundled) return diag.fail(
+        if (!unusable.consumer_is_bundled) return diag.failAt(
+            unusable.at,
             "the interface '{s}' uses the type '{s}' of '{s}', but that interface does not have it",
             .{ unusable.consumer, unusable.name, unusable.source },
         );
-        return diag.fail(
+        return diag.failAt(
+            unusable.at,
             "the program needs the bundled interface '{s}', which uses the type '{s}' of '{s}', but the WIT files define {s}",
             .{ unusable.consumer, unusable.name, unusable.source, switch (unusable.problem) {
                 .missing => "that interface without it",
@@ -605,10 +644,13 @@ fn encodeSelectedWorld(
     diag: *WorldDiagnostic,
 ) ![]u8 {
     return encodeWorldWithImports(arena, world, extra_imports, diag) catch |err| switch (err) {
-        error.UnknownWorld => diag.fail("the world '{s}' is {s}", .{ diag.encoder.world.?, diag.searched() }),
-        error.UnknownInterface => diag.fail("the interface '{s}', which {s} needs, is {s}", .{
+        error.UnknownWorld => diag.failAt(diag.encoder.at, "the world '{s}' is {s}", .{
+            diag.encoder.world.?, diag.searched(),
+        }),
+        error.UnknownInterface => diag.failAt(diag.encoder.at, "the interface '{s}', which {s} needs, is {s}", .{
             diag.encoder.interface.?, diag.encoder.referenced_by.?, diag.searched(),
         }),
+        error.InvalidWit, error.IncludeCycle => |e| diag.failAt(diag.encoder.at, "{s}", .{diag.encoder.message orelse return e}),
         else => |e| e,
     };
 }
@@ -620,14 +662,15 @@ fn encodeWorldWithImports(
     diag: *WorldDiagnostic,
 ) ![]u8 {
     const encode = wit.metadata_encode;
+    var doc = try diag.parse(arena, world.wit_source);
     if (extra_imports.len == 0 and world.component_types.len == 0 and world.wit_deps.len == 0) {
-        return encode.encodeWorldFromSourceWithDiag(arena, world.wit_source, world.name, &diag.encoder);
+        return encode.encodeWorldFromDocument(arena, doc, world.name, &diag.encoder);
     }
 
     var includes: std.ArrayList(wit.ast.WorldItem) = .empty;
     var packages: std.ArrayList(wit.ast.Document) = .empty;
     for (world.component_types) |source| {
-        const component_type = wit.parser.parse(arena, source, null) catch return error.InvalidWit;
+        const component_type = try diag.parse(arena, source);
         var name: ?[]const u8 = null;
         for (component_type.items) |item| {
             if (item != .world) continue;
@@ -642,15 +685,11 @@ fn encodeWorldWithImports(
         try packages.appendSlice(arena, component_type.nested);
     }
     for (world.wit_deps) |source| {
-        const package = wit.parser.parse(arena, source.text, null) catch |err| switch (err) {
-            error.OutOfMemory => |e| return e,
-            else => |e| return diag.fail("failed to read the WIT package '{s}': {t}", .{ source.path, e }),
-        };
+        const package = try diag.parse(arena, source.text);
         try packages.append(arena, package);
         try packages.appendSlice(arena, package.nested);
     }
 
-    var doc = wit.parser.parse(arena, world.wit_source, null) catch return error.InvalidWit;
     doc.is_bundled = world.is_bundled;
     const resolver = wit.resolver.finishWithEmbedded(arena, doc, packages.items) catch return error.InvalidWit;
     diag.resolver = resolver;
@@ -1635,13 +1674,58 @@ test "worldExportSymbols: packages that a world needs" {
         }
     }
 
+    const wrong_file: wit.resolver.WitSource = .{ .path = "deps/b.wit", .text = "package a:b@1.0.0; interface i { f }" };
     var message: []const u8 = undefined;
     try std.testing.expectError(error.IncompleteWit, worldExportSymbols(arena, .{
         .wit_source = source,
-        .wit_deps = &.{.{ .path = "deps/b.wit", .text = "package a:b@1.0.0; interface i {" }},
+        .wit_deps = &.{.{ .path = wrong_file.path, .text = try wit.resolver.combineWitSources(arena, &.{wrong_file}) }},
         .component_error = &message,
     }));
-    try std.testing.expectEqualStrings("failed to read the WIT package 'deps/b.wit': UnexpectedToken", message);
+    try std.testing.expectEqualStrings("deps/b.wit:1:36: expected `:`, found `}`", message);
+}
+
+test "worldExportSymbols: says where a mistake in the WIT is" {
+    const testing = std.testing;
+    var arena_allocator: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_allocator.deinit();
+    const arena = arena_allocator.allocator();
+
+    var message: []const u8 = "";
+    try testing.expectError(error.IncompleteWit, worldExportSymbols(arena, .{
+        .wit_source = try wit.resolver.combineWitSources(arena, &.{.{ .path = "w.wit", .text = "world w { }" }}),
+        .component_error = &message,
+    }));
+    try testing.expectEqualStrings("w.wit:1:7: the WIT needs `package <namespace>:<name>;` at the start", message);
+
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "world w { export f: func( -> s32; }", "w.wit:1:27: expected the name of a parameter or `)`, found `->`" },
+        .{ "package a:c;", "w.wit:1:9: the package is 'a:c', but in 'a.wit', it is 'a:b'" },
+        .{ "world w { export i; import f: func(x: r); }", "w.wit:1:39: the type 'r' does not exist" },
+        .{ "world w { record a { b: b } record b { c: c } }", "w.wit:1:43: the type 'c' does not exist" },
+        .{ "world w { record a { b: b } record b { a: a } }", "w.wit:1:25: the type 'b' contains itself" },
+        .{ "world w { type t = u8; import f: func(x: borrow<t>); }", "w.wit:1:49: the type 't' is not a resource" },
+        .{ "world w { type t = u8; type t = u8; }", "w.wit:1:29: there is more than one type 't'" },
+        .{ "world w { resource r; import f: func() -> borrow<r>; }", "w.wit:1:30: the result of the function 'f' has a `borrow`" },
+        .{ "world w { include w; }", "w.wit:1:19: the world 'w' includes itself" },
+        .{ "world w { include v; }", "w.wit:1:19: the world 'a:b/v' is neither in the WIT files nor in the bundled WASI packages" },
+    }) |case| {
+        const text, const expected = case;
+        errdefer std.debug.print("{s}\n", .{text});
+        const source = try wit.resolver.combineWitSources(arena, &.{
+            .{ .path = "a.wit", .text = "package a:b; interface i { }" },
+            .{ .path = "w.wit", .text = text },
+        });
+        for ([_]LinkComponentOptions{
+            .{ .wit_source = source, .wit_world = "w" },
+            .{ .component_types = &.{source} },
+        }) |options| {
+            message = "";
+            var with_message = options;
+            with_message.component_error = &message;
+            try testing.expectError(error.IncompleteWit, worldExportSymbols(arena, with_message));
+            try testing.expectEqualStrings(expected, message);
+        }
+    }
 }
 
 test "linkComponent: keeps functions that the world exports directly when splicing an adapter" {
@@ -1879,11 +1963,11 @@ test "linkComponent: WIT files that define a part of a WASI package" {
         },
         .{
             .wit = "package wasi:clocks@0.3.0 { interface types { } } world w { import wasi:clocks/nope@0.3.0; }",
-            .message = "the interface 'wasi:clocks/nope@0.3.0', which world 'w' needs, is neither in the WIT files nor in the bundled WASI packages",
+            .message = "w.wit:1:93: the interface 'wasi:clocks/nope@0.3.0', which world 'w' needs, is neither in the WIT files nor in the bundled WASI packages",
         },
         .{
             .wit = "package wasi:clocks@0.3.0 { interface types { } } world w { include wasi:clocks/nope@0.3.0; }",
-            .message = "the world 'wasi:clocks/nope@0.3.0' is neither in the WIT files nor in the bundled WASI packages",
+            .message = "w.wit:1:94: the world 'wasi:clocks/nope@0.3.0' is neither in the WIT files nor in the bundled WASI packages",
         },
         .{
             .wit = "interface i { } world w { }",
@@ -1898,7 +1982,7 @@ test "linkComponent: WIT files that define a part of a WASI package" {
         .{
             .wit = "interface a { } interface i { use a.{duration}; get-resolution: func() -> duration; } world w { import i; }",
             .interface = "t:t/i",
-            .message = "the interface 't:t/i' uses the type 'duration' of 't:t/a', but that interface does not have it",
+            .message = "w.wit:1:51: the interface 't:t/i' uses the type 'duration' of 't:t/a', but that interface does not have it",
         },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case.wit});
@@ -1922,7 +2006,10 @@ test "linkComponent: WIT files that define a part of a WASI package" {
             const result = linkComponent(arena, core, .{
                 .exec_model = .reactor,
                 .wasi_version = .p3,
-                .wit_source = try std.fmt.allocPrint(arena, "package t:t; {s}", .{case.wit}),
+                .wit_source = try wit.resolver.combineWitSources(arena, &.{.{
+                    .path = "w.wit",
+                    .text = try std.fmt.allocPrint(arena, "package t:t; {s}", .{case.wit}),
+                }}),
                 .wit_world = case.world,
                 .component_error = &message,
             });

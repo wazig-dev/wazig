@@ -154,18 +154,11 @@ fn addSources(
     const packages = try arena.alloc(WitSource, wit_files.packages.len);
     for (packages, wit_files.packages) |*source, package| source.* = .{
         .path = package.path,
-        .text = packageSource(arena, package, wit_files.directories.len == 0) catch |err|
-            return failRead(comp, package.path, err),
+        .text = try resolver.combineWitSources(arena, package.files),
     };
     if (packages.len > 1) try checkNames(comp, arena, packages);
     try deps.appendSlice(arena, packages[1..]);
     return packages[0].text;
-}
-
-fn packageSource(arena: Allocator, package: Package, is_single_file: bool) ![]const u8 {
-    // Its packages can all be nested.
-    if (is_single_file) return package.files[0].text;
-    return (try resolver.combineWitSources(arena, package.files, package.path, null)).text;
 }
 
 /// A package can only be in one place.
@@ -181,13 +174,10 @@ fn checkNames(comp: *Compilation, arena: Allocator, sources: []const WitSource) 
         for (document.nested) |nested| if (nested.package) |id| try ids.append(arena, id);
         for (ids.items) |id| {
             for (found.items) |other| {
-                if (!std.mem.eql(u8, id.namespace, other.id.namespace) or
-                    !std.mem.eql(u8, id.name, other.id.name) or
-                    !std.mem.eql(u8, id.version orelse "", other.id.version orelse "")) continue;
-                return comp.link_diags.fail("the WIT package '{s}:{s}{s}{s}' is defined in two places: '{s}' and '{s}'", .{
-                    id.namespace, id.name,     if (id.version == null) "" else "@", id.version orelse "",
-                    other.path,   source.path,
-                });
+                if (id.eql(other.id)) return comp.link_diags.fail(
+                    "the WIT package '{f}' is defined in two places: '{s}' and '{s}'",
+                    .{ id, other.path, source.path },
+                );
             }
             try found.append(arena, .{ .id = id, .path = source.path });
         }

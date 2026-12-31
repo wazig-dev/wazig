@@ -90,15 +90,20 @@ pub const EncodeError = error{
 } || writer.EncodeError;
 
 /// Diagnostic channel for the encoder, mirroring `ParseDiagnostic`
-/// (parser.zig) and `ResolveDiagnostic` (resolver.zig). Populated on
-/// `error.UnknownInterface` and `error.UnknownWorld` so callers can name
-/// the offending interface or world instead of printing a bare error tag.
+/// (parser.zig). Populated on `error.UnknownInterface` and
+/// `error.UnknownWorld` so callers can name the offending interface or
+/// world instead of printing a bare error tag, and on `error.InvalidWit`
+/// and `error.IncludeCycle`.
 ///
-/// String fields are allocated with the `allocator` passed to
+/// String fields other than `at` are allocated with the `allocator` passed to
 /// `encodeWorldFromResolverWithDiag` (NOT the internal arena, which is
 /// freed before the caller reads the diagnostic). Since the typical
 /// caller prints and exits, freeing is optional.
 pub const EncodeDiagnostic = struct {
+    /// The wrong part of the WIT source, for `wit_resolver.locate`.
+    at: []const u8 = "",
+    /// Explains `error.InvalidWit` and `error.IncludeCycle`.
+    message: ?[]const u8 = null,
     /// Qualified name of the interface that failed to resolve,
     /// e.g. "wasi:http/types@0.2.6".
     interface: ?[]const u8 = null,
@@ -122,6 +127,8 @@ pub const UnusableType = struct {
     consumer_is_bundled: bool,
     /// Name of the type in `consumer`.
     visible_name: []const u8,
+    /// Like `EncodeDiagnostic.at`.
+    at: []const u8,
     /// Qualified name of the interface that should have the type.
     source: []const u8,
     name: []const u8,
@@ -134,12 +141,28 @@ pub fn findWorldWithDiag(
     world_name: []const u8,
     diag: ?*EncodeDiagnostic,
 ) EncodeError!wit_resolver.Resolver.WorldLookup {
-    return resolveWorldInResolver(resolver, world_name) orelse failUnknownWorld(gpa, diag, world_name);
+    return resolveWorldInResolver(resolver, world_name) orelse failUnknownWorld(gpa, diag, world_name, "");
 }
 
-fn failUnknownWorld(gpa: Allocator, diag: ?*EncodeDiagnostic, name: []const u8) EncodeError {
-    if (diag) |d| d.world = gpa.dupe(u8, name) catch name;
+fn failUnknownWorld(gpa: Allocator, diag: ?*EncodeDiagnostic, name: []const u8, at: []const u8) EncodeError {
+    if (diag) |d| {
+        d.at = at;
+        d.world = gpa.dupe(u8, name) catch name;
+    }
     return error.UnknownWorld;
+}
+
+/// Explains an error at `at`, which is a part of the WIT source.
+fn explain(
+    gpa: Allocator,
+    diag: ?*EncodeDiagnostic,
+    at: []const u8,
+    comptime fmt: []const u8,
+    args: anytype,
+) Allocator.Error!void {
+    const d = diag orelse return;
+    d.at = at;
+    d.message = try std.fmt.allocPrint(gpa, fmt, args);
 }
 
 /// Populate `diag` (if present) for an unresolved interface `ref` and
@@ -152,6 +175,7 @@ fn failUnknownInterface(
     referenced_by: ?[]const u8,
 ) EncodeError {
     if (diag) |d| {
+        d.at = ref.name;
         d.interface = refQualifiedName(gpa, ref);
         if (referenced_by) |r| d.referenced_by = gpa.dupe(u8, r) catch r;
         d.searched = "main package, on-disk deps/, or embedded wasi-canon";
@@ -250,7 +274,7 @@ pub fn encodeResolvedWorld(
     //     Used as the target index for `alias outer (type 1 K)` decls
     //     emitted inside consuming interface bodies.
     var inst_idx: u32 = 0;
-    var body: BodyBuilder = .{ .ar = ar, .is_world = true };
+    var body: BodyBuilder = .{ .ar = ar, .gpa = allocator, .diag = diag, .is_world = true };
 
     // For each `use src.{T};` clause encountered inside the world or an
     // interface body, the world body must surface `T` at its own
@@ -341,7 +365,7 @@ pub fn encodeResolvedWorld(
                     .named_interface => |ni| .{ ni.items, pkg_id },
                     .named_func => unreachable,
                 };
-                var iface_body: BodyBuilder = .{ .ar = ar };
+                var iface_body: BodyBuilder = .{ .ar = ar, .gpa = allocator, .diag = diag };
                 try emitItems(ctx, &iface_body, items, items_pkg, occurrence, iface_name);
                 const iface_type_idx = (try body.appendCompound(.{
                     .instance = .{ .decls = try iface_body.decls.toOwnedSlice(ar) },
@@ -435,7 +459,7 @@ pub fn encodeResolvedWorld(
     // Reject `borrow<R>` reachable (transitively) from a `stream`/`future`
     // element type or a function result, before it can be encoded into a
     // world that the host would only reject later. See #266.
-    try validateNoBorrowInAsyncOrResults(ar, types);
+    try validateNoBorrowInAsyncOrResults(ar, types, allocator, diag);
 
     return writer.encode(allocator, &component);
 }
@@ -462,10 +486,15 @@ const TypeScope = []const ?*const ctypes.TypeDef;
 
 /// Validate the whole assembled component by walking every component-type and
 /// instance-type body.
-fn validateNoBorrowInAsyncOrResults(ar: Allocator, types: []const ctypes.TypeDef) EncodeError!void {
+fn validateNoBorrowInAsyncOrResults(
+    ar: Allocator,
+    types: []const ctypes.TypeDef,
+    gpa: Allocator,
+    diag: ?*EncodeDiagnostic,
+) EncodeError!void {
     for (types) |td| switch (td) {
-        .component => |c| try walkBodyForBorrow(ar, c.decls),
-        .instance => |i| try walkBodyForBorrow(ar, i.decls),
+        .component => |c| try walkBodyForBorrow(ar, c.decls, gpa, diag),
+        .instance => |i| try walkBodyForBorrow(ar, i.decls, gpa, diag),
         else => {},
     };
 }
@@ -473,7 +502,12 @@ fn validateNoBorrowInAsyncOrResults(ar: Allocator, types: []const ctypes.TypeDef
 /// Walk one component-type / instance-type body: build its type-index map, then
 /// check every `stream`/`future` element and function result, recursing into
 /// nested component/instance bodies (each a fresh scope).
-fn walkBodyForBorrow(ar: Allocator, decls: []const ctypes.Decl) EncodeError!void {
+fn walkBodyForBorrow(
+    ar: Allocator,
+    decls: []const ctypes.Decl,
+    gpa: Allocator,
+    diag: ?*EncodeDiagnostic,
+) EncodeError!void {
     var map: std.ArrayList(?*const ctypes.TypeDef) = .empty;
     for (decls) |*d| {
         switch (d.*) {
@@ -495,28 +529,47 @@ fn walkBodyForBorrow(ar: Allocator, decls: []const ctypes.Decl) EncodeError!void
     }
 
     const scope: TypeScope = map.items;
-    for (decls) |d| {
-        if (d != .type) continue;
-        switch (d.type) {
-            .func => |f| switch (f.results) {
-                .none => {},
-                .unnamed => |vt| try checkValTypeRootForBorrow(ar, scope, vt),
-                .named => |list| for (list) |nv| try checkValTypeRootForBorrow(ar, scope, nv.type),
+    for (decls) |d| switch (d) {
+        .type => |td| switch (td) {
+            .future, .stream => {
+                const element = switch (td) {
+                    .future => |f| f.element,
+                    .stream => |s| s.element,
+                    else => unreachable,
+                } orelse continue;
+                if (try containsBorrow(ar, scope, element)) {
+                    try explain(gpa, diag, "", "a `stream` or `future` in the WIT has a `borrow`", .{});
+                    return error.InvalidWit;
+                }
             },
-            .future => |fut| if (fut.element) |e| try checkValTypeRootForBorrow(ar, scope, e),
-            .stream => |s| if (s.element) |e| try checkValTypeRootForBorrow(ar, scope, e),
-            .component => |c| try walkBodyForBorrow(ar, c.decls),
-            .instance => |i| try walkBodyForBorrow(ar, i.decls),
+            .component => |c| try walkBodyForBorrow(ar, c.decls, gpa, diag),
+            .instance => |i| try walkBodyForBorrow(ar, i.decls, gpa, diag),
             else => {},
-        }
-    }
+        },
+        inline .import, .@"export" => |ex| if (ex.desc == .func) {
+            const result = switch (scope[ex.desc.func].?.func.results) {
+                .none => continue,
+                .unnamed => |vt| vt,
+                .named => unreachable, // `lowerFunc` does not make them.
+            };
+            if (try containsBorrow(ar, scope, result)) {
+                try explain(gpa, diag, ex.name, "the result of the function '{s}' has a `borrow`", .{ex.name});
+                return error.InvalidWit;
+            }
+        },
+        .alias, .core_type => {},
+    };
 }
 
 /// Entry point for one element/result check: allocate a fresh `visited` set
 /// (keyed by type-index, to break cycles) and walk `vt`.
-fn checkValTypeRootForBorrow(ar: Allocator, scope: TypeScope, vt: ctypes.ValType) EncodeError!void {
+fn containsBorrow(ar: Allocator, scope: TypeScope, vt: ctypes.ValType) Allocator.Error!bool {
     var visited: std.AutoHashMapUnmanaged(u32, void) = .empty;
-    try checkValTypeForBorrow(ar, scope, vt, &visited);
+    checkValTypeForBorrow(ar, scope, vt, &visited) catch |err| switch (err) {
+        error.Borrow => return true,
+        error.OutOfMemory => |e| return e,
+    };
+    return false;
 }
 
 fn checkValTypeForBorrow(
@@ -524,9 +577,9 @@ fn checkValTypeForBorrow(
     scope: TypeScope,
     vt: ctypes.ValType,
     visited: *std.AutoHashMapUnmanaged(u32, void),
-) EncodeError!void {
+) error{ OutOfMemory, Borrow }!void {
     switch (vt) {
-        .borrow => return error.InvalidWit,
+        .borrow => return error.Borrow,
         // Every index-carrying valtype references a type slot in this scope.
         .type_idx, .record, .variant, .list, .tuple, .flags, .enum_, .option, .result => |i| {
             if (@as(usize, i) >= scope.len) return;
@@ -544,7 +597,7 @@ fn checkTypeDefForBorrow(
     scope: TypeScope,
     td: ctypes.TypeDef,
     visited: *std.AutoHashMapUnmanaged(u32, void),
-) EncodeError!void {
+) error{ OutOfMemory, Borrow }!void {
     switch (td) {
         .val => |v| try checkValTypeForBorrow(ar, scope, v, visited),
         .record => |r| for (r.fields) |f| try checkValTypeForBorrow(ar, scope, f.type, visited),
@@ -606,6 +659,7 @@ fn collectUseRequests(
                     .consumer_is_world = consumer.is_world,
                     .consumer_is_bundled = lookup.is_bundled,
                     .visible_name = try gpa.dupe(u8, n.rename orelse n.name),
+                    .at = n.name,
                     .source = try gpa.dupe(u8, src_qname),
                     .name = try gpa.dupe(u8, n.name),
                 });
@@ -648,23 +702,25 @@ pub fn encodeWorldFromSource(
     source: []const u8,
     world_name: []const u8,
 ) EncodeError![]u8 {
-    return encodeWorldFromSourceWithDiag(allocator, source, world_name, null);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const doc = witParser.parse(arena.allocator(), source, null) catch return error.InvalidWit;
+    return encodeWorldFromDocument(allocator, doc, world_name, null);
 }
 
-/// Variant of `encodeWorldFromSource` that records an `EncodeDiagnostic`.
-pub fn encodeWorldFromSourceWithDiag(
+/// Variant of `encodeWorldFromSource` for a source that is already parsed. Records an
+/// `EncodeDiagnostic`.
+pub fn encodeWorldFromDocument(
     allocator: Allocator,
-    source: []const u8,
+    doc: ast.Document,
     world_name: []const u8,
     diag: ?*EncodeDiagnostic,
 ) EncodeError![]u8 {
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    var parse_diag: witParser.ParseDiagnostic = .{};
-    const doc = witParser.parse(arena.allocator(), source, &parse_diag) catch return error.InvalidWit;
     // Most worlds only need their own package.
     return encodeWorldFromResolverWithDiag(allocator, .init(doc, &.{}), world_name, diag) catch |err| switch (err) {
         error.UnknownWorld, error.UnknownInterface => {
+            var arena = std.heap.ArenaAllocator.init(allocator);
+            defer arena.deinit();
             const resolver = wit_resolver.finishWithEmbedded(arena.allocator(), doc, &.{}) catch return error.InvalidWit;
             if (diag) |d| d.* = .{};
             return encodeWorldFromResolverWithDiag(allocator, resolver, world_name, diag);
@@ -783,10 +839,14 @@ fn sortIfaceItemsForEncoding(
             _ = types.orderedRemove(resource_idx);
             break;
         } else {
-            // Circular reference or unresolved name — fall back to
-            // declaration order and let the encoder error out at the
-            // real reference site with a more useful diagnostic.
-            for (types.items) |t_item| try out.append(ar, .{ .item = t_item });
+            // Circular reference or unresolved name — let the encoder
+            // error out at the real reference site with a more useful
+            // diagnostic. Unresolved names come first, because other types
+            // here can depend on those that have them.
+            for (types.items) |t_item| try bound.put(ar, t_item.type.name, {});
+            for ([_]bool{ false, true }) |is_circular| for (types.items) |t_item| {
+                if (typeKindAllDepsBound(t_item.type.kind, bound, "") == is_circular) try out.append(ar, .{ .item = t_item });
+            };
             break;
         }
     }
@@ -879,12 +939,15 @@ fn expandWorldItems(
                     return failUnknownWorld(gpa, diag, refQualifiedName(ar, .{
                         .package = inc.target.package orelse ctx_pkg,
                         .name = inc.target.name,
-                    }));
+                    }), inc.target.name);
                 const ns = if (target.pkg.namespace.len > 0) target.pkg.namespace else "<anon>";
                 const pn = target.pkg.name;
                 const key = try std.fmt.allocPrint(ar, "{s}:{s}/{s}", .{ ns, pn, target.world.name });
                 const gop = try visited.getOrPut(ar, key);
-                if (gop.found_existing) return error.IncludeCycle;
+                if (gop.found_existing) {
+                    try explain(gpa, diag, inc.target.name, "the world '{s}' includes itself", .{target.world.name});
+                    return error.IncludeCycle;
+                }
 
                 var inner = std.ArrayList(ast.WorldItem).empty;
                 try expandWorldItems(ar, resolver, target.world, target.pkg, visited, &inner, gpa, diag);
@@ -892,7 +955,7 @@ fn expandWorldItems(
 
                 for (inner.items) |inner_item| {
                     const renamed = try applyWithRenames(ar, inner_item, inc.with);
-                    const qualified = if (!samePkg(target.pkg, ctx_pkg))
+                    const qualified = if (!target.pkg.eql(ctx_pkg))
                         try mapInterfaceRefs(ar, renamed, .{
                             .resolver = resolver,
                             .pkg = target.pkg,
@@ -909,14 +972,6 @@ fn expandWorldItems(
             },
         }
     }
-}
-
-fn samePkg(a: ast.PackageId, b: ast.PackageId) bool {
-    if (!std.mem.eql(u8, a.namespace, b.namespace)) return false;
-    if (!std.mem.eql(u8, a.name, b.name)) return false;
-    if (a.version == null and b.version == null) return true;
-    if (a.version != null and b.version != null) return std.mem.eql(u8, a.version.?, b.version.?);
-    return false;
 }
 
 const InterfaceRefContext = struct {
@@ -960,7 +1015,7 @@ fn sameUse(a: ast.Use, b: ast.Use) bool {
     if (!std.mem.eql(u8, a.from.name, b.from.name)) return false;
     if (a.from.package == null or b.from.package == null) {
         if (a.from.package != null or b.from.package != null) return false;
-    } else if (!samePkg(a.from.package.?, b.from.package.?)) return false;
+    } else if (!a.from.package.?.eql(b.from.package.?)) return false;
     if (a.names.len != b.names.len) return false;
     for (a.names, b.names) |a_name, b_name| {
         if (!std.mem.eql(u8, a_name.name, b_name.name)) return false;
@@ -1288,6 +1343,7 @@ fn emitItems(
     occurrence: Occurrence,
     consumer: []const u8,
 ) EncodeError!void {
+    builder.items = items;
     // Reorder iface items so type defs come out in dependency order
     // (forward references between named types are common in canonical
     // wasi-* files — `variant error-code` references `record
@@ -1330,7 +1386,8 @@ fn emitUse(
     const source = try useSource(occurrence, ctx.exported, src_qname).key(ar, src_qname);
     for (u.names) |un| {
         const key = try std.fmt.allocPrint(ar, "{s}::{s}", .{ source, un.name });
-        const world_idx = ctx.world_aliases.get(key) orelse return error.InvalidWit;
+        const world_idx = ctx.world_aliases.get(key) orelse
+            return builder.fail(un.name, "the type '{s}' of '{s}' is not available here", .{ un.name, src_qname });
         const visible_name = un.rename orelse un.name;
         // The decl with the name itself allocates a fresh slot in
         // wasm-tools' type-index view; bind the name to that slot so
@@ -1378,6 +1435,10 @@ fn formatResourceMemberName(
 /// then referenced from func params/results via `ValType.type_idx`.
 const BodyBuilder = struct {
     ar: Allocator,
+    gpa: Allocator,
+    diag: ?*EncodeDiagnostic,
+    /// For error messages.
+    items: []const ast.InterfaceItem = &.{},
     /// The types of a world are imports. Those of an interface are exports.
     is_world: bool = false,
     decls: std.ArrayList(ctypes.Decl) = .empty,
@@ -1402,6 +1463,19 @@ const BodyBuilder = struct {
     /// records, variants, enums, flags) fall through to the plain
     /// `name_map.get(n)` path. Tracked under cataggar/wabt#182.
     resource_names: std.StringHashMapUnmanaged(void) = .empty,
+
+    fn fail(self: *BodyBuilder, at: []const u8, comptime fmt: []const u8, args: anytype) EncodeError {
+        try explain(self.gpa, self.diag, at, fmt, args);
+        return error.InvalidWit;
+    }
+
+    /// Fails because `name` is not in `name_map`.
+    fn failUnknownType(self: *BodyBuilder, name: []const u8) EncodeError {
+        for (self.items) |item| if (item == .type and std.mem.eql(u8, item.type.name, name)) {
+            return self.fail(name, "the type '{s}' contains itself", .{name});
+        };
+        return self.fail(name, "the type '{s}' does not exist", .{name});
+    }
 
     fn lowerType(self: *BodyBuilder, t: ast.Type) EncodeError!ctypes.ValType {
         return switch (t) {
@@ -1455,12 +1529,8 @@ const BodyBuilder = struct {
                 // Bare resource references auto-wrap as `own<R>` in
                 // any value-type position (#182). Non-resource named
                 // bindings fall through to the plain alias lookup.
-                if (self.resource_names.contains(n)) {
-                    const bound = self.name_map.get(n) orelse return error.InvalidWit;
-                    if (bound != .type_idx) return error.InvalidWit;
-                    break :blk try self.handleSlot(bound.type_idx, .own);
-                }
-                break :blk self.name_map.get(n) orelse error.InvalidWit;
+                const bound = self.name_map.get(n) orelse return self.failUnknownType(n);
+                break :blk if (self.resource_names.contains(n)) try self.handleSlot(bound.type_idx, .own) else bound;
             },
             .borrow => |n| try self.handleValType(n, .borrow),
             .own => |n| try self.handleValType(n, .own),
@@ -1496,9 +1566,9 @@ const BodyBuilder = struct {
         resource_name: []const u8,
         kind: HandleKind,
     ) EncodeError!ctypes.ValType {
-        if (!self.resource_names.contains(resource_name)) return error.InvalidWit;
-        const bound = self.name_map.get(resource_name) orelse return error.InvalidWit;
-        if (bound != .type_idx) return error.InvalidWit;
+        const bound = self.name_map.get(resource_name) orelse return self.failUnknownType(resource_name);
+        if (!self.resource_names.contains(resource_name))
+            return self.fail(resource_name, "the type '{s}' is not a resource", .{resource_name});
         return self.handleSlot(bound.type_idx, kind);
     }
 
@@ -1653,7 +1723,7 @@ const BodyBuilder = struct {
 
     fn bindName(self: *BodyBuilder, name: []const u8, vt: ctypes.ValType) EncodeError!void {
         const gop = try self.name_map.getOrPut(self.ar, name);
-        if (gop.found_existing) return error.InvalidWit;
+        if (gop.found_existing) return self.fail(name, "there is more than one type '{s}'", .{name});
         gop.value_ptr.* = vt;
     }
 

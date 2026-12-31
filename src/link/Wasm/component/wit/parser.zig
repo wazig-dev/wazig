@@ -39,8 +39,6 @@
 //!     references.
 //!
 //! Explicitly NOT supported yet:
-//!   * Multi-file packages (multi-file primary-package inheritance is
-//!     the resolver's job — see Phase 2 of #195).
 //!   * String escapes inside `%` explicit identifiers (the lexer
 //!     accepts them but identifier text is taken verbatim).
 //!   * String-literal annotation args (`@deprecated("msg")`) —
@@ -50,39 +48,84 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const lexer = @import("lexer.zig");
 const ast = @import("ast.zig");
+const resolver = @import("resolver.zig");
 const wasi_canon = @import("wasi_canon.zig");
 
 pub const ParseError = lexer.LexError || error{
     OutOfMemory,
     UnexpectedToken,
-    DuplicateName,
-    InvalidPackageId,
-    InvalidVersion,
+    /// The files are not of the same package.
+    PackageDeclConflict,
 };
 
 pub const ParseDiagnostic = struct {
     /// The token type that triggered the error (if any).
     token: ?lexer.Token = null,
-    /// Byte span in the original source.
-    span: lexer.Span = .{ .start = 0, .end = 0 },
+    /// The wrong part of the source, for `resolver.locate`.
+    at: []const u8 = "",
     /// Human-readable message (e.g. "expected `}`, found `;`").
     msg: []const u8 = "",
 };
 
+/// Parses a WIT file, or the files that `resolver.combineWitSources` joined.
 pub fn parse(
     allocator: Allocator,
     source: []const u8,
     diag: ?*ParseDiagnostic,
 ) ParseError!ast.Document {
-    var p = Parser{
-        .allocator = allocator,
-        .lex = lexer.Lexer.init(source),
-        .source = source,
-        .pending_docs = "",
-        .diag = diag,
-        .lookahead = null,
+    var files: std.ArrayList(resolver.WitSource) = .empty;
+    var it = resolver.splitWitSources(source);
+    while (it.next()) |file| try files.append(allocator, file);
+    return parseFiles(allocator, files.items, diag);
+}
+
+/// Parses the files of one package. Only one of them needs a `package` line.
+pub fn parseFiles(
+    allocator: Allocator,
+    files: []const resolver.WitSource,
+    diag: ?*ParseDiagnostic,
+) ParseError!ast.Document {
+    const documents = try allocator.alloc(ast.Document, files.len);
+    var first_package: ?usize = null;
+    for (documents, files, 0..) |*document, file, i| {
+        var p: Parser = .{
+            .allocator = allocator,
+            .lex = .init(file.text),
+            .source = file.text,
+            .pending_docs = "",
+            .diag = diag,
+            .lookahead = null,
+        };
+        document.* = try p.parseDocument();
+        const package = document.package orelse continue;
+        const first = first_package orelse {
+            first_package = i;
+            continue;
+        };
+        const other = documents[first].package.?;
+        if (package.eql(other)) continue;
+        if (diag) |d| d.* = .{
+            .at = package.namespace,
+            .msg = try std.fmt.allocPrint(allocator, "the package is '{f}', but in '{s}', it is '{f}'", .{
+                package, files[first].path, other,
+            }),
+        };
+        return error.PackageDeclConflict;
+    }
+    if (documents.len == 1) return documents[0];
+
+    var items: std.ArrayList(ast.TopLevelItem) = .empty;
+    var nested: std.ArrayList(ast.Document) = .empty;
+    if (first_package) |first| std.mem.rotate(ast.Document, documents[0 .. first + 1], first);
+    for (documents) |document| {
+        try items.appendSlice(allocator, document.items);
+        try nested.appendSlice(allocator, document.nested);
+    }
+    return .{
+        .package = if (first_package != null) documents[0].package else null,
+        .items = items.items,
+        .nested = nested.items,
     };
-    return p.parseDocument();
 }
 
 const Parser = struct {
@@ -99,28 +142,23 @@ const Parser = struct {
     /// a `func` literal from a type-named `func`) can backtrack.
     lookahead: ?lexer.Tok,
 
-    fn fail(self: *Parser, span: lexer.Span, msg: []const u8) ParseError {
-        if (self.diag) |d| {
-            d.span = span;
-            d.msg = msg;
-        }
+    fn failTok(self: *Parser, tok: lexer.Tok, comptime fmt: []const u8, args: anytype) ParseError {
+        if (self.diag) |d| d.* = .{
+            .token = tok.tag,
+            .at = tok.span.slice(self.source),
+            .msg = try std.fmt.allocPrint(self.allocator, fmt, args),
+        };
         return error.UnexpectedToken;
     }
 
-    /// Same as `fail` but also records the offending token's tag in
-    /// `ParseDiagnostic.token` so callers can render the actual kind
-    /// (e.g. `got token: .lparen`) in their diagnostic. Issue #216
-    /// motivated this: `UnexpectedToken` errors were losing the
-    /// per-token information the diagnostic struct was designed to
-    /// surface.
-    fn failTok(self: *Parser, tok: lexer.Tok, msg: []const u8) ParseError {
-        if (self.diag) |d| d.token = tok.tag;
-        return self.fail(tok.span, msg);
+    fn failExpected(self: *Parser, found: lexer.Tok, expected: []const u8) ParseError {
+        if (found.tag == .eof) return self.failTok(found, "expected {s}, found the end of the file", .{expected});
+        return self.failTok(found, "expected {s}, found `{s}`", .{ expected, found.span.slice(self.source) });
     }
 
     fn peekTok(self: *Parser) ParseError!lexer.Tok {
         if (self.lookahead) |t| return t;
-        const t = try self.lex.next();
+        const t = try self.lexTok();
         self.lookahead = t;
         return t;
     }
@@ -130,7 +168,30 @@ const Parser = struct {
             self.lookahead = null;
             return t;
         }
-        return self.lex.next();
+        return self.lexTok();
+    }
+
+    fn lexTok(self: *Parser) ParseError!lexer.Tok {
+        return self.lex.next() catch |err| {
+            const d = self.diag orelse return err;
+            const rest = self.source[self.lex.pos..];
+            d.* = .{ .at = rest, .msg = switch (err) {
+                error.UnterminatedBlockComment => "this comment has no end",
+                error.EmptyExplicitId => "expected a name after `%`",
+                error.UnexpectedChar => msg: {
+                    if (std.ascii.isPrint(rest[0]))
+                        break :msg try std.fmt.allocPrint(self.allocator, "unexpected character `{c}`", .{rest[0]});
+                    const len = std.unicode.utf8ByteSequenceLength(rest[0]) catch 1;
+                    const char = rest[0..@min(len, rest.len)];
+                    if (!std.unicode.utf8ValidateSlice(char))
+                        break :msg try std.fmt.allocPrint(self.allocator, "expected UTF-8, found the byte 0x{x:0>2}", .{rest[0]});
+                    break :msg try std.fmt.allocPrint(self.allocator, "unexpected character U+{X:0>4}", .{
+                        std.unicode.utf8Decode(char) catch unreachable,
+                    });
+                },
+            } };
+            return err;
+        };
     }
 
     fn nextNonDoc(self: *Parser) ParseError!lexer.Tok {
@@ -206,8 +267,10 @@ const Parser = struct {
             // (`@async` etc. — none used in upstream 0.2.6 today,
             // but cheap to tolerate).
             .kw_use, .kw_type, .kw_func, .kw_record, .kw_resource, .kw_flags, .kw_variant, .kw_enum, .kw_bool, .kw_string, .kw_option, .kw_result, .kw_future, .kw_stream, .kw_error_context, .kw_list, .kw_as, .kw_from, .kw_static, .kw_interface, .kw_tuple, .kw_import, .kw_export, .kw_world, .kw_package, .kw_constructor, .kw_async, .kw_include, .kw_with, .kw_own, .kw_borrow => {},
-            else => return self.failTok(name_tok, "expected annotation name after `@`"),
+            else => return self.failExpected(name_tok, "a name after `@`"),
         }
+        if (std.mem.eql(u8, name_tok.span.slice(self.source), "external-id"))
+            return self.failTok(name_tok, "the annotation `@external-id` is not supported", .{});
         const peek = try self.peekTok();
         if (peek.tag != .lparen) return;
         _ = try self.nextTok();
@@ -217,7 +280,7 @@ const Parser = struct {
             switch (inner.tag) {
                 .lparen => depth += 1,
                 .rparen => depth -= 1,
-                .eof => return self.failTok(inner, "unterminated annotation arg list"),
+                .eof => return self.failExpected(inner, "`)`"),
                 else => {},
             }
         }
@@ -231,10 +294,24 @@ const Parser = struct {
 
     fn expect(self: *Parser, want: lexer.Token) ParseError!lexer.Tok {
         const t = try self.nextNonDoc();
-        if (t.tag != want) {
-            return self.failTok(t, "unexpected token");
-        }
-        return t;
+        if (t.tag == want) return t;
+        return self.failExpected(t, switch (want) {
+            .eq => "`=`",
+            .comma => "`,`",
+            .colon => "`:`",
+            .period => "`.`",
+            .semicolon => "`;`",
+            .lparen => "`(`",
+            .rparen => "`)`",
+            .lbrace => "`{`",
+            .rbrace => "`}`",
+            .lt => "`<`",
+            .gt => "`>`",
+            .slash => "`/`",
+            .kw_func => "`func`",
+            .integer => "a number",
+            else => unreachable,
+        });
     }
 
     fn eatIf(self: *Parser, want: lexer.Token) ParseError!bool {
@@ -248,6 +325,8 @@ const Parser = struct {
 
     fn parseDocument(self: *Parser) ParseError!ast.Document {
         var package: ?ast.PackageId = null;
+        var items = std.ArrayList(ast.TopLevelItem).empty;
+        var nested = std.ArrayList(ast.Document).empty;
 
         // Drain any leading doc comments into `pending_docs` without
         // consuming the first significant token. If a `package` decl
@@ -262,12 +341,16 @@ const Parser = struct {
         if (first.tag == .kw_package) {
             _ = self.takeDocs();
             _ = try self.nextNonDoc();
-            package = try self.parsePackageId();
-            _ = try self.expect(.semicolon);
+            const id = try self.parsePackageId();
+            if (try self.eatIf(.lbrace)) {
+                // Another file of the package has the declaration.
+                try nested.append(self.allocator, try self.parseNestedPackage(id));
+            } else {
+                _ = try self.expect(.semicolon);
+                package = id;
+            }
         }
 
-        var items = std.ArrayList(ast.TopLevelItem).empty;
-        var nested = std.ArrayList(ast.Document).empty;
         while (true) {
             const t = try self.nextNonDoc();
             switch (t.tag) {
@@ -277,19 +360,7 @@ const Parser = struct {
                     _ = self.takeDocs();
                     const id = try self.parsePackageId();
                     _ = try self.expect(.lbrace);
-                    var nested_items = std.ArrayList(ast.TopLevelItem).empty;
-                    while (true) {
-                        const nt = try self.nextNonDoc();
-                        switch (nt.tag) {
-                            .rbrace => break,
-                            .eof => return self.failTok(nt, "expected `}` to close the nested package"),
-                            else => try self.parseTopLevelItem(nt, &nested_items),
-                        }
-                    }
-                    try nested.append(self.allocator, .{
-                        .package = id,
-                        .items = try nested_items.toOwnedSlice(self.allocator),
-                    });
+                    try nested.append(self.allocator, try self.parseNestedPackage(id));
                 },
                 else => try self.parseTopLevelItem(t, &items),
             }
@@ -300,6 +371,20 @@ const Parser = struct {
             .items = try items.toOwnedSlice(self.allocator),
             .nested = try nested.toOwnedSlice(self.allocator),
         };
+    }
+
+    /// Parses the rest of `package <id> { <items> }`, after the `{`.
+    fn parseNestedPackage(self: *Parser, id: ast.PackageId) ParseError!ast.Document {
+        var items = std.ArrayList(ast.TopLevelItem).empty;
+        while (true) {
+            const t = try self.nextNonDoc();
+            switch (t.tag) {
+                .rbrace => break,
+                .eof => return self.failExpected(t, "`}`"),
+                else => try self.parseTopLevelItem(t, &items),
+            }
+        }
+        return .{ .package = id, .items = try items.toOwnedSlice(self.allocator) };
     }
 
     fn parseTopLevelItem(self: *Parser, t: lexer.Tok, items: *std.ArrayList(ast.TopLevelItem)) ParseError!void {
@@ -318,10 +403,7 @@ const Parser = struct {
                 _ = try self.expect(.semicolon);
                 try items.append(self.allocator, .{ .use = .{ .from = from, .rename = rename } });
             },
-            .kw_resource, .kw_stream, .kw_future, .kw_error_context, .kw_async => {
-                return self.failTok(t, "feature not yet supported");
-            },
-            else => return self.failTok(t, "expected `interface`, `world`, `use`, or `package`"),
+            else => return self.failExpected(t, "`interface`, `world`, `use` or `package`"),
         }
     }
 
@@ -428,12 +510,9 @@ const Parser = struct {
                 const td = try self.parseResource(docs);
                 return .{ .type = td };
             },
-            .kw_stream, .kw_future, .kw_error_context, .kw_async, .kw_constructor => {
-                return self.failTok(head, "feature not yet supported");
-            },
             .id, .explicit_id => {
                 // `name: [async] func(...) [-> result];`
-                const name = try self.identText(head);
+                const name = try self.identText(head, "a name");
                 _ = try self.expect(.colon);
                 const is_async = try self.eatIf(.kw_async);
                 _ = try self.expect(.kw_func);
@@ -441,7 +520,7 @@ const Parser = struct {
                 _ = try self.expect(.semicolon);
                 return .{ .func = .{ .docs = docs, .name = name, .func = f } };
             },
-            else => return self.failTok(head, "expected interface item"),
+            else => return self.failExpected(head, "a function, a type, `use` or `}`"),
         }
     }
 
@@ -461,7 +540,7 @@ const Parser = struct {
             const t = try self.nextNonDoc();
             if (t.tag == .rbrace) break;
             const field_docs = self.takeDocs();
-            const field_name = try self.identText(t);
+            const field_name = try self.identText(t, "the name of a field or `}`");
             _ = try self.expect(.colon);
             const ty = try self.parseType();
             try fields.append(self.allocator, .{ .docs = field_docs, .name = field_name, .type = ty });
@@ -483,7 +562,7 @@ const Parser = struct {
             const t = try self.nextNonDoc();
             if (t.tag == .rbrace) break;
             const case_docs = self.takeDocs();
-            const case_name = try self.identText(t);
+            const case_name = try self.identText(t, "the name of a case or `}`");
             var payload: ?ast.Type = null;
             if (try self.eatIf(.lparen)) {
                 payload = try self.parseType();
@@ -506,7 +585,7 @@ const Parser = struct {
         while (true) {
             const t = try self.nextNonDoc();
             if (t.tag == .rbrace) break;
-            const n = try self.identText(t);
+            const n = try self.identText(t, "the name of a case or `}`");
             try names.append(self.allocator, n);
             _ = try self.eatIf(.comma);
         }
@@ -524,7 +603,7 @@ const Parser = struct {
         while (true) {
             const t = try self.nextNonDoc();
             if (t.tag == .rbrace) break;
-            const n = try self.identText(t);
+            const n = try self.identText(t, "the name of a flag or `}`");
             try names.append(self.allocator, n);
             _ = try self.eatIf(.comma);
         }
@@ -558,7 +637,7 @@ const Parser = struct {
                 .kw_constructor => {
                     const f = try self.parseFuncSignature(false);
                     if (f.result) |result| if (!isConstructorResult(result, name))
-                        return self.failTok(t, "a constructor can only return a `result` with its resource");
+                        return self.failTok(t, "a constructor can only return a `result` with its resource", .{});
                     _ = try self.expect(.semicolon);
                     try methods.append(self.allocator, .{
                         .docs = m_docs,
@@ -568,7 +647,7 @@ const Parser = struct {
                     });
                 },
                 .id, .explicit_id => {
-                    const m_name = try self.identText(t);
+                    const m_name = try self.identText(t, "a name");
                     _ = try self.expect(.colon);
                     // Optional `static` / `async` modifiers before `func`
                     // (either order).
@@ -579,9 +658,7 @@ const Parser = struct {
                         if (head.tag == .kw_static) kind = .static else is_async = true;
                         head = try self.nextNonDoc();
                     }
-                    if (head.tag != .kw_func) {
-                        return self.failTok(head, "expected `func`");
-                    }
+                    if (head.tag != .kw_func) return self.failExpected(head, "`func`");
                     const f = try self.parseFuncSignature(is_async);
                     _ = try self.expect(.semicolon);
                     try methods.append(self.allocator, .{
@@ -591,7 +668,7 @@ const Parser = struct {
                         .func = f,
                     });
                 },
-                else => return self.failTok(t, "expected `constructor` or method declaration"),
+                else => return self.failExpected(t, "a function, `constructor` or `}`"),
             }
         }
         return .{
@@ -616,7 +693,7 @@ const Parser = struct {
         if (!(try self.eatIf(.rparen))) {
             while (true) {
                 const name_tok = try self.nextNonDoc();
-                const param_name = try self.identText(name_tok);
+                const param_name = try self.identText(name_tok, "the name of a parameter or `)`");
                 _ = try self.expect(.colon);
                 const ty = try self.parseType();
                 try params.append(self.allocator, .{ .name = param_name, .type = ty });
@@ -719,11 +796,7 @@ const Parser = struct {
             },
             .kw_own, .kw_borrow => blk: {
                 _ = try self.expect(.lt);
-                const name_tok = try self.nextNonDoc();
-                if (name_tok.tag != .id and name_tok.tag != .explicit_id) {
-                    return self.failTok(name_tok, "expected resource name");
-                }
-                const name = try self.identText(name_tok);
+                const name = try self.identText(try self.nextNonDoc(), "the name of a resource");
                 _ = try self.expect(.gt);
                 break :blk if (t.tag == .kw_own) ast.Type{ .own = name } else ast.Type{ .borrow = name };
             },
@@ -739,7 +812,9 @@ const Parser = struct {
             .kw_stream => blk: {
                 // `stream` (no payload) or `stream<T>`.
                 if (!(try self.eatIf(.lt))) break :blk ast.Type{ .stream = null };
-                const inner = try self.parseType();
+                const element = try self.nextNonDoc();
+                if (element.tag == .kw_char) return self.failTok(element, "a `stream` cannot have the type `char`", .{});
+                const inner = try self.parseTypeFromTok(element);
                 const heap = try self.allocator.create(ast.Type);
                 heap.* = inner;
                 _ = try self.expect(.gt);
@@ -750,16 +825,16 @@ const Parser = struct {
                 // `map` is not a keyword, because old WIT files can use it as a name.
                 const is_map = t.tag == .id and std.mem.eql(u8, t.span.slice(self.source), "map");
                 if (is_map and try self.eatIf(.lt)) break :blk try self.parseMap();
-                break :blk .{ .name = try self.identText(t) };
+                break :blk .{ .name = try self.identText(t, "a type") };
             },
-            else => return self.failTok(t, "expected a type"),
+            else => return self.failExpected(t, "a type"),
         };
     }
 
     fn parseListLen(self: *Parser) ParseError!u32 {
         const t = try self.expect(.integer);
         const len = std.fmt.parseInt(u32, t.span.slice(self.source), 10) catch 0;
-        if (len == 0) return self.failTok(t, "the length of a list has to be from 1 to 4294967295");
+        if (len == 0) return self.failTok(t, "the length of a list has to be from 1 to 4294967295", .{});
         return len;
     }
 
@@ -770,7 +845,7 @@ const Parser = struct {
         key.* = try self.parseTypeFromTok(key_tok);
         switch (key.*) {
             .bool, .u8, .u16, .u32, .u64, .s8, .s16, .s32, .s64, .char, .string => {},
-            else => return self.failTok(key_tok, "the keys of a map have to be integers, `bool`, `char` or `string`"),
+            else => return self.failTok(key_tok, "the keys of a map have to be integers, `bool`, `char` or `string`", .{}),
         }
         _ = try self.expect(.comma);
         const value = try self.allocator.create(ast.Type);
@@ -789,12 +864,8 @@ const Parser = struct {
         while (true) {
             const t = try self.nextNonDoc();
             if (t.tag == .rbrace) break;
-            const n = try self.identText(t);
-            var rename: ?[]const u8 = null;
-            if (try self.eatIf(.kw_as)) {
-                const r = try self.nextNonDoc();
-                rename = try self.identText(r);
-            }
+            const n = try self.identText(t, "the name of a type or `}`");
+            const rename = if (try self.eatIf(.kw_as)) try self.parseId() else null;
             try names.append(self.allocator, .{ .name = n, .rename = rename });
             if (try self.eatIf(.comma)) continue;
             _ = try self.expect(.rbrace);
@@ -809,14 +880,12 @@ const Parser = struct {
 
     fn parseInterfaceRef(self: *Parser) ParseError!ast.InterfaceRef {
         // Either `<id>` (in-package) or `<ns>:<name>/<iface>[@<semver>]` (qualified).
-        const head = try self.nextNonDoc();
-        const head_text = try self.identText(head);
+        const head_text = try self.parseId();
         const peek = try self.peekNonDoc();
         if (peek.tag == .colon) {
             // Qualified: ns is `head_text`.
             _ = try self.nextTok();
-            const name_tok = try self.nextNonDoc();
-            const name_text = try self.identText(name_tok);
+            const name_text = try self.parseId();
             _ = try self.expect(.slash);
             return self.parseInterfaceInPackage(head_text, name_text);
         }
@@ -876,7 +945,7 @@ const Parser = struct {
             .kw_flags => return .{ .type = try self.parseFlags(docs) },
             .kw_resource => return .{ .type = try self.parseResource(docs) },
             .kw_include => return .{ .include = try self.parseInclude(docs) },
-            else => return self.failTok(head, "expected world item"),
+            else => return self.failExpected(head, "`import`, `export`, `include`, `use`, a type or `}`"),
         }
     }
 
@@ -892,8 +961,7 @@ const Parser = struct {
         // Most of these start with `<id>:` so we have to peek
         // *past* the colon to disambiguate `<id>: func(...)` from
         // `<ns>:<name>/<iface>`.
-        const head = try self.nextNonDoc();
-        const head_text = try self.identText(head);
+        const head_text = try self.parseId();
         const peek = try self.peekNonDoc();
 
         switch (peek.tag) {
@@ -929,7 +997,7 @@ const Parser = struct {
                         // `<ns>:<name>/<iface>[@<semver>]`. We've
                         // already consumed `<ns>:`; `after_colon` is
                         // `<name>`.
-                        const name_text = try self.identText(after_colon);
+                        const name_text = try self.identText(after_colon, "a name");
                         var name: ?[]const u8 = null;
                         var ref: ast.InterfaceRef = .{ .name = name_text };
                         if (try self.eatIf(.slash)) {
@@ -946,7 +1014,7 @@ const Parser = struct {
                         _ = try self.expect(.semicolon);
                         return .{ .interface_ref = .{ .docs = docs, .name = name, .ref = ref } };
                     },
-                    else => return self.failTok(after_colon, "expected `func`, `interface`, or qualified-package name"),
+                    else => return self.failExpected(after_colon, "`func`, `interface` or the name of an interface"),
                 }
             },
             .at => {
@@ -965,7 +1033,7 @@ const Parser = struct {
                     .ref = .{ .name = head_text },
                 } };
             },
-            else => return self.failTok(peek, "expected `;`, `:`, or `@` after world-extern name"),
+            else => return self.failExpected(peek, "`:` or `;`"),
         }
     }
 
@@ -980,7 +1048,7 @@ const Parser = struct {
         while (true) {
             const t = try self.nextNonDoc();
             if (t.tag == .rbrace) break;
-            const n = try self.identText(t);
+            const n = try self.identText(t, "a name or `}`");
             const rename = if (try self.eatIf(.kw_as)) try self.parseId() else null;
             try with.append(self.allocator, .{ .name = n, .rename = rename });
             if (try self.eatIf(.comma)) continue;
@@ -993,19 +1061,20 @@ const Parser = struct {
     }
 
     fn parseId(self: *Parser) ParseError![]const u8 {
-        const t = try self.nextNonDoc();
-        return self.identText(t);
+        return self.identText(try self.nextNonDoc(), "a name");
     }
 
-    fn identText(self: *Parser, t: lexer.Tok) ParseError![]const u8 {
+    fn identText(self: *Parser, t: lexer.Tok, expected: []const u8) ParseError![]const u8 {
+        const text = t.span.slice(self.source);
         switch (t.tag) {
-            .id => return t.span.slice(self.source),
-            .explicit_id => {
-                // Strip leading `%`.
-                const text = t.span.slice(self.source);
-                return text[1..];
+            .id => return text,
+            // Strip leading `%`.
+            .explicit_id => return text[1..],
+            .eof => return self.failExpected(t, expected),
+            else => {
+                if (!std.ascii.isAlphabetic(text[0])) return self.failExpected(t, expected);
+                return self.failTok(t, "expected {s}, found the keyword `{s}`; as a name, write `%{s}`", .{ expected, text, text });
             },
-            else => return self.failTok(t, "expected identifier"),
         }
     }
 };
@@ -1021,8 +1090,8 @@ fn parseInto(arena: *std.heap.ArenaAllocator, source: []const u8) !ast.Document 
     return parse(arena.allocator(), source, &diag) catch |err| {
         const tok_name: []const u8 = if (diag.token) |t| @tagName(t) else "?";
         std.debug.print(
-            "parse error: {s} at [{d}, {d}] (token: .{s}): {s}\n",
-            .{ @errorName(err), diag.span.start, diag.span.end, tok_name, diag.msg },
+            "parse error: {s} at '{s}' (token: .{s}): {s}\n",
+            .{ @errorName(err), diag.at, tok_name, diag.msg },
         );
         return err;
     };
@@ -1624,6 +1693,49 @@ test "parse #556: types that WIT does not have" {
     }
 }
 
+test "parse #513: messages for wrong syntax" {
+    const eof = "found the end of the file";
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "export f: func( -> s32;", "1:1: expected `interface`, `world`, `use` or `package`, found `export`" },
+        .{ "world w {\n  export f: func( -> s32;\n}", "2:19: expected the name of a parameter or `)`, found `->`" },
+        .{ "world w {\r\n  import f: func()\r\n}", "3:1: expected `;`, found `}`" },
+        .{ "world w { import a; ", "1:21: expected `import`, `export`, `include`, `use`, a type or `}`, " ++ eof },
+        .{ "world w { import a b; }", "1:20: expected `:` or `;`, found `b`" },
+        .{ "world w { import a: { } }", "1:21: expected `func`, `interface` or the name of an interface, found `{`" },
+        .{ "package a:b", "1:12: expected `;`, " ++ eof },
+        .{ "package a:b { interface i { } ", "1:31: expected `}`, " ++ eof },
+        .{ "interface i { type a = ; }", "1:24: expected a type, found `;`" },
+        .{ "interface i { type a = list<u8, x>; }", "1:33: expected a number, found `x`" },
+        .{ "interface i { type a = list<u8, 0>; }", "1:33: the length of a list has to be from 1 to 4294967295" },
+        .{ "interface i { type a = stream<char>; }", "1:31: a `stream` cannot have the type `char`" },
+        .{ "interface i { record type { a: u8 } }", "1:22: expected a name, found the keyword `type`; as a name, write `%type`" },
+        .{ "interface i { resource r { a: u8; } }", "1:31: expected `func`, found `u8`" },
+        .{ "interface i { stream; }", "1:15: expected a function, a type, `use` or `}`, found `stream`" },
+        .{ "@external-id(\"a\") interface i { }", "1:2: the annotation `@external-id` is not supported" },
+        .{ "@since(version = 1.0.0 interface i { }", "1:39: expected `)`, " ++ eof },
+        .{ "interface i {\n  /* a /* b */\n}", "2:3: this comment has no end" },
+        .{ "interface %1 { }", "1:12: expected a name after `%`" },
+        .{ "interface $ { }", "1:11: unexpected character `$`" },
+        .{ "// \u{fc}\ninterface \u{201c}i\u{201d} { }", "2:11: unexpected character U+201C" },
+        .{ "\xff\xfei\x00", "1:1: expected UTF-8, found the byte 0xff" },
+    }) |case| {
+        const text, const expected = case;
+        errdefer std.debug.print("{s}\n", .{text});
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const source = try resolver.combineWitSources(arena.allocator(), &.{
+            .{ .path = "a.wit", .text = "package a:b;" },
+            .{ .path = "b.wit", .text = text },
+            .{ .path = "c.wit", .text = "interface c { }" },
+        });
+        var diag: ParseDiagnostic = .{};
+        try testing.expect(std.meta.isError(parse(arena.allocator(), source, &diag)));
+        const location = resolver.locate(source, diag.at).?;
+        try testing.expectEqualStrings("b.wit", location.path);
+        try testing.expectFmt(expected, "{d}:{d}: {s}", .{ location.line, location.column, diag.msg });
+    }
+}
+
 test "parse #195: every canonical wasi-* WIT file parses individually" {
     // Phase 1 acceptance for #195: every `*.wit` file in canonical
     // wasi-http@0.2.6 + wasi-cli + wasi-io + wasi-clocks +
@@ -1685,8 +1797,8 @@ test "parse #195: every canonical wasi-* WIT file parses individually" {
         _ = parse(ar, src, &diag) catch |err| {
             const tok_name: []const u8 = if (diag.token) |t| @tagName(t) else "?";
             std.debug.print(
-                "\nfile: {s}\nerror: {s} at [{d}..{d}] (token: .{s}): {s}\n",
-                .{ f.path, @errorName(err), diag.span.start, diag.span.end, tok_name, diag.msg },
+                "\nfile: {s}\nerror: {s} at '{s}' (token: .{s}): {s}\n",
+                .{ f.path, @errorName(err), diag.at, tok_name, diag.msg },
             );
             return err;
         };

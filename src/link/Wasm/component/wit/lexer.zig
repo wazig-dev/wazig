@@ -120,11 +120,12 @@ pub const Tok = struct {
     span: Span,
 };
 
+/// `Lexer.pos` is where the wrong text starts.
 pub const LexError = error{
     UnterminatedBlockComment,
     UnexpectedChar,
+    /// `pos` is after the `%`.
     EmptyExplicitId,
-    InvalidEscape,
 };
 
 pub const Lexer = struct {
@@ -187,7 +188,10 @@ pub const Lexer = struct {
                         self.advance();
                         var depth: u32 = 1;
                         while (depth > 0) {
-                            const cc = self.peek() orelse return error.UnterminatedBlockComment;
+                            const cc = self.peek() orelse {
+                                self.pos = start;
+                                return error.UnterminatedBlockComment;
+                            };
                             if (cc == '/' and (self.peekAt(1) orelse 0) == '*') {
                                 self.advance();
                                 self.advance();
@@ -303,7 +307,7 @@ pub const Lexer = struct {
             '0'...'9' => return self.lexInteger(),
             '%' => return self.lexExplicitId(),
             'a'...'z', 'A'...'Z' => return self.lexIdOrKeyword(),
-            else => return self.lexErrorHere(error.UnexpectedChar),
+            else => return error.UnexpectedChar,
         }
     }
 
@@ -352,13 +356,6 @@ pub const Lexer = struct {
             self.advance();
         }
         return .{ .tag = .integer, .span = .{ .start = start, .end = self.pos } };
-    }
-
-    fn lexErrorHere(self: *Lexer, err: LexError) LexError {
-        // For now we just return the error tag; a richer diagnostic
-        // surface (line/col reporting) can wrap this later.
-        _ = self;
-        return err;
     }
 };
 

@@ -18,6 +18,17 @@ pub const PackageId = struct {
     name: []const u8,
     /// Optional `@<semver>` suffix as raw text (e.g. `0.1.0`).
     version: ?[]const u8 = null,
+
+    pub fn eql(a: PackageId, b: PackageId) bool {
+        if (!std.mem.eql(u8, a.namespace, b.namespace) or !std.mem.eql(u8, a.name, b.name)) return false;
+        const a_version = a.version orelse return b.version == null;
+        return std.mem.eql(u8, a_version, b.version orelse return false);
+    }
+
+    pub fn format(id: PackageId, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("{s}:{s}", .{ id.namespace, id.name });
+        if (id.version) |version| try w.print("@{s}", .{version});
+    }
 };
 
 pub const InterfaceRef = struct {
