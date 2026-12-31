@@ -8,6 +8,7 @@ const has_64_bit_long = @import("../c.zig").has_64_bit_long;
 const errno = @import("../c.zig").errno;
 const syscallCp = @import("../c.zig").syscallCp;
 const syscallArg = @import("../c.zig").syscallArg;
+const idSyscall = @import("../c.zig").idSyscall;
 
 /// Like `errno` but for syscalls that return an `isize` (ssize_t).
 fn errnoSize(v: usize) isize {
@@ -101,9 +102,6 @@ comptime {
         // setfsgid / setfsuid
         symbol(&setfsgidLinux, "setfsgid");
         symbol(&setfsuidLinux, "setfsuid");
-
-        // setgroups
-        symbol(&setgroupsLinux, "setgroups");
 
         // sethostname
         symbol(&sethostnameLinux, "sethostname");
@@ -200,7 +198,10 @@ comptime {
     }
     // Functions that depend on other C library internals
     if (builtin.link_libc) {
-        if (builtin.target.isMuslLibC()) symbol(&cloneLinux, "clone");
+        if (builtin.target.isMuslLibC()) {
+            symbol(&cloneLinux, "clone");
+            symbol(&setgroupsLinux, "setgroups");
+        }
     }
 }
 
@@ -465,17 +466,49 @@ fn sendfileLinux(out_fd: c_int, in_fd: c_int, ofs: ?*i64, count: usize) callconv
 // ─── setfsgid / setfsuid ────────────────────────────────────────────────────
 
 fn setfsgidLinux(gid: linux.gid_t) callconv(.c) c_int {
-    return errno(linux.syscall1(.setfsgid, arg(gid)));
+    return previousId(linux.syscall1(idSyscall("setfsgid"), arg(gid)));
 }
 
 fn setfsuidLinux(uid: linux.uid_t) callconv(.c) c_int {
-    return errno(linux.syscall1(.setfsuid, arg(uid)));
+    return previousId(linux.syscall1(idSyscall("setfsuid"), arg(uid)));
+}
+
+/// These syscalls return the old ID, which can be too large for `c_int`.
+fn previousId(syscall_return_value: usize) c_int {
+    if (linux.errno(syscall_return_value) != .SUCCESS) return errno(syscall_return_value);
+    return @bitCast(@as(u32, @truncate(syscall_return_value)));
 }
 
 // ─── setgroups ──────────────────────────────────────────────────────────────
 
-fn setgroupsLinux(count: usize, list: [*]const linux.gid_t) callconv(.c) c_int {
-    return errno(linux.setgroups(count, list));
+extern "c" fn __synccall(function: *const fn (?*anyopaque) callconv(.c) void, context: ?*anyopaque) void;
+
+const Groups = struct {
+    count: usize,
+    list: ?[*]const linux.gid_t,
+    /// Not 0 before the first thread, so that its failure is no reason to end the process.
+    result: isize = 1,
+};
+
+/// On Linux, each thread has its own groups. A process should only have one set of them.
+fn setgroupsLinux(count: usize, list: ?[*]const linux.gid_t) callconv(.c) c_int {
+    var groups: Groups = .{ .count = count, .list = list };
+    __synccall(&setGroupsOfThread, &groups);
+    // As in `__setxid`: it could not reach all threads, and changed none.
+    if (groups.result > 0) return errno(negativeErrno(.AGAIN));
+    return errno(@bitCast(groups.result));
+}
+
+fn setGroupsOfThread(context: ?*anyopaque) callconv(.c) void {
+    const groups: *Groups = @ptrCast(@alignCast(context));
+    if (groups.result < 0) return;
+    const result: isize = @bitCast(linux.syscall2(idSyscall("setgroups"), groups.count, arg(groups.list)));
+    if (result != 0 and groups.result == 0) {
+        // Another thread already has the new groups. Then it is only safe to end the process.
+        __block_all_sigs(null);
+        _ = linux.kill(linux.getpid(), .KILL);
+    }
+    groups.result = result;
 }
 
 // ─── sethostname ────────────────────────────────────────────────────────────

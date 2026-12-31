@@ -328,12 +328,8 @@ fn childImpl(args: *Args) noreturn {
     // Use syscalls directly: the library setuid/setgid wrappers attempt a
     // multi-threaded synchronised id change that would trash parent state.
     if ((attr.__flags & POSIX_SPAWN_RESETIDS) != 0) {
-        const gid_ret: isize = @bitCast(linux.syscall0(.getgid));
-        ret = @bitCast(linux.syscall1(.setgid, c.syscallArg(gid_ret)));
-        if (ret == 0) {
-            const uid_ret: isize = @bitCast(linux.syscall0(.getuid));
-            ret = @bitCast(linux.syscall1(.setuid, c.syscallArg(uid_ret)));
-        }
+        ret = @bitCast(linux.setgid(linux.getgid()));
+        if (ret == 0) ret = @bitCast(linux.setuid(linux.getuid()));
         if (ret != 0) {
             failExit(p, ret);
         }

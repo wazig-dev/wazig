@@ -4,6 +4,7 @@ const std = @import("std");
 const linux = std.os.linux;
 
 const symbol = @import("../../c.zig").symbol;
+const Hook = @import("../../c.zig").Hook;
 const errno = @import("../../c.zig").errno;
 const syscallArg = @import("../../c.zig").syscallArg;
 const syscallCp = @import("../../c.zig").syscallCp;
@@ -74,7 +75,13 @@ fn munlockallLinux() callconv(.c) c_int {
     return errno(std.os.linux.munlockall());
 }
 
+/// For `__vm_wait`, if there can be other threads. It waits for those that are just unlocking a mutex or leaving a
+/// barrier that processes can share. They, or the kernel if the process ends now, can still change that memory.
+/// So nothing else must be at this address yet.
+pub var wait_hook: Hook(fn () callconv(.c) void) = .{};
+
 fn munmapLinux(addr: *anyopaque, len: usize) callconv(.c) c_int {
+    if (wait_hook.get()) |wait| wait();
     return errno(std.os.linux.munmap(@ptrCast(addr), len));
 }
 
@@ -146,16 +153,15 @@ fn mmapLinux(addr: ?*anyopaque, len: usize, prot: c_int, flags: c_int, fd: c_int
         std.c._errno().* = @backingInt(linux.E.NOMEM);
         return MAP_FAILED;
     }
-    const ret = linux.mmap(@ptrCast(addr), len, @bitCast(@as(u32, @bitCast(prot))), @bitCast(@as(u32, @bitCast(flags))), fd, off);
+    const map: linux.MAP = @bitCast(@as(u32, @bitCast(flags)));
+    if (map.FIXED) if (wait_hook.get()) |wait| wait();
+    const ret = linux.mmap(@ptrCast(addr), len, @bitCast(@as(u32, @bitCast(prot))), map, fd, off);
     const signed: isize = @bitCast(ret);
     if (signed < 0 and signed >= -4095) {
         @branchHint(.unlikely);
         var e: c_int = @intCast(-signed);
         // Fixup incorrect EPERM from kernel for anonymous mappings
-        if (e == @backingInt(linux.E.PERM) and addr == null) {
-            const f: linux.MAP = @bitCast(@as(u32, @bitCast(flags)));
-            if (f.ANONYMOUS and !f.FIXED) e = @backingInt(linux.E.NOMEM);
-        }
+        if (e == @backingInt(linux.E.PERM) and addr == null and map.ANONYMOUS and !map.FIXED) e = @backingInt(linux.E.NOMEM);
         std.c._errno().* = e;
         return MAP_FAILED;
     }

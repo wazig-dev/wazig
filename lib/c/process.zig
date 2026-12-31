@@ -223,7 +223,7 @@ comptime {
             symbol(&getitimerLinux, "getitimer");
             symbol(&setitimerLinux, "setitimer");
         }
-        symbol(&vforkLinux, "vfork");
+        if (has_vfork) symbol(&vforkLinux, "vfork") else symbol(&_ForkImpl, "vfork");
         symbol(&posix_spawnattr_init, "posix_spawnattr_init");
         symbol(&posix_spawnattr_getflags, "posix_spawnattr_getflags");
         symbol(&posix_spawnattr_setflags, "posix_spawnattr_setflags");
@@ -475,16 +475,76 @@ fn setitimerLinux(which: c_int, new: *const itimerval, old: ?*itimerval) callcon
     return errno(linux.syscall3(.setitimer, @as(usize, @bitCast(@as(isize, which))), @intFromPtr(new), @intFromPtr(old)));
 }
 
-fn vforkLinux() callconv(.c) linux.pid_t {
-    // Fallback: vfork cannot be correctly implemented in C/Zig.
-    // Architecture-specific .s files provide real vfork where available.
-    const r: isize = @bitCast(linux.fork());
-    if (r < 0) {
-        @branchHint(.unlikely);
-        std.c._errno().* = @intCast(-r);
-        return -1;
-    }
-    return @intCast(r);
+/// On the other CPUs, `vfork` is `_Fork`. musl makes the syscall `fork` there, but then the list of threads can stay
+/// locked by a thread that the child doesn't have, and functions such as `setuid` never return.
+const has_vfork = switch (arch) {
+    .x86, .x86_64, .aarch64, .aarch64_be, .arm, .armeb, .thumb, .thumbeb, .riscv64, .s390x => true,
+    else => false,
+};
+
+/// The child has the memory and the stack of its parent, which waits until the child ends or starts another program.
+/// The child returns first, and can then overwrite everything below the stack pointer of the caller. So until the
+/// syscall is done, the return address must be in a register.
+fn vforkLinux() callconv(.naked) linux.pid_t {
+    asm volatile (switch (arch) {
+            .x86_64 =>
+            \\ popq %%rdx
+            \\ movl %[number], %%eax
+            \\ syscall
+            \\ pushq %%rdx
+            \\ movq %%rax, %%rdi
+            \\ jmp %[result:P]
+            ,
+            .x86 =>
+            \\ popl %%edx
+            \\ movl %[number], %%eax
+            \\ int $0x80
+            \\ pushl %%edx
+            \\ subl $8, %%esp
+            \\ pushl %%eax
+            \\ calll %[result:P]
+            \\ addl $12, %%esp
+            \\ retl
+            ,
+            .aarch64, .aarch64_be =>
+            \\ mov x8, %[number]
+            \\ mov x0, %[flags]
+            \\ mov x1, #0
+            \\ svc #0
+            \\ b %[result]
+            ,
+            .arm, .armeb, .thumb, .thumbeb =>
+            // Note that this code must work for Thumb-1.
+            \\ mov ip, r7
+            \\ movs r7, %[number]
+            \\ svc #0
+            \\ mov r7, ip
+            \\ push {r3, lr}
+            \\ bl %[result]
+            \\ pop {r3, pc}
+            ,
+            .riscv64 =>
+            \\ li a7, %[number]
+            \\ li a0, %[flags]
+            \\ mv a1, sp
+            \\ ecall
+            \\ tail %[result]
+            ,
+            .s390x =>
+            \\ svc %[number]
+            \\ jg %[result]
+            ,
+            else => unreachable,
+        }
+        :
+        : [number] "i" (@backingInt(if (@hasField(linux.SYS, "vfork")) linux.SYS.vfork else linux.SYS.clone)),
+          [flags] "i" (linux.CLONE.VM | linux.CLONE.VFORK | @backingInt(linux.SIG.CHLD)),
+          [result] "X" (&vforkResult),
+    );
+}
+
+fn vforkResult(syscall_return_value: usize) callconv(.c) linux.pid_t {
+    return errnoPid(syscall_return_value);
 }
 
 fn posix_spawnattr_init(attr: *posix_spawnattr_t) callconv(.c) c_int {

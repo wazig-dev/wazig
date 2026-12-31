@@ -145,6 +145,12 @@ pub inline fn syscallArg(value: anytype) std.os.linux.syscall_arg_t {
     };
 }
 
+/// Some CPUs have an old syscall that only uses the lower 16 bits of a user or group, and a new one for all of them.
+pub fn idSyscall(comptime name: []const u8) std.os.linux.SYS {
+    const SYS = std.os.linux.SYS;
+    return if (@hasField(SYS, name ++ "32")) @field(SYS, name ++ "32") else @field(SYS, name);
+}
+
 /// Like `linux.syscall6`, but also a cancellation point: `pthread_cancel` can end the thread before the
 /// syscall or while it waits. In musl's C files, this is `syscall_cp`.
 pub fn syscallCp(number: std.os.linux.SYS, args: anytype) usize {

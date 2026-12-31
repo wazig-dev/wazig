@@ -279,7 +279,7 @@ jobs:
         if: *after-setup
         run: |
           cd test/standalone/musl_start
-          ZIG_LIB_DIR="$GITHUB_WORKSPACE/lib" "$RUNNER_TEMP/stage3/bin/zig" build test -Dqemu-user-static
+          ZIG_LIB_DIR="$GITHUB_WORKSPACE/lib" "$RUNNER_TEMP/stage3/bin/zig" build test -Dqemu-user-static -Dsudo
 
       # QEMU before 10.1 writes more than Linux does, which overwrote the stack of programs.
       - name: Run a test for a syscall on mips

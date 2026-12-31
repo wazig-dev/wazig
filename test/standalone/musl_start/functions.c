@@ -82,6 +82,37 @@ static void test_terminal(void) {
     close(program);
 }
 
+static bool is_terminal_broken;
+
+static void break_terminal(void) {
+    if (!is_terminal_broken) return;
+    usleep(20000);
+    for (int fd = 3; fd < 32; fd++) {
+        if (isatty(fd) && ptsname(fd) == NULL) close(fd);
+    }
+}
+
+static void do_nothing(int signal) {}
+
+// It waits until the new process has its terminal, or can't have it. A signal must not end that.
+static void test_new_process_with_terminal(void) {
+    struct sigaction action = {.sa_handler = do_nothing}, old_action;
+    struct itimerval often = {{0, 1000}, {0, 1000}}, never = {0};
+    sigset_t mask;
+    int terminal;
+    CHECK(pthread_atfork(NULL, NULL, break_terminal) == 0 && sigaction(SIGALRM, &action, &old_action) == 0);
+    CHECK(setitimer(ITIMER_REAL, &often, NULL) == 0);
+    is_terminal_broken = true;
+    CHECK(forkpty(&terminal, NULL, NULL, NULL) == -1 && errno == EBADF);
+    is_terminal_broken = false;
+    CHECK(setitimer(ITIMER_REAL, &never, NULL) == 0 && sigaction(SIGALRM, &old_action, NULL) == 0);
+
+    pid_t pid = forkpty(&terminal, NULL, NULL, NULL);
+    bool is_mask_empty = sigprocmask(SIG_SETMASK, NULL, &mask) == 0 && sigisemptyset(&mask);
+    if (pid == 0) _exit(is_mask_empty && isatty(0) && tcgetpgrp(0) == getpid() ? 0 : 1);
+    CHECK(wait_for(pid) == 0 && is_mask_empty && close(terminal) == 0);
+}
+
 static void check_match(const char *pattern, int flags, const char *text, const char *expected) {
     regex_t regex;
     regmatch_t groups[3];
@@ -542,6 +573,7 @@ int main(void) {
     CHECK(variadic_cpp());
 #endif
     test_terminal();
+    test_new_process_with_terminal();
     test_patterns();
     test_processes();
     test_queued_signal();

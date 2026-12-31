@@ -327,6 +327,14 @@ fn __copy_tls_fn(mem_arg: [*]u8) callconv(.c) *anyopaque {
     return td;
 }
 
+extern "c" fn __vm_wait() void;
+
+/// `pthread_create` calls this, so from now on there can be other threads.
+fn copyTlsForThread(mem: [*]u8) callconv(.c) *anyopaque {
+    @import("sys/mman.zig").wait_hook.set(__vm_wait);
+    return __copy_tls_fn(mem);
+}
+
 const Phdr = elf.ElfN.Phdr;
 
 fn static_init_tls(aux: [*]usize) callconv(.c) void {
@@ -456,7 +464,7 @@ comptime {
         symbol(&issetugidImpl, "issetugid");
         symbol(&__reset_tls_fn, "__reset_tls");
         symbol(&__init_tp_fn, "__init_tp");
-        symbol(&__copy_tls_fn, "__copy_tls");
+        symbol(&copyTlsForThread, "__copy_tls");
         symbol(&static_init_tls, "__init_tls");
         @export(&__thread_list_lock, .{ .name = "__thread_list_lock", .linkage = .strong, .visibility = .hidden });
         symbol(&dummy, "_init");

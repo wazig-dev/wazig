@@ -251,6 +251,7 @@ extern "c" fn realloc(ptr: ?*anyopaque, size: usize) ?[*]u8;
 extern "c" fn calloc(nmemb: usize, size: usize) ?[*]u8;
 extern "c" fn free(ptr: ?*anyopaque) void;
 extern "c" fn __block_all_sigs(set: ?*sigset_t) void;
+extern "c" fn __block_app_sigs(set: ?*sigset_t) void;
 extern "c" fn __restore_sigs(set: *const sigset_t) void;
 extern "c" fn pthread_setcancelstate(state: c_int, oldstate: ?*c_int) c_int;
 const PTHREAD_CANCEL_DISABLE: c_int = 1;
@@ -743,6 +744,11 @@ fn forkpty(
     var p: [2]c_int = undefined;
 
     if (openpty(&m, &s, name, tio, ws) < 0) return -1;
+
+    // A signal must not interrupt `read`, and no handler must run in the child before it has its terminal.
+    var old_set: sigset_t = undefined;
+    __block_app_sigs(&old_set);
+    defer __restore_sigs(&old_set);
 
     var cs: c_int = undefined;
     _ = pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cs);

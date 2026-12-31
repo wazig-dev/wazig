@@ -35,6 +35,8 @@ pub fn build(b: *std.Build) void {
             addFunctionsTest(b, test_step, name, .aarch64, .musl, &.{ "qemu-aarch64-static", "-R", "8G", "-p", "65536" });
             addFunctionsTest(b, test_step, name, .mips, .musleabihf, &.{"qemu-mips-static"});
         }
+        // Its `vfork` is another one than on x86. With QEMU, it is a `fork` everywhere.
+        addFunctionsTest(b, test_step, "all_threads", .mips, .musleabihf, &.{"qemu-mips-static"});
     }
 
     const check_functions = b.addExecutable(.{
@@ -49,6 +51,12 @@ pub fn build(b: *std.Build) void {
 
     addSymbolsTest(b, test_step, .x86_64, &.{ "-DPTR64", "-DARCH_x86_64", "-DFAMILY_x86" });
     addSymbolsTest(b, test_step, .x86, &.{ "-DTIME32", "-DARCH_i386", "-DFAMILY_x86" });
+
+    // Only root can change its groups. Without `sudo`, the program skips a part of its tests.
+    const sudo = b.option(bool, "sudo", "Run a program with sudo, which must not need a password") orelse false;
+    for ([_]std.Target.Cpu.Arch{ .x86_64, .x86 }) |arch| {
+        addFunctionsTest(b, test_step, "all_threads", arch, .musl, if (sudo) &.{ "sudo", "-n", "env", "IS_ROOT=1" } else &.{});
+    }
 
     if (all_targets) for ([_]struct { std.Target.Cpu.Arch, std.Target.Abi }{
         .{ .aarch64, .musl },     .{ .aarch64_be, .musl },  .{ .loongarch64, .musl },

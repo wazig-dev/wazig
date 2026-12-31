@@ -13,6 +13,7 @@ const time64 = @import("../c.zig").time64;
 const errno = @import("../c.zig").errno;
 const syscallCp = @import("../c.zig").syscallCp;
 const errnoSize = @import("../c.zig").errnoSize;
+const idSyscall = @import("../c.zig").idSyscall;
 
 inline fn socketOps(fd: c_int) ?*const p2.SocketOps {
     if (comptime builtin.os.tag != .wasip2) return null;
@@ -626,12 +627,15 @@ fn setegidLinux(egid: linux.gid_t) callconv(.c) c_int {
     return errno(linux.setegid(egid));
 }
 
+/// On Linux, each thread has its own IDs. This makes the syscall in all threads.
+extern "c" fn __setxid(number: c_int, id: c_int, eid: c_int, sid: c_int) c_int;
+
 fn setreuidLinux(ruid: linux.uid_t, euid: linux.uid_t) callconv(.c) c_int {
-    return errno(linux.setreuid(ruid, euid));
+    return __setxid(@intCast(@backingInt(idSyscall("setreuid"))), @bitCast(ruid), @bitCast(euid), 0);
 }
 
 fn setregidLinux(rgid: linux.gid_t, egid: linux.gid_t) callconv(.c) c_int {
-    return errno(linux.setregid(rgid, egid));
+    return __setxid(@intCast(@backingInt(idSyscall("setregid"))), @bitCast(rgid), @bitCast(egid), 0);
 }
 
 fn setresuidLinux(ruid: linux.uid_t, euid: linux.uid_t, suid: linux.uid_t) callconv(.c) c_int {
@@ -658,13 +662,6 @@ fn fexecveLinux(fd: c_int, argv: [*:null]const ?[*:0]c_char, envp: [*:null]const
         std.c._errno().* = @backingInt(linux.E.BADF);
     }
     return -1;
-}
-
-/// The vfork syscall cannot be safely made from compiled code because the
-/// parent and child share the same stack. This fallback uses fork instead,
-/// matching the behavior of musl's C fallback (vfork.c).
-fn vforkLinux() callconv(.c) c_int {
-    return errno(linux.fork());
 }
 
 fn swab(noalias src_ptr: *const anyopaque, noalias dest_ptr: *anyopaque, n: isize) callconv(.c) void {

@@ -116,6 +116,7 @@ extern "c" fn ferror(stream: *anyopaque) callconv(.c) c_int;
 extern "c" fn nl_langinfo(item: c_int) callconv(.c) [*:0]const u8;
 extern "c" fn pthread_setcancelstate(state: c_int, oldstate: ?*c_int) callconv(.c) c_int;
 extern "c" fn malloc(size: usize) callconv(.c) ?*anyopaque;
+extern "c" fn __munmap(addr: *const anyopaque, len: usize) callconv(.c) c_int;
 extern "c" fn __lock(l: *volatile c_int) callconv(.c) void;
 extern "c" fn __unlock(l: *volatile c_int) callconv(.c) void;
 extern const _CLOCK_REALTIME: anyopaque;
@@ -724,7 +725,7 @@ fn doTzset() void {
         r1[i] = 0;
     }
     if (!builtin.target.isWasiLibC()) {
-        if (zi) |z| _ = linux.munmap(z, map_size);
+        if (zi) |z| _ = __munmap(z, map_size);
     }
     zi = null;
     var s_len = cStringLen(s);
@@ -774,7 +775,7 @@ fn doTzset() void {
     }
     if (!builtin.target.isWasiLibC()) {
         if (map) |m| if (map_size < 44 or !std.mem.eql(u8, m[0..4], "TZif")) {
-            _ = linux.munmap(m, map_size);
+            _ = __munmap(m, map_size);
             map = null;
             s = &__utc;
         };
