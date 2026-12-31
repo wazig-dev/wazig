@@ -44,6 +44,7 @@ const world_gc = @import("world_gc.zig");
 const type_exports = @import("type_exports.zig");
 const build_component = @import("../build_component.zig");
 const metadata_decode = @import("../wit/metadata_decode.zig");
+const StringEncodings = @import("../StringEncodings.zig");
 const interface_types = @import("../interface_types.zig");
 const type_walk = @import("../type_walk.zig");
 const resource_intrinsics = @import("../resource_intrinsics.zig");
@@ -140,6 +141,17 @@ pub fn splice(
     adapter_bytes: []const u8,
     adapter_name: []const u8,
 ) ![]u8 {
+    return spliceWithEncodings(gpa, embed_bytes, adapter_bytes, adapter_name, .{});
+}
+
+/// Like `splice`. `string_encodings` is for the functions that the embed imports and exports.
+pub fn spliceWithEncodings(
+    gpa: Allocator,
+    embed_bytes: []const u8,
+    adapter_bytes: []const u8,
+    adapter_name: []const u8,
+    string_encodings: StringEncodings,
+) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -190,7 +202,8 @@ pub fn splice(
     // attached. When present this metadata is authoritative for both
     // reactor exports and direct component imports; malformed metadata
     // must not silently fall back to flattened core signatures.
-    const embed_metadata = try decodeEmbedMetadata(a, embed_bytes);
+    var embed_metadata = try decodeEmbedMetadata(a, embed_bytes);
+    if (embed_metadata) |*metadata| metadata.* = try string_encodings.apply(a, metadata.*);
     world = try type_exports.mergeMissing(a, world, embed_metadata);
     const hoisted = try types_import.hoist(a, world);
 
@@ -1658,7 +1671,7 @@ fn assemble(in: Inputs) ![]u8 {
                     .instance_idx = bk.instance_idx,
                     .name = idf.name,
                 } });
-                const opts = try buildCanonLowerOpts(a, idf.cls.opts, memory_idx, realloc_idx, false);
+                const opts = try buildCanonLowerOpts(a, idf.cls.opts, memory_idx, realloc_idx, .utf8, false);
                 const cf_idx = try b.addCanon(.{ .lower = .{
                     .func_idx = f_idx,
                     .opts = opts,
@@ -1690,7 +1703,7 @@ fn assemble(in: Inputs) ![]u8 {
             .instance_idx = iface_inst_idx,
             .name = info.fn_name,
         } });
-        const opts = try buildCanonLowerOpts(a, info.opts, memory_idx, main_realloc_idx, false);
+        const opts = try buildCanonLowerOpts(a, info.opts, memory_idx, main_realloc_idx, info.string_encoding, false);
         const cf_idx = try b.addCanon(.{ .lower = .{
             .func_idx = f_idx,
             .opts = opts,
@@ -1853,6 +1866,7 @@ fn assemble(in: Inputs) ![]u8 {
                     lift_opts,
                     memory_idx,
                     main_realloc_idx,
+                    fn_ref.string_encoding,
                     post_return_core_idx,
                 );
                 lifted_idx.* = try b.addCanon(.{ .lift = .{
@@ -1943,6 +1957,7 @@ pub fn buildCanonLowerOpts(
     o: abi.FuncOpts,
     memory_core_idx: u32,
     realloc_core_idx: u32,
+    string_encoding: ctypes.StringEncoding,
     is_async: bool,
 ) error{OutOfMemory}![]const ctypes.CanonOpt {
     var n: usize = 0;
@@ -1962,7 +1977,7 @@ pub fn buildCanonLowerOpts(
         i += 1;
     }
     if (o.string_encoding) {
-        opts[i] = .{ .string_encoding = .utf8 };
+        opts[i] = .{ .string_encoding = string_encoding };
         i += 1;
     }
     if (is_async) {
@@ -1981,6 +1996,7 @@ pub fn buildCanonLiftOpts(
     o: abi.LiftOpts,
     memory_core_idx: u32,
     realloc_core_idx: u32,
+    string_encoding: ctypes.StringEncoding,
     post_return_core_idx: ?u32,
 ) error{OutOfMemory}![]const ctypes.CanonOpt {
     var n: usize = 0;
@@ -2000,7 +2016,7 @@ pub fn buildCanonLiftOpts(
         i += 1;
     }
     if (o.string_encoding) {
-        opts[i] = .{ .string_encoding = .utf8 };
+        opts[i] = .{ .string_encoding = string_encoding };
         i += 1;
     }
     if (post_return_core_idx) |p| {
@@ -2024,6 +2040,7 @@ test "buildCanonLiftOpts emits memory realloc and UTF-8" {
         },
         7,
         11,
+        .utf8,
         null,
     );
     try testing.expectEqual(@as(usize, 3), opts.len);
@@ -2129,6 +2146,7 @@ pub const EmbedExtraSlotInfo = struct {
     func_type: ctypes.FuncType,
     /// Classification opts derived from `func_type`.
     opts: abi.FuncOpts,
+    string_encoding: ctypes.StringEncoding,
     /// Iface body decls (for the abi.TypeResolver — empty when the
     /// embed lacks a component-type section).
     inst_decls: []const ctypes.Decl,
@@ -2210,17 +2228,17 @@ fn sameNamespaceIgnoringVersion(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, namespaceWithoutVersion(a), namespaceWithoutVersion(b));
 }
 
-fn metadataFuncType(
+fn metadataFunc(
     ext: metadata_decode.WorldExtern,
     name: []const u8,
-) SpliceError!ctypes.FuncType {
-    var found: ?ctypes.FuncType = null;
+) SpliceError!metadata_decode.FuncRef {
+    var found: ?metadata_decode.FuncRef = null;
     for (ext.funcs) |func| {
         if (!std.mem.eql(u8, func.name, name)) continue;
         if (found != null) return error.EmbedMetadataFunctionMalformed;
-        found = func.sig;
+        found = func;
     }
-    const ft = found orelse return error.EmbedMetadataFunctionNotFound;
+    const func = found orelse return error.EmbedMetadataFunctionNotFound;
 
     // `DecodedWorld.funcs` is derived from these raw exports. Check
     // that the identity-bearing body still has exactly one matching
@@ -2234,7 +2252,7 @@ fn metadataFuncType(
         else => {},
     };
     if (export_count != 1) return error.EmbedMetadataFunctionMalformed;
-    return ft;
+    return func;
 }
 
 fn metadataHasFunc(ext: metadata_decode.WorldExtern, name: []const u8) bool {
@@ -2529,10 +2547,11 @@ fn buildEmbedExtraImportPlan(
                 md.world_decls
             else
                 &.{};
-            const ft = if (seed.ext) |ext|
-                try metadataFuncType(ext, im.field_name)
+            const func: metadata_decode.FuncRef = if (seed.ext) |ext|
+                try metadataFunc(ext, im.field_name)
             else
-                try synthesizePrimitiveFuncType(arena, declared);
+                .{ .name = im.field_name, .sig = try synthesizePrimitiveFuncType(arena, declared) };
+            const ft = func.sig;
             const resolver = abi.TypeResolver{
                 .inst_decls = canonical_decls,
                 .world_decls = world_decls,
@@ -2558,6 +2577,7 @@ fn buildEmbedExtraImportPlan(
                 .fn_name = im.field_name,
                 .func_type = ft,
                 .opts = cls.opts,
+                .string_encoding = func.string_encoding,
                 .inst_decls = canonical_decls,
                 .world_decls = world_decls,
             });

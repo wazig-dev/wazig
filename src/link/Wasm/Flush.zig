@@ -2935,6 +2935,8 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             .wit_world = wasm.wit_world,
             .component_types = wit_sources.component_types,
             .wit_deps = wit_sources.wit_deps,
+            .string_encoding = wasm.wit_string_encoding,
+            .wasi_imports = try f.wasiImports(wasm, wit_arena_allocator.allocator()),
             .custom_adapter_bytes = custom_adapter_bytes,
             .missing_export = &missing_export,
             .component_error = &component_error,
@@ -4177,6 +4179,24 @@ fn mergeImports(f: *Flush, wasm: *Wasm) Allocator.Error!void {
             i += 1;
         }
     }
+}
+
+/// Also has imports that were merged.
+fn wasiImports(f: *const Flush, wasm: *const Wasm, arena: Allocator) Allocator.Error![]const Wasm.component.WasiImport {
+    var result: std.ArrayList(Wasm.component.WasiImport) = .empty;
+    for ([_][]const String{ f.function_imports.keys(), f.merged_imports.keys() }) |symbols| for (symbols) |symbol| {
+        const id = f.function_imports.get(f.merged_imports.get(symbol) orelse symbol) orelse continue;
+        const interface = (id.moduleName(wasm).unwrap() orelse continue).slice(wasm);
+        if (!mem.startsWith(u8, interface, "wasi:")) continue;
+        const name = id.importName(wasm).slice(wasm);
+        try result.append(arena, .{
+            .interface = interface,
+            .name = name,
+            // Both backends name the symbol of an `extern` function like this.
+            .is_from_zig = mem.eql(u8, symbol.slice(wasm), try arena.print("{s}|{s}", .{ name, interface })),
+        });
+    };
+    return result.items;
 }
 
 fn mergeFunctionImports(f: *Flush, wasm: *Wasm) Allocator.Error!void {

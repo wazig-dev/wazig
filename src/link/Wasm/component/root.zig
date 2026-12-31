@@ -37,6 +37,7 @@ pub const resource_intrinsics = @import("resource_intrinsics.zig");
 pub const type_walk = @import("type_walk.zig");
 pub const interface_types = @import("interface_types.zig");
 pub const build_component = @import("build_component.zig");
+pub const StringEncodings = @import("StringEncodings.zig");
 pub const Optimizer = @import("Optimizer.zig");
 pub const optimizeCoreModule = Optimizer.optimize;
 
@@ -117,6 +118,15 @@ pub const bundled_wit = struct {
 
 pub const WasiVersion = enum { p2, p3 };
 
+/// A function of WASI that a program imports, by the names of its module and field.
+pub const WasiImport = struct {
+    interface: []const u8,
+    name: []const u8,
+    /// Zig code, such as that of libc and the standard library, uses UTF-8 for WASI. Bindings can use
+    /// another encoding.
+    is_from_zig: bool,
+};
+
 pub const LinkComponentOptions = struct {
     exec_model: std.builtin.WasiExecModel = .command,
     wasi_version: WasiVersion = .p2,
@@ -127,6 +137,14 @@ pub const LinkComponentOptions = struct {
     component_types: []const []const u8 = &.{},
     /// The packages that the sources above need.
     wit_deps: []const wit.resolver.WitSource = &.{},
+    /// How the program encodes strings for the worlds that the options above select. Objects have it in the
+    /// metadata for their own world.
+    string_encoding: types.StringEncoding = .utf8,
+    /// The functions of WASI that the code of the program imports. If two parts of it import the same
+    /// function, both are in here, while the module has only one import. Null if the linker does not say.
+    wasi_imports: ?[]const WasiImport = null,
+    /// Whether the program can have code of libc or the standard library.
+    has_libc_or_std: bool = false,
     custom_adapter_bytes: ?[]const u8 = null,
     /// When `linkComponent` fails with `error.MissingWorldExport`, set to the name of the
     /// function that the world exports and the core module does not. Allocated with `gpa`.
@@ -755,6 +773,87 @@ fn checkWorld(
     }
 }
 
+/// Lets libc and the standard library use UTF-8 for functions that are also in a world with another
+/// encoding. Fails if the program uses a function with two encodings, because linkers join its imports.
+fn checkStringEncodings(
+    arena: Allocator,
+    core_wasm: []const u8,
+    core_iface: *const adapter.core_imports.CoreInterface,
+    encodings: *StringEncodings,
+    diag: *const WorldDiagnostic,
+) !void {
+    if (encodings.functions.count() == 0) return;
+    const meta = (try wit.metadata_decode.extractFromCoreWasm(core_wasm)) orelse return;
+    const world = try wit.metadata_decode.decode(arena, meta.payload);
+    const externs = try world.externsWithRoot(arena);
+    for (externs, 0..) |ext, ext_idx| for (ext.funcs) |func| {
+        const encoding = encodings.get(ext.is_export, ext.qualified_name, func.name);
+        const importers: WasiImporters = if (ext.is_export) .{} else .find(diag.opts, ext.qualified_name, func.name);
+        if (importers.zig and !importers.bindings) {
+            encodings.useUtf8(ext.qualified_name, func.name);
+            continue;
+        }
+        if (encoding.other == null and (encoding.value == .utf8 or !importers.zig)) continue;
+        if (!ext.is_export and !importsFunc(core_iface, ext.qualified_name, func.name)) continue;
+        if (!try build_component.usesStrings(arena, externs, world.world_decls, ext_idx, func)) continue;
+        if (encoding.other) |other| return diag.fail(
+            "two WIT worlds have '{s}' of '{s}', but the program uses {s} strings for one and {s} strings for the other",
+            .{ func.name, ext.qualified_name, encodingName(encoding.value), encodingName(other) },
+        );
+        return diag.fail(
+            "the program uses {s} strings for the WIT world, which has '{s}' of '{s}', but libc and the standard " ++
+                "library use UTF-8 strings for it; remove this interface from the world, or use UTF-8",
+            .{ encodingName(encoding.value), func.name, ext.qualified_name },
+        );
+    };
+}
+
+fn encodingName(encoding: types.StringEncoding) []const u8 {
+    return switch (encoding) {
+        .utf8 => "UTF-8",
+        .utf16 => "UTF-16",
+        .latin1_utf16 => "Latin-1 or UTF-16",
+    };
+}
+
+/// The parts of the program that can import a function of WASI.
+const WasiImporters = struct {
+    zig: bool = false,
+    bindings: bool = false,
+
+    fn find(opts: LinkComponentOptions, interface: []const u8, name: []const u8) WasiImporters {
+        const wasi_imports = opts.wasi_imports orelse return .{
+            .zig = opts.has_libc_or_std and isUsedByLibc(interface),
+            .bindings = true,
+        };
+        var importers: WasiImporters = .{};
+        for (wasi_imports) |imp| {
+            if (!std.mem.eql(u8, imp.interface, interface)) continue;
+            if (!std.mem.eql(u8, std.mem.cutPrefix(u8, imp.name, "[async-lower]") orelse imp.name, name)) continue;
+            if (imp.is_from_zig) importers.zig = true else importers.bindings = true;
+        }
+        return importers;
+    }
+
+    /// Whether libc or the standard library have code that imports functions of `interface`.
+    fn isUsedByLibc(interface: []const u8) bool {
+        if (!std.mem.endsWith(u8, interface, "@0.2.6") and !std.mem.endsWith(u8, interface, "@0.3.0")) return false;
+        return for ([_][]const u8{ "wasi:cli/", "wasi:filesystem/", "wasi:io/", "wasi:sockets/" }) |package| {
+            if (std.mem.startsWith(u8, interface, package)) break true;
+        } else false;
+    }
+};
+
+/// Whether the module calls a function of an interface, or uses the streams and futures in its type.
+fn importsFunc(core_iface: *const adapter.core_imports.CoreInterface, interface: []const u8, name: []const u8) bool {
+    return for (core_iface.imports) |imp| {
+        const channel = parseAsyncChannelFuncRef(imp.module_name);
+        const imported = if (channel) |ref| ref.func_name else imp.field_name;
+        if (std.mem.eql(u8, if (channel) |ref| ref.iface else imp.module_name, interface) and
+            std.mem.eql(u8, std.mem.cutPrefix(u8, imported, "[async-lower]") orelse imported, name)) break true;
+    } else false;
+}
+
 fn checkImportSignatures(
     gpa: Allocator,
     arena: Allocator,
@@ -815,16 +914,36 @@ fn pruneEncodedWorldForCore(
     return gc_res.payload_bytes;
 }
 
+/// Adds the functions of the worlds that the options ask for, but not those of the default world.
+fn addSelectedEncodings(
+    arena: Allocator,
+    encodings: *StringEncodings,
+    opts: LinkComponentOptions,
+    is_p3: bool,
+    gpa: Allocator,
+) !void {
+    var world = try selectWorld(arena, opts, is_p3);
+    if (opts.wit_source == null and opts.wit_world == null) {
+        world.wit_source = "package wazig:empty; world empty {}";
+        world.name = "empty";
+    }
+    var diag: WorldDiagnostic = .{ .gpa = gpa, .opts = opts };
+    const payload = try encodeSelectedWorld(arena, world, &.{}, &diag);
+    try encodings.add(arena, try wit.metadata_decode.decode(arena, payload), opts.string_encoding);
+}
+
 /// Objects can have metadata for their own world. That of wit-bindgen has the name of the world, but
 /// that of WASI SDK does not, and linkers join sections of the same name. Returns the module with one
 /// section for all worlds, without imports that the module does not use. This includes the world that
-/// the options ask for, unless an object has a world with a name.
+/// the options ask for, unless an object has a world with a name. Adds the functions of these worlds to
+/// `encodings` if one of them does not use UTF-8.
 fn joinComponentTypes(
     arena: Allocator,
     core_wasm: []const u8,
     core_iface: *const adapter.core_imports.CoreInterface,
     opts: LinkComponentOptions,
     is_p3: bool,
+    encodings: *StringEncodings,
     diag: *WorldDiagnostic,
 ) ![]const u8 {
     const prefix = "component-type:";
@@ -850,8 +969,22 @@ fn joinComponentTypes(
         }
         try other_sections.appendSlice(arena, core_wasm[start..r.seek]);
     }
+    const uses_options = world_name == null and
+        (opts.wit_source != null or opts.wit_world != null or opts.component_types.len != 0);
+    var all_use_utf8 = !uses_options or opts.string_encoding == .utf8;
+    for (payloads.items) |payload| {
+        if (try wit.metadata_decode.stringEncoding(payload) != .utf8) all_use_utf8 = false;
+    }
+    if (payloads.items.len != 0 and !all_use_utf8) {
+        for (payloads.items) |payload| try encodings.add(
+            arena,
+            try wit.metadata_decode.decode(arena, payload),
+            try wit.metadata_decode.stringEncoding(payload),
+        );
+        if (uses_options) try addSelectedEncodings(arena, encodings, opts, is_p3, diag.gpa);
+    }
     if (payloads.items.len == 0 or (payloads.items.len == 1 and world_name != null)) return core_wasm;
-    if (world_name == null and (opts.wit_source != null or opts.wit_world != null or opts.component_types.len != 0)) {
+    if (uses_options) {
         var world_opts = opts;
         // The world of the startup code already exports `wasi:cli/run`.
         if (opts.wit_source == null) world_opts.exec_model = .reactor;
@@ -1002,7 +1135,8 @@ pub fn linkComponent(
     const is_p3 = (opts.wasi_version == .p3) or exports_wasi_run_p3 or imports_p3;
 
     var diag: WorldDiagnostic = .{ .gpa = gpa, .opts = opts };
-    const core_wasm = try joinComponentTypes(ar, normalized_core, core_iface, opts, is_p3, &diag);
+    var string_encodings: StringEncodings = .{};
+    const core_wasm = try joinComponentTypes(ar, normalized_core, core_iface, opts, is_p3, &string_encodings, &diag);
     const existing_meta = try wit.metadata_decode.extractFromCoreWasm(core_wasm);
     const has_embedded_world = (existing_meta != null);
 
@@ -1026,10 +1160,12 @@ pub fn linkComponent(
         const final_payload = pruneEncodedWorldForCore(ar, raw_payload, core_iface);
         const section_name = try std.fmt.allocPrint(ar, "component-type:{s}", .{shortWorldName(world.name)});
         working_core = try embedCustomSection(ar, core_wasm, section_name, final_payload);
+        if (opts.string_encoding != .utf8) try addSelectedEncodings(ar, &string_encodings, opts, is_p3, gpa);
     } else if (existing_meta) |meta| {
         working_core = try addMissingWasi(ar, core_wasm, core_iface, meta.world_name, meta.payload, is_p3, &diag);
     }
     try checkWorld(ar, working_core, core_iface, &diag);
+    try checkStringEncodings(ar, working_core, core_iface, &string_encodings, &diag);
 
     if (use_adapter_splice) {
         if (try wit.metadata_decode.extractFromCoreWasm(working_core)) |meta| {
@@ -1056,7 +1192,8 @@ pub fn linkComponent(
             .command => wasi_preview1_command_wasm,
             .reactor => wasi_preview1_reactor_wasm,
         };
-        return splice(gpa, working_core, adapter_bytes, "wasi_snapshot_preview1") catch |err| switch (err) {
+        const adapter_name = "wasi_snapshot_preview1";
+        return adapter.adapter.spliceWithEncodings(gpa, working_core, adapter_bytes, adapter_name, string_encodings) catch |err| switch (err) {
             error.EmbedMissingRequiredExport => {
                 const name = try findMissingExport(ar, working_core, core_iface) orelse return err;
                 return missingExport(gpa, opts, name);
@@ -1087,6 +1224,7 @@ pub fn linkComponent(
     if (try findMissingExport(ar, working_core, core_iface)) |name| return missingExport(gpa, opts, name);
     return build_component.buildComponentWithOptions(gpa, working_core, .{
         .diagnostic = opts.component_error,
+        .string_encodings = string_encodings,
     });
 }
 
@@ -1124,6 +1262,7 @@ test {
     _ = type_walk;
     _ = interface_types;
     _ = build_component;
+    _ = StringEncodings;
     _ = Optimizer;
     _ = wit.ast;
     _ = wit.lexer;
@@ -1601,6 +1740,160 @@ test "export-side async channel references do not keep imports alive" {
     try testing.expectEqualStrings("test:both/api@0.1.0", one_live_import.namespaces[0]);
     try testing.expectEqual(@as(usize, 1), one_live_import.methods_by_namespace[0].methods.len);
     try testing.expectEqualStrings("st", one_live_import.methods_by_namespace[0].methods[0]);
+}
+
+test "linkComponent: each world has its own string encoding (#619)" {
+    const gpa = std.testing.allocator;
+    var arena_allocator: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_allocator.deinit();
+    const arena = arena_allocator.allocator();
+
+    const source =
+        \\package t:t;
+        \\interface a { f: func(x: string); }
+        \\interface b { f: func(x: string); }
+        \\interface c { f: func(x: string); }
+        \\world first { import c; import wasi:cli/environment@0.3.0; export a; }
+        \\world second { import c; export b; }
+        \\world third { import c; }
+    ;
+    const wasi_import: WasiImport = .{
+        .interface = "wasi:cli/environment@0.3.0",
+        .name = "get-arguments",
+        .is_from_zig = true,
+    };
+    const libc_error = "the program uses UTF-16 strings for the WIT world, which has 'get-arguments' of " ++
+        "'wasi:cli/environment@0.3.0', but libc and the standard library use UTF-8 strings for it; " ++
+        "remove this interface from the world, or use UTF-8";
+    const Case = struct {
+        /// Imports `f` of `t:t/c`.
+        import: bool = false,
+        /// Imports `get-arguments` of `wasi:cli/environment@0.3.0`.
+        import_wasi: bool = false,
+        /// Named sections for these worlds, with these encodings.
+        sections: []const struct { []const u8, types.StringEncoding } = &.{},
+        opts: LinkComponentOptions = .{},
+        expected: []const u8 = "",
+        expected_error: ?[]const u8 = null,
+    };
+    for ([_]Case{
+        .{
+            .sections = &.{ .{ "first", .utf16 }, .{ "second", .utf8 } },
+            .expected = "lift utf16, lift utf8, ",
+        },
+        .{
+            .import = true,
+            .sections = &.{ .{ "first", .latin1_utf16 }, .{ "second", .latin1_utf16 } },
+            .expected = "lower latin1_utf16, lift latin1_utf16, lift latin1_utf16, ",
+        },
+        // Only the functions that the program uses count.
+        .{
+            .sections = &.{ .{ "first", .utf16 }, .{ "third", .utf8 } },
+            .expected = "lift utf16, ",
+        },
+        .{
+            .import = true,
+            .sections = &.{ .{ "first", .utf8 }, .{ "third", .utf16 } },
+            .expected_error = "two WIT worlds have 'f' of 't:t/c', but the program uses UTF-8 strings for one and UTF-16 strings for the other",
+        },
+        .{
+            .opts = .{ .wit_source = source, .wit_world = "first", .string_encoding = .utf16 },
+            .expected = "lift utf16, ",
+        },
+        // Libc uses the function of WASI, and the bindings for the first world do not.
+        .{
+            .import_wasi = true,
+            .sections = &.{ .{ "first", .utf16 }, .{ "second", .utf8 } },
+            .opts = .{ .wasi_imports = &.{wasi_import} },
+            .expected = "lower utf8, lift utf16, lift utf8, ",
+        },
+        .{
+            .import_wasi = true,
+            .sections = &.{ .{ "first", .utf16 }, .{ "second", .utf8 } },
+            .opts = .{ .wasi_imports = &.{ wasi_import, .{
+                .interface = wasi_import.interface,
+                .name = wasi_import.name,
+                .is_from_zig = false,
+            } } },
+            .expected_error = libc_error,
+        },
+        // The function of WASI is only in the default world.
+        .{
+            .import_wasi = true,
+            .opts = .{
+                .component_types = &.{"package t:t; interface a { f: func(x: string); } world w { export a; }"},
+                .string_encoding = .utf16,
+                .has_libc_or_std = true,
+            },
+            .expected = "lower utf8, lift utf16, ",
+        },
+        .{
+            .import_wasi = true,
+            .sections = &.{.{ "first", .utf16 }},
+            // Also functions that are not used.
+            .expected = "lower utf16, lower utf16, lower utf16, lower utf16, lift utf16, ",
+        },
+        .{
+            .import_wasi = true,
+            .sections = &.{.{ "first", .utf16 }},
+            .opts = .{ .has_libc_or_std = true },
+            .expected_error = libc_error,
+        },
+    }) |case| {
+        const i32_2: []const core_types.ValType = &@as([2]core_types.ValType, @splat(.i32));
+        const i32_4: []const core_types.ValType = &@as([4]core_types.ValType, @splat(.i32));
+        const has_b = case.sections.len == 2 and std.mem.eql(u8, case.sections[1][0], "second");
+        const all_imports = [_]build_component.ExportTestImport{
+            .{ .module = "t:t/c", .field = "f", .params = i32_2, .results = &.{} },
+            .{ .module = "wasi:cli/environment@0.3.0", .field = "get-arguments", .params = &.{.i32}, .results = &.{} },
+        };
+        const all_exports = [_]build_component.ExportTestFunc{
+            .{ .name = "cabi_realloc", .params = i32_4, .results = &.{.i32} },
+            .{ .name = "t:t/a#f", .params = i32_2, .results = &.{} },
+            .{ .name = "t:t/b#f", .params = i32_2, .results = &.{} },
+        };
+        var core: []const u8 = try build_component.buildExportTestCoreWithOptions(
+            arena,
+            "package t:t; world w {}",
+            "w",
+            if (case.import) all_imports[0..1] else if (case.import_wasi) all_imports[1..] else &.{},
+            all_exports[0..if (has_b) 3 else 2],
+            .{ .export_memory = true },
+        );
+        core = try adapter.adapter.stripComponentTypeSections(arena, core);
+        for (case.sections) |section| {
+            const world, const encoding = section;
+            const opts: LinkComponentOptions = .{ .wit_source = source, .wit_world = world };
+            var diag: WorldDiagnostic = .{ .gpa = arena, .opts = opts };
+            const payload = try encodeSelectedWorld(arena, try selectWorld(arena, opts, true), &.{"t:t/c"}, &diag);
+            const marker = "wit-component-encoding\x04";
+            payload[std.mem.indexOf(u8, payload, marker).? + marker.len] = @backingInt(encoding);
+            core = try embedCustomSection(arena, core, try std.fmt.allocPrint(arena, "component-type:{s}", .{world}), payload);
+        }
+
+        var opts = case.opts;
+        var message: []const u8 = undefined;
+        opts.exec_model = .reactor;
+        opts.wasi_version = .p3;
+        opts.component_error = &message;
+        const linked = linkComponent(gpa, core, opts);
+        if (case.expected_error) |expected| {
+            try std.testing.expectError(error.IncompleteWit, linked);
+            defer gpa.free(message);
+            try std.testing.expectEqualStrings(expected, message);
+            continue;
+        }
+        const bytes = try linked;
+        defer gpa.free(bytes);
+        var found: std.Io.Writer.Allocating = .init(arena);
+        for ((try loader.load(bytes, arena)).canons) |canon| switch (canon) {
+            inline .lower, .lift => |function| for (function.opts) |opt| if (opt == .string_encoding) {
+                try found.writer.print("{t} {t}, ", .{ canon, opt.string_encoding });
+            },
+            else => {},
+        };
+        try std.testing.expectEqualStrings(case.expected, found.written());
+    }
 }
 
 test "linkComponent: names the export that a core module is missing" {

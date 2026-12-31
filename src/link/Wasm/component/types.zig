@@ -338,6 +338,13 @@ pub const StringEncoding = enum(u8) {
     utf8 = 0x00,
     utf16 = 0x01,
     latin1_utf16 = 0x02,
+
+    /// The names that `wasm-component-ld` and wit-bindgen have for them.
+    pub const names: std.StaticStringMap(StringEncoding) = .initComptime(.{
+        .{ "utf8", .utf8 },
+        .{ "utf16", .utf16 },
+        .{ "compact-utf16", .latin1_utf16 },
+    });
 };
 
 pub const CanonOpt = union(enum) {

@@ -1776,6 +1776,7 @@ pub const CreateOptions = struct {
     wit_path: ?[]const u8 = null,
     wit_world: ?[]const u8 = null,
     component_types: []const []const u8 = &.{},
+    wit_string_encoding: link.File.Wasm.component.types.StringEncoding = .utf8,
     wasi_adapter_path: ?[]const u8 = null,
     self_exe_path: ?[]const u8 = null,
 
@@ -2619,6 +2620,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .wit_path = options.wit_path,
             .wit_world = options.wit_world,
             .component_types = options.component_types,
+            .wit_string_encoding = options.wit_string_encoding,
             .wasi_adapter_path = options.wasi_adapter_path,
             .allow_undefined_version = options.linker_allow_undefined_version,
             .enable_new_dtags = options.linker_enable_new_dtags,
@@ -4129,6 +4131,7 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
         }
     }
     man.hash.addOptionalBytes(opts.wit_world);
+    man.hash.add(opts.wit_string_encoding);
     try man.addInputPathOptional(if (opts.wasi_adapter_path) |p| .initCwd(p) else null, .{});
     man.hash.add(opts.allow_undefined_version);
     man.hash.addOptional(opts.enable_new_dtags);

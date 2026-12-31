@@ -10,6 +10,7 @@ const ctypes = @import("types.zig");
 const writer = @import("writer.zig");
 const resource_intrinsics = @import("resource_intrinsics.zig");
 const interface_types = @import("interface_types.zig");
+const StringEncodings = @import("StringEncodings.zig");
 const wit_mod = struct {
     pub const ast = @import("wit/ast.zig");
     pub const lexer = @import("wit/lexer.zig");
@@ -563,6 +564,7 @@ const ExportedResource = struct {
 pub const BuildComponentOptions = struct {
     /// Allocated with the allocator passed to `buildComponentWithOptions`.
     diagnostic: ?*[]const u8 = null,
+    string_encodings: StringEncodings = .{},
 };
 
 const ExportLiftKind = enum {
@@ -1529,6 +1531,8 @@ const AsyncElemRef = struct {
     element: ?ctypes.ValType,
     slots: []const metadata_decode.TypeSlot,
     owner: []const u8,
+    /// That of the function.
+    string_encoding: ctypes.StringEncoding = .utf8,
 };
 
 /// The package portion (`<ns>:<pkg>`) of a qualified interface name
@@ -1576,7 +1580,10 @@ fn resolveAsyncRefSide(
             if (!std.mem.eql(u8, fn_ref.name, fn_name)) continue;
             var types: AsyncTypes = .{ .ar = ar, .externs = externs };
             try types.addSig(ext_idx, fn_ref.sig);
-            return if (idx < types.found.items.len) types.found.items[idx] else null;
+            if (idx >= types.found.items.len) return null;
+            var ref = types.found.items[idx];
+            ref.string_encoding = fn_ref.string_encoding;
+            return ref;
         }
     }
     return null;
@@ -1591,6 +1598,7 @@ const ResolvedElem = struct {
     elem_slots: ?[]const metadata_decode.TypeSlot = null,
     /// Owning interface qualified name (for package-scoped type resolution, #302).
     elem_owner: ?[]const u8 = null,
+    string_encoding: ctypes.StringEncoding = .utf8,
 };
 
 /// Resolve a `[stream]`/`[future]` element spec (the part after the family
@@ -1606,7 +1614,12 @@ fn resolveElemSpec(
         // A stream or future without an element. `normalizeAsyncImportNames` can add a zero.
         if (std.mem.eql(u8, std.mem.trimStart(u8, spec[hash + 1 ..], "0"), "unit")) return .{ .elem_slots = &.{} };
         const r = (try resolveAsyncRef(ar, externs, spec)) orelse return null;
-        return .{ .elem_raw = r.element, .elem_slots = r.slots, .elem_owner = r.owner };
+        return .{
+            .elem_raw = r.element,
+            .elem_slots = r.slots,
+            .elem_owner = r.owner,
+            .string_encoding = r.string_encoding,
+        };
     }
     const e = parseAsyncElement(spec) orelse return null;
     return .{ .elem = e };
@@ -1616,6 +1629,40 @@ fn resolveElemSpec(
 fn externOfSlots(externs: []const metadata_decode.WorldExtern, slots: []const metadata_decode.TypeSlot) usize {
     for (externs, 0..) |ext, i| if (ext.type_slots.ptr == slots.ptr) return i;
     unreachable;
+}
+
+/// Whether a stream or future with this element, whose type is in `slots`, transfers strings.
+fn elementUsesStrings(
+    externs: []const metadata_decode.WorldExtern,
+    world_decls: []const ctypes.Decl,
+    slots: []const metadata_decode.TypeSlot,
+    element: ctypes.ValType,
+) bool {
+    const func: ctypes.FuncType = .{ .params = &.{.{ .name = "", .type = element }}, .results = .none };
+    const resolver: component_abi.TypeResolver = .{
+        .inst_decls = externs[externOfSlots(externs, slots)].inst_decls,
+        .world_decls = world_decls,
+    };
+    return component_abi.classifyFunc(.{ .func = func, .resolver = resolver }).opts.string_encoding;
+}
+
+/// Whether there are strings in the parameters or the result of `func` of `externs[ext_idx]`, or in its
+/// streams and futures.
+pub fn usesStrings(
+    ar: std.mem.Allocator,
+    externs: []const metadata_decode.WorldExtern,
+    world_decls: []const ctypes.Decl,
+    ext_idx: usize,
+    func: metadata_decode.FuncRef,
+) error{OutOfMemory}!bool {
+    const resolver: component_abi.TypeResolver = .{ .inst_decls = externs[ext_idx].inst_decls, .world_decls = world_decls };
+    if (component_abi.classifyFunc(.{ .func = func.sig, .resolver = resolver }).opts.string_encoding) return true;
+    var types: AsyncTypes = .{ .ar = ar, .externs = externs };
+    try types.addSig(ext_idx, func.sig);
+    return for (types.found.items) |channel| {
+        const element = channel.element orelse continue;
+        if (elementUsesStrings(externs, world_decls, channel.slots, element)) break true;
+    } else false;
 }
 
 /// #280: true if the export func named by `export_ref` (`<iface>#<fn>`) has a
@@ -1641,6 +1688,16 @@ fn taskReturnNeedsMemory(
         }
     }
     return false;
+}
+
+/// How the exported function `export_ref` encodes strings.
+fn taskReturnEncoding(externs: []const metadata_decode.WorldExtern, export_ref: []const u8) ctypes.StringEncoding {
+    const iface, const fn_name = splitExportRef(export_ref);
+    for (externs) |ext| {
+        if (!ext.is_export or !std.mem.eql(u8, ext.qualified_name, iface)) continue;
+        for (ext.funcs) |func| if (std.mem.eql(u8, func.name, fn_name)) return func.string_encoding;
+    }
+    return .utf8;
 }
 
 /// True if the core imports any memory-opt async intrinsic
@@ -1699,7 +1756,7 @@ pub fn buildComponentWithOptions(
     defer arena.deinit();
     const ar = arena.allocator();
 
-    const decoded = try metadata_decode.decode(ar, found.payload);
+    const decoded = try build_opts.string_encodings.apply(ar, try metadata_decode.decode(ar, found.payload));
 
     // Strip the `component-type:*` custom sections from the core
     // module — they're metadata for `component new`, not part of the
@@ -3032,6 +3089,7 @@ fn buildComponentShimFixup(
         /// #302: owning interface qualified name — scopes same-named type
         /// resolution of the element to the right package.
         elem_owner: ?[]const u8 = null,
+        string_encoding: ctypes.StringEncoding = .utf8,
     };
     const ptr_ty: wtypes.ValType = if (core_exports.is_memory64) .i64 else .i32;
     const stream_rw_params = [_]wtypes.ValType{ .i32, ptr_ty, ptr_ty };
@@ -3179,6 +3237,7 @@ fn buildComponentShimFixup(
                     .elem_raw = re.elem_raw,
                     .elem_slots = re.elem_slots,
                     .elem_owner = re.elem_owner,
+                    .string_encoding = re.string_encoding,
                     .export_ref = "",
                     .fields = fields,
                 });
@@ -3207,6 +3266,7 @@ fn buildComponentShimFixup(
                     .elem_raw = re.elem_raw,
                     .elem_slots = re.elem_slots,
                     .elem_owner = re.elem_owner,
+                    .string_encoding = re.string_encoding,
                     .export_ref = "",
                     .fields = fields,
                 });
@@ -4270,6 +4330,7 @@ fn buildComponentShimFixup(
                     w.opts,
                     memory_core_idx,
                     realloc_core_idx,
+                    w.fn_ref.string_encoding,
                     w.fn_ref.sig.is_async,
                 );
                 try canons.append(ar, .{ .lower = .{
@@ -4300,6 +4361,12 @@ fn buildComponentShimFixup(
             // `read` (`cabi_realloc` needed); `write` only lifts from guest memory
             // and never allocates.
             const read_needs_realloc = grp.elem_raw != null or grp.elem == .string;
+            const uses_other_encoding = grp.string_encoding != .utf8 and if (grp.elem_raw) |element|
+                elementUsesStrings(externs, decoded.world_decls, grp.elem_slots.?, element)
+            else
+                false;
+            const encoding_opts: []const ctypes.CanonOpt =
+                if (uses_other_encoding) &.{.{ .string_encoding = grp.string_encoding }} else &.{};
             for (grp.fields) |field| {
                 if (!field.is_mem_op) continue;
                 const canon: ctypes.Canon = switch (grp.family) {
@@ -4309,12 +4376,8 @@ fn buildComponentShimFixup(
                         const is_write = std.mem.eql(u8, field.name, "write") or
                             std.mem.eql(u8, field.name, "write-async");
                         const base_opts: []const ctypes.CanonOpt = if (!is_write and read_needs_realloc) &mem_realloc else &mem_only;
-                        const opts = if (is_async_op) opt_blk: {
-                            const buf = try ar.alloc(ctypes.CanonOpt, base_opts.len + 1);
-                            @memcpy(buf[0..base_opts.len], base_opts);
-                            buf[base_opts.len] = .async_;
-                            break :opt_blk buf;
-                        } else try ar.dupe(ctypes.CanonOpt, base_opts);
+                        const async_opts: []const ctypes.CanonOpt = if (is_async_op) &.{.async_} else &.{};
+                        const opts = try std.mem.concat(ar, ctypes.CanonOpt, &.{ base_opts, encoding_opts, async_opts });
                         break :blk if (is_write)
                             .{ .stream_write = .{ .type_idx = grp.stream_type_idx, .opts = opts } }
                         else
@@ -4326,12 +4389,8 @@ fn buildComponentShimFixup(
                         const is_write = std.mem.eql(u8, field.name, "write") or
                             std.mem.eql(u8, field.name, "write-async");
                         const base_opts: []const ctypes.CanonOpt = if (!is_write and read_needs_realloc) &mem_realloc else &mem_only;
-                        const opts = if (is_async_op) opt_blk: {
-                            const buf = try ar.alloc(ctypes.CanonOpt, base_opts.len + 1);
-                            @memcpy(buf[0..base_opts.len], base_opts);
-                            buf[base_opts.len] = .async_;
-                            break :opt_blk buf;
-                        } else try ar.dupe(ctypes.CanonOpt, base_opts);
+                        const async_opts: []const ctypes.CanonOpt = if (is_async_op) &.{.async_} else &.{};
+                        const opts = try std.mem.concat(ar, ctypes.CanonOpt, &.{ base_opts, encoding_opts, async_opts });
                         break :blk if (is_write)
                             .{ .future_write = .{ .type_idx = grp.stream_type_idx, .opts = opts } }
                         else
@@ -4349,7 +4408,7 @@ fn buildComponentShimFixup(
                         // string-encoding for a result that lowers via memory.
                         const opts = try ar.dupe(ctypes.CanonOpt, &.{
                             .{ .memory = memory_core_idx },
-                            .{ .string_encoding = .utf8 },
+                            .{ .string_encoding = taskReturnEncoding(externs, field.export_ref) },
                         });
                         break :blk .{ .task_return = .{ .results = field.results, .opts = opts } };
                     },
@@ -4361,7 +4420,7 @@ fn buildComponentShimFixup(
                     .error_context, .thread, .root => if (field.is_task_return) blk: {
                         const opts = try ar.dupe(ctypes.CanonOpt, &.{
                             .{ .memory = memory_core_idx },
-                            .{ .string_encoding = .utf8 },
+                            .{ .string_encoding = taskReturnEncoding(externs, field.export_ref) },
                         });
                         break :blk .{ .task_return = .{ .results = field.results, .opts = opts } };
                     } else switch (field.root_mem_op) {
@@ -4469,6 +4528,7 @@ fn buildComponentShimFixup(
         func_type_idx: u32,
         core_func_alias_idx: u32,
         lift_opts: abi.LiftOpts,
+        string_encoding: ctypes.StringEncoding,
         post_return_core_idx: ?u32,
         lift_kind: ExportLiftKind,
         callback_core_idx: ?u32,
@@ -4535,6 +4595,7 @@ fn buildComponentShimFixup(
                 .func_type_idx = func_type_idx,
                 .core_func_alias_idx = cf_idx,
                 .lift_opts = lift_opts,
+                .string_encoding = fn_ref.string_encoding,
                 .post_return_core_idx = post_idx,
                 .lift_kind = selected.kind,
                 .callback_core_idx = callback_core_idx,
@@ -4549,6 +4610,7 @@ fn buildComponentShimFixup(
             cf.lift_opts,
             memory_core_idx,
             realloc_core_idx,
+            cf.string_encoding,
             cf.post_return_core_idx,
         );
         const extra_opts: usize = switch (cf.lift_kind) {
@@ -4985,14 +5047,14 @@ const testing = std.testing;
 const metadata_encode = wabt.component.wit.metadata_encode;
 const loader = wabt.component.loader;
 
-const ExportTestImport = struct {
+pub const ExportTestImport = struct {
     module: []const u8,
     field: []const u8,
     params: []const core_wtypes.ValType,
     results: []const core_wtypes.ValType,
 };
 
-const ExportTestFunc = struct {
+pub const ExportTestFunc = struct {
     name: []const u8,
     params: []const core_wtypes.ValType,
     results: []const core_wtypes.ValType,
@@ -5038,7 +5100,8 @@ const ExportTestCoreOptions = struct {
     memory64: bool = false,
 };
 
-fn buildExportTestCoreWithOptions(
+/// Also for the tests in `root.zig`.
+pub fn buildExportTestCoreWithOptions(
     alloc: std.mem.Allocator,
     wit_source: []const u8,
     world_name: []const u8,
@@ -7800,6 +7863,81 @@ test "buildComponent: types of the functions for streams and futures" {
             try testing.expectEqualStrings(text, message);
         } else _ = try component;
     }
+}
+
+test "buildComponent: functions with other string encodings (#619)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const i32_1 = [_]core_wtypes.ValType{.i32};
+    const i32_2: [2]core_wtypes.ValType = @splat(.i32);
+    const i32_3: [3]core_wtypes.ValType = @splat(.i32);
+    const imports = [_]ExportTestImport{
+        .{ .module = "t:t/a", .field = "utf16", .params = &i32_2, .results = &.{} },
+        .{ .module = "t:t/a", .field = "utf8", .params = &i32_2, .results = &.{} },
+        .{ .module = "$root", .field = "[async-lower]root", .params = &i32_1, .results = &i32_1 },
+        .{ .module = "t:t/a", .field = "[async-lower][stream-read-0]channels", .params = &i32_3, .results = &i32_1 },
+        .{ .module = "t:t/a", .field = "[async-lower][future-write-1]channels", .params = &i32_2, .results = &i32_1 },
+        .{ .module = "[stream]stream<string>", .field = "write-async", .params = &i32_3, .results = &i32_1 },
+        .{ .module = "[export]t:t/b", .field = "[task-return]f", .params = &i32_2, .results = &.{} },
+    };
+    const exports = [_]ExportTestFunc{
+        .{ .name = "[async-lift]t:t/b#f", .params = &.{}, .results = &i32_1 },
+        .{ .name = "[callback][async-lift]t:t/b#f", .params = &i32_3, .results = &i32_1 },
+        .{ .name = "t:t/b#g", .params = &i32_2, .results = &.{} },
+        .{ .name = "cabi_realloc", .params = &@as([4]core_wtypes.ValType, @splat(.i32)), .results = &i32_1 },
+    };
+    const core = try buildExportTestCoreWithOptions(arena,
+        \\package t:t;
+        \\interface a {
+        \\  utf16: func(x: string);
+        \\  utf8: func(x: string);
+        \\  channels: func(x: stream<string>, y: future<u8>);
+        \\}
+        \\interface b { f: async func() -> string; g: func(x: string); }
+        \\world w { import a; import root: async func() -> string; export b; }
+    , "w", &imports, &exports, .{ .export_memory = true });
+
+    var encodings: StringEncodings = .{};
+    for ([_]struct { bool, []const u8, []const u8, ctypes.StringEncoding }{
+        .{ false, "t:t/a", "utf16", .utf16 },
+        .{ false, "t:t/a", "channels", .latin1_utf16 },
+        .{ false, "$root", "root", .utf16 },
+        .{ true, "t:t/b", "f", .utf16 },
+        .{ true, "t:t/b", "g", .latin1_utf16 },
+    }) |function| {
+        const is_export, const interface, const name, const encoding = function;
+        try encodings.functions.put(arena, .{ .is_export = is_export, .interface = interface, .name = name }, .{ .value = encoding });
+    }
+    const component = try buildComponentWithOptions(arena, try normalizeAsyncImportNames(arena, core), .{ .string_encodings = encodings });
+    const loaded = try loader.load(component, arena);
+    var found: std.Io.Writer.Allocating = .init(arena);
+    for (loaded.canons) |canon| {
+        const opts = switch (canon) {
+            inline .lower, .lift, .stream_read, .stream_write, .future_write, .task_return => |c| c.opts,
+            else => continue,
+        };
+        try found.writer.print("{t}:", .{canon});
+        for (opts) |opt| switch (opt) {
+            .string_encoding => |encoding| try found.writer.print(" {t}", .{encoding}),
+            else => try found.writer.print(" {t}", .{opt}),
+        };
+        try found.writer.writeByte('\n');
+    }
+    try testing.expectEqualStrings(
+        \\lower: memory utf16
+        \\lower: memory utf8
+        \\lower:
+        \\lower: memory realloc utf16 async_
+        \\stream_read: memory realloc latin1_utf16 async_
+        \\future_write: memory async_
+        \\stream_write: memory async_
+        \\task_return: memory utf16
+        \\lift: memory utf16 async_ callback
+        \\lift: memory realloc latin1_utf16
+        \\
+    , found.written());
 }
 
 test "buildComponent: legacy unmarked channel name falls back to export-only interface" {

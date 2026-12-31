@@ -729,6 +729,10 @@ const compile_usage =
     \\  -fno-soname                    Disable emitting a SONAME
     \\  -fwit-path=[path]              (WASI) Specify WIT file or directory for component linking
     \\  -fwit-world=[name]             (WASI) Specify WIT world name for component linking
+    \\  -fwit-string-encoding=[enc]    (WASI) How the program encodes strings for this world
+    \\    utf8                         (default)
+    \\    utf16
+    \\    compact-utf16                Latin-1 or UTF-16
     \\  -fwasi-adapter=[path]          (WASI) Specify preview1 adapter module for component linking
     \\  -flld                          Force using LLD as the linker
     \\  -fno-lld                       Prevent using LLD as the linker
@@ -943,6 +947,11 @@ const ArgsIterator = struct {
     }
 };
 
+fn parseStringEncoding(name: []const u8) link.File.Wasm.component.types.StringEncoding {
+    return link.File.Wasm.component.types.StringEncoding.names.get(name) orelse
+        fatal("expected [utf8|utf16|compact-utf16] as the string encoding, found {q}", .{name});
+}
+
 const CliModule = struct {
     root_path: []const u8,
     root_src_path: []const u8,
@@ -1099,6 +1108,7 @@ fn buildOutputType(
     var wit_path: ?[]const u8 = null;
     var wit_world: ?[]const u8 = null;
     var component_types: std.ArrayList([]const u8) = .empty;
+    var wit_string_encoding: link.File.Wasm.component.types.StringEncoding = .utf8;
     var wasi_adapter_path: ?[]const u8 = null;
     var linker_repro: ?bool = null;
     var linker_allow_undefined_version: bool = false;
@@ -1819,6 +1829,8 @@ fn buildOutputType(
                         wit_path = rest;
                     } else if (mem.cutPrefix(u8, arg, "-fwit-world=")) |rest| {
                         wit_world = rest;
+                    } else if (mem.cutPrefix(u8, arg, "-fwit-string-encoding=")) |rest| {
+                        wit_string_encoding = parseStringEncoding(rest);
                     } else if (mem.cutPrefix(u8, arg, "-fwasi-adapter=")) |rest| {
                         wasi_adapter_path = rest;
                     } else if (mem.eql(u8, arg, "-femit-bin")) {
@@ -3226,6 +3238,9 @@ fn buildOutputType(
                 } else if (mem.eql(u8, arg, "--component-type")) {
                     // As in wasm-component-ld, the world is added to the default one.
                     try component_types.append(arena, linker_args_it.nextOrFatal());
+                } else if (mem.eql(u8, arg, "--string-encoding")) {
+                    // That of the worlds of `--component-type`.
+                    wit_string_encoding = parseStringEncoding(linker_args_it.nextOrFatal());
                 } else if (mem.eql(u8, arg, "--export")) {
                     try linker_export_symbol_names.append(arena, linker_args_it.nextOrFatal());
                 } else if (mem.eql(u8, arg, "-exported_symbols_list")) {
@@ -4321,6 +4336,7 @@ fn buildOutputType(
         .wit_path = wit_path,
         .wit_world = wit_world,
         .component_types = component_types.items,
+        .wit_string_encoding = wit_string_encoding,
         .wasi_adapter_path = wasi_adapter_path,
         .verbose_cc = verbose_cc,
         .verbose_link = verbose_link,

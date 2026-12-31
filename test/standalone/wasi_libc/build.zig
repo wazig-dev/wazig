@@ -114,6 +114,7 @@ pub fn build(b: *std.Build) void {
     addStreamNamesTests(b, optimize, files.getDirectory(), link_step, run_step);
     addNestedFuturesTest(b, optimize, link_step, run_step);
     addErrorContextTests(b, optimize, link_step, run_step);
+    addUtf16Tests(b, optimize, link_step, run_step);
 
     for ([_]std.Target.Os.Tag{ .wasip2, .wasip3 }) |os_tag| {
         const getsockopt = b.addExecutable(.{
@@ -334,6 +335,59 @@ fn addErrorContextTests(
         run.expectStdOutEqual("ok\n");
         run_step.dependOn(&run.step);
     }
+}
+
+/// Bindings can use UTF-16 strings, also next to other bindings and libc.
+fn addUtf16Tests(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    link_step: *std.Build.Step,
+    run_step: *std.Build.Step,
+) void {
+    // Many programs for Preview 2 need the adapter for Preview 1.
+    for ([_]std.Target.Os.Tag{ .wasip2, .wasip3 }) |os_tag| for ([_]bool{ false, true }) |use_lld| {
+        const exe = b.addExecutable(.{
+            .name = b.fmt("utf16-{t}{s}", .{ os_tag, if (use_lld) "-lld" else "" }),
+            .root_module = b.createModule(.{
+                .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = os_tag }),
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+            .use_lld = use_lld,
+        });
+        exe.wasi_exec_model = .reactor;
+        exe.root_module.addCSourceFile(.{ .file = b.path("utf16.c") });
+        exe.root_module.addAssemblyFile(b.path("utf16.s"));
+        link_step.dependOn(&exe.step);
+        addUtf16Run(b, exe.getEmittedBin(), "greet(\"Zo\u{eb}\")", "4 units, 6 bytes\n\"Gr\u{fc}\u{df} Zo\u{eb}\"\n", run_step);
+        addUtf16Run(b, exe.getEmittedBin(), "size(\"Zo\u{eb}\")", "4\n", run_step);
+    };
+
+    // Other generators, such as that for C#, write a WIT file for the linker.
+    for ([_][]const []const u8{
+        &.{ "build-exe", "-lc", "-fwit-string-encoding=utf16", "-fwit-path=" },
+        &.{ "cc", "-Wl,--string-encoding=utf16", "-Wl,--component-type," },
+    }) |args| {
+        const link = b.addSystemCommand(&.{ b.graph.zig_exe, args[0], "-target", "wasm32-wasip3", "-mexec-model=reactor" });
+        link.addArgs(args[1 .. args.len - 1]);
+        link.addPrefixedFileArg(args[args.len - 1], b.path("utf16.wit"));
+        link.addFileArg(b.path("utf16.c"));
+        const is_build_exe = args.len == 4;
+        const wasm = if (is_build_exe) link.addPrefixedOutputFileArg("-femit-bin=", "utf16.wasm") else wasm: {
+            link.addArg("-o");
+            break :wasm link.addOutputFileArg("utf16.wasm");
+        };
+        addUtf16Run(b, wasm, "greet(\"Zo\u{eb}\")", "4 units, 6 bytes\n\"Gr\u{fc}\u{df} Zo\u{eb}\"\n", run_step);
+    }
+}
+
+fn addUtf16Run(b: *std.Build, wasm: std.Build.LazyPath, call: []const u8, expected: []const u8, run_step: *std.Build.Step) void {
+    const run = b.addSystemCommand(&(wasmtime_preview3 ++ [_][]const u8{
+        "--env", "GREETING=Gr\u{fc}\u{df}", "--invoke", call,
+    }));
+    run.addFileArg(wasm);
+    run.expectStdOutEqual(expected);
+    run_step.dependOn(&run.step);
 }
 
 fn addErrnoTests(

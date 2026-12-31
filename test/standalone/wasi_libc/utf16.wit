@@ -1,0 +1,19 @@
+package test:utf16;
+
+interface texts {
+  greet: func(name: string) -> string;
+}
+
+world utf16 {
+  // For `utf16.c`, with UTF-16.
+  import wasi:cli/environment@0.2.0;
+  // Only libc uses this version, with UTF-8.
+  import wasi:cli/environment@0.3.0;
+  export texts;
+}
+
+package wasi:cli@0.2.0 {
+  interface environment {
+    get-environment: func() -> list<tuple<string, string>>;
+  }
+}

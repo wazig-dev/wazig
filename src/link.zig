@@ -597,6 +597,8 @@ pub const File = struct {
         wit_path: ?[]const u8 = null,
         wit_world: ?[]const u8 = null,
         component_types: []const []const u8 = &.{},
+        /// How the program encodes strings for the WIT worlds of the options above.
+        wit_string_encoding: Wasm.component.types.StringEncoding = .utf8,
         wasi_adapter_path: ?[]const u8 = null,
         soname: ?[]const u8,
         print_gc_sections: bool,

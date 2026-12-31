@@ -46,6 +46,8 @@ pub const FuncRef = struct {
     /// the resource binding's slot); compound-type references
     /// stay as `.type_idx` pointing at a `TypeSlot.typedef` entry.
     sig: ctypes.FuncType,
+    /// Set by `StringEncodings.apply`.
+    string_encoding: ctypes.StringEncoding = .utf8,
 };
 
 /// A top-level world func extern (`import|export name: func(...);`).
@@ -57,6 +59,8 @@ pub const FuncExtern = struct {
     name: []const u8,
     /// Component-level func signature, like `FuncRef.sig`. It refers to `DecodedWorld.type_slots`.
     sig: ctypes.FuncType,
+    /// Set by `StringEncodings.apply`.
+    string_encoding: ctypes.StringEncoding = .utf8,
 };
 
 /// The module that a guest imports a world's own functions and resources from. It also stands for
@@ -195,7 +199,7 @@ pub const DecodedWorld = struct {
         for (&root, [_]bool{ false, true }) |*ext, is_export| {
             var funcs: std.ArrayList(FuncRef) = .empty;
             for (world.func_externs) |func| if (func.is_export == is_export) {
-                try funcs.append(arena, .{ .name = func.name, .sig = func.sig });
+                try funcs.append(arena, .{ .name = func.name, .sig = func.sig, .string_encoding = func.string_encoding });
             };
             ext.* = .{
                 .is_export = is_export,
@@ -726,6 +730,24 @@ pub fn extractFromCoreWasm(core_bytes: []const u8) !?struct {
         }
     }
     return null;
+}
+
+/// The encoding of strings that the bindings for the world in the given `component-type` payload use.
+pub fn stringEncoding(ct_payload: []const u8) error{InvalidComponentType}!ctypes.StringEncoding {
+    var r: std.Io.Reader = .fixed(ct_payload);
+    r.discardAll(8) catch return error.InvalidComponentType;
+    while (r.seek < r.end) {
+        const id = r.takeByte() catch unreachable;
+        const len = r.takeLeb128(u32) catch return error.InvalidComponentType;
+        const body = r.take(len) catch return error.InvalidComponentType;
+        const name = "wit-component-encoding";
+        if (id != 0 or !std.mem.startsWith(u8, body, [_]u8{name.len} ++ name)) continue;
+        const data = body[1 + name.len ..];
+        // The first byte is the version of the format.
+        if (data.len != 2 or data[0] != 0x04) return error.InvalidComponentType;
+        return std.enums.fromInt(ctypes.StringEncoding, data[1]) orelse error.InvalidComponentType;
+    }
+    return .utf8;
 }
 
 const LebRead = struct { value: u32, bytes_read: usize };

@@ -198,6 +198,7 @@ const Wasm = struct {
     wit_path: ?[]const u8,
     wit_world: ?[]const u8,
     component_types: []const []const u8,
+    wit_string_encoding: wasm_component.types.StringEncoding,
     wasi_adapter_path: ?[]const u8,
     fn appendReportArgs(wasm: *const Wasm, arena: Allocator, argv: *std.array_list.Managed([]const u8)) !void {
         if (wasm.options.trace) try argv.append("--trace");
@@ -244,6 +245,7 @@ const Wasm = struct {
             .wit_path = options.wit_path,
             .wit_world = options.wit_world,
             .component_types = options.component_types,
+            .wit_string_encoding = options.wit_string_encoding,
             .wasi_adapter_path = options.wasi_adapter_path,
         };
     }
@@ -2036,6 +2038,8 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
             .wit_world = wasm.wit_world,
             .component_types = wit_sources.component_types,
             .wit_deps = wit_sources.wit_deps,
+            .string_encoding = wasm.wit_string_encoding,
+            .has_libc_or_std = comp.config.link_libc or comp.zcu != null,
             .component_error = &component_error,
         };
 

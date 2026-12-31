@@ -202,6 +202,8 @@ Your WIT does not have to define the interfaces of WASI that the program or libc
 
 What is before the `#` is also the module of functions that the program imports, such as `example:math/ops@0.1.0` for `mul`. Functions that the world imports directly are in the module `$root`, and so are the functions of a resource that the world itself has.
 
+Strings are UTF-8. For UTF-16, or for Latin-1 where that is enough, pass `-fwit-string-encoding=utf16` or `-fwit-string-encoding=compact-utf16`, or `-Wl,--string-encoding,utf16` for a WIT file from `-Wl,--component-type,<file>`. Object files from `wit-bindgen c --string-encoding utf16` don't need this. libc and the standard library always use UTF-8. If they and your UTF-16 bindings use the same function of WASI, such as `get-environment` of `wasi:cli/environment@0.3.0`, the build fails and names it. With LLD, it also fails if only one of them can use it, so leave such interfaces out of the world there.
+
 On `wasm32-wasip2`, most programs with libc need an adapter for Preview 1. For them, the world cannot import functions directly or define types, and functions that it exports directly can only use numbers, `bool`, and `char`. Put other functions and types in an interface.
 
 Some newer features of WIT need a flag of Wasmtime: `list<T, N>` needs `-W component-model-fixed-length-lists=y`, an interface with another name, such as `export extra: ops`, needs `-W component-model-implements=y`, and `error-context` needs `-W component-model-error-context=y`. Wasmtime 52 cannot read the message of an `error-context` on `wasm64-wasip3`.
