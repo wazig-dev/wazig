@@ -1051,7 +1051,8 @@ fn addThreadExportsTests(
                     "wasm trap"
                 else
                     "stackOverflowInCallFromHost" });
-                run.expectExitCode(134);
+                // The code of Wasmtime for a trap.
+                run.expectExitCode(if (b.graph.host.result.os.tag == .windows) 3 else 134);
             }
             run_step.dependOn(&run.step);
         }
