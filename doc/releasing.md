@@ -47,9 +47,9 @@ Pull requests that change the pipeline run the same jobs with a `0.0.0-ci.N` ver
    ```
 
 4. Check the draft, then publish it.
-5. Install all three next to each other with the commands from the release notes, and run `version` and `env` on each. `version` prints the Zig version, and `env` has the wazig version as `wazig_version`. `ghr` cannot see a draft, so this is the first chance to test them.
+5. Install all three next to each other with the commands below, and run `version` and `env` on each. `version` prints the Zig version, and `env` has the wazig version as `wazig_version`. `ghr` cannot see a draft, so this is the first chance to test them.
 
-Release notes list the highlights, the tested hosts and Wasmtime version, the known limitations, and what is experimental.
+Release notes list the highlights, the tested hosts and Wasmtime version, the known limitations, and what is experimental. Their only install command is `ghr install wazig-dev/wazig@<tag>`. For the other compilers, they link to the installation guide at that tag.
 
 With `ghr` v0.11.1 or later, each compiler is installed by name. `ghr` picks the archive for the computer and installs them side by side:
 
