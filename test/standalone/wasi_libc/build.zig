@@ -57,6 +57,7 @@ pub fn build(b: *std.Build) void {
     addDescriptorsTests(b, optimize, files.getDirectory(), link_step, run_step);
     addCancelTests(b, optimize, link_step, run_step);
     addThreadExportsTests(b, optimize, link_step, run_step);
+    addImportWaitsTests(b, optimize, link_step, run_step);
     addTimerTests(b, optimize, link_step, run_step);
     addMathTests(b, optimize, link_step, run_step);
     addArgumentsTests(b, optimize, link_step, run_step);
@@ -1056,6 +1057,37 @@ fn addThreadExportsTests(
             }
             run_step.dependOn(&run.step);
         }
+    };
+}
+
+fn addImportWaitsTests(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    link_step: *std.Build.Step,
+    run_step: *std.Build.Step,
+) void {
+    for ([_]std.Target.Cpu.Arch{ .wasm32, .wasm64 }) |cpu_arch| for ([_]bool{ false, true }) |is_c| {
+        const exe = b.addExecutable(.{
+            .name = b.fmt("import-waits-{t}{s}", .{ cpu_arch, if (is_c) "-c" else "" }),
+            .root_module = b.createModule(.{
+                .root_source_file = if (is_c) null else b.path("import_waits.zig"),
+                .target = b.resolveTargetQuery(.{ .cpu_arch = cpu_arch, .os_tag = .wasip3 }),
+                .optimize = optimize,
+                .link_libc = is_c,
+                .single_threaded = false,
+            }),
+            // `std.Thread` needs this on Preview 3.
+            .use_llvm = if (is_c) null else false,
+        });
+        if (is_c) exe.root_module.addCSourceFile(.{ .file = b.path("import_waits.c") });
+        link_step.dependOn(&exe.step);
+
+        const run = b.addSystemCommand(&(wasmtime_preview3 ++ [_][]const u8{
+            "-W", "component-model-threading=y,component-model-memory64=y",
+        }));
+        run.addArtifactArg(exe);
+        run.expectStdOutEqual("ok\n");
+        run_step.dependOn(&run.step);
     };
 }
 

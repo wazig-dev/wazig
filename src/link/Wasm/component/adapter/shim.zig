@@ -48,6 +48,8 @@ pub const Slot = struct {
     /// Result val types. preview1 funcs always return either nothing
     /// or a single i32 errno but we keep this open.
     results: []const wtypes.ValType,
+    /// Whether other threads of the program can run during the call. Only the fixup looks at this.
+    waits: bool = false,
 };
 
 /// Build the shim core wasm bytes for the given slots. Slot order

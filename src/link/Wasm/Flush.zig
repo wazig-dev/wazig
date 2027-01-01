@@ -853,6 +853,18 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             }
         }
 
+        // The component linker restores it, and the stack pointer, after imports that let other threads run. See
+        // `component/adapter/fixup.zig`.
+        if (wasm.hasCooperativeTls() and has_mutable_globals and
+            wasm.function_exports.contains(try wasm.internString(Wasm.component.task_hook_name)))
+        {
+            try wasm.globals.put(gpa, .__tls_base, {});
+            try wasm.appendGlobalExportUnique(gpa, .{
+                .name = wasm.preloaded_strings.__tls_base,
+                .resolution = .__tls_base,
+            });
+        }
+
         var exp_i: usize = 0;
         while (exp_i < f.missing_exports.entries.len) {
             const exp_name = f.missing_exports.keys()[exp_i];

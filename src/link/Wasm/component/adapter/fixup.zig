@@ -26,6 +26,13 @@
 //!
 //! Slot order matches `shim.zig`'s slot order — same i'th index
 //! everywhere.
+//!
+//! In a program with the threads of WASI 0.3, other threads can run
+//! while a function waits. They change `__stack_pointer` and
+//! `__tls_base` of the main module. For a slot with `waits`, the fixup
+//! has a wrapper that restores both, and writes that into the table.
+//! The values are on the WebAssembly stack during the call, because
+//! each thread has its own one.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -36,12 +43,30 @@ const Slot = @import("shim.zig").Slot;
 
 pub const Error = error{OutOfMemory};
 
+/// The globals of the main module that belong to the running thread. The fixup imports them by these names.
+pub const ThreadGlobals = struct {
+    stack_pointer: bool = false,
+    tls_base: bool = false,
+    is_64: bool = false,
+
+    pub const stack_pointer_name = "__stack_pointer";
+    pub const tls_base_name = "__tls_base";
+
+    fn count(globals: ThreadGlobals) u32 {
+        return @as(u32, @intFromBool(globals.stack_pointer)) + @intFromBool(globals.tls_base);
+    }
+};
+
 /// Build the fixup core wasm bytes.
 ///
 /// The slots must match the shim's slots — same length, same order,
 /// same signatures — because the fixup pairs imported adapter func
 /// i with shim table slot i.
-pub fn build(gpa: Allocator, slots: []const Slot) Error![]u8 {
+pub fn build(gpa: Allocator, slots: []const Slot, globals: ThreadGlobals) Error![]u8 {
+    const has_globals = globals.count() != 0;
+    var wrapper_count: u32 = 0;
+    for (slots) |slot| wrapper_count += @intFromBool(slot.waits and has_globals);
+
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(gpa);
 
@@ -73,7 +98,9 @@ pub fn build(gpa: Allocator, slots: []const Slot) Error![]u8 {
     {
         var body = std.ArrayList(u8).empty;
         defer body.deinit(gpa);
-        try writeU32Leb(gpa, &body, @intCast(unique_sigs.items.len));
+        // The last one is for the start function.
+        const has_start = wrapper_count != 0 and globals.tls_base;
+        try writeU32Leb(gpa, &body, @intCast(unique_sigs.items.len + @intFromBool(has_start)));
         for (unique_sigs.items) |s| {
             try body.append(gpa, 0x60);
             try writeU32Leb(gpa, &body, @intCast(s.params.len));
@@ -81,16 +108,17 @@ pub fn build(gpa: Allocator, slots: []const Slot) Error![]u8 {
             try writeU32Leb(gpa, &body, @intCast(s.results.len));
             for (s.results) |r| try body.append(gpa, valTypeByte(r));
         }
+        if (has_start) try body.appendSlice(gpa, &.{ 0x60, 0, 0 });
         try writeSection(gpa, &out, 0x01, body.items);
     }
 
     // import section: N funcs, then the table (matching wit-
     // component's order so func indexspace is 0..N-1 for the
-    // imported adapter funcs).
+    // imported adapter funcs), then the globals.
     {
         var body = std.ArrayList(u8).empty;
         defer body.deinit(gpa);
-        try writeU32Leb(gpa, &body, @intCast(slots.len + 1));
+        try writeU32Leb(gpa, &body, @intCast(slots.len + 1 + if (wrapper_count != 0) globals.count() else 0));
 
         var name_buf: [16]u8 = undefined;
         for (sig_idx_for_slot, 0..) |t, i| {
@@ -112,8 +140,23 @@ pub fn build(gpa: Allocator, slots: []const Slot) Error![]u8 {
         try writeU32Leb(gpa, &body, @intCast(slots.len));
         try writeU32Leb(gpa, &body, @intCast(slots.len));
 
+        if (wrapper_count != 0) for ([_]bool{ globals.stack_pointer, globals.tls_base }, [_][]const u8{
+            ThreadGlobals.stack_pointer_name, ThreadGlobals.tls_base_name,
+        }) |exists, name| {
+            if (!exists) continue;
+            try writeU32Leb(gpa, &body, 0); // module ""
+            try writeU32Leb(gpa, &body, @intCast(name.len));
+            try body.appendSlice(gpa, name);
+            try body.append(gpa, 0x03); // import desc: global
+            try body.append(gpa, valTypeByte(if (globals.is_64) .i64 else .i32));
+            try body.append(gpa, 0x01); // mutable
+        };
+
         try writeSection(gpa, &out, 0x02, body.items);
     }
+
+    const wrappers: Wrappers = .{ .globals = globals, .first = @intCast(slots.len), .count = wrapper_count };
+    if (wrapper_count != 0) try wrappers.writeDeclarations(gpa, &out, slots, sig_idx_for_slot, @intCast(unique_sigs.items.len));
 
     // element section: one active elem segment that initialises
     // table 0 starting at offset 0 with funcs 0..N-1.
@@ -129,12 +172,127 @@ pub fn build(gpa: Allocator, slots: []const Slot) Error![]u8 {
         try body.append(gpa, 0x0b);
         // funcidx vector
         try writeU32Leb(gpa, &body, @intCast(slots.len));
-        for (0..slots.len) |i| try writeU32Leb(gpa, &body, @intCast(i));
+        var wrapper = wrappers.first;
+        for (slots, 0..) |slot, i| {
+            const is_wrapped = slot.waits and has_globals;
+            try writeU32Leb(gpa, &body, if (is_wrapped) wrapper else @intCast(i));
+            wrapper += @intFromBool(is_wrapped);
+        }
         try writeSection(gpa, &out, 0x09, body.items);
     }
 
+    if (wrapper_count != 0) try wrappers.writeCode(gpa, &out, slots);
     return out.toOwnedSlice(gpa);
 }
+
+/// The functions that the fixup defines: one for each slot with `waits`, in the same order, and then the start function.
+const Wrappers = struct {
+    globals: ThreadGlobals,
+    first: u32,
+    count: u32,
+
+    fn stackPointer(wrappers: Wrappers) ?u32 {
+        return if (wrappers.globals.stack_pointer) 0 else null;
+    }
+
+    fn tlsBase(wrappers: Wrappers) ?u32 {
+        return if (wrappers.globals.tls_base) @intFromBool(wrappers.globals.stack_pointer) else null;
+    }
+
+    /// `__tls_base` of the main thread, for the time while a thread waits. The host can call `cabi_realloc` then, and
+    /// that must not use the variables of the thread that ran last. It also uses those of the main thread for the result
+    /// of the call itself, because nothing tells it which thread has called.
+    /// This is a global of the fixup, because the initial value of a global can't come from a mutable one. The start
+    /// function sets it before the program has any other thread.
+    fn mainTlsBase(wrappers: Wrappers) u32 {
+        return wrappers.globals.count();
+    }
+
+    /// The sections between the imports and the code, except for the elements.
+    fn writeDeclarations(
+        wrappers: Wrappers,
+        gpa: Allocator,
+        out: *std.ArrayList(u8),
+        slots: []const Slot,
+        sig_idx_for_slot: []const u32,
+        start_sig_idx: u32,
+    ) Error!void {
+        var functions: std.ArrayList(u8) = .empty;
+        defer functions.deinit(gpa);
+        const has_start = wrappers.globals.tls_base;
+        try writeU32Leb(gpa, &functions, wrappers.count + @intFromBool(has_start));
+        for (slots, sig_idx_for_slot) |slot, sig_idx| {
+            if (slot.waits) try writeU32Leb(gpa, &functions, sig_idx);
+        }
+        if (has_start) try writeU32Leb(gpa, &functions, start_sig_idx);
+        try writeSection(gpa, out, 0x03, functions.items);
+        if (!has_start) return;
+
+        const val_type = valTypeByte(if (wrappers.globals.is_64) .i64 else .i32);
+        const zero: u8 = if (wrappers.globals.is_64) 0x42 else 0x41;
+        try writeSection(gpa, out, 0x06, &.{ 1, val_type, 0x01, zero, 0, 0x0b });
+
+        var start: std.ArrayList(u8) = .empty;
+        defer start.deinit(gpa);
+        try writeU32Leb(gpa, &start, wrappers.first + wrappers.count);
+        try writeSection(gpa, out, 0x08, start.items);
+    }
+
+    fn writeCode(wrappers: Wrappers, gpa: Allocator, out: *std.ArrayList(u8), slots: []const Slot) Error!void {
+        const global_get = 0x23;
+        const global_set = 0x24;
+        const local_get = 0x20;
+        const local_set = 0x21;
+
+        var section: std.ArrayList(u8) = .empty;
+        defer section.deinit(gpa);
+        try writeU32Leb(gpa, &section, wrappers.count + @intFromBool(wrappers.globals.tls_base));
+
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(gpa);
+        for (slots, 0..) |slot, slot_idx| {
+            if (!slot.waits) continue;
+            body.clearRetainingCapacity();
+            try writeU32Leb(gpa, &body, @intCast(slot.results.len));
+            for (slot.results) |result| try body.appendSlice(gpa, &.{ 1, valTypeByte(result) });
+
+            if (wrappers.stackPointer()) |global| try instruction(gpa, &body, global_get, global);
+            if (wrappers.tlsBase()) |global| {
+                try instruction(gpa, &body, global_get, global);
+                try instruction(gpa, &body, global_get, wrappers.mainTlsBase());
+                try instruction(gpa, &body, global_set, global);
+            }
+            for (0..slot.params.len) |param| try instruction(gpa, &body, local_get, @intCast(param));
+            try instruction(gpa, &body, 0x10, @intCast(slot_idx)); // call
+            const first_result = slot.params.len;
+            for (0..slot.results.len) |i| {
+                try instruction(gpa, &body, local_set, @intCast(first_result + slot.results.len - 1 - i));
+            }
+            if (wrappers.tlsBase()) |global| try instruction(gpa, &body, global_set, global);
+            if (wrappers.stackPointer()) |global| try instruction(gpa, &body, global_set, global);
+            for (0..slot.results.len) |i| try instruction(gpa, &body, local_get, @intCast(first_result + i));
+            try body.append(gpa, 0x0b);
+
+            try writeU32Leb(gpa, &section, @intCast(body.items.len));
+            try section.appendSlice(gpa, body.items);
+        }
+        if (wrappers.tlsBase()) |global| {
+            body.clearRetainingCapacity();
+            try body.append(gpa, 0); // no locals
+            try instruction(gpa, &body, global_get, global);
+            try instruction(gpa, &body, global_set, wrappers.mainTlsBase());
+            try body.append(gpa, 0x0b);
+            try writeU32Leb(gpa, &section, @intCast(body.items.len));
+            try section.appendSlice(gpa, body.items);
+        }
+        try writeSection(gpa, out, 0x0a, section.items);
+    }
+
+    fn instruction(gpa: Allocator, body: *std.ArrayList(u8), opcode: u8, index: u32) Error!void {
+        try body.append(gpa, opcode);
+        try writeU32Leb(gpa, body, index);
+    }
+};
 
 // ── helpers (mirrored from shim.zig — kept private here to avoid
 // growing a shared util surface for two-call use) ──────────────────────────
@@ -183,7 +341,7 @@ const testing = std.testing;
 const reader = @import("../binary/reader.zig");
 
 test "build: empty slot list still produces a valid module" {
-    const bytes = try build(testing.allocator, &.{});
+    const bytes = try build(testing.allocator, &.{}, .{});
     defer testing.allocator.free(bytes);
 
     var module = try reader.readModule(testing.allocator, bytes);
@@ -202,7 +360,7 @@ test "build: one i32->i32 slot — N funcs + table imports + active elem" {
     const slots = [_]Slot{
         .{ .params = &i32_p, .results = &i32_r },
     };
-    const bytes = try build(testing.allocator, &slots);
+    const bytes = try build(testing.allocator, &slots, .{});
     defer testing.allocator.free(bytes);
 
     var module = try reader.readModule(testing.allocator, bytes);
@@ -219,4 +377,69 @@ test "build: one i32->i32 slot — N funcs + table imports + active elem" {
     try testing.expectEqual(@as(usize, 1), module.elem_segments.items.len);
     // No start function — the active elem runs at instantiation time.
     try testing.expect(module.start_var == null);
+}
+
+test "build: a slot that waits gets a wrapper" {
+    const slots = [_]Slot{
+        .{ .params = &.{}, .results = &.{.i32} },
+        .{ .params = &.{ .i32, .i64 }, .results = &.{.i32}, .waits = true },
+        .{ .params = &.{.i32}, .results = &.{} },
+        .{ .params = &.{}, .results = &.{}, .waits = true },
+    };
+
+    // Without the globals, for example in a program without threads, there is nothing to restore.
+    for ([_]ThreadGlobals{ .{}, .{ .is_64 = true } }) |globals| {
+        const without = try build(testing.allocator, &slots, globals);
+        defer testing.allocator.free(without);
+        var plain_slots = slots;
+        for (&plain_slots) |*slot| slot.waits = false;
+        const plain = try build(testing.allocator, &plain_slots, .{ .stack_pointer = true, .tls_base = true });
+        defer testing.allocator.free(plain);
+        try testing.expectEqualSlices(u8, plain, without);
+    }
+
+    for ([_]bool{ false, true }) |is_64| {
+        const bytes = try build(testing.allocator, &slots, .{ .stack_pointer = true, .tls_base = true, .is_64 = is_64 });
+        defer testing.allocator.free(bytes);
+        var module = try reader.readModule(testing.allocator, bytes);
+        defer module.deinit();
+
+        const pointer: wtypes.ValType = if (is_64) .i64 else .i32;
+        try testing.expectEqual(@as(usize, 4 + 1 + 2), module.imports.items.len);
+        try testing.expectEqualStrings("__stack_pointer", module.imports.items[5].field_name);
+        try testing.expectEqualStrings("__tls_base", module.imports.items[6].field_name);
+        try testing.expectEqual(@as(usize, 3), module.globals.items.len);
+        for (module.globals.items) |global| {
+            try testing.expectEqual(pointer, global.type.val_type);
+            try testing.expectEqual(wtypes.Mutability.mutable, global.type.mutability);
+        }
+
+        // Four imports, two wrappers, and the start function.
+        try testing.expectEqual(@as(usize, 4 + 2 + 1), module.funcs.items.len);
+        try testing.expectEqual(@as(u32, 6), module.start_var.?.index);
+        try testing.expectEqualSlices(u8, &.{ 0x23, 1, 0x24, 2, 0x0b }, module.funcs.items[6].code_bytes);
+
+        const elements = module.elem_segments.items[0].elem_var_indices.items;
+        for ([_]u32{ 0, 4, 2, 5 }, elements) |expected, element| try testing.expectEqual(expected, element.index);
+
+        try testing.expectEqualSlices(u8, &.{
+            0x23, 0, 0x23, 1, 0x23, 2, 0x24, 1, // both values, and the one of the main thread
+            0x20, 0, 0x20, 1, 0x10, 1, 0x21, 2, // the call
+            0x24, 1, 0x24, 0, 0x20, 2, 0x0b,
+        }, module.funcs.items[4].code_bytes);
+        try testing.expectEqualSlices(u8, &.{
+            0x23, 0, 0x23, 1, 0x23, 2, 0x24, 1, 0x10, 3, 0x24, 1, 0x24, 0, 0x0b,
+        }, module.funcs.items[5].code_bytes);
+    }
+}
+
+test "build: a wrapper without thread-local variables" {
+    const slots = [_]Slot{.{ .params = &.{}, .results = &.{.i32}, .waits = true }};
+    const bytes = try build(testing.allocator, &slots, .{ .stack_pointer = true });
+    defer testing.allocator.free(bytes);
+    var module = try reader.readModule(testing.allocator, bytes);
+    defer module.deinit();
+    try testing.expect(module.start_var == null);
+    try testing.expectEqual(@as(usize, 1), module.globals.items.len);
+    try testing.expectEqualSlices(u8, &.{ 0x23, 0, 0x10, 0, 0x21, 0, 0x24, 0, 0x20, 0, 0x0b }, module.funcs.items[1].code_bytes);
 }

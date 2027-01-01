@@ -1352,6 +1352,50 @@ const ThreadIntrinsic = enum {
     }
 };
 
+/// Whether other threads of the program can run before the built-in function returns. A call of an `async` function can
+/// do that too, if it is synchronous. Asynchronous calls, `waitable-set.poll`, and destructors can't: if the callee has
+/// to wait, the thread that called it continues.
+fn builtinWaits(module: []const u8, field: []const u8) bool {
+    const eql = std.mem.eql;
+    if (std.mem.startsWith(u8, module, "[stream]") or std.mem.startsWith(u8, module, "[future]")) {
+        return for ([_][]const u8{ "read", "write", "cancel-read", "cancel-write" }) |name| {
+            if (eql(u8, field, name)) break true;
+        } else false;
+    }
+    if (eql(u8, module, "[waitable-set]")) return eql(u8, field, "wait");
+    if (eql(u8, module, "[subtask]")) return eql(u8, field, "cancel");
+    if (eql(u8, module, "[yield]")) return eql(u8, field, "yield");
+    const is_thread = eql(u8, module, "[thread]");
+    if (!is_thread and !eql(u8, module, root_name) and !std.mem.startsWith(u8, module, export_intrinsic_prefix)) return false;
+    return if (parseThreadField(field, !is_thread)) |intrinsic| switch (intrinsic) {
+        .suspend_, .yield, .suspend_then_resume, .yield_then_resume, .suspend_then_promote, .yield_then_promote => true,
+        .index, .new_indirect, .resume_later => false,
+    } else eql(u8, field, "[waitable-set-wait]") or eql(u8, field, "[subtask-cancel]");
+}
+
+/// Whether the module needs wrappers for imports that wait. See `adapter/fixup.zig`. Only programs with threads have
+/// the hook. The fixup also has the wrappers for synchronous calls of `async` functions, which always need it.
+fn needsWaitWrappers(core_iface: core_imports.CoreInterface) bool {
+    if (coreFuncExport(core_iface, task_hooks.hook_name) == null) return false;
+    return for (core_iface.imports) |import| {
+        if (import.kind == .func and builtinWaits(import.module_name, import.field_name)) break true;
+    } else false;
+}
+
+/// The globals of the running thread that the module exports.
+fn threadGlobals(core: *const core_imports.Owned, is_memory64: bool) adapter_mod.fixup.ThreadGlobals {
+    var globals: adapter_mod.fixup.ThreadGlobals = .{ .is_64 = is_memory64 };
+    if (coreFuncExport(core.interface, task_hooks.hook_name) == null) return globals;
+    for (core.module.exports.items) |exp| {
+        if (exp.kind != .global or exp.var_.index >= core.module.globals.items.len) continue;
+        const global_type = core.module.globals.items[exp.var_.index].type;
+        if (global_type.mutability != .mutable or global_type.val_type != @as(core_wtypes.ValType, if (is_memory64) .i64 else .i32)) continue;
+        if (std.mem.eql(u8, exp.name, adapter_mod.fixup.ThreadGlobals.stack_pointer_name)) globals.stack_pointer = true;
+        if (std.mem.eql(u8, exp.name, adapter_mod.fixup.ThreadGlobals.tls_base_name)) globals.tls_base = true;
+    }
+    return globals;
+}
+
 fn parseThreadField(field: []const u8, is_root: bool) ?ThreadIntrinsic {
     if (is_root) {
         if (std.mem.eql(u8, field, "[thread-index]")) return .index;
@@ -2045,7 +2089,7 @@ pub fn buildComponentWithOptions(
         }
     }
 
-    if (any_func_needs_opts or any_exported_dtor or coreNeedsAsyncMemOpShim(core_iface)) {
+    if (any_func_needs_opts or any_exported_dtor or coreNeedsAsyncMemOpShim(core_iface) or needsWaitWrappers(core_iface)) {
         return try buildComponentShimFixup(
             alloc,
             ar,
@@ -3594,6 +3638,25 @@ fn buildComponentShimFixup(
     const async_groups = try async_group_list.toOwnedSlice(ar);
     const async_memop_count: u32 = @intCast(async_memop_slots.items.len);
 
+    // The built-in functions that wait but need no memory. Only for a wrapper, they get a slot too.
+    const thread_globals = threadGlobals(core, core_exports.is_memory64);
+    const has_wait_wrappers = thread_globals.stack_pointer or thread_globals.tls_base;
+    var wait_fields: std.ArrayList(*AsyncField) = .empty;
+    var wait_slots: std.ArrayList(shim_mod.Slot) = .empty;
+    if (has_wait_wrappers) for (async_groups) |grp| for (grp.fields) |*field| {
+        if (!builtinWaits(grp.module, field.name)) continue;
+        if (field.is_mem_op) {
+            async_memop_slots.items[field.mem_op_slot].waits = true;
+            continue;
+        }
+        const sig = for (core_iface.imports) |import| {
+            if (import.kind == .func and std.mem.eql(u8, import.module_name, grp.module) and
+                std.mem.eql(u8, import.field_name, field.name)) break import.sig.?;
+        } else unreachable;
+        try wait_fields.append(ar, field);
+        try wait_slots.append(ar, .{ .params = sig.params, .results = sig.results, .waits = true });
+    };
+
     // Component Model requires all context.get/set slots in a component to
     // share one core value width (either all i32 or all i64).
     {
@@ -3666,11 +3729,16 @@ fn buildComponentShimFixup(
     //    wired imported funcs followed by one trampoline per dtor'd
     //    exported resource.
     const i32_slot = [_]wtypes.ValType{.i32};
-    const shim_slots = try ar.alloc(shim_mod.Slot, total_wired + dtor_count + async_memop_count + adapter_slots.len);
+    const shim_slots = try ar.alloc(shim_mod.Slot, total_wired + dtor_count + async_memop_count + adapter_slots.len + wait_slots.items.len);
     {
         var k: usize = 0;
         for (wired_by_shape) |wired| for (wired) |w| {
-            shim_slots[k] = .{ .params = w.slot_params, .results = w.slot_results };
+            shim_slots[k] = .{
+                .params = w.slot_params,
+                .results = w.slot_results,
+                // Only a synchronous call of an async function has this.
+                .waits = has_wait_wrappers and w.async_sig != null,
+            };
             k += 1;
         };
         var d: usize = 0;
@@ -3682,10 +3750,11 @@ fn buildComponentShimFixup(
         for (async_memop_slots.items, 0..) |slot, j| {
             shim_slots[total_wired + dtor_count + j] = slot;
         }
-        @memcpy(shim_slots[total_wired + dtor_count + async_memop_count ..], adapter_slots);
+        @memcpy(shim_slots[total_wired + dtor_count + async_memop_count ..][0..adapter_slots.len], adapter_slots);
+        @memcpy(shim_slots[shim_slots.len - wait_slots.items.len ..], wait_slots.items);
     }
     const shim_bytes = try shim_mod.build(ar, shim_slots);
-    const fixup_bytes = try fixup_mod.build(ar, shim_slots);
+    const fixup_bytes = try fixup_mod.build(ar, shim_slots, thread_globals);
 
     // ── Phase 4: build the wrapping component AST.
     //
@@ -3992,6 +4061,7 @@ fn buildComponentShimFixup(
     // #263: async mem-op stub core funcs follow the dtor stubs.
     const async_memop_stub_core_base = dtor_stub_core_base + dtor_count;
     const adapter_stub_core_base = async_memop_stub_core_base + async_memop_count;
+    const wait_stub_core_base: u32 = adapter_stub_core_base + @as(u32, @intCast(adapter_slots.len));
 
     // ── #250 Step 2.5: declare each guest-defined (exported) resource
     //    type. A dtor'd resource references its shim destructor stub
@@ -4278,6 +4348,13 @@ fn buildComponentShimFixup(
                 }
             },
         }
+    }
+
+    // The program imports the stub, and the fixup gets the function.
+    const wait_real_core_idxs = try ar.alloc(u32, wait_fields.items.len);
+    for (wait_fields.items, wait_real_core_idxs, wait_stub_core_base..) |field, *real_core_idx, stub_core_idx| {
+        real_core_idx.* = field.satisfy_core_idx;
+        field.satisfy_core_idx = @intCast(stub_core_idx);
     }
 
     // Step 3: per import shape, build an inline-exports bundle
@@ -4587,7 +4664,28 @@ fn buildComponentShimFixup(
     //    table. Then instantiate fixup with this bundle.
     const fixup_args_inst_idx: u32 = @intCast(core_instances.items.len);
     {
-        const bundle = try ar.alloc(ctypes.CoreInlineExport, shim_slots.len + 1);
+        // Only wrappers need the globals.
+        var globals: std.ArrayList(ctypes.CoreInlineExport) = .empty;
+        const has_waiting_slot = for (shim_slots) |slot| {
+            if (slot.waits) break true;
+        } else false;
+        if (has_waiting_slot) for ([_]bool{ thread_globals.stack_pointer, thread_globals.tls_base }, [_][]const u8{
+            fixup_mod.ThreadGlobals.stack_pointer_name, fixup_mod.ThreadGlobals.tls_base_name,
+        }) |exists, name| {
+            if (!exists) continue;
+            try aliases.append(ar, .{ .instance_export = .{
+                .sort = .{ .core = .global },
+                .instance_idx = main_core_inst_idx,
+                .name = name,
+            } });
+            try Section.appendAlias(&order, ar, aliases.items.len);
+            try globals.append(ar, .{
+                .name = name,
+                .sort_idx = .{ .sort = .global, .idx = @intCast(globals.items.len) },
+            });
+        };
+        const bundle = try ar.alloc(ctypes.CoreInlineExport, shim_slots.len + 1 + globals.items.len);
+        @memcpy(bundle[shim_slots.len + 1 ..], globals.items);
         var k: u32 = 0;
         while (k < total_wired) : (k += 1) {
             const name = try std.fmt.allocPrint(ar, "{d}", .{k});
@@ -4613,9 +4711,13 @@ fn buildComponentShimFixup(
                 .sort_idx = .{ .sort = .func, .idx = async_memop_real_core_base + a },
             };
         }
-        for (bundle[total_wired + dtor_count + async_memop_count .. shim_slots.len], 0..) |*slot, i| slot.* = .{
+        for (bundle[total_wired + dtor_count + async_memop_count ..][0..adapter_slots.len], 0..) |*slot, i| slot.* = .{
             .name = try std.fmt.allocPrint(ar, "{d}", .{total_wired + dtor_count + async_memop_count + i}),
             .sort_idx = .{ .sort = .func, .idx = adapter_real_core_base + @as(u32, @intCast(i)) },
+        };
+        for (wait_real_core_idxs, shim_slots.len - wait_real_core_idxs.len..) |real_core_idx, i| bundle[i] = .{
+            .name = try std.fmt.allocPrint(ar, "{d}", .{i}),
+            .sort_idx = .{ .sort = .func, .idx = real_core_idx },
         };
         bundle[shim_slots.len] = .{
             .name = "$imports",
@@ -5292,6 +5394,46 @@ fn writeU32Leb(alloc: std.mem.Allocator, out: *std.ArrayList(u8), v: u32) !void 
 const testing = std.testing;
 const metadata_encode = wabt.component.wit.metadata_encode;
 const loader = wabt.component.loader;
+
+test "builtinWaits: only functions that can let another thread run" {
+    const Names = struct { []const u8, []const u8 };
+    for ([_]Names{
+        .{ "[stream]stream<u8>", "read" },
+        .{ "[stream]stream<u8>", "cancel-write" },
+        .{ "[future]wasi:http/types@0.3.0#[static]response.new#1", "write" },
+        .{ "[future]$root##unit", "cancel-read" },
+        .{ "[waitable-set]", "wait" },
+        .{ "[subtask]", "cancel" },
+        .{ "[yield]", "yield" },
+        .{ "[thread]", "suspend" },
+        .{ "[thread]", "yield-then-promote" },
+        .{ "$root", "[waitable-set-wait]" },
+        .{ "$root", "[subtask-cancel]" },
+        .{ "$root", "[thread-yield]" },
+        .{ "$root", "[thread-suspend-then-resume]" },
+        .{ "[export]$root", "[waitable-set-wait]" },
+    }) |names| try testing.expect(builtinWaits(names[0], names[1]));
+
+    for ([_]Names{
+        .{ "[stream]stream<u8>", "read-async" },
+        .{ "[stream]stream<u8>", "cancel-read-async" },
+        .{ "[stream]stream<u8>", "new" },
+        .{ "[future]$root##unit", "drop-readable" },
+        .{ "[waitable-set]", "poll" },
+        .{ "[waitable]", "join" },
+        .{ "[subtask]", "cancel-async" },
+        .{ "[subtask]", "drop" },
+        .{ "[thread]", "index" },
+        .{ "[thread]", "new-indirect" },
+        .{ "$root", "[waitable-set-poll]" },
+        .{ "$root", "[async-lower][subtask-cancel]" },
+        .{ "$root", "[thread-resume-later]" },
+        .{ "$root", "[context-get-0]" },
+        .{ "[export]$root", "[task-return]f" },
+        // A function of an interface. The WIT world says whether it is `async`.
+        .{ "wasi:cli/stdout@0.3.0", "wait" },
+    }) |names| try testing.expect(!builtinWaits(names[0], names[1]));
+}
 
 pub const ExportTestImport = struct {
     module: []const u8,
