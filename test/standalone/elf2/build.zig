@@ -39,10 +39,15 @@ pub fn build(b: *Build) void {
 
     for ([_]bool{ false, true }) |use_llvm| for ([_]bool{ false, true }) |pie|
         addThreadLocal(b, test_step, x86_64_linux_target, .static, use_llvm, pie);
+    for ([_]std.Target.Cpu.Arch{ .loongarch64, .sparc64 }) |cpu_arch| {
+        const target = b.resolveTargetQuery(.{ .cpu_arch = cpu_arch, .os_tag = .linux });
+        addThreadLocal(b, test_step, target, .static, true, false);
+    }
     addThreadLocalOffset(b, test_step);
 
     addSectionFlags(b, test_step, x86_64_linux_target);
     addImageBase(b, test_step, x86_64_linux_target);
+    addLarge(b, test_step, x86_64_linux_target);
     for ([_]std.Target.Cpu.Arch{ .x86_64, .loongarch64 }) |cpu_arch| addPlt(b, test_step, cpu_arch);
 }
 
@@ -61,6 +66,23 @@ fn addImageBase(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget)
 
     const run = b.addRunArtifact(exe);
     run.expectExitCode(0);
+    run.skip_foreign_checks = true;
+    test_step.dependOn(&run.step);
+}
+
+/// Most relocations only reach 2 GiB, so the linker can't keep much free space after a large segment.
+fn addLarge(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget) void {
+    const exe = b.addExecutable(.{
+        .name = "elf2-large",
+        .root_module = b.createModule(.{ .target = target, .optimize = .debug, .link_libc = true }),
+        .linkage = .static,
+    });
+    exe.use_new_linker = true;
+    exe.root_module.addCSourceFile(.{ .file = b.path("large/main.c") });
+
+    const run = b.addRunArtifact(exe);
+    run.expectExitCode(0);
+    run.expectStdOutEqual("0 7\n");
     run.skip_foreign_checks = true;
     test_step.dependOn(&run.step);
 }
@@ -141,7 +163,8 @@ fn addThreadLocal(
     pie: bool,
 ) void {
     const exe = b.addExecutable(.{
-        .name = b.fmt("elf2-threadlocal-{t}-{s}{s}", .{
+        .name = b.fmt("elf2-threadlocal-{t}-{t}-{s}{s}", .{
+            target.result.cpu.arch,
             link_mode,
             if (use_llvm) "llvm" else "selfhosted",
             if (pie) "-pie" else "",
@@ -168,10 +191,22 @@ fn addThreadLocal(
     );
     run.skip_foreign_checks = true;
     test_step.dependOn(&run.step);
+    addHeadersCheck(b, test_step, exe);
 }
 
-/// Only checks the file. QEMU 8 looks for the program headers in the segment with the lowest address, where our own
-/// linker does not always put them, so it does not find the thread-local variables.
+/// Older systems only find the program headers, and with them the thread-local variables, in the first segment.
+fn addHeadersCheck(b: *Build, test_step: *Build.Step, compile: *Build.Step.Compile) void {
+    const check = b.addExecutable(.{
+        .name = "check-headers",
+        .root_module = b.createModule(.{ .root_source_file = b.path("headers/check.zig"), .target = b.graph.host }),
+    });
+    const run = b.addRunArtifact(check);
+    run.addArtifactArg(compile);
+    run.expectExitCode(0);
+    test_step.dependOn(&run.step);
+}
+
+/// Only checks the file.
 fn addThreadLocalOffset(b: *Build, test_step: *Build.Step) void {
     const exe = b.addExecutable(.{
         .name = "elf2-threadlocal-offset",
@@ -475,6 +510,7 @@ fn addDynamic(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget, u
     for ([_]*Build.Step.Compile{ library, exe }) |compile| {
         compile.use_llvm = use_llvm;
         compile.use_new_linker = true;
+        addHeadersCheck(b, test_step, compile);
     }
     exe.root_module.linkLibrary(library);
 

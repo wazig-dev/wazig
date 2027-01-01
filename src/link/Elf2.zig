@@ -25,6 +25,7 @@ ni: struct {
     elf: MappedFile.Node.Index,
     ehdr: MappedFile.Node.Index,
     shdr: MappedFile.Node.Index,
+    headers: MappedFile.Node.Index,
     rodata: MappedFile.Node.Index,
     phdr: MappedFile.Node.Index,
     text: MappedFile.Node.Index,
@@ -5149,6 +5150,7 @@ fn create(
             .elf = undefined,
             .ehdr = undefined,
             .shdr = undefined,
+            .headers = undefined,
             .rodata = undefined,
             .phdr = undefined,
             .text = undefined,
@@ -5457,6 +5459,12 @@ fn initHeaders(
     const phndx: struct {
         phdr: u32,
         interp: u32,
+        /// Must be the first loadable segment, and it must have the lowest address. Otherwise, Linux
+        /// before 5.18 and QEMU 8.2 give programs a wrong `AT_PHDR`. They add `e_phoff` to the address
+        /// at which the file would start according to the first `PT_LOAD` segment (Linux), or to the
+        /// lowest address (QEMU). That is why the headers have a segment of their own: it never grows,
+        /// so it never has to move.
+        headers: u32,
         rodata: u32,
         text: u32,
         /// On most targets this is `undefined`, but on machines where JUMP_SLOT relocations write
@@ -5485,6 +5493,10 @@ fn initHeaders(
                     defer phnum += 1;
                     break :phndx phnum;
                 } else undefined,
+                .headers = phndx: {
+                    defer phnum += 1;
+                    break :phndx phnum;
+                },
                 .rodata = phndx: {
                     defer phnum += 1;
                     break :phndx phnum;
@@ -5611,36 +5623,47 @@ fn initHeaders(
         try elf.populateArchiveMemberName(elf_ar_hdr, zcu_member_name);
     } else elf.ni.elf = elf.addNodeAssumeCapacity(.root, .elf);
 
-    const entsize: struct { ph: u32, sh: u32 } = switch (class) {
+    const entsize: struct { eh: u32, ph: u32, sh: u32 } = switch (class) {
         .NONE, _ => unreachable,
         inline else => |ct_class| .{
+            .eh = @sizeOf(ct_class.ElfN().Ehdr),
             .ph = @sizeOf(ct_class.ElfN().Phdr),
             .sh = @sizeOf(ct_class.ElfN().Shdr),
         },
     };
+    const headers_size = entsize.eh + phnum * entsize.ph;
 
     // We want to create the segment nodes *before* the ehdr, because the ehdr should go inside of
-    // the rodata segment. Although to my knowledge neither ELF nor any ELF-based OS strictly
+    // a loadable segment. Although to my knowledge neither ELF nor any ELF-based OS strictly
     // requires this, it is highly conventional and therefore sometimes relied upon.
     if (@"type" != .REL) {
         // This node will contain the ehdr, which must be at the start of the ELF file, so this
         // node must itself be a header of the `.elf` node.
-        elf.ni.rodata = elf.addNodeAssumeCapacity(try elf.ni.elf.addOnlyHeaderChild(gpa, &elf.mf, .{
-            // Must be at least `addr_align` for `elf.ni.phdr` to be placed inside this node
-            .alignment = node_block_align.max(addr_align),
+        elf.ni.headers = elf.addNodeAssumeCapacity(try elf.ni.elf.addOnlyHeaderChild(gpa, &elf.mf, .{
+            .size = headers_size,
+            .alignment = addr_align,
             .moved = true,
+            .resized = true,
             .bubbles_moved = false,
-        }), .{ .segment = phndx.rodata });
-        elf.phdrs.items[phndx.rodata] = .wrap(elf.ni.rodata);
+        }), .{ .segment = phndx.headers });
+        elf.phdrs.items[phndx.headers] = .wrap(elf.ni.headers);
 
-        elf.ni.phdr = elf.addNodeAssumeCapacity(try elf.ni.rodata.addFloatingChild(gpa, &elf.mf, .{
+        elf.ni.phdr = elf.addNodeAssumeCapacity(try elf.ni.headers.addOnlyFooterChild(gpa, &elf.mf, .{
             .size = @as(u64, phnum) * entsize.ph,
-            .alignment = addr_align, // keep in sync with `elf.ni.rodata` alignment above
+            .alignment = addr_align,
             .moved = true,
             .resized = true,
             .bubbles_moved = false,
         }), .{ .segment = phndx.phdr });
         elf.phdrs.items[phndx.phdr] = .wrap(elf.ni.phdr);
+
+        elf.ni.rodata = elf.addNodeAssumeCapacity(try elf.ni.elf.addFloatingChild(gpa, &elf.mf, .{
+            // Must be at least `addr_align` for the `PT_GNU_EH_FRAME` node to be placed inside this one
+            .alignment = node_block_align.max(addr_align),
+            .moved = true,
+            .bubbles_moved = false,
+        }), .{ .segment = phndx.rodata });
+        elf.phdrs.items[phndx.rodata] = .wrap(elf.ni.rodata);
 
         elf.ni.text = elf.addNodeAssumeCapacity(try elf.ni.elf.addFloatingChild(gpa, &elf.mf, .{
             .alignment = node_block_align,
@@ -5691,6 +5714,7 @@ fn initHeaders(
 
         elf.phdrs.items[phndx.gnu_stack] = .none;
     } else {
+        elf.ni.headers = elf.ni.elf;
         elf.ni.rodata = elf.ni.elf;
         elf.ni.text = elf.ni.elf;
         elf.ni.data = elf.ni.elf;
@@ -5704,10 +5728,10 @@ fn initHeaders(
         .NONE, _ => unreachable,
         inline else => |ct_class| {
             const ElfN = ct_class.ElfN();
-            // In loadable modules, the ehdr goes in the rodata segment, as described above.
+            // In loadable modules, the ehdr goes in a segment, as described above.
             const parent_ni = switch (@"type") {
                 .REL => elf.ni.elf,
-                .DYN, .EXEC => elf.ni.rodata,
+                .DYN, .EXEC => elf.ni.headers,
             };
             elf.ni.ehdr = elf.addNodeAssumeCapacity(try parent_ni.addOnlyHeaderChild(gpa, &elf.mf, .{
                 .size = @sizeOf(ElfN.Ehdr),
@@ -5776,12 +5800,8 @@ fn initHeaders(
             const target_endian = elf.targetEndian();
 
             populate_phdrs: {
-                // Initially we will give every `PT_LOAD` segment this address. When we re-allocate
-                // segments in the virtual address space in `flushMoved` and `flushResized`, we will
-                // move some segments to higher addresses to prevent overlap. This address therefore
-                // becomes the image's "base address"; i.e. the first `PT_LOAD` segment will start
-                // at this address. The base address could eventually end up higher than this due to
-                // how we re-allocate the address space, but never lower.
+                // This address becomes the image's "base address"; i.e. the segment with the headers
+                // starts in the page with this address.
                 const base_vaddr: u64 = switch (@"type") {
                     .REL => break :populate_phdrs,
                     .DYN => 0,
@@ -5801,6 +5821,11 @@ fn initHeaders(
                 // file offset is actually aligned to this boundary. This property is maintained by
                 // the segment virtual address space allocation logic.
                 const page_align = elf.targetPageAlign();
+
+                // Initially we will give every other `PT_LOAD` segment this address. When we
+                // re-allocate segments in the virtual address space in `flushMoved` and `flushResized`,
+                // we will move some segments to higher addresses to prevent overlap.
+                const first_vaddr = page_align.forward(base_vaddr + headers_size);
 
                 // We will populate elements in this slice (by index). The `PT_LOAD` segments are
                 // actually `PT_NULL` for now, because we initialize `filesz` and `memsz` to zero.
@@ -5832,7 +5857,7 @@ fn initHeaders(
                     .@"align" = 1,
                 };
 
-                phdr[phndx.rodata] = .{
+                phdr[phndx.headers] = .{
                     .type = .NULL,
                     .offset = 0,
                     .vaddr = @intCast(base_vaddr),
@@ -5842,12 +5867,22 @@ fn initHeaders(
                     .flags = .{ .R = true },
                     .@"align" = @intCast(page_align.toByteUnits()),
                 };
+                phdr[phndx.rodata] = .{
+                    .type = .NULL,
+                    .offset = 0,
+                    .vaddr = @intCast(first_vaddr),
+                    .paddr = @intCast(first_vaddr),
+                    .filesz = 0,
+                    .memsz = 0,
+                    .flags = .{ .R = true },
+                    .@"align" = @intCast(page_align.toByteUnits()),
+                };
 
                 phdr[phndx.text] = .{
                     .type = .NULL,
                     .offset = 0,
-                    .vaddr = @intCast(base_vaddr),
-                    .paddr = @intCast(base_vaddr),
+                    .vaddr = @intCast(first_vaddr),
+                    .paddr = @intCast(first_vaddr),
                     .filesz = 0,
                     .memsz = 0,
                     .flags = .{ .R = true, .X = true },
@@ -5857,8 +5892,8 @@ fn initHeaders(
                 phdr[phndx.data] = .{
                     .type = .NULL,
                     .offset = 0,
-                    .vaddr = @intCast(base_vaddr),
-                    .paddr = @intCast(base_vaddr),
+                    .vaddr = @intCast(first_vaddr),
+                    .paddr = @intCast(first_vaddr),
                     .filesz = 0,
                     .memsz = 0,
                     .flags = .{ .R = true, .W = true },
@@ -5868,8 +5903,8 @@ fn initHeaders(
                 if (plt.got_plt == null) phdr[phndx.plt] = .{
                     .type = .NULL,
                     .offset = 0,
-                    .vaddr = @intCast(base_vaddr),
-                    .paddr = @intCast(base_vaddr),
+                    .vaddr = @intCast(first_vaddr),
+                    .paddr = @intCast(first_vaddr),
                     .filesz = 0,
                     .memsz = 0,
                     .flags = .{ .R = true, .W = true, .X = true },
@@ -12441,6 +12476,10 @@ fn flushInner(
     try elf.arrangeArraySections();
 
     while (try elf.idle()) {}
+    if (elf.ehdrType() != .REL and elf.overflowed_reloc_count > 0) {
+        try elf.packSegments();
+        while (try elf.idle()) {}
+    }
     try elf.flushSectionEnds();
 
     assert(elf.input_pending_index == elf.inputs.items.len);
@@ -13444,13 +13483,8 @@ fn allocateSegmentLoadAddress(elf: *Elf, orig_phndx: u32) std.mem.Allocator.Erro
     // If we determine that the segment's virtual address needs to move, then it's a good idea to
     // make it less likely that it needs to move *again* in the future, because it is expensive to
     // change a segment's load address (a lot of re-flushing is necessary). To do that, we reserve
-    // more virtual address space than we need (multiplying the actual size by this value). That
-    // way, there will usually be padding between segments which they can grow into.
-    //
-    // TODO: we might want to decrease this multiplier, or even omit it entirely, in cases where
-    // virtual address space is constrained. For instance, 32-bit targets, or targets where short
-    // PC-relative relocations between segments are common.
-    const reserve_size_multiplier = 4;
+    // more virtual address space than we need (see `segmentReservedSize`). That way, there will
+    // usually be padding between segments which they can grow into.
 
     switch (elf.phdrSlice()) {
         inline else => |phdr| {
@@ -13510,11 +13544,11 @@ fn allocateSegmentLoadAddress(elf: *Elf, orig_phndx: u32) std.mem.Allocator.Erro
                 // backwards to the start of the page.
                 const next_page_vaddr = std.mem.alignBackward(u64, next_vaddr, page_align.toByteUnits());
 
-                // Check if the segment fits here. We apply `reserve_size_multiplier`, but only if
-                // the segment is already known to be moving---making it easier to grow in-place is
-                // the whole point of the multiplier!
+                // Check if the segment fits here. We use the reserved size, but only if the segment
+                // is already known to be moving---making it easier to grow in-place is the whole
+                // point of it!
                 {
-                    const target_size = if (vaddr == orig_vaddr) size else size * reserve_size_multiplier;
+                    const target_size = if (vaddr == orig_vaddr) size else segmentReservedSize(size);
                     if (vaddr + target_size <= next_page_vaddr) {
                         break; // hooray, we fit here!
                     }
@@ -13536,7 +13570,7 @@ fn allocateSegmentLoadAddress(elf: *Elf, orig_phndx: u32) std.mem.Allocator.Erro
                             else => {},
                         };
 
-                        const free_vaddr = vaddr + size * reserve_size_multiplier;
+                        const free_vaddr = vaddr + segmentReservedSize(size);
 
                         const next_align = page_align.max(next_ni.alignment(&elf.mf));
                         const next_offset = elf.targetLoad(&next_ph.offset);
@@ -13557,14 +13591,11 @@ fn allocateSegmentLoadAddress(elf: *Elf, orig_phndx: u32) std.mem.Allocator.Erro
                 const next_size = elf.targetLoad(&next_ph.memsz);
                 // Instead of putting ourselves right after `next_ph`, we'll go a bit later in the
                 // address space so that `next_ph` has address space to grow into (like above).
-                vaddr = ph_align.forward(@intCast(next_vaddr + next_size * 4)) + offset % ph_align.toByteUnits();
+                vaddr = ph_align.forward(@intCast(next_vaddr + segmentReservedSize(next_size))) +
+                    offset % ph_align.toByteUnits();
 
                 // Now just swap the phdrs and update our `phndx`.
-                std.mem.swap(@TypeOf(next_ph.*), &phdr[phndx], next_ph);
-                elf.phdrs.items[phndx] = .wrap(next_ni);
-                elf.nodes.items(.data)[@backingInt(next_ni)] = .{ .segment = phndx };
-                elf.phdrs.items[next_phndx] = .wrap(segment_ni);
-                elf.nodes.items(.data)[@backingInt(segment_ni)] = .{ .segment = @intCast(next_phndx) };
+                elf.swapSegments(phndx, @intCast(next_phndx));
                 phndx = @intCast(next_phndx);
             }
 
@@ -13572,6 +13603,66 @@ fn allocateSegmentLoadAddress(elf: *Elf, orig_phndx: u32) std.mem.Allocator.Erro
                 elf.targetStore(&phdr[phndx].vaddr, @intCast(vaddr));
                 elf.targetStore(&phdr[phndx].paddr, @intCast(vaddr));
                 try segment_ni.childrenMoved(elf.base.comp.gpa, &elf.mf);
+            }
+        },
+    }
+}
+
+/// Returns the virtual address space to reserve for a segment with the given size, so that it can grow.
+/// With a limit for large segments, because most relocations only reach 2 GiB.
+fn segmentReservedSize(size: u64) u64 {
+    return size + @min(size * 3, 64 * 1024 * 1024);
+}
+
+fn swapSegments(elf: *Elf, a: u32, b: u32) void {
+    switch (elf.phdrSlice()) {
+        inline else => |phdr| std.mem.swap(@TypeOf(phdr[a]), &phdr[a], &phdr[b]),
+    }
+    std.mem.swap(MappedFile.Node.Index.Optional, &elf.phdrs.items[a], &elf.phdrs.items[b]);
+    for ([_]u32{ a, b }) |phndx| {
+        const ni = elf.phdrs.items[phndx].unwrap().?;
+        elf.nodes.items(.data)[@backingInt(ni)] = .{ .segment = phndx };
+    }
+}
+
+/// Places the loadable segments next to each other, with the largest one at the end. This is for programs
+/// whose relocations would otherwise overflow.
+fn packSegments(elf: *Elf) std.mem.Allocator.Error!void {
+    const page_align = elf.targetPageAlign();
+    const first_phndx = elf.getNode(elf.ni.headers).segment + 1;
+    switch (elf.phdrSlice()) {
+        inline else => |phdr| {
+            const end_phndx = for (phdr[first_phndx..], first_phndx..) |*ph, phndx| {
+                switch (elf.targetLoad(&ph.type)) {
+                    .NULL, .LOAD => {},
+                    else => break phndx,
+                }
+            } else phdr.len;
+            const sorted_end_phndx = switch (elf.targetSegmentLoadAddressRestrictions()) {
+                .none => end_phndx,
+                .data_last => end_phndx - 1,
+            };
+            for (first_phndx..sorted_end_phndx) |phndx| {
+                var smallest_phndx = phndx;
+                for (phndx + 1..sorted_end_phndx) |other_phndx| {
+                    if (elf.targetLoad(&phdr[other_phndx].memsz) < elf.targetLoad(&phdr[smallest_phndx].memsz))
+                        smallest_phndx = other_phndx;
+                }
+                if (smallest_phndx != phndx) elf.swapSegments(@intCast(phndx), @intCast(smallest_phndx));
+            }
+
+            const headers_ph = &phdr[first_phndx - 1];
+            var end_vaddr: u64 = elf.targetLoad(&headers_ph.vaddr) + elf.targetLoad(&headers_ph.memsz);
+            for (phdr[first_phndx..end_phndx], elf.phdrs.items[first_phndx..end_phndx]) |*ph, ni| {
+                const first_good_vaddr = page_align.forward(end_vaddr);
+                const ph_align = page_align.max(ni.unwrap().?.alignment(&elf.mf));
+                var vaddr = ph_align.backward(first_good_vaddr) +
+                    elf.targetLoad(&ph.offset) % ph_align.toByteUnits();
+                if (vaddr < first_good_vaddr) vaddr += ph_align.toByteUnits();
+                elf.targetStore(&ph.vaddr, @intCast(vaddr));
+                elf.targetStore(&ph.paddr, @intCast(vaddr));
+                try ni.unwrap().?.childrenMoved(elf.base.comp.gpa, &elf.mf);
+                end_vaddr = vaddr + elf.targetLoad(&ph.memsz);
             }
         },
     }

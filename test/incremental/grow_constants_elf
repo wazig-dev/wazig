@@ -1,0 +1,88 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+#skip wasm32-wasi-none-incremental-llvm-old-nopic
+#skip aarch64-macos-incremental-selfhosted-old-pie
+
+#exe {
+-Mroot=main.zig
+#}
+
+#write headers.zig {
+//! Linux before 5.18 calculates the address of the program headers from the first segment, and QEMU 8 from the
+//! one with the lowest address. The headers were once in the segment with `.rodata`, which moves when it grows.
+
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+threadlocal var variable: u32 = 5;
+
+pub fn print(constant: []const u8) !void {
+    const phdrs = std.posix.getSelfPhdrs();
+    const addr = @intFromPtr(phdrs.ptr);
+    const offset = for (phdrs) |*phdr| {
+        if (phdr.type == .PHDR) break phdr.offset;
+    } else unreachable;
+    var first: ?u64 = null;
+    var lowest: u64 = std.math.maxInt(u64);
+    for (phdrs) |*phdr| if (phdr.type == .LOAD) {
+        if (first == null) first = phdr.vaddr -% phdr.offset;
+        lowest = @min(lowest, phdr.vaddr);
+    };
+    var sum: u64 = 0;
+    for (constant) |byte| sum += byte;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {} {}, {}\n", .{
+        first.? +% offset == addr, lowest + offset == addr, variable, sum,
+    });
+}
+#}
+
+#write main.zig {
+const constant: [1000]u8 linksection(".rodata") = @splat(1);
+pub fn main() !void {
+    try @import("headers.zig").print(&constant);
+}
+#}
+#update
+#check stdout {
+true true 5, 1000
+#}
+
+#write main.zig {
+const constant: [1000000]u8 linksection(".rodata") = @splat(2);
+pub fn main() !void {
+    try @import("headers.zig").print(&constant);
+}
+#}
+#update {
+a larger constant#}
+#check stdout {
+true true 5, 2000000
+#}
+
+#write main.zig {
+const constant: [20000000]u8 linksection(".rodata") = @splat(3);
+var writable: [100000]u8 = @splat(4);
+pub fn main() !void {
+    try @import("headers.zig").print(if (writable[5] == 4) &constant else &writable);
+}
+#}
+#update {
+an even larger constant, and a large variable#}
+#check stdout {
+true true 5, 60000000
+#}
+
+#write main.zig {
+const constant: [1000]u8 linksection(".rodata") = @splat(1);
+pub fn main() !void {
+    try @import("headers.zig").print(&constant);
+}
+#}
+#update {
+the first constant again#}
+#check stdout {
+true true 5, 1000
+#}
