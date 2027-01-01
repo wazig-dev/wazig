@@ -105,7 +105,7 @@ pub fn make(
                     man.hash.add(arg.flags.make_absolute);
                     man.hash.addBytesZ(prefix);
                     man.hash.addBytesZ(suffix);
-                    _ = try man.addInputPath(file_path, .{});
+                    _ = try man.addInputPath(file_path, .{ .is_generated = maker.isWrittenByStep(arg.path.value.?.get(conf)) });
                 },
                 .path_directory => {
                     const prefix = if (arg.prefix.value) |p| p.slice(conf) else "";
@@ -142,20 +142,13 @@ pub fn make(
 
                     argv_list.appendAssumeCapacity(result.written());
                     man.hash.addBytesZ(prefix);
-                    _ = try man.addInputPath(file_path, .{});
+                    _ = try man.addInputPath(file_path, .{ .is_generated = maker.isWrittenByStep(arg.path.value.?.get(conf)) });
                     man.hash.addBytesZ(suffix);
                 },
                 .artifact => {
                     const prefix = if (arg.prefix.value) |p| p.slice(conf) else "";
                     const suffix = if (arg.suffix.value) |p| p.slice(conf) else "";
-                    const producer_index = arg.producer.value.?;
-                    const producer_step = producer_index.ptr(conf);
-                    const producer = producer_step.extended.get(conf.extra).compile;
-                    const producer_make_comp_step = maker.stepByIndex(producer_index);
-                    const producer_make_comp = &producer_make_comp_step.extended.compile;
-
-                    const file_path = producer_make_comp.installed_path orelse
-                        maker.generatedPath(producer.generated_bin.value.?);
+                    const file_path = artifactPath(run_index, maker, arg.producer.value.?);
 
                     argv_list.appendAssumeCapacity(try mem.concat(arena, u8, &.{
                         prefix, try convertPathArg(arena, run_index, maker, file_path, arg.flags.make_absolute), suffix,
@@ -164,7 +157,7 @@ pub fn make(
                     man.hash.add(arg.flags.make_absolute);
                     man.hash.addBytesZ(prefix);
                     man.hash.addBytesZ(suffix);
-                    _ = try man.addInputPath(file_path, .{});
+                    _ = try man.addInputPath(file_path, .{ .is_generated = true });
                 },
                 .output_file, .output_directory => {
                     const prefix = if (arg.prefix.value) |p| p.slice(conf) else "";
@@ -273,7 +266,7 @@ pub fn make(
                             inherit_files.appendAssumeCapacity(file);
 
                             man.hash.addBytesZ(prefix);
-                            _ = try man.addInputPath(file_path, .{});
+                            _ = try man.addInputPath(file_path, .{ .is_generated = maker.isWrittenByStep(lazy_path) });
                             man.hash.addBytesZ(suffix);
 
                             try protocol_args.ensureUnusedCapacity(gpa, 1 + prefix.len + 1 +
@@ -355,7 +348,7 @@ pub fn make(
                             inherit_files.appendAssumeCapacity(file);
 
                             man.hash.addBytesZ(prefix);
-                            _ = try man.addInputPath(file_path, .{});
+                            _ = try man.addInputPath(file_path, .{ .is_generated = maker.isWrittenByStep(arg.path.value.?.get(conf)) });
                             man.hash.addBytesZ(suffix);
 
                             try protocol_args.ensureUnusedCapacity(gpa, 1 + prefix.len + 1 +
@@ -379,14 +372,7 @@ pub fn make(
                         .artifact => {
                             const prefix = if (arg.prefix.value) |p| p.slice(conf) else "";
                             const suffix = if (arg.suffix.value) |p| p.slice(conf) else "";
-                            const producer_index = arg.producer.value.?;
-                            const producer_step = producer_index.ptr(conf);
-                            const producer = producer_step.extended.get(conf.extra).compile;
-                            const producer_make_comp_step = maker.stepByIndex(producer_index);
-                            const producer_make_comp = &producer_make_comp_step.extended.compile;
-
-                            const file_path = producer_make_comp.installed_path orelse
-                                maker.generatedPath(producer.generated_bin.value.?);
+                            const file_path = artifactPath(run_index, maker, arg.producer.value.?);
 
                             try owned_files.resize(gpa, owned_files.bit_length + 1, true);
                             try inherit_files.ensureUnusedCapacity(gpa, 1);
@@ -395,7 +381,7 @@ pub fn make(
                             inherit_files.appendAssumeCapacity(file);
 
                             man.hash.addBytesZ(prefix);
-                            _ = try man.addInputPath(file_path, .{});
+                            _ = try man.addInputPath(file_path, .{ .is_generated = true });
                             man.hash.addBytesZ(suffix);
 
                             try protocol_args.ensureUnusedCapacity(gpa, 1 + prefix.len + 1 +
@@ -520,7 +506,7 @@ pub fn make(
             },
             .lazy_path => |lazy_path| {
                 const file_path = try maker.resolveLazyPathIndex(arena, lazy_path, run_index);
-                _ = try man.addInputPath(file_path, .{});
+                _ = try man.addInputPath(file_path, .{ .is_generated = maker.isWrittenByStep(lazy_path.get(conf)) });
             },
             .none => {},
         }
@@ -549,7 +535,7 @@ pub fn make(
 
         for (conf_run.file_inputs.slice) |lazy_path| {
             const file_path = try maker.resolveLazyPathIndex(arena, lazy_path, run_index);
-            _ = try man.addInputPath(file_path, .{});
+            _ = try man.addInputPath(file_path, .{ .is_generated = maker.isWrittenByStep(lazy_path.get(conf)) });
         }
 
         if (conf_run.cwd.value) |lazy_path| {
@@ -1981,14 +1967,10 @@ pub fn rerunInFuzzMode(
                 const prefix = if (arg.prefix.value) |p| p.slice(conf) else "";
                 const suffix = if (arg.suffix.value) |p| p.slice(conf) else "";
                 const producer_index = arg.producer.value.?;
-                const producer_step = producer_index.ptr(conf);
-                const producer = producer_step.extended.get(conf.extra).compile;
-                const producer_make_comp_step = maker.stepByIndex(producer_index);
-                const producer_make_comp = &producer_make_comp_step.extended.compile;
                 const file_path: Path = if (producer_index == conf_run.producer.value.?)
                     run.rebuilt_executable.?
                 else
-                    producer_make_comp.installed_path orelse maker.generatedPath(producer.generated_bin.value.?);
+                    artifactPath(run_index, maker, producer_index);
                 argv_list.appendAssumeCapacity(try mem.concat(arena, u8, &.{
                     prefix, try convertPathArg(arena, run_index, maker, file_path, arg.flags.make_absolute), suffix,
                 }));
@@ -2863,6 +2845,17 @@ fn checksContainStderr(conf_run: *const Configuration.Step.Run) bool {
     return conf_run.expect_stderr_exact.value != null or
         conf_run.expect_stderr_match.slice.len != 0 or
         conf_run.expect_stderr_snapshot.value != null;
+}
+
+/// The file of a compile step. It is the installed one if this step depends on its installation, since
+/// a program may look for other installed files. If it does not, the installation may not have happened
+/// yet in this build, and the file could be the one of an earlier build.
+fn artifactPath(run_index: Configuration.Step.Index, maker: *const Maker, producer_index: Configuration.Step.Index) Path {
+    if (maker.installed_artifacts.get(.{ .run = run_index, .producer = producer_index })) |install_index|
+        return maker.stepByIndex(install_index).extended.install_artifact.bin_path.?;
+    const conf = &maker.scanned_config.configuration;
+    const conf_comp = producer_index.ptr(conf).extended.get(conf.extra).compile;
+    return maker.generatedPath(conf_comp.generated_bin.value.?);
 }
 
 /// If `path` is absolute, return it unchanged. If `make_absolute` is true, make it absolute.

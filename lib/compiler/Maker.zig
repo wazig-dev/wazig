@@ -74,6 +74,12 @@ memory_blocked_steps: std.ArrayList(Configuration.Step.Index),
 initial_steps: std.array_hash_map.Auto(Configuration.Step.Index, void),
 /// Allocated into `gpa` during `prepare`.
 step_stack: std.array_hash_map.Auto(Configuration.Step.Index, void),
+/// The installation of the artifact, for run steps that use an artifact and also depend on its
+/// installation. Allocated into the process arena during `prepare`.
+installed_artifacts: std.array_hash_map.Auto(struct {
+    run: Configuration.Step.Index,
+    producer: Configuration.Step.Index,
+}, Configuration.Step.Index) = .empty,
 pkg_config: PkgConfig,
 
 error_style: ErrorStyle,
@@ -2479,6 +2485,7 @@ fn prepare(
     for (starting_steps) |s| {
         try constructGraphAndCheckForDependencyLoop(maker, s, &maker.step_stack, rand);
     }
+    try findInstalledArtifacts(maker);
 
     {
         // Check that we have enough memory to complete the build.
@@ -3320,6 +3327,50 @@ fn constructGraphAndCheckForDependencyLoop(
     }
 }
 
+/// Populates `installed_artifacts`. This happens only once, and not in each run step, because there can
+/// be thousands of them.
+fn findInstalledArtifacts(maker: *Maker) Allocator.Error!void {
+    const gpa = maker.gpa;
+    const arena = maker.graph.arena;
+    const c = &maker.scanned_config.configuration;
+
+    // The installation that the step is already known to depend on.
+    const found_install = try gpa.alloc(?Configuration.Step.Index, c.steps.len);
+    defer gpa.free(found_install);
+    @memset(found_install, null);
+    var stack: std.ArrayList(Configuration.Step.Index) = .empty;
+    defer stack.deinit(gpa);
+
+    maker.installed_artifacts = .empty;
+    for (0..c.steps.len) |i| {
+        const install_index: Configuration.Step.Index = @fromBackingInt(@intCast(i));
+        if (!maker.step_stack.contains(install_index)) continue;
+        const conf_install = install_index.ptr(c).extended.cast(c, Configuration.Step.InstallArtifact) orelse continue;
+        if (conf_install.bin_dir.value == null) continue;
+        const producer_index = install_index.ptr(c).deps.slice(c)[0];
+        const users = maker.stepByIndex(producer_index).dependants.items;
+        for (users) |user_index| {
+            if (maker.stepByIndex(user_index).extended == .run) break;
+        } else continue;
+
+        try stack.append(gpa, install_index);
+        while (stack.pop()) |step_index| for (maker.stepByIndex(step_index).dependants.items) |dependant_index| {
+            const found = &found_install[@backingInt(dependant_index)];
+            if (found.* == install_index) continue;
+            found.* = install_index;
+            try stack.append(gpa, dependant_index);
+        };
+
+        for (users) |user_index| {
+            if (maker.stepByIndex(user_index).extended != .run) continue;
+            if (found_install[@backingInt(user_index)] != install_index) continue;
+            // If it depends on several installations of this artifact, the first one is used.
+            const gop = try maker.installed_artifacts.getOrPut(arena, .{ .run = user_index, .producer = producer_index });
+            if (!gop.found_existing) gop.value_ptr.* = install_index;
+        }
+    }
+}
+
 /// When file watching, prepares the step for being re-evaluated. Returns
 /// `true` if the step was newly invalidated, `false` if it was already
 /// invalidated.
@@ -3753,6 +3804,15 @@ pub fn generatedFile(maker: *const Maker, index: Configuration.GeneratedFileInde
 
 pub fn generatedPath(maker: *const Maker, index: Configuration.GeneratedFileIndex) Path {
     return generatedFile(maker, index).toPath(maker.graph).?;
+}
+
+/// Whether a step of this build writes the file, so that the steps that use it run again when it changes.
+/// Steps write into the local cache. The step of `findProgramLazy` writes nothing.
+pub fn isWrittenByStep(maker: *const Maker, lazy_path: Configuration.LazyPath) bool {
+    return switch (lazy_path) {
+        .source_path, .relative => false,
+        .generated => |gen| generatedFile(maker, gen.index).unpack().?.prefix == .local_cache,
+    };
 }
 
 pub fn setGeneratedPath(

@@ -766,6 +766,9 @@ fn zigProcessUpdate(
                             try addWatchInputFromPath(s, maker, path, Dir.path.basename(sub_path));
                         },
                         .local_cache => {
+                            // Nothing to watch because another step writes it. This dependency edge is
+                            // modeled instead via `dependants`.
+                            if (std.mem.startsWith(u8, sub_path, "o" ++ Dir.path.sep_str)) continue;
                             const path: Path = .{
                                 .root_dir = graph.local_cache_root,
                                 .sub_path = sub_path_dirname,
@@ -916,7 +919,12 @@ pub fn finalizeManifestAndWatch(s: *Step, maker: *Maker, man: *Cache.Manifest) !
 }
 
 pub fn setWatchInputsFromManifest(s: *Step, maker: *Maker, man: *Cache.Manifest) !void {
-    return setWatchInputsFromManifestFiles(s, maker, &man.borrowFiles(), man.cache.prefixes());
+    clearWatchInputs(s, maker);
+    for (man.files.keys(), 0..) |file_offset, i| {
+        // Nothing to watch because this dependency edge is modeled instead via `dependants`.
+        if (i < man.input_paths.items.len and man.input_paths.items[i].is_generated) continue;
+        try addWatchInputFromManifestFile(s, maker, &man.borrowFiles(), man.cache.prefixes(), file_offset);
+    }
 }
 
 pub fn setWatchInputsFromManifestFiles(
@@ -925,22 +933,30 @@ pub fn setWatchInputsFromManifestFiles(
     scf: *const Cache.Manifest.SelfContainedFiles,
     prefixes: []const Cache.Directory,
 ) !void {
+    clearWatchInputs(s, maker);
+    for (scf.files.keys()) |file_offset| try addWatchInputFromManifestFile(s, maker, scf, prefixes, file_offset);
+}
+
+fn addWatchInputFromManifestFile(
+    s: *Step,
+    maker: *Maker,
+    scf: *const Cache.Manifest.SelfContainedFiles,
+    prefixes: []const Cache.Directory,
+    file_offset: Cache.Manifest.File.Offset,
+) !void {
     const graph = maker.graph;
     const arena = graph.arena; // TODO don't leak into process arena
-    clearWatchInputs(s, maker);
-    for (scf.files.keys()) |file_offset| {
-        // The file path data is freed when the cache manifest is cleaned up at the end of `make`.
-        const sub_path = try arena.dupe(u8, scf.path(file_offset));
-        const file = file_offset.get(scf.contents.items);
-        const path: Path = .{
-            .root_dir = prefixes[file.flags.prefix],
-            .sub_path = sub_path,
-        };
-        if (file.flags.is_directory) {
-            try addDirectoryWatchInputFromPath(s, maker, path);
-        } else {
-            try addWatchInputPath(s, maker, path);
-        }
+    // The file path data is freed when the cache manifest is cleaned up at the end of `make`.
+    const sub_path = try arena.dupe(u8, scf.path(file_offset));
+    const file = file_offset.get(scf.contents.items);
+    const path: Path = .{
+        .root_dir = prefixes[file.flags.prefix],
+        .sub_path = sub_path,
+    };
+    if (file.flags.is_directory) {
+        try addDirectoryWatchInputFromPath(s, maker, path);
+    } else {
+        try addWatchInputPath(s, maker, path);
     }
 }
 

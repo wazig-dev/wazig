@@ -348,6 +348,8 @@ pub const Manifest = struct {
         have_stat: bool,
         /// Determines whether `File.digest` is populated.
         have_digest: bool,
+        /// See `AddInputPathOptions.is_generated`.
+        is_generated: bool,
         contents: struct {
             pop_off: enum(u32) { unpopulated = std.math.maxInt(u32), _ },
             req_len: enum(u32) { unrequested = std.math.maxInt(u32) - 1, requested = std.math.maxInt(u32), _ },
@@ -694,6 +696,9 @@ pub const Manifest = struct {
         /// Content hashing skipped; any difference in metadata implies cache
         /// miss.
         metadata_only: bool = false,
+        /// Another step of the same build writes it and runs before, so `zig build --watch` does not need to
+        /// watch it.
+        is_generated: bool = false,
     };
 
     /// Add a file or directory path as a dependency of process being cached.
@@ -766,6 +771,8 @@ pub const Manifest = struct {
             assert(existing_header.flags.is_directory == is_directory);
             if (!options.metadata_only)
                 existing_header.flags.metadata_only = false;
+            if (!options.is_generated)
+                existing_input_file.is_generated = false;
         } else {
             m.input_paths.appendAssumeCapacity(.{
                 .request_handle = options.request_handle,
@@ -777,6 +784,7 @@ pub const Manifest = struct {
                 .contents = if (options.request_contents) .requested else .unrequested,
                 .have_digest = false,
                 .have_stat = options.stat != null,
+                .is_generated = options.is_generated,
             });
             assert(m.input_paths.items.len - 1 == gop.index);
             if (options.stat) |stat| {

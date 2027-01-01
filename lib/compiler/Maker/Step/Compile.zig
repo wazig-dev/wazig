@@ -18,8 +18,6 @@ const PkgConfig = @import("../PkgConfig.zig");
 /// Populated when there is compiler process that lives across multiple calls
 /// to `make`.
 zig_process: ?*Step.ZigProcess = null,
-/// Populated by InstallArtifact.
-installed_path: ?Path = null,
 /// Populated by `make`, used by `Run`.
 config: ?std.zig.Server.Message.Config = null,
 /// Whether the compiler sent the files to watch since `make` was called.

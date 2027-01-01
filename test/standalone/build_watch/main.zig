@@ -1,6 +1,6 @@
 //! Runs `zig build` with `--watch` or as a build server in an empty directory, and changes the source
-//! files. `compiler.zig` writes what it finds in them to `seen`, and in the test `library`, the program
-//! writes its result there. The test `refused` checks what `zig build` shows.
+//! files. `compiler.zig` writes what it finds in them to `seen`, and in the tests `library` and `run`, the
+//! program writes its result there. The test `refused` checks what `zig build` shows.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -45,6 +45,47 @@ const library_main_zig =
     \\pub fn main(init: @import("std").process.Init) !void {
     \\    const result = try init.arena.allocator().print("library {d}, object {d}", .{ library(), object() });
     \\    try @import("std").Io.Dir.cwd().writeFile(init.io, .{ .sub_path = "seen", .data = result });
+    \\}
+;
+
+const run_build_zig =
+    \\pub fn build(b: *@import("std").Build) void {
+    \\    const app = b.addExecutable(.{
+    \\        .name = "app",
+    \\        .root_module = b.createModule(.{ .root_source_file = b.path("src/main.zig"), .target = b.graph.host }),
+    \\    });
+    \\    // When this runs, the program of the build before is still installed.
+    \\    const run = b.addRunArtifact(app);
+    \\    const install = b.addInstallArtifact(app, .{});
+    \\    install.step.dependOn(&run.step);
+    \\    const run_installed = b.addRunArtifact(app);
+    \\    run_installed.step.dependOn(&install.step);
+    \\    b.default_step.dependOn(&run_installed.step);
+    \\
+    \\    // No step writes this file, so it has to be watched.
+    \\    const tool = b.findProgramLazy(.{ .names = &.{"tool"} });
+    \\    run.addFileArg(tool);
+    \\    run_installed.addFileArg(tool);
+    \\
+    \\    // This one must not be watched. It changes while it is built.
+    \\    const options = b.addOptions();
+    \\    options.addOptionPath("app", app.getEmittedBin());
+    \\    run_installed.step.dependOn(&options.step);
+    \\}
+;
+
+const run_main_zig =
+    \\const std = @import("std");
+    \\pub fn main(init: std.process.Init) !void {
+    \\    const arena = init.arena.allocator();
+    \\    const args = try init.minimal.args.toSlice(arena);
+    \\    const folder = if (std.mem.find(u8, args[0], "zig-out") == null) "cached" else "installed";
+    \\    const cwd: std.Io.Dir = .cwd();
+    \\    const tool = try cwd.readFileAlloc(init.io, args[1], arena, .unlimited);
+    \\    const line = try arena.print("{s} {d} {s}\n", .{ folder, @import("version.zig").version, tool });
+    \\    const seen = try cwd.createFile(init.io, "seen", .{ .truncate = false });
+    \\    defer seen.close(init.io);
+    \\    try seen.writePositionalAll(init.io, line, try seen.length(init.io));
     \\}
 ;
 
@@ -131,6 +172,11 @@ pub fn main(init: std.process.Init) !void {
     try Io.Dir.cwd().createDirPath(init.io, "unwatched");
 
     if (std.mem.eql(u8, test_name, "library")) return testLibrary(init, maker, real_compiler, zig_lib);
+    if (std.mem.eql(u8, test_name, "run")) {
+        try testRun(init, maker, real_compiler, zig_lib, .watch);
+        try testRun(init, maker, real_compiler, zig_lib, .server);
+        return;
+    }
     if (std.mem.eql(u8, test_name, "macho")) return testMachO(init, maker, real_compiler, zig_lib);
     if (std.mem.eql(u8, test_name, "wit")) return testWit(init, maker, real_compiler, zig_lib);
     try init.environ_map.put("REAL_COMPILER", real_compiler);
@@ -184,6 +230,59 @@ fn testLibrary(init: std.process.Init, maker: []const u8, compiler: []const u8, 
     try changeUntil(io, arena, "src/library.zig", "export fn library() u32 { return 2; }", "library 2, object 1");
     try changeUntil(io, arena, "src/object.zig", "export fn object() u32 { return 2; }", "library 2, object 2");
     try changeUntil(io, arena, "src/library.zig", "export fn library() u32 { return 3; }", "library 3, object 2");
+    try checkCompiler(io, arena);
+}
+
+/// Each build must run the new program twice: first the one in the cache, and then the one that it just
+/// installed. Both print the version of the program and of the file that they get.
+fn testRun(init: std.process.Init, maker: []const u8, compiler: []const u8, zig_lib: []const u8, mode: Mode) !void {
+    const io = init.io;
+    const arena = init.arena.allocator();
+
+    const cwd: Io.Dir = .cwd();
+    try cwd.createDirPath(io, "src");
+    try cwd.writeFile(io, .{ .sub_path = "build.zig", .data = run_build_zig });
+    try cwd.writeFile(io, .{ .sub_path = "src/main.zig", .data = run_main_zig });
+    try cwd.writeFile(io, .{ .sub_path = "src/version.zig", .data = "pub const version = 1;" });
+    try cwd.deleteTree(io, "prefix");
+    try cwd.createDirPath(io, "prefix/bin");
+    try cwd.writeFile(io, .{ .sub_path = "prefix/bin/tool", .data = "1", .flags = .{ .permissions = .executable_file } });
+    try cwd.writeFile(io, .{ .sub_path = "seen", .data = "" });
+
+    var child = try start(init, maker, compiler, zig_lib, mode, &.{ "--search-prefix", "prefix" });
+    defer child.kill(io);
+    if (!try wasSeen(io, arena, "installed 1 1", 3000)) return fail(io, arena, "the first update failed");
+    var writes: usize = 1;
+    for ([_][3][]const u8{
+        .{ "src/version.zig", "pub const version = 2;", "installed 2 1" },
+        .{ "src/version.zig", "pub const version = 3;", "installed 3 1" },
+        .{ "prefix/bin/tool", "2", "installed 3 2" },
+        .{ "src/version.zig", "pub const version = 4;", "installed 4 2" },
+        .{ "prefix/bin/tool", "3", "installed 4 3" },
+    }) |item| {
+        const path, const data, const result = item;
+        for (0..10) |_| {
+            try writeFile(io, path, data);
+            writes += 1;
+            if (try wasSeen(io, arena, result, 100)) break;
+        } else return fail(io, arena, try arena.print("no result after a change of {s} to: {s}", .{ path, data }));
+        try io.sleep(.fromSeconds(1), .awake); // for a build that nobody asked for
+    }
+
+    const seen = try cwd.readFileAlloc(io, "seen", arena, .unlimited);
+    var lines = std.mem.splitScalar(u8, seen, '\n');
+    var builds: usize = 0;
+    while (lines.next()) |cached| : (builds += 1) {
+        const installed = lines.next() orelse break; // another build started
+        const cached_versions = std.mem.cutPrefix(u8, cached, "cached ") orelse "";
+        const installed_versions = std.mem.cutPrefix(u8, installed, "installed ") orelse "";
+        if (installed.len == 0) break;
+        if (cached_versions.len == 0 or !std.mem.eql(u8, cached_versions, installed_versions))
+            return fail(io, arena, try arena.print("a build did not run its own program twice:\n{s}", .{seen}));
+    }
+    // Other systems can report a change more than once.
+    if (builtin.os.tag == .linux and builds > writes)
+        return fail(io, arena, try arena.print("{d} builds after {d} changes:\n{s}", .{ builds, writes, seen }));
     try checkCompiler(io, arena);
 }
 
