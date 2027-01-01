@@ -4721,7 +4721,8 @@ pub fn getAllErrorsAlloc(comp: *Compilation) error{OutOfMemory}!ErrorBundle {
             added_any_analysis_error = true;
         }
         try zcu.addDependencyLoopErrors(&bundle);
-        for (zcu.failed_codegen.values()) |error_msg| {
+        for (zcu.failed_codegen.keys(), zcu.failed_codegen.values()) |unit, error_msg| {
+            if (!try zcu.isFailedCodegenReachable(unit)) continue;
             try addModuleErrorMsg(zcu, &bundle, error_msg.*, false);
         }
         for (zcu.failed_types.values()) |error_msg| {

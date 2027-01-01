@@ -1,0 +1,144 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+#skip wasm32-wasi-none-incremental-llvm-old-nopic
+#skip aarch64-macos-incremental-selfhosted-old-pie
+#exe {
+-Mroot=main.zig
+#}
+#write main.zig {
+const other = @import("other.zig");
+pub fn main() u8 {
+    return f() + other.generic(u8, 2);
+}
+fn f() u8 {
+    asm volatile ("bogus");
+    return 1;
+}
+#}
+#write other.zig {
+pub fn generic(comptime T: type, x: T) T {
+    return x;
+}
+#}
+#update
+#check errors {
+main.zig:5:1: error: invalid mnemonic: 'bogus'
+#}
+#write main.zig {
+const other = @import("other.zig");
+pub fn main() u8 {
+    return f() + other.generic(u8, 2);
+}
+
+fn f() u8 {
+    asm volatile ("wrong");
+    return 1;
+}
+#}
+#update {
+another error in the same function#}
+#check errors {
+main.zig:6:1: error: invalid mnemonic: 'wrong'
+#}
+#write main.zig {
+const other = @import("other.zig");
+pub fn main() u8 {
+    return f() + other.generic(u8, 2);
+}
+fn f() u8 {
+    other.inlined();
+    return 1;
+}
+#}
+#write other.zig {
+pub fn generic(comptime T: type, x: T) T {
+    return x;
+}
+pub inline fn inlined() void {
+    asm volatile ("bogus");
+}
+#}
+#update {
+the error comes from an inlined function#}
+#check errors {
+main.zig:5:1: error: invalid mnemonic: 'bogus'
+#}
+#write other.zig {
+pub fn generic(comptime T: type, x: T) T {
+    return x;
+}
+pub inline fn inlined() void {}
+#}
+#update {
+fix only the inlined function#}
+#check exit {
+3#}
+#write other.zig {
+pub fn generic(comptime T: type, x: T) T {
+    asm volatile ("bogus");
+    return x;
+}
+pub inline fn inlined() void {}
+#}
+#update {
+an error in an instance of a generic function#}
+#check errors {
+other.zig:1:5: error: invalid mnemonic: 'bogus'
+#}
+#write main.zig {
+pub fn main() u8 {
+    return f();
+}
+fn f() u8 {
+    return 4;
+}
+#}
+#update {
+remove the only call of the function with the error#}
+#check exit {
+4#}
+#write main.zig {
+const other = @import("other.zig");
+pub fn main() u8 {
+    return f() + other.generic(u8, 2);
+}
+fn f() u8 {
+    return 4;
+}
+#}
+#update {
+the function with the error is used again, but not analyzed again#}
+#check errors {
+other.zig:1:5: error: invalid mnemonic: 'bogus'
+#}
+#write other.zig {
+pub fn generic(comptime T: type, x: T) T {
+    return x;
+}
+#}
+#update
+#check exit {
+6#}
+#write main.zig {
+pub fn main() u8 {
+    return f();
+}
+fn f() u8 {
+    asm volatile ("bogus");
+    return 1;
+}
+#}
+#update
+#check errors {
+main.zig:4:1: error: invalid mnemonic: 'bogus'
+#}
+#write main.zig {
+pub fn main() u8 {
+    return 5;
+}
+#}
+#update {
+remove the function with the error#}
+#check exit {
+5#}

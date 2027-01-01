@@ -2113,6 +2113,7 @@ pub fn linkTestFunctionsNav(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) 
     const zcu = pt.zcu;
     const comp = zcu.comp;
     const diags = &comp.link_diags;
+    zcu.clearFailedCodegen(.wrap(.{ .nav_val = nav_index })); // every update gets here, without an analysis
     if (zcu.llvm_object) |llvm_object| {
         llvm_object.updateNav(pt, nav_index) catch |err| switch (err) {
             error.OutOfMemory => diags.setAllocFailure(),

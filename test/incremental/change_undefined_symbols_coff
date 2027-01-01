@@ -1,0 +1,45 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip x86_64-linux-none-incremental-selfhosted-new-nopic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+#skip wasm32-wasi-none-incremental-llvm-old-nopic
+#skip aarch64-macos-incremental-selfhosted-old-pie
+#exe {
+-Mroot=main.zig
+#}
+#write main.zig {
+extern fn first() u8;
+pub fn main() u8 {
+    return first();
+}
+#}
+#update
+#check errors {
+error: undefined symbol: first
+    note: referenced by 'main.main'
+#}
+#write main.zig {
+extern fn second() u8;
+pub fn main() u8 {
+    return second();
+}
+#}
+#update {
+another undefined function#}
+#check errors {
+error: undefined symbol: second
+    note: referenced by 'main.main'
+#}
+#write main.zig {
+extern fn second() u8;
+export fn first() u8 {
+    return 1;
+}
+pub fn main() u8 {
+    return first();
+}
+#}
+#update {
+nothing uses the undefined function any more#}
+#check exit {
+1#}

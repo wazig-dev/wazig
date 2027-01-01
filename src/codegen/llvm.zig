@@ -989,6 +989,12 @@ pub const Object = struct {
             .function => |function| function, // re-use existing `Builder.Function`
             .replaced, .alias, .variable => try llvm_global.toNewFunction(&o.builder),
         };
+        // A function without a body is not valid in the output. It would be there if the next incremental
+        // update removes what uses the function. See `updateUnused`.
+        errdefer llvm_global.ptr(&o.builder).* = .{
+            .type = .void,
+            .kind = .{ .alias = .none },
+        };
         {
             const global = llvm_function.ptrConst(&o.builder).global.ptr(&o.builder);
             global.type = try o.lowerType(fn_ty, .in_memory);

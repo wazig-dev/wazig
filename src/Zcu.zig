@@ -193,12 +193,13 @@ transitive_failed_analysis: std.array_hash_map.Auto(
     AnalUnit,
     if (build_options.enable_debug_extensions) TransitiveFailureReason else void,
 ) = .empty,
-/// This `Nav` succeeded analysis, but failed codegen.
-/// This may be a simple "value" `Nav`, or it may be a function.
-/// The ErrorMsg memory is owned by the `AnalUnit`, using Module's general purpose allocator.
+/// This `AnalUnit` succeeded analysis, but codegen or linking of its result failed. It is a `.func`,
+/// or the `.nav_val` of a simple "value" `Nav`, see `codegenUnit`.
+/// The ErrorMsg memory is owned by the `AnalUnit`, using Module's general purpose allocator. Like the
+/// errors of the analysis, it stays until the unit is analyzed again.
 /// While multiple threads are active (most of the time!), this is guarded by `zcu.comp.mutex`, as
 /// codegen and linking run on a separate thread.
-failed_codegen: std.array_hash_map.Auto(InternPool.Nav.Index, *ErrorMsg) = .empty,
+failed_codegen: std.array_hash_map.Auto(AnalUnit, *ErrorMsg) = .empty,
 failed_types: std.array_hash_map.Auto(InternPool.Index, *ErrorMsg) = .empty,
 
 /// Key is an `AnalUnit` which is in `dependency_loop_nodes`. For each dependency loop, exactly one
@@ -3921,7 +3922,7 @@ pub const ImportResult = struct {
 };
 
 /// Prepares `unit` for re-analysis by clearing all of the following state:
-/// * Compile errors associated with `unit`
+/// * Compile errors associated with `unit`, also those of codegen
 /// * Compile logs associated with `unit`
 /// * Exports performed by `unit`
 /// * Dependencies from `unit` on other things
@@ -3946,6 +3947,7 @@ pub fn resetUnit(zcu: *Zcu, unit: AnalUnit) void {
     } else {
         _ = zcu.transitive_failed_analysis.swapRemove(unit);
     }
+    if (zcu.comp.config.incremental) zcu.clearFailedCodegen(unit);
 
     // Compile logs
     if (zcu.compile_logs.fetchSwapRemove(unit)) |kv| {
@@ -4822,10 +4824,42 @@ pub fn codegenFailMsg(zcu: *Zcu, nav_index: InternPool.Nav.Index, msg: *ErrorMsg
     {
         comp.mutex.lockUncancelable(io);
         defer comp.mutex.unlock(io);
-        errdefer msg.deinit(gpa);
-        try zcu.failed_codegen.putNoClobber(gpa, nav_index, msg);
+        errdefer msg.destroy(gpa);
+        const gop = try zcu.failed_codegen.getOrPut(gpa, zcu.codegenUnit(nav_index));
+        // A linker can fail for the `Nav` of a function, and then for the function.
+        if (gop.found_existing) msg.destroy(gpa) else gop.value_ptr.* = msg;
     }
     return error.AlreadyReported;
+}
+
+/// The unit whose analysis leads to the codegen and linking of `nav_index`.
+pub fn codegenUnit(zcu: *const Zcu, nav_index: InternPool.Nav.Index) AnalUnit {
+    const ip = &zcu.intern_pool;
+    const value = ip.getNav(nav_index).resolved.?.value;
+    return .wrap(switch (ip.indexToKey(value)) {
+        .func => |func| if (func.owner_nav == nav_index) .{ .func = value } else .{ .nav_val = nav_index },
+        else => .{ .nav_val = nav_index },
+    });
+}
+
+/// Must be called before codegen or linking of the result of `unit` starts again.
+pub fn clearFailedCodegen(zcu: *Zcu, unit: AnalUnit) void {
+    const comp = zcu.comp;
+    const io = comp.io;
+    comp.mutex.lockUncancelable(io);
+    defer comp.mutex.unlock(io);
+    if (zcu.failed_codegen.fetchSwapRemove(unit)) |kv| kv.value.destroy(comp.gpa);
+}
+
+/// Whether to report an error in `failed_codegen` which belongs to `unit`.
+pub fn isFailedCodegenReachable(zcu: *Zcu, unit: AnalUnit) Allocator.Error!bool {
+    if (!zcu.comp.config.incremental) return true;
+    switch (unit.unwrap()) {
+        // The `Nav` of an extern has no analysis, so `isReachable` does not know it.
+        .nav_val => |nav| if (zcu.intern_pool.getNav(nav).analysis == null) return true,
+        else => {},
+    }
+    return zcu.isReachable(unit);
 }
 
 pub fn codegenFailType(

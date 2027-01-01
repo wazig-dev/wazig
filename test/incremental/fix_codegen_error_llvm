@@ -1,0 +1,87 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-selfhosted-new-nopic
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+#skip aarch64-macos-incremental-selfhosted-old-pie
+#exe {
+-Mroot=main.zig
+#}
+#write f.zig {
+pub fn user() u8 {
+    return f() + 1;
+}
+fn f() u8 {
+    asm volatile ("nop %[bogus]");
+    return 1;
+}
+#}
+#write main.zig {
+pub fn main() u8 {
+    return @import("f.zig").user();
+}
+#}
+#update
+#check errors {
+f.zig:4:1: error: TODO (LLVM): unknown input or output name: 'bogus'
+#}
+#write f.zig {
+pub fn user() u8 {
+    return f() + 1;
+}
+fn f() u8 {
+    asm volatile ("nop %[wrong]");
+    return 1;
+}
+#}
+#update {
+another error in the same function#}
+#check errors {
+f.zig:4:1: error: TODO (LLVM): unknown input or output name: 'wrong'
+#}
+#write main.zig {
+pub fn main() u8 {
+    return 4;
+}
+#}
+#update {
+nothing uses the function any more, which never had any code#}
+#check exit {
+4#}
+#write f.zig {
+pub fn user() u8 {
+    return f() + 1;
+}
+fn f() u8 {
+    return 1;
+}
+#}
+#write main.zig {
+pub fn main() u8 {
+    return @import("f.zig").user();
+}
+#}
+#update
+#check exit {
+2#}
+#write f.zig {
+pub fn user() u8 {
+    return f() + 1;
+}
+fn f() u8 {
+    asm volatile ("nop %[bogus]");
+    return 1;
+}
+#}
+#update
+#check errors {
+f.zig:4:1: error: TODO (LLVM): unknown input or output name: 'bogus'
+#}
+#write main.zig {
+pub fn main() u8 {
+    return 5;
+}
+#}
+#update {
+nothing uses the function any more, which had code before#}
+#check exit {
+5#}

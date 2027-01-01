@@ -6422,6 +6422,10 @@ fn reportUndefs(coff: *Coff) !void {
 
     std.mem.sortUnstable(u32, undef_indices.items, coff, undefLessThan);
 
+    // The next incremental update gets here again.
+    const first_msg = comp.link_diags.msgs.items.len;
+    defer comp.link_diags.markUpdateErrors(first_msg);
+
     var start_i: usize = 0;
     var num_unique_references: usize = 1;
     for (0..undef_indices.items.len) |i| {

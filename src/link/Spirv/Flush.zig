@@ -107,7 +107,7 @@ pub fn emitModule(flush: *Flush, out: *Section) link.Error!void {
 
     for (linker.exports.keys(), linker.exports.values()) |nav_index, name| {
         if (!linker.mirs.contains(nav_index)) {
-            assert(zcu.failed_codegen.contains(nav_index));
+            assert(zcu.failed_codegen.contains(zcu.codegenUnit(nav_index)));
             return error.AlreadyReported;
         }
 
@@ -156,7 +156,7 @@ pub fn emitModule(flush: *Flush, out: *Section) link.Error!void {
 
     var failed = false;
     for (flush.navs.keys()) |nav_index| {
-        if (linker.mirs.contains(nav_index) or zcu.failed_codegen.contains(nav_index)) continue;
+        if (linker.mirs.contains(nav_index) or zcu.failed_codegen.contains(zcu.codegenUnit(nav_index))) continue;
         diags.addError("undefined reference to '{f}'", .{ip.getNav(nav_index).fqn.fmt(ip)});
         failed = true;
     }
