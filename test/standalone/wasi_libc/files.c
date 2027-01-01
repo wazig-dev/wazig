@@ -284,6 +284,45 @@ static void test_error_codes(void) {
     CHECK(remove("/files/folder/inner") == 0 && remove("/files/folder") == 0 && remove("/files/other") == 0);
 }
 
+static void check_chdir(const char *path, const char *expected) {
+    char cwd[64];
+    CHECK(chdir(path) == 0 && getcwd(cwd, sizeof(cwd)) == cwd && strcmp(cwd, expected) == 0);
+}
+
+static void check_chdir_fails(const char *path, int error) {
+    char before[64], after[64];
+    CHECK(getcwd(before, sizeof(before)) == before);
+    CHECK_FAILS(chdir(path), error);
+    CHECK(getcwd(after, sizeof(after)) == after && strcmp(after, before) == 0);
+}
+
+static void test_chdir(void) {
+    CHECK(mkdir("/files/cwd", 0777) == 0 && mkdir("/files/cwd/inner", 0777) == 0);
+    write_file("/files/cwd/file", "x");
+    CHECK(symlink("file", "/files/cwd/file-link") == 0 && symlink("inner", "/files/cwd/folder-link") == 0);
+    check_chdir_fails("/files/cwd/file", ENOTDIR);
+    check_chdir_fails("/files/missing", ENOENT);
+    check_chdir("/files/cwd", "/files/cwd");
+
+    static const char *const files[] = {
+        "file", "./file", "file/", "file/x", "file-link", "file-link/", "inner/../file", "/files/cwd/file-link",
+    };
+    for (int i = 0; i < 8; i++) check_chdir_fails(files[i], ENOTDIR);
+    check_chdir_fails("missing", ENOENT);
+    check_chdir_fails("missing/", ENOENT);
+    check_file("file", "x");
+
+    // As in wasi-libc, `getcwd` does not simplify the path, and an empty path is the current folder.
+    check_chdir("folder-link", "/files/cwd/folder-link");
+    check_chdir("", "/files/cwd/folder-link");
+    check_chdir("..", "/files/cwd/folder-link/..");
+    check_file("file", "x");
+    check_chdir("/files/cwd/inner/", "/files/cwd/inner/");
+    check_chdir_fails("../file", ENOTDIR);
+    // There is no `/`. All other tests use absolute paths.
+    check_chdir_fails("/", ENOENT);
+}
+
 static void check_access_mode(const char *path, int flags) {
     int fd = open(path, flags);
     CHECK(fd >= 0 && (fcntl(fd, F_GETFL) & (O_ACCMODE | O_APPEND)) == flags && !isatty(fd) && close(fd) == 0);
@@ -557,6 +596,7 @@ int test_files(void) {
     test_large_writes();
     test_paths();
     test_error_codes();
+    test_chdir();
     test_access_modes();
     test_opened_folders();
     test_full_disk();

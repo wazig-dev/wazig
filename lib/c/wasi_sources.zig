@@ -54,7 +54,7 @@ extern fn __wasilibc_nocwd_utimensat(dirfd: c_int, path: [*:0]const u8, times: ?
 extern fn __wasilibc_nocwd_linkat(olddirfd: c_int, oldpath: [*:0]const u8, newdirfd: c_int, newpath: [*:0]const u8, flags: c_int) c_int;
 extern fn __wasilibc_nocwd_renameat(olddirfd: c_int, oldpath: [*:0]const u8, newdirfd: c_int, newpath: [*:0]const u8) c_int;
 
-const Stat = extern struct { _padding: [256]u8 };
+const Stat = std.c.Stat;
 
 fn setErrno(val: anytype) void {
     std.c._errno().* = switch (@TypeOf(val)) {
@@ -867,9 +867,10 @@ fn chdirImpl(path: [*:0]const u8) callconv(.c) c_int {
     const ret = fstatat(parent_fd, rb, &dirinfo, 0);
     if (ret == -1) return -1;
 
-    // S_ISDIR check - mode is at a platform-specific offset in stat
-    // For simplicity, skip the S_ISDIR check and rely on the OS returning errors
-    // for non-directory paths.
+    if (!std.c.S.ISDIR(dirinfo.mode)) {
+        std.c._errno().* = ENOTDIR;
+        return -1;
+    }
 
     const abs_len = strlen(abs);
     const copy_relative = strcmp(rb, @ptrCast(@constCast("."))) != 0;
