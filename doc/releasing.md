@@ -4,8 +4,8 @@
 
 ## Build a candidate
 
-1. Update the version in the [changelog](../wazig-changes.md) first. The README and the [installation guide](installation.md) install the latest release, so they need no new version.
-2. Choose a reviewed commit on `main` with passing CI. Push a tag for it named `vMAJOR.MINOR.PATCH`, optionally followed by `-beta.N` or `-rc.N`.
+1. When everything else for the release is merged, open the release pull request. It is the last one before the tag. It adds the version to the [changelog](../wazig-changes.md), and updates the page with the [known limitations](known-limitations.md): the version at the top, limitations that are gone, and new ones. The README and the [installation guide](installation.md) install the latest release, so they need no new version.
+2. Merge it, and wait for passing CI. Push a tag for its commit on `main`, named `vMAJOR.MINOR.PATCH`, optionally followed by `-beta.N` or `-rc.N`.
 3. Run the staging workflow on that tag:
 
    ```sh
@@ -49,7 +49,9 @@ Pull requests that change the pipeline run the same jobs with a `0.0.0-ci.N` ver
 4. Check the draft, then publish it.
 5. Install all three next to each other with the commands below, and run `version` and `env` on each. `version` prints the Zig version, and `env` has the wazig version as `wazig_version`. `ghr` cannot see a draft, so this is the first chance to test them.
 
-Release notes list the highlights, the tested hosts and Wasmtime version, the known limitations, and what is experimental. Their only install command is `ghr install wazig-dev/wazig@<tag>`. For the other compilers, they link to the installation guide at that tag.
+Release notes start with the three or four most important changes, and say what got better since the last release, with measured numbers. Then they list the highlights, what to know when you upgrade, and the test results that are new. Under `### New known limitations`, they only name those that are new since the last release, and link to the page with the [known limitations](known-limitations.md) at that tag for all others. Limitations that are gone belong to the highlights.
+
+Do not write sentences that are the same in the notes of each release, such as that it is a beta, which Zig version it is based on, which hosts are supported, what is experimental, or how to verify a file. They belong in the README, the installation guide, or the page with the known limitations. Only the install command and the links stay the same. The only install command is `ghr install wazig-dev/wazig@<tag>`. For the other compilers, the notes link to the installation guide at that tag.
 
 With `ghr` v0.11.1 or later, each compiler is installed by name. `ghr` picks the archive for the computer and installs them side by side:
 

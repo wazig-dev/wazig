@@ -32,6 +32,7 @@ The [installation guide](doc/installation.md) has the commands for `wazigb` and 
 ## Documentation
 
 - [Installation](doc/installation.md): choosing a compiler, supported hosts and targets, and running `wazigi.wasm` directly with Wasmtime.
+- [Known limitations](doc/known-limitations.md): what does not work yet, and ways around it.
 - [Building](doc/building.md): building the compilers and LLVM from source.
 - [Debugging and testing](doc/debugging-and-testing.md): running the test suite and debugging.
 - [`build.zig.zon`](doc/build.zig.zon.md): the package manifest format.

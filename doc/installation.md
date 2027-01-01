@@ -6,6 +6,8 @@
 | [`wazigb`](#wazigb) | Linux x86_64 and aarch64, and macOS aarch64 | No | Projects without C or C++, in a smaller download |
 | [`wazigi`](#wazigi) | [Wasmtime](https://wasmtime.dev/) 52 | No | Compiling Zig to WebAssembly in a sandbox |
 
+The page with the [known limitations](known-limitations.md) says what does not work yet, and how to avoid it.
+
 Download a [release](https://github.com/wazig-dev/wazig/releases), or install one with [`ghr`](https://cataggar.github.io/ghr/) v0.11.1 or later. All three compilers can be installed next to each other and next to `zig`. The commands below install the latest release. For another one, add its tag, such as `wazig-dev/wazig@v1.0.0-beta.3`.
 
 Each archive is a tar file compressed with zstd, named after the compiler and the computer it runs on, such as `wazig-x86_64-windows.tzst`. To extract one without `ghr`, run `zstd -dc wazig-x86_64-windows.tzst | tar -xf -`. Releases up to `v1.0.0-beta.2` have the version in each name, and use `.tar.zst`, or `.zip` for Windows.
@@ -110,7 +112,7 @@ It includes target-prefixed compiler names such as `wasm32-wasip2-clang` and `wa
 
 Programs for Preview 2 and 3 can use sockets and DNS, if the runtime allows it. For Wasmtime, pass `-S inherit-network=y,allow-ip-name-lookup=y`.
 
-.NET console apps and `HttpClient` work for WASI 0.2 with this layout. `System.Net.Sockets` does not: on WASI 0.2, .NET waits for sockets with internal functions of wasi-libc that wazig does not have. Use WASI 0.3 for sockets, with the experimental support in [cataggar/dotnet-runtime#2](https://github.com/cataggar/dotnet-runtime/pull/2).
+.NET console apps, `HttpClient`, and apps with a WIT world of their own work for WASI 0.2 with this layout. `System.Net.Sockets` does not: on WASI 0.2, .NET waits for sockets with internal functions of wasi-libc that wazig does not have. Use WASI 0.3 for sockets, with the experimental support in [cataggar/dotnet-runtime#2](https://github.com/cataggar/dotnet-runtime/pull/2).
 
 ### Choosing the linker
 
