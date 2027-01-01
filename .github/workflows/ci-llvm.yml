@@ -26,6 +26,7 @@ on:
       - test/behavior.zig
       - test/behavior/**
       - test/c_abi/**
+      - test/debugger/**
       - test/incremental/**
       - test/standalone/build_watch/**
       - test/standalone/elf2/**
@@ -247,6 +248,17 @@ jobs:
             -Dversion-string="$VERSION" \
             -Dtest-target-filter=wasm32-wasi-none-incremental-llvm \
             -fwasmtime
+
+      # The checks for LLDB are skipped.
+      - name: Run the debugger tests with gdb
+        if: *after-setup
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -q -y -o Acquire::Retries=3 --no-install-recommends gdb
+          ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/stage3/bin/zig" build test-debugger \
+            -Dversion-string="$VERSION" \
+            -Dtest-target-filter=x86_64-linux-none-incremental-selfhosted \
+            -Dgdb=/usr/bin/gdb
 
       # With and without `simd128`, which changes how vectors are passed. Debug takes much longer.
       - name: Run the C ABI tests for WebAssembly with both backends

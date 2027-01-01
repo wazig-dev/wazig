@@ -432,7 +432,8 @@ pub fn updateConst(
             const resolved = ip.getNav(func.owner_nav).resolved orelse return;
             if (resolved.value != val or func.zir_body_inst.resolve(ip) == null) return;
             const fi = try dwarf.getFunc(func.owner_nav);
-            if (fi.get(dwarf).state == .resolved) return; // `startFunc` writes it
+            if (fi.get(dwarf).code == val) return; // `startFunc` writes it
+            try dwarf.removeFuncCode(fi);
         },
     }
     {
@@ -482,7 +483,7 @@ pub fn startFunc(
         .cfi = undefined,
     };
     wip.init(pt, fi);
-    func.state = .resolved;
+    func.code = func_index;
     try rewrite(coff, func.debug_info_ni.unwrap().?, &wip.info_writer);
     {
         errdefer wip.info_writer.deinit();
