@@ -992,20 +992,23 @@ fn addThreadExportsTests(
     link_step: *std.Build.Step,
     run_step: *std.Build.Step,
 ) void {
-    for ([_]std.Target.Cpu.Arch{ .wasm32, .wasm64 }) |cpu_arch| {
+    for ([_]std.Target.Cpu.Arch{ .wasm32, .wasm64 }) |cpu_arch| for ([_]bool{ false, true }) |is_zig| {
         const exe = b.addExecutable(.{
-            .name = b.fmt("thread-exports-{t}", .{cpu_arch}),
+            .name = b.fmt("thread-exports-{t}{s}", .{ cpu_arch, if (is_zig) "-zig" else "" }),
             .root_module = b.createModule(.{
+                .root_source_file = if (is_zig) b.path("thread_exports.zig") else null,
                 .target = b.resolveTargetQuery(.{ .cpu_arch = cpu_arch, .os_tag = .wasip3 }),
                 .optimize = optimize,
-                .link_libc = true,
+                .link_libc = !is_zig,
                 .single_threaded = false,
             }),
+            // `std.Thread` needs this on Preview 3.
+            .use_llvm = if (is_zig) false else null,
         });
         exe.wasi_exec_model = .reactor;
         exe.wit_path = b.path("thread_exports.wit");
         exe.wit_world = "thread-exports";
-        exe.root_module.addCSourceFile(.{ .file = b.path("thread_exports.c") });
+        if (!is_zig) exe.root_module.addCSourceFile(.{ .file = b.path("thread_exports.c") });
         link_step.dependOn(&exe.step);
 
         const run = b.addSystemCommand(&(wasmtime_preview3 ++ [_][]const u8{
@@ -1015,7 +1018,7 @@ fn addThreadExportsTests(
         run.addArg("word");
         run.expectStdOutEqual("ok\n");
         run_step.dependOn(&run.step);
-    }
+    };
 }
 
 fn addTimerTests(

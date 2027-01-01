@@ -24,6 +24,7 @@ pub const ciovec_t = std.posix.iovec_const;
 
 pub const p2 = @import("wasi/p2.zig");
 pub const p3 = @import("wasi/p3.zig");
+pub const task_hook = @import("wasi/task_hook.zig");
 
 const use_p2 = builtin.os.tag == .wasip2 and !builtin.link_libc;
 const use_p3 = builtin.os.tag == .wasip3;
