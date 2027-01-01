@@ -756,7 +756,8 @@ const save_tls_across_suspend = builtin.os.tag == .wasip3 and
     !builtin.single_threaded and
     builtin.zig_backend == .stage2_wasm;
 
-/// The thread-local variables of the main thread, or 0 if they are not known. `__wasm_task_hook` sets this.
+/// The thread-local variables of the main thread, or 0 if they are not known or there are none. `__wasm_task_hook` sets
+/// this.
 pub var main_tls_base: usize = 0;
 
 /// The value of `__tls_base` while a thread waits, and after its end. The host can call `cabi_realloc` then, before it

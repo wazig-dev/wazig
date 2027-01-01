@@ -94,10 +94,11 @@ pub fn TaskHook(comptime Thread: type) type {
 
         /// Has to be called before the program starts the first thread. Returns `p3.main_tls_base`.
         pub fn activate() callconv(.c) usize {
+            // Without a call from the host, everything has used the variables of the main thread until now. Otherwise,
+            // `handleEvent` has set this. It can be 0, if the program has no thread-local variables.
+            if (main_stack_pointer == 0 and get_slot == &getNoSlot) p3.main_tls_base = p3.getTlsBase();
             get_slot = &getContextSlot;
             set_slot = &setContextSlot;
-            // Without a call from the host, everything has used the variables of the main thread until now.
-            if (p3.main_tls_base == 0) p3.main_tls_base = p3.getTlsBase();
             return p3.main_tls_base;
         }
 
