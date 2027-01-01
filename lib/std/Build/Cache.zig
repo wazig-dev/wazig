@@ -71,13 +71,20 @@ pub const Moment = struct {
 
     /// A change shortly before can have the same timestamp, and also leads to `true`.
     pub fn isMaybeBefore(moment: Moment, io: Io, timestamp: Io.Timestamp) bool {
-        if (timestamp.nanoseconds < moment.file_system.nanoseconds) return false;
+        if (latestChange(timestamp) < moment.file_system.nanoseconds) return false;
         // Later timestamps than now do not come from a change. The 2 seconds are for file systems that only
         // count seconds, and for clocks that do not run at the same speed.
         const passed = moment.system.untilNow(io, .real).nanoseconds;
         return timestamp.nanoseconds <= moment.file_system.nanoseconds + passed + 2 * std.time.ns_per_s;
     }
 };
+
+/// Returns the last time at which a file could get this timestamp. Some file systems only count seconds, and FAT
+/// only every other second. The cache can be on a better one.
+fn latestChange(timestamp: Io.Timestamp) i96 {
+    const is_coarse = @mod(timestamp.nanoseconds, std.time.ns_per_s) == 0;
+    return timestamp.nanoseconds + @as(i96, if (is_coarse) 2 * std.time.ns_per_s - 1 else 0);
+}
 
 /// Returns the timestamp that files get if they change now.
 fn fileSystemTime(cache: *const Cache) Io.Cancelable!?Io.Timestamp {
@@ -738,6 +745,8 @@ pub const Manifest = struct {
         files: std.array_hash_map.String(PreviousFile),
         /// The previous manifest, which has the keys of `files`.
         contents: []u8,
+        /// The highest one of `files`.
+        max_previous_count: u8,
 
         const PreviousFile = struct {
             /// At `start`. `null` if it did not exist.
@@ -751,6 +760,11 @@ pub const Manifest = struct {
         /// row, this is supposed to be the reason.
         const max_unknown_count = 3;
 
+        fn unknownCount(d: *const Discovery, flags_and_path: []const u8) u8 {
+            // A new file can be one that has another name each time.
+            return if (d.files.get(flags_and_path)) |previous| previous.unknown_count else d.max_previous_count;
+        }
+
         fn deinit(d: *Discovery, gpa: Allocator) void {
             d.files.deinit(gpa);
             gpa.free(d.contents);
@@ -759,8 +773,8 @@ pub const Manifest = struct {
         /// Whether the contents that a file has now, with this `digest`, were there all the time. `stat` must
         /// be from after the contents were read.
         fn isUnchanged(d: *const Discovery, io: Io, flags_and_path: []const u8, stat: Io.File.Stat, digest: *const BinDigest) bool {
+            if (d.options.may_write_inputs and d.unknownCount(flags_and_path) >= max_unknown_count) return true;
             if (d.files.get(flags_and_path)) |previous| {
-                if (d.options.may_write_inputs and previous.unknown_count >= max_unknown_count) return true;
                 if (previous.state) |state| {
                     if (!mem.eql(u8, &state.digest, digest)) return false;
                     const is_untouched = Stat.eql(.init(state.stat), .init(stat)) and
@@ -1850,10 +1864,11 @@ pub const Manifest = struct {
 
     fn isProblematicTimestamp(man: *Manifest, timestamp: Io.Timestamp) error{Canceled}!bool {
         const io = man.cache.io;
+        const latest_change = latestChange(timestamp);
 
         // If the file_time is prior to the most recent problematic timestamp
         // then we don't need to access the filesystem.
-        if (timestamp.nanoseconds < man.recent_problematic_timestamp.nanoseconds)
+        if (latest_change < man.recent_problematic_timestamp.nanoseconds)
             return false;
 
         // Next we will check the globally shared Cache timestamp, which is accessed
@@ -1863,7 +1878,7 @@ pub const Manifest = struct {
 
         // Save the global one to our local one to avoid locking next time.
         man.recent_problematic_timestamp = man.cache.recent_problematic_timestamp;
-        if (timestamp.nanoseconds < man.recent_problematic_timestamp.nanoseconds)
+        if (latest_change < man.recent_problematic_timestamp.nanoseconds)
             return false;
 
         // This flag prevents multiple filesystem writes for the same hit() call.
@@ -1875,7 +1890,7 @@ pub const Manifest = struct {
             man.cache.recent_problematic_timestamp = man.recent_problematic_timestamp;
         }
 
-        return timestamp.nanoseconds >= man.recent_problematic_timestamp.nanoseconds;
+        return latest_change >= man.recent_problematic_timestamp.nanoseconds;
     }
 
     pub const BeginDiscoveryOptions = struct {
@@ -1909,6 +1924,7 @@ pub const Manifest = struct {
             .start = start,
             .files = .empty,
             .contents = &.{},
+            .max_previous_count = 0,
         };
         const d = &m.discovery.?;
         d.contents = m.readPreviousManifest() catch |err| switch (err) {
@@ -1931,6 +1947,7 @@ pub const Manifest = struct {
                 .state = state,
                 .unknown_count = file.unknownCount(),
             });
+            d.max_previous_count = @max(d.max_previous_count, file.unknownCount());
         }
     }
 
@@ -1980,6 +1997,9 @@ pub const Manifest = struct {
         /// is null-separated sorted entries, each one prefixed with `File.Kind`.
         contents: ?[]const u8 = null,
         metadata_only: bool = false,
+        /// Whether a file with this path always has the same contents. Then it does not matter if it was only
+        /// written while it was used.
+        is_immutable: bool = false,
         /// Populated if and only if `error.FileSystemFailure` is returned from `addDiscoveredPath`.
         diagnostic: ?*AddDiscoveredPathDiagnostic = null,
     };
@@ -2067,7 +2087,7 @@ pub const Manifest = struct {
 
         const header = file_offset.get(m.contents.items);
         // It was used twice, and changed between.
-        defer if (other_digest) |*digest| if (!mem.eql(u8, digest, &header.digest)) header.setUnknown(io, 0);
+        defer if (other_digest) |*digest| if (!mem.eql(u8, digest, &header.digest)) m.setUnknown(file_offset);
 
         if (options.stat) |stat| if (header.flags.metadata_only or options.contents != null) {
             try header.setStat(m, stat);
@@ -2199,7 +2219,7 @@ pub const Manifest = struct {
         try file.setStat(m, .init(stat));
         if (file.flags.metadata_only) {
             file.hashFromMetadata();
-            return m.expectUnchanged(file_offset, options.stat, stat);
+            return m.expectUnchanged(file_offset, options, stat);
         }
         if (options.contents) |bytes| {
             var hasher = hasher_init;
@@ -2221,7 +2241,7 @@ pub const Manifest = struct {
                 return error.FileSystemFailure;
             },
         };
-        m.expectUnchanged(file_offset, options.stat, stat_after);
+        m.expectUnchanged(file_offset, options, stat_after);
     }
 
     fn populateDirectory(
@@ -2245,7 +2265,7 @@ pub const Manifest = struct {
         try file.setStat(m, .init(stat));
         if (file.flags.metadata_only) {
             file.hashFromMetadata();
-            return m.expectUnchanged(file_offset, options.stat, stat);
+            return m.expectUnchanged(file_offset, options, stat);
         }
         if (options.contents) |bytes| {
             var hasher = hasher_init;
@@ -2269,21 +2289,28 @@ pub const Manifest = struct {
                 return error.FileSystemFailure;
             },
         };
-        m.expectUnchanged(file_offset, options.stat, stat_after);
+        m.expectUnchanged(file_offset, options, stat_after);
     }
 
     /// `stat` must be from after the contents were read, so that this also finds a change in that time.
-    fn expectUnchanged(m: *Manifest, file_offset: File.Offset, used_stat: ?Stat, stat: Io.File.Stat) void {
+    fn expectUnchanged(m: *Manifest, file_offset: File.Offset, options: AddDiscoveredPathOptions, stat: Io.File.Stat) void {
         const io = m.cache.io;
         const file = file_offset.get(m.contents.items);
-        if (used_stat) |used| {
-            if (!used.eql(.init(stat))) file.setUnknown(io, 0);
-        } else if (m.discovery) |*discovery| {
-            const flags_and_path = file_offset.flagsAndPath(m.contents.items);
-            if (discovery.isUnchanged(io, flags_and_path, stat, &file.digest)) return;
-            const previous_count = if (discovery.files.get(flags_and_path)) |previous| previous.unknown_count else 0;
-            file.setUnknown(io, previous_count +| 1);
-        }
+        if (options.is_immutable) return;
+        const is_unchanged = if (options.stat) |used|
+            used.eql(.init(stat))
+        else if (m.discovery) |*discovery|
+            discovery.isUnchanged(io, file_offset.flagsAndPath(m.contents.items), stat, &file.digest)
+        else
+            true;
+        if (!is_unchanged) m.setUnknown(file_offset);
+    }
+
+    /// See `File.setUnknown`. Doing it twice, for example because a dep file has the file twice, only counts once.
+    fn setUnknown(m: *Manifest, file_offset: File.Offset) void {
+        const contents = m.contents.items;
+        const previous_count = if (m.discovery) |*d| d.unknownCount(file_offset.flagsAndPath(contents)) else 0;
+        file_offset.get(contents).setUnknown(m.cache.io, previous_count +| 1);
     }
 
     /// See also `hitDigestHex`.
@@ -2514,7 +2541,7 @@ pub const Manifest = struct {
                 const file = gop.key_ptr.get(m.contents.items);
                 // It was used twice, and changed between.
                 if (file.flags.metadata_only == other_file.flags.metadata_only and
-                    !mem.eql(u8, &file.digest, &other_file.digest)) file.setUnknown(m.cache.io, 0);
+                    !mem.eql(u8, &file.digest, &other_file.digest)) m.setUnknown(gop.key_ptr.*);
                 m.contents.shrinkRetainingCapacity(@backingInt(prev_contents_len));
             }
         }
@@ -3242,6 +3269,17 @@ test "a file that changes while another process uses it" {
     const S = struct {
         /// Returns whether the next build would be a cache hit.
         fn build(c: *Cache, dir: Directory, id: usize, options: Manifest.BeginDiscoveryOptions, change: Change) !bool {
+            return buildWithPaths(c, dir, id, options, change, &.{"file"});
+        }
+
+        fn buildWithPaths(
+            c: *Cache,
+            dir: Directory,
+            id: usize,
+            options: Manifest.BeginDiscoveryOptions,
+            change: Change,
+            paths: []const []const u8,
+        ) !bool {
             var diag: Manifest.CheckDiagnostic = undefined;
             const digest = digest: {
                 var man = c.obtain();
@@ -3250,14 +3288,16 @@ test "a file that changes while another process uses it" {
                 try testing.expect(try man.check(&diag, .none) != .hit);
                 try man.beginDiscovery(options);
 
-                // The process reads the file here. Then it changes.
+                // The process reads the files here. Then the first one changes.
                 switch (change) {
                     .none => {},
-                    .other_contents => try dir.handle.writeFile(c.io, .{ .sub_path = "file", .data = "other" }),
-                    .same_contents => try dir.handle.writeFile(c.io, .{ .sub_path = "file", .data = "same" }),
-                    .older_file => try dir.handle.rename("older", dir.handle, "file", c.io),
+                    .other_contents => try dir.handle.writeFile(c.io, .{ .sub_path = paths[0], .data = "other" }),
+                    .same_contents => try dir.handle.writeFile(c.io, .{ .sub_path = paths[0], .data = "same" }),
+                    .older_file => try dir.handle.rename("older", dir.handle, paths[0], c.io),
                 }
-                try man.addDiscoveredPath(.{ .discovered_path = .{ .unresolved = .{ .root_dir = dir, .sub_path = "file" } } });
+                for (paths) |path| {
+                    try man.addDiscoveredPath(.{ .discovered_path = .{ .unresolved = .{ .root_dir = dir, .sub_path = path } } });
+                }
                 const digest = man.missDigestHex();
                 try man.finalize();
                 break :digest digest;
@@ -3299,6 +3339,58 @@ test "a file that changes while another process uses it" {
             const expected = may_write_inputs and i == 3;
             try testing.expectEqual(expected, try S.build(&cache, root, id, options, .other_contents));
         }
+    }
+
+    // It only counts once in each build, also if the dep file has the file twice.
+    for (0..4) |i| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "first" });
+        const is_hit = try S.buildWithPaths(&cache, root, 200, .{ .may_write_inputs = true }, .other_contents, &.{ "file", "./file", "file" });
+        try testing.expectEqual(i == 3, is_hit);
+    }
+
+    // The process may use another name each time.
+    for ([_][]const u8{ "file0", "file1", "file2", "file3" }, 0..) |name, i| {
+        const is_hit = try S.buildWithPaths(&cache, root, 201, .{ .may_write_inputs = true }, .other_contents, &.{name});
+        try testing.expectEqual(i == 3, is_hit);
+    }
+
+    // The process writes a file that always has the same contents.
+    for ([_]bool{ false, true }) |is_immutable| {
+        try tmp.dir.deleteFile(io, "file");
+        for ([_]bool{ false, is_immutable }) |expected| {
+            var man = cache.obtain();
+            defer man.deinit();
+            man.hash.add(@as(usize, 202));
+            man.hash.add(is_immutable);
+            var diag: Manifest.CheckDiagnostic = undefined;
+            try testing.expectEqual(expected, try man.check(&diag, .none) == .hit);
+            if (expected) continue;
+            try man.beginDiscovery(.{});
+            try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "contents" });
+            try man.addDiscoveredPath(.{
+                .discovered_path = .{ .unresolved = .{ .root_dir = root, .sub_path = "file" } },
+                .is_immutable = is_immutable,
+            });
+            _ = man.missDigest();
+            try man.finalize();
+        }
+    }
+}
+
+test "a file system that only counts seconds" {
+    const second = std.time.ns_per_s;
+    const now: Io.Timestamp = .now(testing.io, .real);
+    const start: Io.Timestamp = .fromNanoseconds(@divFloor(now.nanoseconds, second) * second - 1);
+    const moment: Moment = .{ .file_system = start, .system = start };
+    for ([_]struct { i96, bool }{
+        // FAT uses the first one until just before `start`, and the second one also afterwards.
+        .{ start.nanoseconds + 1 - 3 * second, false },
+        .{ start.nanoseconds + 1 - 2 * second, true },
+        .{ start.nanoseconds - 1, false },
+        .{ start.nanoseconds, true },
+    }) |case| {
+        const timestamp, const expected = case;
+        try testing.expectEqual(expected, moment.isMaybeBefore(testing.io, .fromNanoseconds(timestamp)));
     }
 }
 
