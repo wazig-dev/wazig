@@ -1,0 +1,204 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const S = struct { a: u32 = 5 };
+const E = enum(u32) { b = 6 };
+const P = packed struct { c: u16 = 7, d: u16 = 0 };
+const U = union(enum) { e: u32, f: u8 };
+fn Gen(comptime s: S) type {
+    return struct {
+        s: S = s,
+        noinline fn get(self: @This()) u32 {
+            return self.s.a + s.a;
+        }
+    };
+}
+noinline fn get(args: anytype) u32 {
+    const x = args[0];
+    return switch (@TypeOf(x)) {
+        S => x.a,
+        E => @backingInt(x),
+        P => x.c,
+        U => x.e,
+        else => x.?[1].a,
+    };
+}
+noinline fn last(list: [:E.b]const E) u32 {
+    return @backingInt(list[list.len]);
+}
+pub fn main() u8 {
+    const s: S = .{};
+    var total = get(.{s}) + get(.{E.b}) + get(.{P{}}) + get(.{U{ .e = 8 }}) + get(.{@as(?[2]S, .{ s, s })});
+    var gen: Gen(s) = .{};
+    _ = &gen;
+    total += gen.get();
+    var list: [1:E.b]E = .{.b};
+    total += last(&list);
+    return @intCast(total - 47);
+}
+#}
+#update
+#check exit {
+0#}
+
+#write main.zig {
+const S = struct { a: u16 = 5 };
+const E = enum(u16) { b = 6 };
+const P = packed struct { c: u8 = 7, d: u8 = 0 };
+const U = union(enum) { e: u16, f: u8 };
+fn Gen(comptime s: S) type {
+    return struct {
+        s: S = s,
+        noinline fn get(self: @This()) u32 {
+            return self.s.a + s.a;
+        }
+    };
+}
+noinline fn get(args: anytype) u32 {
+    const x = args[0];
+    return switch (@TypeOf(x)) {
+        S => x.a,
+        E => @backingInt(x),
+        P => x.c,
+        U => x.e,
+        else => x.?[1].a,
+    };
+}
+noinline fn last(list: [:E.b]const E) u32 {
+    return @backingInt(list[list.len]);
+}
+pub fn main() u8 {
+    const s: S = .{};
+    var total = get(.{s}) + get(.{E.b}) + get(.{P{}}) + get(.{U{ .e = 8 }}) + get(.{@as(?[2]S, .{ s, s })});
+    var gen: Gen(s) = .{};
+    _ = &gen;
+    total += gen.get();
+    var list: [1:E.b]E = .{.b};
+    total += last(&list);
+    return @intCast(total - 47);
+}
+#}
+#update {
+make the values smaller#}
+#check exit {
+0#}
+
+#write main.zig {
+const S = struct { a: u32 = 5 };
+const E = enum(u32) { b = 6 };
+const P = packed struct { c: u16 = 7, d: u16 = 0 };
+const U = union(enum) { e: u32, f: u8 };
+fn Gen(comptime s: S) type {
+    return struct {
+        s: S = s,
+        noinline fn get(self: @This()) u32 {
+            return self.s.a + s.a;
+        }
+    };
+}
+noinline fn get(args: anytype) u32 {
+    const x = args[0];
+    return switch (@TypeOf(x)) {
+        S => x.a,
+        E => @backingInt(x),
+        P => x.c,
+        U => x.e,
+        else => x.?[1].a,
+    };
+}
+noinline fn last(list: [:E.b]const E) u32 {
+    return @backingInt(list[list.len]);
+}
+pub fn main() u8 {
+    const s: S = .{};
+    var total = get(.{s}) + get(.{E.b}) + get(.{P{}}) + get(.{U{ .e = 8 }}) + get(.{@as(?[2]S, .{ s, s })});
+    var gen: Gen(s) = .{};
+    _ = &gen;
+    total += gen.get();
+    var list: [1:E.b]E = .{.b};
+    total += last(&list);
+    return @intCast(total - 47);
+}
+#}
+#update {
+make them larger#}
+#check exit {
+0#}
+
+#write main.zig {
+const S = struct { a: u16 = 5 };
+const E = enum(u16) { b = 6 };
+const P = packed struct { c: u8 = 7, d: u8 = 0 };
+const U = union(enum) { e: u16, f: u8 };
+pub fn main() u8 {
+    var s: S = .{};
+    _ = &s;
+    return @intCast(s.a - 5);
+}
+#}
+#update {
+remove what uses them, and make them smaller#}
+#check exit {
+0#}
+
+#write main.zig {
+const T = struct { a: u8 };
+const S = struct { t: ?T = null };
+fn Gen(comptime s: S, comptime p: *const S) type {
+    return struct {
+        t: ?T = s.t,
+        u: ?T = p.t,
+    };
+}
+pub fn main() u8 {
+    var gen: Gen(.{}, &.{}) = .{};
+    _ = &gen;
+    return @intFromBool(gen.t != null or gen.u != null);
+}
+#}
+#update {
+another type is a parameter of a generic type#}
+#check exit {
+0#}
+
+#write main.zig {
+const T = struct { a: u8 };
+const S = struct { t: ?T = null, x: u32 = 0 };
+fn Gen(comptime s: S, comptime p: *const S) type {
+    return struct {
+        t: ?T = s.t,
+        u: ?T = p.t,
+    };
+}
+pub fn main() u8 {
+    var gen: Gen(.{}, &.{}) = .{};
+    _ = &gen;
+    return @intFromBool(gen.t != null or gen.u != null);
+}
+#}
+#update {
+replace the struct by another one#}
+#check exit {
+0#}
+
+#write main.zig {
+const T = struct { a: u64 };
+const S = struct { t: ?T = null, x: u32 = 0 };
+fn Gen(comptime s: S, comptime p: *const S) type {
+    return struct {
+        t: ?T = s.t,
+        u: ?T = p.t,
+    };
+}
+pub fn main() u8 {
+    var gen: Gen(.{}, &.{}) = .{};
+    _ = &gen;
+    return @intFromBool(gen.t != null or gen.u != null);
+}
+#}
+#update {
+change the type of its field#}
+#check exit {
+0#}

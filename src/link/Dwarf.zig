@@ -2332,6 +2332,7 @@ pub const WipNav = struct {
                     .decl_struct,
                     .decl_packed_struct,
                     .decl_union,
+                    .decl_packed_union,
                     .decl_var,
                     .decl_const,
                     .decl_const_runtime_bits,
@@ -3620,6 +3621,9 @@ fn updateConstInner(dwarf: *Dwarf, pt: Zcu.PerThread, debug_const_index: link.Co
         .@"extern" => return, // populated by the Nav instead (`initWipNav`)
         else => {},
     }
+
+    if (try dwarf.const_pool.isStale(zcu, value_index))
+        return dwarf.updateConstIncompleteInner(pt, debug_const_index, value_index);
 
     switch (value_index) {
         .generic_poison_type => log.debug("updateValue(anytype)", .{}),

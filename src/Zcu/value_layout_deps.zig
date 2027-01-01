@@ -208,75 +208,139 @@ pub const Set = std.array_hash_map.Auto(InternPool.Index, void);
 /// Whether `val`, interned in an earlier update, does not fit its type anymore, for example because
 /// a struct has another number of fields now. Only units and constants which nothing references
 /// anymore can have such values. Asserts that the layouts of the containers in `val` are up to date.
+/// `val` may be a type, in which case only the values that it directly has matter.
 /// `fresh` remembers constants which are not stale. It is valid for one update.
-pub fn isStale(gpa: Allocator, ip: *const InternPool, fresh: *Set, val: InternPool.Index) Allocator.Error!bool {
-    return switch (ip.indexToKey(val)) {
-        .slice => |slice| try isStale(gpa, ip, fresh, slice.ptr),
-        .opt => |opt| opt.val != .none and try isStale(gpa, ip, fresh, opt.val),
-        .error_union => |eu| switch (eu.val) {
-            .err_name => false,
-            .payload => |payload| try isStale(gpa, ip, fresh, payload),
-        },
-        .enum_tag => |enum_tag| {
-            const loaded_enum = ip.loadEnumType(enum_tag.ty);
-            if (ip.typeOf(enum_tag.int) != loaded_enum.int_tag_type) return true;
-            return !loaded_enum.nonexhaustive and loaded_enum.tagValueIndex(ip, enum_tag.int) == null;
-        },
-        .un => |un| {
-            if (un.tag == .none) return try isStale(gpa, ip, fresh, un.val);
-            const loaded_union = ip.loadUnionType(un.ty);
-            if (ip.typeOf(un.tag) != loaded_union.enum_tag_type or try isStale(gpa, ip, fresh, un.tag)) return true;
-            const field_index = ip.loadEnumType(loaded_union.enum_tag_type)
-                .tagValueIndex(ip, ip.indexToKey(un.tag).enum_tag.int) orelse return true;
-            const field_types = loaded_union.field_types.get(ip);
-            return field_index >= field_types.len or
-                ip.typeOf(un.val) != field_types[field_index] or
-                try isStale(gpa, ip, fresh, un.val);
-        },
-        .aggregate => |aggregate| {
-            if (aggregate.storage == .bytes) return false;
-            const elems = aggregate.storage.values();
-            switch (ip.indexToKey(aggregate.ty)) {
-                .struct_type => {
-                    const field_types = ip.loadStructType(aggregate.ty).field_types.get(ip);
-                    if (aggregate.storage == .elems and elems.len != field_types.len) return true;
-                    for (field_types, 0..) |field_ty, i| {
-                        if (ip.typeOf(elems[@min(i, elems.len - 1)]) != field_ty) return true;
-                    }
-                },
-                .array_type, .vector_type => if (elems.len > 0) switch (ip.indexToKey(elems[0])) {
-                    .int, .float => return false,
-                    else => {},
-                },
-                else => {},
-            }
-            for (elems) |elem| if (try isStale(gpa, ip, fresh, elem)) return true;
-            return false;
-        },
-        .ptr => |ptr| switch (ptr.base_addr) {
-            .nav, .int, .comptime_alloc, .comptime_field => false,
-            .uav => |uav| {
-                if (fresh.contains(uav.val)) return false;
-                if (try isStale(gpa, ip, fresh, uav.val)) return true;
-                try fresh.put(gpa, uav.val, {});
-                return false;
+/// If `complete` is given, values are also stale if it does not have the containers in their type,
+/// because these types do not exist anymore, or the analysis of their layout failed.
+pub fn isStale(gpa: Allocator, ip: *const InternPool, fresh: *Set, val: InternPool.Index, complete: ?*const Set) Allocator.Error!bool {
+    // Linked lists can be long, so this does not recurse.
+    var todo: std.ArrayList(InternPool.Index) = .empty;
+    defer todo.deinit(gpa);
+    const stale: Stale = .{ .gpa = gpa, .ip = ip, .fresh = fresh, .todo = &todo, .complete = complete };
+    if (ip.typeOf(val) != .type_type and stale.isIncomplete(ip.typeOf(val))) return true;
+    var next = val;
+    while (!try stale.check(next)) next = todo.pop() orelse return false;
+    fresh.clearRetainingCapacity(); // it can have constants which were not checked completely
+    return true;
+}
+
+const Stale = struct {
+    gpa: Allocator,
+    ip: *const InternPool,
+    fresh: *Set,
+    /// The parts that `check` still has to look at.
+    todo: *std.ArrayList(InternPool.Index),
+    complete: ?*const Set,
+
+    /// Returns whether `val` is stale, without the parts that it adds to `todo`.
+    fn check(stale: Stale, val: InternPool.Index) Allocator.Error!bool {
+        const ip = stale.ip;
+        switch (ip.indexToKey(val)) {
+            // Types
+            .array_type => |array| return stale.addConstant(array.sentinel),
+            .ptr_type => |ptr| return stale.addConstant(ptr.sentinel),
+            .tuple_type => |tuple| for (tuple.values.get(ip)) |field_val| {
+                if (try stale.addConstant(field_val)) return true;
             },
-            .eu_payload, .opt_payload => |base| try isStale(gpa, ip, fresh, base),
-            .arr_elem => |elem| try isStale(gpa, ip, fresh, elem.base),
-            .field => |field| {
-                const fields_len = switch (ip.indexToKey(ip.typeOf(field.base))) {
-                    .ptr_type => |base_ptr| switch (ip.indexToKey(base_ptr.child)) {
-                        .struct_type => ip.loadStructType(base_ptr.child).field_types.len,
-                        .union_type => ip.loadUnionType(base_ptr.child).field_types.len,
-                        else => std.math.maxInt(u32),
+
+            // Values
+            .slice => |slice| try stale.add(slice.ptr),
+            .opt => |opt| if (opt.val != .none) try stale.add(opt.val),
+            .error_union => |eu| switch (eu.val) {
+                .err_name => {},
+                .payload => |payload| try stale.add(payload),
+            },
+            .enum_tag => |enum_tag| return isEnumTagStale(ip, enum_tag),
+            .bitpack => |bitpack| return ip.typeOf(bitpack.backing_int_val) != switch (ip.indexToKey(bitpack.ty)) {
+                .struct_type => ip.loadStructType(bitpack.ty).packed_backing_int_type,
+                .union_type => ip.loadUnionType(bitpack.ty).packed_backing_int_type,
+                else => unreachable,
+            },
+            .un => |un| {
+                const loaded_union = ip.loadUnionType(un.ty);
+                // These are the bytes of an extern union.
+                if (un.tag == .none) return ip.indexToKey(ip.typeOf(un.val)).array_type.len != loaded_union.size;
+                const tag = ip.indexToKey(un.tag).enum_tag;
+                if (tag.ty != loaded_union.enum_tag_type or isEnumTagStale(ip, tag)) return true;
+                const field_index = ip.loadEnumType(tag.ty).tagValueIndex(ip, tag.int) orelse return true;
+                const field_types = loaded_union.field_types.get(ip);
+                if (field_index >= field_types.len or ip.typeOf(un.val) != field_types[field_index]) return true;
+                try stale.add(un.val);
+            },
+            .aggregate => |aggregate| {
+                if (aggregate.storage == .bytes) return false;
+                const elems = aggregate.storage.values();
+                switch (ip.indexToKey(aggregate.ty)) {
+                    .struct_type => {
+                        const field_types = ip.loadStructType(aggregate.ty).field_types.get(ip);
+                        if (aggregate.storage == .elems and elems.len != field_types.len) return true;
+                        for (field_types, 0..) |field_ty, i| {
+                            if (ip.typeOf(elems[@min(i, elems.len - 1)]) != field_ty) return true;
+                        }
                     },
-                    else => std.math.maxInt(u32),
-                };
-                return field.index >= fields_len or try isStale(gpa, ip, fresh, field.base);
+                    .array_type, .vector_type => if (elems.len > 0) switch (ip.indexToKey(elems[0])) {
+                        .int, .float => return false,
+                        else => {},
+                    },
+                    else => {},
+                }
+                try stale.todo.ensureUnusedCapacity(stale.gpa, elems.len);
+                for (elems) |elem| stale.todo.appendAssumeCapacity(elem);
             },
-        },
-        else => false,
-    };
+            .ptr => |ptr| switch (ptr.base_addr) {
+                .nav, .int, .comptime_alloc, .comptime_field => {},
+                .uav => |uav| {
+                    if ((try stale.fresh.getOrPut(stale.gpa, uav.val)).found_existing) return false;
+                    return stale.addConstant(uav.val);
+                },
+                .eu_payload, .opt_payload => |base| try stale.add(base),
+                .arr_elem => |elem| try stale.add(elem.base),
+                .field => |field| {
+                    const fields_len = switch (ip.indexToKey(ip.typeOf(field.base))) {
+                        .ptr_type => |base_ptr| switch (ip.indexToKey(base_ptr.child)) {
+                            .struct_type => ip.loadStructType(base_ptr.child).field_types.len,
+                            .union_type => ip.loadUnionType(base_ptr.child).field_types.len,
+                            else => std.math.maxInt(u32),
+                        },
+                        else => std.math.maxInt(u32),
+                    };
+                    if (field.index >= fields_len) return true;
+                    try stale.add(field.base);
+                },
+            },
+            else => {},
+        }
+        return false;
+    }
+
+    fn add(stale: Stale, val: InternPool.Index) Allocator.Error!void {
+        try stale.todo.append(stale.gpa, val);
+    }
+
+    /// For a value which the layout of the surrounding type does not depend on. It can be `.none`.
+    fn addConstant(stale: Stale, val: InternPool.Index) Allocator.Error!bool {
+        if (val == .none) return false;
+        if (stale.isIncomplete(stale.ip.typeOf(val))) return true;
+        try stale.add(val);
+        return false;
+    }
+
+    fn isIncomplete(stale: Stale, ty: InternPool.Index) bool {
+        if (stale.complete == null or stale.ip.isFunctionType(ty)) return false;
+        visitType(stale.ip, ty, stale) catch return true;
+        return false;
+    }
+
+    pub const Error = error{Incomplete};
+    pub fn container(stale: Stale, ty: InternPool.Index) Error!void {
+        if (!stale.complete.?.contains(ty)) return error.Incomplete;
+    }
+};
+
+fn isEnumTagStale(ip: *const InternPool, enum_tag: InternPool.Key.EnumTag) bool {
+    const loaded_enum = ip.loadEnumType(enum_tag.ty);
+    if (ip.typeOf(enum_tag.int) != loaded_enum.int_tag_type) return true;
+    return !loaded_enum.nonexhaustive and loaded_enum.tagValueIndex(ip, enum_tag.int) == null;
 }
 
 /// Remembers the results during one update, because large tables are used all over a program.

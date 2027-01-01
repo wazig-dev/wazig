@@ -97,6 +97,7 @@ jobs:
             -Dtest-filter=change_fn \
             -Dtest-filter=change_globals_and_functions \
             -Dtest-filter=change_inferred \
+            -Dtest-filter=change_layout \
             -Dtest-filter=change_section_of_global \
             -Dtest-filter=change_stack_trace \
             -Dtest-filter=grow_ \

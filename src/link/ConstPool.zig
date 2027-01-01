@@ -294,6 +294,16 @@ pub fn declaredType(ip: *const InternPool, val: InternPool.Index) InternPool.Ind
     return .none;
 }
 
+/// Whether the value `val`, or a value in the type `val`, is from an earlier update and does not fit the
+/// layout of its type any more, or the type is gone. Then nothing in the program uses it, and it can't be
+/// written.
+pub fn isStale(pool: *const ConstPool, zcu: *const Zcu, val: InternPool.Index) Allocator.Error!bool {
+    if (!zcu.comp.config.incremental) return false;
+    var fresh: Zcu.value_layout_deps.Set = .empty;
+    defer fresh.deinit(zcu.comp.gpa);
+    return Zcu.value_layout_deps.isStale(zcu.comp.gpa, &zcu.intern_pool, &fresh, val, &pool.complete_containers);
+}
+
 /// After this is called, there may be a constant for which debug information (complete or not) has
 /// not yet been emitted, so the user must call `flushPending` at some point after this call.
 pub fn get(pool: *ConstPool, pt: Zcu.PerThread, user: User, val: InternPool.Index) link.Error!ConstPool.Index {

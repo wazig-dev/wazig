@@ -1,0 +1,61 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const U = extern union { a: u32, b: [@sizeOf(u32)]u8 };
+const bytes: U = blk: {
+    var u: U = undefined;
+    @as(*[@sizeOf(U)]u8, @ptrCast(&u)).* = @splat(1);
+    break :blk u;
+};
+noinline fn get(args: anytype) u8 {
+    return args[0].b[0];
+}
+pub fn main() u8 {
+    return get(.{bytes}) - 1;
+}
+#}
+#update
+#check exit {
+0#}
+
+#write main.zig {
+const U = extern union { a: u16, b: [@sizeOf(u16)]u8 };
+const bytes: U = blk: {
+    var u: U = undefined;
+    @as(*[@sizeOf(U)]u8, @ptrCast(&u)).* = @splat(1);
+    break :blk u;
+};
+noinline fn get(args: anytype) u8 {
+    return args[0].b[0];
+}
+pub fn main() u8 {
+    return get(.{bytes}) - 1;
+}
+#}
+#update {
+make it smaller#}
+#check exit {
+0#}
+
+#write main.zig {
+const U = extern union { a: u64, b: [@sizeOf(u64)]u8 };
+const bytes: U = blk: {
+    var u: U = undefined;
+    @as(*[@sizeOf(U)]u8, @ptrCast(&u)).* = @splat(1);
+    break :blk u;
+};
+noinline fn get(args: anytype) u8 {
+    return args[0].b[0];
+}
+pub fn main() u8 {
+    return get(.{bytes}) - 1;
+}
+#}
+#update {
+make it larger#}
+#check exit {
+0#}

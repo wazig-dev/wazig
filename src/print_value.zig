@@ -96,8 +96,12 @@ pub fn print(
         .enum_tag => |enum_tag| {
             const ty: Type = .fromInterned(enum_tag.ty);
             const enum_obj = ip.loadEnumType(ty.toIntern());
-            if (enum_obj.tagValueIndex(ip, enum_tag.int)) |tag_index| {
-                return writer.print(".{f}", .{enum_obj.field_names.get(ip)[tag_index].fmt(ip)});
+            // The integer type can change in an incremental update. The linker can still get here for a
+            // value from before it, because a type that nothing uses any more has it in its name.
+            if (ip.typeOf(enum_tag.int) == enum_obj.int_tag_type) {
+                if (enum_obj.tagValueIndex(ip, enum_tag.int)) |tag_index| {
+                    return writer.print(".{f}", .{enum_obj.field_names.get(ip)[tag_index].fmt(ip)});
+                }
             }
             try writer.writeAll("@fromBackingInt(");
             if (level == 0) return writer.writeAll("...)");

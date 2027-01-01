@@ -2714,11 +2714,7 @@ fn updateConstInner(
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
     const di_w = &di_nw.interface;
-    var fresh: Zcu.value_layout_deps.Set = .empty;
-    defer fresh.deinit(zcu.gpa);
-    if (zcu.comp.config.incremental and
-        try Zcu.value_layout_deps.isStale(zcu.gpa, ip, &fresh, @"const"))
-    {
+    if (try dwarf.const_pool.isStale(zcu, @"const")) {
         try dwarf.lostTracking(di_nw);
         return dwarf.genDebugInfoPadding(di_w, di_nw.unusedNodeLen());
     }
@@ -4304,6 +4300,7 @@ fn genCaptures(
     const ip = &zcu.intern_pool;
     for (captures.get(ip)) |capture| switch (capture.unwrap()) {
         .@"comptime" => |capture_val| {
+            if (try dwarf.const_pool.isStale(zcu, capture_val)) continue;
             const ty: Type = .fromInterned(ip.typeOf(capture_val));
             const ty_class = ty.classify(zcu);
             try dwarf.abbrevCode(di_nw, switch (ty_class) {
