@@ -1,0 +1,79 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip aarch64-macos-incremental-selfhosted-old-pie
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+#skip wasm32-wasi-none-incremental-llvm-old-nopic
+#exe {
+-fno-new-linker
+-Mroot=main.zig
+#}
+#write main.zig {
+pub fn main() u8 {
+    return 0;
+}
+#}
+#update
+#check exit {
+0#}
+#write main.zig {
+const Struct = struct { v: u8 };
+const Packed = packed struct(u8) { v: u8 };
+const Union = union { v: u8 };
+const Tagged = union(enum) { v: u8, w: u16 };
+const Enum = enum(u8) { v = 1, _ };
+const Opaque = opaque {};
+fn Generic(comptime T: type) type {
+    return struct { v: T };
+}
+const array: [2]Struct = @splat(.{ .v = 1 });
+noinline fn get(s: *const Struct, p: Packed, u: *const Union, t: *const Tagged, e: Enum, o: ?*Opaque, g: *const Generic(u8)) u8 {
+    return s.v + p.v + u.v + t.v + @backingInt(e) + @intFromBool(o == null) + g.v + array[s.v].v;
+}
+pub fn main() u8 {
+    return get(&.{ .v = 1 }, .{ .v = 1 }, &.{ .v = 1 }, &.{ .v = 1 }, .v, null, &.{ .v = 1 }) + other.get(&.{ .v = 1 });
+}
+const other = @import("other.zig");
+#}
+#write other.zig {
+const Struct = struct { v: u8 };
+pub noinline fn get(s: *const Struct) u8 {
+    return s.v;
+}
+#}
+#update {
+add types, also in another file#}
+#check exit {
+9#}
+#write main.zig {
+pub fn main() u8 {
+    return 0;
+}
+#}
+#update {
+remove them#}
+#check exit {
+0#}
+#write main.zig {
+const Struct = struct { v: u8 };
+const Packed = packed struct(u8) { v: u8 };
+const Union = union { v: u8 };
+const Tagged = union(enum) { v: u8, w: u16 };
+const Enum = enum(u8) { v = 1, _ };
+const Opaque = opaque {};
+fn Generic(comptime T: type) type {
+    return struct { v: T };
+}
+const array: [2]Struct = @splat(.{ .v = 1 });
+noinline fn get(s: *const Struct, p: Packed, u: *const Union, t: *const Tagged, e: Enum, o: ?*Opaque, g: *const Generic(u8)) u8 {
+    return s.v + p.v + u.v + t.v + @backingInt(e) + @intFromBool(o == null) + g.v + array[s.v].v;
+}
+pub fn main() u8 {
+    return get(&.{ .v = 1 }, .{ .v = 1 }, &.{ .v = 1 }, &.{ .v = 1 }, .v, null, &.{ .v = 1 }) + other.get(&.{ .v = 1 });
+}
+const other = @import("other.zig");
+#}
+#update {
+add them again#}
+#check exit {
+9#}

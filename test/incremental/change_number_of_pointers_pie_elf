@@ -1,0 +1,101 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip aarch64-macos-incremental-selfhosted-old-pie
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+#skip wasm32-wasi-none-incremental-llvm-old-nopic
+#exe {
+-fno-new-linker
+-fPIC
+-fPIE
+-Mroot=main.zig
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+var number: usize = 1;
+var array: [100]*usize = @splat(&number);
+
+pub fn main() !void {
+    var sum: usize = 0;
+    for (&array) |pointer| sum += pointer.*;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{d}\n", .{sum});
+}
+#}
+#update
+#check stdout {
+100
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+var number: usize = 1;
+var array: [5]*usize = @splat(&number);
+
+pub fn main() !void {
+    var sum: usize = 0;
+    for (&array) |pointer| sum += pointer.*;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{d}\n", .{sum});
+}
+#}
+#update {
+fewer relocations#}
+#check stdout {
+5
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+var number: usize = 1;
+var array: [1000]*usize = @splat(&number);
+
+pub fn main() !void {
+    var sum: usize = 0;
+    for (&array) |pointer| sum += pointer.*;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{d}\n", .{sum});
+}
+#}
+#update {
+many more#}
+#check stdout {
+1000
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+var number: usize = 1;
+var array: [5]*usize = @splat(&number);
+
+pub fn main() !void {
+    var sum: usize = 0;
+    for (&array) |pointer| sum += pointer.*;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{d}\n", .{sum});
+}
+#}
+#update {
+fewer again#}
+#check stdout {
+5
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+var number: usize = 1;
+var array: [200]*usize = @splat(&number);
+
+pub fn main() !void {
+    var sum: usize = 0;
+    for (&array) |pointer| sum += pointer.*;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{d}\n", .{sum});
+}
+#}
+#update {
+more again#}
+#check stdout {
+200
+#}

@@ -495,7 +495,7 @@ pub const Section = struct {
                 try prev_entry_ptr.pad(unit_ptr, sec, dwarf);
             } else {
                 unit_ptr.trim();
-                sec.trim(dwarf);
+                try sec.trim(dwarf);
             }
         } else assert(entry_ptr.prev == .none and entry_ptr.next == .none);
         entry_ptr.prev = .none;
@@ -511,6 +511,7 @@ pub const Section = struct {
         if (dwarf.bin_file.cast(.elf)) |elf_file| {
             const zo = elf_file.zigObjectPtr().?;
             const atom = zo.symbol(sec.index).atom(elf_file).?;
+            const was_first = atom.prevAtom(elf_file) == null;
             const old_value = atom.value;
             const old_len = sec.len;
             atom.size = len;
@@ -523,6 +524,10 @@ pub const Section = struct {
                 const base = elf_file.sections.items(.shdr)[atom.output_section_index].sh_offset;
                 const file = elf_file.base.file.?;
                 try link.File.copyRangeAll2(elf_file.base.comp.io, file, file, base + @as(u64, @intCast(old_value)), atom.offset(elf_file), old_len);
+                // Consumers read debug sections from the start, and would find the old contents before those of
+                // the input objects.
+                const has_inputs = !elf_file.sections.items(.atom_list_2)[atom.output_section_index].dirty;
+                if (was_first and has_inputs) elf_file.trimSection(atom.output_section_index);
             }
         } else if (dwarf.bin_file.cast(.macho)) |macho_file| {
             const header = if (macho_file.d_sym) |*d_sym| header: {
@@ -536,7 +541,7 @@ pub const Section = struct {
         }
     }
 
-    fn trim(sec: *Section, dwarf: *Dwarf) void {
+    fn trim(sec: *Section, dwarf: *Dwarf) UpdateError!void {
         const len = sec.getUnit(sec.first.unwrap() orelse return).off;
         if (len == 0) return;
         for (sec.units.items) |*unit| unit.off -= len;
@@ -544,15 +549,9 @@ pub const Section = struct {
         if (dwarf.bin_file.cast(.elf)) |elf_file| {
             const zo = elf_file.zigObjectPtr().?;
             const atom = zo.symbol(sec.index).atom(elf_file).?;
-            if (atom.prevAtom(elf_file)) |_| {
-                atom.value += len;
-            } else {
-                const shdr = &elf_file.sections.items(.shdr)[atom.output_section_index];
-                shdr.sh_offset += len;
-                shdr.sh_size -= len;
-                atom.value = 0;
-            }
+            atom.value += len;
             atom.size -= len;
+            try elf_file.removeSpaceBeforeAtom(atom, len);
         } else if (dwarf.bin_file.cast(.macho)) |macho_file| {
             const header = if (macho_file.d_sym) |*d_sym|
                 &d_sym.sections.items[sec.index]
@@ -682,7 +681,7 @@ const Unit = struct {
             try unit_ptr.move(sec, dwarf, new_off + extra_header_len);
             unit_ptr.off -= extra_header_len;
             unit_ptr.header_len += extra_header_len;
-            sec.trim(dwarf);
+            try sec.trim(dwarf);
         }
         unit_ptr.len = len;
     }
@@ -728,7 +727,7 @@ const Unit = struct {
             unit.len += needed_header_len;
         }
         assert(unit.header_len == len);
-        sec.trim(dwarf);
+        try sec.trim(dwarf);
     }
 
     fn replaceHeader(unit: *Unit, sec: *Section, dwarf: *Dwarf, contents: []const u8) UpdateError!void {
@@ -927,8 +926,10 @@ const Entry = struct {
         if (sec == &dwarf.debug_frame.section) {
             const len = if (entry.next.unwrap()) |next_entry|
                 unit.getEntry(next_entry).off - entry.off
-            else
-                entry.len;
+            else len: {
+                sec.dirty = true; // The trailer moves.
+                break :len entry.len;
+            };
             var unit_len_buf: [8]u8 = undefined;
             const unit_len_bytes = unit_len_buf[0..dwarf.sectionOffsetBytes()];
             dwarf.writeInt(unit_len_bytes, len - dwarf.unitLengthBytes());
@@ -977,6 +978,7 @@ const Entry = struct {
         } else if (sec == &dwarf.debug_line.section) switch (len) {
             0 => {},
             1 => fw.writeByte(DW.LNS.const_add_pc) catch unreachable,
+            2 => fw.writeAll(&.{ DW.LNS.negate_stmt, DW.LNS.negate_stmt }) catch unreachable,
             else => {
                 fw.writeByte(DW.LNS.extended_op) catch unreachable;
                 const extended_op_bytes = fw.end;
@@ -995,7 +997,7 @@ const Entry = struct {
                     .gt => op_len_bytes += 1,
                 };
                 assert(fw.end == extended_op_bytes + op_len_bytes);
-                if (len > 2) fw.writeByte(line_padding_opcode) catch unreachable;
+                fw.writeByte(line_padding_opcode) catch unreachable;
             },
         } else assert(!sec.pad_entries_to_ideal and len == 0);
         assert(fw.end <= len);
@@ -3569,24 +3571,25 @@ fn emitIncompleteContainerType(
     const zcu = wip_nav.pt.zcu;
     const ip = &zcu.intern_pool;
     const file = zir_index.resolveFile(ip);
-    if (name_nav.unwrap()) |nav_index| {
-        const nav = ip.getNav(nav_index);
-        const decl_inst = nav.srcInst(ip).resolve(ip).?;
+    const diw = &wip_nav.debug_info.writer;
+    named: {
+        const nav = ip.getNav(name_nav.unwrap() orelse break :named);
+        // An update can remove the declaration, but not the type.
+        const decl_inst = nav.srcInst(ip).resolve(ip) orelse break :named;
         const decl = zcu.fileByIndex(file).zir.?.getDeclaration(decl_inst);
         try wip_nav.declCommon(.{
             .decl = .decl_namespace_struct,
             .decl_specification = .decl_specification_const,
             .decl_instance = .decl_instance_namespace_struct,
         }, &nav, file, &decl);
-        try wip_nav.debug_info.writer.writeByte(@intFromBool(true));
-    } else {
-        const diw = &wip_nav.debug_info.writer;
-        const file_gop = try dwarf.getModInfo(wip_nav.unit).files.getOrPut(dwarf.gpa, file);
-        try wip_nav.abbrevCode(.empty_struct_type);
-        try diw.writeUleb128(file_gop.index);
-        try wip_nav.strp(fqn.toSlice(ip));
         try diw.writeByte(@intFromBool(true));
+        return;
     }
+    const file_gop = try dwarf.getModInfo(wip_nav.unit).files.getOrPut(dwarf.gpa, file);
+    try wip_nav.abbrevCode(.empty_struct_type);
+    try diw.writeUleb128(file_gop.index);
+    try wip_nav.strp(fqn.toSlice(ip));
+    try diw.writeByte(@intFromBool(true));
 }
 /// Should only be called by the `link.ConstPool` implementation.
 ///

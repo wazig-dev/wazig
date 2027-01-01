@@ -1,0 +1,118 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip aarch64-macos-incremental-selfhosted-old-pie
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+#skip wasm32-wasi-none-incremental-llvm-old-nopic
+#exe {
+-fno-new-linker
+-target x86_64-linux-gnu
+-lc
+-dynamic
+-fPIC
+-fPIE
+-Mroot=main.zig
+#}
+#write main.zig {
+extern "c" fn puts([*:0]const u8) c_int;
+
+pub fn main() void {
+    _ = puts("first");
+}
+#}
+#update
+#check stdout {
+first
+#}
+#write main.zig {
+extern "c" fn printf([*:0]const u8, ...) c_int;
+extern "c" fn strlen([*:0]const u8) usize;
+extern "c" fn toupper(c_int) c_int;
+var functions = [_]*const fn (c_int) callconv(.c) c_int{ &toupper, &next, &toupper, &next };
+
+fn next(c: c_int) callconv(.c) c_int {
+    return c + 1;
+}
+pub fn main() void {
+    var c: c_int = 'a';
+    for (&functions) |function| c = function(c);
+    _ = printf("second %zu %c\n", strlen("text"), c);
+}
+#}
+#update {
+use other functions, also in data#}
+#check stdout {
+second 4 C
+#}
+#write main.zig {
+extern "c" fn printf([*:0]const u8, ...) c_int;
+extern "c" fn strlen([*:0]const u8) usize;
+var functions = [_]usize{ 1, 2, 3, 4 };
+
+pub fn main() void {
+    var sum: usize = 0;
+    for (&functions) |function| sum += function;
+    _ = printf("third %zu %zu\n", strlen("text"), sum);
+}
+#}
+#update {
+numbers in the same place#}
+#check stdout {
+third 4 10
+#}
+#write main.zig {
+extern "c" fn puts([*:0]const u8) c_int;
+
+pub fn main() void {
+    _ = puts("fourth");
+}
+#}
+#update {
+only the first function again#}
+#check stdout {
+fourth
+#}
+#write main.zig {
+extern "c" fn puts([*:0]const u8) c_int;
+const hook = @extern(?*const fn () callconv(.c) [*:0]const u8, .{ .name = "hook", .linkage = .weak });
+
+pub fn main() void {
+    _ = puts(if (hook) |function| function() else "nothing defines it");
+}
+#}
+#update {
+a weak symbol without a definition#}
+#check stdout {
+nothing defines it
+#}
+#write main.zig {
+extern "c" fn puts([*:0]const u8) c_int;
+const hook = @extern(?*const fn () callconv(.c) [*:0]const u8, .{ .name = "hook", .linkage = .weak });
+comptime {
+    @export(&text, .{ .name = "hook" });
+}
+fn text() callconv(.c) [*:0]const u8 {
+    return "the program defines it";
+}
+pub fn main() void {
+    _ = puts(if (hook) |function| function() else "nothing defines it");
+}
+#}
+#update {
+define it#}
+#check stdout {
+the program defines it
+#}
+#write main.zig {
+extern "c" fn puts([*:0]const u8) c_int;
+const hook = @extern(?*const fn () callconv(.c) [*:0]const u8, .{ .name = "hook", .linkage = .weak });
+
+pub fn main() void {
+    _ = puts(if (hook) |function| function() else "nothing defines it");
+}
+#}
+#update {
+don't define it any more#}
+#check stdout {
+nothing defines it
+#}

@@ -1,0 +1,85 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip aarch64-macos-incremental-selfhosted-old-pie
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+#skip wasm32-wasi-none-incremental-llvm-old-nopic
+#exe {
+-fno-new-linker
+-OReleaseSafe
+-Mroot=main.zig
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+export const terminator: [4]u8 linksection(".eh_frame") = @splat(0);
+fn Number(comptime n: u32) type {
+    return struct {
+        noinline fn add(x: *u32) void {
+            x.* += n;
+        }
+    };
+}
+pub fn main() !void {
+    @setEvalBranchQuota(10_000);
+    var x: u32 = 0;
+    inline for (0..2) |n| Number(n).add(&x);
+    const pointer: *const volatile u8 = &terminator[0];
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d} {d}\n", .{ x, pointer.* });
+}
+#}
+#update
+#check stdout {
+1 0
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+export const terminator: [4]u8 linksection(".eh_frame") = @splat(0);
+fn Number(comptime n: u32) type {
+    return struct {
+        noinline fn add(x: *u32) void {
+            x.* += n;
+        }
+    };
+}
+pub fn main() !void {
+    @setEvalBranchQuota(10_000);
+    var x: u32 = 0;
+    inline for (0..400) |n| Number(n).add(&x);
+    const pointer: *const volatile u8 = &terminator[0];
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d} {d}\n", .{ x, pointer.* });
+}
+#}
+#update {
+many more functions#}
+#check stdout {
+79800 0
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+export const terminator: [4]u8 linksection(".eh_frame") = @splat(0);
+fn Number(comptime n: u32) type {
+    return struct {
+        noinline fn add(x: *u32) void {
+            x.* += n;
+        }
+    };
+}
+pub fn main() !void {
+    @setEvalBranchQuota(10_000);
+    var x: u32 = 0;
+    inline for (0..3) |n| Number(n).add(&x);
+    const pointer: *const volatile u8 = &terminator[0];
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d} {d}\n", .{ x, pointer.* });
+}
+#}
+#update {
+only some of them#}
+#check stdout {
+3 0
+#}

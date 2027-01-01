@@ -39,6 +39,27 @@ const library_build_zig =
     \\}
 ;
 
+const old_linker_build_zig =
+    \\pub fn build(b: *@import("std").Build) void {
+    \\    const app = b.addExecutable(.{ .name = "app", .root_module = module(b, "main") });
+    \\    const library = b.addLibrary(.{ .name = "library", .use_llvm = false, .use_lld = false, .root_module = module(b, "library") });
+    \\    library.use_new_linker = false;
+    \\    library.root_module.addCSourceFile(.{ .file = b.path("src/library.c") });
+    \\    app.root_module.linkLibrary(library);
+    \\    const object = b.addObject(.{ .name = "object", .use_llvm = false, .use_lld = false, .root_module = module(b, "object") });
+    \\    object.use_new_linker = false;
+    \\    object.root_module.addCSourceFile(.{ .file = b.path("src/object.c") });
+    \\    app.root_module.addObject(object);
+    \\    const run = b.addRunArtifact(app);
+    \\    run.has_side_effects = true;
+    \\    b.default_step.dependOn(&run.step);
+    \\}
+    \\
+    \\fn module(b: *@import("std").Build, name: []const u8) *@import("std").Build.Module {
+    \\    return b.createModule(.{ .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})), .target = b.graph.host });
+    \\}
+;
+
 const library_main_zig =
     \\extern fn library() u32;
     \\extern fn object() u32;
@@ -172,6 +193,7 @@ pub fn main(init: std.process.Init) !void {
     try Io.Dir.cwd().createDirPath(init.io, "unwatched");
 
     if (std.mem.eql(u8, test_name, "library")) return testLibrary(init, maker, real_compiler, zig_lib);
+    if (std.mem.eql(u8, test_name, "old_linker")) return testOldLinker(init, maker, real_compiler, zig_lib);
     if (std.mem.eql(u8, test_name, "run")) {
         try testRun(init, maker, real_compiler, zig_lib, .watch);
         try testRun(init, maker, real_compiler, zig_lib, .server);
@@ -231,6 +253,42 @@ fn testLibrary(init: std.process.Init, maker: []const u8, compiler: []const u8, 
     try changeUntil(io, arena, "src/object.zig", "export fn object() u32 { return 2; }", "library 2, object 2");
     try changeUntil(io, arena, "src/library.zig", "export fn library() u32 { return 3; }", "library 3, object 2");
     try checkCompiler(io, arena);
+}
+
+/// The same with the old linker for ELF, and with C code in the library and the object.
+fn testOldLinker(init: std.process.Init, maker: []const u8, compiler: []const u8, zig_lib: []const u8) !void {
+    const io = init.io;
+    const arena = init.arena.allocator();
+
+    const cwd: Io.Dir = .cwd();
+    try cwd.createDirPath(io, "src");
+    try cwd.writeFile(io, .{ .sub_path = "build.zig", .data = old_linker_build_zig });
+    try cwd.writeFile(io, .{ .sub_path = "src/main.zig", .data = library_main_zig });
+    for ([_][]const u8{ "library", "object" }) |name| {
+        try cwd.writeFile(io, .{ .sub_path = try arena.print("src/{s}.zig", .{name}), .data = try zigAndC(arena, name, 1) });
+        const c_path = try arena.print("src/{s}.c", .{name});
+        try cwd.writeFile(io, .{ .sub_path = c_path, .data = try arena.print("int {s}_c(void) {{ return 10; }}", .{name}) });
+    }
+
+    var child = try start(init, maker, compiler, zig_lib, .watch, &.{});
+    defer child.kill(io);
+    if (!try wasSeen(io, arena, "library 11, object 11", 3000)) return fail(io, arena, "the first update failed");
+    try changeUntil(io, arena, "src/library.zig", try zigAndC(arena, "library", 2), "library 12, object 11");
+    try changeUntil(io, arena, "src/object.zig", try zigAndC(arena, "object", 2), "library 12, object 12");
+    try changeUntil(io, arena, "src/library.c", "int library_c(void) { return 20; }", "library 22, object 12");
+    try changeUntil(io, arena, "src/object.c", "int object_c(void) { return 20; }", "library 22, object 22");
+    try changeUntil(io, arena, "src/object.zig", try zigAndC(arena, "object", 3), "library 22, object 23");
+    try checkCompiler(io, arena);
+}
+
+fn zigAndC(arena: std.mem.Allocator, name: []const u8, number: usize) ![]const u8 {
+    return arena.print(
+        \\extern fn {0s}_c() c_int;
+        \\var number: u32 = {1d};
+        \\export fn {0s}() u32 {{
+        \\    return @as(u32, @intCast({0s}_c())) + number;
+        \\}}
+    , .{ name, number });
 }
 
 /// Each build must run the new program twice: first the one in the cache, and then the one that it just

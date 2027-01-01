@@ -1468,6 +1468,17 @@ pub const File = struct {
         };
     }
 
+    /// Whether the linker can't change its output again, so the next update needs a new `Compilation`.
+    pub fn mustRestart(base: *const File) bool {
+        switch (base.tag) {
+            inline .elf => |tag| {
+                dev.check(tag.devFeature());
+                return @as(*const tag.Type(), @fieldParentPtr("base", base)).must_restart;
+            },
+            else => return false,
+        }
+    }
+
     /// Called when all linker inputs have been sent via `loadInput`. After
     /// this, `loadInput` will not be called anymore.
     pub fn prelink(base: *File) Error!void {

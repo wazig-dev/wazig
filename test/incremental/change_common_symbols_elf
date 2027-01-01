@@ -1,0 +1,99 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip aarch64-macos-incremental-selfhosted-old-pie
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+#skip wasm32-wasi-none-incremental-llvm-old-nopic
+#exe {
+-fno-new-linker
+-cflags -fcommon --
+common.c
+-Mroot=main.zig
+#}
+#write common.c {
+int a, b, c;
+void change(void) {
+    a += 1;
+    b += 20;
+    c += 300;
+}
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+extern var a: c_int;
+extern var b: c_int;
+extern var c: c_int;
+extern fn change() void;
+
+pub fn main() !void {
+    change();
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {} {}\n", .{ a, b, c });
+}
+#}
+#update
+#check stdout {
+1 20 300
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+extern var a: c_int;
+extern var b: c_int;
+extern var c: c_int;
+extern fn change() void;
+
+pub fn main() !void {
+    change();
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("second {} {} {}\n", .{ a, b, c });
+}
+#}
+#update {
+another program#}
+#check stdout {
+second 1 20 300
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+var variable: c_int = 4000;
+comptime {
+    @export(&variable, .{ .name = "b" });
+}
+extern var a: c_int;
+extern var b: c_int;
+extern var c: c_int;
+extern fn change() void;
+
+pub fn main() !void {
+    change();
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("third {} {} {}\n", .{ a, b, c });
+}
+#}
+#update {
+a variable has one of the symbols#}
+#check stdout {
+third 1 4020 300
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+extern var a: c_int;
+extern var b: c_int;
+extern var c: c_int;
+extern fn change() void;
+
+pub fn main() !void {
+    change();
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("fourth {} {} {}\n", .{ a, b, c });
+}
+#}
+#update {
+only the C file has it#}
+#check stdout {
+fourth 1 20 300
+#}

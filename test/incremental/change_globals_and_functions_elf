@@ -1,0 +1,410 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip aarch64-macos-incremental-selfhosted-old-pie
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+#skip wasm32-wasi-none-incremental-llvm-old-nopic
+#exe {
+-fno-new-linker
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+threadlocal var a: u32 = 1;
+threadlocal var z: u32 = 0;
+var b: u32 = 5;
+noinline fn f0(x: u64) u64 {
+    var r = x;
+    inline for (0..2) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 0;
+}
+noinline fn f1(x: u64) u64 {
+    var r = x;
+    inline for (0..2) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 1;
+}
+noinline fn f2(x: u64) u64 {
+    var r = x;
+    inline for (0..2) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 2;
+}
+noinline fn values() [3]u64 {
+    return .{ f0(4), f1(5), f2(6) };
+}
+fn notReady() u32 {
+    @compileError("not ready");
+}
+fn user() u32 {
+    return notReady() + 1;
+}
+fn inThread(result: *u64) void {
+    result.* = total();
+}
+noinline fn total() u64 {
+    return a + z + b * 10;
+}
+pub fn main() !void {
+    var result: u64 = undefined;
+    const thread = try std.Thread.spawn(.{}, inThread, .{&result});
+    thread.join();
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d} {d} {any}\n", .{ total(), result, values() });
+}
+#}
+#update
+#check stdout {
+51 51 { 59, 73, 91 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+threadlocal var a: u32 = 2;
+threadlocal var z: u32 = 0;
+var b: u32 = 5;
+noinline fn f0(x: u64) u64 {
+    var r = x;
+    inline for (0..2) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 0;
+}
+noinline fn f1(x: u64) u64 {
+    var r = x;
+    inline for (0..12) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 1;
+}
+noinline fn f2(x: u64) u64 {
+    var r = x;
+    inline for (0..2) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 2;
+}
+noinline fn values() [3]u64 {
+    return .{ f0(4), f1(5), f2(6) };
+}
+fn notReady() u32 {
+    @compileError("not ready");
+}
+fn user() u32 {
+    return notReady() + 1;
+}
+fn inThread(result: *u64) void {
+    result.* = total();
+}
+noinline fn total() u64 {
+    return a + z + b * 10;
+}
+pub fn main() !void {
+    var result: u64 = undefined;
+    const thread = try std.Thread.spawn(.{}, inThread, .{&result});
+    thread.join();
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d} {d} {any}\n", .{ total(), result, values() });
+}
+#}
+#update {
+change a thread-local variable, and move a function#}
+#check stdout {
+52 52 { 59, 273009979334, 91 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+threadlocal var a: u32 = 2;
+threadlocal var z: u32 = 0;
+var b: u32 = 5;
+noinline fn f0(x: u64) u64 {
+    var r = x;
+    inline for (0..5) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 0;
+}
+noinline fn f1(x: u64) u64 {
+    var r = x;
+    inline for (0..12) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 1;
+}
+noinline fn f2(x: u64) u64 {
+    var r = x;
+    inline for (0..2) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 2;
+}
+noinline fn values() [3]u64 {
+    return .{ f0(4), f1(5), f2(6) };
+}
+fn notReady() u32 {
+    @compileError("not ready");
+}
+fn user() u32 {
+    return notReady() + 1;
+}
+fn inThread(result: *u64) void {
+    result.* = total();
+}
+noinline fn total() u64 {
+    return a + z + b * 10;
+}
+pub fn main() !void {
+    var result: u64 = undefined;
+    const thread = try std.Thread.spawn(.{}, inThread, .{&result});
+    thread.join();
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d} {d} {any}\n", .{ total(), result, values() });
+}
+#}
+#update {
+grow a function into the old place of the other one#}
+#check stdout {
+52 52 { 12867, 273009979334, 91 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+threadlocal var a: [40]u32 = @splat(3);
+threadlocal var z: u32 = 4;
+var b: u32 = 5;
+noinline fn f0(x: u64) u64 {
+    var r = x;
+    inline for (0..5) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 0;
+}
+noinline fn f1(x: u64) u64 {
+    var r = x;
+    inline for (0..12) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 1;
+}
+noinline fn f2(x: u64) u64 {
+    var r = x;
+    inline for (0..2) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 2;
+}
+noinline fn values() [3]u64 {
+    return .{ f0(4), f1(5), f2(6) };
+}
+fn notReady() u32 {
+    @compileError("not ready");
+}
+fn user() u32 {
+    return notReady() + 1;
+}
+fn inThread(result: *u64) void {
+    result.* = total();
+}
+noinline fn total() u64 {
+    return a[39] + z + b * 10;
+}
+pub fn main() !void {
+    var result: u64 = undefined;
+    const thread = try std.Thread.spawn(.{}, inThread, .{&result});
+    thread.join();
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d} {d} {any}\n", .{ total(), result, values() });
+}
+#}
+#update {
+grow a thread-local variable, and initialize the other one#}
+#check stdout {
+57 57 { 12867, 273009979334, 91 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+var a: [40]u32 = @splat(3);
+threadlocal var z: u32 = 4;
+threadlocal var b: u32 = 5;
+noinline fn f0(x: u64) u64 {
+    var r = x;
+    inline for (0..5) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 0;
+}
+noinline fn f1(x: u64) u64 {
+    var r = x;
+    inline for (0..12) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 1;
+}
+noinline fn f2(x: u64) u64 {
+    var r = x;
+    inline for (0..2) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 2;
+}
+noinline fn values() [3]u64 {
+    return .{ f0(4), f1(5), f2(6) };
+}
+fn notReady() u32 {
+    @compileError("not ready");
+}
+fn user() u32 {
+    return notReady() + 1;
+}
+fn inThread(result: *u64) void {
+    result.* = total();
+}
+noinline fn total() u64 {
+    return a[39] + z + b * 10;
+}
+pub fn main() !void {
+    var result: u64 = undefined;
+    const thread = try std.Thread.spawn(.{}, inThread, .{&result});
+    thread.join();
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d} {d} {any}\n", .{ total(), result, values() });
+}
+#}
+#update {
+swap threadlocal#}
+#check stdout {
+57 57 { 12867, 273009979334, 91 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+threadlocal var a: [40]u32 = @splat(3);
+threadlocal var z: u32 = 0;
+var b: u32 = 6;
+noinline fn f0(x: u64) u64 {
+    var r = x;
+    inline for (0..5) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 0;
+}
+noinline fn f1(x: u64) align(256) u64 {
+    var r = x;
+    inline for (0..30) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 1;
+}
+noinline fn f2(x: u64) u64 {
+    var r = x;
+    inline for (0..2) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 2;
+}
+noinline fn values() [3]u64 {
+    return .{ f0(4), f1(5), f2(6) };
+}
+fn notReady() u32 {
+    @compileError("not ready");
+}
+fn user() u32 {
+    return notReady() + 1;
+}
+fn inThread(result: *u64) void {
+    result.* = total();
+}
+noinline fn total() u64 {
+    return a[39] + z + b * 10;
+}
+pub fn main() !void {
+    var result: u64 = undefined;
+    const thread = try std.Thread.spawn(.{}, inThread, .{&result});
+    thread.join();
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d} {d} {any}\n", .{ total(), result, values() });
+}
+#}
+#update {
+swap it again, and align a function#}
+#check stdout {
+63 63 { 12867, 17858456674216992817, 91 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+threadlocal var a: [40]u32 = @splat(3);
+threadlocal var z: u32 = 0;
+var b: u32 = 6;
+noinline fn f0(x: u64) u64 {
+    var r = x;
+    inline for (0..5) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 0;
+}
+noinline fn f1(x: u64) align(256) u64 {
+    var r = x;
+    inline for (0..30) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 1;
+}
+noinline fn f2(x: u64) u64 {
+    var r = x;
+    inline for (0..2) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 2;
+}
+noinline fn values() [3]u64 {
+    return .{ f0(4), f1(5), f2(6) };
+}
+fn notReady() u32 {
+    @compileError("not ready");
+}
+fn user() u32 {
+    return notReady() + 1;
+}
+fn inThread(result: *u64) void {
+    result.* = total();
+}
+noinline fn total() u64 {
+    return a[39] + z + b * 10 + user();
+}
+pub fn main() !void {
+    var result: u64 = undefined;
+    const thread = try std.Thread.spawn(.{}, inThread, .{&result});
+    thread.join();
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d} {d} {any}\n", .{ total(), result, values() });
+}
+#}
+#update {
+use a function with an error#}
+#check errors {
+main.zig:25:5: error: not ready
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+threadlocal var a: [40]u32 = @splat(3);
+threadlocal var z: u8 align(64) = 0;
+var b: u32 = 7;
+noinline fn f0(x: u64) u64 {
+    var r = x;
+    inline for (0..5) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 0;
+}
+noinline fn f1(x: u64) align(256) u64 {
+    var r = x;
+    inline for (0..30) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 1;
+}
+noinline fn f2(x: u64) u64 {
+    var r = x;
+    inline for (0..2) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 2;
+}
+noinline fn values() [3]u64 {
+    return .{ f0(4), f1(5), f2(6) };
+}
+fn notReady() u32 {
+    @compileError("not ready");
+}
+fn user() u32 {
+    return notReady() + 1;
+}
+fn inThread(result: *u64) void {
+    result.* = total();
+}
+noinline fn total() u64 {
+    var address = @intFromPtr(&z);
+    return a[39] + z + b * 10 + @as(*volatile usize, &address).* % 64;
+}
+pub fn main() !void {
+    var result: u64 = undefined;
+    const thread = try std.Thread.spawn(.{}, inThread, .{&result});
+    thread.join();
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d} {d} {any}\n", .{ total(), result, values() });
+}
+#}
+#update {
+don't use it, and align a thread-local variable#}
+#check stdout {
+73 73 { 12867, 17858456674216992817, 91 }
+#}

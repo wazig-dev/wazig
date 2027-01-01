@@ -471,6 +471,12 @@ pub const Flags = packed struct {
 
     /// Whether the symbol is a TLS variable.
     is_tls: bool = false,
+
+    /// Whether an earlier update exported the symbol, and nothing does now.
+    is_removed_export: bool = false,
+
+    /// Whether an earlier update used the symbol without a definition in the Zig code.
+    was_undefined: bool = false,
 };
 
 pub const Extra = struct {

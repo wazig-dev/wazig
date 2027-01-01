@@ -7,6 +7,7 @@ pub const Section = struct {
     type: u32 = 0,
     flags: u64 = 0,
     output_section_index: u32 = 0,
+    is_allocated: bool = false,
     bytes: std.ArrayList(u8) = .empty,
     table: std.HashMapUnmanaged(
         String,

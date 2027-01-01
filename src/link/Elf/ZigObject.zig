@@ -35,9 +35,6 @@ lazy_syms: LazySymbolTable = .{},
 /// Table of tracked `Nav`s.
 navs: NavTable = .{},
 
-/// TLS variables indexed by Atom.Index.
-tls_variables: TlsTable = .{},
-
 /// Table of tracked `Uav`s.
 uavs: UavTable = .{},
 
@@ -260,7 +257,6 @@ pub fn deinit(self: *ZigObject, allocator: Allocator) void {
         meta.exports.deinit(allocator);
     }
     self.uavs.deinit(allocator);
-    self.tls_variables.deinit(allocator);
 
     if (self.dwarf) |*dwarf| {
         dwarf.deinit();
@@ -353,6 +349,8 @@ pub fn flush(self: *ZigObject, elf_file: *Elf, tid: Zcu.PerThread.Id) !void {
             if (!atom_ptr.alive) continue;
 
             const relocs = &self.relocs.items[atom_ptr.relocsShndx().?];
+            // An earlier update wrote its relocations to the offsets of that time.
+            relocs.clearRetainingCapacity();
             for (sect.units.items) |*unit| {
                 try relocs.ensureUnusedCapacity(gpa, unit.cross_unit_relocs.items.len +
                     unit.cross_section_relocs.items.len);
@@ -613,6 +611,7 @@ pub fn claimUnresolved(self: *ZigObject, elf_file: *Elf) void {
         const global = &self.symbols.items[index];
         const esym = self.symtab.items(.elf_sym)[index];
         if (esym.st_shndx != elf.SHN_UNDEF) continue;
+        global.flags.was_undefined = true;
         if (elf_file.symbol(self.resolveSymbol(@intCast(i | global_symbol_bit), elf_file))) |sym| {
             // A hidden symbol cannot be in a shared library, even if one has a symbol with the name.
             const is_hidden = esym.st_other == @backingInt(elf.STV.HIDDEN);
@@ -657,6 +656,7 @@ pub fn claimUnresolvedRelocatable(self: ZigObject, elf_file: *Elf) void {
 
 pub fn scanRelocs(self: *ZigObject, elf_file: *Elf, undefs: anytype) !void {
     const gpa = elf_file.base.comp.gpa;
+    self.num_dynrelocs = 0;
     for (self.atoms_indexes.items) |atom_index| {
         const atom_ptr = self.atom(atom_index) orelse continue;
         if (!atom_ptr.alive) continue;
@@ -850,12 +850,12 @@ pub fn updateSymtabSize(self: *ZigObject, elf_file: *Elf) !void {
         const local = &self.symbols.items[index];
         if (local.atom(elf_file)) |atom_ptr| if (!atom_ptr.alive) continue;
         const name = local.name(elf_file);
-        assert(name.len > 0);
         const esym = local.elfSym(elf_file);
         switch (esym.st_type()) {
             elf.STT_SECTION, elf.STT_NOTYPE => continue,
             else => {},
         }
+        assert(name.len > 0);
         local.flags.output_symtab = true;
         local.addExtra(.{ .symtab = self.output_symtab_ctx.nlocals }, elf_file);
         self.output_symtab_ctx.nlocals += 1;
@@ -1116,14 +1116,16 @@ pub fn getOrCreateMetadataForNav(self: *ZigObject, zcu: *Zcu, nav_index: InternP
     const ip = &zcu.intern_pool;
     const gop = try self.navs.getOrPut(gpa, nav_index);
     if (!gop.found_existing) {
-        const symbol_index = try self.newSymbolWithAtom(gpa, 0);
-        const sym = self.symbol(symbol_index);
-        if (ip.getNav(nav_index).resolved.?.@"threadlocal" and zcu.comp.config.any_non_single_threaded) {
-            sym.flags.is_tls = true;
-        }
-        gop.value_ptr.* = .{ .symbol_index = symbol_index };
+        gop.value_ptr.* = .{ .symbol_index = try self.newSymbolWithAtom(gpa, 0) };
     }
-    return gop.value_ptr.symbol_index;
+    const symbol_index = gop.value_ptr.symbol_index;
+    const sym = self.symbol(symbol_index);
+    if (!ip.getNav(nav_index).resolved.?.@"threadlocal") {
+        sym.flags.is_tls = false; // An update can change it.
+    } else if (zcu.comp.config.any_non_single_threaded) {
+        sym.flags.is_tls = true;
+    }
+    return symbol_index;
 }
 
 fn addSectionSymbol(self: *ZigObject, allocator: Allocator, name_off: u32, shndx: u32) !Symbol.Index {
@@ -1419,7 +1421,7 @@ fn updateNavCode(
 
     sym.name_offset = name_offset;
     esym.st_name = name_offset;
-    esym.st_info |= stt_bits;
+    esym.st_info = (esym.st_info & 0xf0) | stt_bits;
     esym.st_size = code.len;
 
     const old_size = if (is_other_section) 0 else atom_ptr.size;
@@ -1515,6 +1517,9 @@ fn updateTlv(
     const atom_ptr = sym.atom(elf_file).?;
     const name_offset = try self.strtab.insert(gpa, nav.fqn.toSlice(ip));
 
+    const is_other_section = atom_ptr.size > 0 and atom_ptr.output_section_index != shndx;
+    if (is_other_section) atom_ptr.removeFromSection(elf_file);
+
     atom_ptr.alive = true;
     atom_ptr.name_offset = name_offset;
     atom_ptr.output_section_index = shndx;
@@ -1524,20 +1529,21 @@ fn updateTlv(
     esym.st_info = elf.STT_TLS;
     esym.st_size = code.len;
 
+    const old_size = if (is_other_section) 0 else atom_ptr.size;
     atom_ptr.alignment = required_alignment;
     atom_ptr.size = code.len;
 
-    const gop = try self.tls_variables.getOrPut(gpa, atom_ptr.atom_index);
-    assert(!gop.found_existing); // TODO incremental updates
-
-    self.allocateAtom(atom_ptr, true, elf_file) catch |err|
-        return elf_file.base.cgFail(nav_index, "failed to allocate atom: {s}", .{@errorName(err)});
-    sym.value = 0;
-    esym.st_value = 0;
+    if (code.len > old_size or !required_alignment.check(@intCast(atom_ptr.value))) {
+        self.allocateAtom(atom_ptr, true, elf_file) catch |err|
+            return elf_file.base.cgFail(nav_index, "failed to allocate atom: {s}", .{@errorName(err)});
+        sym.value = 0;
+        esym.st_value = 0;
+    }
 
     self.navs.getPtr(nav_index).?.allocated = true;
 
-    const shdr = elf_file.sections.items(.shdr)[shndx];
+    const shdr = &elf_file.sections.items(.shdr)[shndx];
+    shdr.sh_addralign = @max(shdr.sh_addralign, required_alignment.toByteUnits().?);
     if (shdr.sh_type != elf.SHT_NOBITS) {
         const file_offset = atom_ptr.offset(elf_file);
         elf_file.base.file.?.writePositionalAll(io, code, file_offset) catch |err|
@@ -1618,6 +1624,10 @@ pub fn updateFunc(
         return elf_file.base.cgFail(func.owner_nav, "failed to finish dwarf function: {s}", .{@errorName(err)});
 
     // Exports will be updated by `Zcu.processExports` after the update.
+
+    // Each flush applies all relocations again, so only a running program needs the old address. Another
+    // function can get its space.
+    if (elf_file.base.child_pid == null) return;
 
     // All trampolines are in `.text`, and a jump to another section would need a relocation.
     const is_in_text = if (self.text_index) |text_index| shndx == self.symbol(text_index).outputShndx(elf_file).? else false;
@@ -1906,24 +1916,10 @@ pub fn updateExports(
 
     // Delete all existing exports first
     for (self.navs.values()) |*metadata| {
-        for (metadata.exports.items) |sym_index| {
-            const esym_index = self.symbol(sym_index).esym_index;
-            const esym = &self.symtab.items(.elf_sym)[esym_index];
-            _ = self.globals_lookup.remove(esym.st_name);
-            esym.* = Elf.null_sym;
-            self.symtab.items(.shndx)[esym_index] = elf.SHN_UNDEF;
-        }
-        metadata.exports.clearRetainingCapacity();
+        self.removeExports(metadata);
     }
     for (self.uavs.values()) |*metadata| {
-        for (metadata.exports.items) |sym_index| {
-            const esym_index = self.symbol(sym_index).esym_index;
-            const esym = &self.symtab.items(.elf_sym)[esym_index];
-            _ = self.globals_lookup.remove(esym.st_name);
-            esym.* = Elf.null_sym;
-            self.symtab.items(.shndx)[esym_index] = elf.SHN_UNDEF;
-        }
-        metadata.exports.clearRetainingCapacity();
+        self.removeExports(metadata);
     }
 
     // A larger alignment gives a constant a new symbol, so do this first.
@@ -1981,6 +1977,7 @@ pub fn updateExports(
         const global_esym = &self.symtab.items(.elf_sym)[global_esym_index];
         global_sym.value = value;
         global_sym.flags.weak = exp.opts.linkage == .weak;
+        global_sym.flags.is_removed_export = false;
         global_sym.version_index = elf_file.default_sym_version;
         global_sym.ref = .{ .index = esym_shndx, .file = self.index };
         global_esym.st_value = @intCast(value);
@@ -1990,6 +1987,27 @@ pub fn updateExports(
         global_esym.st_size = esym.st_size;
         self.symtab.items(.shndx)[global_esym_index] = esym_shndx;
     }
+}
+
+fn removeExports(self: *ZigObject, metadata: *AvMetadata) void {
+    for (metadata.exports.items) |sym_index| {
+        const sym = self.symbol(sym_index);
+        sym.flags.is_removed_export = true;
+        self.symtab.items(.elf_sym)[sym.esym_index] = Elf.null_sym;
+        self.symtab.items(.shndx)[sym.esym_index] = elf.SHN_UNDEF;
+    }
+    metadata.exports.clearRetainingCapacity();
+}
+
+/// Whether nothing exports a symbol any more that an earlier update exported, or the other way around.
+pub fn hasChangedDefinition(self: *ZigObject) bool {
+    for (self.global_symbols.items) |index| {
+        const global = &self.symbols.items[index];
+        if (global.flags.is_removed_export) return true;
+        const is_defined = self.symtab.items(.elf_sym)[global.esym_index].st_shndx != elf.SHN_UNDEF;
+        if (global.flags.was_undefined and is_defined) return true;
+    }
+    return false;
 }
 
 pub fn updateLineNumber(self: *ZigObject, pt: Zcu.PerThread, ti_id: InternPool.TrackedInst.Index, line: u32) link.Error!void {
@@ -2470,7 +2488,6 @@ const AtomList = std.ArrayList(Atom.Index);
 const NavTable = std.array_hash_map.Auto(InternPool.Nav.Index, AvMetadata);
 const UavTable = std.array_hash_map.Auto(InternPool.Index, AvMetadata);
 const LazySymbolTable = std.array_hash_map.Auto(InternPool.Index, LazySymbolMetadata);
-const TlsTable = std.array_hash_map.Auto(Atom.Index, void);
 
 const aarch64 = struct {
     /// `adrp x16, target; add x16, x16, :lo12:target; br x16`, as in `Thunk`: x16 is the

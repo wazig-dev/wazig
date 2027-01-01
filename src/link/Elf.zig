@@ -99,9 +99,9 @@ thunks: std.ArrayList(Thunk) = .empty,
 merge_sections: std.ArrayList(Merge.Section) = .empty,
 comment_merge_section_index: ?Merge.Section.Index = null,
 
-/// Whether a `flush` stopped before its end. Much of it can't be done again then. For example,
-/// `resolveMergeSections` changes the relocations of the input objects.
-is_partially_flushed: bool = false,
+/// Whether the next update needs a new `Compilation`. For example, much of a `flush` that stopped before its
+/// end can't be done again, because `resolveMergeSections` changes the relocations of the input objects.
+must_restart: bool = false,
 
 /// `--verbose-link` output.
 /// Initialized on creation, appended to as inputs are added, printed during `flush`.
@@ -597,6 +597,44 @@ pub fn growSection(self: *Elf, shdr_index: u32, needed_size: u64, min_alignment:
     self.markDirty(shdr_index);
 }
 
+/// Removes `len` unused bytes that are directly before the atom. The next flush writes the atoms of the input
+/// objects to their new places.
+pub fn removeSpaceBeforeAtom(self: *Elf, atom_ptr: *Atom, len: u64) !void {
+    const gpa = self.base.comp.gpa;
+    const atom_list = &self.sections.items(.atom_list_2)[atom_ptr.output_section_index];
+    if (!atom_list.dirty and atom_list.value < atom_ptr.value) atom_list.value += @intCast(len);
+
+    var prev_atom = atom_ptr.prevAtom(self);
+    while (prev_atom) |prev| : (prev_atom = prev.prevAtom(self)) {
+        if (prev.file(self).? != .zig_object) {
+            prev.value += @intCast(len);
+            continue;
+        }
+        const code = try self.zigObjectPtr().?.codeAlloc(self, prev.atom_index);
+        defer gpa.free(code);
+        prev.value += @intCast(len);
+        try self.pwriteAll(code, prev.offset(self));
+    }
+    self.trimSection(atom_ptr.output_section_index);
+}
+
+/// Removes the unused space before the first atom of the section.
+pub fn trimSection(self: *Elf, shdr_index: u32) void {
+    const slice = self.sections.slice();
+    var first_atom = self.atom(slice.items(.last_atom)[shdr_index]) orelse return;
+    while (first_atom.prevAtom(self)) |prev_atom| first_atom = prev_atom;
+    const unused = first_atom.value;
+
+    const shdr = &slice.items(.shdr)[shdr_index];
+    shdr.sh_offset += @intCast(unused);
+    shdr.sh_size -= @intCast(unused);
+
+    var next_atom: ?*Atom = first_atom;
+    while (next_atom) |atom_ptr| : (next_atom = atom_ptr.nextAtom(self)) atom_ptr.value -= unused;
+    const atom_list = &slice.items(.atom_list_2)[shdr_index];
+    if (!atom_list.dirty) atom_list.value -= unused;
+}
+
 fn markDirty(self: *Elf, shdr_index: u32) void {
     if (self.zigObjectPtr()) |zo| {
         for ([_]?Symbol.Index{
@@ -683,7 +721,10 @@ pub fn allocateChunk(self: *Elf, args: struct {
         } else if (self.atom(last_atom_ref.*)) |last_atom| {
             const ideal_capacity = if (args.requires_padding) padToIdeal(last_atom.size) else last_atom.size;
             const ideal_capacity_end_vaddr = @as(u64, @intCast(last_atom.value)) + ideal_capacity;
-            const new_start_vaddr = args.alignment.forward(ideal_capacity_end_vaddr);
+            // The input objects can end with a thunk, which is not an atom.
+            const atom_list = &slice.items(.atom_list_2)[args.shndx];
+            const atom_list_end_vaddr = if (atom_list.dirty) 0 else @as(u64, @intCast(atom_list.value)) + atom_list.size;
+            const new_start_vaddr = args.alignment.forward(@max(ideal_capacity_end_vaddr, atom_list_end_vaddr));
             break :blk .{ .value = new_start_vaddr, .placement = last_atom.ref() };
         } else {
             break :blk .{ .value = 0, .placement = .{} };
@@ -777,13 +818,15 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
     const diags = &comp.link_diags;
     const is_update = if (comp.zcu) |zcu| zcu.generation > 0 else false;
 
-    if (self.is_partially_flushed) {
-        comp.restart_required = true;
-        return;
-    }
+    assert(!self.must_restart);
     if (self.zigObjectPtr()) |zig_object| {
         // `packSections` uses the space of atoms that are not alive, but they can be needed again now.
         if (self.base.gc_sections and zig_object.has_packed_sections and is_update) {
+            comp.restart_required = true;
+            return;
+        }
+        // Code that uses the symbol can already be relaxed for the old definition, or for none.
+        if (zig_object.hasChangedDefinition()) {
             comp.restart_required = true;
             return;
         }
@@ -792,7 +835,7 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
 
     if (diags.hasErrors()) return error.AlreadyReported;
 
-    errdefer self.is_partially_flushed = true;
+    errdefer self.must_restart = true;
     defer if (diags.msgs.items.len > 0) {
         // The next update finds the errors again, if they are still there.
         diags.markUpdateErrors(0);
@@ -802,10 +845,18 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
     };
 
     switch (comp.config.output_mode) {
-        .Obj => return relocatable.flushObject(self, comp),
+        .Obj => {
+            // The Zig code can't add to sections that only the other objects have.
+            if (self.objects.items.len != 0) self.must_restart = true;
+            return relocatable.flushObject(self, comp);
+        },
         .Lib => switch (comp.config.link_mode) {
             .dynamic => {},
-            .static => return relocatable.flushStaticLib(self, comp),
+            .static => {
+                // The archive replaces the object file of the Zig code.
+                self.must_restart = true;
+                return relocatable.flushStaticLib(self, comp);
+            },
         },
         .Exe => {},
     }
@@ -865,6 +916,7 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
         self.shstrtab.items,
         self.merge_sections.items,
         self.group_sections.items,
+        self.thunks.items,
         self.zigObjectPtr(),
         self.files,
     );
@@ -1350,6 +1402,8 @@ fn scanRelocs(self: *Elf) !void {
         undefs.deinit(gpa);
     }
 
+    self.num_ifunc_dynrelocs = 0;
+
     var has_reloc_errors = false;
     if (self.zigObjectPtr()) |zo| {
         zo.asFile().scanRelocs(self, &undefs) catch |err| switch (err) {
@@ -1378,6 +1432,7 @@ fn scanRelocs(self: *Elf) !void {
 
     if (has_reloc_errors) return error.AlreadyReported;
 
+    try self.resetDynStrtab();
     if (self.zigObjectPtr()) |zo| {
         try zo.asFile().createSymbolIndirection(self);
     }
@@ -1390,9 +1445,18 @@ fn scanRelocs(self: *Elf) !void {
     if (self.linkerDefinedPtr()) |obj| {
         try obj.asFile().createSymbolIndirection(self);
     }
-    if (self.got.flags.needs_tlsld) {
+    if (self.got.flags.needs_tlsld and self.got.tlsld_index == null) {
         log.debug("program needs TLSLD", .{});
         try self.got.addTlsLdSymbol(self);
+    }
+}
+
+/// Keeps only the names of the symbols that an earlier flush added to `dynsym`. This one adds all others again.
+fn resetDynStrtab(self: *Elf) !void {
+    if (self.dynsym.entries.items.len == 0) return;
+    self.dynstrtab.shrinkRetainingCapacity(1);
+    for (self.dynsym.entries.items) |*entry| {
+        entry.off = try self.insertDynString(self.symbol(entry.ref).?.name(self));
     }
 }
 
@@ -1827,8 +1891,13 @@ pub fn finalizeMergeSections(self: *Elf) !void {
 pub fn updateMergeSectionSizes(self: *Elf) !void {
     for (self.merge_sections.items) |*msec| {
         msec.updateSize();
+        // An earlier flush put it after the atoms of that time.
+        if (msec.is_allocated) {
+            self.sections.items(.shdr)[msec.output_section_index].sh_size = self.sectionSize(msec.output_section_index);
+        }
     }
     for (self.merge_sections.items) |*msec| {
+        msec.is_allocated = true;
         const shdr = &self.sections.items(.shdr)[msec.output_section_index];
         const offset = msec.alignment.forward(shdr.sh_size);
         const padding = offset - shdr.sh_size;
@@ -2251,6 +2320,7 @@ fn setDynamicSection(self: *Elf, rpaths: []const []const u8) !void {
 
     const shared_objects = self.shared_objects.values();
 
+    self.dynamic.needed.clearRetainingCapacity();
     for (shared_objects) |index| {
         const shared_object = self.file(index).?.shared_object;
         if (!shared_object.alive) continue;
@@ -2419,6 +2489,7 @@ pub fn sortShdrs(
     shstrtab: []const u8,
     merge_sections: []Merge.Section,
     comdat_group_sections: []GroupSection,
+    thunks: []Thunk,
     zig_object_ptr: ?*ZigObject,
     files: std.MultiArrayList(File.Entry),
 ) !void {
@@ -2477,6 +2548,10 @@ pub fn sortShdrs(
 
     for (merge_sections) |*msec| {
         msec.output_section_index = backlinks[msec.output_section_index];
+    }
+
+    for (thunks) |*th| {
+        th.output_section_index = backlinks[th.output_section_index];
     }
 
     const slice = sections.slice();
@@ -2568,14 +2643,13 @@ fn updateSectionSizes(self: *Elf) !void {
             if (!atom_list.dirty) continue;
 
             // Create jump/branch range extenders if needed.
+            const first_thunk = self.thunks.items.len;
             try self.createThunks(atom_list);
             try atom_list.allocate(self);
             atom_list.dirty = false;
-        }
 
-        // This might not be needed if there was a link from Atom/Thunk to AtomList.
-        for (self.thunks.items) |*th| {
-            th.value += slice.items(.atom_list_2)[th.output_section_index].value;
+            // This might not be needed if there was a link from Atom/Thunk to AtomList.
+            for (self.thunks.items[first_thunk..]) |*th| th.value += atom_list.value;
         }
     }
 

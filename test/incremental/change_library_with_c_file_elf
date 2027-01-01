@@ -1,0 +1,53 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip aarch64-macos-incremental-selfhosted-old-pie
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+#skip wasm32-wasi-none-incremental-llvm-old-nopic
+#lib {
+-fno-new-linker
+text.c
+-Mroot=main.zig
+#}
+#write text.c {
+const char *text(void) {
+    return "text";
+}
+#}
+#write main.zig {
+extern fn text() [*:0]const u8;
+export fn first() [*:0]const u8 {
+    return text();
+}
+#}
+#update
+#check errors {
+#}
+#write main.zig {
+extern fn text() [*:0]const u8;
+var number: u32 = 1;
+noinline fn add(pointer: *u32) void {
+    pointer.* += 1;
+}
+export fn first() [*:0]const u8 {
+    add(&number);
+    return text();
+}
+export fn second() *u32 {
+    return &number;
+}
+#}
+#update {
+add a function and a variable#}
+#check errors {
+#}
+#write main.zig {
+extern fn text() [*:0]const u8;
+export fn first() [*:0]const u8 {
+    return text();
+}
+#}
+#update {
+remove them again#}
+#check errors {
+#}

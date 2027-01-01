@@ -41,6 +41,7 @@ pub fn flushStaticLib(elf_file: *Elf, comp: *Compilation) !void {
             elf_file.shstrtab.items,
             elf_file.merge_sections.items,
             elf_file.group_sections.items,
+            elf_file.thunks.items,
             elf_file.zigObjectPtr(),
             elf_file.files,
         );
@@ -182,9 +183,16 @@ pub fn flushObject(elf_file: *Elf, comp: *Compilation) !void {
         elf_file.shstrtab.items,
         elf_file.merge_sections.items,
         elf_file.group_sections.items,
+        elf_file.thunks.items,
         elf_file.zigObjectPtr(),
         elf_file.files,
     );
+    // An earlier update filled them, too.
+    for (elf_file.sections.items(.shdr), elf_file.sections.items(.atom_list)) |*shdr, *atom_list| {
+        if (shdr.sh_type != elf.SHT_RELA) continue;
+        shdr.sh_size = 0;
+        atom_list.clearRetainingCapacity();
+    }
     if (elf_file.zigObjectPtr()) |zig_object| {
         try zig_object.addAtomsToRelaSections(elf_file);
     }

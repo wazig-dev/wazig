@@ -3331,6 +3331,10 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
     } else {
         // This is an incremental build, and not its first update.
         assert(comp.config.incremental);
+        if (comp.bin_file.?.mustRestart()) {
+            comp.restart_required = true;
+            return;
+        }
         switch (comp.bin_file.?.inputUpdateMode()) {
             .flush, .replace => try comp.queueCObjects(),
             .flush_same_files, .restart => |mode| {

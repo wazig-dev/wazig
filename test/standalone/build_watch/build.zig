@@ -3,9 +3,9 @@
 //! it. `compiler.zig` is in place of the compiler, and `main.zig` changes the source files.
 //!
 //! The test `library` uses the real compiler. A program gets the new code of a library and an object.
-//! The test `macho` does the same for macOS, and does not run the program. In the test `run`, a program
-//! runs before and after it is installed, also if a file of `findProgramLazy` changes. In the test `wit`,
-//! the WIT files of a component change.
+//! The test `old_linker` also has C files. The test `macho` is for macOS, and does not run the program. In
+//! the test `run`, a program runs before and after it is installed, also if a file of `findProgramLazy`
+//! changes. In the test `wit`, the WIT files of a component change.
 //!
 //! In the test `refused`, `zig build` shows the message of a compiler that refuses its arguments, also
 //! if the compiler ends before `zig build` has written to it.
@@ -27,7 +27,8 @@ pub fn build(b: *std.Build) void {
     const main = addProgram(b, "main", b.path("main.zig"));
     const maker = addProgram(b, "maker", std.Build.LazyPath.zig_lib.path(b, "compiler/Maker.zig"));
     const compiler = addProgram(b, "compiler", b.path("compiler.zig"));
-    for ([_][]const u8{ "watch", "server", "library", "run", "macho", "wit", "refused", "exit" }) |test_name| {
+    for ([_][]const u8{ "watch", "server", "library", "old_linker", "run", "macho", "wit", "refused", "exit" }) |test_name| {
+        if (std.mem.eql(u8, test_name, "old_linker") and builtin.os.tag != .linux) continue;
         const run = b.addRunArtifact(main);
         run.addArtifactArg(maker);
         run.addArtifactArg(compiler);

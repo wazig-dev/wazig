@@ -1031,6 +1031,7 @@ pub const CopyRelSection = struct {
 
     pub fn updateSectionSize(copy_rel: CopyRelSection, shndx: u32, elf_file: *Elf) !void {
         const shdr = &elf_file.sections.items(.shdr)[shndx];
+        shdr.sh_size = 0;
         for (copy_rel.symbols.items) |ref| {
             const symbol = elf_file.symbol(ref).?;
             const shared_object = symbol.file(elf_file).?.shared_object;
@@ -1165,6 +1166,7 @@ pub const HashSection = struct {
     }
 
     pub fn generate(hs: *HashSection, elf_file: *Elf) !void {
+        hs.buffer.clearRetainingCapacity();
         if (elf_file.dynsym.count() == 1) return;
 
         const comp = elf_file.base.comp;
@@ -1321,7 +1323,9 @@ pub const GnuHashSection = struct {
 pub const VerneedSection = struct {
     verneed: std.ArrayList(elf.Elf64_Verneed) = .empty,
     vernaux: std.ArrayList(elf.Vernaux) = .empty,
-    index: elf.Versym = .{ .VERSION = elf.Versym.GLOBAL.VERSION + 1, .HIDDEN = false },
+    index: elf.Versym = first_index,
+
+    const first_index: elf.Versym = .{ .VERSION = elf.Versym.GLOBAL.VERSION + 1, .HIDDEN = false };
 
     pub fn deinit(vern: *VerneedSection, allocator: Allocator) void {
         vern.verneed.deinit(allocator);
@@ -1329,6 +1333,10 @@ pub const VerneedSection = struct {
     }
 
     pub fn generate(vern: *VerneedSection, elf_file: *Elf) !void {
+        vern.verneed.clearRetainingCapacity();
+        vern.vernaux.clearRetainingCapacity();
+        vern.index = first_index;
+
         const dynsyms = elf_file.dynsym.entries.items;
         var versyms = elf_file.versym.items;
 

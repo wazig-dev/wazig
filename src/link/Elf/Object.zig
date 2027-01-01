@@ -592,6 +592,7 @@ fn filterRelocs(
 pub fn scanRelocs(self: *Object, elf_file: *Elf, undefs: anytype) !void {
     const comp = elf_file.base.comp;
     const gpa = comp.gpa;
+    self.num_dynrelocs = 0;
     for (self.atoms_indexes.items) |atom_index| {
         const atom_ptr = self.atom(atom_index) orelse continue;
         if (!atom_ptr.alive) continue;
@@ -983,6 +984,7 @@ pub fn convertCommonSymbols(self: *Object, elf_file: *Elf) !void {
         const esym = self.symtab.items[esym_idx];
         if (esym.st_shndx != elf.SHN_COMMON) continue;
         if (elf_file.resolver.get(resolv).?.file != self.index) continue;
+        if (sym.atom(elf_file) != null) continue; // An earlier flush did it.
 
         const comp = elf_file.base.comp;
         const gpa = comp.gpa;

@@ -1,0 +1,157 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip aarch64-macos-incremental-selfhosted-old-pie
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+#skip wasm32-wasi-none-incremental-llvm-old-nopic
+#exe {
+-fno-new-linker
+-Mroot=main.zig
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+/// Prints the callers of this function up to `main`.
+noinline fn trace() !void {
+    var self_info: std.debug.SelfInfo = .init;
+    const gpa = std.debug.getDebugInfoAllocator();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    var symbols: std.ArrayList(std.debug.Symbol) = .empty;
+
+    var addresses: [32]usize = undefined;
+    const stack = std.debug.captureCurrentStackTrace(.{ .first_address = @returnAddress() }, &addresses);
+    for (stack.return_addresses) |address| {
+        try self_info.getSymbols(io, arena.allocator(), arena.allocator(), address - 1, true, &symbols);
+        if (std.mem.eql(u8, symbols.items[symbols.items.len - 1].name orelse "", "main")) break;
+    }
+
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    for (symbols.items) |symbol| try w.interface.print("{s}:{d};", .{ symbol.name.?, symbol.source_location.?.line });
+    try w.interface.writeAll("\n");
+}
+
+/// The test runner executes a file descriptor, whose name is no use for finding the debug info (31 is AT_EXECFN).
+fn openable() void {
+    const linux = std.os.linux;
+    const name: [*:0]const u8 = @ptrFromInt(linux.getauxval(31));
+    if (!std.mem.startsWith(u8, std.mem.span(name), "/dev/fd/")) return;
+    const none = [_:null]?[*:0]const u8{};
+    _ = linux.execve("/proc/self/exe", &none, &none);
+}
+
+noinline fn a() !void {
+    try trace();
+}
+pub fn main() !void {
+    openable();
+    try a();
+}
+#}
+#update
+#check stdout {
+a:33;main:37;
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+/// Prints the callers of this function up to `main`.
+noinline fn trace() !void {
+    var self_info: std.debug.SelfInfo = .init;
+    const gpa = std.debug.getDebugInfoAllocator();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    var symbols: std.ArrayList(std.debug.Symbol) = .empty;
+
+    var addresses: [32]usize = undefined;
+    const stack = std.debug.captureCurrentStackTrace(.{ .first_address = @returnAddress() }, &addresses);
+    for (stack.return_addresses) |address| {
+        try self_info.getSymbols(io, arena.allocator(), arena.allocator(), address - 1, true, &symbols);
+        if (std.mem.eql(u8, symbols.items[symbols.items.len - 1].name orelse "", "main")) break;
+    }
+
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    for (symbols.items) |symbol| try w.interface.print("{s}:{d};", .{ symbol.name.?, symbol.source_location.?.line });
+    try w.interface.writeAll("\n");
+}
+
+/// The test runner executes a file descriptor, whose name is no use for finding the debug info (31 is AT_EXECFN).
+fn openable() void {
+    const linux = std.os.linux;
+    const name: [*:0]const u8 = @ptrFromInt(linux.getauxval(31));
+    if (!std.mem.startsWith(u8, std.mem.span(name), "/dev/fd/")) return;
+    const none = [_:null]?[*:0]const u8{};
+    _ = linux.execve("/proc/self/exe", &none, &none);
+}
+
+noinline fn a() !void {
+    try trace();
+}
+noinline fn b() !void {
+    try trace();
+}
+pub fn main() !void {
+    openable();
+    try a();
+    try b();
+}
+#}
+#update {
+add a function#}
+#check stdout {
+a:33;main:40;
+b:36;main:41;
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+/// Prints the callers of this function up to `main`.
+noinline fn trace() !void {
+    var self_info: std.debug.SelfInfo = .init;
+    const gpa = std.debug.getDebugInfoAllocator();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    var symbols: std.ArrayList(std.debug.Symbol) = .empty;
+
+    var addresses: [32]usize = undefined;
+    const stack = std.debug.captureCurrentStackTrace(.{ .first_address = @returnAddress() }, &addresses);
+    for (stack.return_addresses) |address| {
+        try self_info.getSymbols(io, arena.allocator(), arena.allocator(), address - 1, true, &symbols);
+        if (std.mem.eql(u8, symbols.items[symbols.items.len - 1].name orelse "", "main")) break;
+    }
+
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    for (symbols.items) |symbol| try w.interface.print("{s}:{d};", .{ symbol.name.?, symbol.source_location.?.line });
+    try w.interface.writeAll("\n");
+}
+
+/// The test runner executes a file descriptor, whose name is no use for finding the debug info (31 is AT_EXECFN).
+fn openable() void {
+    const linux = std.os.linux;
+    const name: [*:0]const u8 = @ptrFromInt(linux.getauxval(31));
+    if (!std.mem.startsWith(u8, std.mem.span(name), "/dev/fd/")) return;
+    const none = [_:null]?[*:0]const u8{};
+    _ = linux.execve("/proc/self/exe", &none, &none);
+}
+
+noinline fn a() !void {
+    var sum: u64 = 1;
+    inline for (0..100) |i| sum = sum *% 3 +% i;
+    if (sum == 0) return error.Zero;
+    try trace();
+}
+noinline fn b() !void {
+    try trace();
+}
+pub fn main() !void {
+    openable();
+    try a();
+    try b();
+}
+#}
+#update {
+make the first function much larger#}
+#check stdout {
+a:36;main:43;
+b:39;main:44;
+#}
