@@ -8,6 +8,7 @@ const assert = std.debug.assert;
 const fatal = std.process.fatal;
 const Configuration = std.Build.Configuration;
 
+pub const Changes = @import("Watch/Changes.zig");
 const FsEvents = @import("Watch/FsEvents.zig");
 const Step = @import("Step.zig");
 const Maker = @import("../Maker.zig");
@@ -22,8 +23,7 @@ generation: Generation,
 maker: *Maker,
 /// Whether `wait` still looks at what changed before the last `update`. Steps could have done that.
 after_update: bool = false,
-/// Whether `startsBuild` printed the warning after the last `update`.
-has_warned: bool = false,
+changes: Changes,
 
 pub const have_impl = Os != void;
 
@@ -41,19 +41,11 @@ const StepSet = std.array_hash_map.Auto(Configuration.Step.Index, Generation);
 fn PathTable(comptime Id: type) type {
     return std.array_hash_map.Custom(Cache.Path, struct {
         dir: Input(Id),
+        /// False after the `update` that added it. Nothing noticed changes before that.
+        is_new: bool = true,
         steps: StepSet,
-        replacements: Replacements = .{},
     }, Cache.Path.TableAdapter, false);
 }
-
-/// The builds that started because an input directory was replaced during the last one. Without a limit, a
-/// step that replaces its own input each time would never be done.
-const Replacements = struct {
-    /// Since the last change that was certainly not made by a step.
-    count: u8 = 0,
-    /// High at first, because somebody else can also replace a directory during several builds.
-    max: u8 = 10,
-};
 
 fn Input(comptime Id: type) type {
     return union(enum) {
@@ -224,6 +216,7 @@ const Os = switch (builtin.os.tag) {
                 },
                 .generation = 0,
                 .maker = maker,
+                .changes = .{ .maker = maker },
             };
         }
 
@@ -246,7 +239,6 @@ const Os = switch (builtin.os.tag) {
 
         /// Returns null if nothing changed that matters.
         fn markDirtySteps(w: *Watch, group: Group, fan_fd: posix.fd_t) !?WaitResult {
-            const maker = w.maker;
             const fanotify = std.os.linux.fanotify;
             const M = fanotify.event_metadata;
             var events_buf: [256 + 4096]u8 = undefined;
@@ -285,9 +277,9 @@ const Os = switch (builtin.os.tag) {
                             if (dir.reaction_set.count() == 0) continue;
                             var any_dirty = result == .dirty;
                             if (dir.reaction_set.getPtr(".")) |glob_set|
-                                any_dirty = try markStepSetDirty(maker, glob_set, any_dirty);
+                                any_dirty = try markStepSetDirty(w, glob_set, any_dirty);
                             if (dir.reaction_set.getPtr(file_name)) |step_set|
-                                any_dirty = try markStepSetDirty(maker, step_set, any_dirty);
+                                any_dirty = try markStepSetDirty(w, step_set, any_dirty);
                             result = if (any_dirty) .dirty else .clean;
                         },
                         else => |t| std.log.warn("unexpected fanotify event '{t}'", .{t}),
@@ -455,7 +447,7 @@ const Os = switch (builtin.os.tag) {
             for (steps) |step_index| {
                 const step = maker.stepByIndex(step_index);
                 for (step.inputs.table.keys(), step.inputs.table.values()) |path, *files| {
-                    const id = try addInput(w, path, step_index) orelse continue;
+                    const id = try addInput(w, path, files.items, step_index) orelse continue;
                     try addReactions(w, &w.os.handle_table.getPtr(id).?.reaction_set, files.items, step_index);
                 }
             }
@@ -485,7 +477,7 @@ const Os = switch (builtin.os.tag) {
                     -1;
                 var events_len = try std.posix.poll(w.os.poll_fds.values(), 0);
                 if (events_len == 0) {
-                    w.after_update = false;
+                    if (try finishUpdate(w)) |result| return result;
                     events_len = try std.posix.poll(w.os.poll_fds.values(), timeout_ms);
                 }
                 if (events_len == 0)
@@ -657,6 +649,7 @@ const Os = switch (builtin.os.tag) {
                 },
                 .generation = 0,
                 .maker = maker,
+                .changes = .{ .maker = maker },
             };
         }
 
@@ -798,8 +791,6 @@ const Os = switch (builtin.os.tag) {
 
         /// Returns null if nothing changed that matters.
         fn markDirtySteps(w: *Watch, dir: *Directory) !?WaitResult {
-            const maker = w.maker;
-
             const is_input = dir.reaction_set.count() > 0;
             var any_dirty = false;
             // There were more changes than fit in the buffer.
@@ -820,9 +811,9 @@ const Os = switch (builtin.os.tag) {
                 const FILE_ACTION_MODIFIED = 3;
                 if (notify.Action != FILE_ACTION_MODIFIED and isPart(dir, file_name)) w.os.parents_changed = true;
                 if (dir.reaction_set.getPtr(".")) |glob_set|
-                    any_dirty = try markStepSetDirty(maker, glob_set, any_dirty);
+                    any_dirty = try markStepSetDirty(w, glob_set, any_dirty);
                 if (dir.reaction_set.getPtr(file_name)) |step_set|
-                    any_dirty = try markStepSetDirty(maker, step_set, any_dirty);
+                    any_dirty = try markStepSetDirty(w, step_set, any_dirty);
                 if (notify.NextEntryOffset == 0)
                     break;
 
@@ -841,7 +832,7 @@ const Os = switch (builtin.os.tag) {
             for (steps) |step_index| {
                 const step = maker.stepByIndex(step_index);
                 for (step.inputs.table.keys(), step.inputs.table.values()) |path, *files| {
-                    const id = try addInput(w, path, step_index) orelse continue;
+                    const id = try addInput(w, path, files.items, step_index) orelse continue;
                     // `wait` notices it if the directory was deleted.
                     const dir = w.os.handle_table.get(id) orelse continue;
                     try addReactions(w, &dir.reaction_set, files.items, step_index);
@@ -867,8 +858,6 @@ const Os = switch (builtin.os.tag) {
                 if (w.os.parents_changed) {
                     try watchParents(w);
                     if (try markReplaced(w)) |result| return result;
-                    // Something was replaced, but does not start a build.
-                    if (w.os.parents_changed) try watchParents(w);
                 }
                 // Starting to listen resets the event, so look at all directories again after that.
                 var restarted = false;
@@ -904,7 +893,7 @@ const Os = switch (builtin.os.tag) {
                     }
                 }
                 if (restarted) continue;
-                w.after_update = false;
+                if (try finishUpdate(w)) |result| return result;
                 try io.checkCancel();
                 if (timed_out) return .timeout;
                 const interval: ?windows.LARGE_INTEGER = if (deadline.toDurationFromNow(io)) |duration|
@@ -928,7 +917,8 @@ const Os = switch (builtin.os.tag) {
             /// Empirically the dir has to stay open or else no events are triggered.
             /// Or one of the values below.
             dir_fd: i32,
-            replacements: Replacements = .{},
+            /// As in `PathTable`.
+            is_new: bool = true,
         }),
 
         const missing = -1;
@@ -960,6 +950,7 @@ const Os = switch (builtin.os.tag) {
                 },
                 .generation = 0,
                 .maker = maker,
+                .changes = .{ .maker = maker },
             };
         }
 
@@ -1062,6 +1053,7 @@ const Os = switch (builtin.os.tag) {
                 for (step.inputs.table.keys(), step.inputs.table.values()) |path, *files| {
                     const index = try addDir(w, path, .input);
                     for (files.items) |basename| try addReaction(w, index, basename, step_index);
+                    if (handles.items(.is_new)[index]) try w.changes.addNewInput(path, files.items, step_index);
 
                     var child = path;
                     while (child.dirname()) |parent| : (child = parent) {
@@ -1075,6 +1067,7 @@ const Os = switch (builtin.os.tag) {
                 // Remove marks for files that are no longer inputs.
                 var i: usize = 0;
                 while (i < handles.len) {
+                    handles.items(.is_new)[i] = false;
                     {
                         const reaction_set = &handles.items(.rs)[i];
                         var step_set_i: usize = 0;
@@ -1118,10 +1111,8 @@ const Os = switch (builtin.os.tag) {
                 // It can change again while the steps run, so watch it from now on.
                 if (dir_fd.* >= 0) Io.Threaded.closeFd(dir_fd.*);
                 dir_fd.* = openDir(w, path) catch unwatchable;
-                const replacements = &handles.items(.replacements)[i];
-                if (!startsBuild(w, path, replacements, reaction_set.values()[0].keys()[0])) continue;
                 var any_dirty = result == .dirty;
-                for (reaction_set.values()) |*step_set| any_dirty = try markStepSetDirty(w.maker, step_set, any_dirty);
+                for (reaction_set.values()) |*step_set| any_dirty = try markStepSetDirty(w, step_set, any_dirty);
                 result = if (any_dirty) .dirty else .clean;
             }
             if (result) |r| return r;
@@ -1131,7 +1122,7 @@ const Os = switch (builtin.os.tag) {
             timespec_buffer = .{ .sec = 0, .nsec = 0 };
             var n = try Io.Kqueue.kevent(w.os.kq_fd, &.{}, &event_buffer, &timespec_buffer);
             if (n == 0) {
-                w.after_update = false;
+                if (try finishUpdate(w)) |r| return r;
                 n = try Io.Kqueue.kevent(w.os.kq_fd, &.{}, &event_buffer, timeout.toTimespec(&timespec_buffer));
             }
             if (n == 0) return .timeout;
@@ -1153,15 +1144,15 @@ const Os = switch (builtin.os.tag) {
                 // If we knew the basename of the changed file, here we would
                 // mark only the step set dirty, and possibly the glob set:
                 //if (reaction_set.getPtr(".")) |glob_set|
-                //    any_dirty = try markStepSetDirty(maker, glob_set, any_dirty);
+                //    any_dirty = try markStepSetDirty(w, glob_set, any_dirty);
                 //if (reaction_set.getPtr(file_name)) |step_set|
-                //    any_dirty = try markStepSetDirty(maker, step_set, any_dirty);
+                //    any_dirty = try markStepSetDirty(w, step_set, any_dirty);
                 // However we don't know the file name so just mark all the
                 // sets dirty for this directory. The next `wait` looks at its
                 // subdirectories.
                 for (reaction_set.keys(), reaction_set.values()) |basename, *step_set| {
                     if (std.mem.eql(u8, basename, "..")) continue;
-                    any_dirty = try markStepSetDirty(w.maker, step_set, any_dirty);
+                    any_dirty = try markStepSetDirty(w, step_set, any_dirty);
                 }
             }
             return any_dirty;
@@ -1177,6 +1168,7 @@ const Os = switch (builtin.os.tag) {
                 .dir_table = undefined,
                 .generation = undefined,
                 .maker = maker,
+                .changes = .{ .maker = maker },
             };
         }
         fn deinit(w: *Watch) void {
@@ -1248,7 +1240,12 @@ fn warnOrFail(path: Cache.Path, err: anyerror) void {
 }
 
 /// Returns the key in `handle_table`, or null if there is no directory that can be watched.
-fn addInput(w: *Watch, path: Cache.Path, step_index: Configuration.Step.Index) Allocator.Error!?Os.Id {
+fn addInput(
+    w: *Watch,
+    path: Cache.Path,
+    basenames: []const []const u8,
+    step_index: Configuration.Step.Index,
+) Changes.Error!?Os.Id {
     const gpa = w.maker.gpa;
     const gop = try w.os.paths.getOrPut(gpa, path);
     if (!gop.found_existing) {
@@ -1256,6 +1253,7 @@ fn addInput(w: *Watch, path: Cache.Path, step_index: Configuration.Step.Index) A
         w.os.parents_changed = true;
     }
     try gop.value_ptr.steps.put(gpa, step_index, w.generation);
+    if (gop.value_ptr.is_new) try w.changes.addNewInput(path, basenames, step_index);
     return switch (gop.value_ptr.dir) {
         .id => |id| id,
         .missing => null,
@@ -1289,7 +1287,7 @@ fn addReactions(
 }
 
 /// Marks the steps of paths that do not lead to the same directory as before. Returns null if there are none.
-fn markReplaced(w: *Watch) (Allocator.Error || error{MustReconfigure})!?WaitResult {
+fn markReplaced(w: *Watch) MarkError!?WaitResult {
     var result: ?WaitResult = null;
     for (w.os.paths.keys(), w.os.paths.values()) |path, *input| {
         const is_current = switch (input.dir) {
@@ -1301,34 +1299,15 @@ fn markReplaced(w: *Watch) (Allocator.Error || error{MustReconfigure})!?WaitResu
         // It can change again while the steps run, so watch it from now on.
         input.dir = findInput(w, path);
         w.os.parents_changed = true;
-        if (!startsBuild(w, path, &input.replacements, input.steps.keys()[0])) {
-            // There is no `update` that adds the reactions to the new directory.
-            if (input.dir == .id) for (input.steps.keys()) |step_index| {
-                const files = w.maker.stepByIndex(step_index).inputs.table.get(path) orelse continue;
-                try addReactions(w, &getDir(w, input.dir.id).reaction_set, files.items, step_index);
-            };
-            continue;
-        }
-        const any_dirty = try markStepSetDirty(w.maker, &input.steps, result == .dirty);
+        // If that does not start a build, there is no `update` that adds the reactions to the new directory.
+        if (input.dir == .id) for (input.steps.keys()) |step_index| {
+            const files = w.maker.stepByIndex(step_index).inputs.table.get(path) orelse continue;
+            try addReactions(w, &getDir(w, input.dir.id).reaction_set, files.items, step_index);
+        };
+        const any_dirty = try markStepSetDirty(w, &input.steps, result == .dirty);
         result = if (any_dirty) .dirty else .clean;
     }
     return result;
-}
-
-/// Whether the directory at `path`, which was replaced, starts a build. `step_index` is a step that uses it.
-fn startsBuild(w: *Watch, path: Cache.Path, replacements: *Replacements, step_index: Configuration.Step.Index) bool {
-    if (!w.after_update) return true;
-    if (replacements.count < replacements.max) {
-        replacements.count += 1;
-        return true;
-    }
-    replacements.max = 1; // It is the same after each change.
-    if (w.has_warned) return false;
-    w.has_warned = true;
-    const c = &w.maker.scanned_config.configuration;
-    std.log.warn("{f} was replaced during each of the last builds, maybe by a step that uses it, such as '{s}'; " ++
-        "waiting for another change", .{ path, step_index.ptr(c).name.slice(c) });
-    return false;
 }
 
 /// Removes the steps that were not added in this generation.
@@ -1360,6 +1339,7 @@ fn removeOldPaths(w: *Watch) bool {
     while (i > 0) {
         i -= 1;
         const input = &paths.values()[i];
+        input.is_new = false;
         removeOldSteps(w, &input.steps);
         if (input.steps.count() > 0) continue;
         input.steps.deinit(w.maker.gpa);
@@ -1471,19 +1451,47 @@ fn readLink(w: *Watch, arena: Allocator, path: Cache.Path) ![]const u8 {
     return arena.dupe(u8, buffer[0..len]);
 }
 
-fn markStepSetDirty(maker: *Maker, step_set: *StepSet, any_dirty: bool) error{MustReconfigure}!bool {
+const MarkError = Changes.Error || error{MustReconfigure};
+
+fn markStepSetDirty(w: *Watch, step_set: *StepSet, any_dirty: bool) MarkError!bool {
     var this_any_dirty = false;
     for (step_set.keys()) |step_index| {
-        const step = maker.stepByIndex(step_index);
-        if (try maker.invalidateResult(step)) this_any_dirty = true;
+        if (try markStepDirty(w, step_index)) this_any_dirty = true;
     }
     return any_dirty or this_any_dirty;
 }
 
+/// Returns false if the step already was dirty, or if only `finishUpdate` can tell.
+fn markStepDirty(w: *Watch, step_index: Configuration.Step.Index) MarkError!bool {
+    const step = w.maker.stepByIndex(step_index);
+    if (!w.after_update) {
+        w.changes.addOther(step_index);
+    } else if (step.state == .precheck_done or try w.changes.addSuspect(step_index)) {
+        return false;
+    }
+    return w.maker.invalidateResult(step);
+}
+
+/// For `wait`, when it knows all changes that were made before `update`. Returns null if they do not matter.
+fn finishUpdate(w: *Watch) MarkError!?WaitResult {
+    if (!w.after_update) return null;
+    w.after_update = false;
+    const changes = &w.changes;
+    defer changes.finish();
+    var any_dirty = false;
+    for (changes.suspects.keys()) |step_index| {
+        const step = w.maker.stepByIndex(step_index);
+        if (step.state == .precheck_done or !try changes.judge(step_index)) continue;
+        if (try w.maker.invalidateResult(step)) any_dirty = true;
+    }
+    if (any_dirty) return .dirty;
+    return if (changes.delayed.count() > 0) .clean else null; // `wait` has to use another timeout.
+}
+
 pub fn update(w: *Watch, steps: []const Configuration.Step.Index) !void {
     try Os.update(w, steps);
+    w.changes.reset();
     w.after_update = true;
-    w.has_warned = false;
 }
 
 pub const Timeout = union(enum) {
@@ -1524,19 +1532,30 @@ pub const WaitResult = enum {
 
 /// May return `error.MustReconfigure`.
 pub fn wait(w: *Watch, timeout: Timeout) !WaitResult {
-    const result = try Os.wait(w, timeout);
-    if (result == .dirty and !w.after_update) switch (builtin.os.tag) {
-        .linux, .windows => for (w.os.paths.values()) |*input| {
-            input.replacements.count = 0;
-        },
-        .macos => {},
-        else => for (w.os.handles.items(.replacements)) |*replacements| {
-            replacements.count = 0;
-        },
+    const unwatched = &w.changes.unwatched;
+    if (unwatched.count() > 0) {
+        defer unwatched.clearRetainingCapacity();
+        var any_dirty = false;
+        for (unwatched.keys()) |step_index| {
+            if (try markStepDirty(w, step_index)) any_dirty = true;
+        }
+        return if (any_dirty) .dirty else .clean;
+    }
+    const delayed = &w.changes.delayed;
+    const is_delayed = timeout == .none and delayed.count() > 0;
+    var result = try Os.wait(w, if (is_delayed) .{ .ms = 5000 } else timeout);
+    if (is_delayed and result == .timeout) {
+        w.changes.countDelayed();
+        result = .dirty;
+    }
+    if (result == .dirty) for ([_]*Changes.StepSet{ delayed, &w.changes.postponed }) |steps| {
+        defer steps.clearRetainingCapacity();
+        for (steps.keys()) |step_index| _ = try w.maker.invalidateResult(w.maker.stepByIndex(step_index));
     };
     return result;
 }
 
 pub fn deinit(w: *Watch) void {
+    w.changes.deinit();
     Os.deinit(w);
 }

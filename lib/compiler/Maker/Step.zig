@@ -52,6 +52,9 @@ dependants: std.ArrayList(Configuration.Step.Index) = .empty,
 /// Populated within `make`. Implementation may choose to clear and repopulate,
 /// retain previous value, or update.
 inputs: Inputs = .init,
+/// When `make` was called, and when it was done. Only if `Maker.watch`. See `Watch.Changes.now`.
+start: i64 = 0,
+end: i64 = 0,
 pending_deps: u32 = undefined,
 
 /// Array list and internal memory owned by process arena.

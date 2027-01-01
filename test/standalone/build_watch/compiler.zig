@@ -1,6 +1,7 @@
 //! In place of the compiler. For `app`, it only writes the source files to `seen`, and then does what
 //! `src/main.zig` says. It runs the real compiler for the build script. It is also the generator.
 //! For `many files`, it writes more files than Windows can report at once. For `slow`, it takes some time.
+//! For `+path`, it also reads that file. With the argument `gate`, it waits while `main.zig` changes files.
 //! It refuses a program with the name `refused` at once.
 
 const std = @import("std");
@@ -14,6 +15,7 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     if (std.mem.eql(u8, args[1], "generate")) return generate(io, arena);
+    if (std.mem.eql(u8, args[1], "gate")) return gate(io, arena, args[2]);
 
     const is_app = for (args) |arg| {
         if (std.mem.eql(u8, arg, "refused")) std.process.fatal("no such option", .{});
@@ -56,7 +58,8 @@ pub fn main(init: std.process.Init) !void {
         };
         var inputs: std.ArrayList(u8) = .empty;
         // The compiler also sends imports that do not exist.
-        for (source_paths ++ .{ "src/main.zig/missing.zig", "src/missing/missing.zig" }, 0..) |path, i| {
+        const missing_paths = [_][]const u8{ "src/main.zig/missing.zig", "src/missing/missing.zig" };
+        for (try std.mem.concat(arena, []const u8, &.{ try getSourcePaths(io, arena), &missing_paths }), 0..) |path, i| {
             if (i != 0) try inputs.append(arena, 0);
             try inputs.append(arena, @backingInt(std.zig.Server.Message.PathPrefix.build_root) + 1);
             try inputs.appendSlice(arena, path);
@@ -85,18 +88,50 @@ fn generate(io: Io, arena: std.mem.Allocator) !void {
         try cwd.createDirPath(io, "data/input");
         try cwd.writeFile(io, .{ .sub_path = "data/input/file", .data = input });
     }
+    if (std.mem.find(u8, input, "write file") != null) {
+        try cwd.writeFile(io, .{ .sub_path = "unwatched/new", .data = input });
+        try cwd.rename("unwatched/new", cwd, "data/input/file", io);
+    }
+    if (std.mem.find(u8, input, "count") != null) {
+        try cwd.writeFile(io, .{ .sub_path = "unwatched/new", .data = try arena.print("{s}.", .{input}) });
+        try cwd.rename("unwatched/new", cwd, "data/input/file", io);
+    }
+}
+
+/// Runs at the end of a build. `main.zig` waits for the new line in `gates`, then it changes files, and then it
+/// deletes `closed`.
+fn gate(io: Io, arena: std.mem.Allocator, value: []const u8) !void {
+    const cwd: Io.Dir = .cwd();
+    const gates = try cwd.readFileAlloc(io, "unwatched/gates", arena, .unlimited);
+    const line = try arena.print("{s}{s}", .{ gates, value });
+    try cwd.writeFile(io, .{ .sub_path = "unwatched/gates", .data = line });
+    for (0..3000) |_| {
+        cwd.access(io, "unwatched/closed", .{}) catch break;
+        try io.sleep(.fromMilliseconds(100), .awake);
+    }
+    try cwd.writeFile(io, .{ .sub_path = "unwatched/gates", .data = try arena.print("{s}\n", .{line}) });
+}
+
+fn getSourcePaths(io: Io, arena: std.mem.Allocator) ![]const []const u8 {
+    var paths: std.ArrayList([]const u8) = .empty;
+    try paths.appendSlice(arena, &source_paths);
+    const main_zig = Io.Dir.cwd().readFileAlloc(io, source_paths[0], arena, .unlimited) catch "";
+    var words = std.mem.tokenizeScalar(u8, main_zig, ' ');
+    while (words.next()) |word| if (word[0] == '+') try paths.append(arena, word[1..]);
+    return paths.items;
 }
 
 fn readSources(io: Io, arena: std.mem.Allocator) ![]const u8 {
     const cwd: Io.Dir = .cwd();
-    var contents: [source_paths.len][]const u8 = undefined;
-    for (&contents, source_paths) |*content, path| {
+    const paths = try getSourcePaths(io, arena);
+    const contents = try arena.alloc([]const u8, paths.len);
+    for (contents, paths) |*content, path| {
         content.* = cwd.readFileAlloc(io, path, arena, .unlimited) catch |err| switch (err) {
             error.FileNotFound => try arena.print("no {s}", .{path}),
             else => |e| return e,
         };
     }
-    const all = try std.mem.join(arena, "\n", &contents);
+    const all = try std.mem.join(arena, "\n", contents);
     try cwd.writeFile(io, .{ .sub_path = "seen", .data = all });
     return all;
 }

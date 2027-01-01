@@ -65,6 +65,9 @@ max_rss_mutex: Io.Mutex,
 skip_oom_steps: bool,
 unit_test_timeout_ns: ?u64,
 watch: bool,
+configuration_start: ?Watch.Changes.Time,
+/// It is kept when `build.zig` changes.
+configuration_history: *Watch.Changes.History,
 protocol_server: ?*AvoidableServer,
 protocol_server_mutex: Io.Mutex,
 web_server: ?*AvoidableWebServer,
@@ -766,8 +769,10 @@ pub fn main(init: process.Init.Minimal) !void {
     } else null;
     // Received while the server was about to configure again.
     var pending_message: ?Client.Message.Header = null;
+    var configuration_history: Watch.Changes.History = .{};
 
     configure: while (true) {
+        const configuration_start: ?Watch.Changes.Time = if (watch_flag or listen) try .get(&graph.cache) else null;
         // Set of files that, if modified, imply that recompiling and rerunning
         // configurer is needed.
         var configure_source_files: Cache.Manifest.SelfContainedFiles = .empty;
@@ -842,6 +847,8 @@ pub fn main(init: process.Init.Minimal) !void {
                 .unit_test_timeout_ns = test_timeout_ns,
 
                 .watch = watch_flag,
+                .configuration_start = configuration_start,
+                .configuration_history = &configuration_history,
                 .web_server = web_server,
                 .protocol_server = protocol_server,
                 .protocol_server_mutex = .init,
@@ -2472,6 +2479,7 @@ fn prepare(
     {
         const last_step = &maker.steps[maker.steps.len - 1];
         last_step.* = .{ .extended = .init(.top_level) };
+        if (maker.configuration_start) |start| last_step.start = start.now;
         try last_step.setWatchInputsFromManifestFiles(maker, configure_source_files, graph.cache.prefixes());
     }
 
@@ -2859,6 +2867,8 @@ fn makeStep(
             ) catch @panic("TODO propagate error when failing to send protocol message");
         };
 
+        if (maker.watch) make_step.start = Watch.Changes.now(io);
+
         const new_state: Step.State = for (deps) |dep_index| {
             const dep_make_step = maker.stepByIndex(dep_index);
             switch (@atomicLoad(Step.State, &dep_make_step.state, .monotonic)) {
@@ -2884,6 +2894,8 @@ fn makeStep(
             error.MakeSkipped => .skipped,
             error.Canceled => |e| return e,
         };
+
+        if (maker.watch) make_step.end = Watch.Changes.now(io);
 
         switch (new_state) {
             // The step did not run. If its dependency writes a file that the step used before, and
