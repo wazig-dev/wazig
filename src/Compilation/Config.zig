@@ -170,7 +170,9 @@ pub const ResolveError = error{
     DllExportFnsRequiresWindows,
     NewLinkerIncompatibleWithLld,
     NewLinkerIncompatibleObjectFormat,
+    NewLinkerLacksTargetSupport,
     NewLinkerIncompatibleWithSelfHostedBackend,
+    OldLinkerLacksTargetSupport,
     IncrementalMachOWithLlvm,
     IncrementalCoffWithLlvmRequiresLld,
     IncrementalAarch64MachODynamicLibrary,
@@ -530,8 +532,11 @@ pub fn resolve(options: Options) ResolveError!Config {
             break :b false;
         }
 
-        if (!target_util.hasNewLinker(target.ofmt)) {
-            if (options.use_new_linker == true) return error.NewLinkerIncompatibleObjectFormat;
+        if (!target_util.hasNewLinker(target)) {
+            if (options.use_new_linker == true) {
+                if (target.ofmt != .elf) return error.NewLinkerIncompatibleObjectFormat;
+                if (options.emit_bin) return error.NewLinkerLacksTargetSupport;
+            }
             break :b false;
         }
 
@@ -546,6 +551,13 @@ pub fn resolve(options: Options) ResolveError!Config {
 
         break :b options.incremental and target.ofmt != .macho;
     };
+
+    if (options.emit_bin and target.ofmt == .elf and !use_lld and !use_new_linker) {
+        const is_static_lib = options.output_mode == .Lib and link_mode == .static;
+        const is_self_hosted = options.have_zcu and !use_llvm;
+        if (!target_util.hasOldElfLinker(target, is_static_lib, is_self_hosted))
+            return error.OldLinkerLacksTargetSupport;
+    }
 
     const pie = b: {
         switch (options.output_mode) {

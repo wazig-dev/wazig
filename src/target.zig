@@ -302,11 +302,26 @@ pub fn preferNewLinkerOverLld(target: *const std.Target) bool {
     };
 }
 
-/// Returns `true` if `ofmt` has two linker implementations, so `-fnew-linker` is meaningful.
-pub fn hasNewLinker(ofmt: std.Target.ObjectFormat) bool {
-    return switch (ofmt) {
-        .elf, .macho => true,
+/// Returns `true` if the object format has two linker implementations, and the new one supports the CPU, so
+/// `-fnew-linker` is meaningful.
+pub fn hasNewLinker(target: *const std.Target) bool {
+    return switch (target.ofmt) {
+        .elf => switch (target.cpu.arch) {
+            .loongarch32, .loongarch64, .sparc64, .x86_64 => true,
+            else => false,
+        },
+        .macho => true,
         else => false,
+    };
+}
+
+/// Returns `true` if the old ELF linker supports the CPU. For a static library, it only has to read the objects.
+/// It can write big-endian files, but not read them, so it can only link the code of our own backend for them.
+pub fn hasOldElfLinker(target: *const std.Target, is_static_lib: bool, is_self_hosted: bool) bool {
+    return switch (target.cpu.arch) {
+        .aarch64, .riscv64, .x86_64 => true,
+        .aarch64_be => is_self_hosted,
+        else => is_static_lib and target.cpu.arch.endian() == .little,
     };
 }
 

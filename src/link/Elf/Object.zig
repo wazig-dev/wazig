@@ -138,6 +138,9 @@ pub fn parseCommon(
     if (!mem.eql(u8, self.header.?.e_ident[0..4], elf.MAGIC)) {
         return diags.failParse(path, "not an ELF file", .{});
     }
+    if (self.header.?.e_ident[elf.EI.DATA] == elf.ELFDATA2MSB) {
+        return diags.failParse(path, "the old ELF linker does not support big-endian files", .{});
+    }
 
     const em = target.toElfMachine();
     if (em != self.header.?.e_machine) {

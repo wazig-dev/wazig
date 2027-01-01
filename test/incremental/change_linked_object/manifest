@@ -4,6 +4,7 @@
 #skip x86_64-windows-none-incremental-selfhosted-old-pic
 #skip wasm32-wasi-none-incremental-selfhosted-old-nopic
 #skip wasm32-wasi-none-incremental-llvm-old-nopic
+#skip aarch64-linux-none-incremental-selfhosted-old-nopic
 
 #write x.o a.o
 #exe {

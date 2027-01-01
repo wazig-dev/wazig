@@ -2,9 +2,9 @@ name: aarch64 Backend CI
 
 # Builds the compiler without LLVM on arm64 Linux, runs the behavior tests with the self-hosted
 # aarch64 backend, then has that backend build `wazigb` itself and tests the result. The Linux job
-# also compiles the behavior tests and `wazigb` for aarch64-macos, so that pull requests need no
-# macOS runner, which GitHub often cannot provide. The tests run natively on macOS after a push to
-# main, on the weekly schedule, or when started by hand.
+# also runs some tests for incremental builds, and compiles the behavior tests and `wazigb` for
+# aarch64-macos, so that pull requests need no macOS runner, which GitHub often cannot provide. The
+# tests run natively on macOS after a push to main, on the weekly schedule, or when started by hand.
 
 on:
   push:
@@ -17,6 +17,9 @@ on:
       - src/**
       - test/behavior.zig
       - test/behavior/**
+      - test/incremental/**
+      - test/src/Runner.zig
+      - test/tests.zig
   pull_request:
     paths: *paths
   schedule:
@@ -82,6 +85,25 @@ jobs:
           # With few other symbols, its exports make the linker enlarge its lists.
           "$zig" test --zig-lib-dir lib -fno-llvm test/behavior/export_builtin.zig || failed=1
           exit "$failed"
+
+      # The old ELF linker, because the new one does not support aarch64. This compiler can't compile C.
+      - name: Run incremental tests with the self-hosted backend
+        if: matrix.os == 'linux'
+        run: |
+          ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/stage3/bin/zig" build test-incremental \
+            -Dversion-string="$VERSION" \
+            -Dtest-target-filter=aarch64-linux-none-incremental-selfhosted \
+            -Dtest-filter=add_ \
+            -Dtest-filter=change_fn \
+            -Dtest-filter=change_globals_and_functions \
+            -Dtest-filter=change_inferred \
+            -Dtest-filter=change_section_of_global \
+            -Dtest-filter=change_stack_trace \
+            -Dtest-filter=grow_ \
+            -Dtest-filter=line_number \
+            -Dtest-filter=remove_types \
+            -Dtest-filter=remove_use \
+            -Dtest-filter=small_callee
 
       - name: Build programs for Windows with wazig's own COFF linker
         run: |
@@ -153,6 +175,9 @@ jobs:
           export ZIG_LIB_DIR="$GITHUB_WORKSPACE/lib"
           "$zig" init
           "$zig" build run
+          if [ "$HOST" = aarch64-linux ]; then
+            "$zig" build run -fincremental
+          fi
           "$zig" build test
           "$zig" build -Dtarget=x86_64-windows
           # `build` has to get skipped and failed tests from the test runner, too.

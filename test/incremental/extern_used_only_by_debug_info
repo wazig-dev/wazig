@@ -1,3 +1,4 @@
+#skip aarch64-linux-none-incremental-selfhosted-old-nopic
 #exe {
 -Mroot=main.zig
 #}

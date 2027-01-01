@@ -4691,6 +4691,13 @@ const CreateModule = struct {
     libc_paths_file: ?[]const u8,
 };
 
+/// The options for a linker that supports the target, if the one that was asked for does not.
+fn elfLinkerAdvice(target: *const std.Target) []const u8 {
+    if (target_util.hasNewLinker(target)) return "-fnew-linker";
+    if (target_util.hasOldElfLinker(target, false, false)) return "-fno-new-linker";
+    return if (build_options.have_llvm) "-fllvm -flld" else "LLD, which this compiler was built without";
+}
+
 fn createModule(
     gpa: Allocator,
     arena: Allocator,
@@ -5114,6 +5121,12 @@ fn createModule(
             error.DllExportFnsRequiresWindows => fatal("only Windows OS targets support DLLs", .{}),
             error.NewLinkerIncompatibleWithLld => fatal("using the new linker is incompatible with using lld", .{}),
             error.NewLinkerIncompatibleObjectFormat => fatal("no new linker available for '{t}' files", .{target.ofmt}),
+            error.NewLinkerLacksTargetSupport => fatal("the new ELF linker does not support {t}; use {s}", .{
+                target.cpu.arch, elfLinkerAdvice(target),
+            }),
+            error.OldLinkerLacksTargetSupport => fatal("the old ELF linker does not support {t}; use {s}", .{
+                target.cpu.arch, elfLinkerAdvice(target),
+            }),
             error.NewLinkerIncompatibleWithSelfHostedBackend => fatal("the new linker for '{t}' files does not support self-hosted backends yet", .{target.ofmt}),
             error.IncrementalMachOWithLlvm => fatal("incremental compilation for macho targets does not support the LLVM backend", .{}),
             error.IncrementalCoffWithLlvmRequiresLld => fatal("incremental compilation for Windows with the LLVM backend requires LLD", .{}),

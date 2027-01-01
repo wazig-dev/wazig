@@ -2298,6 +2298,18 @@ pub const incremental_matrix: []const RunnerTarget = &.{
         .linker = .new,
         .pic = .nopic,
     },
+    // Incremental builds use the old linker for CPUs that the new one does not support.
+    .{
+        .target = .{
+            .cpu_arch = .aarch64,
+            .os_tag = .linux,
+            .abi = .none,
+        },
+        .cache_mode = .incremental,
+        .backend = .selfhosted,
+        .linker = .old,
+        .pic = .nopic,
+    },
     .{
         .target = .{
             .cpu_arch = .x86_64,

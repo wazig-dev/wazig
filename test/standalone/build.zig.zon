@@ -267,6 +267,9 @@
         .elf2 = .{
             .path = "elf2",
         },
+        .elf_linker_choice = .{
+            .path = "elf_linker_choice",
+        },
         .elf_section_arrays = .{
             .path = "elf_section_arrays",
         },
