@@ -202,6 +202,10 @@ Your WIT does not have to define the interfaces of WASI that the program or libc
 
 What is before the `#` is also the module of functions that the program imports, such as `example:math/ops@0.1.0` for `mul`. Functions that the world imports directly are in the module `$root`, and so are the functions of a resource that the world itself has.
 
+As in `wit-bindgen`, an `async func` that the program imports has two names: `[async-lower]mul` for asynchronous calls, and `mul` for synchronous ones, which wait for the result. The type of `mul` can also be that of the asynchronous call, because the two types always differ.
+
+Object files can have metadata for a world of their own, for example those of `wit-bindgen c`. The component gets these worlds and the one that `-fwit-path` and `-fwit-world` select, or that of `-Wl,--component-type,<file>`. Without `-fwit-world`, this is the world `reactor` for `-mexec-model=reactor`, or else `command`, and if the file has no world with this name, its first one. These worlds can have different parts of an interface, and the component gets all of them. If two worlds define the same function or type differently, the build fails and names them.
+
 Strings are UTF-8. For UTF-16, or for Latin-1 where that is enough, pass `-fwit-string-encoding=utf16` or `-fwit-string-encoding=compact-utf16`, or `-Wl,--string-encoding,utf16` for a WIT file from `-Wl,--component-type,<file>`. Object files from `wit-bindgen c --string-encoding utf16` don't need this. libc and the standard library always use UTF-8. If they and your UTF-16 bindings use the same function of WASI, such as `get-environment` of `wasi:cli/environment@0.3.0`, the build fails and names it. With LLD, it also fails if only one of them can use it, so leave such interfaces out of the world there.
 
 `--string-encoding` applies to all files from `--component-type`. For bindings with different encodings in one program, link the object file with the world instead, which `wit-bindgen c --string-encoding utf16` writes. Do not use the option for C#: `wit-bindgen csharp` always generates code for UTF-8, and .NET's own file for HTTP has UTF-8 bindings, too.

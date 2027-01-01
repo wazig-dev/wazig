@@ -85,6 +85,8 @@ pub const ExpectedImportSig = struct {
     field: []const u8,
     params: []const wabt.types.ValType,
     results: []const wabt.types.ValType,
+    /// For synchronous calls of an async function: the type for asynchronous ones, for the message.
+    async_sig: ?core_imports.FuncSig = null,
 };
 
 /// Validate that the guest core module's declared import signature for
@@ -111,8 +113,15 @@ pub fn validateGuestImportSigs(
             .{ e.field, e.module, CoreSigText{ .sig = declared }, CoreSigText{ .sig = .{ .params = e.params, .results = e.results } } },
         ) else try std.fmt.allocPrint(
             alloc,
-            "the program imports '{s}' of '{s}' as {f}, but the WIT world declares it as {f}",
-            .{ e.field, e.module, CoreSigText{ .sig = declared }, CoreSigText{ .sig = .{ .params = e.params, .results = e.results } } },
+            "the program imports '{s}' of '{s}' as {f}, but the WIT world declares it as {f}{s}{f}",
+            .{
+                e.field,
+                e.module,
+                CoreSigText{ .sig = declared },
+                CoreSigText{ .sig = .{ .params = e.params, .results = e.results } },
+                if (e.async_sig != null) ", or for asynchronous calls as " else "",
+                CoreSigText{ .sig = e.async_sig },
+            },
         );
         return error.CoreImportSignatureMismatch;
     }
@@ -205,12 +214,13 @@ pub fn topLevelFuncSigIsSimple(sig: ctypes.FuncType) bool {
 }
 
 const CoreSigText = struct {
-    sig: core_imports.FuncSig,
+    sig: ?core_imports.FuncSig,
 
     pub fn format(text: CoreSigText, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const sig = text.sig orelse return;
         try w.writeAll("(func");
-        for (text.sig.params) |param| try w.print(" (param {t})", .{param});
-        for (text.sig.results) |result| try w.print(" (result {t})", .{result});
+        for (sig.params) |param| try w.print(" (param {t})", .{param});
+        for (sig.results) |result| try w.print(" (result {t})", .{result});
         try w.writeByte(')');
     }
 };
@@ -1761,11 +1771,12 @@ pub fn buildComponentWithOptions(
     // Strip the `component-type:*` custom sections from the core
     // module — they're metadata for `component new`, not part of the
     // module that goes inside the wrapping component.
-    const stripped_core = try stripComponentTypeSections(ar, core_bytes);
+    var stripped_core = try stripComponentTypeSections(ar, core_bytes);
     var core = try core_imports.extract(alloc, stripped_core);
     defer core.deinit();
-    const core_iface = core.interface;
     const export_core_info = try probeCoreExports(stripped_core);
+    stripped_core = try renameAsyncCalls(ar, stripped_core, &core, decoded, export_core_info.is_memory64);
+    const core_iface = core.interface;
 
     // ── Phase 1: collect resource-providing and func-bearing imports.
     //
@@ -2975,8 +2986,18 @@ fn buildComponentShimFixup(
     //    silently drop required canon-lower opts like `realloc`
     //    (#234). Genuinely unresolvable idxs still fall back to the
     //    scalar-handle shape, which is correct for resource handles.
+    //
+    //    An async function can be wired twice, for synchronous and for
+    //    asynchronous calls.
     const WiredFunc = struct {
+        /// The index in the `funcs` of the shape.
+        func_idx: u32,
         fn_ref: metadata_decode.FuncRef,
+        /// The names of the imports that it is for.
+        names: []const []const u8,
+        is_async: bool,
+        /// See `ExpectedImportSig`.
+        async_sig: ?core_imports.FuncSig,
         opts: abi.FuncOpts,
         slot_params: []const wtypes.ValType,
         slot_results: []const wtypes.ValType,
@@ -2989,16 +3010,37 @@ fn buildComponentShimFixup(
             .inst_decls = shape.inst_decls,
             .world_decls = decoded.world_decls,
         };
-        for (shape.funcs) |fn_ref| {
-            const ftr = abi.FuncTypeRef{ .func = fn_ref.sig, .resolver = resolver };
-            const cls = abi.classifyFunc(ftr);
-            const lowered = try abi.lowerCoreSigForArch(ar, ftr, core_exports.is_memory64);
-            try list.append(ar, .{
-                .fn_ref = fn_ref,
-                .opts = cls.opts,
-                .slot_params = lowered.params,
-                .slot_results = lowered.results,
-            });
+        for (shape.funcs, 0..) |fn_ref, func_idx| {
+            var sync_names: std.ArrayList([]const u8) = .empty;
+            var async_names: std.ArrayList([]const u8) = .empty;
+            var async_sig: ?core_imports.FuncSig = null;
+            if (fn_ref.sig.is_async) {
+                const sig = try abi.lowerCoreSigForArch(ar, .{ .func = fn_ref.sig, .resolver = resolver }, core_exports.is_memory64);
+                async_sig = .{ .params = sig.params, .results = sig.results };
+                for (core_iface.imports) |import| {
+                    if (!isImportOf(import, shape.qualified_name, fn_ref.name)) continue;
+                    const names = if (isAsyncCall(import, sig)) &async_names else &sync_names;
+                    try names.append(ar, import.field_name);
+                }
+            } else try sync_names.append(ar, fn_ref.name);
+            for ([_][]const []const u8{ sync_names.items, async_names.items }, [_]bool{ false, true }) |names, is_async| {
+                if (names.len == 0) continue;
+                var sig = fn_ref.sig;
+                sig.is_async = is_async;
+                const ftr = abi.FuncTypeRef{ .func = sig, .resolver = resolver };
+                const cls = abi.classifyFunc(ftr);
+                const lowered = try abi.lowerCoreSigForArch(ar, ftr, core_exports.is_memory64);
+                try list.append(ar, .{
+                    .func_idx = @intCast(func_idx),
+                    .fn_ref = fn_ref,
+                    .names = names,
+                    .is_async = is_async,
+                    .async_sig = if (is_async) null else async_sig,
+                    .opts = cls.opts,
+                    .slot_params = lowered.params,
+                    .slot_results = lowered.results,
+                });
+            }
         }
         wired_by_shape[i] = try list.toOwnedSlice(ar);
         total_wired += @intCast(wired_by_shape[i].len);
@@ -3012,22 +3054,13 @@ fn buildComponentShimFixup(
     {
         var expected = std.ArrayList(ExpectedImportSig).empty;
         for (import_shapes.items, 0..) |shape, i| {
-            for (wired_by_shape[i]) |w| {
-                try expected.append(ar, .{
-                    .module = shape.qualified_name,
-                    .field = w.fn_ref.name,
-                    .params = w.slot_params,
-                    .results = w.slot_results,
-                });
-                if (w.fn_ref.sig.is_async) {
-                    try expected.append(ar, .{
-                        .module = shape.qualified_name,
-                        .field = try std.fmt.allocPrint(ar, "[async-lower]{s}", .{w.fn_ref.name}),
-                        .params = w.slot_params,
-                        .results = w.slot_results,
-                    });
-                }
-            }
+            for (wired_by_shape[i]) |w| for (w.names) |name| try expected.append(ar, .{
+                .module = shape.qualified_name,
+                .field = name,
+                .params = w.slot_params,
+                .results = w.slot_results,
+                .async_sig = w.async_sig,
+            });
         }
         try addChannelSigs(ar, &expected, core_iface, core_exports.is_memory64);
         try validateGuestImportSigs(alloc, build_opts, core_iface, expected.items);
@@ -3820,7 +3853,7 @@ fn buildComponentShimFixup(
         var slots = try ar.alloc(FuncAlias, wired.len);
         for (wired, 0..) |w, fi| {
             if (shape.isRoot()) {
-                slots[fi] = .{ .comp_func_idx = @intCast(fi) };
+                slots[fi] = .{ .comp_func_idx = w.func_idx };
                 continue;
             }
             try aliases.append(ar, .{ .instance_export = .{
@@ -4194,16 +4227,10 @@ fn buildComponentShimFixup(
             if (wired.len == 0 and drops.len == 0) continue;
             var bundle_exports = std.ArrayList(ctypes.CoreInlineExport).empty;
             for (wired) |w| {
-                try bundle_exports.append(ar, .{
-                    .name = w.fn_ref.name,
+                for (w.names) |name| try bundle_exports.append(ar, .{
+                    .name = name,
                     .sort_idx = .{ .sort = .func, .idx = stub_cursor },
                 });
-                if (w.fn_ref.sig.is_async) {
-                    try bundle_exports.append(ar, .{
-                        .name = try std.fmt.allocPrint(ar, "[async-lower]{s}", .{w.fn_ref.name}),
-                        .sort_idx = .{ .sort = .func, .idx = stub_cursor },
-                    });
-                }
                 stub_cursor += 1;
             }
             for (drops, 0..) |d, di| {
@@ -4331,7 +4358,7 @@ fn buildComponentShimFixup(
                     memory_core_idx,
                     realloc_core_idx,
                     w.fn_ref.string_encoding,
-                    w.fn_ref.sig.is_async,
+                    w.is_async,
                 );
                 try canons.append(ar, .{ .lower = .{
                     .func_idx = func_alias_by_shape[si][fi].comp_func_idx,
@@ -4758,86 +4785,172 @@ fn parseAsyncFuncIntrinsic(field: []const u8) ?AsyncFuncIntrinsic {
 /// the index of the renamed one gets a leading zero. A component can't have two imports with the same
 /// name, and to merge them would change the index of each function.
 pub fn normalizeAsyncImportNames(arena: std.mem.Allocator, core_bytes: []const u8) ![]const u8 {
-    if (core_bytes.len < 8) return error.InvalidCoreModule;
+    const section = (try ImportSection.parse(arena, core_bytes)) orelse return core_bytes;
+    // Set for the imports that have a name from wit-bindgen.
+    const intrinsics = try arena.alloc(?AsyncFuncIntrinsic, section.imports.len);
+    var any_renamed = false;
+    for (section.imports, intrinsics) |import, *intrinsic| {
+        const module, const field = import.names;
+        intrinsic.* = if (std.mem.startsWith(u8, module, "[export]") or (module.len != 0 and module[0] != '['))
+            parseAsyncFuncIntrinsic(field)
+        else
+            null;
+        if (intrinsic.* != null) any_renamed = true;
+    }
+    if (!any_renamed) return core_bytes;
 
-    var i: usize = 8;
-    while (i < core_bytes.len) {
-        const section_start = i;
-        const id = core_bytes[i];
-        i += 1;
-        const sz = try readU32Leb(core_bytes, i);
-        i += sz.bytes_read;
-        if (i + sz.value > core_bytes.len) return error.InvalidCoreModule;
-        const body = core_bytes[i .. i + sz.value];
-        i += sz.value;
-        if (id != 2) continue;
-
-        const Import = struct {
-            names: [2][]const u8,
-            desc: []const u8,
-            /// Set if the import has a name from wit-bindgen.
-            intrinsic: ?AsyncFuncIntrinsic = null,
+    for (section.imports, intrinsics) |*import, maybe_intrinsic| {
+        const intrinsic = maybe_intrinsic orelse continue;
+        const prefix = try std.fmt.allocPrint(arena, "[{s}]{s}#{s}#", .{
+            intrinsic.family, import.names[0], intrinsic.func,
+        });
+        const zero = for (section.imports, intrinsics) |other, other_intrinsic| {
+            if (other_intrinsic != null or !std.mem.eql(u8, other.names[1], intrinsic.op)) continue;
+            const index = std.mem.cutPrefix(u8, other.names[0], prefix) orelse continue;
+            if (std.mem.eql(u8, index, intrinsic.index)) break "0";
+        } else "";
+        import.names = .{
+            try std.fmt.allocPrint(arena, "{s}{s}{s}", .{ prefix, zero, intrinsic.index }),
+            intrinsic.op,
         };
-        var imports: std.ArrayList(Import) = .empty;
-        var any_renamed = false;
-        var is_memory64 = false;
-        const n = try readU32Leb(body, 0);
-        var p: usize = n.bytes_read;
-        for (0..n.value) |_| {
-            var names: [2][]const u8 = undefined;
-            for (&names) |*name| {
-                const len = try readU32Leb(body, p);
-                p += len.bytes_read;
-                if (p + len.value > body.len) return error.InvalidCoreModule;
-                name.* = body[p..][0..len.value];
-                p += len.value;
-            }
-            const desc_start = p;
-            p = try skipImportDesc(body, p, &is_memory64);
+    }
+    return section.replaceIn(arena, core_bytes);
+}
 
-            const import = try imports.addOne(arena);
-            import.* = .{ .names = names, .desc = body[desc_start..p] };
-            if (std.mem.startsWith(u8, names[0], "[export]") or (names[0].len != 0 and names[0][0] != '[')) {
-                import.intrinsic = parseAsyncFuncIntrinsic(names[1]);
-                if (import.intrinsic != null) any_renamed = true;
+/// The import section of a core module, to change the names in it.
+const ImportSection = struct {
+    /// The position in the module.
+    start: usize,
+    end: usize,
+    imports: []Import,
+
+    const Import = struct {
+        names: [2][]const u8,
+        desc: []const u8,
+    };
+
+    /// Returns null if the module has none.
+    fn parse(arena: std.mem.Allocator, core_bytes: []const u8) !?ImportSection {
+        if (core_bytes.len < 8) return error.InvalidCoreModule;
+        var i: usize = 8;
+        while (i < core_bytes.len) {
+            const start = i;
+            const id = core_bytes[i];
+            i += 1;
+            const sz = try readU32Leb(core_bytes, i);
+            i += sz.bytes_read;
+            if (i + sz.value > core_bytes.len) return error.InvalidCoreModule;
+            const body = core_bytes[i .. i + sz.value];
+            i += sz.value;
+            if (id != 2) continue;
+
+            var is_memory64 = false;
+            const n = try readU32Leb(body, 0);
+            var p: usize = n.bytes_read;
+            var imports: std.ArrayList(Import) = .empty;
+            for (0..n.value) |_| {
+                var names: [2][]const u8 = undefined;
+                for (&names) |*name| {
+                    const len = try readU32Leb(body, p);
+                    p += len.bytes_read;
+                    if (p + len.value > body.len) return error.InvalidCoreModule;
+                    name.* = body[p..][0..len.value];
+                    p += len.value;
+                }
+                const desc_start = p;
+                p = try skipImportDesc(body, p, &is_memory64);
+                try imports.append(arena, .{ .names = names, .desc = body[desc_start..p] });
             }
+            return .{ .start = start, .end = i, .imports = imports.items };
         }
-        if (!any_renamed) return core_bytes;
+        return null;
+    }
 
-        var section: std.ArrayList(u8) = .empty;
-        try section.appendSlice(arena, body[0..n.bytes_read]);
-        for (imports.items) |import| {
-            var names = import.names;
-            if (import.intrinsic) |intrinsic| {
-                const prefix = try std.fmt.allocPrint(arena, "[{s}]{s}#{s}#", .{
-                    intrinsic.family, names[0], intrinsic.func,
-                });
-                const zero = for (imports.items) |other| {
-                    if (other.intrinsic != null or !std.mem.eql(u8, other.names[1], intrinsic.op)) continue;
-                    const index = std.mem.cutPrefix(u8, other.names[0], prefix) orelse continue;
-                    if (std.mem.eql(u8, index, intrinsic.index)) break "0";
-                } else "";
-                names = .{
-                    try std.fmt.allocPrint(arena, "{s}{s}{s}", .{ prefix, zero, intrinsic.index }),
-                    intrinsic.op,
-                };
+    /// Returns the module `core_bytes` with this section.
+    fn replaceIn(section: ImportSection, arena: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
+        var body: std.ArrayList(u8) = .empty;
+        try writeU32Leb(arena, &body, @intCast(section.imports.len));
+        for (section.imports) |import| {
+            for (import.names) |name| {
+                try writeU32Leb(arena, &body, @intCast(name.len));
+                try body.appendSlice(arena, name);
             }
-            for (names) |name| {
-                try writeU32Leb(arena, &section, @intCast(name.len));
-                try section.appendSlice(arena, name);
-            }
-            try section.appendSlice(arena, import.desc);
+            try body.appendSlice(arena, import.desc);
         }
 
         var out: std.ArrayList(u8) = .empty;
-        try out.appendSlice(arena, core_bytes[0..section_start]);
-        try out.append(arena, id);
-        try writeU32Leb(arena, &out, @intCast(section.items.len));
-        try out.appendSlice(arena, section.items);
-        try out.appendSlice(arena, core_bytes[i..]);
+        try out.appendSlice(arena, core_bytes[0..section.start]);
+        try out.append(arena, 2);
+        try writeU32Leb(arena, &out, @intCast(body.items.len));
+        try out.appendSlice(arena, body.items);
+        try out.appendSlice(arena, core_bytes[section.end..]);
         return out.items;
     }
-    return core_bytes;
+};
+
+const async_lower_prefix = "[async-lower]";
+
+/// Whether `import` is for the function `name` of the interface `module`. `renameAsyncCalls` can add a second prefix.
+fn isImportOf(import: core_imports.ImportEntry, module: []const u8, name: []const u8) bool {
+    if (import.kind != .func or !std.mem.eql(u8, import.module_name, module)) return false;
+    var field = import.field_name;
+    while (std.mem.cutPrefix(u8, field, async_lower_prefix)) |rest| field = rest;
+    return std.mem.eql(u8, field, name);
+}
+
+/// Whether the import of an async function is for asynchronous calls. For wit-bindgen and wit-component, these
+/// imports start with `[async-lower]`, and the plain name is for synchronous calls. libc, the standard library,
+/// and programs for earlier versions of wazig also use the plain name for asynchronous calls, which is clear from
+/// the type: it is never the same for both. An asynchronous call always returns an `i32`. A synchronous one only
+/// does so for a result that is one number. Then, the asynchronous one has a pointer for it after the parameters,
+/// or after the pointer to them if there are more than four, so the number of parameters differs.
+fn isAsyncCall(import: core_imports.ImportEntry, async_sig: component_abi.LoweredCoreSig) bool {
+    if (std.mem.startsWith(u8, import.field_name, async_lower_prefix)) return true;
+    return if (import.sig) |sig| sigEqualsCore(sig, async_sig) else false;
+}
+
+/// Bindings can import a function by its plain name for synchronous calls, while libc or other code uses the same
+/// name for asynchronous ones. A component can't have two imports with the same name, so this adds
+/// `[async-lower]` to the asynchronous one, and a second time if the module also imports that.
+fn renameAsyncCalls(
+    ar: std.mem.Allocator,
+    core_bytes: []u8,
+    core: *core_imports.Owned,
+    world: metadata_decode.DecodedWorld,
+    is_memory64: bool,
+) ![]u8 {
+    const imports = try ar.dupe(core_imports.ImportEntry, core.interface.imports);
+    const externs = try world.externsWithRoot(ar);
+    var any_renamed = false;
+    for (imports, 0..) |*import, i| {
+        if (import.kind != .func or !hasOtherImport(imports, i, import.field_name)) continue;
+        const async_sig = find: for (externs) |ext| {
+            if (ext.is_export or !std.mem.eql(u8, ext.qualified_name, import.module_name)) continue;
+            for (ext.funcs) |func| if (func.sig.is_async and std.mem.eql(u8, func.name, import.field_name)) {
+                const resolver: component_abi.TypeResolver = .{ .inst_decls = ext.inst_decls, .world_decls = world.world_decls };
+                break :find try component_abi.lowerCoreSigForArch(ar, .{ .func = func.sig, .resolver = resolver }, is_memory64);
+            };
+        } else continue;
+        if (!isAsyncCall(import.*, async_sig)) continue;
+        while (hasOtherImport(imports, i, import.field_name)) {
+            import.field_name = try std.mem.concat(ar, u8, &.{ async_lower_prefix, import.field_name });
+        }
+        any_renamed = true;
+    }
+    if (!any_renamed) return core_bytes;
+
+    const section = (try ImportSection.parse(ar, core_bytes)).?;
+    for (section.imports, imports) |*import, renamed| import.names[1] = renamed.field_name;
+    core.interface.imports = imports;
+    return section.replaceIn(ar, core_bytes);
+}
+
+/// Whether one of the imports after or before `imports[index]` has the same module and the name `field`.
+fn hasOtherImport(imports: []const core_imports.ImportEntry, index: usize, field: []const u8) bool {
+    return for (imports, 0..) |other, i| {
+        if (i != index and std.mem.eql(u8, other.module_name, imports[index].module_name) and
+            std.mem.eql(u8, other.field_name, field)) break true;
+    } else false;
 }
 
 const LebRead = struct { value: u32, bytes_read: usize };
@@ -7862,6 +7975,108 @@ test "buildComponent: types of the functions for streams and futures" {
             try testing.expectError(error.CoreImportSignatureMismatch, component);
             try testing.expectEqualStrings(text, message);
         } else _ = try component;
+    }
+}
+
+test "buildComponent: synchronous and asynchronous calls of async functions (#604)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const i32_1 = [_]core_wtypes.ValType{.i32};
+    const i32_2: [2]core_wtypes.ValType = @splat(.i32);
+    const i32_5: [5]core_wtypes.ValType = @splat(.i32);
+    const f_sync: ExportTestImport = .{ .module = "t:t/i", .field = "f", .params = &i32_1, .results = &i32_1 };
+    const f_async: ExportTestImport = .{ .module = "t:t/i", .field = "f", .params = &i32_2, .results = &i32_1 };
+    const f_lower: ExportTestImport = .{ .module = "t:t/i", .field = "[async-lower]f", .params = &i32_2, .results = &i32_1 };
+    const Case = struct {
+        imports: []const ExportTestImport,
+        /// The names of the imports and the options of their functions, or an error.
+        expected: []const u8,
+    };
+    for ([_]Case{
+        .{ .imports = &.{f_sync}, .expected = "f:\n" },
+        .{ .imports = &.{f_async}, .expected = "f: memory async_\n" },
+        .{ .imports = &.{f_lower}, .expected = "[async-lower]f: memory async_\n" },
+        .{ .imports = &.{ f_lower, f_async }, .expected = "[async-lower]f: memory async_\nf: memory async_\n" },
+        .{ .imports = &.{ f_lower, f_sync }, .expected = "[async-lower]f: memory async_\nf:\n" },
+        .{ .imports = &.{ f_async, f_sync }, .expected = "[async-lower]f: memory async_\nf:\n" },
+        .{
+            .imports = &.{ f_sync, f_async, f_lower },
+            .expected = "f:\n[async-lower][async-lower]f: memory async_\n[async-lower]f: memory async_\n",
+        },
+        .{
+            .imports = &.{
+                // The synchronous call has the parameters themselves, and the asynchronous one a pointer.
+                .{ .module = "t:t/i", .field = "many", .params = &i32_5, .results = &i32_1 },
+                .{ .module = "t:t/i", .field = "many", .params = &i32_2, .results = &i32_1 },
+                .{ .module = "t:t/i", .field = "none", .params = &.{}, .results = &.{} },
+                .{ .module = "t:t/i", .field = "none", .params = &.{}, .results = &i32_1 },
+                .{ .module = "$root", .field = "root", .params = &i32_1, .results = &i32_1 },
+                .{ .module = "$root", .field = "root", .params = &i32_1, .results = &.{} },
+                .{ .module = "$root", .field = "last", .params = &.{}, .results = &.{} },
+            },
+            .expected =
+            \\many:
+            \\[async-lower]many: memory async_
+            \\none:
+            \\[async-lower]none: async_
+            \\[async-lower]root: memory realloc string_encoding async_
+            \\root: memory realloc string_encoding
+            \\last:
+            \\
+            ,
+        },
+        .{
+            .imports = &.{.{ .module = "t:t/i", .field = "f", .params = &i32_1, .results = &.{} }},
+            .expected = "the program imports 'f' of 't:t/i' as (func (param i32)), but the WIT world declares it as " ++
+                "(func (param i32) (result i32)), or for asynchronous calls as (func (param i32) (param i32) (result i32))",
+        },
+        .{
+            .imports = &.{.{ .module = "t:t/i", .field = "[async-lower]f", .params = &i32_1, .results = &i32_1 }},
+            .expected = "the program imports '[async-lower]f' of 't:t/i' as (func (param i32) (result i32)), but the WIT world " ++
+                "declares it as (func (param i32) (param i32) (result i32))",
+        },
+    }) |case| {
+        const core = try buildExportTestCore(arena,
+            \\package t:t;
+            \\interface i {
+            \\  f: async func(x: u32) -> u32;
+            \\  unused: async func() -> string;
+            \\  many: async func(a: u32, b: u32, c: u32, d: u32, e: u32) -> u32;
+            \\  none: async func();
+            \\}
+            \\world w { import i; import root: async func() -> string; import last: async func(); }
+        , "w", case.imports, &.{
+            .{ .name = "cabi_realloc", .params = &@as([4]core_wtypes.ValType, @splat(.i32)), .results = &i32_1 },
+        }, true);
+        var message: []const u8 = "";
+        const bytes = buildComponentWithOptions(arena, core, .{ .diagnostic = &message }) catch |err| {
+            try testing.expectEqual(error.CoreImportSignatureMismatch, err);
+            try testing.expectEqualStrings(case.expected, message);
+            continue;
+        };
+        const component = try loader.load(bytes, arena);
+
+        // The fixup module gets the functions in the order of their numbers in the shim.
+        const main = component.core_instances[component.core_instances.len - 3].instantiate;
+        const first_lower = for (component.canons, 0..) |canon, i| {
+            if (canon == .lower) break i;
+        } else unreachable;
+        const core_module_imports = (try core_imports.extract(arena, component.core_modules[0].data)).interface.imports;
+        var found: std.Io.Writer.Allocating = .init(arena);
+        for (core_module_imports) |import| {
+            const bundle = for (main.args) |arg| {
+                if (std.mem.eql(u8, arg.name, import.module_name)) break component.core_instances[arg.instance_idx].exports;
+            } else return error.TestExpectedEqual;
+            const stub = for (bundle) |exp| {
+                if (std.mem.eql(u8, exp.name, import.field_name)) break exp.sort_idx.idx;
+            } else return error.TestExpectedEqual;
+            try found.writer.print("{s}:", .{import.field_name});
+            for (component.canons[first_lower + stub].lower.opts) |opt| try found.writer.print(" {t}", .{opt});
+            try found.writer.writeByte('\n');
+        }
+        try testing.expectEqualStrings(case.expected, found.written());
     }
 }
 

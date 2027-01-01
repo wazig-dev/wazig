@@ -116,6 +116,8 @@ pub fn build(b: *std.Build) void {
     addNestedFuturesTest(b, optimize, link_step, run_step);
     addErrorContextTests(b, optimize, link_step, run_step);
     addUtf16Tests(b, optimize, link_step, run_step);
+    addSyncCallsTests(b, optimize, files.getDirectory(), link_step, run_step);
+    addPartsOfInterfaceTests(b, link_step, run_step);
 
     for ([_]std.Target.Os.Tag{ .wasip2, .wasip3 }) |os_tag| {
         const getsockopt = b.addExecutable(.{
@@ -391,6 +393,79 @@ fn addUtf16Run(b: *std.Build, wasm: std.Build.LazyPath, call: []const u8, expect
     run_step.dependOn(&run.step);
 }
 
+/// C code and libc can import the same async function of WASI for synchronous and asynchronous calls.
+fn addSyncCallsTests(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    files: std.Build.LazyPath,
+    link_step: *std.Build.Step,
+    run_step: *std.Build.Step,
+) void {
+    for ([_]struct { cpu_arch: std.Target.Cpu.Arch, use_lld: bool }{
+        .{ .cpu_arch = .wasm32, .use_lld = false },
+        .{ .cpu_arch = .wasm32, .use_lld = true },
+        .{ .cpu_arch = .wasm64, .use_lld = false },
+    }) |case| {
+        const exe = b.addExecutable(.{
+            .name = b.fmt("sync-calls-{t}{s}", .{ case.cpu_arch, if (case.use_lld) "-lld" else "" }),
+            .root_module = b.createModule(.{
+                .target = b.resolveTargetQuery(.{ .cpu_arch = case.cpu_arch, .os_tag = .wasip3 }),
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+            .use_lld = case.use_lld,
+        });
+        exe.root_module.addCSourceFile(.{ .file = b.path("sync_calls.c") });
+        link_step.dependOn(&exe.step);
+
+        const run = b.addSystemCommand(&wasmtime_preview3);
+        run.addArgs(&.{ "-W", "component-model-memory64=y", "--dir" });
+        run.addDirectoryArg2(files, .{ .suffix = "::/files" });
+        run.addArtifactArg(exe);
+        run.expectStdOutEqual("ok\n");
+        run_step.dependOn(&run.step);
+    }
+}
+
+/// A C# program has a WIT file for its own world, and one from the HTTP library of .NET. A C library has its world
+/// in an object. All of them can have a part of the same interface.
+fn addPartsOfInterfaceTests(b: *std.Build, link_step: *std.Build.Step, run_step: *std.Build.Step) void {
+    const wit = b.addWriteFiles();
+    const worlds = [_]std.Build.LazyPath{
+        wit.add("app.wit",
+            \\package test:app;
+            \\world app { import wasi:clocks/monotonic-clock@0.3.0; export twice: func(n: u32) -> u32; }
+            \\package wasi:clocks@0.3.0 {
+            \\  interface monotonic-clock { type duration = u64; get-resolution: func() -> duration; }
+            \\}
+        ),
+        wit.add("http.wit",
+            \\package dotnet:http-client;
+            \\world wasi-http-client { import wasi:http/types@0.3.0; import wasi:http/client@0.3.0; }
+        ),
+    };
+    for ([_]bool{ false, true }) |use_lld| for ([_]bool{ false, true }) |is_reversed| {
+        const link = b.addSystemCommand(&.{ b.graph.zig_exe, "cc", "-target", "wasm32-wasip3" });
+        if (use_lld) link.addArg("-fuse-ld=lld");
+        link.addFileArg(b.path("parts_of_interface.c"));
+        link.addFileArg(b.path("parts_of_interface.s"));
+        for ([_]usize{ 0, 1 }) |i| link.addPrefixedFileArg("-Wl,--component-type,", worlds[if (is_reversed) 1 - i else i]);
+        link.addArg("-o");
+        const wasm = link.addOutputFileArg("parts-of-interface.wasm");
+        link_step.dependOn(&link.step);
+
+        const run = b.addSystemCommand(&wasmtime_preview3);
+        run.addFileArg(wasm);
+        run.expectStdOutEqual("ok\n");
+        run_step.dependOn(&run.step);
+
+        const call = b.addSystemCommand(&(wasmtime_preview3 ++ [_][]const u8{ "--invoke", "twice(4)" }));
+        call.addFileArg(wasm);
+        call.expectStdOutEqual("8\n");
+        run_step.dependOn(&call.step);
+    };
+}
+
 fn addErrnoTests(
     b: *std.Build,
     optimize: std.builtin.OptimizeMode,
@@ -534,19 +609,29 @@ fn addWitDepsTests(
     _ = wit.add("deps/versions-2.0.0/api.wit", "package test:versions@2.0.0; interface api { version: func() -> u64; }");
     _ = wit.add("deps/README.md", "This is ignored.");
 
-    for ([_]bool{ false, true }) |use_lld| {
+    // An object can have metadata for another world, which is added.
+    for ([_]struct { use_lld: bool, has_metadata: bool }{
+        .{ .use_lld = false, .has_metadata = false },
+        .{ .use_lld = true, .has_metadata = false },
+        .{ .use_lld = false, .has_metadata = true },
+        .{ .use_lld = true, .has_metadata = true },
+    }) |case| {
         const exe = b.addExecutable(.{
-            .name = if (use_lld) "wit-deps-lld" else "wit-deps",
+            .name = b.fmt("wit-deps{s}{s}", .{
+                if (case.has_metadata) "-metadata" else "",
+                if (case.use_lld) "-lld" else "",
+            }),
             .root_module = b.createModule(.{
                 .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasip3 }),
                 .optimize = optimize,
                 .link_libc = true,
             }),
-            .use_lld = use_lld,
+            .use_lld = case.use_lld,
         });
         exe.wasi_exec_model = .reactor;
         exe.wit_path = wit.getDirectory();
         exe.root_module.addCSourceFile(.{ .file = b.path("wit_deps.c") });
+        if (case.has_metadata) exe.root_module.addAssemblyFile(b.path("metadata.s"));
         link_step.dependOn(&exe.step);
 
         const run = b.addSystemCommand(&(wasmtime_preview3 ++ [_][]const u8{ "--invoke", "version()" }));

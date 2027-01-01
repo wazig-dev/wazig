@@ -413,13 +413,24 @@ pub fn encodeResolvedWorld(
 
     // World qualified name: <ns>:<pkg>/<world>[@<ver>]
     const world_qualified = try formatQualifiedName(ar, pkg_id.namespace, pkg_id.name, world.name, pkg_id.version);
+    return encodeWorldBody(allocator, ar, world.name, world_qualified, body.decls.items, diag);
+}
 
+/// Encodes a world that consists of `decls`. Uses `ar` for temporary allocations.
+pub fn encodeWorldBody(
+    allocator: Allocator,
+    ar: Allocator,
+    name: []const u8,
+    qualified_name: []const u8,
+    decls: []const ctypes.Decl,
+    diag: ?*EncodeDiagnostic,
+) EncodeError![]u8 {
     // Outer wrapper: component-type with one inner component-type
     // (the world body) and one export of that world component.
     var outer_decls = try ar.alloc(ctypes.Decl, 2);
-    outer_decls[0] = .{ .type = .{ .component = .{ .decls = try body.decls.toOwnedSlice(ar) } } };
+    outer_decls[0] = .{ .type = .{ .component = .{ .decls = decls } } };
     outer_decls[1] = .{ .@"export" = .{
-        .name = world_qualified,
+        .name = qualified_name,
         .desc = .{ .component = 0 },
     } };
 
@@ -429,7 +440,7 @@ pub fn encodeResolvedWorld(
     // Top-level export: the world type as a top-level type export.
     var exports = try ar.alloc(ctypes.ExportDecl, 1);
     exports[0] = .{
-        .name = world.name,
+        .name = name,
         .desc = .{ .type = .{ .eq = 0 } },
         .sort_idx = .{ .sort = .type, .idx = 0 },
     };

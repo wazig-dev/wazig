@@ -158,6 +158,10 @@ pub const future_fs_readdir = struct {
 // Canonical ABI 0.3.0 Extern Declarations
 // ============================================================================
 
+// As for wit-bindgen, `[async-lower]` is for asynchronous calls. Code of other modules can import the same
+// function for synchronous calls by its plain name, and LLVM has only one function for both if the name is
+// the same.
+
 // wasi:cli/exit@0.3.0
 pub extern "wasi:cli/exit@0.3.0" fn exit(status: i32) noreturn;
 pub extern "wasi:cli/exit@0.3.0" fn @"exit-with-code"(status_code: i32) noreturn;
@@ -191,8 +195,10 @@ pub const terminal = struct {
 pub const monotonic_clock = struct {
     pub extern "wasi:clocks/monotonic-clock@0.3.0" fn now() u64;
     pub extern "wasi:clocks/monotonic-clock@0.3.0" fn @"get-resolution"() u64;
-    pub extern "wasi:clocks/monotonic-clock@0.3.0" fn @"wait-until"(when: u64) i32;
-    pub extern "wasi:clocks/monotonic-clock@0.3.0" fn @"wait-for"(how_long: u64) i32;
+    pub extern "wasi:clocks/monotonic-clock@0.3.0" fn @"[async-lower]wait-until"(when: u64) i32;
+    pub extern "wasi:clocks/monotonic-clock@0.3.0" fn @"[async-lower]wait-for"(how_long: u64) i32;
+    pub const @"wait-until" = @"[async-lower]wait-until";
+    pub const @"wait-for" = @"[async-lower]wait-for";
 };
 pub const @"wait-until" = monotonic_clock.@"wait-until";
 pub const @"wait-for" = monotonic_clock.@"wait-for";
@@ -218,29 +224,51 @@ pub extern "wasi:filesystem/types@0.3.0" fn @"[method]descriptor.read-directory"
 pub extern "wasi:filesystem/types@0.3.0" fn @"[resource-drop]descriptor"(handle: i32) void;
 
 // wasi:filesystem/types@0.3.0 — async methods with <= 4 flat params
-pub extern "wasi:filesystem/types@0.3.0" fn @"[method]descriptor.advise"(self: i32, offset: u64, length: u64, advice: i32, ret_area: *anyopaque) i32;
-pub extern "wasi:filesystem/types@0.3.0" fn @"[method]descriptor.sync-data"(self: i32, ret_area: *anyopaque) i32;
-pub extern "wasi:filesystem/types@0.3.0" fn @"[method]descriptor.get-flags"(self: i32, ret_area: *anyopaque) i32;
-pub extern "wasi:filesystem/types@0.3.0" fn @"[method]descriptor.get-type"(self: i32, ret_area: *anyopaque) i32;
-pub extern "wasi:filesystem/types@0.3.0" fn @"[method]descriptor.set-size"(self: i32, size: u64, ret_area: *anyopaque) i32;
-pub extern "wasi:filesystem/types@0.3.0" fn @"[method]descriptor.sync"(self: i32, ret_area: *anyopaque) i32;
-pub extern "wasi:filesystem/types@0.3.0" fn @"[method]descriptor.create-directory-at"(self: i32, path_ptr: [*]const u8, path_len: usize, ret_area: *anyopaque) i32;
-pub extern "wasi:filesystem/types@0.3.0" fn @"[method]descriptor.stat"(self: i32, ret_area: *anyopaque) i32;
-pub extern "wasi:filesystem/types@0.3.0" fn @"[method]descriptor.stat-at"(self: i32, path_flags: u32, path_ptr: [*]const u8, path_len: usize, ret_area: *anyopaque) i32;
-pub extern "wasi:filesystem/types@0.3.0" fn @"[method]descriptor.readlink-at"(self: i32, path_ptr: [*]const u8, path_len: usize, ret_area: *anyopaque) i32;
-pub extern "wasi:filesystem/types@0.3.0" fn @"[method]descriptor.remove-directory-at"(self: i32, path_ptr: [*]const u8, path_len: usize, ret_area: *anyopaque) i32;
-pub extern "wasi:filesystem/types@0.3.0" fn @"[method]descriptor.unlink-file-at"(self: i32, path_ptr: [*]const u8, path_len: usize, ret_area: *anyopaque) i32;
-pub extern "wasi:filesystem/types@0.3.0" fn @"[method]descriptor.is-same-object"(self: i32, other: i32, ret_area: *anyopaque) i32;
-pub extern "wasi:filesystem/types@0.3.0" fn @"[method]descriptor.metadata-hash"(self: i32, ret_area: *anyopaque) i32;
-pub extern "wasi:filesystem/types@0.3.0" fn @"[method]descriptor.metadata-hash-at"(self: i32, path_flags: u32, path_ptr: [*]const u8, path_len: usize, ret_area: *anyopaque) i32;
+pub extern "wasi:filesystem/types@0.3.0" fn @"[async-lower][method]descriptor.advise"(self: i32, offset: u64, length: u64, advice: i32, ret_area: *anyopaque) i32;
+pub extern "wasi:filesystem/types@0.3.0" fn @"[async-lower][method]descriptor.sync-data"(self: i32, ret_area: *anyopaque) i32;
+pub extern "wasi:filesystem/types@0.3.0" fn @"[async-lower][method]descriptor.get-flags"(self: i32, ret_area: *anyopaque) i32;
+pub extern "wasi:filesystem/types@0.3.0" fn @"[async-lower][method]descriptor.get-type"(self: i32, ret_area: *anyopaque) i32;
+pub extern "wasi:filesystem/types@0.3.0" fn @"[async-lower][method]descriptor.set-size"(self: i32, size: u64, ret_area: *anyopaque) i32;
+pub extern "wasi:filesystem/types@0.3.0" fn @"[async-lower][method]descriptor.sync"(self: i32, ret_area: *anyopaque) i32;
+pub extern "wasi:filesystem/types@0.3.0" fn @"[async-lower][method]descriptor.create-directory-at"(self: i32, path_ptr: [*]const u8, path_len: usize, ret_area: *anyopaque) i32;
+pub extern "wasi:filesystem/types@0.3.0" fn @"[async-lower][method]descriptor.stat"(self: i32, ret_area: *anyopaque) i32;
+pub extern "wasi:filesystem/types@0.3.0" fn @"[async-lower][method]descriptor.stat-at"(self: i32, path_flags: u32, path_ptr: [*]const u8, path_len: usize, ret_area: *anyopaque) i32;
+pub extern "wasi:filesystem/types@0.3.0" fn @"[async-lower][method]descriptor.readlink-at"(self: i32, path_ptr: [*]const u8, path_len: usize, ret_area: *anyopaque) i32;
+pub extern "wasi:filesystem/types@0.3.0" fn @"[async-lower][method]descriptor.remove-directory-at"(self: i32, path_ptr: [*]const u8, path_len: usize, ret_area: *anyopaque) i32;
+pub extern "wasi:filesystem/types@0.3.0" fn @"[async-lower][method]descriptor.unlink-file-at"(self: i32, path_ptr: [*]const u8, path_len: usize, ret_area: *anyopaque) i32;
+pub extern "wasi:filesystem/types@0.3.0" fn @"[async-lower][method]descriptor.is-same-object"(self: i32, other: i32, ret_area: *anyopaque) i32;
+pub extern "wasi:filesystem/types@0.3.0" fn @"[async-lower][method]descriptor.metadata-hash"(self: i32, ret_area: *anyopaque) i32;
+pub extern "wasi:filesystem/types@0.3.0" fn @"[async-lower][method]descriptor.metadata-hash-at"(self: i32, path_flags: u32, path_ptr: [*]const u8, path_len: usize, ret_area: *anyopaque) i32;
 
 // wasi:filesystem/types@0.3.0 — async methods with > 4 flat params (params spilled to pointer)
-pub extern "wasi:filesystem/types@0.3.0" fn @"[method]descriptor.set-times"(params_ptr: *const anyopaque, ret_area: *anyopaque) i32;
-pub extern "wasi:filesystem/types@0.3.0" fn @"[method]descriptor.set-times-at"(params_ptr: *const anyopaque, ret_area: *anyopaque) i32;
-pub extern "wasi:filesystem/types@0.3.0" fn @"[method]descriptor.link-at"(params_ptr: *const anyopaque, ret_area: *anyopaque) i32;
-pub extern "wasi:filesystem/types@0.3.0" fn @"[method]descriptor.open-at"(params_ptr: *const anyopaque, ret_area: *anyopaque) i32;
-pub extern "wasi:filesystem/types@0.3.0" fn @"[method]descriptor.rename-at"(params_ptr: *const anyopaque, ret_area: *anyopaque) i32;
-pub extern "wasi:filesystem/types@0.3.0" fn @"[method]descriptor.symlink-at"(params_ptr: *const anyopaque, ret_area: *anyopaque) i32;
+pub extern "wasi:filesystem/types@0.3.0" fn @"[async-lower][method]descriptor.set-times"(params_ptr: *const anyopaque, ret_area: *anyopaque) i32;
+pub extern "wasi:filesystem/types@0.3.0" fn @"[async-lower][method]descriptor.set-times-at"(params_ptr: *const anyopaque, ret_area: *anyopaque) i32;
+pub extern "wasi:filesystem/types@0.3.0" fn @"[async-lower][method]descriptor.link-at"(params_ptr: *const anyopaque, ret_area: *anyopaque) i32;
+pub extern "wasi:filesystem/types@0.3.0" fn @"[async-lower][method]descriptor.open-at"(params_ptr: *const anyopaque, ret_area: *anyopaque) i32;
+pub extern "wasi:filesystem/types@0.3.0" fn @"[async-lower][method]descriptor.rename-at"(params_ptr: *const anyopaque, ret_area: *anyopaque) i32;
+pub extern "wasi:filesystem/types@0.3.0" fn @"[async-lower][method]descriptor.symlink-at"(params_ptr: *const anyopaque, ret_area: *anyopaque) i32;
+
+pub const @"[method]descriptor.advise" = @"[async-lower][method]descriptor.advise";
+pub const @"[method]descriptor.sync-data" = @"[async-lower][method]descriptor.sync-data";
+pub const @"[method]descriptor.get-flags" = @"[async-lower][method]descriptor.get-flags";
+pub const @"[method]descriptor.get-type" = @"[async-lower][method]descriptor.get-type";
+pub const @"[method]descriptor.set-size" = @"[async-lower][method]descriptor.set-size";
+pub const @"[method]descriptor.sync" = @"[async-lower][method]descriptor.sync";
+pub const @"[method]descriptor.create-directory-at" = @"[async-lower][method]descriptor.create-directory-at";
+pub const @"[method]descriptor.stat" = @"[async-lower][method]descriptor.stat";
+pub const @"[method]descriptor.stat-at" = @"[async-lower][method]descriptor.stat-at";
+pub const @"[method]descriptor.readlink-at" = @"[async-lower][method]descriptor.readlink-at";
+pub const @"[method]descriptor.remove-directory-at" = @"[async-lower][method]descriptor.remove-directory-at";
+pub const @"[method]descriptor.unlink-file-at" = @"[async-lower][method]descriptor.unlink-file-at";
+pub const @"[method]descriptor.is-same-object" = @"[async-lower][method]descriptor.is-same-object";
+pub const @"[method]descriptor.metadata-hash" = @"[async-lower][method]descriptor.metadata-hash";
+pub const @"[method]descriptor.metadata-hash-at" = @"[async-lower][method]descriptor.metadata-hash-at";
+pub const @"[method]descriptor.set-times" = @"[async-lower][method]descriptor.set-times";
+pub const @"[method]descriptor.set-times-at" = @"[async-lower][method]descriptor.set-times-at";
+pub const @"[method]descriptor.link-at" = @"[async-lower][method]descriptor.link-at";
+pub const @"[method]descriptor.open-at" = @"[async-lower][method]descriptor.open-at";
+pub const @"[method]descriptor.rename-at" = @"[async-lower][method]descriptor.rename-at";
+pub const @"[method]descriptor.symlink-at" = @"[async-lower][method]descriptor.symlink-at";
 
 // wasi:sockets/types@0.3.0 — only emitted into the final Wasm module when socket APIs are reachable
 pub const sockets_types = struct {
@@ -262,7 +290,7 @@ pub const sockets_types = struct {
         p10: i32,
         ret_area: *anyopaque,
     ) void;
-    pub extern "wasi:sockets/types@0.3.0" fn @"[method]tcp-socket.connect"(params_ptr: *const anyopaque, ret_area: *anyopaque) i32;
+    pub extern "wasi:sockets/types@0.3.0" fn @"[async-lower][method]tcp-socket.connect"(params_ptr: *const anyopaque, ret_area: *anyopaque) i32;
     pub extern "wasi:sockets/types@0.3.0" fn @"[method]tcp-socket.listen"(self: i32, ret_area: *anyopaque) void;
     pub extern "wasi:sockets/types@0.3.0" fn @"[method]tcp-socket.send"(self: i32, data: i32) i32;
     pub extern "wasi:sockets/types@0.3.0" fn @"[method]tcp-socket.receive"(self: i32, ret_area: *[2]i32) void;
@@ -286,6 +314,8 @@ pub const sockets_types = struct {
     pub extern "wasi:sockets/types@0.3.0" fn @"[method]tcp-socket.get-send-buffer-size"(self: i32, ret_area: *anyopaque) void;
     pub extern "wasi:sockets/types@0.3.0" fn @"[method]tcp-socket.set-send-buffer-size"(self: i32, value: u64, ret_area: *anyopaque) void;
     pub extern "wasi:sockets/types@0.3.0" fn @"[resource-drop]tcp-socket"(handle: i32) void;
+
+    pub const @"[method]tcp-socket.connect" = @"[async-lower][method]tcp-socket.connect";
 
     // udp-socket
     pub extern "wasi:sockets/types@0.3.0" fn @"[static]udp-socket.create"(address_family: i32, ret_area: *anyopaque) void;
@@ -322,8 +352,8 @@ pub const sockets_types = struct {
         ret_area: *anyopaque,
     ) void;
     pub extern "wasi:sockets/types@0.3.0" fn @"[method]udp-socket.disconnect"(self: i32, ret_area: *anyopaque) void;
-    pub extern "wasi:sockets/types@0.3.0" fn @"[method]udp-socket.send"(params_ptr: *const anyopaque, ret_area: *anyopaque) i32;
-    pub extern "wasi:sockets/types@0.3.0" fn @"[method]udp-socket.receive"(self: i32, ret_area: *anyopaque) i32;
+    pub extern "wasi:sockets/types@0.3.0" fn @"[async-lower][method]udp-socket.send"(params_ptr: *const anyopaque, ret_area: *anyopaque) i32;
+    pub extern "wasi:sockets/types@0.3.0" fn @"[async-lower][method]udp-socket.receive"(self: i32, ret_area: *anyopaque) i32;
     pub extern "wasi:sockets/types@0.3.0" fn @"[method]udp-socket.get-local-address"(self: i32, ret_area: *anyopaque) void;
     pub extern "wasi:sockets/types@0.3.0" fn @"[method]udp-socket.get-remote-address"(self: i32, ret_area: *anyopaque) void;
     pub extern "wasi:sockets/types@0.3.0" fn @"[method]udp-socket.get-address-family"(self: i32) i32;
@@ -334,11 +364,15 @@ pub const sockets_types = struct {
     pub extern "wasi:sockets/types@0.3.0" fn @"[method]udp-socket.get-send-buffer-size"(self: i32, ret_area: *anyopaque) void;
     pub extern "wasi:sockets/types@0.3.0" fn @"[method]udp-socket.set-send-buffer-size"(self: i32, value: u64, ret_area: *anyopaque) void;
     pub extern "wasi:sockets/types@0.3.0" fn @"[resource-drop]udp-socket"(handle: i32) void;
+
+    pub const @"[method]udp-socket.send" = @"[async-lower][method]udp-socket.send";
+    pub const @"[method]udp-socket.receive" = @"[async-lower][method]udp-socket.receive";
 };
 
 // wasi:sockets/ip-name-lookup@0.3.0
 pub const sockets_lookup = struct {
-    pub extern "wasi:sockets/ip-name-lookup@0.3.0" fn @"resolve-addresses"(name_ptr: [*]const u8, name_len: usize, ret_area: *anyopaque) i32;
+    pub extern "wasi:sockets/ip-name-lookup@0.3.0" fn @"[async-lower]resolve-addresses"(name_ptr: [*]const u8, name_len: usize, ret_area: *anyopaque) i32;
+    pub const @"resolve-addresses" = @"[async-lower]resolve-addresses";
 };
 
 // ============================================================================
