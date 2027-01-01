@@ -144,6 +144,60 @@ fn test_u128_cmpxchg() !void {
     try expect(x == 0);
 }
 
+test "the result of cmpxchg is stored through a pointer" {
+    if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+
+    try testStoreCmpxchgResult(u32);
+    if (supports_128_bit_atomics) inline for (.{ u65, i80, u96, i127, u128 }) |T| try testStoreCmpxchgResult(T);
+}
+
+fn testStoreCmpxchgResult(comptime T: type) !void {
+    const S = struct {
+        before: u8 = 1,
+        result: ?T = 3,
+        after: u8 = 2,
+
+        noinline fn store(ptr: *T, expected: T, result: *?T) void {
+            result.* = @cmpxchgStrong(T, ptr, expected, 6, .seq_cst, .seq_cst);
+        }
+        noinline fn storeField(ptr: *T, expected: T, s: *volatile @This()) void {
+            s.result = @cmpxchgStrong(T, ptr, expected, 7, .seq_cst, .seq_cst);
+        }
+        noinline fn storeElem(ptr: *T, expected: T, results: []?T, index: usize) void {
+            results[index] = @cmpxchgStrong(T, ptr, expected, 8, .seq_cst, .seq_cst);
+        }
+        /// This address is not mapped, so the store must not happen.
+        noinline fn storeToAddress(ptr: *T, expected: T, call: bool) void {
+            if (!call) return;
+            const result: *?T = @ptrFromInt(@as(usize, @truncate(0x1234_5678_9abc_de00)));
+            result.* = @cmpxchgStrong(T, ptr, expected, 9, .seq_cst, .seq_cst);
+        }
+    };
+    const old: T = std.math.maxInt(T) - 4;
+    var x: T align(16) = old;
+    var results: [3]?T = @splat(3);
+    S.store(&x, 5, &results[1]);
+    try expect(results[0].? == 3 and results[1].? == old and results[2].? == 3);
+    S.store(&x, old, &results[1]);
+    try expect(results[0].? == 3 and results[1] == null and results[2].? == 3);
+
+    var s: S = .{};
+    S.storeField(&x, 5, &s);
+    try expect(s.before == 1 and s.result.? == 6 and s.after == 2);
+    S.storeField(&x, 6, &s);
+    try expect(s.before == 1 and s.result == null and s.after == 2);
+
+    S.storeElem(&x, 5, &results, 2);
+    try expect(results[1] == null and results[2].? == 7);
+    S.storeElem(&x, 7, &results, 2);
+    try expect(results[0].? == 3 and results[2] == null);
+
+    S.storeToAddress(&x, 8, false);
+    try expect(x == 8);
+}
+
 var a_global_variable = @as(u32, 1234);
 
 test "cmpxchg on a global variable" {

@@ -184017,6 +184017,12 @@ const Temp = struct {
         try ptr.toOffset(opts.disp, cg);
         try val.preferSliceRegs(cg);
         while (try ptr.toLea(cg)) {}
+        switch (val.tracking(cg).short) {
+            else => {},
+            // `setcc` has no form with a 64-bit address.
+            .eflags, .register_overflow, .register_pair_overflow => if (ptr.tracking(cg).short == .immediate)
+                while (try ptr.toRegClass(false, .general_purpose, cg)) {},
+        }
         val_to_gpr: while (true) : (while (try ptr.toLea(cg) or
             try val.toRegClass(false, .general_purpose, cg))
         {}) {
@@ -184121,6 +184127,17 @@ const Temp = struct {
                     try ptr.toOffset(first_size, cg);
                     try cg.asmSetccMemory(
                         val_reg_ov.eflags,
+                        try ptr.tracking(cg).short.deref().mem(cg, .{ .size = .byte }),
+                        .none,
+                    );
+                },
+                .register_pair_overflow => |val_rpo| {
+                    assert(!val_ty.optionalReprIsPayload(zcu));
+                    const payload_ty = val_ty.optionalChild(zcu);
+                    try ptr.storeRegs(payload_ty, &val_rpo.pair, cg);
+                    try ptr.toOffset(@intCast(payload_ty.abiSize(zcu)), cg);
+                    try cg.asmSetccMemory(
+                        val_rpo.eflags,
                         try ptr.tracking(cg).short.deref().mem(cg, .{ .size = .byte }),
                         .none,
                     );
