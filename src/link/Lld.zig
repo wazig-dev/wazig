@@ -2199,9 +2199,6 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
             if (comp.config.wasi_exec_model == .reactor) {
                 try argv.append("--export-if-defined=_initialize");
             }
-            if (target.os.tag == .wasip3 and comp.config.any_non_single_threaded) {
-                try argv.append("--export-if-defined=" ++ wasm_component.task_hook_name);
-            }
             if (wasm.wit_path != null or wasm.wit_world != null or wasm.component_types.len != 0) {
                 const symbols = wasm_component.worldExportSymbols(arena, component_options) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,

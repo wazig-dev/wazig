@@ -992,16 +992,15 @@ fn addThreadExportsTests(
     link_step: *std.Build.Step,
     run_step: *std.Build.Step,
 ) void {
-    for ([_]std.Target.Cpu.Arch{ .wasm32, .wasm64 }) |cpu_arch| for ([_]bool{ false, true }) |use_lld| {
+    for ([_]std.Target.Cpu.Arch{ .wasm32, .wasm64 }) |cpu_arch| {
         const exe = b.addExecutable(.{
-            .name = b.fmt("thread-exports-{t}{s}", .{ cpu_arch, if (use_lld) "-lld" else "" }),
+            .name = b.fmt("thread-exports-{t}", .{cpu_arch}),
             .root_module = b.createModule(.{
                 .target = b.resolveTargetQuery(.{ .cpu_arch = cpu_arch, .os_tag = .wasip3 }),
                 .optimize = optimize,
                 .link_libc = true,
                 .single_threaded = false,
             }),
-            .use_lld = use_lld,
         });
         exe.wasi_exec_model = .reactor;
         exe.wit_path = b.path("thread_exports.wit");
@@ -1016,7 +1015,7 @@ fn addThreadExportsTests(
         run.addArg("word");
         run.expectStdOutEqual("ok\n");
         run_step.dependOn(&run.step);
-    };
+    }
 }
 
 fn addTimerTests(
