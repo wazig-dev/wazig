@@ -728,13 +728,18 @@ pub fn encodeWorldFromDocument(
     world_name: []const u8,
     diag: ?*EncodeDiagnostic,
 ) EncodeError![]u8 {
+    // `diag` can have unusable types of worlds that were encoded before.
+    const unusable_count = if (diag) |d| d.unusable_types.items.len else 0;
     // Most worlds only need the packages of their own file.
     return encodeWorldFromResolverWithDiag(allocator, .init(doc, doc.nested), world_name, diag) catch |err| switch (err) {
         error.UnknownWorld, error.UnknownInterface => {
             var arena = std.heap.ArenaAllocator.init(allocator);
             defer arena.deinit();
             const resolver = wit_resolver.finishWithEmbedded(arena.allocator(), doc, &.{}) catch return error.InvalidWit;
-            if (diag) |d| d.* = .{};
+            if (diag) |d| {
+                d.unusable_types.shrinkRetainingCapacity(unusable_count);
+                d.* = .{ .unusable_types = d.unusable_types };
+            }
             return encodeWorldFromResolverWithDiag(allocator, resolver, world_name, diag);
         },
         else => return err,

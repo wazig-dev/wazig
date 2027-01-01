@@ -118,6 +118,7 @@ pub fn build(b: *std.Build) void {
     addUtf16Tests(b, optimize, link_step, run_step);
     addSyncCallsTests(b, optimize, files.getDirectory(), link_step, run_step);
     addPartsOfInterfaceTests(b, link_step, run_step);
+    addReallocTests(b, optimize, link_step, run_step);
 
     for ([_]std.Target.Os.Tag{ .wasip2, .wasip3 }) |os_tag| {
         const getsockopt = b.addExecutable(.{
@@ -463,6 +464,33 @@ fn addPartsOfInterfaceTests(b: *std.Build, link_step: *std.Build.Step, run_step:
         call.addFileArg(wasm);
         call.expectStdOutEqual("8\n");
         run_step.dependOn(&call.step);
+    };
+}
+
+/// Both the program and libc have a function for the results of the component's imports.
+fn addReallocTests(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    link_step: *std.Build.Step,
+    run_step: *std.Build.Step,
+) void {
+    for ([_]std.Target.Os.Tag{ .wasip2, .wasip3 }) |os_tag| for ([_]bool{ false, true }) |use_lld| {
+        const exe = b.addExecutable(.{
+            .name = b.fmt("cabi-realloc-{t}{s}", .{ os_tag, if (use_lld) "-lld" else "" }),
+            .root_module = b.createModule(.{
+                .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = os_tag }),
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+            .use_lld = use_lld,
+        });
+        exe.root_module.addCSourceFile(.{ .file = b.path("cabi_realloc.c") });
+        link_step.dependOn(&exe.step);
+
+        const run = addRunPreview3(b, exe, null);
+        run.addArg("x");
+        run.expectStdOutEqual("ok\n");
+        run_step.dependOn(&run.step);
     };
 }
 

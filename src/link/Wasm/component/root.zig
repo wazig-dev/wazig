@@ -124,8 +124,8 @@ pub const WasiVersion = enum { p2, p3 };
 pub const WasiImport = struct {
     interface: []const u8,
     name: []const u8,
-    /// Zig code, such as that of libc and the standard library, uses UTF-8 for WASI. Bindings can use
-    /// another encoding.
+    /// Zig code can be that of libc and the standard library, which use UTF-8. Bindings can use another
+    /// encoding.
     is_from_zig: bool,
 };
 
@@ -811,11 +811,11 @@ fn checkStringEncodings(
     for (externs, 0..) |ext, ext_idx| for (ext.funcs) |func| {
         const encoding = encodings.get(ext.is_export, ext.qualified_name, func.name);
         const importers: WasiImporters = if (ext.is_export) .{} else .find(diag.opts, ext.qualified_name, func.name);
-        if (importers.zig and !importers.bindings) {
+        if (importers.libc and !importers.bindings) {
             encodings.useUtf8(ext.qualified_name, func.name);
             continue;
         }
-        if (encoding.other == null and (encoding.value == .utf8 or !importers.zig)) continue;
+        if (encoding.other == null and (encoding.value == .utf8 or !importers.libc)) continue;
         if (!ext.is_export and !importsFunc(core_iface, ext.qualified_name, func.name)) continue;
         if (!try build_component.usesStrings(arena, externs, world.world_decls, ext_idx, func)) continue;
         if (encoding.other) |other| return diag.fail(
@@ -840,19 +840,21 @@ fn encodingName(encoding: types.StringEncoding) []const u8 {
 
 /// The parts of the program that can import a function of WASI.
 const WasiImporters = struct {
-    zig: bool = false,
+    /// Or the standard library.
+    libc: bool = false,
     bindings: bool = false,
 
     fn find(opts: LinkComponentOptions, interface: []const u8, name: []const u8) WasiImporters {
         const wasi_imports = opts.wasi_imports orelse return .{
-            .zig = opts.has_libc_or_std and isUsedByLibc(interface),
+            .libc = opts.has_libc_or_std and isUsedByLibc(interface),
             .bindings = true,
         };
         var importers: WasiImporters = .{};
         for (wasi_imports) |imp| {
             if (!std.mem.eql(u8, imp.interface, interface)) continue;
             if (!std.mem.eql(u8, std.mem.cutPrefix(u8, imp.name, "[async-lower]") orelse imp.name, name)) continue;
-            if (imp.is_from_zig) importers.zig = true else importers.bindings = true;
+            // Other interfaces are only used by code of the program, whose encoding is that of its world.
+            if (imp.is_from_zig and isUsedByLibc(interface)) importers.libc = true else importers.bindings = true;
         }
         return importers;
     }
@@ -1315,6 +1317,9 @@ pub fn linkComponent(
             .command => wasi_preview1_command_wasm,
             .reactor => wasi_preview1_reactor_wasm,
         };
+        var adapter_core = try adapter.core_imports.extract(gpa, adapter_bytes);
+        defer adapter_core.deinit();
+        try checkAdapterImports(ar, working_core, core_iface, &adapter_core.interface, &diag);
         const adapter_name = "wasi_snapshot_preview1";
         return adapter.adapter.spliceWithEncodings(gpa, working_core, adapter_bytes, adapter_name, string_encodings) catch |err| switch (err) {
             error.EmbedMissingRequiredExport => {
@@ -1326,8 +1331,6 @@ pub fn linkComponent(
                 return err;
             },
             error.MissingRequiredExport => {
-                var adapter_core = try adapter.core_imports.extract(gpa, adapter_bytes);
-                defer adapter_core.deinit();
                 for (core_iface.imports) |import| {
                     if (import.kind != .func or !std.mem.eql(u8, import.module_name, "wasi_snapshot_preview1")) continue;
                     if (exportsFunc(&adapter_core.interface, import.field_name)) continue;
@@ -1349,6 +1352,47 @@ pub fn linkComponent(
         .diagnostic = opts.component_error,
         .string_encodings = string_encodings,
     });
+}
+
+/// Fails if neither the adapter for Preview 1 nor the world have a function that the module imports, or if the
+/// module imports it with the wrong type or with two types. `checkWorld` finds missing functions of interfaces.
+fn checkAdapterImports(
+    arena: Allocator,
+    core_wasm: []const u8,
+    core_iface: *const adapter.core_imports.CoreInterface,
+    adapter_iface: *const adapter.core_imports.CoreInterface,
+    diag: *const WorldDiagnostic,
+) !void {
+    const SigText = build_component.CoreSigText;
+    const externs = if (try wit.metadata_decode.extractFromCoreWasm(core_wasm)) |meta|
+        (try wit.metadata_decode.decode(arena, meta.payload)).externs
+    else
+        &.{};
+    imports: for (core_iface.imports) |import| {
+        const module = import.module_name;
+        if (import.kind != .func) continue;
+        if (std.mem.eql(u8, module, "wasi_snapshot_preview1")) {
+            // `splice` finds missing functions.
+            const known = adapter_iface.findExport(import.field_name) orelse continue;
+            if (SigText.eql(.{ .sig = import.sig }, .{ .sig = known.sig })) continue;
+            return diag.fail(
+                "the program imports '{s}' of '{s}' as {f}, but its type is {f}",
+                .{ import.field_name, module, SigText{ .sig = import.sig }, SigText{ .sig = known.sig } },
+            );
+        }
+        if (std.mem.startsWith(u8, module, "[export]")) {
+            if (resource_intrinsics.classify(import.field_name) != null) continue;
+        } else if (!std.mem.startsWith(u8, module, "[") and parseQualifiedInterfaceRef(module) != null) continue;
+        for (externs) |ext| {
+            if (!ext.is_export and std.mem.eql(u8, ext.qualified_name, module)) continue :imports;
+        }
+        return diag.fail(
+            "the program imports '{s}' of '{s}', but this is neither in the WIT world nor a built-in function that " ++
+                "programs with the adapter for WASI Preview 1 can use",
+            .{ import.field_name, module },
+        );
+    }
+    try build_component.checkDuplicateImports(diag.gpa, .{ .diagnostic = diag.opts.component_error }, core_iface.*);
 }
 
 /// The name of a type that the world itself defines. Those from `use` are not included.
@@ -1758,6 +1802,53 @@ test "linkComponent: worlds that define the same interface or function (#629)" {
             if (canon == .lift) lift_count += 1;
         }
         try std.testing.expectEqual(case.exports.len, lift_count);
+    }
+}
+
+test "linkComponent: no WIT file hides that another one uses a type that does not exist (#629)" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const right = "package t:t; interface j { resource r; } world right { import j; }";
+    const wrong = "package t:t; interface j { } interface i { use j.{r}; f: func() -> r; } world wrong { export i; }";
+    const wrong_world = "package t:t; interface j { } world wrong { use j.{r}; export f: func() -> r; }";
+    // This one needs the bundled packages.
+    const wasi = "package t:u; world u { import wasi:random/random@0.3.0; }";
+    const wrong_dep: wit.resolver.WitSource = .{ .path = "", .text = wrong };
+    for ([_]LinkComponentOptions{
+        .{ .component_types = &.{wrong} },
+        .{ .component_types = &.{ right, wrong } },
+        .{ .component_types = &.{ wrong, right } },
+        .{ .component_types = &.{ wrong, wasi } },
+        .{ .component_types = &.{ right, wrong_world } },
+        .{ .component_types = &.{ wrong_world, right } },
+        .{ .wit_source = right, .component_types = &.{wrong} },
+        .{ .wit_source = wrong, .component_types = &.{right} },
+        .{ .wit_source = wrong, .component_types = &.{wasi} },
+        .{ .wit_world = "wasi:cli/imports@0.3.0", .component_types = &.{ wrong, right } },
+        .{ .wit_source = "package a:a; world a { export t:t/i; }", .wit_deps = &.{wrong_dep} },
+        .{ .component_types = &.{ "package a:a; world a { export t:t/i; }", wasi }, .wit_deps = &.{wrong_dep} },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        const core = try adapter.adapter.stripComponentTypeSections(arena, try build_component.buildExportTestCoreWithOptions(
+            arena,
+            "package t:t; world w { }",
+            "w",
+            &.{},
+            &.{
+                .{ .name = "t:t/i#f", .params = &.{}, .results = &.{.i32} },
+                .{ .name = "f", .params = &.{}, .results = &.{.i32} },
+            },
+            .{ .export_memory = true },
+        ));
+        var message: []const u8 = "";
+        var opts = case;
+        opts.exec_model = .reactor;
+        opts.wasi_version = .p3;
+        opts.component_error = &message;
+        try std.testing.expectError(error.IncompleteWit, linkComponent(arena, core, opts));
+        try std.testing.expect(std.mem.endsWith(u8, message, " uses the type 'r' of 't:t/j', but that interface does not have it"));
     }
 }
 
@@ -2236,6 +2327,13 @@ test "linkComponent: each world has its own string encoding (#619)" {
             } } },
             .expected_error = libc_error,
         },
+        // Libc and the standard library don't have this function, so other Zig code imports it (#633).
+        .{
+            .import = true,
+            .sections = &.{.{ "third", .utf16 }},
+            .opts = .{ .wasi_imports = &.{.{ .interface = "t:t/c", .name = "f", .is_from_zig = true }} },
+            .expected = "lower utf16, ",
+        },
         // The function of WASI is only in the default world.
         .{
             .import_wasi = true,
@@ -2675,6 +2773,53 @@ test "linkComponent: exports used types when splicing an adapter" {
     try testing.expectEqual(2, exports.len);
     try testing.expectEqualStrings("r", exports[0].name);
     try testing.expectEqualStrings("f", exports[1].name);
+}
+
+test "linkComponent: imports that a program with the adapter for Preview 1 can't have (#620)" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const unknown = ", but this is neither in the WIT world nor a built-in function that " ++
+        "programs with the adapter for WASI Preview 1 can use";
+    const wrong_type = " as (func (result i32)), but its type is (func (param i32))";
+    const two_types = " as (func) and as (func (result i32)), but it can only have one type";
+    const wit_source = "package t:t; interface i { f: func(); } world w { import i; }";
+    for ([_]struct { []const u8, []const u8, ?[]const u8, []const u8 }{
+        .{ "env", "foo", null, unknown },
+        .{ "env", "foo", wit_source, unknown },
+        .{ "[waitable-set]", "new", null, unknown },
+        .{ "$root", "[waitable-set-new]", null, unknown },
+        .{ "wasi_snapshot_preview1", "proc_exit", null, wrong_type },
+        .{ "t:t/i", "f", wit_source, two_types },
+    }) |case| {
+        const module, const name, const source, const message = case;
+        const imports = [_]build_component.ExportTestImport{
+            .{ .module = "t:t/i", .field = "f", .params = &.{}, .results = &.{} },
+            .{ .module = "wasi_snapshot_preview1", .field = "proc_exit", .params = &.{.i32}, .results = &.{} },
+            .{ .module = module, .field = name, .params = &.{}, .results = &.{.i32} },
+        };
+        const used_imports = if (source == null) imports[1..] else &imports;
+        var core: []const u8 = try build_component.buildExportTestCoreWithOptions(arena, "package t:t; world w { }", "w", used_imports, &.{
+            .{ .name = "cabi_realloc", .params = &@as([4]core_types.ValType, @splat(.i32)), .results = &.{.i32} },
+        }, .{ .export_memory = true });
+        core = try adapter.adapter.stripComponentTypeSections(arena, core);
+        var actual: []const u8 = undefined;
+        _ = linkComponent(arena, core, .{
+            .exec_model = .reactor,
+            .wit_source = source,
+            .component_error = &actual,
+        }) catch |err| switch (err) {
+            error.IncompleteWit, error.UnsupportedImport => {
+                const expected = try std.fmt.allocPrint(arena, "the program imports '{s}' of '{s}'{s}", .{ name, module, message });
+                try testing.expectEqualStrings(expected, actual);
+                continue;
+            },
+            else => return err,
+        };
+        return error.TestUnexpectedResult;
+    }
 }
 
 test "linkComponent: WIT files that define a part of a WASI package" {

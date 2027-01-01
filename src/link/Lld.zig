@@ -2280,9 +2280,18 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
         if (shorten_numbers or make_component) component: {
             // Until the component is written, it is only the core module.
             errdefer if (make_component) Io.Dir.cwd().deleteFile(io, full_out_path) catch {};
-            const linked_bytes = Io.Dir.cwd().readFileAlloc(io, full_out_path, gpa, .unlimited) catch |err|
+            var linked_bytes = Io.Dir.cwd().readFileAlloc(io, full_out_path, gpa, .unlimited) catch |err|
                 return diags.fail("failed to read core wasm '{s}': {s}", .{ full_out_path, @errorName(err) });
             defer gpa.free(linked_bytes);
+            while (make_component and try removeDuplicateExports(comp, arena, &argv, linked_bytes)) {
+                try spawnLldExtra(comp, arena, argv.items, .{
+                    .diagnose_wasm_cxx_bitcode = wasm_exception_handling,
+                });
+                const relinked_bytes = Io.Dir.cwd().readFileAlloc(io, full_out_path, gpa, .unlimited) catch |err|
+                    return diags.fail("failed to read core wasm '{s}': {s}", .{ full_out_path, @errorName(err) });
+                gpa.free(linked_bytes);
+                linked_bytes = relinked_bytes;
+            }
             const core_wasm_bytes = if (shorten_numbers)
                 linked_bytes[0..wasm_component.binary.shorten.shortenNumbers(linked_bytes)]
             else
@@ -2351,6 +2360,41 @@ fn spawnLld(comp: *Compilation, arena: Allocator, argv: []const []const u8) !voi
 const SpawnLldOptions = struct {
     diagnose_wasm_cxx_bitcode: bool = false,
 };
+
+/// For `--export-if-defined`, LLD exports the function with this name, such as `cabi_realloc` of libc, even if
+/// the program exports another function by this name with `export_name`. Then the module is invalid. Removes
+/// these arguments from `argv`, and returns whether there are any, so that the program has to be linked again.
+fn removeDuplicateExports(
+    comp: *Compilation,
+    arena: Allocator,
+    argv: *std.array_list.Managed([]const u8),
+    module: []const u8,
+) !bool {
+    const argv_len = argv.items.len;
+    var names: std.StringHashMapUnmanaged(void) = .empty;
+    var r: Io.Reader = .fixed(module);
+    try r.discardAll(8);
+    while (r.seek < r.end) {
+        const id = try r.takeByte();
+        var section: Io.Reader = .fixed(try r.take(try r.takeLeb128(u32)));
+        if (id != @backingInt(std.wasm.Section.@"export")) continue;
+        for (0..try section.takeLeb128(u32)) |_| {
+            const name = try section.take(try section.takeLeb128(u32));
+            _ = try section.takeByte();
+            _ = try section.takeLeb128(u32);
+            if (!(try names.getOrPut(arena, name)).found_existing) continue;
+
+            const arg = try arena.print("--export-if-defined={s}", .{name});
+            const len = argv.items.len;
+            var i: usize = 0;
+            while (i < argv.items.len) {
+                if (mem.eql(u8, argv.items[i], arg)) _ = argv.orderedRemove(i) else i += 1;
+            }
+            if (argv.items.len == len) return comp.link_diags.fail("two exports have the name '{s}'", .{name});
+        }
+    }
+    return argv.items.len != argv_len;
+}
 
 fn spawnLldExtra(
     comp: *Compilation,

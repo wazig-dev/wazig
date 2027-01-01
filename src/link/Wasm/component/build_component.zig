@@ -103,11 +103,14 @@ pub fn validateGuestImportSigs(
     core_iface: core_imports.CoreInterface,
     expected: []const ExpectedImportSig,
 ) error{ OutOfMemory, CoreImportSignatureMismatch }!void {
-    for (expected) |e| {
-        const declared = findDeclaredImportSig(core_iface, e.module, e.field) orelse continue;
+    // A module can have the same import with different types.
+    for (expected) |e| for (core_iface.imports) |import| {
+        if (import.kind != .func or !std.mem.eql(u8, import.module_name, e.module) or
+            !std.mem.eql(u8, import.field_name, e.field)) continue;
+        const declared = import.sig orelse continue;
         if (valTypesEql(declared.params, e.params) and valTypesEql(declared.results, e.results)) continue;
-        const is_channel = std.mem.startsWith(u8, e.module, "[stream]") or std.mem.startsWith(u8, e.module, "[future]");
-        if (opts.diagnostic) |out| out.* = if (is_channel) try std.fmt.allocPrint(
+        const is_builtin = std.mem.startsWith(u8, e.module, "[") or std.mem.endsWith(u8, e.field, "]");
+        if (opts.diagnostic) |out| out.* = if (is_builtin) try std.fmt.allocPrint(
             alloc,
             "the program imports the built-in function '{s}' of '{s}' as {f}, but its type is {f}",
             .{ e.field, e.module, CoreSigText{ .sig = declared }, CoreSigText{ .sig = .{ .params = e.params, .results = e.results } } },
@@ -124,37 +127,80 @@ pub fn validateGuestImportSigs(
             },
         );
         return error.CoreImportSignatureMismatch;
-    }
+    };
 }
 
-/// Adds the types of the built-in functions for streams and futures that the module imports.
-fn addChannelSigs(
+/// The parameters and the result of built-in functions: `i` is an `i32`, `l` an `i64`, and `p` a pointer or
+/// a length. Those with names like `[waitable-set-new]` are in `$root` or in the module of an export. The types
+/// of other built-in functions are checked where they are used.
+const builtin_types: std.StaticStringMap([2][]const u8) = .initComptime(.{
+    .{ "[stream]new", .{ "", "l" } },
+    .{ "[stream]read", .{ "ipp", "p" } },
+    .{ "[stream]write", .{ "ipp", "p" } },
+    .{ "[stream]cancel-read", .{ "i", "i" } },
+    .{ "[stream]cancel-write", .{ "i", "i" } },
+    .{ "[stream]drop-readable", .{ "i", "" } },
+    .{ "[stream]drop-writable", .{ "i", "" } },
+    .{ "[future]new", .{ "", "l" } },
+    .{ "[future]read", .{ "ip", "i" } },
+    .{ "[future]write", .{ "ip", "i" } },
+    .{ "[future]cancel-read", .{ "i", "i" } },
+    .{ "[future]cancel-write", .{ "i", "i" } },
+    .{ "[future]drop-readable", .{ "i", "" } },
+    .{ "[future]drop-writable", .{ "i", "" } },
+    .{ "[error-context]new", .{ "pp", "i" } },
+    .{ "[error-context]debug-message", .{ "ip", "" } },
+    .{ "[error-context]drop", .{ "i", "" } },
+    .{ "[waitable-set]new", .{ "", "i" } },
+    .{ "[waitable-set]wait", .{ "ip", "i" } },
+    .{ "[waitable-set]poll", .{ "ip", "i" } },
+    .{ "[waitable-set]drop", .{ "i", "" } },
+    .{ "[waitable]join", .{ "ii", "" } },
+    .{ "[backpressure]inc", .{ "", "" } },
+    .{ "[backpressure]dec", .{ "", "" } },
+    .{ "[task]cancel", .{ "", "" } },
+    .{ "[subtask]cancel", .{ "i", "i" } },
+    .{ "[subtask]drop", .{ "i", "" } },
+    .{ "[yield]yield", .{ "", "i" } },
+    .{ "[waitable-set-new]", .{ "", "i" } },
+    .{ "[waitable-set-wait]", .{ "ip", "i" } },
+    .{ "[waitable-set-poll]", .{ "ip", "i" } },
+    .{ "[waitable-set-drop]", .{ "i", "" } },
+    .{ "[waitable-join]", .{ "ii", "" } },
+    .{ "[backpressure-inc]", .{ "", "" } },
+    .{ "[backpressure-dec]", .{ "", "" } },
+    .{ "[task-cancel]", .{ "", "" } },
+    .{ "[subtask-cancel]", .{ "i", "i" } },
+    .{ "[subtask-drop]", .{ "i", "" } },
+});
+
+/// Adds the types of the built-in functions that the module imports.
+fn addBuiltinSigs(
     ar: std.mem.Allocator,
     expected: *std.ArrayList(ExpectedImportSig),
     core_iface: core_imports.CoreInterface,
+    world: metadata_decode.DecodedWorld,
     is_memory64: bool,
-) error{OutOfMemory}!void {
-    const Sig = struct { params: []const wabt.types.ValType, results: []const wabt.types.ValType };
+) !void {
+    const externs = try world.externsWithRoot(ar);
     for (core_iface.imports) |im| {
-        const is_stream = std.mem.startsWith(u8, im.module_name, "[stream]");
-        if (!is_stream and !std.mem.startsWith(u8, im.module_name, "[future]")) continue;
-        const op = std.mem.cutSuffix(u8, im.field_name, "-async") orelse im.field_name;
-        const is_transfer = std.mem.eql(u8, op, "read") or std.mem.eql(u8, op, "write");
-        const sig: Sig = if (is_transfer and is_stream)
-            if (is_memory64)
-                .{ .params = &.{ .i32, .i64, .i64 }, .results = &.{.i64} }
-            else
-                .{ .params = &.{ .i32, .i32, .i32 }, .results = &.{.i32} }
-        else if (is_transfer)
-            .{ .params = if (is_memory64) &.{ .i32, .i64 } else &.{ .i32, .i32 }, .results = &.{.i32} }
-        else if (std.mem.eql(u8, op, "new"))
-            .{ .params = &.{}, .results = &.{.i64} }
-        else if (std.mem.eql(u8, op, "cancel-read") or std.mem.eql(u8, op, "cancel-write"))
-            .{ .params = &.{.i32}, .results = &.{.i32} }
-        else if (std.mem.eql(u8, op, "drop-readable") or std.mem.eql(u8, op, "drop-writable"))
-            .{ .params = &.{.i32}, .results = &.{} }
-        else
-            continue;
+        if (im.kind != .func) continue;
+        const sig = if (try taskReturnRef(ar, im.module_name, im.field_name)) |export_ref|
+            try taskReturnSig(ar, externs, world.world_decls, export_ref, is_memory64) orelse continue
+        else sig: {
+            const key = if (std.mem.eql(u8, im.module_name, root_name) or std.mem.startsWith(u8, im.module_name, export_intrinsic_prefix))
+                std.mem.cutPrefix(u8, im.field_name, async_lower_prefix) orelse im.field_name
+            else key: {
+                const family_end = std.mem.indexOfScalar(u8, im.module_name, ']') orelse continue;
+                const name = std.mem.cutSuffix(u8, im.field_name, "-async") orelse im.field_name;
+                break :key try std.mem.concat(ar, u8, &.{ im.module_name[0 .. family_end + 1], name });
+            };
+            const params, const results = builtin_types.get(key) orelse continue;
+            break :sig component_abi.LoweredCoreSig{
+                .params = try builtinValTypes(ar, params, is_memory64),
+                .results = try builtinValTypes(ar, results, is_memory64),
+            };
+        };
         try expected.append(ar, .{
             .module = im.module_name,
             .field = im.field_name,
@@ -164,18 +210,88 @@ fn addChannelSigs(
     }
 }
 
-fn findDeclaredImportSig(
-    iface: core_imports.CoreInterface,
-    module: []const u8,
-    field: []const u8,
-) ?core_imports.FuncSig {
-    for (iface.imports) |im| {
-        if (im.kind == .func and im.sig != null and
-            std.mem.eql(u8, im.module_name, module) and
-            std.mem.eql(u8, im.field_name, field))
-            return im.sig.?;
+fn builtinValTypes(ar: std.mem.Allocator, text: []const u8, is_memory64: bool) error{OutOfMemory}![]const core_wtypes.ValType {
+    const result = try ar.alloc(core_wtypes.ValType, text.len);
+    for (result, text) |*val_type, c| val_type.* = switch (c) {
+        'i' => .i32,
+        'l' => .i64,
+        'p' => if (is_memory64) .i64 else .i32,
+        else => unreachable,
+    };
+    return result;
+}
+
+/// The type of `task.return` for an exported function. Null if the world does not have it.
+fn taskReturnSig(
+    ar: std.mem.Allocator,
+    externs: []const metadata_decode.WorldExtern,
+    world_decls: []const ctypes.Decl,
+    export_ref: []const u8,
+    is_memory64: bool,
+) !?component_abi.LoweredCoreSig {
+    const iface, const fn_name = splitExportRef(export_ref);
+    for (externs) |ext| {
+        if (!ext.is_export or !std.mem.eql(u8, ext.qualified_name, iface)) continue;
+        for (ext.funcs) |func| if (std.mem.eql(u8, func.name, fn_name)) {
+            const params: []const ctypes.NamedValType = switch (func.sig.results) {
+                .none => &.{},
+                .unnamed => |v| try ar.dupe(ctypes.NamedValType, &.{.{ .name = "", .type = v }}),
+                .named => |named| named,
+            };
+            return try component_abi.lowerCoreSigForArch(ar, .{
+                .func = .{ .params = params, .results = .none },
+                .resolver = .{ .inst_decls = ext.inst_decls, .world_decls = world_decls },
+            }, is_memory64);
+        };
     }
     return null;
+}
+
+/// Fails if the module imports a function with two types. Linkers join imports only if they have the same type.
+/// The component would be invalid.
+pub fn checkDuplicateImports(
+    alloc: std.mem.Allocator,
+    opts: BuildComponentOptions,
+    core_iface: core_imports.CoreInterface,
+) error{ OutOfMemory, UnsupportedImport }!void {
+    for (core_iface.imports, 0..) |im, i| {
+        if (im.kind != .func) continue;
+        for (core_iface.imports[0..i]) |other| {
+            if (!std.mem.eql(u8, other.module_name, im.module_name) or !std.mem.eql(u8, other.field_name, im.field_name)) continue;
+            if (opts.diagnostic) |out| out.* = try std.fmt.allocPrint(
+                alloc,
+                "the program imports '{s}' of '{s}' as {f} and as {f}, but it can only have one type",
+                .{ im.field_name, im.module_name, CoreSigText{ .sig = other.sig }, CoreSigText{ .sig = im.sig } },
+            );
+            return error.UnsupportedImport;
+        }
+    }
+}
+
+/// Fails if the component lacks a function that the module imports. The component would be invalid.
+fn checkArgs(
+    alloc: std.mem.Allocator,
+    opts: BuildComponentOptions,
+    core_iface: core_imports.CoreInterface,
+    core_instances: []const ctypes.CoreInstanceExpr,
+    args: []const ctypes.CoreInstantiateArg,
+) error{ OutOfMemory, UnsupportedImport }!void {
+    try checkDuplicateImports(alloc, opts, core_iface);
+    imports: for (core_iface.imports) |im| {
+        if (im.kind != .func) continue;
+        for (args) |arg| {
+            if (!std.mem.eql(u8, arg.name, im.module_name)) continue;
+            for (core_instances[arg.instance_idx].exports) |exp| {
+                if (std.mem.eql(u8, exp.name, im.field_name)) continue :imports;
+            }
+        }
+        if (opts.diagnostic) |out| out.* = try std.fmt.allocPrint(
+            alloc,
+            "the program imports '{s}' of '{s}', but this is neither in the WIT world nor a known built-in function",
+            .{ im.field_name, im.module_name },
+        );
+        return error.UnsupportedImport;
+    }
 }
 
 fn valTypesEql(a: []const wabt.types.ValType, b: []const wabt.types.ValType) bool {
@@ -213,8 +329,13 @@ pub fn topLevelFuncSigIsSimple(sig: ctypes.FuncType) bool {
     return true;
 }
 
-const CoreSigText = struct {
+pub const CoreSigText = struct {
     sig: ?core_imports.FuncSig,
+
+    pub fn eql(a: CoreSigText, b: CoreSigText) bool {
+        const a_sig, const b_sig = .{ a.sig orelse return b.sig == null, b.sig orelse return false };
+        return valTypesEql(a_sig.params, b_sig.params) and valTypesEql(a_sig.results, b_sig.results);
+    }
 
     pub fn format(text: CoreSigText, w: *std.Io.Writer) std.Io.Writer.Error!void {
         const sig = text.sig orelse return;
@@ -653,6 +774,15 @@ fn taskReturnResults(
         }
     }
     return null;
+}
+
+/// The exported function that the import is the `task.return` of, as `<iface>#<fn>`, or as `<fn>` for a
+/// function that the world itself exports. Null for other imports.
+fn taskReturnRef(ar: std.mem.Allocator, module: []const u8, field: []const u8) error{OutOfMemory}!?[]const u8 {
+    if (std.mem.cutPrefix(u8, module, "[task-return]")) |export_ref| return export_ref;
+    const iface = std.mem.cutPrefix(u8, module, export_intrinsic_prefix) orelse return null;
+    const fn_name = std.mem.cutPrefix(u8, field, "[task-return]") orelse return null;
+    return if (std.mem.eql(u8, iface, root_name)) fn_name else try std.fmt.allocPrint(ar, "{s}#{s}", .{ iface, fn_name });
 }
 
 /// The interface and the function in `<iface>#<fn>`, or in `<fn>` for a function that the world
@@ -1171,7 +1301,7 @@ fn isAsyncIntrinsic(im: core_imports.ImportEntry) bool {
     if (std.mem.eql(u8, im.module_name, root_name)) return std.mem.endsWith(u8, im.field_name, "]");
     if (std.mem.eql(u8, im.module_name, export_intrinsic_prefix ++ root_name)) return true;
     if (std.mem.startsWith(u8, im.module_name, export_intrinsic_prefix))
-        return std.mem.startsWith(u8, im.field_name, "[task-return]");
+        return std.mem.startsWith(u8, im.field_name, "[task-return]") or std.mem.eql(u8, im.field_name, "[task-cancel]");
     for (async_intrinsic_prefixes) |p| {
         if (std.mem.startsWith(u8, im.module_name, p)) return true;
     }
@@ -2061,7 +2191,7 @@ pub fn buildComponentWithOptions(
                 });
             }
         }
-        try addChannelSigs(ar, &expected, core_iface, fast_core_exports.is_memory64);
+        try addBuiltinSigs(ar, &expected, core_iface, decoded, fast_core_exports.is_memory64);
         try validateGuestImportSigs(alloc, build_opts, core_iface, expected.items);
     }
     const import_inst_count: u32 = @intCast(imports.items.len);
@@ -2315,39 +2445,17 @@ pub fn buildComponentWithOptions(
         for (groups.items) |grp| {
             var bundle_exports = std.ArrayList(ctypes.CoreInlineExport).empty;
 
-            if (std.mem.eql(u8, grp.module, "[export]$root")) {
+            if (std.mem.startsWith(u8, grp.module, "[task-return]") or
+                std.mem.startsWith(u8, grp.module, export_intrinsic_prefix))
+            {
                 for (grp.fields.items) |fe| {
                     const field = fe.name;
-                    const canon: ctypes.Canon = if (std.mem.startsWith(u8, field, "[task-return]")) blk: {
-                        const export_ref = field["[task-return]".len..];
+                    const canon: ctypes.Canon = if (try taskReturnRef(ar, grp.module, field)) |export_ref| blk: {
                         const results = try taskReturnResults(ar, &world_types, decoded, export_ref) orelse
                             return error.UnsupportedAsyncIntrinsic;
                         break :blk .{ .task_return = .{ .results = results, .opts = &.{} } };
                     } else parseRootNoMemCanon(field, fe.sig) orelse return error.UnsupportedAsyncIntrinsic;
                     try canons.append(ar, canon);
-                    try order.append(ar, .{ .kind = .canon, .start = @intCast(canons.items.len - 1), .count = 1 });
-                    try bundle_exports.append(ar, .{ .name = field, .sort_idx = .{ .sort = .func, .idx = core_func_idx } });
-                    core_func_idx += 1;
-                }
-            } else if (std.mem.startsWith(u8, grp.module, "[task-return]") or
-                std.mem.startsWith(u8, grp.module, "[export]"))
-            {
-                const is_export_mod = std.mem.startsWith(u8, grp.module, "[export]");
-                for (grp.fields.items) |fe| {
-                    const field = fe.name;
-                    const export_ref = if (is_export_mod) blk: {
-                        if (!std.mem.startsWith(u8, field, "[task-return]"))
-                            return error.UnsupportedAsyncIntrinsic;
-                        const namespace = grp.module["[export]".len..];
-                        const fn_name = field["[task-return]".len..];
-                        break :blk if (std.mem.eql(u8, namespace, "$root"))
-                            fn_name
-                        else
-                            try std.fmt.allocPrint(ar, "{s}#{s}", .{ namespace, fn_name });
-                    } else grp.module["[task-return]".len..];
-                    const results = try taskReturnResults(ar, &world_types, decoded, export_ref) orelse
-                        return error.UnsupportedAsyncIntrinsic;
-                    try canons.append(ar, .{ .task_return = .{ .results = results, .opts = &.{} } });
                     try order.append(ar, .{ .kind = .canon, .start = @intCast(canons.items.len - 1), .count = 1 });
                     try bundle_exports.append(ar, .{ .name = field, .sort_idx = .{ .sort = .func, .idx = core_func_idx } });
                     core_func_idx += 1;
@@ -2573,6 +2681,7 @@ pub fn buildComponentWithOptions(
         }
     }
     try main_args.appendSlice(ar, builtin_args.items);
+    try checkArgs(alloc, build_opts, core_iface, core_instances.items, main_args.items);
     try core_instances.append(ar, .{ .instantiate = .{
         .module_idx = 0,
         .args = try main_args.toOwnedSlice(ar),
@@ -3062,7 +3171,7 @@ fn buildComponentShimFixup(
                 .async_sig = w.async_sig,
             });
         }
-        try addChannelSigs(ar, &expected, core_iface, core_exports.is_memory64);
+        try addBuiltinSigs(ar, &expected, core_iface, decoded, core_exports.is_memory64);
         try validateGuestImportSigs(alloc, build_opts, core_iface, expected.items);
     }
 
@@ -3106,7 +3215,7 @@ fn buildComponentShimFixup(
         /// Resolved `core_types` index for `thread.new-indirect`'s start func type.
         thread_start_type_idx: u32 = 0,
     };
-    const AsyncFamily = enum { task_return, stream, future, error_context, waitable_set, waitable, backpressure, task, subtask, context, yield, thread, root };
+    const AsyncFamily = enum { stream, future, error_context, waitable_set, waitable, backpressure, task, subtask, context, yield, thread, root };
     const AsyncGroup = struct {
         module: []const u8,
         family: AsyncFamily,
@@ -3152,10 +3261,15 @@ fn buildComponentShimFixup(
         for (modnames.items, 0..) |module, mi| {
             const fsrc = modfields.items[mi].items;
             const fields = try ar.alloc(AsyncField, fsrc.len);
-            if (std.mem.eql(u8, module, "[export]$root")) {
+            if (std.mem.startsWith(u8, module, "[task-return]") or
+                std.mem.startsWith(u8, module, export_intrinsic_prefix))
+            {
                 for (fsrc, 0..) |f, k| {
-                    if (std.mem.startsWith(u8, f, "[task-return]")) {
-                        const export_ref = f["[task-return]".len..];
+                    if (try taskReturnRef(ar, module, f)) |export_ref| {
+                        // #280: a result whose lowering touches memory (string/list,
+                        // e.g. http's `result<response, error-code>`) makes task.return
+                        // a mem-op needing `(memory)` — routed via the shim/fixup like
+                        // stream.write. A flat result (e.g. wasi:cli/run) stays no-mem.
                         const needs_mem = taskReturnNeedsMemory(externs, decoded.world_decls, export_ref);
                         fields[k] = .{
                             .name = f,
@@ -3199,52 +3313,6 @@ fn buildComponentShimFixup(
                     .family = .root,
                     .elem = .u8,
                     .export_ref = "",
-                    .fields = fields,
-                });
-            } else if (std.mem.startsWith(u8, module, "[task-return]") or
-                std.mem.startsWith(u8, module, "[export]"))
-            {
-                // #280: a result whose lowering touches memory (string/list,
-                // e.g. http's `result<response, error-code>`) makes task.return
-                // a mem-op needing `(memory)` — routed via the shim/fixup like
-                // stream.write. A flat result (e.g. wasi:cli/run) stays no-mem.
-                for (fsrc, 0..) |f, k| {
-                    const export_ref = if (std.mem.startsWith(u8, module, "[export]")) blk: {
-                        if (!std.mem.startsWith(u8, f, "[task-return]"))
-                            return error.UnsupportedAsyncIntrinsic;
-                        const namespace = module["[export]".len..];
-                        const fn_name = f["[task-return]".len..];
-                        break :blk if (std.mem.eql(u8, namespace, "$root"))
-                            fn_name
-                        else
-                            try std.fmt.allocPrint(ar, "{s}#{s}", .{ namespace, fn_name });
-                    } else module["[task-return]".len..];
-                    const needs_mem = taskReturnNeedsMemory(externs, decoded.world_decls, export_ref);
-                    fields[k] = .{ .name = f, .is_mem_op = needs_mem, .export_ref = export_ref };
-                    if (needs_mem) {
-                        fields[k].mem_op_slot = @intCast(async_memop_slots.items.len);
-                        // The shim slot's core sig is the task.return import's
-                        // declared sig (flattened result params; no results).
-                        var params: []const wtypes.ValType = &.{};
-                        var results: []const wtypes.ValType = &.{};
-                        for (core_iface.imports) |im2| {
-                            if (im2.kind != .func) continue;
-                            if (!std.mem.eql(u8, im2.module_name, module)) continue;
-                            if (!std.mem.eql(u8, im2.field_name, f)) continue;
-                            if (im2.sig) |s| {
-                                params = s.params;
-                                results = s.results;
-                            }
-                            break;
-                        }
-                        try async_memop_slots.append(ar, .{ .params = params, .results = results });
-                    }
-                }
-                try async_group_list.append(ar, .{
-                    .module = module,
-                    .family = .task_return,
-                    .elem = .u8,
-                    .export_ref = if (fields.len > 0) fields[0].export_ref else "",
                     .fields = fields,
                 });
             } else if (std.mem.startsWith(u8, module, "[stream]")) {
@@ -3550,7 +3618,7 @@ fn buildComponentShimFixup(
                     if (is_read and (grp.elem_raw != null or grp.elem == .string))
                         needs_realloc = true;
                 },
-                .waitable_set, .task_return => needs_memory = true,
+                .waitable_set => needs_memory = true,
                 .error_context, .thread, .root => {
                     if (field.root_mem_op != .thread_new_indirect) needs_memory = true;
                     if (field.root_mem_op == .error_context_debug_message) needs_realloc = true;
@@ -4109,22 +4177,6 @@ fn buildComponentShimFixup(
                     core_func_idx += 1;
                 }
             },
-            .task_return => {
-                for (grp.fields) |*field| {
-                    field.results = try taskReturnResults(ar, &world_types, decoded, field.export_ref) orelse
-                        return error.UnsupportedAsyncIntrinsic;
-                    if (field.is_mem_op) {
-                        // #280: memory-needing task.return → real `(memory)`
-                        // canon emitted in the fixup (Phase 4f.2).
-                        field.satisfy_core_idx = async_memop_stub_core_base + field.mem_op_slot;
-                        continue;
-                    }
-                    try canons.append(ar, .{ .task_return = .{ .results = field.results, .opts = &.{} } });
-                    try order.append(ar, .{ .kind = .canon, .start = @intCast(canons.items.len - 1), .count = 1 });
-                    field.satisfy_core_idx = core_func_idx;
-                    core_func_idx += 1;
-                }
-            },
             .backpressure => {
                 for (grp.fields) |*field| {
                     const canon: ctypes.Canon = if (std.mem.eql(u8, field.name, "inc"))
@@ -4268,6 +4320,8 @@ fn buildComponentShimFixup(
             try addCoreImports(ar, &core_instances, &bundle_for_main_args, grp.module, be);
         }
     }
+
+    try checkArgs(alloc, build_opts, core_iface, core_instances.items, bundle_for_main_args.items);
 
     // Step 4: instantiate main with the per-shape bundles as args.
     try core_instances.append(ar, .{ .instantiate = .{
@@ -4430,15 +4484,6 @@ fn buildComponentShimFixup(
                     else
                         .{ .waitable_set_wait = .{ .cancellable = false, .memory = memory_core_idx } },
                     .waitable => unreachable, // waitable.join is never mem-op
-                    .task_return => blk: {
-                        // #280: real task.return canon with `(memory)` +
-                        // string-encoding for a result that lowers via memory.
-                        const opts = try ar.dupe(ctypes.CanonOpt, &.{
-                            .{ .memory = memory_core_idx },
-                            .{ .string_encoding = taskReturnEncoding(externs, field.export_ref) },
-                        });
-                        break :blk .{ .task_return = .{ .results = field.results, .opts = opts } };
-                    },
                     .backpressure => unreachable, // backpressure.inc/dec are never mem-op
                     .task => unreachable, // task.cancel is never mem-op
                     .subtask => unreachable, // subtask.drop/cancel are never mem-op
@@ -7939,42 +7984,127 @@ test "buildComponent: error-context functions for each encoding (#607)" {
     }
 }
 
-test "buildComponent: types of the functions for streams and futures" {
+test "buildComponent: types of the built-in functions (#620)" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     const i32_1 = [_]core_wtypes.ValType{.i32};
+    const i32_2: [2]core_wtypes.ValType = @splat(.i32);
+    const i32_3: [3]core_wtypes.ValType = @splat(.i32);
     const i64_1 = [_]core_wtypes.ValType{.i64};
-    const wit_source = "package t:t; interface i { f: func(x: stream); } world w { import i; }";
-    for ([_]struct { ?[]const u8, []const ExportTestImport }{
+    const wit_source =
+        \\package t:t;
+        \\interface i { f: func(x: stream); }
+        \\interface e { text: async func() -> string; }
+        \\interface n { number: async func() -> u32; }
+        \\world w { import i; export e; }
+        \\world numbers { export n; }
+    ;
+    const Case = struct {
+        imports: []const ExportTestImport,
+        /// Its component does not need the shim.
+        is_simple: bool = false,
+        /// Starts with "the program imports ". Null if there is none.
+        message: ?[]const u8 = null,
+    };
+    for ([_]Case{
         // The same function with both of its names.
-        .{ null, &.{
+        .{ .imports = &.{
             .{ .module = "[stream]t:t/i#f#unit", .field = "new", .params = &.{}, .results = &i64_1 },
             .{ .module = "t:t/i", .field = "[stream-new-unit]f", .params = &.{}, .results = &i64_1 },
         } },
         .{
-            "the program imports the built-in function 'new' of '[future]$root##unit' as (func (result i32)), but its type is (func (result i64))",
-            &.{.{ .module = "$root", .field = "[future-new-unit]", .params = &.{}, .results = &i32_1 }},
+            .imports = &.{.{ .module = "$root", .field = "[future-new-unit]", .params = &.{}, .results = &i32_1 }},
+            .message = "the built-in function 'new' of '[future]$root##unit' as (func (result i32)), but its type is (func (result i64))",
         },
         .{
-            "the program imports the built-in function 'read-async' of '[stream]t:t/i#f#0' as (func (param i32) (param i32) (param i32) (result i32)), " ++
+            .imports = &.{.{ .module = "t:t/i", .field = "[async-lower][stream-read-0]f", .params = &i32_3, .results = &i32_1 }},
+            .message = "the built-in function 'read-async' of '[stream]t:t/i#f#0' as (func (param i32) (param i32) (param i32) (result i32)), " ++
                 "but its type is (func (param i32) (param i64) (param i64) (result i64))",
-            &.{.{ .module = "t:t/i", .field = "[async-lower][stream-read-0]f", .params = &@as([3]core_wtypes.ValType, @splat(.i32)), .results = &i32_1 }},
         },
         .{
-            "the program imports the built-in function 'drop-readable' of '[stream]stream<u8>' as (func (param i64)), but its type is (func (param i32))",
-            &.{.{ .module = "[stream]stream<u8>", .field = "drop-readable", .params = &i64_1, .results = &.{} }},
+            .is_simple = true,
+            .imports = &.{.{ .module = "[stream]stream<u8>", .field = "drop-readable", .params = &i64_1, .results = &.{} }},
+            .message = "the built-in function 'drop-readable' of '[stream]stream<u8>' as (func (param i64)), but its type is (func (param i32))",
+        },
+        .{
+            .imports = &.{.{ .module = "$root", .field = "[waitable-set-wait]", .params = &i32_2, .results = &i32_1 }},
+            .message = "the built-in function '[waitable-set-wait]' of '$root' as (func (param i32) (param i32) (result i32)), " ++
+                "but its type is (func (param i32) (param i64) (result i32))",
+        },
+        .{
+            .is_simple = true,
+            .imports = &.{.{ .module = "[waitable]", .field = "join", .params = &i32_1, .results = &.{} }},
+            .message = "the built-in function 'join' of '[waitable]' as (func (param i32)), but its type is (func (param i32) (param i32))",
+        },
+        .{ .imports = &.{.{ .module = "[export]t:t/e", .field = "[task-cancel]", .params = &.{}, .results = &.{} }} },
+        .{ .imports = &.{.{ .module = "[export]t:t/n", .field = "[task-cancel]", .params = &.{}, .results = &.{} }}, .is_simple = true },
+        .{
+            .is_simple = true,
+            .imports = &.{.{ .module = "[export]t:t/n", .field = "[task-cancel]", .params = &.{}, .results = &i32_1 }},
+            .message = "the built-in function '[task-cancel]' of '[export]t:t/n' as (func (result i32)), but its type is (func)",
+        },
+        .{
+            .is_simple = true,
+            .imports = &.{.{ .module = "[export]t:t/n", .field = "[task-return]number", .params = &i64_1, .results = &.{} }},
+            .message = "the built-in function '[task-return]number' of '[export]t:t/n' as (func (param i64)), but its type is (func (param i32))",
+        },
+        .{
+            .imports = &.{.{ .module = "[export]t:t/e", .field = "[task-return]text", .params = &i32_2, .results = &.{} }},
+            .message = "the built-in function '[task-return]text' of '[export]t:t/e' as (func (param i32) (param i32)), " ++
+                "but its type is (func (param i64) (param i64))",
+        },
+        // Each declaration counts, also if an earlier one is right.
+        .{
+            .is_simple = true,
+            .imports = &.{
+                .{ .module = "[waitable-set]", .field = "new", .params = &.{}, .results = &i32_1 },
+                .{ .module = "[waitable-set]", .field = "new", .params = &i32_1, .results = &i32_1 },
+            },
+            .message = "the built-in function 'new' of '[waitable-set]' as (func (param i32) (result i32)), but its type is (func (result i32))",
+        },
+        .{
+            .imports = &.{
+                .{ .module = "t:t/i", .field = "f", .params = &i32_1, .results = &.{} },
+                .{ .module = "t:t/i", .field = "f", .params = &i64_1, .results = &.{} },
+            },
+            .message = "'f' of 't:t/i' as (func (param i64)), but the WIT world declares it as (func (param i32))",
+        },
+        .{
+            .imports = &.{
+                .{ .module = "$root", .field = "[thread-index]", .params = &.{}, .results = &i32_1 },
+                .{ .module = "$root", .field = "[thread-index]", .params = &i32_1, .results = &i32_1 },
+            },
+            .message = "'[thread-index]' of '$root' as (func (result i32)) and as (func (param i32) (result i32)), but it can only have one type",
+        },
+        .{
+            .imports = &.{.{ .module = "[export]t:t/e", .field = "[other]", .params = &.{}, .results = &.{} }},
+            .message = "'[other]' of '[export]t:t/e', but this is neither in the WIT world nor a known built-in function",
+        },
+        .{
+            .is_simple = true,
+            .imports = &.{.{ .module = "env", .field = "f", .params = &.{}, .results = &.{} }},
+            .message = "'f' of 'env', but this is neither in the WIT world nor a known built-in function",
         },
     }) |case| {
-        const expected, const imports = case;
-        const core = try buildExportTestCoreWithOptions(arena, wit_source, "w", imports, &.{}, .{ .export_memory = true, .memory64 = true });
+        const export_name = if (case.is_simple) "[async-lift]t:t/n#number" else "[async-lift]t:t/e#text";
+        const core = try buildExportTestCoreWithOptions(arena, wit_source, if (case.is_simple) "numbers" else "w", case.imports, &.{
+            .{ .name = export_name, .params = &.{}, .results = &i32_1 },
+            .{ .name = try std.mem.concat(arena, u8, &.{ "[callback]", export_name }), .params = &i32_3, .results = &i32_1 },
+        }, .{ .export_memory = true, .memory64 = true });
         var message: []const u8 = "";
         const component = buildComponentWithOptions(arena, try normalizeAsyncImportNames(arena, core), .{ .diagnostic = &message });
-        if (expected) |text| {
-            try testing.expectError(error.CoreImportSignatureMismatch, component);
-            try testing.expectEqualStrings(text, message);
-        } else _ = try component;
+        if (case.message) |expected| {
+            if (component) |_| return error.TestUnexpectedResult else |err| switch (err) {
+                error.CoreImportSignatureMismatch, error.UnsupportedImport => {},
+                else => return err,
+            }
+            try testing.expectEqualStrings(expected, std.mem.cutPrefix(u8, message, "the program imports ").?);
+            continue;
+        }
+        const loaded = try loader.load(try component, arena);
+        try testing.expectEqual(@as(usize, if (case.is_simple) 1 else 3), loaded.core_modules.len);
     }
 }
 
