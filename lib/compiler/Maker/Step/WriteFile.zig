@@ -35,6 +35,8 @@ pub fn make(
         const src_dir_path = try maker.resolveLazyPath(arena, src_lazy_path, step_index);
 
         opened_dir.* = src_dir_path.root_dir.handle.openDir(io, src_dir_path.subPathOrDot(), .{ .iterate = true }) catch |err| {
+            // The step runs again when there is a directory.
+            _ = try step.addDirectoryWatchInput(maker, src_lazy_path);
             return step.fail(maker, "failed opening source directory {f}: {t}", .{ src_dir_path, err });
         };
         open_dirs_count += 1;

@@ -1403,16 +1403,26 @@ fn configure(graph: *Graph, options: ConfigureOptions) !ScannedConfig {
                         .root_dir = graph.local_cache_root,
                         .sub_path = try arena.print("o/{s}/dependencies.zig", .{&hex_digest}),
                     };
-                    var atomic_file = try dependencies_zig_path.root_dir.handle.createFileAtomic(
-                        io,
-                        dependencies_zig_path.sub_path,
-                        .{ .make_path = true, .replace = true },
-                    );
-                    defer atomic_file.deinit(io);
-                    atomic_file.file.writeStreamingAll(io, dependencies_source.items) catch |err|
-                        fatal("writing dependencies.zig contents: {t}", .{err});
-                    atomic_file.replace(io) catch |err|
-                        fatal("replacing {f}: {t}", .{ dependencies_zig_path, err });
+                    // Do not replace the same file. Other processes can watch it, and if they also
+                    // replaced it, that would never end.
+                    const exists = if (graph.local_cache_root.handle.statFile(io, dependencies_zig_path.sub_path, .{})) |stat|
+                        stat.size == dependencies_source.items.len
+                    else |err| switch (err) {
+                        error.Canceled => |e| return e,
+                        else => false,
+                    };
+                    if (!exists) {
+                        var atomic_file = try dependencies_zig_path.root_dir.handle.createFileAtomic(
+                            io,
+                            dependencies_zig_path.sub_path,
+                            .{ .make_path = true, .replace = true },
+                        );
+                        defer atomic_file.deinit(io);
+                        atomic_file.file.writeStreamingAll(io, dependencies_source.items) catch |err|
+                            fatal("writing dependencies.zig contents: {t}", .{err});
+                        atomic_file.replace(io) catch |err|
+                            fatal("replacing {f}: {t}", .{ dependencies_zig_path, err });
+                    }
 
                     deps_mod.root_path = try dependencies_zig_path.toString(arena);
                 }

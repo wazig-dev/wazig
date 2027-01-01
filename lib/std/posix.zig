@@ -590,7 +590,9 @@ pub const FanotifyMarkError = error{
     UserMarkQuotaExceeded,
     NotDir,
     OperationUnsupported,
+    AccessDenied,
     PermissionDenied,
+    SymLinkLoop,
     CrossDevice,
     NameTooLong,
 } || UnexpectedError;
@@ -620,10 +622,12 @@ pub fn fanotify_markZ(
     const rc = system.fanotify_mark(fanotify_fd, flags, mask, dirfd, pathname);
     switch (errno(rc)) {
         .SUCCESS => return,
+        .ACCES => return error.AccessDenied,
         .BADF => unreachable,
         .EXIST => return error.MarkAlreadyExists,
         .INVAL => unreachable,
         .ISDIR => return error.IsDir,
+        .LOOP => return error.SymLinkLoop,
         .NODEV => return error.NotAssociatedWithFileSystem,
         .NOENT => return error.FileNotFound,
         .NOMEM => return error.SystemResources,
@@ -1646,6 +1650,8 @@ pub fn ptrace(request: u32, pid: pid_t, addr: usize, data: usize) PtraceError!vo
 }
 
 pub const NameToFileHandleAtError = error{
+    AccessDenied,
+    SymLinkLoop,
     FileNotFound,
     NotDir,
     OperationUnsupported,
@@ -1673,8 +1679,10 @@ pub fn name_to_handle_atZ(
 ) NameToFileHandleAtError!void {
     switch (errno(system.name_to_handle_at(dirfd, pathname_z, handle, mount_id, flags))) {
         .SUCCESS => {},
+        .ACCES => return error.AccessDenied,
         .FAULT => unreachable, // pathname, mount_id, or handle outside accessible address space
         .INVAL => unreachable, // bad flags, or handle_bytes too big
+        .LOOP => return error.SymLinkLoop,
         .NOENT => return error.FileNotFound,
         .NOTDIR => return error.NotDir,
         .OPNOTSUPP => return error.OperationUnsupported,

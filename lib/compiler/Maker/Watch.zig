@@ -20,6 +20,10 @@ dir_count: usize,
 dir_table: DirTable,
 generation: Generation,
 maker: *Maker,
+/// Whether `wait` still looks at what changed before the last `update`. Steps could have done that.
+after_update: bool = false,
+/// Whether `startsBuild` printed the warning after the last `update`.
+has_warned: bool = false,
 
 pub const have_impl = Os != void;
 
@@ -33,7 +37,52 @@ const DirTable = std.array_hash_map.Custom(Cache.Path, void, Cache.Path.TableAda
 const ReactionSet = std.array_hash_map.String(StepSet);
 const StepSet = std.array_hash_map.Auto(Configuration.Step.Index, Generation);
 
+/// The paths of the input directories, and what was there before the steps ran.
+fn PathTable(comptime Id: type) type {
+    return std.array_hash_map.Custom(Cache.Path, struct {
+        dir: Input(Id),
+        steps: StepSet,
+        replacements: Replacements = .{},
+    }, Cache.Path.TableAdapter, false);
+}
+
+/// The builds that started because an input directory was replaced during the last one. Without a limit, a
+/// step that replaces its own input each time would never be done.
+const Replacements = struct {
+    /// Since the last change that was certainly not made by a step.
+    count: u8 = 0,
+    /// High at first, because somebody else can also replace a directory during several builds.
+    max: u8 = 10,
+};
+
+fn Input(comptime Id: type) type {
+    return union(enum) {
+        /// A key in `handle_table`. Several paths can lead to the same directory.
+        id: Id,
+        missing,
+        /// For example, there is no permission to read it.
+        unwatchable,
+    };
+}
+
+const Kind = enum { input, parent };
+
 const Generation = u8;
+
+/// The names in a directory that are part of the path of an input directory. Allocated with the names.
+const Parts = std.array_hash_map.String(void);
+
+fn clearParts(parts: *Parts, gpa: Allocator) void {
+    for (parts.keys()) |name| gpa.free(name);
+    parts.clearRetainingCapacity();
+}
+
+fn addPart(parts: *Parts, gpa: Allocator, part: []const u8) Allocator.Error!void {
+    if (parts.contains(part)) return;
+    const name = try gpa.dupe(u8, part);
+    errdefer gpa.free(name);
+    try parts.put(gpa, name, {});
+}
 
 fn deinitReactionSet(reaction_set: *ReactionSet, gpa: Allocator) void {
     for (reaction_set.values()) |*step_set| step_set.deinit(gpa);
@@ -47,16 +96,30 @@ const Os = switch (builtin.os.tag) {
     .linux => struct {
         const posix = std.posix;
 
-        /// Keyed differently but indexes correspond 1:1 with `dir_table`.
+        paths: PathTable(FileHandle),
+        /// The input directories and their parents.
         handle_table: HandleTable,
         /// fanotify file descriptors are keyed by mount id since marks
-        /// are limited to a single filesystem.
-        poll_fds: std.array_hash_map.Auto(MountId, posix.pollfd),
+        /// are limited to a single filesystem. Parents have their own, because
+        /// too many events in them are not a problem.
+        poll_fds: std.array_hash_map.Auto(Group, posix.pollfd),
+        /// Whether `wait` has to call `watchParents`.
+        parents_changed: bool,
+        /// False after a limit of the system was reached.
+        can_watch_parents: bool,
 
+        const Id = FileHandle;
         const MountId = i32;
+        const Group = struct { mount_id: MountId, kind: Kind };
         const HandleTable = std.array_hash_map.Custom(FileHandle, struct {
-            mount_id: MountId,
+            /// One of the paths that led to the directory.
+            path: Cache.Path,
+            marks: std.EnumSet(Kind),
+            /// For `removeUnused`.
+            is_input: bool,
             reaction_set: ReactionSet,
+            /// Empty if it is not a parent of an input directory.
+            parts: Parts,
         }, FileHandle.Adapter, false);
 
         const fan_mask: std.os.linux.fanotify.MarkMask = .{
@@ -71,8 +134,35 @@ const Os = switch (builtin.os.tag) {
             .ONDIR = true,
         };
 
+        const parent_fan_mask: std.os.linux.fanotify.MarkMask = .{
+            .CREATE = true,
+            .DELETE = true,
+            .MOVED_FROM = true,
+            .MOVED_TO = true,
+            .ONDIR = true,
+        };
+
         const FileHandle = struct {
+            /// Two file systems can have directories with the same handle.
+            mount_id: MountId,
             handle: *align(1) std.os.linux.file_handle,
+
+            const Buffer = struct {
+                bytes: [@sizeOf(std.os.linux.file_handle) + 128]u8 align(@alignOf(std.os.linux.file_handle)),
+            };
+
+            /// The result points into `buffer`.
+            fn get(path: Cache.Path, buffer: *Buffer) !FileHandle {
+                var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+                const adjusted_path = if (path.sub_path.len == 0) "./" else std.mem.print(&path_buffer, "{s}/", .{
+                    path.sub_path,
+                }) catch return error.NameTooLong;
+                const handle: *std.os.linux.file_handle = @ptrCast(&buffer.bytes);
+                handle.handle_bytes = buffer.bytes.len - @sizeOf(std.os.linux.file_handle);
+                var mount_id: MountId = undefined;
+                try posix.name_to_handle_at(path.root_dir.handle.handle, adjusted_path, handle, &mount_id, std.os.linux.AT.HANDLE_FID);
+                return .{ .mount_id = mount_id, .handle = handle };
+            }
 
             fn clone(lfh: FileHandle, gpa: Allocator) Allocator.Error!FileHandle {
                 const bytes = lfh.slice();
@@ -83,7 +173,7 @@ const Os = switch (builtin.os.tag) {
                 );
                 const new_header: *std.os.linux.file_handle = @ptrCast(new_ptr);
                 new_header.* = lfh.handle.*;
-                const new: FileHandle = .{ .handle = new_header };
+                const new: FileHandle = .{ .mount_id = lfh.mount_id, .handle = new_header };
                 @memcpy(new.slice(), lfh.slice());
                 return new;
             }
@@ -99,6 +189,11 @@ const Os = switch (builtin.os.tag) {
                 return ptr[0..lfh.handle.handle_bytes];
             }
 
+            fn eql(a: FileHandle, b: FileHandle) bool {
+                return a.mount_id == b.mount_id and a.handle.handle_type == b.handle.handle_type and
+                    std.mem.eql(u8, a.slice(), b.slice());
+            }
+
             const Adapter = struct {
                 pub fn hash(self: Adapter, a: FileHandle) u32 {
                     _ = self;
@@ -108,19 +203,22 @@ const Os = switch (builtin.os.tag) {
                 pub fn eql(self: Adapter, a: FileHandle, b: FileHandle, b_index: usize) bool {
                     _ = self;
                     _ = b_index;
-                    return a.handle.handle_type == b.handle.handle_type and std.mem.eql(u8, a.slice(), b.slice());
+                    return a.eql(b);
                 }
             };
         };
 
         fn init(maker: *Maker) !Watch {
             return .{
-                .dir_table = .{},
+                .dir_table = undefined,
                 .dir_count = 0,
                 .os = switch (builtin.os.tag) {
                     .linux => .{
+                        .paths = .empty,
                         .handle_table = .{},
                         .poll_fds = .{},
+                        .parents_changed = false,
+                        .can_watch_parents = true,
                     },
                     else => {},
                 },
@@ -132,10 +230,10 @@ const Os = switch (builtin.os.tag) {
         fn deinit(w: *Watch) void {
             const gpa = w.maker.gpa;
 
-            for (w.os.handle_table.keys(), w.os.handle_table.values()) |fh, *reaction| {
-                fh.destroy(gpa);
-                deinitReactionSet(&reaction.reaction_set, gpa);
-            }
+            for (w.os.paths.values()) |*input| input.steps.deinit(gpa);
+            w.os.paths.deinit(gpa);
+
+            while (w.os.handle_table.count() > 0) forget(w, w.os.handle_table.count() - 1);
             w.os.handle_table.deinit(gpa);
 
             for (w.os.poll_fds.values()) |pollfd| {
@@ -143,32 +241,19 @@ const Os = switch (builtin.os.tag) {
             }
             w.os.poll_fds.deinit(gpa);
 
-            w.dir_table.deinit(gpa);
             w.* = undefined;
         }
 
-        fn getDirHandle(gpa: Allocator, path: std.Build.Cache.Path, mount_id: *MountId) !FileHandle {
-            var file_handle_buffer: [@sizeOf(std.os.linux.file_handle) + 128]u8 align(@alignOf(std.os.linux.file_handle)) = undefined;
-            var buf: [std.fs.max_path_bytes]u8 = undefined;
-            const adjusted_path = if (path.sub_path.len == 0) "./" else std.mem.print(&buf, "{s}/", .{
-                path.sub_path,
-            }) catch return error.NameTooLong;
-            const stack_ptr: *std.os.linux.file_handle = @ptrCast(&file_handle_buffer);
-            stack_ptr.handle_bytes = file_handle_buffer.len - @sizeOf(std.os.linux.file_handle);
-            try posix.name_to_handle_at(path.root_dir.handle.handle, adjusted_path, stack_ptr, mount_id, std.os.linux.AT.HANDLE_FID);
-            const stack_lfh: FileHandle = .{ .handle = stack_ptr };
-            return stack_lfh.clone(gpa);
-        }
-
-        fn markDirtySteps(w: *Watch, fan_fd: posix.fd_t) !bool {
+        /// Returns null if nothing changed that matters.
+        fn markDirtySteps(w: *Watch, group: Group, fan_fd: posix.fd_t) !?WaitResult {
             const maker = w.maker;
             const fanotify = std.os.linux.fanotify;
             const M = fanotify.event_metadata;
             var events_buf: [256 + 4096]u8 = undefined;
-            var any_dirty = false;
+            var result: ?WaitResult = null;
             while (true) {
                 var len = posix.read(fan_fd, &events_buf) catch |err| switch (err) {
-                    error.WouldBlock => return any_dirty,
+                    error.WouldBlock => return result,
                     else => |e| return e,
                 };
                 var meta: [*]align(1) M = @ptrCast(&events_buf);
@@ -178,6 +263,10 @@ const Os = switch (builtin.os.tag) {
                 }) {
                     assert(meta[0].vers == M.VERSION);
                     if (meta[0].mask.Q_OVERFLOW) {
+                        if (group.kind == .parent) {
+                            w.os.parents_changed = true;
+                            continue;
+                        }
                         std.log.warn("file system watch queue overflowed; reconfiguring", .{});
                         return error.MustReconfigure;
                     }
@@ -187,13 +276,19 @@ const Os = switch (builtin.os.tag) {
                             const file_handle: *align(1) std.os.linux.file_handle = @ptrCast(&fid.handle);
                             const file_name_z: [*:0]u8 = @ptrCast((&file_handle.f_handle).ptr + file_handle.handle_bytes);
                             const file_name = std.mem.span(file_name_z);
-                            const lfh: FileHandle = .{ .handle = file_handle };
-                            if (w.os.handle_table.getPtr(lfh)) |value| {
-                                if (value.reaction_set.getPtr(".")) |glob_set|
-                                    any_dirty = try markStepSetDirty(maker, glob_set, any_dirty);
-                                if (value.reaction_set.getPtr(file_name)) |step_set|
-                                    any_dirty = try markStepSetDirty(maker, step_set, any_dirty);
+                            const lfh: FileHandle = .{ .mount_id = group.mount_id, .handle = file_handle };
+                            const dir = w.os.handle_table.getPtr(lfh) orelse continue;
+                            if (group.kind == .parent) {
+                                if (dir.parts.contains(file_name)) w.os.parents_changed = true;
+                                continue;
                             }
+                            if (dir.reaction_set.count() == 0) continue;
+                            var any_dirty = result == .dirty;
+                            if (dir.reaction_set.getPtr(".")) |glob_set|
+                                any_dirty = try markStepSetDirty(maker, glob_set, any_dirty);
+                            if (dir.reaction_set.getPtr(file_name)) |step_set|
+                                any_dirty = try markStepSetDirty(maker, step_set, any_dirty);
+                            result = if (any_dirty) .dirty else .clean;
                         },
                         else => |t| std.log.warn("unexpected fanotify event '{t}'", .{t}),
                     }
@@ -201,194 +296,233 @@ const Os = switch (builtin.os.tag) {
             }
         }
 
-        /// Whether the watched directory still is at its path. One that replaced it has another handle.
-        fn isCurrent(w: *Watch, index: usize) bool {
-            const gpa = w.maker.gpa;
-            var mount_id: MountId = undefined;
-            const dir_handle = getDirHandle(gpa, w.dir_table.keys()[index], &mount_id) catch |err| switch (err) {
-                error.FileNotFound, error.NotDir => return false,
-                else => return true, // unknown
+        fn isAt(w: *Watch, path: Cache.Path, id: ?FileHandle) !bool {
+            _ = w;
+            var buffer: FileHandle.Buffer = undefined;
+            const dir_handle = FileHandle.get(path, &buffer) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir => return id == null,
+                else => |e| return e,
             };
-            defer dir_handle.destroy(gpa);
-            return mount_id == w.os.handle_table.values()[index].mount_id and
-                w.os.handle_table.getIndex(dir_handle) == index;
+            return dir_handle.eql(id orelse return false);
+        }
+
+        /// Returns the key in `handle_table`, or null if there is no directory.
+        fn addDir(w: *Watch, path: Cache.Path, kind: Kind) !?FileHandle {
+            if (kind == .parent and !w.os.can_watch_parents) return null;
+            return addMark(w, path, kind) catch |err| {
+                if (!w.os.can_watch_parents or !isLimit(err)) return err;
+                std.log.warn("unable to watch the parents of the input directories, so it can take longer until a " ++
+                    "replaced directory is noticed: {t}", .{err});
+                stopWatchingParents(w);
+                return if (kind == .input) addMark(w, path, .input) else null;
+            };
+        }
+
+        fn isLimit(err: anyerror) bool {
+            return switch (err) {
+                error.ProcessFdQuotaExceeded,
+                error.SystemFdQuotaExceeded,
+                error.SystemResources,
+                error.UserMarkQuotaExceeded,
+                => true,
+                else => false,
+            };
+        }
+
+        /// The input directories need what is limited more.
+        fn stopWatchingParents(w: *Watch) void {
+            w.os.can_watch_parents = false;
+            w.os.parents_changed = true;
+            var i = w.os.poll_fds.count();
+            while (i > 0) {
+                i -= 1;
+                if (w.os.poll_fds.keys()[i].kind != .parent) continue;
+                Io.Threaded.closeFd(w.os.poll_fds.values()[i].fd); // This also removes its marks.
+                w.os.poll_fds.swapRemoveAt(i);
+            }
+            for (w.os.handle_table.values()) |*dir| dir.marks.remove(.parent);
+        }
+
+        fn addMark(w: *Watch, path: Cache.Path, kind: Kind) !?FileHandle {
+            const gpa = w.maker.gpa;
+            var buffer: FileHandle.Buffer = undefined;
+            const dir_handle = FileHandle.get(path, &buffer) catch |err| switch (err) {
+                // For example, the compiler also sends imports that do not exist.
+                error.FileNotFound, error.NotDir => return null,
+                else => |e| return e,
+            };
+            const fd_gop = try w.os.poll_fds.getOrPut(gpa, .{ .mount_id = dir_handle.mount_id, .kind = kind });
+            if (!fd_gop.found_existing) {
+                errdefer w.os.poll_fds.swapRemoveAt(fd_gop.index);
+                const fan_fd = posix.fanotify_init(.{
+                    .CLASS = .NOTIF,
+                    .CLOEXEC = true,
+                    .NONBLOCK = true,
+                    .REPORT_NAME = true,
+                    .REPORT_DIR_FID = true,
+                    .REPORT_FID = true,
+                    .REPORT_TARGET_FID = true,
+                }, 0) catch |err| {
+                    if (kind == .parent or (w.os.can_watch_parents and isLimit(err))) return err;
+                    switch (err) {
+                        error.UnsupportedFlags => fatal("fanotify_init failed due to old kernel; requires 5.17+", .{}),
+                        // For example, containers often do not have the permission.
+                        else => |e| fatal("unable to watch files: fanotify_init failed: {t}", .{e}),
+                    }
+                };
+                fd_gop.value_ptr.* = .{
+                    .fd = fan_fd,
+                    .events = std.posix.POLL.IN,
+                };
+            }
+            posix.fanotify_mark(fd_gop.value_ptr.fd, .{
+                .ADD = true,
+                .ONLYDIR = true,
+            }, fanMask(kind), path.root_dir.handle.handle, path.subPathOrDot()) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir => return null, // Just deleted.
+                else => |e| return e,
+            };
+
+            if (w.os.handle_table.getEntry(dir_handle)) |entry| {
+                entry.value_ptr.marks.insert(kind);
+                return entry.key_ptr.*;
+            }
+            const key = try dir_handle.clone(gpa);
+            errdefer key.destroy(gpa);
+            const sub_path = try gpa.dupe(u8, path.sub_path);
+            errdefer gpa.free(sub_path);
+            try w.os.handle_table.putNoClobber(gpa, key, .{
+                .path = .{ .root_dir = path.root_dir, .sub_path = sub_path },
+                .marks = .initOne(kind),
+                .is_input = false,
+                .reaction_set = .empty,
+                .parts = .empty,
+            });
+            return key;
+        }
+
+        fn fanMask(kind: Kind) std.os.linux.fanotify.MarkMask {
+            return switch (kind) {
+                .input => fan_mask,
+                .parent => parent_fan_mask,
+            };
         }
 
         fn forget(w: *Watch, index: usize) void {
             const gpa = w.maker.gpa;
             const dir_handle = w.os.handle_table.keys()[index];
-            deinitReactionSet(&w.os.handle_table.values()[index].reaction_set, gpa);
-            w.dir_table.swapRemoveAt(index);
+            const dir = &w.os.handle_table.values()[index];
+            gpa.free(dir.path.sub_path);
+            deinitReactionSet(&dir.reaction_set, gpa);
+            clearParts(&dir.parts, gpa);
+            dir.parts.deinit(gpa);
             w.os.handle_table.swapRemoveAt(index);
             dir_handle.destroy(gpa);
         }
 
+        fn removeUnused(w: *Watch) void {
+            var i = w.os.handle_table.count();
+            while (i > 0) {
+                i -= 1;
+                const dir_handle = w.os.handle_table.keys()[i];
+                const dir = &w.os.handle_table.values()[i];
+                for (std.enums.values(Kind)) |kind| {
+                    const is_used = switch (kind) {
+                        .input => dir.is_input,
+                        .parent => dir.parts.count() > 0,
+                    };
+                    if (is_used or !dir.marks.contains(kind)) continue;
+                    dir.marks.remove(kind);
+                    // Another directory that is watched could be at its path now.
+                    if (!(isAt(w, dir.path, dir_handle) catch false)) continue;
+                    const fan_fd = w.os.poll_fds.get(.{ .mount_id = dir_handle.mount_id, .kind = kind }).?.fd;
+                    posix.fanotify_mark(fan_fd, .{
+                        .REMOVE = true,
+                        .ONLYDIR = true,
+                    }, fanMask(kind), dir.path.root_dir.handle.handle, dir.path.subPathOrDot()) catch |err| switch (err) {
+                        error.FileNotFound => {}, // Expected, harmless.
+                        else => |e| std.log.warn("unable to unwatch {f}: {t}", .{ dir.path, e }),
+                    };
+                }
+                if (dir.marks.count() == 0) forget(w, i);
+            }
+        }
+
         fn update(w: *Watch, steps: []const Configuration.Step.Index) !void {
             const maker = w.maker;
-            const gpa = maker.gpa;
 
             // Add missing marks and note persisted ones.
             for (steps) |step_index| {
                 const step = maker.stepByIndex(step_index);
                 for (step.inputs.table.keys(), step.inputs.table.values()) |path, *files| {
-                    const reaction_set = rs: {
-                        const gop = try w.dir_table.getOrPut(gpa, path);
-                        if (!gop.found_existing) {
-                            var mount_id: MountId = undefined;
-                            const dir_handle = getDirHandle(gpa, path, &mount_id) catch |err| switch (err) {
-                                // For example, the compiler also sends imports that do not exist.
-                                error.FileNotFound, error.NotDir => {
-                                    std.debug.assert(w.dir_table.swapRemove(path));
-                                    continue;
-                                },
-                                else => return err,
-                            };
-                            const fan_fd = blk: {
-                                const fd_gop = try w.os.poll_fds.getOrPut(gpa, mount_id);
-                                if (!fd_gop.found_existing) {
-                                    const fan_fd = std.posix.fanotify_init(.{
-                                        .CLASS = .NOTIF,
-                                        .CLOEXEC = true,
-                                        .NONBLOCK = true,
-                                        .REPORT_NAME = true,
-                                        .REPORT_DIR_FID = true,
-                                        .REPORT_FID = true,
-                                        .REPORT_TARGET_FID = true,
-                                    }, 0) catch |err| switch (err) {
-                                        error.UnsupportedFlags => fatal("fanotify_init failed due to old kernel; requires 5.17+", .{}),
-                                        // For example, containers often do not have the permission.
-                                        else => |e| fatal("unable to watch files: fanotify_init failed: {t}", .{e}),
-                                    };
-                                    fd_gop.value_ptr.* = .{
-                                        .fd = fan_fd,
-                                        .events = std.posix.POLL.IN,
-                                    };
-                                }
-                                break :blk fd_gop.value_ptr.*.fd;
-                            };
-                            // `dir_handle` may already be present in the table in
-                            // the case that we have multiple Cache.Path instances
-                            // that compare inequal but ultimately point to the same
-                            // directory on the file system.
-                            // In such case, we must revert adding this directory, but keep
-                            // the additions to the step set.
-                            const dh_gop = try w.os.handle_table.getOrPut(gpa, dir_handle);
-                            if (dh_gop.found_existing) {
-                                dir_handle.destroy(gpa);
-                                _ = w.dir_table.pop();
-                            } else {
-                                assert(dh_gop.index == gop.index);
-                                dh_gop.value_ptr.* = .{ .mount_id = mount_id, .reaction_set = .{} };
-                                posix.fanotify_mark(fan_fd, .{
-                                    .ADD = true,
-                                    .ONLYDIR = true,
-                                }, fan_mask, path.root_dir.handle.handle, path.subPathOrDot()) catch |err| switch (err) {
-                                    error.FileNotFound, error.NotDir => {}, // Just deleted. `wait` notices it.
-                                    else => fatal("unable to watch {f}: {t}", .{ path, err }),
-                                };
-                            }
-                            break :rs &dh_gop.value_ptr.reaction_set;
-                        }
-                        break :rs &w.os.handle_table.values()[gop.index].reaction_set;
-                    };
-                    for (files.items) |basename| {
-                        const gop = try reaction_set.getOrPut(gpa, basename);
-                        if (!gop.found_existing) gop.value_ptr.* = .{};
-                        try gop.value_ptr.put(gpa, step_index, w.generation);
-                    }
+                    const id = try addInput(w, path, step_index) orelse continue;
+                    try addReactions(w, &w.os.handle_table.getPtr(id).?.reaction_set, files.items, step_index);
                 }
             }
 
-            {
-                // Remove marks for files that are no longer inputs.
-                var i: usize = 0;
-                while (i < w.os.handle_table.entries.len) {
-                    {
-                        const reaction_set = &w.os.handle_table.values()[i].reaction_set;
-                        var step_set_i: usize = 0;
-                        while (step_set_i < reaction_set.entries.len) {
-                            const step_set = &reaction_set.values()[step_set_i];
-                            var dirent_i: usize = 0;
-                            while (dirent_i < step_set.entries.len) {
-                                const generations = step_set.values();
-                                if (generations[dirent_i] == w.generation) {
-                                    dirent_i += 1;
-                                    continue;
-                                }
-                                step_set.swapRemoveAt(dirent_i);
-                            }
-                            if (step_set.entries.len > 0) {
-                                step_set_i += 1;
-                                continue;
-                            }
-                            step_set.deinit(gpa);
-                            reaction_set.swapRemoveAt(step_set_i);
-                        }
-                        if (reaction_set.entries.len > 0) {
-                            i += 1;
-                            continue;
-                        }
-                    }
-
-                    const path = w.dir_table.keys()[i];
-
-                    const mount_id = w.os.handle_table.values()[i].mount_id;
-                    const fan_fd = w.os.poll_fds.getEntry(mount_id).?.value_ptr.fd;
-                    posix.fanotify_mark(fan_fd, .{
-                        .REMOVE = true,
-                        .ONLYDIR = true,
-                    }, fan_mask, path.root_dir.handle.handle, path.subPathOrDot()) catch |err| switch (err) {
-                        error.FileNotFound => {}, // Expected, harmless.
-                        else => |e| std.log.warn("unable to unwatch {f}: {t}", .{ path, e }),
-                    };
-
-                    forget(w, i);
-                }
-                w.generation +%= 1;
+            w.dir_count = 0;
+            for (w.os.handle_table.values()) |*dir| {
+                removeOldReactions(w, &dir.reaction_set);
+                if (dir.reaction_set.count() > 0) w.dir_count += 1;
             }
-            w.dir_count = w.dir_table.count();
+            if (removeOldPaths(w)) w.os.parents_changed = true;
+            w.generation +%= 1;
         }
 
         fn wait(w: *Watch, timeout: Timeout) !WaitResult {
-            // The next `update` watches what is at the path then. A deletion wakes up `poll` below.
-            for (w.os.handle_table.values(), 0..) |*watched, index| if (!isCurrent(w, index)) {
-                const any_dirty = try markAllDirty(w.maker, &watched.reaction_set);
-                forget(w, index);
-                return if (any_dirty) .dirty else .clean;
-            };
+            const io = w.maker.graph.io;
+            const deadline = timeout.toDeadline(io);
+            if (try markReplaced(w)) |result| return result;
+            while (true) {
+                if (w.os.parents_changed) {
+                    try watchParents(w);
+                    if (try markReplaced(w)) |result| return result;
+                }
 
-            const events_len = try std.posix.poll(w.os.poll_fds.values(), timeout.to_i32_ms());
-            if (events_len == 0)
-                return .timeout;
-            for (w.os.poll_fds.values()) |poll_fd| {
-                if (poll_fd.revents & std.posix.POLL.IN == std.posix.POLL.IN and
-                    try markDirtySteps(w, poll_fd.fd))
-                {
-                    return .dirty;
+                const timeout_ms: i32 = if (deadline.toDurationFromNow(io)) |duration|
+                    @intCast(@max(0, duration.raw.toMilliseconds()))
+                else
+                    -1;
+                var events_len = try std.posix.poll(w.os.poll_fds.values(), 0);
+                if (events_len == 0) {
+                    w.after_update = false;
+                    events_len = try std.posix.poll(w.os.poll_fds.values(), timeout_ms);
+                }
+                if (events_len == 0)
+                    return .timeout;
+                for (w.os.poll_fds.keys(), w.os.poll_fds.values()) |group, poll_fd| {
+                    if (poll_fd.revents & std.posix.POLL.IN != std.posix.POLL.IN) continue;
+                    if (try markDirtySteps(w, group, poll_fd.fd)) |result| return result;
                 }
             }
-            return .clean;
         }
     },
     .windows => struct {
         const windows = std.os.windows;
 
-        /// Keyed differently but indexes correspond 1:1 with `dir_table`.
-        handle_table: std.array_hash_map.Custom(*Directory, void, Directory.TableAdapter, false),
+        paths: PathTable(FileId),
+        /// The input directories and their parents.
+        handle_table: std.array_hash_map.Auto(FileId, *Directory),
         /// Signaled when something changed in one of the directories. In the build server, another
         /// thread waits than the one that starts listening, so this cannot use an APC. Waiting resets
         /// the event, and so does `startListening`. So always look at `iosb` of all directories before
         /// waiting.
         event: windows.HANDLE,
+        /// Whether `wait` has to call `watchParents`.
+        parents_changed: bool,
 
+        const Id = FileId;
         const FileId = struct {
             volumeSerialNumber: windows.ULONG,
             indexNumber: windows.LARGE_INTEGER,
         };
 
         const Directory = struct {
+            /// For `removeUnused`.
+            is_input: bool,
             reaction_set: ReactionSet,
-            id: FileId,
+            /// Empty if it is not a parent of an input directory.
+            parts: Parts,
             file: Io.File,
             /// The status is `.PENDING` while listening.
             iosb: windows.IO_STATUS_BLOCK,
@@ -434,7 +568,7 @@ const Os = switch (builtin.os.tag) {
                 return @atomicLoad(windows.NTSTATUS, &dir.iosb.u.Status, .acquire);
             }
 
-            fn init(gpa: Allocator, path: Cache.Path) !*Directory {
+            fn open(path: Cache.Path) !windows.HANDLE {
                 // The following code is a drawn out NtCreateFile call. (mostly adapted from Io.Dir.makeOpenDirAccessMaskW)
                 // It's necessary in order to get the specific flags that are required when calling ReadDirectoryChangesW.
                 var dir_handle: windows.HANDLE = undefined;
@@ -480,19 +614,7 @@ const Os = switch (builtin.os.tag) {
                     else => |rc| return windows.unexpectedStatus(rc),
                 }
                 assert(dir_handle != windows.INVALID_HANDLE_VALUE);
-                errdefer windows.CloseHandle(dir_handle);
-
-                const dir_id = try getFileId(dir_handle);
-
-                const dir = try gpa.create(Directory);
-                dir.* = .{
-                    .reaction_set = .empty,
-                    .id = dir_id,
-                    .file = .{ .handle = dir_handle, .flags = .{ .nonblocking = true } },
-                    .iosb = .{ .u = .{ .Status = .CANCELLED }, .Information = 0 },
-                    .buffer = undefined,
-                };
-                return dir;
+                return dir_handle;
             }
 
             fn deinit(dir: *Directory, gpa: Allocator, w: *Watch) void {
@@ -502,21 +624,11 @@ const Os = switch (builtin.os.tag) {
                     while (dir.status() == .PENDING) _ = windows.ntdll.NtWaitForSingleObject(w.os.event, .FALSE, null);
                 }
                 windows.CloseHandle(dir.file.handle);
+                clearParts(&dir.parts, gpa);
+                dir.parts.deinit(gpa);
                 deinitReactionSet(&dir.reaction_set, gpa);
                 gpa.destroy(dir);
             }
-
-            /// Useful to make `*Directory` a key in `std.ArrayHashMap`.
-            const TableAdapter = struct {
-                pub fn hash(_: TableAdapter, lhs_dir: *Directory) u32 {
-                    return @truncate(Hash.hash(lhs_dir.id.volumeSerialNumber, @ptrCast(&lhs_dir.id.indexNumber)));
-                }
-                pub fn eql(_: TableAdapter, lhs_dir: *Directory, rhs_dir: *Directory, rhs_index: usize) bool {
-                    _ = rhs_index;
-                    return lhs_dir.id.volumeSerialNumber == rhs_dir.id.volumeSerialNumber and
-                        lhs_dir.id.indexNumber == rhs_dir.id.indexNumber;
-                }
-            };
         };
 
         fn init(maker: *Maker) !Watch {
@@ -532,12 +644,14 @@ const Os = switch (builtin.os.tag) {
                 else => |status| return windows.unexpectedStatus(status),
             }
             return .{
-                .dir_table = .{},
+                .dir_table = undefined,
                 .dir_count = 0,
                 .os = switch (builtin.os.tag) {
                     .windows => .{
+                        .paths = .empty,
                         .handle_table = .empty,
                         .event = event,
+                        .parents_changed = false,
                     },
                     else => {},
                 },
@@ -549,13 +663,15 @@ const Os = switch (builtin.os.tag) {
         fn deinit(w: *Watch) void {
             const gpa = w.maker.gpa;
 
-            for (w.os.handle_table.keys()) |dir| {
+            for (w.os.paths.values()) |*input| input.steps.deinit(gpa);
+            w.os.paths.deinit(gpa);
+
+            for (w.os.handle_table.values()) |dir| {
                 dir.deinit(gpa, w);
             }
             w.os.handle_table.deinit(gpa);
             windows.CloseHandle(w.os.event);
 
-            w.dir_table.deinit(gpa);
             w.* = undefined;
         }
 
@@ -593,20 +709,116 @@ const Os = switch (builtin.os.tag) {
             return file_id;
         }
 
-        fn markDirtySteps(w: *Watch, dir: *Directory) !bool {
+        fn isAt(w: *Watch, path: Cache.Path, id: ?FileId) !bool {
+            if (id) |expected| if (!w.os.handle_table.contains(expected)) return false; // It was deleted.
+            const handle = Directory.open(path) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir => return id == null,
+                else => |e| return e,
+            };
+            defer windows.CloseHandle(handle);
+            const expected = id orelse return false;
+            return std.meta.eql(try getFileId(handle), expected);
+        }
+
+        /// Returns the key in `handle_table`, or null if there is no directory.
+        fn addDir(w: *Watch, path: Cache.Path, kind: Kind) !?FileId {
+            _ = kind;
+            const gpa = w.maker.gpa;
+            const handle = Directory.open(path) catch |err| switch (err) {
+                // For example, the compiler also sends imports that do not exist.
+                error.FileNotFound, error.NotDir => return null,
+                else => |e| return e,
+            };
+            const id = id: {
+                errdefer windows.CloseHandle(handle);
+                break :id try getFileId(handle);
+            };
+            if (w.os.handle_table.contains(id)) {
+                windows.CloseHandle(handle);
+                return id;
+            }
+            const dir = gpa.create(Directory) catch |err| {
+                windows.CloseHandle(handle);
+                return err;
+            };
+            dir.* = .{
+                .is_input = false,
+                .reaction_set = .empty,
+                .parts = .empty,
+                .file = .{ .handle = handle, .flags = .{ .nonblocking = true } },
+                .iosb = .{ .u = .{ .Status = .CANCELLED }, .Information = 0 },
+                .buffer = undefined,
+            };
+            errdefer dir.deinit(gpa, w);
+            try dir.startListening(w);
+            try w.os.handle_table.putNoClobber(gpa, id, dir);
+            return id;
+        }
+
+        fn isPart(dir: *const Directory, name: []const u8) bool {
+            if (dir.parts.count() == 0) return false;
+            if (isShortName(name)) return true;
+            for (dir.parts.keys()) |part| {
+                if (isShortName(part) or windows.eqlIgnoreCaseWtf8(part, name)) return true;
+            }
+            return false;
+        }
+
+        /// Whether it can be another name of a directory, such as `FOLDER~1` or `FOLDER~1.ABC`.
+        fn isShortName(name: []const u8) bool {
+            const dot = std.mem.findScalar(u8, name, '.') orelse name.len;
+            const tilde = std.mem.findScalarLast(u8, name[0..dot], '~') orelse return false;
+            const extension = name[@min(dot + 1, name.len)..];
+            const base_len = std.unicode.calcWtf16LeLen(name[0..dot]) catch return true;
+            const extension_len = std.unicode.calcWtf16LeLen(extension) catch return true;
+            if (base_len > 8 or extension_len > 3 or tilde + 1 == dot) return false;
+            for (name[tilde + 1 .. dot]) |c| if (!std.ascii.isDigit(c)) return false;
+            return true;
+        }
+
+        fn removeUnused(w: *Watch) void {
+            var i = w.os.handle_table.count();
+            while (i > 0) {
+                i -= 1;
+                const dir = w.os.handle_table.values()[i];
+                if (dir.is_input or dir.parts.count() > 0) continue;
+                w.os.handle_table.swapRemoveAt(i);
+                dir.deinit(w.maker.gpa, w);
+            }
+        }
+
+        /// Whether an input directory is not at one of its paths any more.
+        fn isReplaced(w: *Watch, id: FileId) bool {
+            for (w.os.paths.keys(), w.os.paths.values()) |path, input| switch (input.dir) {
+                .id => |input_id| if (std.meta.eql(input_id, id) and !(isAt(w, path, id) catch false)) return true,
+                .missing, .unwatchable => {},
+            };
+            return false;
+        }
+
+        /// Returns null if nothing changed that matters.
+        fn markDirtySteps(w: *Watch, dir: *Directory) !?WaitResult {
             const maker = w.maker;
 
+            const is_input = dir.reaction_set.count() > 0;
             var any_dirty = false;
             // There were more changes than fit in the buffer.
             if (dir.status() == .NOTIFY_ENUM_DIR or dir.iosb.Information == 0) {
-                std.log.warn("file system watch queue overflowed; reconfiguring", .{});
-                return error.MustReconfigure;
+                if (is_input) {
+                    std.log.warn("file system watch queue overflowed; reconfiguring", .{});
+                    return error.MustReconfigure;
+                }
+                w.os.parents_changed = true;
+                try dir.startListening(w);
+                return null;
             }
             var file_name_buf: [std.fs.max_path_bytes]u8 = undefined;
             var offset: usize = 0;
             while (true) {
                 const notify: *windows.FILE.NOTIFY.INFORMATION = @ptrCast(@alignCast(&dir.buffer[offset]));
                 const file_name = file_name_buf[0..std.unicode.wtf16LeToWtf8(&file_name_buf, notify.fileName())];
+                const FILE_ACTION_MODIFIED = 3;
+                if (notify.Action != FILE_ACTION_MODIFIED and isPart(dir, file_name)) w.os.parents_changed = true;
                 if (dir.reaction_set.getPtr(".")) |glob_set|
                     any_dirty = try markStepSetDirty(maker, glob_set, any_dirty);
                 if (dir.reaction_set.getPtr(file_name)) |step_set|
@@ -619,131 +831,87 @@ const Os = switch (builtin.os.tag) {
 
             // We call this now since at this point we have finished reading dir.buffer.
             try dir.startListening(w);
-            return any_dirty;
+            if (!is_input) return null;
+            return if (any_dirty) .dirty else .clean;
         }
 
         fn update(w: *Watch, steps: []const Configuration.Step.Index) !void {
             const maker = w.maker;
-            const gpa = maker.gpa;
             // Add missing marks and note persisted ones.
             for (steps) |step_index| {
                 const step = maker.stepByIndex(step_index);
                 for (step.inputs.table.keys(), step.inputs.table.values()) |path, *files| {
-                    const dir = dir: {
-                        const gop = try w.dir_table.getOrPut(gpa, path);
-                        if (!gop.found_existing) {
-                            const dir = Directory.init(gpa, path) catch |err| switch (err) {
-                                // For example, the compiler also sends imports that do not exist.
-                                error.FileNotFound, error.NotDir => {
-                                    assert(w.dir_table.swapRemove(path));
-                                    continue;
-                                },
-                                else => |e| return e,
-                            };
-                            errdefer dir.deinit(gpa, w);
-                            // `dir.id` may already be present in the table in
-                            // the case that we have multiple Cache.Path instances
-                            // that compare inequal but ultimately point to the same
-                            // directory on the file system.
-                            // In such case, we must revert adding this directory, but keep
-                            // the additions to the step set.
-                            const dh_gop = try w.os.handle_table.getOrPut(gpa, dir);
-                            if (dh_gop.found_existing) {
-                                dir.deinit(gpa, w);
-                                _ = w.dir_table.pop();
-                                break :dir w.os.handle_table.keys()[dh_gop.index];
-                            } else {
-                                assert(dh_gop.index == gop.index);
-                                dir.startListening(w) catch |err|
-                                    fatal("unable to watch {f}: {t}", .{ path, err });
-                                break :dir dir;
-                            }
-                        }
-                        break :dir w.os.handle_table.keys()[gop.index];
-                    };
-                    for (files.items) |basename| {
-                        const gop = try dir.reaction_set.getOrPut(gpa, basename);
-                        if (!gop.found_existing) gop.value_ptr.* = .{};
-                        try gop.value_ptr.put(gpa, step_index, w.generation);
-                    }
+                    const id = try addInput(w, path, step_index) orelse continue;
+                    // `wait` notices it if the directory was deleted.
+                    const dir = w.os.handle_table.get(id) orelse continue;
+                    try addReactions(w, &dir.reaction_set, files.items, step_index);
                 }
             }
 
-            {
-                // Remove marks for files that are no longer inputs.
-                var i: usize = 0;
-                while (i < w.os.handle_table.entries.len) {
-                    const dir = w.os.handle_table.keys()[i];
-                    {
-                        var step_set_i: usize = 0;
-                        while (step_set_i < dir.reaction_set.entries.len) {
-                            const step_set = &dir.reaction_set.values()[step_set_i];
-                            var dirent_i: usize = 0;
-                            while (dirent_i < step_set.entries.len) {
-                                const generations = step_set.values();
-                                if (generations[dirent_i] == w.generation) {
-                                    dirent_i += 1;
-                                    continue;
-                                }
-                                step_set.swapRemoveAt(dirent_i);
-                            }
-                            if (step_set.entries.len > 0) {
-                                step_set_i += 1;
-                                continue;
-                            }
-                            step_set.deinit(gpa);
-                            dir.reaction_set.swapRemoveAt(step_set_i);
-                        }
-                        if (dir.reaction_set.entries.len > 0) {
-                            i += 1;
-                            continue;
-                        }
-                    }
-
-                    w.dir_table.swapRemoveAt(i);
-                    w.os.handle_table.swapRemoveAt(i);
-                    dir.deinit(gpa, w);
-                }
-                w.generation +%= 1;
+            w.dir_count = 0;
+            for (w.os.handle_table.values()) |dir| {
+                removeOldReactions(w, &dir.reaction_set);
+                if (dir.reaction_set.count() > 0) w.dir_count += 1;
             }
-            w.dir_count = w.dir_table.count();
+            if (removeOldPaths(w)) w.os.parents_changed = true;
+            w.generation +%= 1;
         }
 
         fn wait(w: *Watch, timeout: Timeout) !WaitResult {
             const maker = w.maker;
             const io = maker.graph.io;
 
-            const interval: ?windows.LARGE_INTEGER = switch (timeout) {
-                .none => null,
-                .ms => |ms| -@as(windows.LARGE_INTEGER, ms) * (std.time.ns_per_ms / 100),
-            };
+            const deadline = timeout.toDeadline(io);
             var timed_out = false;
             while (true) {
-                for (w.os.handle_table.keys(), 0..) |dir, i| {
+                if (w.os.parents_changed) {
+                    try watchParents(w);
+                    if (try markReplaced(w)) |result| return result;
+                    // Something was replaced, but does not start a build.
+                    if (w.os.parents_changed) try watchParents(w);
+                }
+                // Starting to listen resets the event, so look at all directories again after that.
+                var restarted = false;
+                var i = w.os.handle_table.count();
+                while (i > 0) {
+                    i -= 1;
+                    const dir = w.os.handle_table.values()[i];
                     switch (dir.status()) {
-                        .PENDING, .CANCELLED => {},
+                        .PENDING => {},
+                        // Windows cancels the requests of a thread that ends.
+                        .CANCELLED => {
+                            try dir.startListening(w);
+                            restarted = true;
+                        },
                         .DELETE_PENDING => {
-                            // The next `update` watches what is at the path then.
-                            const any_dirty = try markAllDirty(maker, &dir.reaction_set);
-                            w.dir_table.swapRemoveAt(i);
+                            // Another one can only get its path when this one is closed.
                             w.os.handle_table.swapRemoveAt(i);
                             dir.deinit(maker.gpa, w);
-                            return if (any_dirty) .dirty else .clean;
+                            w.os.parents_changed = true;
+                            restarted = true;
                         },
-                        .SUCCESS, .NOTIFY_ENUM_DIR => return if (try markDirtySteps(w, dir)) .dirty else .clean,
+                        .SUCCESS, .NOTIFY_ENUM_DIR => {
+                            restarted = true;
+                            if (isReplaced(w, w.os.handle_table.keys()[i])) {
+                                // Its events do not matter. If a step replaces its own input, they would start
+                                // a build again and again.
+                                w.os.parents_changed = true;
+                                continue;
+                            }
+                            if (try markDirtySteps(w, dir)) |result| return result;
+                        },
                         else => |status| return windows.unexpectedStatus(status),
                     }
                 }
-                // Windows cancels the requests of a thread that ends.
-                var restarted = false;
-                for (w.os.handle_table.keys()) |dir| if (dir.status() == .CANCELLED) {
-                    try dir.startListening(w);
-                    restarted = true;
-                };
                 if (restarted) continue;
+                w.after_update = false;
                 try io.checkCancel();
                 if (timed_out) return .timeout;
-                const wait_rc = windows.ntdll.NtWaitForSingleObject(w.os.event, .FALSE, if (interval) |*i| i else null);
+                const interval: ?windows.LARGE_INTEGER = if (deadline.toDurationFromNow(io)) |duration|
+                    @intCast(@min(0, @divTrunc(-duration.raw.nanoseconds, 100)))
+                else
+                    null;
+                const wait_rc = windows.ntdll.NtWaitForSingleObject(w.os.event, .FALSE, if (interval) |*t| t else null);
                 timed_out = wait_rc == .TIMEOUT;
             }
         }
@@ -758,9 +926,14 @@ const Os = switch (builtin.os.tag) {
             /// without an event of its own.
             rs: ReactionSet,
             /// Empirically the dir has to stay open or else no events are triggered.
-            /// -1 if there is no directory at the path.
+            /// Or one of the values below.
             dir_fd: i32,
+            replacements: Replacements = .{},
         }),
+
+        const missing = -1;
+        /// For example, there is no permission to read it.
+        const unwatchable = -2;
 
         const dir_open_flags: posix.O = f: {
             var f: posix.O = .{
@@ -795,7 +968,7 @@ const Os = switch (builtin.os.tag) {
 
             for (w.os.handles.items(.rs), w.os.handles.items(.dir_fd)) |*rs, dir_fd| {
                 deinitReactionSet(rs, gpa);
-                if (dir_fd != -1) Io.Threaded.closeFd(dir_fd);
+                if (dir_fd >= 0) Io.Threaded.closeFd(dir_fd);
             }
             w.os.handles.deinit(gpa);
 
@@ -810,14 +983,19 @@ const Os = switch (builtin.os.tag) {
         fn isCurrent(w: *Watch, index: usize) bool {
             const path = w.dir_table.keys()[index];
             const dir_fd = w.os.handles.items(.dir_fd)[index];
+            if (dir_fd == unwatchable) {
+                const new_fd = openDir(w, path) catch return true;
+                if (new_fd >= 0) Io.Threaded.closeFd(new_fd);
+                return false;
+            }
             const sub_path = posix.toPosixPath(path.subPathOrDot()) catch return true;
             var current: std.c.Stat = undefined;
             const exists = switch (posix.errno(std.c.fstatat(path.root_dir.handle.handle, &sub_path, &current, 0))) {
                 .SUCCESS => std.c.S.ISDIR(current.mode),
                 .NOENT, .NOTDIR => false,
-                else => return true, // unknown
+                else => return false,
             };
-            if (dir_fd == -1 or !exists) return dir_fd == -1 and !exists;
+            if (dir_fd == missing or !exists) return dir_fd == missing and !exists;
             var watched: std.c.Stat = undefined;
             if (std.c.fstat(dir_fd, &watched) != 0) return false; // For example, it was unmounted.
             return current.dev == watched.dev and current.ino == watched.ino;
@@ -825,36 +1003,44 @@ const Os = switch (builtin.os.tag) {
 
         fn forget(w: *Watch, index: usize) void {
             const dir_fd = w.os.handles.items(.dir_fd)[index];
-            if (dir_fd != -1) Io.Threaded.closeFd(dir_fd); // This also removes its events.
+            if (dir_fd >= 0) Io.Threaded.closeFd(dir_fd); // This also removes its events.
             deinitReactionSet(&w.os.handles.items(.rs)[index], w.maker.gpa);
             w.dir_table.swapRemoveAt(index);
             w.os.handles.swapRemove(index);
         }
 
+        /// Returns `missing` if there is no directory.
+        fn openDir(w: *Watch, path: Cache.Path) !i32 {
+            // The handle of `root_dir` can be `AT.FDCWD`, which kqueue does not accept, so open that too.
+            const dir_fd = posix.openat(path.root_dir.handle.handle, path.subPathOrDot(), dir_open_flags, 0) catch |err| switch (err) {
+                // For example, the compiler also sends imports that do not exist.
+                error.FileNotFound, error.NotDir => return missing,
+                else => |e| return e,
+            };
+            errdefer Io.Threaded.closeFd(dir_fd);
+            const changes = [1]posix.Kevent{.{
+                .ident = @bitCast(@as(isize, dir_fd)),
+                .filter = std.c.EVFILT.VNODE,
+                .flags = EV.ADD | EV.ENABLE | EV.CLEAR,
+                .fflags = NOTE.DELETE | NOTE.WRITE | NOTE.RENAME | NOTE.REVOKE,
+                .data = 0,
+                .udata = 0,
+            }};
+            _ = try Io.Kqueue.kevent(w.os.kq_fd, &changes, &.{}, null);
+            return dir_fd;
+        }
+
         /// Returns the index of the directory.
-        fn addDir(w: *Watch, path: Cache.Path) !usize {
+        fn addDir(w: *Watch, path: Cache.Path, kind: Kind) !usize {
             const gpa = w.maker.gpa;
             const gop = try w.dir_table.getOrPut(gpa, path);
             if (gop.found_existing) return gop.index;
             errdefer _ = w.dir_table.pop();
-            // The handle of `root_dir` can be `AT.FDCWD`, which kqueue does not accept, so open that too.
-            const dir_fd = posix.openat(path.root_dir.handle.handle, path.subPathOrDot(), dir_open_flags, 0) catch |err| switch (err) {
-                // For example, the compiler also sends imports that do not exist.
-                error.FileNotFound, error.NotDir => -1,
-                else => |e| return e,
+            const dir_fd = openDir(w, path) catch |err| dir_fd: {
+                if (kind == .input) warnOrFail(path, err);
+                break :dir_fd unwatchable;
             };
-            errdefer if (dir_fd != -1) Io.Threaded.closeFd(dir_fd);
-            if (dir_fd != -1) {
-                const changes = [1]posix.Kevent{.{
-                    .ident = @bitCast(@as(isize, dir_fd)),
-                    .filter = std.c.EVFILT.VNODE,
-                    .flags = EV.ADD | EV.ENABLE | EV.CLEAR,
-                    .fflags = NOTE.DELETE | NOTE.WRITE | NOTE.RENAME | NOTE.REVOKE,
-                    .data = 0,
-                    .udata = 0,
-                }};
-                _ = try Io.Kqueue.kevent(w.os.kq_fd, &changes, &.{}, null);
-            }
+            errdefer if (dir_fd >= 0) Io.Threaded.closeFd(dir_fd);
             assert(w.os.handles.len == gop.index);
             try w.os.handles.append(gpa, .{ .rs = .{}, .dir_fd = dir_fd });
             return gop.index;
@@ -874,18 +1060,12 @@ const Os = switch (builtin.os.tag) {
             for (steps) |step_index| {
                 const step = maker.stepByIndex(step_index);
                 for (step.inputs.table.keys(), step.inputs.table.values()) |path, *files| {
-                    const index = addDir(w, path) catch |err| switch (err) {
-                        error.OutOfMemory => |e| return e,
-                        else => fatal("unable to watch {f}: {t}", .{ path, err }),
-                    };
+                    const index = try addDir(w, path, .input);
                     for (files.items) |basename| try addReaction(w, index, basename, step_index);
 
                     var child = path;
                     while (child.dirname()) |parent| : (child = parent) {
-                        const parent_index = addDir(w, parent) catch |err| switch (err) {
-                            error.OutOfMemory => |e| return e,
-                            else => continue, // For example, there is no permission to read it.
-                        };
+                        const parent_index = try addDir(w, parent, .parent);
                         try addReaction(w, parent_index, "..", step_index);
                     }
                 }
@@ -930,16 +1110,30 @@ const Os = switch (builtin.os.tag) {
         }
 
         fn wait(w: *Watch, timeout: Timeout) !WaitResult {
-            // The next `update` watches what is at the path then. A deletion wakes up `kevent` below.
-            for (w.os.handles.items(.rs), 0..) |*reaction_set, index| if (!isCurrent(w, index)) {
-                const any_dirty = try markAllDirty(w.maker, reaction_set);
-                forget(w, index);
-                return if (any_dirty) .dirty else .clean;
-            };
+            // A deletion wakes up `kevent` below.
+            const handles = w.os.handles.slice();
+            var result: ?WaitResult = null;
+            for (w.dir_table.keys(), handles.items(.rs), handles.items(.dir_fd), 0..) |path, *reaction_set, *dir_fd, i| {
+                if (isCurrent(w, i)) continue;
+                // It can change again while the steps run, so watch it from now on.
+                if (dir_fd.* >= 0) Io.Threaded.closeFd(dir_fd.*);
+                dir_fd.* = openDir(w, path) catch unwatchable;
+                const replacements = &handles.items(.replacements)[i];
+                if (!startsBuild(w, path, replacements, reaction_set.values()[0].keys()[0])) continue;
+                var any_dirty = result == .dirty;
+                for (reaction_set.values()) |*step_set| any_dirty = try markStepSetDirty(w.maker, step_set, any_dirty);
+                result = if (any_dirty) .dirty else .clean;
+            }
+            if (result) |r| return r;
 
             var timespec_buffer: posix.timespec = undefined;
             var event_buffer: [100]posix.Kevent = undefined;
-            var n = try Io.Kqueue.kevent(w.os.kq_fd, &.{}, &event_buffer, timeout.toTimespec(&timespec_buffer));
+            timespec_buffer = .{ .sec = 0, .nsec = 0 };
+            var n = try Io.Kqueue.kevent(w.os.kq_fd, &.{}, &event_buffer, &timespec_buffer);
+            if (n == 0) {
+                w.after_update = false;
+                n = try Io.Kqueue.kevent(w.os.kq_fd, &.{}, &event_buffer, timeout.toTimespec(&timespec_buffer));
+            }
             if (n == 0) return .timeout;
             var any_dirty = try markDirtySteps(w, event_buffer[0..n], false);
             timespec_buffer = .{ .sec = 0, .nsec = 0 };
@@ -1031,6 +1225,252 @@ pub const Match = struct {
     };
 };
 
+/// Whether the error is about this directory. Otherwise, nothing can be watched, or not that much.
+fn isAboutDirectory(err: anyerror) bool {
+    return switch (err) {
+        error.CrossDevice,
+        error.NotAssociatedWithFileSystem,
+        error.OperationUnsupported,
+        error.OutOfMemory,
+        error.ProcessFdQuotaExceeded,
+        error.ReadDirectoryChangesUnsupported,
+        error.SystemFdQuotaExceeded,
+        error.SystemResources,
+        error.UserMarkQuotaExceeded,
+        => false,
+        else => true,
+    };
+}
+
+fn warnOrFail(path: Cache.Path, err: anyerror) void {
+    if (!isAboutDirectory(err)) fatal("unable to watch {f}: {t}", .{ path, err });
+    std.log.warn("unable to watch {f}: {t}", .{ path, err });
+}
+
+/// Returns the key in `handle_table`, or null if there is no directory that can be watched.
+fn addInput(w: *Watch, path: Cache.Path, step_index: Configuration.Step.Index) Allocator.Error!?Os.Id {
+    const gpa = w.maker.gpa;
+    const gop = try w.os.paths.getOrPut(gpa, path);
+    if (!gop.found_existing) {
+        gop.value_ptr.* = .{ .dir = findInput(w, path), .steps = .empty };
+        w.os.parents_changed = true;
+    }
+    try gop.value_ptr.steps.put(gpa, step_index, w.generation);
+    return switch (gop.value_ptr.dir) {
+        .id => |id| id,
+        .missing => null,
+        .unwatchable => {
+            w.os.parents_changed = true; // `wait` has to try it again.
+            return null;
+        },
+    };
+}
+
+fn findInput(w: *Watch, path: Cache.Path) Input(Os.Id) {
+    const id = Os.addDir(w, path, .input) catch |err| {
+        warnOrFail(path, err);
+        return .unwatchable;
+    };
+    return if (id) |found| .{ .id = found } else .missing;
+}
+
+fn addReactions(
+    w: *Watch,
+    reaction_set: *ReactionSet,
+    basenames: []const []const u8,
+    step_index: Configuration.Step.Index,
+) Allocator.Error!void {
+    const gpa = w.maker.gpa;
+    for (basenames) |basename| {
+        const gop = try reaction_set.getOrPut(gpa, basename);
+        if (!gop.found_existing) gop.value_ptr.* = .{};
+        try gop.value_ptr.put(gpa, step_index, w.generation);
+    }
+}
+
+/// Marks the steps of paths that do not lead to the same directory as before. Returns null if there are none.
+fn markReplaced(w: *Watch) (Allocator.Error || error{MustReconfigure})!?WaitResult {
+    var result: ?WaitResult = null;
+    for (w.os.paths.keys(), w.os.paths.values()) |path, *input| {
+        const is_current = switch (input.dir) {
+            .id => |id| Os.isAt(w, path, id) catch false,
+            .missing => Os.isAt(w, path, null) catch false,
+            .unwatchable => if (Os.addDir(w, path, .input)) |_| false else |_| true,
+        };
+        if (is_current) continue;
+        // It can change again while the steps run, so watch it from now on.
+        input.dir = findInput(w, path);
+        w.os.parents_changed = true;
+        if (!startsBuild(w, path, &input.replacements, input.steps.keys()[0])) {
+            // There is no `update` that adds the reactions to the new directory.
+            if (input.dir == .id) for (input.steps.keys()) |step_index| {
+                const files = w.maker.stepByIndex(step_index).inputs.table.get(path) orelse continue;
+                try addReactions(w, &getDir(w, input.dir.id).reaction_set, files.items, step_index);
+            };
+            continue;
+        }
+        const any_dirty = try markStepSetDirty(w.maker, &input.steps, result == .dirty);
+        result = if (any_dirty) .dirty else .clean;
+    }
+    return result;
+}
+
+/// Whether the directory at `path`, which was replaced, starts a build. `step_index` is a step that uses it.
+fn startsBuild(w: *Watch, path: Cache.Path, replacements: *Replacements, step_index: Configuration.Step.Index) bool {
+    if (!w.after_update) return true;
+    if (replacements.count < replacements.max) {
+        replacements.count += 1;
+        return true;
+    }
+    replacements.max = 1; // It is the same after each change.
+    if (w.has_warned) return false;
+    w.has_warned = true;
+    const c = &w.maker.scanned_config.configuration;
+    std.log.warn("{f} was replaced during each of the last builds, maybe by a step that uses it, such as '{s}'; " ++
+        "waiting for another change", .{ path, step_index.ptr(c).name.slice(c) });
+    return false;
+}
+
+/// Removes the steps that were not added in this generation.
+fn removeOldSteps(w: *Watch, steps: *StepSet) void {
+    var i = steps.count();
+    while (i > 0) {
+        i -= 1;
+        if (steps.values()[i] != w.generation) steps.swapRemoveAt(i);
+    }
+}
+
+fn removeOldReactions(w: *Watch, reaction_set: *ReactionSet) void {
+    var i = reaction_set.count();
+    while (i > 0) {
+        i -= 1;
+        const step_set = &reaction_set.values()[i];
+        removeOldSteps(w, step_set);
+        if (step_set.count() > 0) continue;
+        step_set.deinit(w.maker.gpa);
+        reaction_set.swapRemoveAt(i);
+    }
+}
+
+/// For the end of `update`. Returns whether there were any.
+fn removeOldPaths(w: *Watch) bool {
+    const paths = &w.os.paths;
+    var any = false;
+    var i = paths.count();
+    while (i > 0) {
+        i -= 1;
+        const input = &paths.values()[i];
+        removeOldSteps(w, &input.steps);
+        if (input.steps.count() > 0) continue;
+        input.steps.deinit(w.maker.gpa);
+        paths.swapRemoveAt(i);
+        any = true;
+    }
+    return any;
+}
+
+/// Watches each directory that has a part of one of the paths, also behind symbolic links. If a part is
+/// replaced or created, the directories below it do not have an event. Also stops to watch what is not
+/// used any more.
+fn watchParents(w: *Watch) !void {
+    const gpa = w.maker.gpa;
+    w.os.parents_changed = false;
+    for (w.os.handle_table.keys()) |id| {
+        const dir = getDir(w, id);
+        dir.is_input = false;
+        clearParts(&dir.parts, gpa);
+    }
+    for (w.os.paths.values()) |*input| switch (input.dir) {
+        // It was deleted if it is not in the table. Then, `markReplaced` notices it.
+        .id => |id| if (w.os.handle_table.contains(id)) {
+            getDir(w, id).is_input = true;
+        },
+        .missing, .unwatchable => {},
+    };
+    for (w.os.handle_table.keys()) |id| {
+        const dir = getDir(w, id);
+        if (dir.is_input) continue;
+        deinitReactionSet(&dir.reaction_set, gpa);
+        dir.reaction_set = .empty;
+    }
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var walk: ParentWalk = .{ .w = w, .arena = arena.allocator() };
+    for (w.os.paths.keys()) |path| _ = try walk.follow(path);
+
+    Os.removeUnused(w);
+}
+
+/// The result is valid until `handle_table` changes.
+fn getDir(w: *Watch, id: Os.Id) switch (builtin.os.tag) {
+    .windows => *Os.Directory,
+    else => *@FieldType(Os.HandleTable.KV, "value"),
+} {
+    return switch (builtin.os.tag) {
+        .windows => w.os.handle_table.get(id).?,
+        else => w.os.handle_table.getPtr(id).?,
+    };
+}
+
+const ParentWalk = struct {
+    w: *Watch,
+    arena: Allocator,
+    /// The paths without symbolic links, or null if nothing is there.
+    real_paths: std.array_hash_map.Custom(Cache.Path, ?Cache.Path, Cache.Path.TableAdapter, false) = .empty,
+    /// The directories at the real paths of parents, or null if they cannot be watched.
+    parents: std.array_hash_map.Custom(Cache.Path, ?Os.Id, Cache.Path.TableAdapter, false) = .empty,
+
+    /// Returns the path without symbolic links, or null if nothing is there.
+    fn follow(walk: *ParentWalk, path: Cache.Path) (Allocator.Error || Io.Cancelable)!?Cache.Path {
+        if (path.sub_path.len == 0) return path;
+        const parent: Cache.Path = .{
+            .root_dir = path.root_dir,
+            .sub_path = Io.Dir.path.dirname(path.sub_path) orelse
+                if (Io.Dir.path.isAbsolute(path.sub_path)) return path else "",
+        };
+        const gop = try walk.real_paths.getOrPut(walk.arena, path);
+        if (gop.found_existing) return gop.value_ptr.*;
+        gop.value_ptr.* = null; // For links that lead to themselves.
+
+        const real_parent = try walk.follow(parent) orelse return null;
+        try walk.addPartOf(real_parent, path.basename());
+        const unlinked_path = try real_parent.join(walk.arena, path.basename());
+        const target = readLink(walk.w, walk.arena, unlinked_path) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            error.FileNotFound, error.NotDir => return null,
+            // It is not a link, or a kind of link that cannot be read.
+            else => {
+                walk.real_paths.getPtr(path).?.* = unlinked_path;
+                return unlinked_path;
+            },
+        };
+        const target_path: Cache.Path = if (Io.Dir.path.isAbsolute(target))
+            .{ .root_dir = path.root_dir, .sub_path = target }
+        else
+            try real_parent.join(walk.arena, target);
+        const real_path = try walk.follow(target_path);
+        walk.real_paths.getPtr(path).?.* = real_path;
+        return real_path;
+    }
+
+    fn addPartOf(walk: *ParentWalk, parent: Cache.Path, part: []const u8) Allocator.Error!void {
+        const gop = try walk.parents.getOrPut(walk.arena, parent);
+        if (!gop.found_existing) gop.value_ptr.* = Os.addDir(walk.w, parent, .parent) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            else => null, // For example, there is no permission to read it.
+        };
+        const id = gop.value_ptr.* orelse return;
+        try addPart(&getDir(walk.w, id).parts, walk.w.maker.gpa, part);
+    }
+};
+
+fn readLink(w: *Watch, arena: Allocator, path: Cache.Path) ![]const u8 {
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try path.root_dir.handle.readLink(w.maker.graph.io, path.sub_path, &buffer);
+    return arena.dupe(u8, buffer[0..len]);
+}
+
 fn markStepSetDirty(maker: *Maker, step_set: *StepSet, any_dirty: bool) error{MustReconfigure}!bool {
     var this_any_dirty = false;
     for (step_set.keys()) |step_index| {
@@ -1040,24 +1480,20 @@ fn markStepSetDirty(maker: *Maker, step_set: *StepSet, any_dirty: bool) error{Mu
     return any_dirty or this_any_dirty;
 }
 
-fn markAllDirty(maker: *Maker, reaction_set: *ReactionSet) error{MustReconfigure}!bool {
-    var any_dirty = false;
-    for (reaction_set.values()) |*step_set| any_dirty = try markStepSetDirty(maker, step_set, any_dirty);
-    return any_dirty;
-}
-
 pub fn update(w: *Watch, steps: []const Configuration.Step.Index) !void {
-    return Os.update(w, steps);
+    try Os.update(w, steps);
+    w.after_update = true;
+    w.has_warned = false;
 }
 
 pub const Timeout = union(enum) {
     none,
     ms: u16,
 
-    pub fn to_i32_ms(t: Timeout) i32 {
+    fn toDeadline(t: Timeout, io: Io) Io.Timeout {
         return switch (t) {
-            .none => -1,
-            .ms => |ms| ms,
+            .none => .none,
+            .ms => |ms| .{ .deadline = .fromNow(io, .{ .raw = .fromMilliseconds(ms), .clock = .awake }) },
         };
     }
 
@@ -1088,7 +1524,17 @@ pub const WaitResult = enum {
 
 /// May return `error.MustReconfigure`.
 pub fn wait(w: *Watch, timeout: Timeout) !WaitResult {
-    return Os.wait(w, timeout);
+    const result = try Os.wait(w, timeout);
+    if (result == .dirty and !w.after_update) switch (builtin.os.tag) {
+        .linux, .windows => for (w.os.paths.values()) |*input| {
+            input.replacements.count = 0;
+        },
+        .macos => {},
+        else => for (w.os.handles.items(.replacements)) |*replacements| {
+            replacements.count = 0;
+        },
+    };
+    return result;
 }
 
 pub fn deinit(w: *Watch) void {

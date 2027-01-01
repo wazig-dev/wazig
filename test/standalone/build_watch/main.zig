@@ -18,9 +18,14 @@ const build_zig =
     \\    b.default_step.dependOn(&app.step);
     \\
     \\    const generate = b.addSystemCommand(&.{ b.graph.zig_exe, "generate" });
-    \\    generate.addFileInput(b.path("input/file"));
+    \\    generate.addFileInput(b.path("data/input/file"));
     \\    generate.has_side_effects = true;
     \\    app.step.dependOn(&generate.step);
+    \\
+    \\    const copy = b.addWriteFiles();
+    \\    _ = copy.addCopyDirectory(b.path("only/copied"), "copied", .{});
+    \\    const install = b.addInstallDirectory(.{ .source_dir = copy.getDirectory(), .install_dir = .prefix, .install_subdir = "" });
+    \\    b.default_step.dependOn(&install.step);
     \\}
 ;
 
@@ -181,6 +186,9 @@ const refused_build_zig = std.fmt.comptimePrint(
 , .{refused_count});
 
 const Mode = enum { build, watch, server };
+
+/// In tenths of a second. Only a test that fails waits that long.
+const max_wait = 1200;
 
 const is_kqueue = switch (builtin.os.tag) {
     .dragonfly, .freebsd, .netbsd, .openbsd => true,
@@ -555,6 +563,8 @@ fn testCompiler(init: std.process.Init, maker: []const u8, compiler: []const u8,
     try change(io, arena, "src/main.zig", import ++ "// 2 crash");
     try change(io, arena, "src/imported.zig", "// 3");
     try change(io, arena, "src/main.zig", import ++ "// 4");
+    // A new compiler reads the files when it starts, and again for the update.
+    try waitForLastUpdate(io, arena);
     // Now it has. Only the compiler knows that it uses `other`.
     try change(io, arena, "src/main.zig", import ++ "// 5 crash");
     try change(io, arena, "src/other", "// 6");
@@ -564,9 +574,9 @@ fn testCompiler(init: std.process.Init, maker: []const u8, compiler: []const u8,
 
     // The generator writes a file that `app` used, and fails. That must not start an endless number of
     // updates. `change` may have started more than one.
-    try change(io, arena, "input/file", "10 fail");
+    try change(io, arena, "data/input/file", "10 fail");
     try waitForLastUpdate(io, arena);
-    try change(io, arena, "input/file", "11");
+    try change(io, arena, "data/input/file", "11");
 
     if (mode == .server) {
         // A new configuration needs a new request.
@@ -577,41 +587,217 @@ fn testCompiler(init: std.process.Init, maker: []const u8, compiler: []const u8,
     }
     try change(io, arena, "src/main.zig", import ++ "// 13");
 
-    // A deleted folder is noticed, and another folder with the same path is watched again. On macOS, the
-    // deletion could be lost while no `wait` is running.
-    const Action = enum { none, delete, delete_again, replace, replace_parent };
-    if (builtin.os.tag != .macos) for (std.enums.values(Action), 0..) |action, i| {
-        switch (action) {
-            .none => {},
-            .delete, .delete_again => {
-                try cwd.deleteTree(io, "src/parent/folder");
-                if (!try wasSeen(io, arena, "no src/parent/folder/file", 300)) return fail(io, arena, "no result after deleting a folder");
-                if (action == .delete) try waitForLastUpdate(io, arena);
-                try cwd.createDirPath(io, "src/parent/folder");
-                if (is_kqueue) {
-                    try writeFile(io, "src/parent/folder/file", "// created");
-                    if (!try wasSeen(io, arena, "// created", 300)) return fail(io, arena, "no result after creating a folder");
-                }
-            },
-            // On Windows, the parent of a watched folder cannot be renamed, and renaming the folder
-            // itself is not noticed.
-            .replace, .replace_parent => if (builtin.os.tag == .windows) continue else for (0..20) |n| {
-                const path = if (action == .replace) "src/parent/folder" else "src/parent";
-                try cwd.rename(path, cwd, try arena.print("unwatched/{t}{d}", .{ action, n }), io);
-                try cwd.createDirPath(io, "src/parent/folder");
-            },
+    // On macOS, the changes could be lost while no `wait` is running.
+    if (builtin.os.tag != .macos) {
+        for (std.enums.values(Replacement)) |replacement| try testReplacement(io, arena, replacement, import);
+        try testCopiedFolder(io, arena, mode);
+
+        // The generator replaces the folder of its own input, which must not start an endless number of updates.
+        // It is not in the folder of `build.zig`, because the BSDs would count that as a change of `build.zig`.
+        for ([_][]const u8{ "17 replace folder", "18 delete folder" }) |text| {
+            try change(io, arena, "data/input/file", text);
+            try waitForLastUpdate(io, arena);
         }
-        try writeFile(io, "src/parent/folder/file", "");
-        try change(io, arena, "src/main.zig", try arena.print("{s}// 14.{d}", .{ import, i }));
-        // An update that was already running can find the first change, but not the second.
-        try change(io, arena, "src/parent/folder/file", try arena.print("// 15.{d}", .{i}));
-        try change(io, arena, "src/parent/folder/file", try arena.print("// 16.{d}", .{i}));
-    };
+        const log = try cwd.readFileAlloc(io, "log", arena, .unlimited);
+        if (std.mem.find(u8, log, "was replaced during each of the last builds") == null)
+            return fail(io, arena, "no warning about the generator");
+        try change(io, arena, "data/input/file", "19");
+        // That must not hide a change by somebody else.
+        try testReplacement(io, arena, .replace_during_update, import);
+
+        if (mode == .watch) try testOtherProcess(init, maker, compiler, zig_lib);
+    }
 
     if (builtin.os.tag == .windows and mode == .watch) {
         const log = try cwd.readFileAlloc(io, "log", arena, .unlimited);
         if (std.mem.find(u8, log, "overflowed") == null) return fail(io, arena, "the test wrote too few files");
     }
+}
+
+const Replacement = enum {
+    delete,
+    delete_parent,
+    rename,
+    replace,
+    replace_during_update,
+    replace_during_updates,
+    create_during_update,
+    replace_parent,
+    link,
+    replace_link,
+    replace_link_target,
+};
+
+/// Only the compiler knows that it uses `folder/file`, and no other file in `gen` is used. Another folder
+/// with this path must be noticed without any other change, and then it must be watched.
+fn testReplacement(io: Io, arena: std.mem.Allocator, replacement: Replacement, import: []const u8) !void {
+    const cwd: Io.Dir = .cwd();
+    const folder = "gen/a/b/folder";
+    const file = folder ++ "/file";
+    const is_windows = builtin.os.tag == .windows;
+    switch (replacement) {
+        // Windows does not rename a folder if one in it is watched.
+        .replace_parent => if (is_windows) return,
+        // The BSDs do not watch the parents of a folder behind a link. Windows often does not allow links.
+        .link, .replace_link, .replace_link_target => if (is_kqueue or is_windows) return,
+        else => {},
+    }
+
+    const is_slow = switch (replacement) {
+        .replace_during_update, .replace_during_updates, .create_during_update => true,
+        else => false,
+    };
+    const slow = try arena.print("{s}// slow {t}", .{ import, replacement });
+    const text = try arena.print("// 14 {t}", .{replacement});
+    const old = try arena.print("unwatched/old_{t}", .{replacement});
+    const new = try arena.print("unwatched/new_{t}/a", .{replacement});
+    const new_folder = try arena.print("{s}/b/folder", .{new});
+    try cwd.deleteTree(io, old);
+    try cwd.createDirPath(io, new_folder);
+    try cwd.writeFile(io, .{ .sub_path = try arena.print("{s}/file", .{new_folder}), .data = text });
+
+    try waitForLastUpdate(io, arena);
+    switch (replacement) {
+        .delete, .delete_parent, .rename, .create_during_update => {
+            const is_parent = replacement == .delete_parent;
+            const path = if (is_parent) "gen/a" else folder;
+            if (is_slow) {
+                try change(io, arena, "src/main.zig", slow);
+                try waitForLastUpdate(io, arena);
+            }
+            if (replacement == .rename) try cwd.rename(path, cwd, old, io) else try cwd.deleteTree(io, path);
+            if (!try wasSeen(io, arena, "no " ++ file, max_wait))
+                return fail(io, arena, try arena.print("no result of the first half of {t}", .{replacement}));
+            if (!is_slow) try waitForLastUpdate(io, arena);
+            try cwd.rename(if (is_parent) new else new_folder, cwd, path, io);
+        },
+        .replace, .replace_during_update, .replace_during_updates => {
+            if (is_slow) try change(io, arena, "src/main.zig", slow);
+            if (replacement == .replace_during_updates) for (0..5) |i| {
+                const next = try arena.print("unwatched/next{d}", .{i});
+                const next_text = try arena.print("// 13 {t} {d}", .{ replacement, i });
+                try cwd.createDirPath(io, next);
+                try cwd.writeFile(io, .{ .sub_path = try arena.print("{s}/file", .{next}), .data = next_text });
+                try cwd.rename(folder, cwd, try arena.print("unwatched/old{d}", .{i}), io);
+                try cwd.rename(next, cwd, folder, io);
+                // The update that reads it is not done then.
+                if (!try wasSeen(io, arena, next_text, max_wait)) return fail(io, arena, next_text);
+            };
+            try cwd.rename(folder, cwd, old, io);
+            try cwd.rename(new_folder, cwd, folder, io);
+        },
+        .replace_parent => {
+            try cwd.rename("gen/a", cwd, old, io);
+            try cwd.rename(new, cwd, "gen/a", io);
+        },
+        .link, .replace_link => {
+            if (replacement == .link) try cwd.rename(folder, cwd, old, io) else try cwd.deleteFile(io, folder);
+            try cwd.symLink(io, try arena.print("../../../{s}", .{new_folder}), folder, .{});
+        },
+        .replace_link_target => {
+            try cwd.rename("unwatched/new_replace_link/a", cwd, old, io);
+            try cwd.rename(new, cwd, "unwatched/new_replace_link/a", io);
+        },
+    }
+    if (!try wasSeen(io, arena, text, max_wait)) return fail(io, arena, try arena.print("no result of {t}", .{replacement}));
+    try change(io, arena, file, try arena.print("// 15 {t}", .{replacement}));
+    if (is_slow) try change(io, arena, "src/main.zig", try arena.print("{s}// 16 {t}", .{ import, replacement }));
+}
+
+/// The step that copies this folder fails if it is deleted or cannot be opened. That must not end the watching,
+/// and the step has to run again when the folder is back.
+fn testCopiedFolder(io: Io, arena: std.mem.Allocator, mode: Mode) !void {
+    const cwd: Io.Dir = .cwd();
+    try waitForLastUpdate(io, arena);
+    var failed_builds = try countFailedBuilds(io, arena, mode);
+    try cwd.deleteTree(io, "only/copied");
+    failed_builds = try waitForFailedBuild(io, arena, mode, failed_builds);
+    if (builtin.os.tag != .windows) {
+        // A link to itself.
+        try cwd.symLink(io, "copied", "only/copied", .{});
+        _ = try waitForFailedBuild(io, arena, mode, failed_builds);
+        try cwd.deleteFile(io, "only/copied");
+    }
+    try cwd.createDirPath(io, "unwatched/copied");
+    try cwd.writeFile(io, .{ .sub_path = "unwatched/copied/file", .data = "again" });
+    try cwd.rename("unwatched/copied", cwd, "only/copied", io);
+    for (0..max_wait) |_| {
+        try io.sleep(.fromMilliseconds(100), .awake);
+        const copy = cwd.readFileAlloc(io, "zig-out/copied/file", arena, .unlimited) catch continue;
+        if (std.mem.eql(u8, copy, "again")) return;
+    }
+    return fail(io, arena, "the folder was not copied again");
+}
+
+fn waitForFailedBuild(io: Io, arena: std.mem.Allocator, mode: Mode, old_count: usize) !usize {
+    for (0..max_wait) |_| {
+        try io.sleep(.fromMilliseconds(100), .awake);
+        const count = try countFailedBuilds(io, arena, mode);
+        if (count > old_count) return count;
+    }
+    try fail(io, arena, "no build after a change of the copied folder");
+    unreachable;
+}
+
+/// Only counts builds that ended. The server does not show errors, but sends a message for each step.
+fn countFailedBuilds(io: Io, arena: std.mem.Allocator, mode: Mode) !usize {
+    const cwd: Io.Dir = .cwd();
+    var count: usize = 0;
+    if (mode != .server) {
+        const log = try cwd.readFileAlloc(io, "log", arena, .unlimited);
+        var builds = std.mem.splitSequence(u8, log, "Build Summary");
+        while (builds.next()) |build| {
+            if (builds.peek() != null and std.mem.find(u8, build, "failed opening source directory") != null) count += 1;
+        }
+        return count;
+    }
+    var messages: Io.Reader = .fixed(try cwd.readFileAlloc(io, "messages", arena, .unlimited));
+    var has_failed = false;
+    while (true) {
+        const header = messages.takeStruct(std.zig.Server.Message.Header, .little) catch return count;
+        var body: Io.Reader = .fixed(messages.take(header.bytes_len) catch return count);
+        switch (header.tag) {
+            .bsp_step_completed => {
+                const step = try body.takeStruct(std.zig.Server.Message.BuildStepCompleted, .little);
+                if (step.status == .failure) has_failed = true;
+            },
+            .bsp_build_completed => {
+                if (has_failed) count += 1;
+                has_failed = false;
+            },
+            else => {},
+        }
+    }
+}
+
+/// Another process that also runs `build.zig` must not replace `dependencies.zig` in the cache, because that
+/// starts an update. Two with `--watch` would never end.
+fn testOtherProcess(init: std.process.Init, maker: []const u8, compiler: []const u8, zig_lib: []const u8) !void {
+    const io = init.io;
+    const arena = init.arena.allocator();
+    const old = try findDependencies(io, arena);
+    const common_args = try getCommonArgs(arena, maker, compiler, zig_lib);
+    const result = try std.process.run(arena, io, .{
+        .argv = try std.mem.concat(arena, []const u8, &.{ common_args, &.{"--list-steps"} }),
+        .environ_map = init.environ_map,
+    });
+    if (!result.term.success()) return fail(io, arena, try arena.print("another process failed:\n{s}", .{result.stderr}));
+    const new = try findDependencies(io, arena);
+    if (new.inode != old.inode or new.mtime.nanoseconds != old.mtime.nanoseconds)
+        return fail(io, arena, "another process replaced dependencies.zig");
+}
+
+fn findDependencies(io: Io, arena: std.mem.Allocator) !Io.File.Stat {
+    const o = try Io.Dir.cwd().openDir(io, ".zig-cache/o", .{ .iterate = true });
+    defer o.close(io);
+    var it = o.iterate();
+    while (try it.next(io)) |entry| {
+        return o.statFile(io, try arena.print("{s}/dependencies.zig", .{entry.name}), .{}) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => continue,
+            else => |e| return e,
+        };
+    }
+    return error.TestFailed;
 }
 
 /// The server waits for more changes before it runs `build.zig` again. It must not lose the message of
@@ -639,14 +825,18 @@ fn testExit(init: std.process.Init, maker: []const u8, compiler: []const u8, zig
 
 fn writeSources(io: Io, main_zig: []const u8) !void {
     const cwd: Io.Dir = .cwd();
-    try cwd.createDirPath(io, "src/parent/folder");
-    try cwd.writeFile(io, .{ .sub_path = "src/parent/folder/file", .data = "" });
+    try cwd.createDirPath(io, "src");
+    try cwd.createDirPath(io, "gen/a/b/folder");
+    try cwd.writeFile(io, .{ .sub_path = "gen/a/b/folder/file", .data = "" });
+    try cwd.createDirPath(io, "only/copied");
+    try cwd.writeFile(io, .{ .sub_path = "only/copied/file", .data = "" });
     try cwd.writeFile(io, .{ .sub_path = "build.zig", .data = build_zig });
     try cwd.writeFile(io, .{ .sub_path = "src/imported.zig", .data = "" });
     try cwd.writeFile(io, .{ .sub_path = "src/other", .data = "" });
-    try cwd.createDirPath(io, "input");
-    try cwd.writeFile(io, .{ .sub_path = "input/file", .data = "" });
+    try cwd.createDirPath(io, "data/input");
+    try cwd.writeFile(io, .{ .sub_path = "data/input/file", .data = "" });
     try cwd.writeFile(io, .{ .sub_path = "runs", .data = "" });
+    try cwd.writeFile(io, .{ .sub_path = "updates", .data = "" });
     try cwd.writeFile(io, .{ .sub_path = "src/main.zig", .data = main_zig });
 }
 
@@ -668,13 +858,7 @@ fn start(
     const messages = try cwd.createFile(io, "messages", .{});
     defer messages.close(io);
     var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(arena, &.{
-        maker,                                        "build",
-        try arena.print("--zig-lib={s}", .{zig_lib}), try arena.print("--zig={s}", .{compiler}),
-        "--global-cache=global-cache",                "--seed=0x0",
-        "--summary",                                  "line",
-        "--error-style",                              "verbose",
-    });
+    try argv.appendSlice(arena, try getCommonArgs(arena, maker, compiler, zig_lib));
     switch (mode) {
         .build => {},
         .watch => try argv.append(arena, "--watch"),
@@ -692,6 +876,17 @@ fn start(
     errdefer child.kill(io);
     if (mode == .server) try requestBuild(io, arena, child.stdin.?, 1);
     return child;
+}
+
+fn getCommonArgs(arena: std.mem.Allocator, maker: []const u8, compiler: []const u8, zig_lib: []const u8) ![]const []const u8 {
+    return arena.dupe([]const u8, &.{
+        maker,                                        "build",
+        try arena.print("--zig-lib={s}", .{zig_lib}), try arena.print("--zig={s}", .{compiler}),
+        "--global-cache=global-cache",                "--seed=0x0",
+        "--summary",                                  "line",
+        "--error-style",                              "verbose",
+        "--cache-dir",                                ".zig-cache",
+    });
 }
 
 /// Asks the build server for the default step of its nth configuration, and to watch its files.
@@ -731,7 +926,10 @@ fn change(io: Io, arena: std.mem.Allocator, path: []const u8, data: []const u8) 
 fn changeUntil(io: Io, arena: std.mem.Allocator, path: []const u8, data: []const u8, result: []const u8) !void {
     // `zig build` only notices changes after the last update is done. So if nothing happens, try again.
     for (0..100) |_| {
-        try writeFile(io, path, data);
+        writeFile(io, path, data) catch |err| switch (err) {
+            error.AccessDenied, error.FileNotFound => {}, // The generator replaces the folder just now.
+            else => |e| return e,
+        };
         if (try wasSeen(io, arena, result, 10)) return;
     }
     return fail(io, arena, try arena.print("no result after a change of {s} to: {s}", .{ path, data }));
@@ -748,14 +946,22 @@ fn writeFile(io: Io, path: []const u8, data: []const u8) !void {
 
 /// Fails if there are updates again and again without a change.
 fn waitForLastUpdate(io: Io, arena: std.mem.Allocator) !void {
-    var runs: []const u8 = "";
-    for (0..15) |_| {
+    const cwd: Io.Dir = .cwd();
+    var old: []const u8 = "";
+    var changes: usize = 0;
+    for (0..600) |_| {
         try io.sleep(.fromSeconds(2), .awake);
-        const old_runs = runs;
-        runs = try Io.Dir.cwd().readFileAlloc(io, "runs", arena, .unlimited);
-        if (std.mem.eql(u8, runs, old_runs)) return;
+        const updates = try cwd.readFileAlloc(io, "updates", arena, .unlimited);
+        const current = try arena.print("{s} {s}", .{ try cwd.readFileAlloc(io, "runs", arena, .unlimited), updates });
+        if (std.mem.eql(u8, current, old)) {
+            if (!std.mem.endsWith(u8, updates, "(")) return;
+        } else {
+            changes += 1;
+            if (changes == 40) return fail(io, arena, "updates without a change");
+        }
+        old = current;
     }
-    return fail(io, arena, "updates without a change");
+    return fail(io, arena, "an update did not end");
 }
 
 fn wasSeen(io: Io, arena: std.mem.Allocator, data: []const u8, tenths: usize) !bool {

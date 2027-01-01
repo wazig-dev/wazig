@@ -1,13 +1,13 @@
 //! In place of the compiler. For `app`, it only writes the source files to `seen`, and then does what
 //! `src/main.zig` says. It runs the real compiler for the build script. It is also the generator.
-//! For `many files`, it writes more files than Windows can report at once.
+//! For `many files`, it writes more files than Windows can report at once. For `slow`, it takes some time.
 //! It refuses a program with the name `refused` at once.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 
-const source_paths = [_][]const u8{ "src/main.zig", "src/imported.zig", "src/generated", "src/other", "src/parent/folder/file" };
+const source_paths = [_][]const u8{ "src/main.zig", "src/imported.zig", "src/generated", "src/other", "gen/a/b/folder/file" };
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
@@ -39,7 +39,12 @@ pub fn main(init: std.process.Init) !void {
             else => |e| return e,
         };
         if (header.tag != .update) return;
+        // `main.zig` looks at the brackets to find out if an update is running.
+        const updates = try Io.Dir.cwd().readFileAlloc(io, "updates", arena, .unlimited);
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = "updates", .data = try arena.print("{s}(", .{updates}) });
         const sources = try readSources(io, arena);
+        if (std.mem.find(u8, sources, "slow") != null) try io.sleep(.fromSeconds(2), .awake);
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = "updates", .data = try arena.print("{s}()", .{updates}) });
         if (std.mem.find(u8, sources, "crash") != null) {
             // On the BSDs, a core dump next to `build.zig` would count as a change of it.
             if (builtin.os.tag.isBSD()) try std.posix.setrlimit(.CORE, .{ .cur = 0, .max = 0 });
@@ -63,12 +68,23 @@ pub fn main(init: std.process.Init) !void {
 
 fn generate(io: Io, arena: std.mem.Allocator) !void {
     const cwd: Io.Dir = .cwd();
-    const input = try cwd.readFileAlloc(io, "input/file", arena, .unlimited);
+    const input = try cwd.readFileAlloc(io, "data/input/file", arena, .unlimited);
     const runs = try cwd.readFileAlloc(io, "runs", arena, .unlimited);
     try cwd.writeFile(io, .{ .sub_path = "runs", .data = try arena.print("{s}.", .{runs}) });
     try cwd.writeFile(io, .{ .sub_path = "src/generated", .data = input });
     try cwd.writeFile(io, .{ .sub_path = "seen", .data = input });
     if (std.mem.find(u8, input, "fail") != null) std.process.fatal("failed", .{});
+    if (std.mem.find(u8, input, "replace folder") != null) {
+        try cwd.createDirPath(io, "unwatched/input");
+        try cwd.writeFile(io, .{ .sub_path = "unwatched/input/file", .data = input });
+        try cwd.rename("data/input", cwd, try arena.print("unwatched/old_input{d}", .{runs.len}), io);
+        try cwd.rename("unwatched/input", cwd, "data/input", io);
+    }
+    if (std.mem.find(u8, input, "delete folder") != null) {
+        try cwd.deleteTree(io, "data/input");
+        try cwd.createDirPath(io, "data/input");
+        try cwd.writeFile(io, .{ .sub_path = "data/input/file", .data = input });
+    }
 }
 
 fn readSources(io: Io, arena: std.mem.Allocator) ![]const u8 {
