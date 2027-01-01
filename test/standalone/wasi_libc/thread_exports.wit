@@ -1,0 +1,8 @@
+package test:thread-exports;
+
+world thread-exports {
+  export wasi:cli/run@0.3.0;
+  export things: interface {
+    resource thing;
+  }
+}

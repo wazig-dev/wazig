@@ -5743,6 +5743,7 @@ fn findOptionalExports(wasm: *Wasm) link.Error!void {
     const exec_model = wasm.componentExecModel();
     try wasm.optional_exports.append(gpa, try wasm.internString("cabi_realloc"));
     if (exec_model == .reactor) try wasm.optional_exports.append(gpa, wasm.preloaded_strings._initialize);
+    if (wasm.hasCooperativeTls()) try wasm.optional_exports.append(gpa, try wasm.internString(component.task_hook_name));
     if (wasm.wit_path == null and wasm.wit_world == null and wasm.component_types.len == 0) return;
 
     var arena_allocator: std.heap.ArenaAllocator = .init(gpa);

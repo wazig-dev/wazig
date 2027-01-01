@@ -11,6 +11,7 @@ const writer = @import("writer.zig");
 const resource_intrinsics = @import("resource_intrinsics.zig");
 const interface_types = @import("interface_types.zig");
 const StringEncodings = @import("StringEncodings.zig");
+const task_hooks = @import("task_hooks.zig");
 const wit_mod = struct {
     pub const ast = @import("wit/ast.zig");
     pub const lexer = @import("wit/lexer.zig");
@@ -1907,6 +1908,7 @@ pub fn buildComponentWithOptions(
     defer core.deinit();
     const export_core_info = try probeCoreExports(stripped_core);
     stripped_core = try renameAsyncCalls(ar, stripped_core, &core, decoded, export_core_info.is_memory64);
+    stripped_core = try addTaskHooks(alloc, ar, build_opts, stripped_core, core, decoded);
     const core_iface = core.interface;
 
     // ── Phase 1: collect resource-providing and func-bearing imports.
@@ -5038,6 +5040,42 @@ fn renameAsyncCalls(
     for (section.imports, imports) |*import, renamed| import.names[1] = renamed.field_name;
     core.interface.imports = imports;
     return section.replaceIn(ar, core_bytes);
+}
+
+/// Adds wrappers to the core module for what the host can call. See `task_hooks.zig`.
+fn addTaskHooks(
+    alloc: std.mem.Allocator,
+    ar: std.mem.Allocator,
+    opts: BuildComponentOptions,
+    core_bytes: []u8,
+    core: core_imports.Owned,
+    world: metadata_decode.DecodedWorld,
+) ![]u8 {
+    if (coreFuncExport(core.interface, task_hooks.hook_name) == null) return core_bytes;
+
+    var functions: std.ArrayList([]const u8) = .empty;
+    for (try world.externsWithRoot(ar)) |ext| if (ext.is_export) for (ext.funcs) |func| {
+        try functions.append(ar, if (std.mem.eql(u8, ext.qualified_name, root_name))
+            func.name
+        else
+            try std.fmt.allocPrint(ar, "{s}#{s}", .{ ext.qualified_name, func.name }));
+    };
+    var destructors: std.ArrayList([]const u8) = .empty;
+    for (try collectExportedResources(ar, world, core_bytes)) |resource| {
+        if (resource.dtor_export) |name| try destructors.append(ar, name);
+    }
+    return task_hooks.wrapExports(ar, core_bytes, &core.module, .{
+        .functions = functions.items,
+        .destructors = destructors.items,
+    }) catch |err| switch (err) {
+        error.InvalidTaskHook => return failExport(
+            alloc,
+            opts,
+            "core export '{s}' has the wrong signature: expected one i32 parameter and no result",
+            .{task_hooks.hook_name},
+        ),
+        else => |e| return e,
+    };
 }
 
 /// Whether one of the imports after or before `imports[index]` has the same module and the name `field`.

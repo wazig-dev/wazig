@@ -81,6 +81,8 @@ const root_name = wit.metadata_decode.root_name;
 pub const buildComponent = build_component.buildComponent;
 pub const coreImportsModule = build_component.coreImportsModule;
 pub const probeStartExport = build_component.probeStartExport;
+/// The linkers export this function if something defines it.
+pub const task_hook_name = @import("task_hooks.zig").hook_name;
 pub const pickBuiltinAdapter = build_component.pickBuiltinAdapter;
 pub const StartExportProbe = build_component.StartExportProbe;
 pub const builtin_adapter = build_component.builtin_adapter;
@@ -1386,6 +1388,7 @@ test {
     _ = type_walk;
     _ = interface_types;
     _ = build_component;
+    _ = @import("task_hooks.zig");
     _ = StringEncodings;
     _ = WorldComparison;
     _ = WorldUnion;
