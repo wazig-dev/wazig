@@ -51,6 +51,14 @@ static void check_closed(int fd) {
     CHECK(!isatty(fd) && errno == EBADF);
 }
 
+/// Standard streams that are open have no position. With these arguments, `lseek` calls `fd_tell`.
+static void test_no_position(void) {
+    for (int fd = STDIN_FILENO; fd <= STDERR_FILENO; fd++) {
+        CHECK_FAILS(lseek(fd, 0, SEEK_CUR), ESPIPE);
+        CHECK_FAILS(lseek(fd, 0, SEEK_SET), ESPIPE);
+    }
+}
+
 /// With Preview 1, the next file that Wasmtime opens gets the descriptor of `file`, not 0.
 static void test_freopen_after_fclose(void) {
     char line[16];
@@ -132,6 +140,7 @@ static void test_reuse(void) {
 #endif
 
 int main(void) {
+    test_no_position();
     write_file("/files/in", "a file\n");
     test_memory_stream();
     // The input is "standard input\n".
