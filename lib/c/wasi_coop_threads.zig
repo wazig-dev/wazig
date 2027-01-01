@@ -103,9 +103,6 @@ const Pthread = extern struct {
     slot_id: i32 = 0,
     shadow_stack_len: usize = 0,
     tls_address: usize = 0,
-    /// For the threads of `createCallThread`.
-    next_idle: ?*Pthread = null,
-    interrupted: Interrupted = .{},
     name: [16]u8 = @splat(0),
 };
 
@@ -420,8 +417,14 @@ var main_stack_pointer: usize = 0;
 var main_tls_base: usize = 0;
 var main_interrupted: Interrupted = .{};
 
-/// The threads for calls that can't be on the main thread, as long as no call needs them.
-var idle_call_threads: ?*Pthread = null;
+/// A thread for calls that can't be on the main thread.
+const CallThread = struct {
+    td: Pthread,
+    interrupted: Interrupted = .{},
+    next_idle: ?*CallThread = null,
+};
+/// Those that no call needs now.
+var idle_call_threads: ?*CallThread = null;
 var call_stacks: p3.ShadowStackPool = .{ .max_cached = 4 };
 /// Calls can need a larger stack than `DEFAULT_STACK_SIZE`, because it is normally the one of the main thread.
 const max_call_stack_size = 1024 * 1024;
@@ -521,13 +524,14 @@ fn startCall(interrupted: Interrupted) usize {
         return main_stack_pointer;
     }
     // The host can't handle errors of this function.
-    const td = idle_call_threads orelse createCallThread() orelse @trap();
+    const thread = idle_call_threads orelse createCallThread() orelse @trap();
     const stack = call_stacks.acquire(std.heap.wasm_allocator) catch @trap();
-    idle_call_threads = td.next_idle;
+    idle_call_threads = thread.next_idle;
+    thread.interrupted = interrupted;
+    const td = &thread.td;
     td.stack = @ptrFromInt(stack.stack_top);
     td.stack_size = stack.stack_top - stack.usableBase();
     td.cm_tid = p3.threadIndex();
-    td.interrupted = interrupted;
     p3.contextSet1(td.slot_id);
     setTlsBase(td.tls_address);
     return stack.stack_top;
@@ -548,44 +552,48 @@ fn finishCall(stack_pointer: usize) usize {
         .stack_top = stack_top,
         .saved_sp = stack_top,
     });
-    td.next_idle = idle_call_threads;
-    idle_call_threads = td;
-    return td.interrupted.restore();
+    const thread: *CallThread = @alignCast(@fieldParentPtr("td", td));
+    thread.next_idle = idle_call_threads;
+    idle_call_threads = thread;
+    return thread.interrupted.restore();
 }
 
 /// Returns null if there is not enough memory.
-fn createCallThread() ?*Pthread {
+fn createCallThread() ?*CallThread {
     const stack_low = @extern(?*const u8, .{ .name = "__stack_low", .linkage = .weak });
     const stack_high = @extern(?*const u8, .{ .name = "__stack_high", .linkage = .weak });
     const main_stack_size = if (stack_high) |high| @intFromPtr(high) - @intFromPtr(stack_low) else max_call_stack_size;
     call_stacks.stack_size = @max(@min(main_stack_size, max_call_stack_size), MIN_ALLOC_STACK_SIZE);
 
-    const td_size = std.mem.alignForward(usize, @sizeOf(Pthread), 16);
+    const thread_size = std.mem.alignForward(usize, @sizeOf(CallThread), 16);
     const tsd_size = std.mem.alignForward(usize, @sizeOf(?*anyopaque) * PTHREAD_KEYS_MAX, 16);
     const tls_align = @max(__tls_align(), 1);
-    const memory = std.heap.wasm_allocator.alignedAlloc(u8, .@"16", td_size + tsd_size + __tls_size() + tls_align - 1) catch return null;
+    const memory = std.heap.wasm_allocator.alignedAlloc(u8, .@"16", thread_size + tsd_size + __tls_size() + tls_align - 1) catch return null;
     @memset(memory, 0);
 
-    const td: *Pthread = @ptrCast(memory.ptr);
+    const thread: *CallThread = @ptrCast(memory.ptr);
+    const td = &thread.td;
     const slot_id = allocThreadSlot(td) orelse {
         std.heap.wasm_allocator.free(memory);
         return null;
     };
     const main = mainThreadSelf();
-    td.* = .{
-        .self = td,
-        .prev = td,
-        .next = td,
-        .canary = main.canary,
-        .sysinfo = main.sysinfo,
-        .tid = slot_id,
-        // Nothing can wait for the end of this thread.
-        .detach_state = DT_DETACHED,
-        .map_base = memory.ptr,
-        .map_size = memory.len,
-        .tsd = @ptrCast(@alignCast(memory.ptr + td_size)),
-        .slot_id = slot_id,
-        .tls_address = std.mem.alignForward(usize, @intFromPtr(memory.ptr) + td_size + tsd_size, tls_align),
+    thread.* = .{
+        .td = .{
+            .self = td,
+            .prev = td,
+            .next = td,
+            .canary = main.canary,
+            .sysinfo = main.sysinfo,
+            .tid = slot_id,
+            // Nothing can wait for the end of this thread.
+            .detach_state = DT_DETACHED,
+            .map_base = memory.ptr,
+            .map_size = memory.len,
+            .tsd = @ptrCast(@alignCast(memory.ptr + thread_size)),
+            .slot_id = slot_id,
+            .tls_address = std.mem.alignForward(usize, @intFromPtr(memory.ptr) + thread_size + tsd_size, tls_align),
+        },
     };
     // It has none if it has called `pthread_exit`.
     if (main.next) |next| {
@@ -595,7 +603,7 @@ fn createCallThread() ?*Pthread {
         main.next = td;
     }
     __wasm_init_tls(@ptrFromInt(td.tls_address));
-    return td;
+    return thread;
 }
 
 inline fn getTlsBase() usize {
