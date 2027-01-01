@@ -30,7 +30,6 @@ const adapter_mod = struct {
     pub const gc = @import("adapter/gc.zig");
     pub const shim = @import("adapter/shim.zig");
     pub const stack_init = @import("adapter/stack_init.zig");
-    pub const types_import = @import("adapter/types_import.zig");
     pub const world_gc = @import("adapter/world_gc.zig");
 };
 const wabt = struct {
@@ -110,10 +109,11 @@ pub fn validateGuestImportSigs(
         const declared = import.sig orelse continue;
         if (valTypesEql(declared.params, e.params) and valTypesEql(declared.results, e.results)) continue;
         const is_builtin = std.mem.startsWith(u8, e.module, "[") or std.mem.endsWith(u8, e.field, "]");
-        if (opts.diagnostic) |out| out.* = if (is_builtin) try std.fmt.allocPrint(
+        const is_preview1 = if (opts.adapter) |adapter| std.mem.eql(u8, e.module, adapter.name) else false;
+        if (opts.diagnostic) |out| out.* = if (is_builtin or is_preview1) try std.fmt.allocPrint(
             alloc,
-            "the program imports the built-in function '{s}' of '{s}' as {f}, but its type is {f}",
-            .{ e.field, e.module, CoreSigText{ .sig = declared }, CoreSigText{ .sig = .{ .params = e.params, .results = e.results } } },
+            "the program imports {s}'{s}' of '{s}' as {f}, but its type is {f}",
+            .{ if (is_builtin) "the built-in function " else "", e.field, e.module, CoreSigText{ .sig = declared }, CoreSigText{ .sig = .{ .params = e.params, .results = e.results } } },
         ) else try std.fmt.allocPrint(
             alloc,
             "the program imports '{s}' of '{s}' as {f}, but the WIT world declares it as {f}{s}{f}",
@@ -249,7 +249,7 @@ fn taskReturnSig(
 
 /// Fails if the module imports a function with two types. Linkers join imports only if they have the same type.
 /// The component would be invalid.
-pub fn checkDuplicateImports(
+fn checkDuplicateImports(
     alloc: std.mem.Allocator,
     opts: BuildComponentOptions,
     core_iface: core_imports.CoreInterface,
@@ -313,12 +313,12 @@ fn isInlineScalarValType(vt: ctypes.ValType) bool {
 }
 
 /// Whether a top-level world func (`named_func`) signature is liftable
-/// by `buildComponent`'s fast path and by `adapter.splice`: every param and result is an inline
+/// by `buildComponent`'s fast path: every param and result is an inline
 /// scalar primitive and the param count stays within the canonical flat
 /// limit (so nothing spills to memory). Non-simple sigs are rejected
 /// (rather than emitted verbatim, which would dangle a `type_idx` into
 /// the wrong type space — an invalid component).
-pub fn topLevelFuncSigIsSimple(sig: ctypes.FuncType) bool {
+fn topLevelFuncSigIsSimple(sig: ctypes.FuncType) bool {
     if (sig.params.len > wabt.component.adapter.abi.MAX_FLAT_PARAMS) return false;
     for (sig.params) |p| if (!isInlineScalarValType(p.type)) return false;
     switch (sig.results) {
@@ -329,13 +329,8 @@ pub fn topLevelFuncSigIsSimple(sig: ctypes.FuncType) bool {
     return true;
 }
 
-pub const CoreSigText = struct {
+const CoreSigText = struct {
     sig: ?core_imports.FuncSig,
-
-    pub fn eql(a: CoreSigText, b: CoreSigText) bool {
-        const a_sig, const b_sig = .{ a.sig orelse return b.sig == null, b.sig orelse return false };
-        return valTypesEql(a_sig.params, b_sig.params) and valTypesEql(a_sig.results, b_sig.results);
-    }
 
     pub fn format(text: CoreSigText, w: *std.Io.Writer) std.Io.Writer.Error!void {
         const sig = text.sig orelse return;
@@ -696,6 +691,10 @@ pub const BuildComponentOptions = struct {
     /// Allocated with the allocator passed to `buildComponentWithOptions`.
     diagnostic: ?*[]const u8 = null,
     string_encodings: StringEncodings = .{},
+    /// The encoded world, if it is not the one in the core module.
+    world: ?[]const u8 = null,
+    /// Implements WASI Preview 1 for the core module. `world` has to include what it needs.
+    adapter: ?*adapter_mod.adapter.Adapter = null,
 };
 
 const ExportLiftKind = enum {
@@ -1889,14 +1888,16 @@ pub fn buildComponentWithOptions(
     core_bytes: []const u8,
     build_opts: BuildComponentOptions,
 ) ![]u8 {
-    const found = (try metadata_decode.extractFromCoreWasm(core_bytes)) orelse
+    const payload = build_opts.world orelse if (try metadata_decode.extractFromCoreWasm(core_bytes)) |found|
+        found.payload
+    else
         return error.MissingComponentTypeSection;
 
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const ar = arena.allocator();
 
-    const decoded = try build_opts.string_encodings.apply(ar, try metadata_decode.decode(ar, found.payload));
+    const decoded = try build_opts.string_encodings.apply(ar, try metadata_decode.decode(ar, payload));
 
     // Strip the `component-type:*` custom sections from the core
     // module — they're metadata for `component new`, not part of the
@@ -1927,7 +1928,7 @@ pub fn buildComponentWithOptions(
         attributes: []const ctypes.ExternNameAttribute,
     };
     // The fast path has only simple functions for what the world itself imports and exports.
-    var any_func_needs_opts = decoded.hasOwnTypes() or for (decoded.func_externs) |fext| {
+    var any_func_needs_opts = build_opts.adapter != null or decoded.hasOwnTypes() or for (decoded.func_externs) |fext| {
         if (!fext.is_export or !topLevelFuncSigIsSimple(fext.sig)) break true;
     } else false;
     var import_shapes = std.ArrayList(ImportShape).empty;
@@ -3120,6 +3121,10 @@ fn buildComponentShimFixup(
             .world_decls = decoded.world_decls,
         };
         for (shape.funcs, 0..) |fn_ref, func_idx| {
+            // The world has the functions that only the adapter imports, too.
+            if (build_opts.adapter != null and !shape.isRoot()) for (core_iface.imports) |import| {
+                if (isImportOf(import, shape.qualified_name, fn_ref.name)) break;
+            } else continue;
             var sync_names: std.ArrayList([]const u8) = .empty;
             var async_names: std.ArrayList([]const u8) = .empty;
             var async_sig: ?core_imports.FuncSig = null;
@@ -3172,8 +3177,15 @@ fn buildComponentShimFixup(
             });
         }
         try addBuiltinSigs(ar, &expected, core_iface, decoded, core_exports.is_memory64);
+        if (build_opts.adapter) |module| for (module.core.interface.exports) |item| {
+            const sig = item.sig orelse continue;
+            try expected.append(ar, .{ .module = module.name, .field = item.name, .params = sig.params, .results = sig.results });
+        };
         try validateGuestImportSigs(alloc, build_opts, core_iface, expected.items);
     }
+
+    const adapter: ?adapter_mod.adapter.Link = if (build_opts.adapter) |module| try .init(ar, module, core_iface, decoded) else null;
+    const adapter_slots: []const shim_mod.Slot = if (adapter) |link| link.slots else &.{};
 
     // ── #250: guest-defined (exported) resources. Each one with a
     //    destructor needs a shim trampoline slot (sig `(i32)->()`) so
@@ -3601,7 +3613,7 @@ fn buildComponentShimFixup(
     // actually requires `$main`'s linear `memory` or `cabi_realloc` export.
     // Pure cooperative-threading modules using `thread.new-indirect` need only
     // `__indirect_function_table` and must not fail when memory/realloc are absent.
-    var needs_memory = false;
+    var needs_memory = adapter != null;
     var needs_realloc = false;
     for (wired_by_shape) |wired| for (wired) |w| {
         if (w.opts.memory) needs_memory = true;
@@ -3652,7 +3664,7 @@ fn buildComponentShimFixup(
     //    wired imported funcs followed by one trampoline per dtor'd
     //    exported resource.
     const i32_slot = [_]wtypes.ValType{.i32};
-    const shim_slots = try ar.alloc(shim_mod.Slot, total_wired + dtor_count + async_memop_count);
+    const shim_slots = try ar.alloc(shim_mod.Slot, total_wired + dtor_count + async_memop_count + adapter_slots.len);
     {
         var k: usize = 0;
         for (wired_by_shape) |wired| for (wired) |w| {
@@ -3668,17 +3680,16 @@ fn buildComponentShimFixup(
         for (async_memop_slots.items, 0..) |slot, j| {
             shim_slots[total_wired + dtor_count + j] = slot;
         }
+        @memcpy(shim_slots[total_wired + dtor_count + async_memop_count ..], adapter_slots);
     }
     const shim_bytes = try shim_mod.build(ar, shim_slots);
     const fixup_bytes = try fixup_mod.build(ar, shim_slots);
 
     // ── Phase 4: build the wrapping component AST.
     //
-    // core_modules: [main(0), shim(1), fixup(2)].
-    const core_modules = try ar.alloc(ctypes.CoreModule, 3);
-    core_modules[0] = .{ .data = stripped_core };
-    core_modules[1] = .{ .data = shim_bytes };
-    core_modules[2] = .{ .data = fixup_bytes };
+    // core_modules: [main(0), shim(1), fixup(2)]. The adapter comes later.
+    var core_modules = std.ArrayList(ctypes.CoreModule).empty;
+    try core_modules.appendSlice(ar, &.{ .{ .data = stripped_core }, .{ .data = shim_bytes }, .{ .data = fixup_bytes } });
 
     var core_instances = std.ArrayList(ctypes.CoreInstanceExpr).empty;
     var shim_core_types = std.ArrayList(ctypes.CoreTypeDef).empty;
@@ -3964,7 +3975,7 @@ fn buildComponentShimFixup(
     const shim_stub_core_idx_base = core_func_idx;
     {
         var k: u32 = 0;
-        while (k < total_wired + dtor_count + async_memop_count) : (k += 1) {
+        while (k < shim_slots.len) : (k += 1) {
             const name = try std.fmt.allocPrint(ar, "{d}", .{k});
             try aliases.append(ar, .{ .instance_export = .{
                 .sort = .{ .core = .func },
@@ -3978,6 +3989,7 @@ fn buildComponentShimFixup(
     const dtor_stub_core_base = shim_stub_core_idx_base + total_wired;
     // #263: async mem-op stub core funcs follow the dtor stubs.
     const async_memop_stub_core_base = dtor_stub_core_base + dtor_count;
+    const adapter_stub_core_base = async_memop_stub_core_base + async_memop_count;
 
     // ── #250 Step 2.5: declare each guest-defined (exported) resource
     //    type. A dtor'd resource references its shim destructor stub
@@ -4319,6 +4331,10 @@ fn buildComponentShimFixup(
             }
             try addCoreImports(ar, &core_instances, &bundle_for_main_args, grp.module, be);
         }
+        if (adapter) |link| {
+            const funcs = try link.mainImports(ar, adapter_stub_core_base);
+            try addCoreImports(ar, &core_instances, &bundle_for_main_args, link.adapter.name, funcs);
+        }
     }
 
     try checkArgs(alloc, build_opts, core_iface, core_instances.items, bundle_for_main_args.items);
@@ -4398,6 +4414,26 @@ fn buildComponentShimFixup(
             field.thread_start_type_idx = ct_idx;
         }
     }
+
+    const definitions: adapter_mod.adapter.Definitions = .{
+        .ar = ar,
+        .core_modules = &core_modules,
+        .core_instances = &core_instances,
+        .aliases = &aliases,
+        .canons = &canons,
+        .order = &order,
+        .type_idx = &comp_type_idx,
+        .func_idx = &comp_func_idx,
+        .core_func_idx = &core_func_idx,
+    };
+    const adapter_core_inst_idx: u32 = if (adapter) |link| try link.instantiate(
+        definitions,
+        core_iface,
+        main_core_inst_idx,
+        memory_core_idx,
+        adapter_stub_core_base,
+        &import_inst_idx_for,
+    ) else undefined;
 
     // ── Phase 4f: canon.lower per wired func with opts pointing
     //    at the memory + cabi_realloc indices aliased in Phase 4d.
@@ -4537,14 +4573,19 @@ fn buildComponentShimFixup(
         core_func_idx += 1;
     }
 
+    const adapter_real_core_base = if (adapter) |link|
+        try link.defineSlots(definitions, adapter_core_inst_idx, memory_core_idx)
+    else
+        undefined;
+
     // ── Phase 4g: build the fixup module's args bundle. Maps each
     //    slot's stable name ("0","1",…) to the lowered core func at
     //    `lowered_core_idx_base + i` (and each destructor slot to
     //    main's real dtor export), plus `$imports` → the shim's
     //    table. Then instantiate fixup with this bundle.
+    const fixup_args_inst_idx: u32 = @intCast(core_instances.items.len);
     {
-        const bundle_size = total_wired + dtor_count + async_memop_count + 1;
-        const bundle = try ar.alloc(ctypes.CoreInlineExport, bundle_size);
+        const bundle = try ar.alloc(ctypes.CoreInlineExport, shim_slots.len + 1);
         var k: u32 = 0;
         while (k < total_wired) : (k += 1) {
             const name = try std.fmt.allocPrint(ar, "{d}", .{k});
@@ -4570,15 +4611,18 @@ fn buildComponentShimFixup(
                 .sort_idx = .{ .sort = .func, .idx = async_memop_real_core_base + a },
             };
         }
-        bundle[total_wired + dtor_count + async_memop_count] = .{
+        for (bundle[total_wired + dtor_count + async_memop_count .. shim_slots.len], 0..) |*slot, i| slot.* = .{
+            .name = try std.fmt.allocPrint(ar, "{d}", .{total_wired + dtor_count + async_memop_count + i}),
+            .sort_idx = .{ .sort = .func, .idx = adapter_real_core_base + @as(u32, @intCast(i)) },
+        };
+        bundle[shim_slots.len] = .{
             .name = "$imports",
             .sort_idx = .{ .sort = .table, .idx = shim_table_core_idx },
         };
         try core_instances.append(ar, .{ .exports = bundle });
-        const fixup_args_idx: u32 = @intCast(core_instances.items.len - 1);
 
         const fixup_args = try ar.alloc(ctypes.CoreInstantiateArg, 1);
-        fixup_args[0] = .{ .name = "", .instance_idx = fixup_args_idx };
+        fixup_args[0] = .{ .name = "", .instance_idx = fixup_args_inst_idx };
         try core_instances.append(ar, .{ .instantiate = .{
             .module_idx = 2,
             .args = fixup_args,
@@ -4591,8 +4635,8 @@ fn buildComponentShimFixup(
     // follows the `$imports` alias (Phase 4e) (#234).
     try order.append(ar, .{
         .kind = .core_instance,
-        .start = main_core_inst_idx + 1,
-        .count = @as(u32, @intCast(core_instances.items.len)) - (main_core_inst_idx + 1),
+        .start = fixup_args_inst_idx,
+        .count = 2,
     });
 
     // ── Phase 5: lift the exported functions, and export the interfaces.
@@ -4619,18 +4663,24 @@ fn buildComponentShimFixup(
                 try std.fmt.allocPrint(ar, "{s}#{s}", .{ ext.qualified_name, fn_ref.name })
             else
                 fn_ref.name;
+            // The adapter has `wasi:cli/run`, which calls `_start` of the main module.
+            const adapter_exports_it = if (build_opts.adapter) |module|
+                coreFuncExport(module.core.interface, core_func_export_name) != null
+            else
+                false;
+            const exporter_inst_idx = if (adapter_exports_it) adapter_core_inst_idx else main_core_inst_idx;
             const selected = try selectExportLift(
                 ar,
                 alloc,
                 build_opts,
-                core,
+                if (adapter_exports_it) &build_opts.adapter.?.core else core,
                 core_func_export_name,
                 .{ .func = fn_ref.sig, .resolver = lift_resolver },
                 export_core_info.is_memory64,
             );
             try aliases.append(ar, .{ .instance_export = .{
                 .sort = .{ .core = .func },
-                .instance_idx = main_core_inst_idx,
+                .instance_idx = exporter_inst_idx,
                 .name = selected.core_name,
             } });
             try Section.appendAlias(&order, ar, aliases.items.len);
@@ -4639,7 +4689,7 @@ fn buildComponentShimFixup(
             const callback_core_idx: ?u32 = if (selected.callback_name) |name| blk: {
                 try aliases.append(ar, .{ .instance_export = .{
                     .sort = .{ .core = .func },
-                    .instance_idx = main_core_inst_idx,
+                    .instance_idx = exporter_inst_idx,
                     .name = name,
                 } });
                 try Section.appendAlias(&order, ar, aliases.items.len);
@@ -4654,7 +4704,7 @@ fn buildComponentShimFixup(
             const post_idx: ?u32 = if (selected.post_return_name) |name| blk: {
                 try aliases.append(ar, .{ .instance_export = .{
                     .sort = .{ .core = .func },
-                    .instance_idx = main_core_inst_idx,
+                    .instance_idx = exporter_inst_idx,
                     .name = name,
                 } });
                 try Section.appendAlias(&order, ar, aliases.items.len);
@@ -4737,7 +4787,7 @@ fn buildComponentShimFixup(
     }
 
     var comp: ctypes.Component = .{
-        .core_modules = core_modules,
+        .core_modules = core_modules.items,
         .core_instances = try core_instances.toOwnedSlice(ar),
         .core_types = try shim_core_types.toOwnedSlice(ar),
         .components = try nested_components.toOwnedSlice(ar),

@@ -96,16 +96,21 @@ pub fn encode(allocator: Allocator, component: *const ctypes.Component) EncodeEr
 }
 
 /// Drive section emission from `component.section_order`. Each entry
-/// produces exactly one physical section containing
-/// `component.<field>[start .. start+count]`.
+/// stands for `component.<field>[start .. start+count]`. Entries that
+/// follow on each other share a physical section.
 fn writeOrdered(
     w: *Writer,
     component: *const ctypes.Component,
     order: []const ctypes.SectionEntry,
 ) EncodeError!void {
-    for (order) |entry| {
+    var next: usize = 0;
+    while (next < order.len) {
+        const entry = order[next];
         const s = entry.start;
-        const n = entry.count;
+        var n = entry.count;
+        next += 1;
+        while (next < order.len and order[next].kind == entry.kind and order[next].start == s + n) : (next += 1)
+            n += order[next].count;
         switch (entry.kind) {
             .custom => for (component.custom_sections[s .. s + n]) |cs| {
                 try writeCustomSection(w, cs);

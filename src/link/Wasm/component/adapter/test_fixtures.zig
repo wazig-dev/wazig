@@ -1,38 +1,16 @@
-//! Test-only synthesizers that produce a splice-shaped (adapter,
-//! embed) pair from scratch.
-//!
-//! The wabt adapter splicer (`adapter.zig::splice`) is exercised in
-//! three layers today:
-//!
-//!   1. Per-module unit tests (`decode.zig`, `core_imports.zig`,
-//!      `shim.zig`, `fixup.zig`, `types_import.zig`, `abi.zig`,
-//!      `gc.zig`, `world_gc.zig`).
-//!   2. Standalone helper tests in `adapter.zig`
-//!      (`stripComponentTypeSections`, `buildMainModuleFallback`,
-//!      `coreToCompValType`).
-//!   3. End-to-end via the wamr fixtures (`zig-hello`,
-//!      `zig-calculator-cmd`, `mixed-zig-rust-calc`) — out-of-tree.
-//!
-//! What's missing — and what this module enables — is an in-tree
-//! end-to-end assertion that `splice()` produces a structurally
-//! correct component on a hermetic synthesised input pair. A
-//! regression in the splicer's choreography that today only fails
-//! the wamr CI lane will then also fail `zig build test`.
+//! Test-only synthesizers that produce an (adapter, embed) pair
+//! for `linkComponent` from scratch.
 //!
 //! The synthesised pair is the smallest shape that exercises every
-//! phase of `splice()`:
+//! part of a component with an adapter:
 //!
 //!   * encoded-world AST GC (one live WASI namespace, `stdout`)
 //!   * adapter core-wasm GC (exactly one preview1 export survives)
-//!   * types-import hoist (top-level `wasi:cli/stdout@…` import)
 //!   * canon-lift of `wasi:cli/run@<ver>#run` to top-level
 //!   * shim + fixup choreography for at least one slot
 //!
 //! Constraints met by the current shape:
 //!
-//!   * The world's package MUST be `wasi:cli` because
-//!     `findRunInstanceExport` (adapter.zig:1084) hardcodes
-//!     `startsWith("wasi:cli/run")` to locate the lifted entry.
 //!   * Every WIT func uses primitive params/results so
 //!     `metadata_encode.encodeWorldFromSource` accepts the source
 //!     and `abi.classifyFunc` returns `.direct` (no canon-lower
@@ -95,8 +73,8 @@ const REACTOR_EMBED_WIT =
 
 /// WIT for an embed that imports a non-WASI iface whose func sig
 /// references a Defined type (`result<u32, u32>`). Used by the #228
-/// regression test to verify `buildEmbedExtraImports` preserves the
-/// Defined typedef in the wrapping component's iface body — pre-fix
+/// regression test to verify that the Defined typedef is preserved
+/// in the wrapping component's iface body — pre-fix
 /// the Defined was dropped, leaving the func's `type_idx` operand
 /// dangling and the wrapping component unparseable.
 const EXTRA_DEFINED_EMBED_WIT =
@@ -119,7 +97,7 @@ pub const EXTRA_DEFINED_EMBED_CT_SECTION_NAME =
 /// WIT for an embed that imports a non-WASI iface whose func sig
 /// needs the full set of canon-lower options (memory + realloc +
 /// string_encoding). Used by the #230 regression test to verify
-/// `buildEmbedExtraImports` routes funcs through the shim/fixup
+/// that funcs are routed through the shim/fixup
 /// table so the lower can reference `main_inst`'s memory and
 /// `cabi_realloc` exports (which aren't aliasable before
 /// `main_inst` is instantiated — the cycle the shim/fixup pattern
@@ -162,8 +140,8 @@ pub const EXTRA_STRING_EMBED_CT_SECTION_NAME =
 /// handle, the cross-iface `borrow<handle>`, the `option<string>`
 /// arg) and `[constructor]thing` no longer returned `own<thing>`.
 ///
-/// Pre-fix, `buildEmbedExtraImports` could only clone the canonical
-/// instance body when it was alias-free; a body carrying cross-iface
+/// Pre-fix, only the canonical
+/// instance body of an alias-free interface was cloned; a body carrying cross-iface
 /// `(alias outer …)` references fell through to the lossy per-func
 /// primitive synthesis (`coreToCompValType`), producing a malformed
 /// component (`[constructor]…` not returning `(own $T)`). The fix
@@ -345,7 +323,7 @@ pub const REACTOR_API_CORE_EXPORT = "docs:counter/api@0.1.0#bump";
 /// The first and third defined func bodies are trivial `i32.const 0; end`;
 /// `run` (the middle body) calls the imported `stdout.flush` and
 /// returns its result, so the adapter's GC keeps the stdout import
-/// live and `live_namespaces` survives splice. Caller frees with
+/// live and `live_namespaces` survives. Caller frees with
 /// the same allocator.
 pub fn buildSyntheticAdapter(allocator: Allocator) ![]u8 {
     const ct = try metadata_encode.encodeWorldFromSource(allocator, ADAPTER_WIT, "command");
@@ -421,7 +399,7 @@ pub fn buildSyntheticAdapter(allocator: Allocator) ![]u8 {
     // Code section: 3 bodies. fd_write and cabi_import_realloc are
     // trivial `i32.const 0; end`; `run` calls `stdout.flush` (imported
     // func idx 1) and returns its result, so the adapter's GC keeps
-    // the stdout import live and `live_namespaces` survives splice.
+    // the stdout import live and `live_namespaces` survives.
     {
         var b = std.ArrayList(u8).empty;
         defer b.deinit(allocator);
@@ -533,183 +511,10 @@ pub fn buildSyntheticEmbed(allocator: Allocator) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
-pub const SECONDARY_NAME = "mock_host";
-pub const SECONDARY_EXPORT = "do_thing";
-
-/// Build a synthetic bare-shim secondary adapter core wasm.
-///
-/// Imports:
-///   * `env.memory`                          (memory 0)
-///
-/// Exports:
-///   * `do_thing`                            (func, () -> i32)
-///
-/// No `wasi:cli/run` export, no encoded-world custom section, and
-/// no `__main_module__` or WASI namespace imports — exactly the
-/// "bare host-shim" shape `spliceN` accepts as a secondary adapter
-/// in #114. Caller frees with the same allocator.
-pub fn buildBareSecondaryAdapter(allocator: Allocator) ![]u8 {
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
-
-    try writeMagic(allocator, &out);
-
-    // Type section: 1 type — () -> i32
-    {
-        var b = std.ArrayList(u8).empty;
-        defer b.deinit(allocator);
-        try b.append(allocator, 0x01);
-        try b.appendSlice(allocator, &.{ 0x60, 0x00, 0x01, 0x7f });
-        try writeSection(allocator, &out, 0x01, b.items);
-    }
-
-    // Import section: env.memory (memory 0)
-    {
-        var b = std.ArrayList(u8).empty;
-        defer b.deinit(allocator);
-        try b.append(allocator, 0x01);
-        try writeName(allocator, &b, "env");
-        try writeName(allocator, &b, "memory");
-        try b.append(allocator, 0x02); // memory
-        try b.append(allocator, 0x00); // limits flag
-        try b.append(allocator, 0x00); // min
-        try writeSection(allocator, &out, 0x02, b.items);
-    }
-
-    // Function section: 1 defined func, type 0
-    {
-        var b = std.ArrayList(u8).empty;
-        defer b.deinit(allocator);
-        try b.append(allocator, 0x01);
-        try b.append(allocator, 0x00); // typeidx 0
-        try writeSection(allocator, &out, 0x03, b.items);
-    }
-
-    // Export section: do_thing (func 0)
-    {
-        var b = std.ArrayList(u8).empty;
-        defer b.deinit(allocator);
-        try b.append(allocator, 0x01);
-        try writeName(allocator, &b, SECONDARY_EXPORT);
-        try b.appendSlice(allocator, &.{ 0x00, 0x00 }); // func, idx 0
-        try writeSection(allocator, &out, 0x07, b.items);
-    }
-
-    // Code section: do_thing body is `i32.const 0; end`
-    {
-        var b = std.ArrayList(u8).empty;
-        defer b.deinit(allocator);
-        try b.append(allocator, 0x01);
-        try b.append(allocator, 0x04); // body size
-        try b.append(allocator, 0x00); // 0 locals
-        try b.appendSlice(allocator, &.{ 0x41, 0x00, 0x0b }); // i32.const 0; end
-        try writeSection(allocator, &out, 0x0a, b.items);
-    }
-
-    return out.toOwnedSlice(allocator);
-}
-
-/// Build a synthetic embed core wasm that imports BOTH preview1
-/// and a bare-shim secondary's host function — exercises
-/// `spliceMany` on N=2.
-///
-/// Imports:
-///   * `wasi_snapshot_preview1.fd_write`     (func, () -> i32)
-///   * `mock_host.do_thing`                  (func, () -> i32)
-///
-/// Exports:
-///   * `_start`                              (func, () -> ())
-///   * `memory`                              (memory 0)
-///
-/// `_start` calls both imports (drops their results) so the
-/// adapter GC keeps both imports live across `spliceMany`.
-pub fn buildSyntheticEmbedWithSecondary(allocator: Allocator) ![]u8 {
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
-
-    try writeMagic(allocator, &out);
-
-    // Type section: () -> i32 and () -> ()
-    {
-        var b = std.ArrayList(u8).empty;
-        defer b.deinit(allocator);
-        try b.append(allocator, 0x02);
-        try b.appendSlice(allocator, &.{ 0x60, 0x00, 0x01, 0x7f });
-        try b.appendSlice(allocator, &.{ 0x60, 0x00, 0x00 });
-        try writeSection(allocator, &out, 0x01, b.items);
-    }
-
-    // Import section: preview1.fd_write, mock_host.do_thing
-    {
-        var b = std.ArrayList(u8).empty;
-        defer b.deinit(allocator);
-        try b.append(allocator, 0x02);
-        // wasi_snapshot_preview1.fd_write — type 0
-        try writeName(allocator, &b, "wasi_snapshot_preview1");
-        try writeName(allocator, &b, PREVIEW1_EXPORT);
-        try b.append(allocator, 0x00);
-        try b.append(allocator, 0x00);
-        // mock_host.do_thing — type 0
-        try writeName(allocator, &b, SECONDARY_NAME);
-        try writeName(allocator, &b, SECONDARY_EXPORT);
-        try b.append(allocator, 0x00);
-        try b.append(allocator, 0x00);
-        try writeSection(allocator, &out, 0x02, b.items);
-    }
-
-    // Function section: 1 defined func (_start, type 1)
-    {
-        var b = std.ArrayList(u8).empty;
-        defer b.deinit(allocator);
-        try b.append(allocator, 0x01);
-        try b.append(allocator, 0x01);
-        try writeSection(allocator, &out, 0x03, b.items);
-    }
-
-    // Memory section: 1 memory
-    {
-        var b = std.ArrayList(u8).empty;
-        defer b.deinit(allocator);
-        try b.append(allocator, 0x01);
-        try b.append(allocator, 0x00);
-        try b.append(allocator, 0x00);
-        try writeSection(allocator, &out, 0x05, b.items);
-    }
-
-    // Export section: _start (func 2 — imports take 0,1), memory (0)
-    {
-        var b = std.ArrayList(u8).empty;
-        defer b.deinit(allocator);
-        try b.append(allocator, 0x02);
-        try writeName(allocator, &b, "_start");
-        try b.appendSlice(allocator, &.{ 0x00, 0x02 });
-        try writeName(allocator, &b, "memory");
-        try b.appendSlice(allocator, &.{ 0x02, 0x00 });
-        try writeSection(allocator, &out, 0x07, b.items);
-    }
-
-    // Code section: _start = call $0; drop; call $1; drop; end
-    {
-        var b = std.ArrayList(u8).empty;
-        defer b.deinit(allocator);
-        try b.append(allocator, 0x01);
-        try b.append(allocator, 0x08); // body size: 1 (locals) + 7 (code) = 8
-        try b.append(allocator, 0x00); // 0 locals
-        try b.appendSlice(allocator, &.{
-            0x10, 0x00, 0x1a, // call $0; drop
-            0x10, 0x01, 0x1a, // call $1; drop
-            0x0b, // end
-        });
-        try writeSection(allocator, &out, 0x0a, b.items);
-    }
-
-    return out.toOwnedSlice(allocator);
-}
-
 /// Build a synthetic preview1-shape **reactor** adapter core wasm.
 ///
 /// Differs from `buildSyntheticAdapter` in two structural ways that
-/// classify it as a reactor under `adapter.detectShape`:
+/// make it an adapter for reactors:
 ///
 ///   * No `<iface>#<name>` core export (no `wasi:cli/run` lifted entry).
 ///   * No `__main_module__.<x>` core import (long-lived, not driven
@@ -914,114 +719,6 @@ pub fn buildSyntheticReactorEmbed(allocator: Allocator) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
-/// Build a synthetic **reactor** embed that imports BOTH preview1
-/// and a bare-shim secondary's host function — exercises
-/// `spliceMany` on a reactor primary + bare secondary.
-///
-/// Differs from `buildSyntheticEmbedWithSecondary`:
-///   * No `_start` export (reactor shape).
-///   * Has `<iface>#bump` core export — the lift target.
-///   * Carries a `component-type:counter` custom section.
-///
-/// Imports:
-///   * `wasi_snapshot_preview1.fd_write`     (func, () -> i32)
-///   * `mock_host.do_thing`                  (func, () -> i32)
-///
-/// Exports:
-///   * `docs:counter/api@0.1.0#bump`         (func, () -> i32)
-///   * `memory`                              (memory 0)
-///
-/// `bump` calls both imports (drops their results) so the adapter
-/// GC keeps both imports live across `spliceMany`. Returns
-/// `i32.const 42`. Caller frees with the same allocator.
-pub fn buildSyntheticReactorEmbedWithSecondary(allocator: Allocator) ![]u8 {
-    const ct = try metadata_encode.encodeWorldFromSource(allocator, REACTOR_EMBED_WIT, "counter");
-    defer allocator.free(ct);
-
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
-
-    try writeMagic(allocator, &out);
-
-    // Type section: 1 type — () -> i32.
-    {
-        var b = std.ArrayList(u8).empty;
-        defer b.deinit(allocator);
-        try b.append(allocator, 0x01);
-        try b.appendSlice(allocator, &.{ 0x60, 0x00, 0x01, 0x7f });
-        try writeSection(allocator, &out, 0x01, b.items);
-    }
-
-    // Import section: preview1.fd_write, mock_host.do_thing
-    {
-        var b = std.ArrayList(u8).empty;
-        defer b.deinit(allocator);
-        try b.append(allocator, 0x02);
-        // wasi_snapshot_preview1.fd_write — type 0
-        try writeName(allocator, &b, "wasi_snapshot_preview1");
-        try writeName(allocator, &b, PREVIEW1_EXPORT);
-        try b.append(allocator, 0x00);
-        try b.append(allocator, 0x00);
-        // mock_host.do_thing — type 0
-        try writeName(allocator, &b, SECONDARY_NAME);
-        try writeName(allocator, &b, SECONDARY_EXPORT);
-        try b.append(allocator, 0x00);
-        try b.append(allocator, 0x00);
-        try writeSection(allocator, &out, 0x02, b.items);
-    }
-
-    // Function section: 1 defined func (bump, type 0)
-    {
-        var b = std.ArrayList(u8).empty;
-        defer b.deinit(allocator);
-        try b.append(allocator, 0x01);
-        try b.append(allocator, 0x00);
-        try writeSection(allocator, &out, 0x03, b.items);
-    }
-
-    // Memory section: 1 memory
-    {
-        var b = std.ArrayList(u8).empty;
-        defer b.deinit(allocator);
-        try b.append(allocator, 0x01);
-        try b.append(allocator, 0x00);
-        try b.append(allocator, 0x00);
-        try writeSection(allocator, &out, 0x05, b.items);
-    }
-
-    // Export section: <iface>#bump (func 2 — imports take 0,1), memory (0)
-    {
-        var b = std.ArrayList(u8).empty;
-        defer b.deinit(allocator);
-        try b.append(allocator, 0x02);
-        try writeName(allocator, &b, REACTOR_API_CORE_EXPORT);
-        try b.appendSlice(allocator, &.{ 0x00, 0x02 });
-        try writeName(allocator, &b, "memory");
-        try b.appendSlice(allocator, &.{ 0x02, 0x00 });
-        try writeSection(allocator, &out, 0x07, b.items);
-    }
-
-    // Code section: bump = call $0; drop; call $1; drop; i32.const 42; end
-    {
-        var b = std.ArrayList(u8).empty;
-        defer b.deinit(allocator);
-        try b.append(allocator, 0x01);
-        try b.append(allocator, 0x0a); // body size: 1 (locals) + 9 (code)
-        try b.append(allocator, 0x00); // 0 locals
-        try b.appendSlice(allocator, &.{
-            0x10, 0x00, 0x1a, // call $0; drop
-            0x10, 0x01, 0x1a, // call $1; drop
-            0x41, 42, // i32.const 42
-            0x0b, // end
-        });
-        try writeSection(allocator, &out, 0x0a, b.items);
-    }
-
-    try appendCustomSection(allocator, &out, REACTOR_EMBED_CT_SECTION_NAME, ct);
-
-    return out.toOwnedSlice(allocator);
-}
-
 /// Build a synthetic command-shape embed core wasm that imports a
 /// non-WASI namespace whose iface body declares a func with a
 /// **Defined** result type (`result<u32, u32>`). Regression fixture
@@ -1037,17 +734,12 @@ pub fn buildSyntheticReactorEmbedWithSecondary(allocator: Allocator) ![]u8 {
 ///   * `memory`                              (memory 0)
 ///
 /// Carries a `component-type:docs:demo@0.1.0:demo:encoded world`
-/// custom section so the splicer's `embed_metadata` lookup
-/// recovers the canonical `docs:demo/api` body — without it the
-/// `buildEmbedExtraImports` fallback path would synthesize a
-/// primitive-only sig (() -> u32) from the core wasm signature
-/// alone, skipping the Defined-type test entirely.
+/// custom section with the canonical `docs:demo/api` body.
 ///
 /// `_start` body: trivial `i32.const 0; drop; end`. The
 /// imported `compute` is never actually called — its presence in
-/// the core wasm imports is enough to drive `buildEmbedExtraImports`
-/// down the `docs:demo/api` path. Caller frees with the same
-/// allocator.
+/// the core wasm imports is enough for the component to import it.
+/// Caller frees with the same allocator.
 pub fn buildSyntheticEmbedWithExtraDefinedImport(allocator: Allocator) ![]u8 {
     const ct = try metadata_encode.encodeWorldFromSource(allocator, EXTRA_DEFINED_EMBED_WIT, "demo");
     defer allocator.free(ct);
@@ -1155,8 +847,7 @@ pub fn buildSyntheticEmbedWithExtraDefinedImport(allocator: Allocator) ![]u8 {
 ///         exercise a wider range of opt combinations.)
 ///
 /// Carries a `component-type:docs:opts@0.1.0:opts:encoded world`
-/// custom section so the splicer's `embed_metadata` lookup
-/// recovers the canonical `compute` FuncType.
+/// custom section with the canonical `compute` FuncType.
 pub fn buildSyntheticEmbedWithExtraStringImport(allocator: Allocator) ![]u8 {
     const ct = try metadata_encode.encodeWorldFromSource(allocator, EXTRA_STRING_EMBED_WIT, "opts");
     defer allocator.free(ct);
@@ -1282,12 +973,9 @@ pub fn buildSyntheticEmbedWithExtraStringImport(allocator: Allocator) ![]u8 {
 ///   * `cabi_realloc`  (func, (i32,i32,i32,i32) -> i32)
 ///
 /// Carries a `component-type:docs:res@0.1.0:res:encoded world`
-/// custom section so the splicer's `embed_metadata` lookup recovers
-/// the canonical `docs:res/api` body, whose `configure` sig carries
-/// a cross-iface `(alias outer …)` reference to `docs:res/dep`'s
-/// `handle`. Without the fix the alias-bearing body falls to the
-/// `coreToCompValType` fallback, dropping the resource type defs and
-/// the `own<thing>` / `borrow` / `option` types.
+/// custom section with the canonical `docs:res/api` body, whose
+/// `configure` sig carries a cross-iface `(alias outer …)` reference
+/// to `docs:res/dep`'s `handle`.
 pub fn buildSyntheticEmbedWithResourceImport(allocator: Allocator) ![]u8 {
     const ct = try metadata_encode.encodeWorldFromSource(allocator, EXTRA_RESOURCE_EMBED_WIT, "res");
     defer allocator.free(ct);
@@ -1816,7 +1504,7 @@ test "buildSyntheticEmbed: parses through reader and matches preview1 contract" 
     var owned = try core_imports.extract(testing.allocator, embed_bytes);
     defer owned.deinit();
 
-    // Embed imports preview1.fd_write so `splice` will GC the adapter
+    // Embed imports preview1.fd_write so the adapter is GC'd
     // down to that one preview1 export.
     var saw_p1 = false;
     for (owned.interface.imports) |im| {
@@ -1827,45 +1515,6 @@ test "buildSyntheticEmbed: parses through reader and matches preview1 contract" 
         }
     }
     try testing.expect(saw_p1);
-    try testing.expect(owned.interface.findExport("_start") != null);
-}
-
-test "buildBareSecondaryAdapter: parses and exposes do_thing export with env.memory only" {
-    const sec_bytes = try buildBareSecondaryAdapter(testing.allocator);
-    defer testing.allocator.free(sec_bytes);
-
-    var owned = try core_imports.extract(testing.allocator, sec_bytes);
-    defer owned.deinit();
-
-    // do_thing must be exported.
-    try testing.expect(owned.interface.findExport(SECONDARY_EXPORT) != null);
-    // No `wasi:cli/run` export — secondary is bare.
-    for (owned.interface.exports) |ex| {
-        try testing.expect(std.mem.indexOfScalar(u8, ex.name, '#') == null);
-    }
-    // Every import is `env.<x>` — bare-shim contract.
-    for (owned.interface.imports) |im| {
-        try testing.expectEqualStrings("env", im.module_name);
-    }
-}
-
-test "buildSyntheticEmbedWithSecondary: imports both preview1 and mock_host" {
-    const embed_bytes = try buildSyntheticEmbedWithSecondary(testing.allocator);
-    defer testing.allocator.free(embed_bytes);
-
-    var owned = try core_imports.extract(testing.allocator, embed_bytes);
-    defer owned.deinit();
-
-    var saw_p1 = false;
-    var saw_sec = false;
-    for (owned.interface.imports) |im| {
-        if (std.mem.eql(u8, im.module_name, "wasi_snapshot_preview1") and
-            std.mem.eql(u8, im.field_name, PREVIEW1_EXPORT)) saw_p1 = true;
-        if (std.mem.eql(u8, im.module_name, SECONDARY_NAME) and
-            std.mem.eql(u8, im.field_name, SECONDARY_EXPORT)) saw_sec = true;
-    }
-    try testing.expect(saw_p1);
-    try testing.expect(saw_sec);
     try testing.expect(owned.interface.findExport("_start") != null);
 }
 

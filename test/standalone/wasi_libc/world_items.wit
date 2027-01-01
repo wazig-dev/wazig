@@ -33,6 +33,7 @@ world importer {
   import other: interface {
     use shapes.{point};
     move: func(by: point) -> point;
+    later: async func(x: s32) -> s32;
   }
   import second-shapes: shapes;
   import count: func(words: map<string, u32>, limits: list<u32, 2>) -> u32;

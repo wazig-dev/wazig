@@ -540,20 +540,27 @@ fn addMetadataTests(
     link_step: *std.Build.Step,
     run_step: *std.Build.Step,
 ) void {
-    for ([_]struct { os_tag: std.Target.Os.Tag, link_libc: bool }{
+    for ([_]struct { os_tag: std.Target.Os.Tag, link_libc: bool, is_c: bool = false }{
         .{ .os_tag = .wasip2, .link_libc = false },
         .{ .os_tag = .wasip2, .link_libc = true },
         .{ .os_tag = .wasip3, .link_libc = true },
+        // Needs the adapter for Preview 1, unlike the program in Zig.
+        .{ .os_tag = .wasip2, .link_libc = true, .is_c = true },
     }) |case| {
         const exe = b.addExecutable(.{
-            .name = b.fmt("metadata-{t}{s}", .{ case.os_tag, if (case.link_libc) "-libc" else "" }),
+            .name = b.fmt("metadata-{t}{s}{s}", .{
+                case.os_tag,
+                if (case.link_libc) "-libc" else "",
+                if (case.is_c) "-c" else "",
+            }),
             .root_module = b.createModule(.{
-                .root_source_file = b.path("metadata.zig"),
+                .root_source_file = if (case.is_c) null else b.path("metadata.zig"),
                 .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = case.os_tag }),
                 .optimize = optimize,
                 .link_libc = case.link_libc,
             }),
         });
+        if (case.is_c) exe.root_module.addCSourceFile(.{ .file = b.path("metadata.c") });
         exe.root_module.addAssemblyFile(b.path("metadata.s"));
         link_step.dependOn(&exe.step);
 
@@ -706,40 +713,53 @@ fn addFailedComponentTest(b: *std.Build, run_step: *std.Build.Step) void {
     run_step.dependOn(&run.step);
 }
 
-/// A world has types, functions and interfaces of its own.
+/// A world has types, functions and interfaces of its own. On Preview 2, the program needs the adapter for
+/// Preview 1, because it prints.
 fn addWorldItemsTests(
     b: *std.Build,
     optimize: std.builtin.OptimizeMode,
     link_step: *std.Build.Step,
     run_step: *std.Build.Step,
 ) void {
-    for ([_]struct { use_lld: bool = false, is_importer: bool = false }{
-        .{},
-        .{ .use_lld = true },
-        .{ .is_importer = true },
+    const Kind = enum { exporter, importer, command };
+    for ([_]struct { os_tag: std.Target.Os.Tag, kind: Kind = .exporter, use_lld: bool = false }{
+        .{ .os_tag = .wasip3 },
+        .{ .os_tag = .wasip3, .use_lld = true },
+        .{ .os_tag = .wasip3, .kind = .importer },
+        .{ .os_tag = .wasip2 },
+        .{ .os_tag = .wasip2, .use_lld = true },
+        .{ .os_tag = .wasip2, .kind = .importer },
+        .{ .os_tag = .wasip2, .kind = .command },
     }) |case| {
         const exe = b.addExecutable(.{
-            .name = b.fmt("world-items{s}{s}", .{
-                if (case.is_importer) "-importer" else "",
-                if (case.use_lld) "-lld" else "",
-            }),
+            .name = b.fmt("world-items-{t}-{t}{s}", .{ case.kind, case.os_tag, if (case.use_lld) "-lld" else "" }),
             .root_module = b.createModule(.{
-                .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasip3 }),
+                .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = case.os_tag }),
                 .optimize = optimize,
                 .link_libc = true,
             }),
             .use_lld = case.use_lld,
         });
-        exe.wasi_exec_model = .reactor;
+        exe.wasi_exec_model = if (case.kind == .command) .command else .reactor;
         exe.wit_path = b.path("world_items.wit");
-        exe.wit_world = if (case.is_importer) "importer" else "exporter";
+        exe.wit_world = if (case.kind == .importer) "importer" else "exporter";
         exe.root_module.addCSourceFile(.{
             .file = b.path("world_items.c"),
-            .flags = if (case.is_importer) &.{"-DIMPORTER"} else &.{},
+            .flags = switch (case.kind) {
+                .exporter => &.{},
+                .importer => &.{"-DIMPORTER"},
+                .command => &.{"-DCOMMAND"},
+            },
         });
         link_step.dependOn(&exe.step);
 
-        if (case.is_importer) {
+        if (case.kind == .command) {
+            const run = b.addRunArtifact(exe);
+            run.expectStdOutEqual("started\nmain\n");
+            run_step.dependOn(&run.step);
+            continue;
+        }
+        if (case.kind == .importer) {
             // Nothing provides the imports, so only check that the component is valid.
             const compile = b.addSystemCommand(&.{
                 "wasmtime", "compile", "-W",
@@ -758,9 +778,10 @@ fn addWorldItemsTests(
             .{ "next-two(5)", "ok(7)\n" },
             .{ "next-two(-1)", "err(\"negative\")\n" },
         }) |call| {
-            const run = b.addSystemCommand(&(wasmtime_preview3 ++ [_][]const u8{ "--invoke", call[0] }));
+            const run = b.addSystemCommand(if (case.os_tag == .wasip3) &wasmtime_preview3 else &.{ "wasmtime", "run" });
+            run.addArgs(&.{ "--invoke", call[0] });
             run.addArtifactArg(exe);
-            run.expectStdOutEqual(call[1]);
+            run.expectStdOutEqual(b.fmt("started\n{s}", .{call[1]}));
             run_step.dependOn(&run.step);
         }
     }

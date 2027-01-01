@@ -8,8 +8,7 @@
 //! component-instances by absolute index. The wasi-preview1 adapter
 //! type-declares ~25 WASI namespaces in a fixed order; if the embed
 //! only uses a few, the rest still leak as top-level imports of the
-//! wrapping component (because `types_import.hoist` deliberately
-//! doesn't renumber — see its module header). Naive import filtering
+//! wrapping component. Naive import filtering
 //! is unsafe: dropping a body-level import shifts every subsequent
 //! instance index and breaks every `(alias outer 1 N)` that points
 //! at a dropped or shifted slot.
@@ -34,8 +33,7 @@
 //!   5. Rebuild the encoded-world wrapper component (preserving the
 //!      shape `decode.parse` expects), encode via `writer.encode`,
 //!      and re-parse via `decode.parse` so the returned `AdapterWorld`
-//!      is structurally consistent and ready to feed into
-//!      `types_import.hoist` verbatim.
+//!      is structurally consistent.
 //!
 //! Out of scope:
 //!
@@ -52,7 +50,6 @@ const ctypes = @import("../types.zig");
 const decode = @import("decode.zig");
 const loader = @import("../loader.zig");
 const writer = @import("../writer.zig");
-const leb128 = @import("../leb128.zig");
 const type_walk = @import("../type_walk.zig");
 const metadata_decode = @import("../wit/metadata_decode.zig");
 
@@ -67,7 +64,7 @@ pub const Error = error{
 const SENTINEL: u32 = std.math.maxInt(u32);
 
 pub const Result = struct {
-    /// Pruned `AdapterWorld` ready to feed into `types_import.hoist`.
+    /// Pruned `AdapterWorld`.
     world: decode.AdapterWorld,
     /// Encoded payload bytes for the rebuilt `:encoded world` custom
     /// section. Owned by the caller's arena.
@@ -249,133 +246,6 @@ pub fn gcWorld(
 
     return .{ .world = new_world, .payload_bytes = payload_bytes };
 }
-
-/// Adds the instances and functions that `extra` imports or exports, and `base` does not, to `base`.
-/// Returns the payload of the result. If both have one of the same name, that of `base` is used for both.
-pub fn mergeWorlds(
-    arena: Allocator,
-    base: decode.AdapterWorld,
-    extra: decode.AdapterWorld,
-) Error![]const u8 {
-    var merged: MergedWorld = .{ .arena = arena };
-    var base_slots: MergedWorld.Slots = .{};
-    var extra_slots: MergedWorld.Slots = .{};
-    try findUnusedTypes(arena, base, extra, &extra_slots.unused_types);
-
-    // All imports have to be before the exports.
-    const base_imports_end = importsEnd(base);
-    const extra_imports_end = importsEnd(extra);
-    for (base.body_decls[0..base_imports_end]) |d| try merged.append(d, &base_slots, false);
-    for (extra.body_decls[0..extra_imports_end]) |d| try merged.append(d, &extra_slots, true);
-    for (base.body_decls[base_imports_end..]) |d| try merged.append(d, &base_slots, false);
-    for (extra.body_decls[extra_imports_end..]) |d| try merged.append(d, &extra_slots, true);
-    return buildAndEncodePayload(arena, base, merged.decls.items);
-}
-
-/// Finds the types in `extra` that only imports and exports use that `base` has too.
-fn findUnusedTypes(
-    arena: Allocator,
-    base: decode.AdapterWorld,
-    extra: decode.AdapterWorld,
-    unused_types: *std.AutoHashMapUnmanaged(u32, void),
-) Error!void {
-    const meta = try buildDeclMeta(arena, extra.body_decls);
-    const used = try arena.alloc(bool, extra.body_type_count);
-    @memset(used, false);
-    // A declaration can only refer to earlier ones.
-    var i = extra.body_decls.len;
-    while (i > 0) {
-        i -= 1;
-        const is_used = switch (extra.body_decls[i]) {
-            .import => |im| !hasExtern(base, .import, im.name),
-            .@"export" => |ex| !hasExtern(base, .@"export", ex.name),
-            else => if (meta[i].type_slot) |slot| used[slot] else true,
-        };
-        if (is_used) {
-            for (meta[i].type_refs) |slot| used[slot] = true;
-        } else if (meta[i].type_slot) |slot| switch (extra.body_decls[i]) {
-            // `MergedWorld` uses the type of `base`.
-            .import, .@"export" => {},
-            else => try unused_types.put(arena, slot, {}),
-        };
-    }
-}
-
-fn hasExtern(world: decode.AdapterWorld, kind: std.meta.Tag(ctypes.Decl), name: []const u8) bool {
-    for (world.body_decls) |d| switch (d) {
-        inline .import, .@"export" => |ext, tag| if (tag == kind and std.mem.eql(u8, ext.name, name)) return true,
-        else => {},
-    };
-    return false;
-}
-
-fn importsEnd(world: decode.AdapterWorld) usize {
-    var end = world.body_decls.len;
-    while (end > 0 and world.body_decls[end - 1] != .import) end -= 1;
-    return end;
-}
-
-const MergedWorld = struct {
-    arena: Allocator,
-    decls: std.ArrayList(ctypes.Decl) = .empty,
-    type_count: u32 = 0,
-    inst_count: u32 = 0,
-    /// Instances that were appended from the base.
-    imports: std.StringHashMapUnmanaged(u32) = .empty,
-    exports: std.StringHashMapUnmanaged(u32) = .empty,
-    /// The same for types of the world itself.
-    type_imports: std.StringHashMapUnmanaged(u32) = .empty,
-    /// The same for functions, which have no slots.
-    function_imports: std.StringHashMapUnmanaged(void) = .empty,
-    function_exports: std.StringHashMapUnmanaged(void) = .empty,
-
-    /// Where the types and instances of a source world are in the merged one.
-    const Slots = struct {
-        types: std.ArrayList(u32) = .empty,
-        insts: std.ArrayList(u32) = .empty,
-        /// Types of instances that are not appended.
-        unused_types: std.AutoHashMapUnmanaged(u32, void) = .empty,
-    };
-
-    fn append(merged: *MergedWorld, d: ctypes.Decl, slots: *Slots, is_extra: bool) Error!void {
-        const arena = merged.arena;
-        switch (d) {
-            .import => |im| if (im.desc == .func) {
-                const gop = try merged.function_imports.getOrPut(arena, im.name);
-                if (gop.found_existing) return;
-            } else if (im.desc == .type) {
-                const gop = try merged.type_imports.getOrPut(arena, im.name);
-                if (gop.found_existing) return slots.types.append(arena, gop.value_ptr.*);
-                gop.value_ptr.* = merged.type_count;
-            },
-            .@"export" => |ex| if (ex.desc == .func) {
-                const gop = try merged.function_exports.getOrPut(arena, ex.name);
-                if (gop.found_existing) return;
-            },
-            else => {},
-        }
-        if (is_extra) switch (d) {
-            .import => |im| if (merged.imports.get(im.name)) |inst| return slots.insts.append(arena, inst),
-            .@"export" => |ex| if (merged.exports.get(ex.name)) |inst| return slots.insts.append(arena, inst),
-            else => {},
-        } else if (allocatesWorldBodyInstanceSlot(d)) switch (d) {
-            .import => |im| try merged.imports.put(arena, im.name, merged.inst_count),
-            .@"export" => |ex| try merged.exports.put(arena, ex.name, merged.inst_count),
-            else => {},
-        };
-        if (allocatesWorldBodyTypeSlot(d)) {
-            if (slots.unused_types.contains(@intCast(slots.types.items.len)))
-                return slots.types.append(arena, SENTINEL);
-            try slots.types.append(arena, merged.type_count);
-            merged.type_count += 1;
-        }
-        if (allocatesWorldBodyInstanceSlot(d)) {
-            try slots.insts.append(arena, merged.inst_count);
-            merged.inst_count += 1;
-        }
-        try merged.decls.append(arena, try type_walk.cloneDecl(arena, d, slots.types.items, slots.insts.items));
-    }
-};
 
 // ── Per-decl metadata pre-pass ─────────────────────────────────────────────
 
@@ -911,103 +781,11 @@ fn buildAndEncodePayload(
     return writer.encode(arena, &component);
 }
 
-// ── Replace `:encoded world` custom section in adapter core wasm ──────────
-
-/// Splice `new_payload` into `adapter_core_bytes` in place of the
-/// existing `:encoded world` custom section. All other sections are
-/// preserved byte-identically.
-pub fn replaceEncodedWorldSection(
-    arena: Allocator,
-    adapter_core_bytes: []const u8,
-    new_payload: []const u8,
-) Error![]u8 {
-    if (adapter_core_bytes.len < 8) return error.InvalidAdapterCore;
-    if (!std.mem.eql(u8, adapter_core_bytes[0..4], "\x00asm")) return error.InvalidAdapterCore;
-
-    var out = std.ArrayList(u8).empty;
-    try out.appendSlice(arena, adapter_core_bytes[0..8]);
-
-    var found = false;
-    var i: usize = 8;
-    while (i < adapter_core_bytes.len) {
-        const id = adapter_core_bytes[i];
-        i += 1;
-        const sz = try readU32Leb(adapter_core_bytes, i);
-        i += sz.bytes_read;
-        if (i + sz.value > adapter_core_bytes.len) return error.InvalidAdapterCore;
-        const body = adapter_core_bytes[i .. i + sz.value];
-        i += sz.value;
-
-        const is_encoded_world = blk: {
-            if (id != 0 or body.len == 0) break :blk false;
-            const n = readU32Leb(body, 0) catch break :blk false;
-            if (n.bytes_read + n.value > body.len) break :blk false;
-            const sec_name = body[n.bytes_read .. n.bytes_read + n.value];
-            const suffix = ":encoded world";
-            const prefix = "component-type:";
-            const matches_suffix = sec_name.len >= suffix.len and
-                std.mem.eql(u8, sec_name[sec_name.len - suffix.len ..], suffix) and
-                std.mem.startsWith(u8, sec_name, prefix);
-            const is_bare = std.mem.eql(u8, sec_name, "component-type");
-            break :blk matches_suffix or is_bare;
-        };
-
-        if (is_encoded_world) {
-            if (found) return error.UnsupportedAdapterShape; // duplicate
-            found = true;
-            // Reuse the original section name; replace only the payload.
-            const n = try readU32Leb(body, 0);
-            const sec_name_with_len = body[0 .. n.bytes_read + n.value];
-            const new_body_len = sec_name_with_len.len + new_payload.len;
-            try out.append(arena, 0); // custom section id
-            try writeU32Leb(arena, &out, @intCast(new_body_len));
-            try out.appendSlice(arena, sec_name_with_len);
-            try out.appendSlice(arena, new_payload);
-        } else {
-            try out.append(arena, id);
-            try writeU32Leb(arena, &out, sz.value);
-            try out.appendSlice(arena, body);
-        }
-    }
-
-    if (!found) return error.MissingEncodedWorld;
-    return out.toOwnedSlice(arena);
-}
-
 // ── Helpers ────────────────────────────────────────────────────────────────
 
 fn containsName(set: []const []const u8, name: []const u8) bool {
     for (set) |n| if (std.mem.eql(u8, n, name)) return true;
     return false;
-}
-
-const LebRead = struct { value: u32, bytes_read: usize };
-
-fn readU32Leb(buf: []const u8, start: usize) Error!LebRead {
-    var result: u32 = 0;
-    var shift: u5 = 0;
-    var i: usize = start;
-    while (i < buf.len) : (i += 1) {
-        const b = buf[i];
-        result |= @as(u32, b & 0x7f) << shift;
-        if ((b & 0x80) == 0) {
-            return .{ .value = result, .bytes_read = i + 1 - start };
-        }
-        if (shift >= 25) return error.InvalidAdapterCore;
-        shift += 7;
-    }
-    return error.InvalidAdapterCore;
-}
-
-fn writeU32Leb(arena: Allocator, out: *std.ArrayList(u8), v: u32) Error!void {
-    var x = v;
-    while (true) {
-        var byte: u8 = @intCast(x & 0x7f);
-        x >>= 7;
-        if (x != 0) byte |= 0x80;
-        try out.append(arena, byte);
-        if (x == 0) break;
-    }
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────
@@ -1058,14 +836,6 @@ test "gcWorld: drops unused imports, keeps live ones" {
     // Exports: out should remain.
     try testing.expectEqual(@as(usize, 1), result.world.exports.len);
     try testing.expectEqualStrings("mock:adapter/out@0.1.0", result.world.exports[0].name);
-
-    // Verify the result round-trips through loader (decode.parse already
-    // succeeded inside gcWorld) and through types_import.hoist.
-    const types_import = @import("types_import.zig");
-    const hoisted = try types_import.hoist(a, result.world);
-    try testing.expectEqual(@as(usize, 1), hoisted.imports.len);
-    try testing.expectEqual(@as(usize, 1), hoisted.instances.len);
-    try testing.expectEqual(@as(u32, 0), hoisted.instances[0].instance_idx);
 }
 
 test "gcWorld: empty live-namespace set yields export-only world" {
@@ -1160,55 +930,12 @@ test "gcWorld: renumbers instance and type idx in surviving imports" {
     try testing.expectEqual(@as(usize, 1), result.world.exports.len);
 }
 
-test "mergeWorlds: uses instances that both worlds have for both" {
-    const source =
-        \\package mock:app@0.1.0;
-        \\interface other { ping: func() -> u32; }
-        \\interface poll { resource pollable; }
-        \\interface clock { use poll.{pollable}; after: func() -> pollable; }
-        \\interface out { use poll.{pollable}; run: func(p: pollable) -> u32; }
-        \\interface out2 { use poll.{pollable}; stop: func(p: pollable) -> u32; }
-        \\world base { import other; import poll; export out; }
-        \\world extra { import clock; export out; export out2; }
-    ;
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const base = try decode.parse(arena, try buildMockEncodedWorld(arena, source, "base"));
-    const extra = try decode.parse(arena, try buildMockEncodedWorld(arena, source, "extra"));
-    try testing.expectEqual(2, extra.imports.len);
-
-    const merged = try decode.parse(arena, try mergeWorlds(arena, base, extra));
-    try testing.expectEqual(3, merged.imports.len);
-    for (merged.imports, [_][]const u8{ "other", "poll", "clock" }) |import, name| {
-        const qualified = try std.fmt.allocPrint(arena, "mock:app/{s}@0.1.0", .{name});
-        try testing.expectEqualStrings(qualified, import.name);
-    }
-    try testing.expectEqual(2, merged.exports.len);
-    for (merged.exports, [_][]const u8{ "out", "out2" }) |@"export", name| {
-        const qualified = try std.fmt.allocPrint(arena, "mock:app/{s}@0.1.0", .{name});
-        try testing.expectEqualStrings(qualified, @"export".name);
-    }
-    // Everything uses the resource of the imported `poll`.
-    for (merged.body_decls) |decl| {
-        if (decl == .alias) try testing.expectEqual(1, decl.alias.instance_export.instance_idx);
-    }
-    // The type of each instance is the last one before it.
-    var types: u32 = 0;
-    for (merged.body_decls) |decl| switch (decl) {
-        .import => |import| try testing.expectEqual(types - 1, import.desc.instance),
-        .@"export" => |@"export"| try testing.expectEqual(types - 1, @"export".desc.instance),
-        else => types += 1,
-    };
-}
-
-test "mergeWorlds and gcWorld: types and functions of the world itself" {
+test "gcWorld: types and functions of the world itself" {
     const source =
         \\package mock:app@0.1.0;
         \\interface t { type num = u32; }
         \\interface unused { f: func(); }
-        \\world base { use t.{num}; record r { x: num } import f: func(a: r); export g: func(a: r); }
-        \\world extra {
+        \\world w {
         \\    use t.{num};
         \\    record r { x: num }
         \\    resource s { m: func(a: r); }
@@ -1221,11 +948,9 @@ test "mergeWorlds and gcWorld: types and functions of the world itself" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const base = try decode.parse(arena, try buildMockEncodedWorld(arena, source, "base"));
-    const extra = try decode.parse(arena, try buildMockEncodedWorld(arena, source, "extra"));
-    const merged = try decode.parse(arena, try mergeWorlds(arena, base, extra));
+    const source_world = try decode.parse(arena, try buildMockEncodedWorld(arena, source, "w"));
     const live: LiveMethodSet = .{ .namespace = "", .methods = &.{}, .type_exports = &.{} };
-    const result = try gcWorld(arena, merged, &.{ "f", "h" }, &.{live}, &.{"g"});
+    const result = try gcWorld(arena, source_world, &.{ "f", "h" }, &.{live}, &.{"g"});
 
     const world = try metadata_decode.decode(arena, result.payload_bytes);
     try testing.expectEqual(1, world.externs.len);
@@ -1243,47 +968,6 @@ test "mergeWorlds and gcWorld: types and functions of the world itself" {
         const record = world.type_slots[func.sig.params[0].type.type_idx].typedef.record;
         try testing.expectEqualStrings("num", world.type_slots[record.fields[0].type.type_idx].export_eq.name);
     }
-}
-
-test "gcWorld: payload bytes round-trip through replaceEncodedWorldSection" {
-    const ct = try buildMockEncodedWorld(testing.allocator, std_world, "adapter-mock");
-    defer testing.allocator.free(ct);
-
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-
-    // Wrap the original CT as adapter core wasm (mirroring decode.zig's
-    // wrapAsAdapterCore helper).
-    const adapter_core = try wrapAsAdapterCore(a, ct);
-
-    const world = try decode.parse(a, ct);
-    const result = try gcWorld(a, world, &.{"mock:adapter/in2@0.1.0"}, &.{}, &.{"mock:adapter/out@0.1.0"});
-
-    const new_core = try replaceEncodedWorldSection(a, adapter_core, result.payload_bytes);
-    // The new core should still parse cleanly and yield the GC'd world.
-    const reparsed = try decode.parseFromAdapterCore(a, new_core);
-    try testing.expectEqual(@as(usize, 1), reparsed.imports.len);
-    try testing.expectEqualStrings("mock:adapter/in2@0.1.0", reparsed.imports[0].name);
-}
-
-fn wrapAsAdapterCore(arena: Allocator, ct_payload: []const u8) ![]u8 {
-    const preamble = [_]u8{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 };
-    const sec_name = "component-type:mock:encoded world";
-    var name_leb: [leb128.max_u32_bytes]u8 = undefined;
-    const name_leb_n = leb128.writeU32Leb128(&name_leb, @intCast(sec_name.len));
-    const body_len = name_leb_n + sec_name.len + ct_payload.len;
-    var size_leb: [leb128.max_u32_bytes]u8 = undefined;
-    const size_leb_n = leb128.writeU32Leb128(&size_leb, @intCast(body_len));
-
-    var out = try std.ArrayList(u8).initCapacity(arena, preamble.len + 1 + size_leb_n + body_len);
-    out.appendSliceAssumeCapacity(&preamble);
-    out.appendAssumeCapacity(0); // custom section id
-    out.appendSliceAssumeCapacity(size_leb[0..size_leb_n]);
-    out.appendSliceAssumeCapacity(name_leb[0..name_leb_n]);
-    out.appendSliceAssumeCapacity(sec_name);
-    out.appendSliceAssumeCapacity(ct_payload);
-    return out.toOwnedSlice(arena);
 }
 
 const multi_method_world =

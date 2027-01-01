@@ -20,9 +20,8 @@
 //!   * Data and element segment reachability via
 //!     `memory.init`/`data.drop`/`table.init`/`elem.drop`.
 //!   * Custom sections are preserved verbatim (`component-type:…`
-//!     world payload notably). The world's import list is filtered
-//!     by `types_import.zig:hoist` separately based on the live core
-//!     namespaces.
+//!     world payload notably). `world_gc.zig` filters the world's
+//!     import list separately based on the live core namespaces.
 //!
 //! Out of scope (kept simple because the v36.0.9 preview1 adapter
 //! doesn't use them):
@@ -897,8 +896,8 @@ fn emitLive(
     }
 
     // Custom sections: pass through verbatim. The encoded-world
-    // payload notably stays intact; `types_import.zig:hoist` filters
-    // its decls separately.
+    // payload notably stays intact; `world_gc.zig` filters its decls
+    // separately.
     for (src.customs.items) |c| try out.customs.append(gpa, c);
 
     // Start: drop if its target died.

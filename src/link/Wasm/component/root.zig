@@ -9,8 +9,8 @@
 //!   and splicing them onto core `.wasm` modules (`embed`, `embedWorldFromSource`).
 //! - Wrapping core `.wasm` modules importing `wasi:*` directly (or via preview1)
 //!   into WASI 0.2 components (`buildComponent`).
-//! - Splicing preview1->preview2 adapter modules with core `.wasm` modules
-//!   (`splice`, `spliceMany`, `wasi_preview1_command_wasm`, `wasi_preview1_reactor_wasm`).
+//! - Adding a preview1->preview2 adapter module to such a component
+//!   (`adapter`, `wasi_preview1_command_wasm`, `wasi_preview1_reactor_wasm`).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -63,14 +63,8 @@ pub const adapter = struct {
     pub const gc = @import("adapter/gc.zig");
     pub const shim = @import("adapter/shim.zig");
     pub const stack_init = @import("adapter/stack_init.zig");
-    pub const types_import = @import("adapter/types_import.zig");
     pub const world_gc = @import("adapter/world_gc.zig");
 
-    pub const splice = @This().adapter.splice;
-    pub const spliceMany = @This().adapter.spliceMany;
-    pub const AdapterSpec = @This().adapter.AdapterSpec;
-    pub const SplicedComponent = @This().adapter.SplicedComponent;
-    pub const SplicerError = @This().adapter.SplicerError;
     pub const wasi_preview1_command_wasm = build_component.builtin_adapter.wasi_preview1_command_wasm;
     pub const wasi_preview1_reactor_wasm = build_component.builtin_adapter.wasi_preview1_reactor_wasm;
 };
@@ -90,12 +84,6 @@ pub const probeStartExport = build_component.probeStartExport;
 pub const pickBuiltinAdapter = build_component.pickBuiltinAdapter;
 pub const StartExportProbe = build_component.StartExportProbe;
 pub const builtin_adapter = build_component.builtin_adapter;
-
-pub const splice = adapter.adapter.splice;
-pub const spliceMany = adapter.adapter.spliceMany;
-pub const AdapterSpec = adapter.adapter.AdapterSpec;
-pub const SplicedComponent = adapter.adapter.SplicedComponent;
-pub const SplicerError = adapter.adapter.SplicerError;
 
 pub const wasi_preview1_command_wasm: []const u8 = build_component.builtin_adapter.wasi_preview1_command_wasm;
 pub const wasi_preview1_reactor_wasm: []const u8 = build_component.builtin_adapter.wasi_preview1_reactor_wasm;
@@ -429,14 +417,13 @@ fn exportsLiftedFunc(
     return false;
 }
 
-/// Name of a function that the world embedded in `core_wasm` exports and the module does not.
+/// Name of a function that the encoded world exports and the module does not.
 fn findMissingExport(
     arena: Allocator,
-    core_wasm: []const u8,
+    encoded_world: []const u8,
     core_iface: *const adapter.core_imports.CoreInterface,
 ) !?[]const u8 {
-    const meta = (try wit.metadata_decode.extractFromCoreWasm(core_wasm)) orelse return null;
-    const decoded = try wit.metadata_decode.decode(arena, meta.payload);
+    const decoded = try wit.metadata_decode.decode(arena, encoded_world);
     for (decoded.externs) |ext| {
         if (!ext.is_export) continue;
         for (ext.funcs) |func| {
@@ -507,6 +494,12 @@ fn parseAsyncChannelFuncRef(module_name: []const u8) ?struct {
     };
 }
 
+/// The getter that has to be in front of a setter, such as `[method][get]r.x` for `[method][set]r.x`.
+fn getterName(arena: Allocator, name: []const u8) Allocator.Error!?[]const u8 {
+    const set = std.mem.find(u8, name, "[set]") orelse return null;
+    return try std.mem.concat(arena, u8, &.{ name[0..set], "[get]", name[set + "[set]".len ..] });
+}
+
 fn collectLiveMethodsForCore(
     arena: Allocator,
     core_iface: *const adapter.core_imports.CoreInterface,
@@ -533,7 +526,9 @@ fn collectLiveMethodsForCore(
         }
         if (std.mem.eql(u8, imp.module_name, root_name)) {
             // The world itself has the function, so there is no interface to prune.
-            try appendUniqueString(arena, &ns_list, std.mem.cutPrefix(u8, imp.field_name, "[async-lower]") orelse imp.field_name);
+            const name = std.mem.cutPrefix(u8, imp.field_name, "[async-lower]") orelse imp.field_name;
+            try appendUniqueString(arena, &ns_list, name);
+            if (try getterName(arena, name)) |getter| try appendUniqueString(arena, &ns_list, getter);
             continue;
         }
         try appendUniqueString(arena, &ns_list, imp.module_name);
@@ -562,6 +557,7 @@ fn collectLiveMethodsForCore(
             else
                 imp.field_name;
             try appendUniqueString(arena, &methods, canonical_field);
+            if (try getterName(arena, canonical_field)) |getter| try appendUniqueString(arena, &methods, getter);
             if (extractResourceName(canonical_field)) |rname| {
                 try appendUniqueString(arena, &type_exports, rname);
             }
@@ -609,18 +605,20 @@ fn parseQualifiedInterfaceRef(qualified: []const u8) ?wit.ast.InterfaceRef {
     };
 }
 
+/// The name of an exported function, without that of its kind.
+fn withoutLiftPrefix(name: []const u8) []const u8 {
+    return for ([_][]const u8{ "[async-lift]", "[async-lift-stackful]" }) |prefix| {
+        if (std.mem.cutPrefix(u8, name, prefix)) |rest| break rest;
+    } else name;
+}
+
 fn coreExportsInterface(
     core_iface: *const adapter.core_imports.CoreInterface,
     iface: []const u8,
 ) bool {
     for (core_iface.exports) |exp| {
         if (exp.kind != .func) continue;
-        const name = if (std.mem.startsWith(u8, exp.name, "[async-lift]"))
-            exp.name["[async-lift]".len..]
-        else if (std.mem.startsWith(u8, exp.name, "[async-lift-stackful]"))
-            exp.name["[async-lift-stackful]".len..]
-        else
-            exp.name;
+        const name = withoutLiftPrefix(exp.name);
         if (std.mem.startsWith(u8, name, iface) and
             name.len > iface.len and name[iface.len] == '#')
             return true;
@@ -743,16 +741,15 @@ fn onlyWorldName(component_type: wit.ast.Document) error{ComponentTypeNeedsOneWo
     return name orelse error.ComponentTypeNeedsOneWorld;
 }
 
-/// Fails if the world that is embedded in `core_wasm` lacks something that the module imports from an
-/// interface. The component would be invalid.
+/// Fails if the world lacks something that the module imports from an interface. The component would be
+/// invalid.
 fn checkWorld(
     arena: Allocator,
-    core_wasm: []const u8,
+    encoded_world: []const u8,
     core_iface: *const adapter.core_imports.CoreInterface,
     diag: *const WorldDiagnostic,
 ) !void {
-    const meta = (try wit.metadata_decode.extractFromCoreWasm(core_wasm)) orelse return;
-    const externs = try (try wit.metadata_decode.decode(arena, meta.payload)).externsWithRoot(arena);
+    const externs = try (try wit.metadata_decode.decode(arena, encoded_world)).externsWithRoot(arena);
 
     for (diag.encoder.unusable_types.items) |unusable| {
         const consumer = if (unusable.consumer_is_world) root_name else unusable.consumer;
@@ -780,7 +777,13 @@ fn checkWorld(
             if (ext.is_export and channel == null) continue;
             if (!std.mem.eql(u8, ext.qualified_name, interface)) continue;
             if (resource_intrinsics.classify(name)) |intrinsic| {
-                if (hasType(ext, intrinsic.resource)) continue :imports;
+                if (hasType(ext, intrinsic.resource)) {
+                    if (intrinsic.kind == .drop) continue :imports;
+                    return diag.fail(
+                        "the program imports '{s}' of '{s}', but only a program that exports the resource can use it, from '[export]{s}'",
+                        .{ name, interface, interface },
+                    );
+                }
             } else for (ext.funcs) |func| {
                 if (!std.mem.eql(u8, func.name, name)) continue;
                 if (name.len != field.len and !func.sig.is_async) return diag.fail(
@@ -876,34 +879,6 @@ fn importsFunc(core_iface: *const adapter.core_imports.CoreInterface, interface:
         if (std.mem.eql(u8, if (channel) |ref| ref.iface else imp.module_name, interface) and
             std.mem.eql(u8, std.mem.cutPrefix(u8, imported, "[async-lower]") orelse imported, name)) break true;
     } else false;
-}
-
-fn checkImportSignatures(
-    gpa: Allocator,
-    arena: Allocator,
-    core_wasm: []const u8,
-    core_iface: *const adapter.core_imports.CoreInterface,
-    opts: LinkComponentOptions,
-) !void {
-    const meta = (try wit.metadata_decode.extractFromCoreWasm(core_wasm)) orelse return;
-    const world = try wit.metadata_decode.decode(arena, meta.payload);
-    var expected: std.ArrayList(build_component.ExpectedImportSig) = .empty;
-    for (world.externs) |ext| {
-        if (ext.is_export) continue;
-        for (ext.funcs) |func| {
-            const sig = try adapter.abi.lowerCoreSig(arena, .{ .func = func.sig, .resolver = .{
-                .inst_decls = ext.inst_decls,
-                .world_decls = world.world_decls,
-            } });
-            try expected.append(arena, .{
-                .module = ext.qualified_name,
-                .field = func.name,
-                .params = sig.params,
-                .results = sig.results,
-            });
-        }
-    }
-    try build_component.validateGuestImportSigs(gpa, .{ .diagnostic = opts.component_error }, core_iface.*, expected.items);
 }
 
 fn hasType(ext: wit.metadata_decode.WorldExtern, name: []const u8) bool {
@@ -1196,14 +1171,54 @@ fn hasImported(ext: wit.metadata_decode.WorldExtern, imp: adapter.core_imports.I
     } else false;
 }
 
+/// The world of a component with an adapter: that of the adapter, and that of the program if it has one.
+/// Leaves out what `modules`, which has the imports of both modules, does not use.
+fn addAdapterWorld(
+    arena: Allocator,
+    adapter_world: []const u8,
+    program_world: ?[]const u8,
+    modules: *const adapter.core_imports.CoreInterface,
+    /// Without what the program does not need.
+    adapter_iface: *const adapter.core_imports.CoreInterface,
+    diag: *const WorldDiagnostic,
+) ![]const u8 {
+    const base: ComponentWorld = try .init(arena, adapter_world, .utf8, false);
+    const program: ?ComponentWorld = if (program_world) |payload| try .init(arena, payload, .utf8, false) else null;
+    var world = try adapter.decode.parse(arena, if (program) |p| try joinWorlds(arena, &.{ base, p }, diag) else adapter_world);
+
+    const run = "wasi:cli/run@";
+    const adapter_run = for (base.decoded.externs) |ext| {
+        if (ext.is_export and std.mem.startsWith(u8, ext.qualified_name, run)) break ext.qualified_name;
+    } else null;
+    var exports: std.ArrayList([]const u8) = .empty;
+    for (world.exports) |item| {
+        if (adapter_run) |name| if (std.mem.startsWith(u8, item.name, run)) {
+            // A command starts with that of the adapter, also if its own world has another version. If the program
+            // starts itself, the adapter does not have it any more.
+            const is_used = if (coreExportsInterface(adapter_iface, name))
+                std.mem.eql(u8, item.name, name)
+            else for (if (program) |p| p.decoded.externs else &.{}) |ext| {
+                if (ext.is_export and std.mem.eql(u8, ext.qualified_name, item.name)) break true;
+            } else false;
+            if (!is_used) continue;
+        };
+        try exports.append(arena, item.name);
+    }
+    const live = try collectLiveMethodsForCore(arena, modules);
+    // If this leaves out an interface, the types that only that one uses are left out the next time.
+    while (true) {
+        const used = try adapter.world_gc.gcWorld(arena, world, live.namespaces, live.methods_by_namespace, exports.items);
+        if (used.world.body_type_count == world.body_type_count) return used.payload_bytes;
+        world = used.world;
+    }
+}
+
 /// High-level post-link entry point for Zig's Wasm linker (`wasm32-wasip2`).
 /// Takes a linked core WebAssembly module (`\x00asm\x01\x00\x00\x00`) and wraps
-/// it into a WebAssembly Component (`\x00asm\x0d\x00\x01\x00`) using either:
-/// - The preview1->preview2 adapter splice pipeline (`splice`) when the module
-///   imports `wasi_snapshot_preview1`, a custom adapter is supplied, or a
-///   command module only exports preview1 `_start`; or
-/// - The zero-adapter native WASI 0.2 component builder (`buildComponent`) with
-///   automatic WIT world embedding and unused-import pruning (`world_gc`).
+/// it into a WebAssembly Component (`\x00asm\x0d\x00\x01\x00`), with automatic WIT
+/// world embedding and unused-import pruning (`world_gc`). The component also has
+/// the preview1->preview2 adapter when the module imports `wasi_snapshot_preview1`,
+/// a custom adapter is supplied, or a command module only exports preview1 `_start`.
 /// Caller owns the returned slice (allocated with `gpa`).
 pub fn linkComponent(
     gpa: Allocator,
@@ -1241,9 +1256,10 @@ pub fn linkComponent(
     var exports_start = false;
     for (core_iface.exports) |exp| {
         if (exp.kind != .func) continue;
-        if (std.mem.startsWith(u8, exp.name, "wasi:cli/run@")) {
+        const name = withoutLiftPrefix(exp.name);
+        if (std.mem.startsWith(u8, name, "wasi:cli/run@")) {
             exports_wasi_run = true;
-            if (std.mem.startsWith(u8, exp.name, "wasi:cli/run@0.3.")) {
+            if (std.mem.startsWith(u8, name, "wasi:cli/run@0.3.")) {
                 exports_wasi_run_p3 = true;
             }
         } else if (std.mem.eql(u8, exp.name, "_start")) {
@@ -1259,7 +1275,7 @@ pub fn linkComponent(
     const existing_meta = try wit.metadata_decode.extractFromCoreWasm(core_wasm);
     const has_embedded_world = (existing_meta != null);
 
-    const use_adapter_splice = (opts.custom_adapter_bytes != null) or
+    const use_adapter = (opts.custom_adapter_bytes != null) or
         imports_preview1 or
         (!is_p3 and
             opts.exec_model == .command and
@@ -1270,8 +1286,11 @@ pub fn linkComponent(
             exports_start);
 
     var working_core: []const u8 = core_wasm;
+    // Without `wasi:cli/run` of the adapter, which calls `_start`. On Preview 3, libc does not have `_start`.
+    const starts_itself = exports_wasi_run_p3 or (exports_wasi_run and !exports_start);
+    const has_world_options = opts.wit_source != null or opts.wit_world != null or opts.component_types.len != 0;
     const needs_embedded_world = !has_embedded_world and
-        !(use_adapter_splice and opts.wit_source == null and opts.wit_world == null and !imports_other);
+        (!use_adapter or has_world_options or imports_other or starts_itself);
 
     if (needs_embedded_world) {
         const world = try selectWorld(ar, opts, is_p3);
@@ -1289,119 +1308,57 @@ pub fn linkComponent(
     } else if (existing_meta) |meta| {
         working_core = try addMissingWasi(ar, core_wasm, core_iface, meta.world_name, meta.payload, is_p3, &diag);
     }
-    try checkWorld(ar, working_core, core_iface, &diag);
+    const program_world = if (try wit.metadata_decode.extractFromCoreWasm(working_core)) |meta| meta.payload else null;
+    if (program_world) |encoded_world| try checkWorld(ar, encoded_world, core_iface, &diag);
     try checkStringEncodings(ar, working_core, core_iface, &string_encodings, &diag);
 
-    if (use_adapter_splice) {
-        if (try wit.metadata_decode.extractFromCoreWasm(working_core)) |meta| {
-            const world = try wit.metadata_decode.decode(ar, meta.payload);
-            for (world.func_externs) |func| {
-                if (func.is_export and build_component.topLevelFuncSigIsSimple(func.sig)) continue;
-                if (opts.component_error) |out| out.* = try std.fmt.allocPrint(
-                    gpa,
-                    "the program needs the adapter for WASI Preview 1, which does not support the function '{s}' of the WIT world; put it in an interface",
-                    .{func.name},
-                );
-                return error.UnsupportedImport;
-            }
-            if (ownTypeName(world)) |name| {
-                if (opts.component_error) |out| out.* = try std.fmt.allocPrint(
-                    gpa,
-                    "the program needs the adapter for WASI Preview 1, which does not support the type '{s}' of the WIT world itself; put it in an interface",
-                    .{name},
-                );
-                return error.UnsupportedImport;
-            }
-        }
-        const adapter_bytes = opts.custom_adapter_bytes orelse switch (opts.exec_model) {
-            .command => wasi_preview1_command_wasm,
-            .reactor => wasi_preview1_reactor_wasm,
-        };
-        var adapter_core = try adapter.core_imports.extract(gpa, adapter_bytes);
-        defer adapter_core.deinit();
-        try checkAdapterImports(ar, working_core, core_iface, &adapter_core.interface, &diag);
-        const adapter_name = "wasi_snapshot_preview1";
-        return adapter.adapter.spliceWithEncodings(gpa, working_core, adapter_bytes, adapter_name, string_encodings) catch |err| switch (err) {
-            error.EmbedMissingRequiredExport => {
-                const name = try findMissingExport(ar, working_core, core_iface) orelse return err;
-                return missingExport(gpa, opts, name);
-            },
-            error.EmbedImportSignatureMismatch => {
-                try checkImportSignatures(gpa, ar, working_core, core_iface, opts);
-                return err;
-            },
-            error.MissingRequiredExport => {
-                for (core_iface.imports) |import| {
-                    if (import.kind != .func or !std.mem.eql(u8, import.module_name, "wasi_snapshot_preview1")) continue;
-                    if (exportsFunc(&adapter_core.interface, import.field_name)) continue;
-                    if (opts.component_error) |out| out.* = try std.fmt.allocPrint(
-                        gpa,
-                        "the program needs '{s}' of WASI Preview 1, but the adapter for WASI 0.2 does not have it",
-                        .{import.field_name},
-                    );
-                    return error.UnsupportedImport;
-                }
-                return err;
-            },
-            else => return err,
-        };
-    }
-
-    if (try findMissingExport(ar, working_core, core_iface)) |name| return missingExport(gpa, opts, name);
-    return build_component.buildComponentWithOptions(gpa, working_core, .{
+    var build_options: build_component.BuildComponentOptions = .{
         .diagnostic = opts.component_error,
         .string_encodings = string_encodings,
-    });
-}
-
-/// Fails if neither the adapter for Preview 1 nor the world have a function that the module imports, or if the
-/// module imports it with the wrong type or with two types. `checkWorld` finds missing functions of interfaces.
-fn checkAdapterImports(
-    arena: Allocator,
-    core_wasm: []const u8,
-    core_iface: *const adapter.core_imports.CoreInterface,
-    adapter_iface: *const adapter.core_imports.CoreInterface,
-    diag: *const WorldDiagnostic,
-) !void {
-    const SigText = build_component.CoreSigText;
-    const externs = if (try wit.metadata_decode.extractFromCoreWasm(core_wasm)) |meta|
-        (try wit.metadata_decode.decode(arena, meta.payload)).externs
-    else
-        &.{};
-    imports: for (core_iface.imports) |import| {
-        const module = import.module_name;
-        if (import.kind != .func) continue;
-        if (std.mem.eql(u8, module, "wasi_snapshot_preview1")) {
-            // `splice` finds missing functions.
-            const known = adapter_iface.findExport(import.field_name) orelse continue;
-            if (SigText.eql(.{ .sig = import.sig }, .{ .sig = known.sig })) continue;
-            return diag.fail(
-                "the program imports '{s}' of '{s}' as {f}, but its type is {f}",
-                .{ import.field_name, module, SigText{ .sig = import.sig }, SigText{ .sig = known.sig } },
-            );
-        }
-        if (std.mem.startsWith(u8, module, "[export]")) {
-            if (resource_intrinsics.classify(import.field_name) != null) continue;
-        } else if (!std.mem.startsWith(u8, module, "[") and parseQualifiedInterfaceRef(module) != null) continue;
-        for (externs) |ext| {
-            if (!ext.is_export and std.mem.eql(u8, ext.qualified_name, module)) continue :imports;
-        }
-        return diag.fail(
-            "the program imports '{s}' of '{s}', but this is neither in the WIT world nor a built-in function that " ++
-                "programs with the adapter for WASI Preview 1 can use",
-            .{ import.field_name, module },
-        );
+    };
+    if (!use_adapter) {
+        if (try findMissingExport(ar, program_world.?, core_iface)) |name| return missingExport(gpa, opts, name);
+        return build_component.buildComponentWithOptions(gpa, working_core, build_options);
     }
-    try build_component.checkDuplicateImports(diag.gpa, .{ .diagnostic = diag.opts.component_error }, core_iface.*);
-}
 
-/// The name of a type that the world itself defines. Those from `use` are not included.
-fn ownTypeName(world: wit.metadata_decode.DecodedWorld) ?[]const u8 {
-    return for (world.type_slots) |slot| switch (slot) {
-        .sub_resource => |name| break name,
-        .export_eq => |own| if (world.type_slots[own.target] != .alias_instance_export) break own.name,
-        else => {},
-    } else null;
+    const adapter_model = if (starts_itself) .reactor else opts.exec_model;
+    const adapter_bytes = opts.custom_adapter_bytes orelse switch (adapter_model) {
+        .command => wasi_preview1_command_wasm,
+        .reactor => wasi_preview1_reactor_wasm,
+    };
+    var preview1 = adapter.adapter.Adapter.init(ar, "wasi_snapshot_preview1", adapter_bytes, core_iface.*, !starts_itself) catch |err| switch (err) {
+        error.MissingRequiredExport => {
+            const adapter_core = try adapter.core_imports.extract(ar, adapter_bytes);
+            for (core_iface.imports) |import| {
+                if (import.kind != .func or !std.mem.eql(u8, import.module_name, "wasi_snapshot_preview1")) continue;
+                if (exportsFunc(&adapter_core.interface, import.field_name)) continue;
+                if (opts.component_error) |out| out.* = try std.fmt.allocPrint(
+                    gpa,
+                    "the program needs '{s}' of WASI Preview 1, but the adapter for WASI 0.2 does not have it",
+                    .{import.field_name},
+                );
+                return error.UnsupportedImport;
+            }
+            return err;
+        },
+        else => return err,
+    };
+    const ImportEntry = adapter.core_imports.ImportEntry;
+    const ExportEntry = adapter.core_imports.ExportEntry;
+    const modules: adapter.core_imports.CoreInterface = .{
+        .imports = try std.mem.concat(ar, ImportEntry, &.{ core_iface.imports, preview1.core.interface.imports }),
+        .exports = try std.mem.concat(ar, ExportEntry, &.{ core_iface.exports, preview1.core.interface.exports }),
+    };
+    // The world in our adapters has all functions, but lacks types such as `duration`.
+    const adapter_world = if (opts.custom_adapter_bytes != null)
+        preview1.world
+    else
+        try encodeSelectedWorld(ar, try selectWorld(ar, .{ .exec_model = adapter_model }, false), &.{}, &diag);
+    const world = try addAdapterWorld(ar, adapter_world, program_world, &modules, &preview1.core.interface, &diag);
+    if (try findMissingExport(ar, world, &modules)) |name| return missingExport(gpa, opts, name);
+    build_options.world = world;
+    build_options.adapter = &preview1;
+    return build_component.buildComponentWithOptions(gpa, working_core, build_options);
 }
 
 fn missingExport(gpa: Allocator, opts: LinkComponentOptions, name: []const u8) error{ OutOfMemory, MissingWorldExport } {
@@ -1449,7 +1406,6 @@ test {
     _ = adapter.gc;
     _ = adapter.shim;
     _ = adapter.stack_init;
-    _ = adapter.types_import;
     _ = adapter.world_gc;
 }
 
@@ -1953,49 +1909,6 @@ test "buildComponent: round-trip core wasm with embedded WIT metadata into compo
     defer loaded_arena.deinit();
     const loaded = try loader.load(comp_bytes, loaded_arena.allocator());
     try testing.expect(loaded.core_modules.len >= 1);
-}
-
-test "adapter.splice: wrap preview1 core module into a component" {
-    const testing = std.testing;
-
-    // Minimal preview1 command core module importing
-    // `wasi_snapshot_preview1.proc_exit` (i32) -> () and exporting
-    // `memory` + `_start` () -> ().
-    const main_bytes = [_]u8{
-        // preamble
-        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-        // type section: 2 types: 0 = (i32) -> (), 1 = () -> ()
-        0x01, 0x08, 0x02, 0x60, 0x01, 0x7f, 0x00, 0x60,
-        0x00, 0x00,
-        // import section: 1 import: wasi_snapshot_preview1.proc_exit (func type 0)
-        0x02, 36,   0x01, 22,   'w',  'a',
-        's',  'i',  '_',  's',  'n',  'a',  'p',  's',
-        'h',  'o',  't',  '_',  'p',  'r',  'e',  'v',
-        'i',  'e',  'w',  '1',  9,    'p',  'r',  'o',
-        'c',  '_',  'e',  'x',  'i',  't',  0x00, 0x00,
-        // function section: 1 defined func (type 1)
-        0x03, 0x02, 0x01, 0x01,
-        // memory section: 1 memory (min 1 page)
-        0x05, 0x03, 0x01, 0x00,
-        0x01,
-        // export section: 2 exports: "memory" (mem 0), "_start" (func 1)
-        0x07, 19,   0x02, 6,    'm',  'e',  'm',
-        'o',  'r',  'y',  0x02, 0x00, 6,    '_',  's',
-        't',  'a',  'r',  't',  0x00, 0x01,
-        // code section: 1 body: i32.const 0; call 0; end
-        0x0a, 0x08,
-        0x01, 0x06, 0x00, 0x41, 0x00, 0x10, 0x00, 0x0b,
-    };
-
-    const spliced = try splice(
-        testing.allocator,
-        &main_bytes,
-        wasi_preview1_command_wasm,
-        "wasi_snapshot_preview1",
-    );
-    defer testing.allocator.free(spliced);
-    try testing.expect(spliced.len > 8);
-    try testing.expectEqualSlices(u8, "\x00asm\x0d\x00\x01\x00", spliced[0..8]);
 }
 
 test "linkComponent: pure P2 command, custom WIT reactor, and preview1 fallback" {
@@ -2567,7 +2480,7 @@ test "worldExportSymbols: says where a mistake in the WIT is" {
     }
 }
 
-test "linkComponent: keeps functions that the world exports directly when splicing an adapter" {
+test "linkComponent: worlds of programs that need the adapter" {
     const testing = std.testing;
     // Imports `proc_exit` from preview1, which selects the adapter, and exports `add`.
     const core = "\x00asm\x01\x00\x00\x00" ++
@@ -2577,49 +2490,148 @@ test "linkComponent: keeps functions that the world exports directly when splici
         "\x05\x03\x01\x00\x01" ++
         "\x07\x10\x02\x06memory\x02\x00\x03add\x00\x01" ++
         "\x0a\x09\x01\x07\x00\x20\x00\x20\x01\x6a\x0b";
-    var options: LinkComponentOptions = .{
-        .exec_model = .reactor,
-        .wit_source =
-        \\package docs:adder@0.1.0;
-        \\world adder { export add: func(a: s32, b: s32) -> s32; }
-        ,
+    for ([_]struct {
+        /// Follows `package a:b; interface t { type n = s32; } world w {`.
+        wit: []const u8 = "export add: func(a: s32, b: s32) -> s32; }",
+        exec_model: std.builtin.WasiExecModel = .reactor,
+        exports: []const []const u8 = &.{"add"},
+    }{
+        .{},
+        .{ .wit = "}", .exports = &.{} },
+        .{ .wit = "import t; }", .exports = &.{} },
+        .{ .wit = "use t.{n}; export add: func(a: n, b: n) -> n; }" },
+        .{ .wit = "enum e { a, b } export add: func(a: e, b: e) -> e; }" },
+        .{ .wit = "use t.{n}; type a = n; resource r; export add: func(a: borrow<r>, b: a) -> own<r>; }" },
+        // The adapter needs the same interface, but without this type.
+        .{ .wit = "use wasi:clocks/monotonic-clock@0.2.6.{duration}; export add: func(a: s32, b: s32) -> s32; }" },
+        // A command starts with `wasi:cli/run` of the adapter.
+        .{ .exec_model = .command, .exports = &.{ "wasi:cli/run@0.2.6", "add" } },
+        .{
+            .wit = "export wasi:cli/run@0.2.6; }",
+            .exec_model = .command,
+            .exports = &.{"wasi:cli/run@0.2.6"},
+        },
+        .{
+            .wit = "export wasi:cli/run@0.2.0; } package wasi:cli@0.2.0 { interface run { run: func() -> result; } }",
+            .exec_model = .command,
+            .exports = &.{"wasi:cli/run@0.2.6"},
+        },
+    }) |case| for ([_]bool{ false, true }) |is_component_type| {
+        errdefer std.debug.print("{s}, from --component-type: {}\n", .{ case.wit, is_component_type });
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const source = try std.fmt.allocPrint(
+            arena,
+            "package a:b; interface t {{ type n = s32; }} world w {{ {s}",
+            .{case.wit},
+        );
+        var options: LinkComponentOptions = .{ .exec_model = case.exec_model };
+        if (is_component_type) options.component_types = &.{source} else {
+            options.wit_source = source;
+            options.wit_world = "w";
+        }
+        const bytes = try linkComponent(testing.allocator, core, options);
+        defer testing.allocator.free(bytes);
+        const component = try loader.load(bytes, arena);
+        try testing.expectEqual(case.exports.len, component.exports.len);
+        for (case.exports, component.exports) |name, item| try testing.expectEqualStrings(name, item.name);
     };
-    const bytes = try linkComponent(testing.allocator, core, options);
-    defer testing.allocator.free(bytes);
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const component = try loader.load(bytes, arena.allocator());
-    try testing.expectEqual(1, component.exports.len);
-    try testing.expectEqualStrings("add", component.exports[0].name);
+}
 
-    // It does not keep types that the world itself defines. `use` does not matter.
-    for ([_]struct { []const u8, ?[]const u8 }{
-        .{ "use t.{n};", null },
-        .{ "type a = s32;", "a" },
-        .{ "use t.{n}; type a = n;", "a" },
-        .{ "use t.{n}; resource r;", "r" },
+test "linkComponent: a program with the adapter and its own `wasi:cli/run`" {
+    const testing = std.testing;
+    for ([_]struct {
+        version: WasiVersion = .p3,
+        run: []const u8 = "wasi:cli/run@0.3.0",
+        /// An export of the program with the same function.
+        other: []const u8 = "another",
+        adapter: ?[]const u8 = null,
+    }{
+        .{},
+        .{ .other = "_start" },
+        .{ .adapter = wasi_preview1_command_wasm },
+        .{ .adapter = wasi_preview1_command_wasm, .other = "_start" },
+        // The world of the program does not have this one.
+        .{ .other = "wasi:cli/run@0.2.6#run" },
+        .{ .adapter = wasi_preview1_command_wasm, .other = "wasi:cli/run@0.2.6#run" },
+        .{ .version = .p2, .run = "wasi:cli/run@0.2.6" },
+        .{ .version = .p2, .run = "wasi:cli/run@0.2.6", .adapter = wasi_preview1_command_wasm },
     }) |case| {
-        const item, const type_name = case;
-        var message: []const u8 = "";
-        const result = linkComponent(arena.allocator(), core, .{
-            .exec_model = .reactor,
-            .wit_source = try std.fmt.allocPrint(
-                arena.allocator(),
-                "package a:b; interface t {{ type n = s32; }} world w {{ {s} export add: func(a: s32, b: s32) -> s32; }}",
-                .{item},
-            ),
-            .component_error = &message,
+        errdefer std.debug.print("{t}, {s}, adapter of the user: {}\n", .{ case.version, case.other, case.adapter != null });
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        // Imports `proc_exit` from preview1, which selects the adapter.
+        const core = try std.fmt.allocPrint(arena, "\x00asm\x01\x00\x00\x00" ++
+            "\x01\x09\x02\x60\x01\x7f\x00\x60\x00\x01\x7f" ++
+            "\x02\x24\x01\x16wasi_snapshot_preview1\x09proc_exit\x00\x00" ++
+            "\x03\x02\x01\x01" ++
+            "\x05\x03\x01\x00\x01" ++
+            "\x07{c}\x03\x06memory\x02\x00\x16{s}#run\x00\x01{c}{s}\x00\x01" ++
+            "\x0a\x06\x01\x04\x00\x41\x00\x0b", .{
+            @as(u8, @intCast(38 + case.other.len)), case.run, @as(u8, @intCast(case.other.len)), case.other,
         });
-        if (type_name) |name| {
-            try testing.expectError(error.UnsupportedImport, result);
-            const text = try std.fmt.allocPrint(arena.allocator(), "does not support the type '{s}' of the WIT world itself", .{name});
-            try testing.expect(std.mem.find(u8, message, text) != null);
-        } else _ = try result;
+        const component = try loader.load(try linkComponent(arena, core, .{
+            .wasi_version = case.version,
+            .custom_adapter_bytes = case.adapter,
+        }), arena);
+        try testing.expectEqual(1, component.exports.len);
+        try testing.expectEqualStrings(case.run, component.exports[0].name);
+        // `wasi:cli/run` of the adapter would call it.
+        for (component.core_modules[1..]) |module| try testing.expect(std.mem.find(u8, module.data, "_start") == null);
     }
+}
 
-    // A command only gets `wasi:cli/run`, so this must not silently drop `add`.
-    options.exec_model = .command;
-    try testing.expectError(error.UnsupportedAdapterShape, linkComponent(testing.allocator, core, options));
+test "linkComponent: an adapter of the user with a post-return function" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const run = "wasi:cli/run@0.2.6#run";
+    var module = try binary.reader.readModule(arena, wasi_preview1_command_wasm);
+    const proc_exit = for (module.exports.items) |item| {
+        if (std.mem.eql(u8, item.name, "proc_exit")) break item;
+    } else unreachable;
+    try module.exports.append(arena, .{ .name = "cabi_post_" ++ run, .kind = .func, .var_ = proc_exit.var_ });
+
+    const core = "\x00asm\x01\x00\x00\x00" ++
+        "\x01\x04\x01\x60\x00\x00" ++
+        "\x03\x02\x01\x00" ++
+        "\x05\x03\x01\x00\x01" ++
+        "\x07\x13\x02\x06memory\x02\x00\x06_start\x00\x00" ++
+        "\x0a\x04\x01\x02\x00\x0b";
+    const component = try loader.load(try linkComponent(arena, core, .{
+        .custom_adapter_bytes = try binary.writer.writeModule(arena, &module),
+    }), arena);
+    var instances: [2]?u32 = @splat(null);
+    for (component.aliases) |item| {
+        if (item != .instance_export) continue;
+        for (&instances, [_][]const u8{ run, "cabi_post_" ++ run }) |*instance, name| {
+            if (std.mem.eql(u8, item.instance_export.name, name)) instance.* = item.instance_export.instance_idx;
+        }
+    }
+    try testing.expect(instances[0] != null);
+    try testing.expectEqual(instances[0], instances[1]);
+}
+
+test "collectLiveMethodsForCore: a setter keeps its getter" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const live = try collectLiveMethodsForCore(arena_state.allocator(), &.{
+        .imports = &.{
+            .{ .module_name = "t:t/i", .field_name = "[method][set]blob.position", .kind = .func, .sig = null },
+            .{ .module_name = root_name, .field_name = "[set]counter", .kind = .func, .sig = null },
+        },
+        .exports = &.{},
+    });
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "t:t/i", "[set]counter", "[get]counter" }), live.namespaces);
+    try testing.expectEqualDeep(
+        @as([]const []const u8, &.{ "[method][set]blob.position", "[method][get]blob.position" }),
+        live.methods_by_namespace[0].methods,
+    );
 }
 
 test "linkComponent: runs `_initialize` last" {
@@ -2682,36 +2694,26 @@ test "linkComponent: provides imports with compound types that do not need memor
 
 test "linkComponent: functions of the world itself that cannot be linked" {
     const testing = std.testing;
-    // Imports a function `f` from `$root`, or `proc_exit` from preview1, which selects the adapter.
-    const root_core = "\x00asm\x01\x00\x00\x00" ++
-        "\x01\x05\x01\x60\x01\x7f\x00" ++
-        "\x02\x0b\x01\x05$root\x01f\x00\x00";
-    const preview1_core = "\x00asm\x01\x00\x00\x00" ++
-        "\x01\x05\x01\x60\x01\x7f\x00" ++
-        "\x02\x24\x01\x16wasi_snapshot_preview1\x09proc_exit\x00\x00";
-    for ([_]struct { core: []const u8, wit: []const u8, err: anyerror, message: []const u8 }{
-        .{
-            .core = root_core,
-            .wit = "package t:t; world w { import g: func(a: u32); }",
-            .err = error.IncompleteWit,
-            .message = "the program imports 'f' from the WIT world, but the world does not have it",
-        },
-        .{
-            .core = preview1_core,
-            .wit = "package t:t; world w { export f: func(a: string); }",
-            .err = error.UnsupportedImport,
-            .message = "the program needs the adapter for WASI Preview 1, which does not support the function 'f' of the WIT world; put it in an interface",
-        },
-    }) |case| {
+    // Imports a function `f` from `$root`, and `proc_exit` from preview1, which selects the adapter.
+    const root_import = "\x05$root\x01f\x00\x00";
+    const preview1_import = "\x16wasi_snapshot_preview1\x09proc_exit\x00\x00";
+    const types_section = "\x00asm\x01\x00\x00\x00" ++ "\x01\x05\x01\x60\x01\x7f\x00";
+    for ([_][]const u8{
+        types_section ++ "\x02\x0b\x01" ++ root_import,
+        types_section ++ "\x02\x2e\x02" ++ root_import ++ preview1_import,
+    }) |core| {
         var arena: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena.deinit();
         var component_error: []const u8 = "";
-        try testing.expectError(case.err, linkComponent(arena.allocator(), case.core, .{
+        try testing.expectError(error.IncompleteWit, linkComponent(arena.allocator(), core, .{
             .exec_model = .reactor,
-            .wit_source = case.wit,
+            .wit_source = "package t:t; world w { import g: func(a: u32); }",
             .component_error = &component_error,
         }));
-        try testing.expectEqualStrings(case.message, component_error);
+        try testing.expectEqualStrings(
+            "the program imports 'f' from the WIT world, but the world does not have it",
+            component_error,
+        );
     }
 }
 
@@ -2746,7 +2748,7 @@ test "linkComponent: exports an interface with async functions and resources" {
     try testing.expectEqualStrings("[task-return]f", funcs[1].name);
 }
 
-test "linkComponent: exports used types when splicing an adapter" {
+test "linkComponent: exports used types of a program that needs the adapter" {
     const testing = std.testing;
     // Imports `proc_exit` from preview1, which selects the adapter, and exports `f`.
     const core = "\x00asm\x01\x00\x00\x00" ++
@@ -2775,24 +2777,25 @@ test "linkComponent: exports used types when splicing an adapter" {
     try testing.expectEqualStrings("f", exports[1].name);
 }
 
-test "linkComponent: imports that a program with the adapter for Preview 1 can't have (#620)" {
+test "linkComponent: imports of a program with the adapter for Preview 1 (#620)" {
     const testing = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const unknown = ", but this is neither in the WIT world nor a built-in function that " ++
-        "programs with the adapter for WASI Preview 1 can use";
+    const unknown = ", but this is neither in the WIT world nor a known built-in function";
     const wrong_type = " as (func (result i32)), but its type is (func (param i32))";
-    const two_types = " as (func) and as (func (result i32)), but it can only have one type";
+    const wrong_builtin = " as (func (result i32)), but its type is (func (param i32) (param i32))";
+    const other_type = " as (func (result i32)), but the WIT world declares it as (func)";
     const wit_source = "package t:t; interface i { f: func(); } world w { import i; }";
-    for ([_]struct { []const u8, []const u8, ?[]const u8, []const u8 }{
+    for ([_]struct { []const u8, []const u8, ?[]const u8, ?[]const u8 }{
         .{ "env", "foo", null, unknown },
         .{ "env", "foo", wit_source, unknown },
-        .{ "[waitable-set]", "new", null, unknown },
-        .{ "$root", "[waitable-set-new]", null, unknown },
+        .{ "[waitable-set]", "new", null, null },
+        .{ "$root", "[waitable-set-new]", null, null },
+        .{ "[waitable]", "join", null, wrong_builtin },
         .{ "wasi_snapshot_preview1", "proc_exit", null, wrong_type },
-        .{ "t:t/i", "f", wit_source, two_types },
+        .{ "t:t/i", "f", wit_source, other_type },
     }) |case| {
         const module, const name, const source, const message = case;
         const imports = [_]build_component.ExportTestImport{
@@ -2811,14 +2814,16 @@ test "linkComponent: imports that a program with the adapter for Preview 1 can't
             .wit_source = source,
             .component_error = &actual,
         }) catch |err| switch (err) {
-            error.IncompleteWit, error.UnsupportedImport => {
-                const expected = try std.fmt.allocPrint(arena, "the program imports '{s}' of '{s}'{s}", .{ name, module, message });
+            error.UnsupportedImport, error.CoreImportSignatureMismatch => {
+                const expected = try std.fmt.allocPrint(arena, "the program imports {s}'{s}' of '{s}'{s}", .{
+                    if (module[0] == '[') "the built-in function " else "", name, module, message.?,
+                });
                 try testing.expectEqualStrings(expected, actual);
                 continue;
             },
             else => return err,
         };
-        return error.TestUnexpectedResult;
+        try testing.expectEqual(null, message);
     }
 }
 
