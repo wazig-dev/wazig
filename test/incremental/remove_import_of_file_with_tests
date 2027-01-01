@@ -1,0 +1,84 @@
+#test {
+--name root
+--test-runner runner.zig
+-Mroot=main.zig
+#}
+#write runner.zig {
+const std = @import("std");
+pub fn main() !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    const tests = @import("builtin").test_functions;
+    var failed: usize = 0;
+    for (tests) |t| t.func() catch {
+        failed += 1;
+    };
+    try w.interface.print("{d} tests, {d} failed\n", .{ tests.len, failed });
+}
+#}
+#write a.zig {
+const b = @import("b.zig");
+test "a" {
+    if (b.k != 1) return error.Wrong;
+}
+#}
+#write b.zig {
+pub const k: u8 = 1;
+#}
+#write main.zig {
+test "m" {}
+test {
+    _ = @import("a.zig");
+    _ = @import("b.zig");
+}
+#}
+#update
+#check stdout {
+3 tests, 0 failed
+#}
+#delete a.zig
+#write b.zig {
+pub const k: u8 = 2;
+#}
+#write main.zig {
+test "m" {}
+test {
+    _ = @import("b.zig");
+}
+#}
+#update {
+the test in 'a.zig' would fail now#}
+#check stdout {
+2 tests, 0 failed
+#}
+#write b.zig {
+pub const other: u8 = 2;
+#}
+#write main.zig {
+test "m" {}
+test {
+    _ = @import("b.zig");
+}
+test "n" {}
+#}
+#update {
+the test in 'a.zig' has an error now#}
+#check stdout {
+3 tests, 0 failed
+#}
+#write a.zig {
+const b = @import("b.zig");
+test "a" {
+    if (b.other != 1) return error.Wrong;
+}
+#}
+#write main.zig {
+test "m" {}
+test {
+    _ = @import("a.zig");
+}
+#}
+#update
+#check stdout {
+3 tests, 1 failed
+#}

@@ -1180,7 +1180,7 @@ pub const File = struct {
         FileChanged,
     } || std.Io.File.OpenError || std.Io.File.Reader.Error;
 
-    /// This must only be called in error conditions where `stat` *is* populated. It returns the
+    /// This must only be called in error conditions where the file was loaded before. It returns the
     /// contents of the source file, assuming the stat has not changed since it was originally
     /// loaded.
     pub fn getSource(file: *File, zcu: *const Zcu) GetSourceError![:0]const u8 {
@@ -1191,7 +1191,9 @@ pub const File = struct {
 
         switch (file.status) {
             .never_loaded => unreachable, // stat must be populated
-            .retryable_failure => unreachable, // stat must be populated
+            // After an incremental update, this can be a file which is not imported any more. What was
+            // declared in it can still be analyzed.
+            .retryable_failure => return error.FileChanged,
             .astgen_failure, .success => {},
         }
 

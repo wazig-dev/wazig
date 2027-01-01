@@ -1,0 +1,93 @@
+#exe {
+-Mroot=main.zig
+#}
+#write a.zig {
+const b = @import("b.zig");
+pub fn one() u8 {
+    return b.k;
+}
+pub fn two() u8 {
+    return b.k + 1;
+}
+pub fn three() u8 {
+    const x = b.v;
+    const S = struct {
+        fn get() u8 {
+            return x;
+        }
+    };
+    return S.get();
+}
+#}
+#write b.zig {
+pub const k: u8 = 1;
+pub const v: u8 = 2;
+#}
+#write main.zig {
+pub fn main() u8 {
+    const a = @import("a.zig");
+    return a.one() + a.two() + a.three();
+}
+#}
+#update
+#check exit {
+5#}
+#exe {
+-Mroot=main.zig
+#}
+#update {
+start again, so that the source of 'a.zig' is not in memory#}
+#check exit {
+5#}
+#delete a.zig
+#write b.zig {
+pub const other: u8 = 7;
+pub var v: u8 = 2;
+#}
+#write main.zig {
+pub fn main() u8 {
+    return @import("b.zig").other;
+}
+#}
+#update {
+all functions in the deleted file have an error now#}
+#check exit {
+7#}
+#write main.zig {
+pub fn main() u8 {
+    const a = @import("a.zig");
+    return a.one() + a.two() + a.three();
+}
+#}
+#update {
+import the deleted file#}
+#check errors {
+a.zig:1:1: error: unable to load "a.zig": FileNotFound
+main.zig:2:23: note: file imported here
+#}
+#write a.zig {
+const b = @import("b.zig");
+pub fn one() u8 {
+    return b.k;
+}
+pub fn two() u8 {
+    return b.k + 1;
+}
+pub fn three() u8 {
+    return 3;
+}
+#}
+#update {
+the errors are not hidden any more#}
+#check errors {
+a.zig:3:13: error: root source file struct 'b' has no member named 'k'
+b.zig:1:1: note: struct declared here
+a.zig:6:13: error: root source file struct 'b' has no member named 'k'
+b.zig:1:1: note: struct declared here
+#}
+#write b.zig {
+pub const k: u8 = 10;
+#}
+#update
+#check exit {
+24#}

@@ -1,0 +1,85 @@
+#exe {
+--dep foo -Mroot=main.zig
+-Mfoo=foo.zig
+#}
+#write main.zig {
+const b = @import("b.zig");
+pub fn main() u8 {
+    return @import("a.zig").file.f();
+}
+#}
+#write a.zig {
+pub const file = @import("file.zig");
+#}
+#write b.zig {
+pub const bad: u8 = "text";
+#}
+#write foo.zig {
+#}
+#write file.zig {
+pub const T = struct {
+    x: u8 = 1,
+};
+pub fn f() u8 {
+    const t: T = .{};
+    return t.x;
+}
+#}
+#update
+#check exit {
+1#}
+#write main.zig {
+const b = @import("b.zig");
+pub fn main() u8 {
+    return @import("foo").file.f() + 1;
+}
+#}
+#write a.zig {
+pub const other = @import("b.zig").bad;
+#}
+#write foo.zig {
+pub const file = @import("file.zig");
+#}
+#update {
+the import moves to another module, and nothing imports 'a.zig' any more#}
+#check exit {
+2#}
+#write main.zig {
+const b = @import("b.zig");
+pub fn main() u8 {
+    return @import("a.zig").file.f() + 2;
+}
+#}
+#write a.zig {
+pub const file = @import("file.zig");
+#}
+#update {
+the import moves back#}
+#check exit {
+3#}
+#write main.zig {
+const b = @import("b.zig");
+pub fn main() u8 {
+    return b.file.f() + 3;
+}
+#}
+#write a.zig {
+#}
+#write b.zig {
+pub const file = @import("file.zig");
+#}
+#update {
+the import moves to another file of the same module#}
+#check exit {
+4#}
+#write main.zig {
+pub fn main() u8 {
+    return @import("foo").file.f() + 4;
+}
+#}
+#write b.zig {
+#}
+#update {
+another module again, and the file with the old import is empty#}
+#check exit {
+5#}

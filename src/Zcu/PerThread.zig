@@ -3953,13 +3953,21 @@ pub fn populateTestFunctions(pt: Zcu.PerThread) Allocator.Error!void {
 
     const test_fn_ty = Type.fromInterned(test_fns_nav.resolved.?.type).slicePtrFieldType(zcu).childType(zcu);
 
+    // After an incremental update, `zcu.test_functions` can have tests of a file which is not imported any more.
+    var test_navs: std.ArrayList(InternPool.Nav.Index) = try .initCapacity(gpa, zcu.test_functions.count());
+    defer test_navs.deinit(gpa);
+    for (zcu.test_functions.keys()) |nav_index| {
+        if (comp.config.incremental and !try zcu.isReachable(.wrap(.{ .nav_val = nav_index }))) continue;
+        test_navs.appendAssumeCapacity(nav_index);
+    }
+
     const array_anon_decl: InternPool.Key.Ptr.BaseAddr.Uav = array: {
-        // Add zcu.test_functions to an array decl then make the test_functions
+        // Add the tests to an array decl then make the test_functions
         // decl reference it as a slice.
-        const test_fn_vals = try gpa.alloc(InternPool.Index, zcu.test_functions.count());
+        const test_fn_vals = try gpa.alloc(InternPool.Index, test_navs.items.len);
         defer gpa.free(test_fn_vals);
 
-        for (test_fn_vals, zcu.test_functions.keys()) |*test_fn_val, test_nav_index| {
+        for (test_fn_vals, test_navs.items) |*test_fn_val, test_nav_index| {
             const test_nav = ip.getNav(test_nav_index);
 
             {
@@ -4040,7 +4048,7 @@ pub fn populateTestFunctions(pt: Zcu.PerThread) Allocator.Error!void {
                 .base_addr = .{ .uav = array_anon_decl },
                 .byte_offset = 0,
             } }),
-            .len = (try pt.intValue(Type.usize, zcu.test_functions.count())).toIntern(),
+            .len = (try pt.intValue(Type.usize, test_navs.items.len)).toIntern(),
         } });
         var new_resolved_test_fns = test_fns_nav.resolved.?;
         new_resolved_test_fns.value = new_init;

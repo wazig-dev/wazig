@@ -4700,6 +4700,16 @@ pub fn getAllErrorsAlloc(comp: *Compilation) error{OutOfMemory}!ErrorBundle {
             var entries = try zcu.failed_analysis.entries.clone(gpa);
             errdefer entries.deinit(gpa);
 
+            // Remove the unreferenced errors first. To sort them, we would need their source files, which
+            // may have changed or may not exist any more.
+            if (comp.config.incremental) {
+                var i = entries.len;
+                while (i > 0) {
+                    i -= 1;
+                    if (!try zcu.isReachable(entries.items(.key)[i])) entries.swapRemove(i);
+                }
+            }
+
             entries.sort(SortOrder{
                 .zcu = zcu,
                 .errors = entries.items(.value),
@@ -4709,10 +4719,6 @@ pub fn getAllErrorsAlloc(comp: *Compilation) error{OutOfMemory}!ErrorBundle {
         defer sorted_failed_analysis.deinit(gpa);
         var added_any_analysis_error = false;
         for (sorted_failed_analysis.items(.key), sorted_failed_analysis.items(.value)) |anal_unit, error_msg| {
-            if (comp.config.incremental) {
-                if (!try zcu.isReachable(anal_unit)) continue;
-            }
-
             std.log.scoped(.zcu).debug("analysis error '{s}' reported from unit '{f}'", .{
                 error_msg.msg, zcu.fmtAnalUnit(anal_unit),
             });

@@ -1,0 +1,56 @@
+#exe {
+-Mroot=main.zig
+#}
+#write a.zig {
+pub fn one() u8 {
+    const c: struct { value: u8, more: [2]u8 } = @import("c.zon");
+    return c.value;
+}
+pub fn two() u8 {
+    const c: struct { value: u16, more: [2]u8 } = @import("c.zon");
+    return @intCast(c.value);
+}
+#}
+#write c.zon {
+.{
+    .more = .{ 1, 2 },
+    .value = "text",
+}
+#}
+#write main.zig {
+pub fn main() u8 {
+    const a = @import("a.zig");
+    return a.one() + a.two();
+}
+#}
+#update
+#check errors {
+c.zon:3:14: error: expected type 'u16'
+a.zig:6:59: note: imported here
+c.zon:3:14: error: expected type 'u8'
+a.zig:2:58: note: imported here
+#}
+#write c.zon {
+1
+#}
+#write main.zig {
+pub fn main() u8 {
+    return 5;
+}
+#}
+#update {
+the positions of the errors do not exist any more#}
+#check exit {
+5#}
+#write c.zon {
+.{ .value = 3, .more = .{ 1, 2 } }
+#}
+#write main.zig {
+pub fn main() u8 {
+    const a = @import("a.zig");
+    return a.one() + a.two();
+}
+#}
+#update
+#check exit {
+6#}
