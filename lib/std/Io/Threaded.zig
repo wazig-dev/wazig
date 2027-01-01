@@ -833,6 +833,9 @@ const Thread = struct {
 
     csprng: Csprng,
 
+    /// Ends the system call that the thread is blocked in.
+    interrupt: if (use_interrupt) std.os.wasi.p3.Interrupt else void = if (use_interrupt) .{} else {},
+
     const Handle = Handle: {
         if (std.Thread.use_pthreads) break :Handle std.c.pthread_t;
         if (is_windows) break :Handle windows.HANDLE;
@@ -957,12 +960,13 @@ const Thread = struct {
                 } } else .none,
             );
         } else if (native_os == .wasip3) {
-            if (!uncancelable) try Thread.checkCancel();
+            const syscall: Syscall = if (uncancelable) .{ .thread = null } else try .start();
             if (timeout_ns) |ns| {
                 _ = std.os.wasi.p3.futexTimedWait(ptr, expect, .MONOTONIC, ns, false);
             } else {
                 _ = std.os.wasi.p3.futexWait(ptr, expect);
             }
+            syscall.finish();
         } else if (builtin.cpu.arch.isWasm()) {
             comptime assert(builtin.cpu.has(.wasm, .atomics));
             // TODO implement cancelation for WASM futex waits by signaling the futex
@@ -1399,6 +1403,10 @@ const Thread = struct {
                         else => false,
                     };
                 },
+                .wasip3 => {
+                    if (use_interrupt) thread.interrupt.request();
+                    return false; // the request can't get lost
+                },
                 else => return false,
             },
 
@@ -1458,7 +1466,10 @@ const Syscall = struct {
             .blocked_alertable => unreachable,
             .blocked_alertable_canceling => unreachable,
             .blocked_canceling => unreachable,
-            .none => return .{ .thread = thread }, // new status is `.blocked`
+            .none => { // new status is `.blocked`
+                if (use_interrupt) thread.interrupt.begin();
+                return .{ .thread = thread };
+            },
             .canceling => return error.Canceled, // new status is `.canceled`
             .canceled => return .{ .thread = null }, // new status is `.canceled` (unchanged)
         }
@@ -1480,12 +1491,16 @@ const Syscall = struct {
             .canceling => unreachable,
             .canceled => unreachable,
             .blocked => {}, // new status is `.blocked` (unchanged)
-            .blocked_canceling => return error.Canceled, // new status is `.canceled`
+            .blocked_canceling => { // new status is `.canceled`
+                if (use_interrupt) std.os.wasi.p3.Interrupt.end();
+                return error.Canceled;
+            },
         }
     }
     /// Marks this syscall as finished.
     fn finish(s: Syscall) void {
         const thread = s.thread orelse return;
+        if (use_interrupt) std.os.wasi.p3.Interrupt.end();
         switch (thread.status.fetchXor(.{
             .cancelation = @fromBackingInt(@intCast(0b011)),
             .awaitable = .null,
@@ -2070,6 +2085,7 @@ const have_preadv = switch (native_os) {
     .windows, .haiku => false,
     else => true,
 };
+const use_interrupt = native_os == .wasip3 and std.os.wasi.p3.Interrupt.is_supported;
 const have_sig_io = posix.SIG != void and @hasField(posix.SIG, "IO");
 const have_sig_pipe = posix.SIG != void and @hasField(posix.SIG, "PIPE");
 const have_sendfile = if (builtin.link_libc) @TypeOf(std.c.sendfile) != void else native_os == .linux;
@@ -12236,7 +12252,10 @@ fn sleepWasi(t: *Threaded, timeout: Io.Timeout) Io.Cancelable!void {
     switch (native_os) {
         // These need less code than `poll_oneoff`.
         .wasip2 => _ = w.p2.waitClock(clock),
-        .wasip3 => w.p3.waitClock(clock.id, clock.timeout, false),
+        .wasip3 => {
+            w.p3.waitClock(clock.id, clock.timeout, false);
+            try syscall.checkCancel();
+        },
         else => _ = w.poll_oneoff(&in, &event, 1, &nevents),
     }
     syscall.finish();
@@ -13938,6 +13957,18 @@ fn wasip3SocketKind(mode: net.Socket.Mode, protocol: ?net.Protocol) ?std.os.wasi
     };
 }
 
+/// Calls a function of `std.os.wasi.p3` that can wait.
+fn syscallWasip3(comptime func: anytype, args: anytype) Io.Cancelable!std.os.wasi.errno_t {
+    const syscall: Syscall = try .start();
+    while (true) switch (@call(.auto, func, args)) {
+        .INTR => try syscall.checkCancel(),
+        else => |err| {
+            syscall.finish();
+            return err;
+        },
+    };
+}
+
 fn netListenIpWasip3(
     userdata: ?*anyopaque,
     address: *const IpAddress,
@@ -13999,11 +14030,10 @@ fn netAcceptWasip3(
     _ = userdata;
     _ = options;
     if (!have_networking) return error.NetworkDown;
-    try Thread.checkCancel();
     const p3 = std.os.wasi.p3;
     var fd: std.os.wasi.fd_t = -1;
     var peer: p3.IpSocketAddress = .{};
-    switch (p3.sockAcceptAddr(listen_fd, .{}, &fd, &peer)) {
+    switch (try syscallWasip3(p3.sockAcceptAddr, .{ listen_fd, std.os.wasi.fdflags_t{}, &fd, &peer })) {
         .SUCCESS => return .{ .handle = fd, .address = ipAddressFromWasip3(peer) },
         .AGAIN => return error.WouldBlock,
         .CONNABORTED => return error.ConnectionAborted,
@@ -14105,7 +14135,7 @@ fn netConnectIpWasip3(
         _ = p3.sockSetOptU64(fd, .so_sndtimeo_ns, 0);
     };
 
-    switch (p3.sockConnect(fd, waddr)) {
+    switch (try syscallWasip3(p3.sockConnect, .{ fd, waddr })) {
         .SUCCESS => {},
         .ACCES, .PERM => return error.AccessDenied,
         .ADDRNOTAVAIL => return error.AddressUnavailable,
@@ -14154,7 +14184,6 @@ fn netShutdownWasip3(
 }
 
 fn netReadWasip3(fd: net.Socket.Handle, data: [][]u8) net.Stream.Reader.Error!net.Stream.ReadResult {
-    try Thread.checkCancel();
     var iovecs: [max_iovecs_len]std.os.wasi.iovec_t = undefined;
     var i: usize = 0;
     for (data) |buf| {
@@ -14166,8 +14195,9 @@ fn netReadWasip3(fd: net.Socket.Handle, data: [][]u8) net.Stream.Reader.Error!ne
     }
     if (i == 0) return .{ .data_len = 0 };
     var n: usize = 0;
-    var out_flags: std.os.wasi.p3.SockMsgFlags = .{};
-    switch (std.os.wasi.p3.sockRecvFrom(fd, &iovecs, i, .{}, &n, &out_flags, null)) {
+    const p3 = std.os.wasi.p3;
+    var out_flags: p3.SockMsgFlags = .{};
+    switch (try syscallWasip3(p3.sockRecvFrom, .{ fd, &iovecs, i, p3.SockMsgFlags{}, &n, &out_flags, null })) {
         .SUCCESS => return .{ .data_len = n },
         .NOMEM, .NOBUFS => return error.SystemResources,
         .NOTCONN, .PIPE => return error.SocketUnconnected,
@@ -14185,7 +14215,6 @@ fn netWriteWasip3(
     splat: usize,
     control: []const u8,
 ) net.Stream.Writer.Error!usize {
-    try Thread.checkCancel();
     if (control.len != 0) return error.Unexpected;
     var iovecs: [max_iovecs_len]std.os.wasi.ciovec_t = undefined;
     var iovlen: u32 = 0;
@@ -14219,7 +14248,8 @@ fn netWriteWasip3(
     if (iovlen == 0) return 0;
 
     var n: usize = 0;
-    switch (std.os.wasi.p3.sockSendTo(fd, &iovecs, iovlen, .{}, null, &n)) {
+    const p3 = std.os.wasi.p3;
+    switch (try syscallWasip3(p3.sockSendTo, .{ fd, &iovecs, iovlen, p3.SockMsgFlags{}, null, &n })) {
         .SUCCESS => return n,
         .NOMEM, .NOBUFS => return error.SystemResources,
         .PIPE, .NOTCONN => return error.SocketUnconnected,
@@ -14239,7 +14269,6 @@ fn netSendWasip3(
     flags: net.SendFlags,
     nonblocking: bool,
 ) struct { ?(net.Socket.SendError || error{WouldBlock}), usize } {
-    Thread.checkCancel() catch |err| return .{ err, 0 };
     if (flags.confirm or flags.dont_route or flags.eor or flags.oob or flags.fastopen) {
         return .{ error.Unexpected, 0 };
     }
@@ -14252,7 +14281,9 @@ fn netSendWasip3(
         const iov = std.os.wasi.ciovec_t{ .base = msg.data_ptr, .len = msg.data_len };
         var nwritten: usize = 0;
         const dest = ipAddressToWasip3(msg.address);
-        const err: ?(net.Socket.SendError || error{WouldBlock}) = switch (p3.sockSendTo(socket_handle, (&iov)[0..1], 1, mflags, dest, &nwritten)) {
+        const result = syscallWasip3(p3.sockSendTo, .{ socket_handle, (&iov)[0..1], 1, mflags, dest, &nwritten }) catch |err|
+            return .{ err, i };
+        const err: ?(net.Socket.SendError || error{WouldBlock}) = switch (result) {
             .SUCCESS => null,
             .ACCES, .PERM => error.AccessDenied,
             .AGAIN => if (nonblocking) error.WouldBlock else error.ConnectionTimedOut,
@@ -14281,7 +14312,6 @@ fn netReceiveWasip3(
     flags: net.ReceiveFlags,
     nonblocking: bool,
 ) (net.Socket.ReceiveError || error{WouldBlock})!void {
-    try Thread.checkCancel();
     if (flags.oob) return error.Unexpected;
     const p3 = std.os.wasi.p3;
     const mflags: p3.SockMsgFlags = .{
@@ -14293,7 +14323,7 @@ fn netReceiveWasip3(
     var nread: usize = 0;
     var out_flags: p3.SockMsgFlags = .{};
     var sender: p3.IpSocketAddress = .{};
-    switch (p3.sockRecvFrom(socket_handle, (&iov)[0..1], 1, mflags, &nread, &out_flags, &sender)) {
+    switch (try syscallWasip3(p3.sockRecvFrom, .{ socket_handle, (&iov)[0..1], 1, mflags, &nread, &out_flags, &sender })) {
         .SUCCESS => {
             message.* = .{
                 .from = ipAddressFromWasip3(sender),
@@ -14360,7 +14390,11 @@ fn netLookupWasip3(
     const max_addrs: usize = 16 - reserve_canon;
     var raw_ips: [16]p3.IpAddress = undefined;
     var raw_count: usize = 0;
-    switch (p3.resolveAddressesFiltered(name, filter, raw_ips[0..max_addrs], &raw_count)) {
+    const syscall: Syscall = try .start();
+    const result = p3.resolveAddressesFiltered(name, filter, raw_ips[0..max_addrs], &raw_count);
+    try syscall.checkCancel();
+    syscall.finish();
+    switch (result) {
         .success => {},
         .access_denied => return error.AccessDenied,
         .invalid_argument, .name_unresolvable => return error.UnknownHostName,

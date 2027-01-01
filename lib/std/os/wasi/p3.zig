@@ -1300,9 +1300,86 @@ fn waitlistRemove(head: *?*WaitNode, node: *WaitNode) void {
     node.next = null;
 }
 
+/// Lets another thread end what a thread waits for between `begin` and `end`. `std.Io.Threaded` cancels tasks with it.
+///
+/// Sockets and `fd_read` from standard input return `INTR`, unless they have already sent or received something.
+/// `resolveAddressesFiltered` returns `other`. `waitClock`, `futexWait` and `futexTimedWait` return early. All other
+/// functions ignore the request.
+pub const Interrupt = extern struct {
+    /// Stays set until `begin`, so that the thread does not start to wait after the request.
+    requested: bool = false,
+    /// What the thread waits for in `futexWait` or `futexTimedWait`.
+    node: ?*WaitNode = null,
+    /// Where the writable end of the future is that ends all other waits.
+    wake_slot: ?*i32 = null,
+    /// For `wake_slot`, if nothing else can end the wait.
+    wake_tx: i32 = -1,
+
+    /// Threads are cooperative, so without them, nothing can request it.
+    pub const is_supported = builtin.os.tag == .wasip3 and !builtin.single_threaded;
+
+    threadlocal var active: ?*Interrupt = null;
+
+    /// libc has a copy of this file, and of `active`. `State.active_interrupt_fn` lets it use the one that is set.
+    fn getActive() callconv(.c) ?*Interrupt {
+        return active;
+    }
+
+    /// The interrupt must stay valid until `end`.
+    pub fn begin(interrupt: *Interrupt) void {
+        interrupt.* = .{};
+        active = interrupt;
+        globalState().active_interrupt_fn = &getActive;
+    }
+
+    pub fn end() void {
+        active = null;
+    }
+
+    /// The thread of this interrupt must be between `begin` and `end`.
+    pub fn request(interrupt: *Interrupt) void {
+        interrupt.requested = true;
+        if (interrupt.node) |node| {
+            // Otherwise, `futexWake` has already ended the wait.
+            if (!node.woken) {
+                waitlistRemove(&globalState().futex_buckets[futexBucketIndex(node.addr)], node);
+                node.woken = true;
+                resumeWaiter(node);
+            }
+        }
+        if (interrupt.wake_slot) |slot| signalWakeFuture(slot);
+    }
+
+    inline fn get() ?*Interrupt {
+        if (!is_supported) return null;
+        const active_fn = globalState().active_interrupt_fn orelse return null;
+        return active_fn();
+    }
+
+    inline fn isRequested() bool {
+        return if (get()) |interrupt| interrupt.requested else false;
+    }
+
+    /// Returns the place for the writable end of the future that ends the wait, if there has to be one.
+    inline fn startWait(wake_slot: ?*i32) ?*i32 {
+        const interrupt = get() orelse return wake_slot;
+        interrupt.wake_slot = wake_slot orelse &interrupt.wake_tx;
+        return interrupt.wake_slot;
+    }
+
+    inline fn endWait() void {
+        if (get()) |interrupt| interrupt.wake_slot = null;
+    }
+
+    /// The error for a wait that did not end with a result.
+    inline fn errnoOr(other: wasi.errno_t) wasi.errno_t {
+        return if (isRequested()) .INTR else other;
+    }
+};
+
 /// For programs that only sleep, so that they do not need all of `poll_oneoff`.
 pub fn waitClock(clock_id: wasi.clockid_t, timeout_ns: u64, is_abstime: bool) void {
-    awaitAsyncCall(startClockWait(clock_id, timeout_ns, is_abstime));
+    _ = awaitAsyncCallInterruptible(startClockWait(clock_id, timeout_ns, is_abstime));
 }
 
 fn startClockWait(clock_id: wasi.clockid_t, timeout_ns: u64, is_abstime: bool) i32 {
@@ -1334,7 +1411,10 @@ pub fn futexWait(addr: *const u32, expect: u32) FutexWaitResult {
         .addr = @intFromPtr(addr),
     };
     waitlistPushBack(bucket, &node);
+    const interrupt = Interrupt.get();
+    if (interrupt) |i| i.node = &node;
     _ = threadSuspend();
+    if (interrupt) |i| i.node = null;
     if (!node.woken) {
         waitlistRemove(bucket, &node);
     }
@@ -1387,6 +1467,11 @@ pub fn futexTimedWait(
         .addr = @intFromPtr(addr),
     };
     waitlistPushBack(bucket, &node);
+    const interrupt = Interrupt.get();
+    if (interrupt) |i| i.node = &node;
+    defer if (interrupt) |i| {
+        i.node = null;
+    };
 
     const ws = waitable_set.new();
     waitable.join(rx, ws);
@@ -1471,21 +1556,26 @@ pub fn futexWake(addr: *const u32, max_waiters: u32, yield_to_last: bool) u32 {
         node.prev = null;
         node.next = null;
         if (comptime builtin.os.tag == .wasip3) {
-            if (node.kind == 0) {
-                if (next == null and yield_to_last) {
-                    _ = threadYieldThenResume(node.tid_or_future);
-                } else {
-                    threadResumeLater(node.tid_or_future);
-                }
+            if (node.kind == 0 and next == null and yield_to_last) {
+                _ = threadYieldThenResume(node.tid_or_future);
             } else {
-                const dummy: u8 = 0;
-                _ = future_u8.@"write-async"(node.tid_or_future, &dummy);
+                resumeWaiter(node);
             }
         }
         woken += 1;
         wake_cur = next;
     }
     return woken;
+}
+
+/// The node must not be in a list any more.
+fn resumeWaiter(node: *const WaitNode) void {
+    if (node.kind == 0) {
+        threadResumeLater(node.tid_or_future);
+    } else {
+        const dummy: u8 = 0;
+        _ = future_u8.@"write-async"(node.tid_or_future, &dummy);
+    }
 }
 
 fn acquireWaitableSet() i32 {
@@ -1564,6 +1654,13 @@ pub fn awaitAsyncCall(callstatus: i32) void {
         waitable.join(subtask_handle, 0);
         subtask.drop(subtask_handle);
     }
+}
+
+/// Returns false if the call was canceled because of an interrupt.
+fn awaitAsyncCallInterruptible(callstatus: i32) bool {
+    if (Interrupt.get() != null) return awaitSubtaskTimed(callstatus, false, 0, null);
+    awaitAsyncCall(callstatus);
+    return true;
 }
 
 pub fn cliErrorCodeToErrno(code: u8) wasi.errno_t {
@@ -2317,6 +2414,8 @@ pub const State = extern struct {
     fd_lock_wait_fn: ?*const fn (*const u32, u32) FutexWaitResult = null,
     fd_lock_wake_fn: ?*const fn (*const u32, u32, bool) u32 = null,
     sock_ops: ?*const SockOps = null,
+    /// Null until something can be interrupted.
+    active_interrupt_fn: ?*const fn () callconv(.c) ?*Interrupt = null,
     /// For the next `poll_oneoff`, see `pollWaitables`.
     poll_waitables: ?[*]PollWaitable = null,
     poll_waitables_len: usize = 0,
@@ -2522,19 +2621,29 @@ fn tryLockWord(word: *u32) bool {
 }
 
 fn lockWord(word: *u32) void {
-    const wait_fn = globalState().fd_lock_wait_fn orelse return;
+    _ = lockWordInner(word, null);
+}
+
+/// Returns false without the lock if there was an interrupt.
+fn lockWordInterruptible(word: *u32) bool {
+    return lockWordInner(word, Interrupt.get());
+}
+
+fn lockWordInner(word: *u32, interrupt: ?*const Interrupt) bool {
+    const wait_fn = globalState().fd_lock_wait_fn orelse return true;
     if (word.* == 0) {
         word.* = 1;
-        return;
+        return true;
     }
     while (true) {
         if (word.* == 0) {
             // Preserve contended state (2) on slow-path acquire so any remaining
             // queued waiters are woken when this thread unlocks.
             word.* = 2;
-            return;
+            return true;
         }
         word.* = 2;
+        if (interrupt) |i| if (i.requested) return false;
         _ = wait_fn(word, 2);
     }
 }
@@ -3169,9 +3278,18 @@ pub fn fd_read(
             if (iov.len == 0) continue;
 
             const peek = &globalState().stdin_peek;
-            lockWord(&peek.lock);
+            if (!lockWordInterruptible(&peek.lock)) return .INTR;
             defer unlockWord(&peek.lock);
             endAsyncPoll(&peek.poll);
+            // The next read gets the input if this one is interrupted, as in `poll`.
+            while (Interrupt.get() != null) {
+                if (!peek.ready()) {
+                    const waited = waitWaitableTimed(peek.stream, 0, null);
+                    if (!waited.ready) return .INTR;
+                    peek.finish(waited.payload);
+                }
+                if (peek.read(iov.base[0..iov.len], nread)) |err| return err;
+            }
             if (peek.read_fn) |read| {
                 if (read(peek, iov.base[0..iov.len], nread)) |err| return err;
             }
@@ -4186,7 +4304,10 @@ fn signalWakeFuture(slot: *i32) void {
 }
 
 fn waitWaitableTimed(handle: i32, timeout_ns: u64, wake_slot: ?*i32) struct { ready: bool, payload: u32 } {
-    const use_wake = wake_slot != null and globalState().fd_lock_wait_fn != null;
+    if (Interrupt.isRequested()) return .{ .ready = false, .payload = 0 };
+    const slot = Interrupt.startWait(wake_slot);
+    defer Interrupt.endWait();
+    const use_wake = slot != null and globalState().fd_lock_wait_fn != null;
     if (timeout_ns == 0 and !use_wake) {
         return .{ .ready = true, .payload = waitReady(handle) };
     }
@@ -4220,7 +4341,7 @@ fn waitWaitableTimed(handle: i32, timeout_ns: u64, wake_slot: ?*i32) struct { re
             future_u8.@"drop-writable"(wake_tx);
             return .{ .ready = false, .payload = 0 };
         }
-        wake_slot.?.* = wake_tx;
+        slot.?.* = wake_tx;
     }
 
     const active_task = getActiveTask();
@@ -4271,7 +4392,7 @@ fn waitWaitableTimed(handle: i32, timeout_ns: u64, wake_slot: ?*i32) struct { re
         subtask.drop(clock_subtask);
     }
     if (wake_rx >= 0) {
-        if (wake_slot.?.* == wake_tx) wake_slot.?.* = -1;
+        if (slot.?.* == wake_tx) slot.?.* = -1;
         var signal_consumed = woke_by_signal;
         if (!woke_by_signal) {
             const crc = futureU8CancelRead(wake_rx);
@@ -4314,7 +4435,7 @@ fn awaitSubtaskTimed(callstatus: i32, nonblocking: bool, timeout_ns: u64, wake_s
     if ((ustatus & 0xf) == 2) return true;
     const sub_h: i32 = @intCast(ustatus >> 4);
 
-    if (nonblocking) {
+    if (nonblocking or Interrupt.isRequested()) {
         const polled = pollWaitableOnce(sub_h);
         if (polled.ready) {
             subtask.drop(sub_h);
@@ -4325,7 +4446,9 @@ fn awaitSubtaskTimed(callstatus: i32, nonblocking: bool, timeout_ns: u64, wake_s
         return (crc & 0xf) == 2;
     }
 
-    const use_wake = wake_slot != null and globalState().fd_lock_wait_fn != null;
+    const slot = Interrupt.startWait(wake_slot);
+    defer Interrupt.endWait();
+    const use_wake = slot != null and globalState().fd_lock_wait_fn != null;
     if (timeout_ns == 0 and !use_wake) {
         awaitAsyncCall(callstatus);
         return true;
@@ -4366,7 +4489,7 @@ fn awaitSubtaskTimed(callstatus: i32, nonblocking: bool, timeout_ns: u64, wake_s
             subtask.drop(sub_h);
             return (crc & 0xf) == 2;
         }
-        wake_slot.?.* = wake_tx;
+        slot.?.* = wake_tx;
     }
 
     const active_task = getActiveTask();
@@ -4422,7 +4545,7 @@ fn awaitSubtaskTimed(callstatus: i32, nonblocking: bool, timeout_ns: u64, wake_s
         subtask.drop(clock_subtask);
     }
     if (wake_rx >= 0) {
-        if (wake_slot.?.* == wake_tx) wake_slot.?.* = -1;
+        if (slot.?.* == wake_tx) slot.?.* = -1;
         var signal_consumed = woke_by_signal;
         if (!woke_by_signal) {
             const crc = futureU8CancelRead(wake_rx);
@@ -4456,7 +4579,7 @@ fn finishPendingTcpConnect(sock: *SocketState, block: bool) wasi.errno_t {
     if (sock.conn_waiting) {
         if (!block) return .INPROGRESS;
         // Another cooperative thread owns the connect subtask; wait for it to finish.
-        lockWord(&sock.conn_lock);
+        if (!lockWordInterruptible(&sock.conn_lock)) return .INTR;
         unlockWord(&sock.conn_lock);
         if (sock.connect_subtask < 0) {
             return switch (sock.state) {
@@ -4484,12 +4607,12 @@ fn finishPendingTcpConnect(sock: *SocketState, block: bool) wasi.errno_t {
     if (block) {
         const completed = awaitSubtaskTimed(@intCast((@as(u32, @intCast(sub_h)) << 4) | 1), false, sock.sndtimeo_ns, null);
         if (!completed) {
-            // Timed out: connect_subtask was already cancelled and dropped by awaitSubtaskTimed.
+            // Timed out or interrupted: connect_subtask was already cancelled and dropped by awaitSubtaskTimed.
             sock.connect_subtask = -1;
             sock.state = .closed;
             sock.pending_error = @backingInt(wasi.errno_t.TIMEDOUT);
             endInactivePolls(sock);
-            return .TIMEDOUT;
+            return Interrupt.errnoOr(.TIMEDOUT);
         }
     } else {
         const polled = pollWaitableOnce(sub_h);
@@ -4695,7 +4818,7 @@ fn sockAcceptState(
     if (sock.nonblocking) {
         if (!tryLockWord(&sock.rd_lock)) return .AGAIN;
     } else {
-        lockWord(&sock.rd_lock);
+        if (!lockWordInterruptible(&sock.rd_lock)) return .INTR;
     }
     defer unlockWord(&sock.rd_lock);
     endAsyncPoll(&sock.rd_poll);
@@ -4725,7 +4848,7 @@ fn sockAcceptState(
                     rc = waited.payload;
                 } else {
                     const crc = streamTcpCancelRead(sock.listen_stream);
-                    if ((crc & 0xf) == 2 and (crc >> 4) == 0) return .AGAIN;
+                    if ((crc & 0xf) == 2 and (crc >> 4) == 0) return Interrupt.errnoOr(.AGAIN);
                     rc = crc;
                 }
             }
@@ -4806,7 +4929,7 @@ fn sockRecvState(
         if (is_nb) {
             if (!tryLockWord(&sock.rd_lock)) return .AGAIN;
         } else {
-            lockWord(&sock.rd_lock);
+            if (!lockWordInterruptible(&sock.rd_lock)) return .INTR;
         }
         defer unlockWord(&sock.rd_lock);
         endAsyncPoll(&sock.rd_poll);
@@ -4823,7 +4946,7 @@ fn sockRecvState(
             sock.udp_recv_ret = @splat(0);
             const cs = sockets_types.@"[method]udp-socket.receive"(sock.handle, &sock.udp_recv_ret);
             if (!awaitSubtaskTimed(cs, is_nb, sock.rcvtimeo_ns, &sock.rd_wake_tx)) {
-                return if (sock.rd_closed) .SUCCESS else .AGAIN;
+                return if (sock.rd_closed) .SUCCESS else Interrupt.errnoOr(.AGAIN);
             }
             const dec_err = decodeUdpRecvRet(sock);
             if (sock.rd_closed) {
@@ -4871,7 +4994,7 @@ fn sockRecvState(
     if (is_nb) {
         if (!tryLockWord(&sock.rd_lock)) return .AGAIN;
     } else {
-        lockWord(&sock.rd_lock);
+        if (!lockWordInterruptible(&sock.rd_lock)) return .INTR;
     }
     defer unlockWord(&sock.rd_lock);
     endAsyncPoll(&sock.rd_poll);
@@ -4977,7 +5100,7 @@ fn sockRecvState(
                                 return .SUCCESS;
                             }
                             if (sock.peek_len > 0) break;
-                            return .AGAIN;
+                            return Interrupt.errnoOr(.AGAIN);
                         }
                         rc = crc;
                     }
@@ -5115,7 +5238,7 @@ fn sockRecvState(
                             out_read.* = total;
                             return .SUCCESS;
                         }
-                        return .AGAIN;
+                        return Interrupt.errnoOr(.AGAIN);
                     }
                     rc = crc;
                 }
@@ -5186,7 +5309,7 @@ fn sockSendState(
         if (is_nb) {
             if (!tryLockWord(&sock.wr_lock)) return .AGAIN;
         } else {
-            lockWord(&sock.wr_lock);
+            if (!lockWordInterruptible(&sock.wr_lock)) return .INTR;
         }
         defer unlockWord(&sock.wr_lock);
 
@@ -5242,7 +5365,7 @@ fn sockSendState(
         var ret: [20]u8 align(4) = @splat(0);
         const cs = sockets_types.@"[method]udp-socket.send"(&params, &ret);
         if (!awaitSubtaskTimed(cs, is_nb, sock.sndtimeo_ns, null)) {
-            return .AGAIN;
+            return Interrupt.errnoOr(.AGAIN);
         }
         if (ret[0] != 0) {
             const raw_code = ret[4];
@@ -5272,7 +5395,7 @@ fn sockSendState(
     if (is_nb) {
         if (!tryLockWord(&sock.wr_lock)) return .AGAIN;
     } else {
-        lockWord(&sock.wr_lock);
+        if (!lockWordInterruptible(&sock.wr_lock)) return .INTR;
     }
     defer unlockWord(&sock.wr_lock);
     endAsyncPoll(&sock.wr_poll);
@@ -5357,7 +5480,7 @@ fn sockSendState(
                                 out_written.* = total;
                                 return .SUCCESS;
                             }
-                            return .AGAIN;
+                            return Interrupt.errnoOr(.AGAIN);
                         }
                         rc = crc;
                     }
@@ -7725,7 +7848,8 @@ pub fn resolveAddressesFiltered(
     out_count.* = 0;
     if (name.len == 0 or !std.unicode.utf8ValidateSlice(name)) return .invalid_argument;
     var ret: [20]u8 align(4) = @splat(0);
-    awaitAsyncCall(sockets_lookup.@"resolve-addresses"(name.ptr, name.len, &ret));
+    const callstatus = sockets_lookup.@"resolve-addresses"(name.ptr, name.len, &ret);
+    if (!awaitAsyncCallInterruptible(callstatus)) return .other;
     if (ret[0] != 0) {
         const raw_code = ret[4];
         freeLookupErrorPayload(ret[4..20]);

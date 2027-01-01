@@ -515,17 +515,24 @@ fn fcntlWasi(fd: c_int, cmd: c_int, ...) callconv(.c) c_int {
     const O_RDWR = 0x14000000;
     const O_SEARCH = 0x08000000;
 
+    // As on other systems, `EBADF` comes before all other errors.
+    var fds: wasi.fdstat_t = undefined;
+    const fdstat_error: E = if (socketOps(fd)) |ops|
+        ops.fdstat_get(fd, &fds)
+    else
+        wasi.fd_fdstat_get(@intCast(fd), &fds);
+    if (fdstat_error == .BADF) {
+        setErrno(.BADF);
+        return -1;
+    }
+
     switch (cmd) {
         F_GETFD => return FD_CLOEXEC,
         F_SETFD => return 0,
         F_GETFL => {
-            var fds: wasi.fdstat_t = undefined;
-            switch (if (socketOps(fd)) |ops| ops.fdstat_get(fd, &fds) else wasi.fd_fdstat_get(@intCast(fd), &fds)) {
-                .SUCCESS => {},
-                else => |e| {
-                    setErrno(e);
-                    return -1;
-                },
+            if (fdstat_error != .SUCCESS) {
+                setErrno(fdstat_error);
+                return -1;
             }
 
             var oflags: c_int = @intCast(@as(u16, @bitCast(fds.fs_flags)));
@@ -545,7 +552,8 @@ fn fcntlWasi(fd: c_int, cmd: c_int, ...) callconv(.c) c_int {
             var ap = @cVaStart();
             const flags_arg = @cVaArg(&ap, c_int);
             @cVaEnd(&ap);
-            const fs_flags: wasi.fdflags_t = @bitCast(@as(u16, @truncate(@as(u32, @bitCast(flags_arg)) & 0xfff)));
+            // Ignores unknown flags, as on Linux. Hosts can trap if they get one.
+            const fs_flags: wasi.fdflags_t = @bitCast(@as(u16, @truncate(@as(u32, @bitCast(flags_arg)) & 0x1f)));
             switch (if (socketOps(fd)) |ops| ops.fdstat_set_flags(fd, fs_flags) else wasi.fd_fdstat_set_flags(@intCast(fd), fs_flags)) {
                 .SUCCESS => return 0,
                 else => |e| {

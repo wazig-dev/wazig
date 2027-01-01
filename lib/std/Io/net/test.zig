@@ -491,6 +491,48 @@ test "cancel accept" {
     try io.sleep(.fromNanoseconds(1), .awake);
 }
 
+test "cancel reading and receiving" {
+    const io = testing.io;
+    const localhost: net.IpAddress = .{ .ip4 = .loopback(0) };
+    const S = struct {
+        fn read(stream: net.Stream) net.Stream.Reader.Error!void {
+            var buffer: [1]u8 = undefined;
+            var reader = stream.reader(io, &buffer);
+            _ = reader.interface.takeByte() catch return reader.err.?;
+        }
+        fn receive(socket: *const net.Socket) net.Socket.ReceiveError!void {
+            var buffer: [1]u8 = undefined;
+            _ = try socket.receive(io, &buffer);
+        }
+    };
+
+    var server = localhost.listen(io, .{}) catch |err| switch (err) {
+        error.NetworkDown => return error.SkipZigTest,
+        else => |e| return e,
+    };
+    defer server.deinit(io);
+    const client = try server.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    const connection = try server.accept(io);
+    defer connection.close(io);
+    const socket = try localhost.bind(io, .{ .mode = .dgram });
+    defer socket.close(io);
+
+    var read = io.concurrent(S.read, .{connection}) catch |err| switch (err) {
+        error.ConcurrencyUnavailable => return error.SkipZigTest,
+    };
+    defer read.cancel(io) catch {};
+    var receive = io.concurrent(S.receive, .{&socket}) catch |err| switch (err) {
+        error.ConcurrencyUnavailable => return error.SkipZigTest,
+    };
+    defer receive.cancel(io) catch {};
+
+    // Most likely, both tasks wait then.
+    try io.sleep(.fromMilliseconds(10), .awake);
+    try testing.expectError(error.Canceled, read.cancel(io));
+    try testing.expectError(error.Canceled, receive.cancel(io));
+}
+
 test "UDP send and receive" {
     const io = testing.io;
     const localhost: net.IpAddress = .{ .ip4 = .loopback(0) };

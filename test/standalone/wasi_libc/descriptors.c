@@ -7,6 +7,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <wasi/libc.h>
 
 #ifdef __wasip3__
 #include <arpa/inet.h>
@@ -36,6 +37,23 @@ static int access_mode(int fd) {
     return flags & O_ACCMODE;
 }
 
+/// Programs find out with `F_GETFD` whether a descriptor is open.
+static void check_open(int fd) {
+    CHECK(fcntl(fd, F_GETFD) == FD_CLOEXEC && fcntl(fd, F_SETFD, FD_CLOEXEC) == 0);
+    CHECK_FAILS(fcntl(fd, 12345), EINVAL);
+}
+
+static void check_not_open(int fd) {
+    struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+    CHECK_FAILS(fcntl(fd, F_GETFD), EBADF);
+    CHECK_FAILS(fcntl(fd, F_SETFD, FD_CLOEXEC), EBADF);
+    CHECK_FAILS(fcntl(fd, F_GETFL), EBADF);
+    CHECK_FAILS(fcntl(fd, F_SETFL, 0), EBADF);
+    CHECK_FAILS(fcntl(fd, F_SETFL, -1), EBADF);
+    CHECK_FAILS(fcntl(fd, F_SETLK, &lock), EBADF);
+    CHECK_FAILS(fcntl(fd, 12345), EBADF);
+}
+
 static void check_content(int fd) {
     char buffer[8];
     CHECK(lseek(fd, 0, SEEK_SET) == 0 && read(fd, buffer, sizeof(buffer)) == 5 && memcmp(buffer, "hello", 5) == 0);
@@ -55,12 +73,35 @@ static void test_access_modes(void) {
     for (int i = 0; i < 3; i++) {
         int fd = open(path, modes[i]);
         CHECK(fd >= 0 && access_mode(fd) == modes[i]);
-        CHECK(fcntl(fd, F_SETFL, O_APPEND) == 0 && fcntl(fd, F_GETFL) == (modes[i] | O_APPEND) && close(fd) == 0);
+        // It ignores flags that do not exist.
+        CHECK(fcntl(fd, F_SETFL, O_APPEND | 0x7fe0) == 0 && fcntl(fd, F_GETFL) == (modes[i] | O_APPEND));
+        CHECK(close(fd) == 0);
     }
     int folder = open("/files", O_RDONLY | O_DIRECTORY);
     CHECK(folder >= 0 && access_mode(folder) == O_RDONLY && close(folder) == 0);
     CHECK(access_mode(STDIN_FILENO) == O_RDONLY);
     CHECK(access_mode(STDOUT_FILENO) == O_WRONLY && access_mode(STDERR_FILENO) == O_WRONLY);
+}
+
+static void test_is_open(void) {
+    // The first folder has the descriptor 3.
+    for (int fd = 0; fd < 4; fd++) check_open(fd);
+    int file = open(path, O_RDONLY), other = open(path, O_WRONLY), folder = open("/files", O_RDONLY | O_DIRECTORY);
+    CHECK(file >= 0 && other >= 0 && folder >= 0);
+    check_open(file);
+    check_open(other);
+    check_open(folder);
+    CHECK(close(folder) == 0);
+    check_not_open(folder);
+    CHECK(__wasilibc_fd_renumber(file, other) == 0);
+    check_not_open(file);
+    check_open(other);
+    check_content(other);
+    CHECK(close(other) == 0);
+    check_not_open(other);
+    check_not_open(-1);
+    check_not_open(1000);
+    check_not_open(2000000000);
 }
 
 #ifdef __wasip3__
@@ -75,7 +116,9 @@ static void test_sockets(void) {
     struct pollfd input = {.fd = in, .events = POLLIN};
     CHECK(poll(&input, 1, -1) == 1 && input.revents == POLLIN);
     CHECK(recv(in, &byte, 1, 0) == 1 && byte == 'x');
+    check_open(in);
     CHECK(close(in) == 0 && close(out) == 0);
+    check_not_open(in);
     CHECK_FAILS(recv(in, &byte, 1, 0), EBADF);
 }
 #endif
@@ -108,7 +151,7 @@ static void test_close(int fd) {
     CHECK_FAILS(read(fd, &byte, 1), EBADF);
     CHECK_FAILS(write(fd, "x", 1), EBADF);
     CHECK_FAILS(fstat(fd, &info), EBADF);
-    CHECK_FAILS(fcntl(fd, F_GETFL), EBADF);
+    check_not_open(fd);
     errno = 0;
     CHECK(!isatty(fd) && errno == EBADF);
 #ifdef __wasip3__
@@ -116,6 +159,7 @@ static void test_close(int fd) {
     // On Preview 1, the host decides which descriptor is next. Here, it is the lowest one.
     CHECK(socket(AF_INET, SOCK_DGRAM, 0) == fd && close(fd) == 0);
     CHECK(open(path, O_RDWR) == fd);
+    check_open(fd);
     check_content(fd);
     if (fd == STDOUT_FILENO) {
         // The file already has this content.
@@ -130,6 +174,7 @@ int main(int argc, char **argv) {
     test_terminal(argc > 1);
     test_access_modes();
     test_many();
+    test_is_open();
     puts("ok");
     fflush(stdout);
     // The last one is for messages.

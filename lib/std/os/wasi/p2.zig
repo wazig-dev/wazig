@@ -16,6 +16,15 @@ pub extern "wasi:cli/stdin@0.2.6" fn @"get-stdin"() i32;
 pub extern "wasi:cli/stdout@0.2.6" fn @"get-stdout"() i32;
 pub extern "wasi:cli/stderr@0.2.6" fn @"get-stderr"() i32;
 
+// wasi:cli/terminal-*@0.2.6
+pub const terminal = struct {
+    pub extern "wasi:cli/terminal-stdin@0.2.6" fn @"get-terminal-stdin"(ret_area: *[2]i32) void;
+    pub extern "wasi:cli/terminal-stdout@0.2.6" fn @"get-terminal-stdout"(ret_area: *[2]i32) void;
+    pub extern "wasi:cli/terminal-stderr@0.2.6" fn @"get-terminal-stderr"(ret_area: *[2]i32) void;
+    pub extern "wasi:cli/terminal-input@0.2.6" fn @"[resource-drop]terminal-input"(handle: i32) void;
+    pub extern "wasi:cli/terminal-output@0.2.6" fn @"[resource-drop]terminal-output"(handle: i32) void;
+};
+
 // wasi:cli/environment@0.2.6
 pub extern "wasi:cli/environment@0.2.6" fn @"get-arguments"(ret_area: *anyopaque) void;
 pub extern "wasi:cli/environment@0.2.6" fn @"get-environment"(ret_area: *anyopaque) void;
@@ -961,6 +970,23 @@ fn isStdStream(fd: wasi.fd_t) bool {
     return fd >= 0 and fd <= 2 and !closed_streams[@intCast(fd)];
 }
 
+/// If this is not a terminal, WASI does not tell what it is.
+fn stdStreamFiletype(fd: wasi.fd_t) wasi.filetype_t {
+    var ret: [2]i32 = .{ 0, 0 };
+    switch (fd) {
+        0 => terminal.@"get-terminal-stdin"(&ret),
+        1 => terminal.@"get-terminal-stdout"(&ret),
+        else => terminal.@"get-terminal-stderr"(&ret),
+    }
+    if (ret[0] & 0xff == 0) return .UNKNOWN;
+    if (fd == 0) {
+        terminal.@"[resource-drop]terminal-input"(ret[1]);
+    } else {
+        terminal.@"[resource-drop]terminal-output"(ret[1]);
+    }
+    return .CHARACTER_DEVICE;
+}
+
 /// Returns null for the standard streams too.
 fn getFdEntry(fd: wasi.fd_t) ?*FdEntry {
     initPreopens();
@@ -1256,7 +1282,7 @@ pub fn fd_datasync(fd: wasi.fd_t) callconv(.c) wasi.errno_t {
 pub fn fd_fdstat_get(fd: wasi.fd_t, buf: *wasi.fdstat_t) callconv(.c) wasi.errno_t {
     if (isStdStream(fd)) {
         buf.* = .{
-            .fs_filetype = .CHARACTER_DEVICE,
+            .fs_filetype = stdStreamFiletype(fd),
             .fs_flags = .{},
             .fs_rights_base = if (fd == 0) .{ .FD_READ = true } else .{ .FD_WRITE = true },
             .fs_rights_inheriting = .{},
@@ -1337,7 +1363,7 @@ pub fn fd_filestat_get(fd: wasi.fd_t, buf: *wasi.filestat_t) callconv(.c) wasi.e
         buf.* = .{
             .dev = 0,
             .ino = 0,
-            .filetype = .CHARACTER_DEVICE,
+            .filetype = stdStreamFiletype(fd),
             .nlink = 1,
             .size = 0,
             .atim = 0,

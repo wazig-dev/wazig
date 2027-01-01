@@ -430,6 +430,8 @@ fn waitQueueParked(io: Io, q: *Io.TypeErasedQueue, list: enum { getters, putters
         };
         q.mutex.unlock(io);
         if (parked) return;
+        // Here, a thread only runs while the others wait or yield.
+        if (builtin.os.tag == .wasip3) std.Thread.yield() catch {};
         std.atomic.spinLoopHint();
     }
 }
@@ -762,6 +764,8 @@ test "tasks spawned in group after Group.cancel are canceled" {
     group.concurrent(io, global.blockUntilCanceled, .{io}) catch |err| switch (err) {
         error.ConcurrencyUnavailable => return error.SkipZigTest,
     };
+    // `waitThenSpawn` is not canceled, so it must not run the task for `async` itself. With few CPUs, it would.
+    std.testing.io_instance.setAsyncLimit(.unlimited);
     try io.sleep(.fromMilliseconds(10), .awake); // let that first sleep start up
     try group.concurrent(io, global.waitThenSpawn, .{ io, &group });
 }

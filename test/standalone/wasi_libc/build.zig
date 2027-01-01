@@ -55,6 +55,7 @@ pub fn build(b: *std.Build) void {
 
     addPosixTests(b, optimize, files.getDirectory(), link_step, run_step);
     addDescriptorsTests(b, optimize, files.getDirectory(), link_step, run_step);
+    addCancelTests(b, optimize, link_step, run_step);
     addTimerTests(b, optimize, link_step, run_step);
     addMathTests(b, optimize, link_step, run_step);
     addArgumentsTests(b, optimize, link_step, run_step);
@@ -777,30 +778,76 @@ fn addDescriptorsTests(
     run_step: *std.Build.Step,
 ) void {
     for ([_]std.Target.Os.Tag{ .wasi, .wasip2, .wasip3 }) |os_tag| {
-        const exe = b.addExecutable(.{
-            .name = b.fmt("descriptors-{t}", .{os_tag}),
-            .root_module = b.createModule(.{
-                .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = os_tag }),
-                .optimize = optimize,
-                .link_libc = true,
-            }),
-        });
-        exe.root_module.addCSourceFile(.{ .file = b.path("descriptors.c") });
-        link_step.dependOn(&exe.step);
+        for ([_]bool{ false, true }) |link_libc| {
+            const exe = b.addExecutable(.{
+                .name = b.fmt("{s}-{t}", .{ if (link_libc) "descriptors" else "terminal", os_tag }),
+                .root_module = b.createModule(.{
+                    .root_source_file = if (link_libc) null else b.path("terminal.zig"),
+                    .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = os_tag }),
+                    .optimize = optimize,
+                    .link_libc = link_libc,
+                }),
+            });
+            if (link_libc) exe.root_module.addCSourceFile(.{ .file = b.path("descriptors.c") });
+            link_step.dependOn(&exe.step);
 
-        const run = b.addSystemCommand(&wasmtime_preview3);
-        const run_in_terminal = b.addSystemCommand(&([_][]const u8{
-            "python3", "-c", "import os, pty, sys; sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))",
-        } ++ wasmtime_preview3));
-        for ([_]*std.Build.Step.Run{ run, run_in_terminal }) |step| {
-            step.addArg("--dir");
-            step.addDirectoryArg2(files, .{ .suffix = "::/files" });
-            step.addArtifactArg(exe);
-            run_step.dependOn(&step.step);
+            const run = b.addSystemCommand(&wasmtime_preview3);
+            const run_in_terminal = b.addSystemCommand(&([_][]const u8{
+                "python3", "-c", "import os, pty, sys; sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))",
+            } ++ wasmtime_preview3));
+            for ([_]*std.Build.Step.Run{ run, run_in_terminal }) |step| {
+                step.addArg("--dir");
+                step.addDirectoryArg2(files, .{ .suffix = "::/files" });
+                step.addArtifactArg(exe);
+                run_step.dependOn(&step.step);
+            }
+            run.expectStdOutEqual("ok\n");
+            run_in_terminal.addArg("terminal");
+            run_in_terminal.expectStdOutEqual("ok\r\n");
         }
-        run.expectStdOutEqual("ok\n");
-        run_in_terminal.addArg("terminal");
-        run_in_terminal.expectStdOutEqual("ok\r\n");
+    }
+}
+
+fn addCancelTests(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    link_step: *std.Build.Step,
+    run_step: *std.Build.Step,
+) void {
+    for ([_]std.Target.Cpu.Arch{ .wasm32, .wasm64 }) |cpu_arch| {
+        for ([_]bool{ false, true }) |link_libc| {
+            const exe = b.addExecutable(.{
+                .name = b.fmt("cancel-{t}{s}", .{ cpu_arch, if (link_libc) "-libc" else "" }),
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("cancel.zig"),
+                    .target = b.resolveTargetQuery(.{ .cpu_arch = cpu_arch, .os_tag = .wasip3 }),
+                    .optimize = optimize,
+                    .link_libc = link_libc,
+                    .single_threaded = false,
+                }),
+                // `std.Thread` needs this on Preview 3.
+                .use_llvm = false,
+            });
+            link_step.dependOn(&exe.step);
+
+            // The program creates the file `ready` when it wants to have the input.
+            const run = b.addSystemCommand(&.{
+                "sh", "-c",
+                \\exe=$1; shift
+                \\dir=$(mktemp -d) || exit 1
+                \\(until [ -e "$dir/ready" ]; do sleep 0.1; done; echo input) |
+                \\    { "$@" --dir "$dir::/" "$exe"; status=$?; touch "$dir/ready"; exit $status; }
+                \\status=$?; rm -r "$dir"; exit $status
+                ,
+                "sh",
+            });
+            run.addArtifactArg(exe);
+            run.addArgs(&wasmtime_preview3);
+            // A task that can't be canceled waits forever.
+            run.addArgs(&.{ "-W", "component-model-threading=y,component-model-memory64=y,timeout=60s" });
+            run.expectStdOutEqual("ok\n");
+            run_step.dependOn(&run.step);
+        }
     }
 }
 

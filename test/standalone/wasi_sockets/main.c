@@ -603,6 +603,7 @@ static int bound_socket(struct sockaddr_in *address) {
     socklen_t length = sizeof(*address);
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     check(fd >= 0 && bind(fd, (struct sockaddr *)address, length) == 0, "bind socket");
+    check(fcntl(fd, F_GETFD) == FD_CLOEXEC && fcntl(fd, F_SETFD, FD_CLOEXEC) == 0, "F_GETFD socket");
     check(getsockname(fd, (struct sockaddr *)address, &length) == 0, "bound address");
     return fd;
 }
@@ -636,10 +637,13 @@ static void test_replace_socket(void) {
             errno = 0;
             check(close(file) == -1 && errno == EBADF, "old descriptor of file");
             check_replaced_socket(fd, &address);
+            check(fcntl(fd, F_GETFD) == FD_CLOEXEC, "F_GETFD replaced socket");
             check(close(fd) == 0, "close replaced socket");
         }
         errno = 0;
         check(close(fd) == -1 && errno == EBADF, "replaced socket is closed");
+        errno = 0;
+        check(fcntl(fd, F_GETFD) == -1 && errno == EBADF, "F_GETFD closed socket");
     }
 
     // These change nothing.

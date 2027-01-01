@@ -46,6 +46,8 @@ static void check_closed(int fd) {
     CHECK_FAILS(fstat(fd, &info), EBADF);
     CHECK_FAILS(lseek(fd, 0, SEEK_CUR), EBADF);
     CHECK_FAILS(fcntl(fd, F_GETFL), EBADF);
+    CHECK_FAILS(fcntl(fd, F_GETFD), EBADF);
+    CHECK_FAILS(fcntl(fd, F_SETFD, FD_CLOEXEC), EBADF);
     CHECK(!isatty(fd) && errno == EBADF);
 }
 
@@ -63,6 +65,7 @@ static void test_freopen_after_fclose(void) {
         // Now the descriptor is still open.
         CHECK(freopen("/files/in", "r", stdin) == stdin && getchar() == 'a');
         int fd = fileno(stdin);
+        CHECK(fcntl(fd, F_GETFD) == FD_CLOEXEC);
 #ifndef __wasip1__
         CHECK(fd == STDIN_FILENO);
 #endif
