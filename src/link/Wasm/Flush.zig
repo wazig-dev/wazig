@@ -2141,7 +2141,12 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     // Code section.
     if (functions_len != 0) {
         const header_offset = try reserveVecSectionHeader(gpa, binary_bytes);
-        const section_offset = binary_bytes.items.len - uleb128size(@intCast(functions_len));
+        // The component linker adds a wrapper for each function that the host can call. The positions in debug
+        // information are relative to the start of this section, so the count must not need another byte then.
+        const has_wrappers = f.custom_sections.has_code_positions and wasm.hasCooperativeTls() and
+            function_exports.contains(try wasm.internString(Wasm.component.task_hook_name));
+        const count_len = uleb128size(@intCast(functions_len + if (has_wrappers) function_exports.count() else 0));
+        const section_offset = binary_bytes.items.len - count_len;
 
         for (wasm.functions.keys(), 0..) |resolution, function_index| switch (resolution.unpack(wasm)) {
             .unresolved => unreachable,
@@ -2290,7 +2295,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
 
         if (is_obj) writeRelocValues(wasm, binary_bytes.items[section_offset..], 0, f.code_relocs.items);
 
-        replaceVecSectionHeader(binary_bytes, header_offset, .code, @intCast(functions_len));
+        replaceVecSectionHeaderPadded(binary_bytes, header_offset, .code, @intCast(functions_len), count_len);
         code_section_index = section_index;
         section_index += 1;
     }
@@ -3633,12 +3638,22 @@ fn replaceVecSectionHeader(
     section: std.wasm.Section,
     n_items: u32,
 ) void {
-    const size: u32 = @intCast(bytes.items.len - offset - section_header_reserve_size + uleb128size(n_items));
+    return replaceVecSectionHeaderPadded(bytes, offset, section, n_items, uleb128size(n_items));
+}
+
+fn replaceVecSectionHeaderPadded(
+    bytes: *ArrayList(u8),
+    offset: u32,
+    section: std.wasm.Section,
+    n_items: u32,
+    n_items_len: u32,
+) void {
+    const size: u32 = @intCast(bytes.items.len - offset - section_header_reserve_size + n_items_len);
     var buf: [section_header_reserve_size]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     w.writeByte(@backingInt(section)) catch unreachable;
     w.writeUleb128(size) catch unreachable;
-    w.writeUleb128(n_items) catch unreachable;
+    leb.writeUnsignedExtended(w.writableSlice(n_items_len) catch unreachable, n_items);
     bytes.replaceRangeAssumeCapacity(offset, section_header_reserve_size, w.buffered());
 }
 

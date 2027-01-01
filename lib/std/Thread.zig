@@ -1312,51 +1312,39 @@ const Wasip3ThreadImpl = struct {
         );
     }
 
-    /// For `TaskHook`: the main thread, or a thread that only exists for calls from the host.
+    /// A thread that only exists for calls from the host.
     const HostThread = struct {
         stack: ?*anyopaque = null,
         stack_size: usize = 0,
-        slot_id: i32 = 0,
-        tls_address: usize = 0,
-        next: ?*HostThread = null,
+        slot_id: i32,
+        tls_address: usize,
 
-        var main_thread: HostThread = .{};
-        /// The last one that was created. The main thread is at the end of the list.
-        var last: *HostThread = &main_thread;
-
-        pub fn main() *HostThread {
-            return &main_thread;
-        }
-
-        pub fn current() *HostThread {
-            const slot_id = p3.contextGet1();
-            var td = last;
-            while (td.slot_id != slot_id) td = td.next orelse break;
-            return td;
-        }
+        const TaskHook = std.os.wasi.task_hook.TaskHook(HostThread);
+        var last_slot_id: i32 = 0;
 
         pub fn createForCall() ?*TaskHook.CallThread {
             const allocator = std.heap.wasm_allocator;
             const tls_align = @max(__tls_align(), 1);
-            const tls_memory = allocator.alloc(u8, __tls_size() + tls_align - 1) catch return null;
+            // The address has to be different for each thread, even if there are no variables.
+            const tls_memory = allocator.alloc(u8, @max(__tls_size(), 1) + tls_align - 1) catch return null;
             const thread = allocator.create(TaskHook.CallThread) catch return null;
+            last_slot_id += 1;
             thread.* = .{ .td = .{
-                .slot_id = last.slot_id + 1,
+                .slot_id = last_slot_id,
                 .tls_address = std.mem.alignForward(usize, @intFromPtr(tls_memory.ptr), tls_align),
-                .next = last,
             } };
-            last = &thread.td;
             __wasm_init_tls(@ptrFromInt(thread.td.tls_address));
             return thread;
         }
 
-        const TaskHook = std.os.wasi.task_hook.TaskHook(HostThread);
-
-        // Only programs that can start threads have this. If an object without libc is part of a program with libc, the
-        // one of libc is used.
+        // Only programs that can start threads have these. Several objects of a program can have them, and then all of
+        // them have to use the same ones. If the program links libc, these are the ones of libc, which are not weak.
         comptime {
             @export(&TaskHook.hook, .{ .name = "__wasm_task_hook", .linkage = .weak });
+            @export(&TaskHook.activate, .{ .name = "__wasm_task_hook_activate", .linkage = .weak, .visibility = .hidden });
         }
+
+        extern fn __wasm_task_hook_activate() usize;
     };
     fn threadEntry(raw_thread: usize) callconv(.c) void {
         const td: *CoopThread = @ptrFromInt(raw_thread);
@@ -1488,7 +1476,7 @@ const Wasip3ThreadImpl = struct {
             .arg = @intFromPtr(td),
         };
 
-        HostThread.TaskHook.activate();
+        p3.main_tls_base = HostThread.__wasm_task_hook_activate();
         const tid = p3.spawnCooperativeThread(start_args);
         if (tid < 0) {
             return error.SystemResources;

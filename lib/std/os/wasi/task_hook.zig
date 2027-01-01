@@ -11,9 +11,8 @@
 //! from the other.
 //!
 //! The host only starts synchronous functions, and async functions with a callback, when no other one of these is
-//! running. So they always are the main thread, unless they interrupt it: the destructor of a resource that the program
-//! drops itself, for example. The others are async functions without a callback. They can wait in the middle.
-
+//! running. So they always are the main thread, unless they interrupt it (for example, the destructor of a resource that
+//! the program drops itself), or an async function without a callback is waiting there. Only those can wait in the middle.
 const builtin = @import("builtin");
 const std = @import("std");
 const p3 = std.os.wasi.p3;
@@ -44,65 +43,62 @@ const Interrupted = struct {
     stack_pointer: usize = 0,
     tls_base: usize = 0,
     slot_id: i32 = 0,
-
-    fn save(stack_pointer: usize) Interrupted {
-        return .{ .stack_pointer = stack_pointer, .tls_base = getTlsBase(), .slot_id = p3.contextGet1() };
-    }
-
-    /// Returns the stack pointer.
-    fn restore(interrupted: Interrupted) usize {
-        setTlsBase(interrupted.tls_base);
-        p3.contextSet1(interrupted.slot_id);
-        return interrupted.stack_pointer;
-    }
 };
 
-/// The hook for one implementation of threads. `Thread` needs the fields that are used here, and these functions:
-/// - `main` returns the main thread.
-/// - `current` returns the one whose `slot_id` is in slot 1 of the context, or the main thread.
-/// - `createForCall` returns a new one with thread-local variables but without a stack, or null if there is not enough
-///   memory.
+/// The hook for one implementation of threads. `Thread` needs the fields that are used here. `Thread.createForCall`
+/// returns a new one with thread-local variables but without a stack, or null if there is not enough memory.
 pub fn TaskHook(comptime Thread: type) type {
     return struct {
-        /// How many calls are on the stack of the main thread. Only without other threads, there can be more than one.
-        var main_calls: u32 = 0;
+        /// Whether a call has the stack and the variables of the main thread.
+        var main_is_busy = false;
         /// Where the stack of the main thread starts.
         var main_stack_pointer: usize = 0;
-
-        var main_tls_base: usize = 0;
         var main_interrupted: Interrupted = .{};
 
         /// A thread for calls that can't be on the main thread.
         pub const CallThread = struct {
             td: Thread,
             interrupted: Interrupted = .{},
-            next_idle: ?*CallThread = null,
+            next: ?*CallThread = null,
         };
-        /// Those that no call needs now.
+        var active_threads: ?*CallThread = null;
+        /// Those that no call needs now. They have no stack.
         var idle_threads: ?*CallThread = null;
         var stacks: p3.ShadowStackPool = .{ .max_cached = 4 };
         /// Calls can need a larger stack than other threads, because it is normally the one of the main thread.
-        const max_stack_size = 1024 * 1024;
+        /// The allocator would double an allocation of exactly 1 MiB.
+        const max_stack_size = 1024 * 1024 - 64;
 
-        /// The hook itself uses this stack, and so does `cabi_realloc`. Neither of them can wait.
-        var hook_stack: [16 * 1024]u8 align(16) = @splat(0);
-        var realloc_interrupted: Interrupted = .{};
+        /// The hook itself uses this stack, and so does `cabi_realloc`. Neither of them can wait. Its end stays zero.
+        var hook_stack: [64 * 1024]u8 align(16) = @splat(0);
+        var realloc_stack_pointer: usize = 0;
 
-        /// Programs that do not start threads do not need to import the functions for threads.
-        var handler: *const fn (Event, usize) usize = &trackMainThread;
+        // Slot 1 of the context has the `slot_id` of a thread. Programs that do not start threads do not need to import
+        // these functions. Without them, the address of the variables shows which thread is running.
+        var get_slot: *const fn () i32 = &getNoSlot;
+        var set_slot: *const fn (i32) void = &setNoSlot;
 
-        /// Has to be called before the program starts the first thread.
-        pub fn activate() void {
-            if (handler == &switchThread) return;
-            // Until now, everything has used the variables of the main thread.
-            main_tls_base = getTlsBase();
-            main_interrupted.tls_base = main_tls_base;
+        fn getNoSlot() i32 {
+            return 0;
+        }
 
-            const stack_low = @extern(?*const u8, .{ .name = "__stack_low", .linkage = .weak });
-            const stack_high = @extern(?*const u8, .{ .name = "__stack_high", .linkage = .weak });
-            const main_stack_size = if (stack_high) |high| @intFromPtr(high) - @intFromPtr(stack_low) else max_stack_size;
-            stacks.stack_size = @max(@min(main_stack_size, max_stack_size), 16 * 1024);
-            handler = &switchThread;
+        fn setNoSlot(_: i32) void {}
+
+        fn getContextSlot() i32 {
+            return p3.contextGet1();
+        }
+
+        fn setContextSlot(slot_id: i32) void {
+            p3.contextSet1(slot_id);
+        }
+
+        /// Has to be called before the program starts the first thread. Returns `p3.main_tls_base`.
+        pub fn activate() callconv(.c) usize {
+            get_slot = &getContextSlot;
+            set_slot = &setContextSlot;
+            // Without a call from the host, everything has used the variables of the main thread until now.
+            if (p3.main_tls_base == 0) p3.main_tls_base = p3.getTlsBase();
+            return p3.main_tls_base;
         }
 
         /// This is `__wasm_task_hook`. There is no stack yet when it starts.
@@ -143,114 +139,114 @@ pub fn TaskHook(comptime Thread: type) type {
 
         /// Returns the new value of `__stack_pointer`.
         fn handleEvent(event: Event, stack_pointer: usize) callconv(.c) usize {
-            return handler(event, stack_pointer);
-        }
-
-        /// Without other threads, every call can continue on the stack of the main thread.
-        fn trackMainThread(event: Event, stack_pointer: usize) usize {
-            switch (event) {
-                .sync_start, .async_start, .async_resume, .initialize_start, .resource_dtor_start, .post_return_start => {
-                    if (main_calls == 0) {
-                        main_stack_pointer = stack_pointer;
-                        main_interrupted.stack_pointer = stack_pointer;
-                    }
-                    main_calls += 1;
-                },
-                .sync_finish, .async_block, .async_finish, .initialize_finish, .resource_dtor_finish, .post_return_finish => {
-                    main_calls -= 1;
-                },
-                .realloc_start, .realloc_finish => {},
-                _ => @trap(),
+            if (main_stack_pointer == 0) {
+                main_stack_pointer = stack_pointer;
+                p3.main_tls_base = p3.getTlsBase();
             }
-            return stack_pointer;
-        }
-
-        fn switchThread(event: Event, stack_pointer: usize) usize {
             switch (event) {
                 .sync_start, .async_start, .async_resume, .initialize_start, .resource_dtor_start, .post_return_start => {
-                    return startCall(.save(stack_pointer));
+                    return startCall(stack_pointer);
                 },
                 .sync_finish, .async_block, .async_finish, .initialize_finish, .resource_dtor_finish, .post_return_finish => {
-                    return finishCall(stack_pointer);
+                    return finishCall();
                 },
                 .realloc_start => {
-                    realloc_interrupted = .save(stack_pointer);
-                    const td = Thread.current();
-                    setTlsBase(if (td == Thread.main()) main_tls_base else td.tls_address);
+                    realloc_stack_pointer = stack_pointer;
                     return @intFromPtr(&hook_stack) + hook_stack.len;
                 },
-                .realloc_finish => return realloc_interrupted.restore(),
+                .realloc_finish => {
+                    if (!std.mem.allEqual(u8, hook_stack[0..16], 0)) stackOverflowInReallocForHost();
+                    return realloc_stack_pointer;
+                },
                 _ => @trap(),
             }
         }
 
-        fn startCall(interrupted: Interrupted) usize {
-            if (main_calls == 0) {
-                main_calls = 1;
+        fn startCall(stack_pointer: usize) usize {
+            const interrupted: Interrupted = .{
+                .stack_pointer = stack_pointer,
+                .tls_base = p3.getTlsBase(),
+                .slot_id = get_slot(),
+            };
+            if (!main_is_busy) {
+                main_is_busy = true;
                 main_interrupted = interrupted;
-                p3.contextSet1(0);
-                setTlsBase(main_tls_base);
+                set_slot(0);
+                p3.setTlsBase(p3.main_tls_base);
                 return main_stack_pointer;
             }
             // The host can't handle errors of this function.
             const thread = idle_threads orelse Thread.createForCall() orelse @trap();
-            const stack = stacks.acquire(std.heap.wasm_allocator) catch @trap();
-            idle_threads = thread.next_idle;
+            const stack = acquireStack() catch @trap();
+            idle_threads = thread.next;
+            thread.next = active_threads;
+            active_threads = thread;
             thread.interrupted = interrupted;
-            const td = &thread.td;
-            td.stack = @ptrFromInt(stack.stack_top);
-            td.stack_size = stack.stack_top - stack.usableBase();
-            p3.contextSet1(td.slot_id);
-            setTlsBase(td.tls_address);
+            thread.td.stack = @ptrFromInt(stack.stack_top);
+            thread.td.stack_size = stack.stack_top - stack.usableBase();
+            set_slot(thread.td.slot_id);
+            p3.setTlsBase(thread.td.tls_address);
             return stack.stack_top;
         }
 
-        fn finishCall(stack_pointer: usize) usize {
-            const td = Thread.current();
-            if (td == Thread.main()) {
-                main_calls -= 1;
-                // The calls that started before there were other threads are all on the same stack.
-                return if (main_calls == 0) main_interrupted.restore() else stack_pointer;
+        fn finishCall() usize {
+            const interrupted = if (currentThread()) |thread| interrupted: {
+                releaseStack(@intFromPtr(thread.td.stack), thread.td.stack_size);
+                thread.td.stack = null;
+                var link = &active_threads;
+                while (link.* != thread) link = &link.*.?.next;
+                link.* = thread.next;
+                thread.next = idle_threads;
+                idle_threads = thread;
+                break :interrupted &thread.interrupted;
+            } else interrupted: {
+                main_is_busy = false;
+                break :interrupted &main_interrupted;
+            };
+            set_slot(interrupted.slot_id);
+            p3.setTlsBase(interrupted.tls_base);
+            return interrupted.stack_pointer;
+        }
+
+        /// Returns null for the main thread, and for threads that the program has started. A call that started before
+        /// `activate` does not have its slot.
+        pub fn currentThread() ?*CallThread {
+            const slot_id = get_slot();
+            const tls_base = p3.getTlsBase();
+            var next = active_threads;
+            while (next) |thread| : (next = thread.next) {
+                if (if (slot_id != 0) thread.td.slot_id == slot_id else thread.td.tls_address == tls_base) break;
             }
-            const stack_top = @intFromPtr(td.stack);
-            const stack_base = stack_top - td.stack_size - p3.ShadowStack.canary_size;
-            stacks.release(std.heap.wasm_allocator, .{
+            return next;
+        }
+
+        // libc does not print messages, but the host shows the names of these functions.
+        noinline fn stackOverflowInCallFromHost() noreturn {
+            @panic("stack overflow in a call from the host");
+        }
+
+        noinline fn stackOverflowInReallocForHost() noreturn {
+            @panic("stack overflow in cabi_realloc");
+        }
+
+        fn acquireStack() std.mem.Allocator.Error!p3.ShadowStack {
+            const stack_low = @extern(?*const u8, .{ .name = "__stack_low", .linkage = .weak });
+            const stack_high = @extern(?*const u8, .{ .name = "__stack_high", .linkage = .weak });
+            const main_stack_size = if (stack_high) |high| @intFromPtr(high) - @intFromPtr(stack_low) else max_stack_size;
+            stacks.stack_size = @max(@min(main_stack_size, max_stack_size), 16 * 1024);
+            return stacks.acquire(std.heap.wasm_allocator);
+        }
+
+        fn releaseStack(stack_top: usize, stack_size: usize) void {
+            const stack_base = stack_top - stack_size - p3.ShadowStack.canary_size;
+            const stack: p3.ShadowStack = .{
                 .memory = @as([*]align(16) u8, @ptrFromInt(stack_base))[0 .. stack_top - stack_base],
                 .stack_base = stack_base,
                 .stack_top = stack_top,
                 .saved_sp = stack_top,
-            });
-            const thread: *CallThread = @alignCast(@fieldParentPtr("td", td));
-            thread.next_idle = idle_threads;
-            idle_threads = thread;
-            return thread.interrupted.restore();
+            };
+            if (!stack.checkCanaryAndBounds()) stackOverflowInCallFromHost();
+            stacks.release(std.heap.wasm_allocator, stack);
         }
     };
-}
-
-inline fn getTlsBase() usize {
-    return asm volatile (if (builtin.cpu.arch == .wasm64)
-            \\ .globaltype __tls_base, i64
-            \\ global.get __tls_base
-            \\ local.set %[ret]
-        else
-            \\ .globaltype __tls_base, i32
-            \\ global.get __tls_base
-            \\ local.set %[ret]
-        : [ret] "=r" (-> usize),
-    );
-}
-
-inline fn setTlsBase(address: usize) void {
-    asm volatile (if (builtin.cpu.arch == .wasm64)
-            \\ .globaltype __tls_base, i64
-            \\ local.get %[address]
-            \\ global.set __tls_base
-        else
-            \\ .globaltype __tls_base, i32
-            \\ local.get %[address]
-            \\ global.set __tls_base
-        :
-        : [address] "r" (address),
-    );
 }

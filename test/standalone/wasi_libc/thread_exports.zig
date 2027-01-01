@@ -1,5 +1,6 @@
 //! The same as `thread_exports.c`, but for Zig code without libc.
 const std = @import("std");
+const options = @import("options");
 const p3 = std.os.wasi.p3;
 
 const clock = struct {
@@ -16,6 +17,10 @@ const things = struct {
     extern "[export]things" fn @"[resource-drop]thing"(handle: i32) void;
 };
 
+/// See `thread_exports_object.zig`.
+extern fn start_zig_threads(first_value: c_int) void;
+extern fn join_zig_threads() void;
+
 /// Wasmtime 52 writes pointers with 32 bits, also on wasm64.
 const Slice = extern struct { ptr: u32, len: u32 };
 
@@ -29,8 +34,11 @@ var threads: [3]std.Thread = undefined;
 var set: i32 = undefined;
 var callback_count: u32 = 0;
 var drop_count: u32 = 0;
+var realloc_value: u8 = 0;
+var overflow = false;
 var threaded: std.Io.Threaded = undefined;
 var task: std.Io.Future(void) = undefined;
+var turn: std.Io.Mutex = .init;
 
 fn check(ok: bool, src: std.lang.SourceLocation) void {
     if (ok) return;
@@ -43,18 +51,54 @@ noinline fn useStack(id: u8, yield_count: u32) void {
     var data: [10_000]u8 = undefined;
     @memset(&data, id);
     std.mem.doNotOptimizeAway(&data);
+    const io = threaded.io();
     for (0..yield_count) |_| {
-        threaded.io().sleep(.fromMilliseconds(1), .awake) catch unreachable;
+        turn.lockUncancelable(io);
+        io.sleep(.fromMilliseconds(1), .awake) catch unreachable;
+        turn.unlock(io);
         check(value == id, @src());
     }
     check(std.mem.allEqual(u8, &data, id), @src());
 }
 
+/// Needs more stack than wasi-libc would give it.
+pub export fn cabi_realloc(_: ?[*]u8, _: usize, alignment: usize, new_len: usize) ?[*]u8 {
+    var data: [40_000]u8 = @splat(1);
+    std.mem.doNotOptimizeAway(&data);
+    realloc_value = value;
+    return std.heap.wasm_allocator.rawAlloc(new_len, .fromByteUnits(alignment), @returnAddress());
+}
+
+fn checkArguments(id: u8) void {
+    var list: Slice = undefined;
+    environment.@"get-arguments"(&list);
+    check(realloc_value == id and value == id, @src());
+    const arguments = @as([*]const Slice, @ptrFromInt(list.ptr))[0..list.len];
+    check(arguments.len == 2, @src());
+    const argument = @as([*]const u8, @ptrFromInt(arguments[1].ptr))[0..arguments[1].len];
+    overflow = std.mem.eql(u8, argument, "overflow");
+    check(overflow or std.mem.eql(u8, argument, "word"), @src());
+}
+
 fn runThread(id: u8) void {
     check(value == 0, @src());
     value = id;
-    useStack(id, if (id == short_value) 1 else 100);
+    checkArguments(id);
+    useStack(id, if (id == short_value) 1 else 50);
+    checkArguments(id);
     value = 0;
+}
+
+export fn run_thread(id: usize) ?*anyopaque {
+    runThread(@intCast(id));
+    return null;
+}
+
+/// The destructor interrupts this call, so it must not change its variables.
+fn drop() void {
+    const old_count = drop_count;
+    things.@"[resource-drop]thing"(things.@"[resource-new]thing"(7));
+    check(value == main_value and drop_count == old_count + 1, @src());
 }
 
 fn waitAgain() i32 {
@@ -68,7 +112,10 @@ export fn @"[async-lift]wasi:cli/run@0.3.0#run"() i32 {
     check(value == 0, @src());
     value = main_value;
     threaded = .init(std.heap.wasm_allocator, .{});
-    for (&threads, first_value..) |*thread, id| {
+    checkArguments(main_value);
+    // Before the program has other threads, and again in each callback.
+    drop();
+    if (options.with_object) start_zig_threads(first_value) else for (&threads, first_value..) |*thread, id| {
         thread.* = std.Thread.spawn(.{}, runThread, .{@as(u8, @intCast(id))}) catch unreachable;
     }
     task = threaded.io().concurrent(runThread, .{first_value + threads.len}) catch unreachable;
@@ -89,18 +136,11 @@ export fn @"[callback][async-lift]wasi:cli/run@0.3.0#run"(event: i32, subtask: i
     const thread = std.Thread.spawn(.{}, runThread, .{short_value}) catch unreachable;
     thread.join();
 
-    things.@"[resource-drop]thing"(things.@"[resource-new]thing"(7));
+    drop();
+    checkArguments(main_value);
     callback_count += 1;
-    check(value == main_value and drop_count == callback_count, @src());
-
-    var list: Slice = undefined;
-    environment.@"get-arguments"(&list);
-    const arguments = @as([*]const Slice, @ptrFromInt(list.ptr))[0..list.len];
-    check(arguments.len == 2, @src());
-    check(std.mem.eql(u8, @as([*]const u8, @ptrFromInt(arguments[1].ptr))[0..arguments[1].len], "word"), @src());
-
     if (callback_count < 5) return waitAgain();
-    for (threads) |t| t.join();
+    if (options.with_object) join_zig_threads() else for (threads) |t| t.join();
     task.await(threaded.io());
     check(value == main_value, @src());
     std.Io.File.stdout().writeStreamingAll(threaded.io(), "ok\n") catch unreachable;
@@ -109,11 +149,17 @@ export fn @"[callback][async-lift]wasi:cli/run@0.3.0#run"(event: i32, subtask: i
     return 0;
 }
 
-/// The call that drops the resource has not ended, so this one must not change its variables.
+/// As large as the stack.
+noinline fn useWholeStack() void {
+    var data: [1024 * 1024]u8 = @splat(1);
+    std.mem.doNotOptimizeAway(&data);
+}
+
 export fn @"things#[dtor]thing"(thing: i32) void {
     check(thing == 7, @src());
     check(value == @as(u8, if (drop_count == 0) 0 else destructor_value), @src());
     value = destructor_value;
     useStack(value, 0);
     drop_count += 1;
+    if (overflow) useWholeStack();
 }

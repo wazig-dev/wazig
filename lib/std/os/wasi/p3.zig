@@ -756,6 +756,43 @@ const save_tls_across_suspend = builtin.os.tag == .wasip3 and
     !builtin.single_threaded and
     builtin.zig_backend == .stage2_wasm;
 
+/// The thread-local variables of the main thread, or 0 if they are not known. `__wasm_task_hook` sets this.
+pub var main_tls_base: usize = 0;
+
+/// The value of `__tls_base` while a thread waits, and after its end. The host can call `cabi_realloc` then, before it
+/// starts an export. That has to have the variables of the main thread. It also runs during the call of an import, and
+/// then it has those of the thread that called it.
+inline fn idleTlsBase() usize {
+    return if (main_tls_base != 0) main_tls_base else getTlsBase();
+}
+
+pub inline fn getTlsBase() usize {
+    return asm volatile (if (builtin.cpu.arch == .wasm64)
+            \\ .globaltype __tls_base, i64
+            \\ global.get __tls_base
+            \\ local.set %[ret]
+        else
+            \\ .globaltype __tls_base, i32
+            \\ global.get __tls_base
+            \\ local.set %[ret]
+        : [ret] "=r" (-> usize),
+    );
+}
+
+pub inline fn setTlsBase(address: usize) void {
+    asm volatile (if (builtin.cpu.arch == .wasm64)
+            \\ .globaltype __tls_base, i64
+            \\ local.get %[address]
+            \\ global.set __tls_base
+        else
+            \\ .globaltype __tls_base, i32
+            \\ local.get %[address]
+            \\ global.set __tls_base
+        :
+        : [address] "r" (address),
+    );
+}
+
 /// LLVM names an imported function after its module too, such as `"wait|[waitable-set]"`, and its
 /// WebAssembly assembler rejects quoted names, so inline assembly cannot call one. The other backends
 /// save `__stack_pointer` around a regular call instead.
@@ -778,6 +815,8 @@ inline fn callSuspend0(comptime raw_fn: *const fn () callconv(.c) i32) i32 {
                 \\.globaltype __tls_base, i32
                 \\global.get __stack_pointer
                 \\global.get __tls_base
+                \\local.get %[idle]
+                \\global.set __tls_base
                 \\call %[raw]
                 \\local.set %[out]
                 \\global.set __tls_base
@@ -788,6 +827,8 @@ inline fn callSuspend0(comptime raw_fn: *const fn () callconv(.c) i32) i32 {
                 \\.globaltype __tls_base, i64
                 \\global.get __stack_pointer
                 \\global.get __tls_base
+                \\local.get %[idle]
+                \\global.set __tls_base
                 \\call %[raw]
                 \\local.set %[out]
                 \\global.set __tls_base
@@ -796,7 +837,8 @@ inline fn callSuspend0(comptime raw_fn: *const fn () callconv(.c) i32) i32 {
                 else => unreachable,
             }
             : [out] "=r" (-> i32),
-            : [raw] "X" (raw_fn),
+            : [idle] "r" (idleTlsBase()),
+              [raw] "X" (raw_fn),
             : .{ .memory = true });
     } else {
         return asm volatile (switch (builtin.cpu.arch) {
@@ -838,6 +880,8 @@ inline fn callSuspend1(comptime raw_fn: *const fn (i32) callconv(.c) i32, arg0: 
                 \\.globaltype __tls_base, i32
                 \\global.get __stack_pointer
                 \\global.get __tls_base
+                \\local.get %[idle]
+                \\global.set __tls_base
                 \\local.get %[a0]
                 \\call %[raw]
                 \\local.set %[out]
@@ -849,6 +893,8 @@ inline fn callSuspend1(comptime raw_fn: *const fn (i32) callconv(.c) i32, arg0: 
                 \\.globaltype __tls_base, i64
                 \\global.get __stack_pointer
                 \\global.get __tls_base
+                \\local.get %[idle]
+                \\global.set __tls_base
                 \\local.get %[a0]
                 \\call %[raw]
                 \\local.set %[out]
@@ -858,7 +904,8 @@ inline fn callSuspend1(comptime raw_fn: *const fn (i32) callconv(.c) i32, arg0: 
                 else => unreachable,
             }
             : [out] "=r" (-> i32),
-            : [a0] "r" (arg0),
+            : [idle] "r" (idleTlsBase()),
+              [a0] "r" (arg0),
               [raw] "X" (raw_fn),
             : .{ .memory = true });
     } else {
@@ -904,6 +951,8 @@ pub noinline fn waitableSetWait(ws: i32, payload_ptr: *[2]i32) i32 {
                 \\.globaltype __tls_base, i32
                 \\global.get __stack_pointer
                 \\global.get __tls_base
+                \\local.get %[idle]
+                \\global.set __tls_base
                 \\local.get %[ws]
                 \\local.get %[payload]
                 \\call %[raw]
@@ -916,6 +965,8 @@ pub noinline fn waitableSetWait(ws: i32, payload_ptr: *[2]i32) i32 {
                 \\.globaltype __tls_base, i64
                 \\global.get __stack_pointer
                 \\global.get __tls_base
+                \\local.get %[idle]
+                \\global.set __tls_base
                 \\local.get %[ws]
                 \\local.get %[payload]
                 \\call %[raw]
@@ -926,7 +977,8 @@ pub noinline fn waitableSetWait(ws: i32, payload_ptr: *[2]i32) i32 {
                 else => unreachable,
             }
             : [out] "=r" (-> i32),
-            : [ws] "r" (ws),
+            : [idle] "r" (idleTlsBase()),
+              [ws] "r" (ws),
               [payload] "r" (payload_ptr),
               [raw] "X" (&waitable_set.wait),
             : .{ .memory = true });
@@ -974,6 +1026,8 @@ pub noinline fn waitableSetPoll(ws: i32, payload_ptr: *[2]i32) i32 {
                 \\.globaltype __tls_base, i32
                 \\global.get __stack_pointer
                 \\global.get __tls_base
+                \\local.get %[idle]
+                \\global.set __tls_base
                 \\local.get %[ws]
                 \\local.get %[payload]
                 \\call %[raw]
@@ -986,6 +1040,8 @@ pub noinline fn waitableSetPoll(ws: i32, payload_ptr: *[2]i32) i32 {
                 \\.globaltype __tls_base, i64
                 \\global.get __stack_pointer
                 \\global.get __tls_base
+                \\local.get %[idle]
+                \\global.set __tls_base
                 \\local.get %[ws]
                 \\local.get %[payload]
                 \\call %[raw]
@@ -996,7 +1052,8 @@ pub noinline fn waitableSetPoll(ws: i32, payload_ptr: *[2]i32) i32 {
                 else => unreachable,
             }
             : [out] "=r" (-> i32),
-            : [ws] "r" (ws),
+            : [idle] "r" (idleTlsBase()),
+              [ws] "r" (ws),
               [payload] "r" (payload_ptr),
               [raw] "X" (&waitable_set.poll),
             : .{ .memory = true });
@@ -1075,6 +1132,7 @@ pub noinline fn threadSuspend() i32 {
 /// Permanently parks an exited thread without touching linear memory again.
 pub noinline fn threadParkForever() noreturn {
     if (comptime builtin.os.tag != .wasip3) @trap();
+    if (comptime save_tls_across_suspend) setTlsBase(idleTlsBase());
     while (true) {
         if (comptime !can_call_imports_in_asm) {
             _ = thread_builtin.@"suspend"();
@@ -1235,6 +1293,7 @@ fn coopThreadDispatch(args: *CoopStartArgs) callconv(.c) void {
     const entry = args.entry;
     const arg = args.arg;
     entry(arg);
+    if (comptime save_tls_across_suspend) setTlsBase(idleTlsBase());
 }
 
 noinline fn coopThreadTrampoline(_: usize) callconv(.naked) void {

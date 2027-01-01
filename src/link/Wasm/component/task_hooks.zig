@@ -197,7 +197,8 @@ const Wrappers = struct {
                 },
                 code_section => {
                     // The positions of functions in debug information are relative to the start of this section. They
-                    // only stay correct if the number of functions does not need another byte.
+                    // only stay correct if the number of functions does not need another byte. If there is debug
+                    // information, our own linker has used enough bytes for the wrappers.
                     const count = try section.takeU32();
                     const count_len = section.pos;
                     try appendPaddedU32(arena, &body, count + @as(u32, @intCast(wrappers.list.items.len)), count_len);

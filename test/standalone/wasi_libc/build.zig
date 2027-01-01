@@ -992,12 +992,16 @@ fn addThreadExportsTests(
     link_step: *std.Build.Step,
     run_step: *std.Build.Step,
 ) void {
-    for ([_]std.Target.Cpu.Arch{ .wasm32, .wasm64 }) |cpu_arch| for ([_]bool{ false, true }) |is_zig| {
+    const Variant = enum { c, c_with_object, zig, zig_with_object };
+    for ([_]std.Target.Cpu.Arch{ .wasm32, .wasm64 }) |cpu_arch| for (std.enums.values(Variant)) |variant| {
+        const target = b.resolveTargetQuery(.{ .cpu_arch = cpu_arch, .os_tag = .wasip3 });
+        const is_zig = variant == .zig or variant == .zig_with_object;
+        const with_object = variant == .c_with_object or variant == .zig_with_object;
         const exe = b.addExecutable(.{
-            .name = b.fmt("thread-exports-{t}{s}", .{ cpu_arch, if (is_zig) "-zig" else "" }),
+            .name = b.fmt("thread-exports-{t}-{t}", .{ cpu_arch, variant }),
             .root_module = b.createModule(.{
                 .root_source_file = if (is_zig) b.path("thread_exports.zig") else null,
-                .target = b.resolveTargetQuery(.{ .cpu_arch = cpu_arch, .os_tag = .wasip3 }),
+                .target = target,
                 .optimize = optimize,
                 .link_libc = !is_zig,
                 .single_threaded = false,
@@ -1008,16 +1012,49 @@ fn addThreadExportsTests(
         exe.wasi_exec_model = .reactor;
         exe.wit_path = b.path("thread_exports.wit");
         exe.wit_world = "thread-exports";
-        if (!is_zig) exe.root_module.addCSourceFile(.{ .file = b.path("thread_exports.c") });
+        // Another copy of `std.Thread`. It comes before the C code.
+        if (with_object) exe.root_module.addObject(b.addObject(.{
+            .name = "thread-exports-object",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("thread_exports_object.zig"),
+                .target = target,
+                .optimize = optimize,
+                .single_threaded = false,
+            }),
+            .use_llvm = false,
+        }));
+        if (is_zig) {
+            const options = b.addOptions();
+            options.addOption(bool, "with_object", with_object);
+            exe.root_module.addOptions("options", options);
+        } else {
+            exe.root_module.addCSourceFile(.{
+                .file = b.path("thread_exports.c"),
+                .flags = &.{if (with_object) "-DZIG_THREADS=1" else "-DZIG_THREADS=0"},
+            });
+        }
         link_step.dependOn(&exe.step);
 
-        const run = b.addSystemCommand(&(wasmtime_preview3 ++ [_][]const u8{
-            "-W", "component-model-threading=y,component-model-memory64=y",
-        }));
-        run.addArtifactArg(exe);
-        run.addArg("word");
-        run.expectStdOutEqual("ok\n");
-        run_step.dependOn(&run.step);
+        for ([_][]const u8{ "word", "overflow" }) |argument| {
+            const run = b.addSystemCommand(&(wasmtime_preview3 ++ [_][]const u8{
+                "-W", "component-model-threading=y,component-model-memory64=y,timeout=60s",
+            }));
+            run.addArtifactArg(exe);
+            run.addArg(argument);
+            if (std.mem.eql(u8, argument, "word")) {
+                run.expectStdOutEqual("ok\n");
+            } else {
+                // The one of libc traps without a message, but Wasmtime shows the names of the functions, if there are any.
+                run.addCheck(.{ .expect_stderr_match = if (is_zig)
+                    "stack overflow in a call from the host"
+                else if (optimize == .small)
+                    "wasm trap"
+                else
+                    "stackOverflowInCallFromHost" });
+                run.expectExitCode(134);
+            }
+            run_step.dependOn(&run.step);
+        }
     };
 }
 
