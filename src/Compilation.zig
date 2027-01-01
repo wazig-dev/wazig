@@ -5731,8 +5731,8 @@ fn workerDocsWasmFallible(comp: *Compilation, prog_node: std.Progress.Node) SubU
     };
 }
 
-/// The output also depends on the files that an object from the cache was made from, such as headers.
-fn addHitToWholeManifest(comp: *Compilation, hit: *const Cache.Manifest) !void {
+/// The output also depends on the files that an object was made from, such as headers.
+fn addToWholeManifest(comp: *Compilation, object_manifest: *const Cache.Manifest) !void {
     const io = comp.io;
     const whole = switch (comp.cache_use) {
         .whole => |whole| whole,
@@ -5742,7 +5742,7 @@ fn addHitToWholeManifest(comp: *Compilation, hit: *const Cache.Manifest) !void {
     try whole.cache_manifest_mutex.lock(io);
     defer whole.cache_manifest_mutex.unlock(io);
     // Both manifests are of `cache_parent`, so they have the same prefixes.
-    try whole_cache_manifest.addDiscoveredManifest(hit, .{ 0, 1, 2, 3, 4 });
+    try whole_cache_manifest.addDiscoveredManifest(object_manifest, .{ 0, 1, 2, 3, 4 });
 }
 
 pub fn obtainCObjectCacheManifest(
@@ -5860,6 +5860,8 @@ pub fn translateC(
         try argv.appendSlice(&.{ source_path, "-o", translated_path });
     }
 
+    if (out_dep_path != null) try man.beginDiscovery(.{});
+
     var stdout: []u8 = undefined;
     try @import("main.zig").translateC(gpa, arena, io, argv.items, environ_map, prog_node, comp.thread_limit, &stdout);
 
@@ -5875,17 +5877,7 @@ pub fn translateC(
             else => |e| return e,
         };
 
-        switch (comp.cache_use) {
-            .whole => |whole| if (whole.cache_manifest) |whole_cache_manifest| {
-                try whole.cache_manifest_mutex.lock(io);
-                defer whole.cache_manifest_mutex.unlock(io);
-                try whole_cache_manifest.addDiscoveredDepFile(.{
-                    .root_dir = .{ .handle = cache_tmp_dir, .path = tmp_sub_path },
-                    .sub_path = dep_basename,
-                }, &diagnostic);
-            },
-            .incremental, .none => {},
-        }
+        try comp.addToWholeManifest(man);
 
         // Just to save disk space, we delete the file because it is never needed again.
         cache_tmp_dir.deleteFile(io, dep_basename) catch |err| {
@@ -6340,7 +6332,7 @@ fn updateCObject(
             };
             log.debug("C object {q} cache {f}", .{ c_object.src.src_path, status.fmt(&man) });
             if (status == .hit) {
-                try comp.addHitToWholeManifest(&man);
+                try comp.addToWholeManifest(&man);
                 break :d man.hitDigestHex();
             }
         }
@@ -6522,6 +6514,8 @@ fn updateCObject(
             error.FileNotFound => {}, // the file wasn't created due to an error we reported
             else => log.warn("failed to delete {q}: {t}", .{ dep_file_path, err }),
         };
+        if (out_dep_path != null) try man.beginDiscovery(.{});
+
         if (std.process.can_spawn) {
             var diags: EvalZigLlvmProcessDiagnostics = undefined;
             const result = comp.evalZigLlvmProcess(arena, &diags, argv.items) catch |err| switch (err) {
@@ -6651,36 +6645,7 @@ fn updateCObject(
                     .{ dep_file_path, e },
                 ),
             };
-            switch (comp.cache_use) {
-                .whole => |whole| {
-                    if (whole.cache_manifest) |whole_cache_manifest| {
-                        try whole.cache_manifest_mutex.lock(io);
-                        defer whole.cache_manifest_mutex.unlock(io);
-                        whole_cache_manifest.addDiscoveredDepFile(dep_file_path, &diags) catch |err| switch (err) {
-                            error.OutOfMemory,
-                            error.Canceled,
-                            => |e| return e,
-
-                            error.InvalidDepFile => return comp.failCObjRetryable(
-                                c_object,
-                                "failed to parse '{f}': {f}",
-                                .{ dep_file_path, diags.dep_tokenizer },
-                            ),
-                            error.FileSystemFailure => return comp.failCObjRetryable(
-                                c_object,
-                                "failed to parse '{f}': {f}",
-                                .{ dep_file_path, diags.add_discovered_path },
-                            ),
-                            else => |e| return comp.failCObjRetryable(
-                                c_object,
-                                "failed to read '{f}': {t}",
-                                .{ dep_file_path, e },
-                            ),
-                        };
-                    }
-                },
-                .incremental, .none => {},
-            }
+            try comp.addToWholeManifest(&man);
         }
 
         // We don't actually care whether it's a cache hit or miss; we just need the digest and the lock.
@@ -6933,7 +6898,7 @@ fn updateWin32Resource(comp: *Compilation, win32_resource: *Win32Resource, win32
         }),
     };
     log.debug("win32 resource cache {f}", .{status.fmt(&man)});
-    if (status == .hit) try comp.addHitToWholeManifest(&man);
+    if (status == .hit) try comp.addToWholeManifest(&man);
     const digest = if (status == .hit) man.hitDigestHex() else miss: {
         var zig_cache_tmp_dir = try comp.dirs.local_cache.handle.createDirPathOpen(io, "tmp", .{});
         defer zig_cache_tmp_dir.close(io);
@@ -6973,6 +6938,7 @@ fn updateWin32Resource(comp: *Compilation, win32_resource: *Win32Resource, win32
         try argv.appendSlice(rc_src.extra_flags);
         try argv.appendSlice(&.{ "--", rc_src.src_path, out_res_path });
 
+        try man.beginDiscovery(.{});
         try spawnZigRc(comp, win32_resource, arena, argv.items, child_progress_node);
 
         // Read depfile and update cache manifest
@@ -6992,17 +6958,8 @@ fn updateWin32Resource(comp: *Compilation, win32_resource: *Win32Resource, win32
                 }
                 const dep_file_path = element.string;
                 try man.addDiscoveredPath(.{ .discovered_path = .{ .unresolved = .initCwd(dep_file_path) } });
-                switch (comp.cache_use) {
-                    .whole => |whole| if (whole.cache_manifest) |whole_cache_manifest| {
-                        try whole.cache_manifest_mutex.lock(io);
-                        defer whole.cache_manifest_mutex.unlock(io);
-                        try whole_cache_manifest.addDiscoveredPath(.{
-                            .discovered_path = .{ .unresolved = .initCwd(dep_file_path) },
-                        });
-                    },
-                    .incremental, .none => {},
-                }
             }
+            try comp.addToWholeManifest(&man);
         }
 
         // Rename into place.

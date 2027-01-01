@@ -56,6 +56,47 @@ pub fn prefixes(cache: *const Cache) []const Directory {
     return cache.prefixes_buffer[0..cache.prefixes_len];
 }
 
+/// Tells whether a file may have changed since then.
+pub const Moment = struct {
+    /// The timestamp that files got if they changed at that time. A file server can have another clock.
+    file_system: Io.Timestamp,
+    /// The time of the system clock.
+    system: Io.Timestamp,
+
+    pub fn now(cache: *const Cache) Io.Cancelable!Moment {
+        const system: Io.Timestamp = .now(cache.io, .real);
+        const file_system = try fileSystemTime(cache) orelse system.addDuration(.fromSeconds(-2));
+        return .{ .file_system = file_system, .system = system };
+    }
+
+    /// A change shortly before can have the same timestamp, and also leads to `true`.
+    pub fn isMaybeBefore(moment: Moment, io: Io, timestamp: Io.Timestamp) bool {
+        if (timestamp.nanoseconds < moment.file_system.nanoseconds) return false;
+        // Later timestamps than now do not come from a change. The 2 seconds are for file systems that only
+        // count seconds, and for clocks that do not run at the same speed.
+        const passed = moment.system.untilNow(io, .real).nanoseconds;
+        return timestamp.nanoseconds <= moment.file_system.nanoseconds + passed + 2 * std.time.ns_per_s;
+    }
+};
+
+/// Returns the timestamp that files get if they change now.
+fn fileSystemTime(cache: *const Cache) Io.Cancelable!?Io.Timestamp {
+    const io = cache.io;
+    var file = cache.manifest_dir.createFile(io, "timestamp", .{
+        .read = true,
+        .truncate = true,
+    }) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => return null,
+    };
+    defer file.close(io);
+    const stat = file.stat(io) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => return null,
+    };
+    return stat.mtime;
+}
+
 const PrefixIndex = u6;
 
 const PrefixedPath = struct {
@@ -308,6 +349,8 @@ pub const Manifest = struct {
     /// Data is invalidated when `addDiscoveredPath` is called.
     all_input_content: std.ArrayList(u8) = .empty,
     max_input_content_len: usize = std.math.maxInt(u32),
+    /// See `beginDiscovery`. Uses `Cache.gpa`.
+    discovery: ?Discovery = null,
 
     pub const Files = std.array_hash_map.Custom(File.Offset, void, File.HashContext, false);
 
@@ -580,6 +623,21 @@ pub const Manifest = struct {
             }
         }
 
+        /// For a file whose contents may be others than the ones that were used. No contents have this digest,
+        /// so the manifest is never a hit, and the artifacts are not in the same place as those of another
+        /// build that used the contents that the file has now.
+        fn setUnknown(file: *File, io: Io, unknown_count: u8) void {
+            file.size = std.math.maxInt(u64);
+            file.mtime = unknown_count;
+            file.inode = 0;
+            io.random(&file.digest);
+        }
+
+        /// How often in a row the file changed while the process used it. See `Discovery.max_unknown_count`.
+        fn unknownCount(file: *const File) u8 {
+            return if (file.size == std.math.maxInt(u64)) @truncate(@as(u64, @bitCast(file.mtime))) else 0;
+        }
+
         /// Returns true if the stat was changed. Updates the `file` with the new stat value.
         fn setStatChanged(file: *File, m: *Manifest, s: Stat) Io.Cancelable!bool {
             if (s.size == file.size and
@@ -665,6 +723,53 @@ pub const Manifest = struct {
                 .inode = other.inode,
                 .mtime = other.mtime,
             };
+        }
+
+        fn eql(a: Stat, b: Stat) bool {
+            return a.size == b.size and a.inode == b.inode and a.mtime.nanoseconds == b.mtime.nanoseconds;
+        }
+    };
+
+    /// What is known about files before another process reads them.
+    const Discovery = struct {
+        options: BeginDiscoveryOptions,
+        start: Moment,
+        /// The files of the previous manifest. The keys are the result of `File.Offset.flagsAndPath`.
+        files: std.array_hash_map.String(PreviousFile),
+        /// The previous manifest, which has the keys of `files`.
+        contents: []u8,
+
+        const PreviousFile = struct {
+            /// At `start`. `null` if it did not exist.
+            state: ?FileState,
+            unknown_count: u8,
+        };
+        const FileState = struct { stat: Io.File.Stat, digest: BinDigest };
+
+        /// A process that writes other contents to one of its inputs each time would never be a hit, and with
+        /// `zig build --watch` it would run again and again. So if a file changes more often than this in a
+        /// row, this is supposed to be the reason.
+        const max_unknown_count = 3;
+
+        fn deinit(d: *Discovery, gpa: Allocator) void {
+            d.files.deinit(gpa);
+            gpa.free(d.contents);
+        }
+
+        /// Whether the contents that a file has now, with this `digest`, were there all the time. `stat` must
+        /// be from after the contents were read.
+        fn isUnchanged(d: *const Discovery, io: Io, flags_and_path: []const u8, stat: Io.File.Stat, digest: *const BinDigest) bool {
+            if (d.files.get(flags_and_path)) |previous| {
+                if (d.options.may_write_inputs and previous.unknown_count >= max_unknown_count) return true;
+                if (previous.state) |state| {
+                    if (!mem.eql(u8, &state.digest, digest)) return false;
+                    const is_untouched = Stat.eql(.init(state.stat), .init(stat)) and
+                        state.stat.ctime.nanoseconds == stat.ctime.nanoseconds;
+                    // If it was written again, it may have had other contents for a moment.
+                    return is_untouched or d.options.may_write_inputs;
+                }
+            }
+            return !d.start.isMaybeBefore(io, stat.mtime) and !d.start.isMaybeBefore(io, stat.ctime);
         }
     };
 
@@ -1765,30 +1870,111 @@ pub const Manifest = struct {
         if (man.want_refresh_timestamp) {
             man.want_refresh_timestamp = false;
 
-            var file = man.cache.manifest_dir.createFile(io, "timestamp", .{
-                .read = true,
-                .truncate = true,
-            }) catch |err| switch (err) {
-                error.Canceled => |e| return e,
-                else => return true,
-            };
-            defer file.close(io);
-
             // Save locally and also save globally (we still hold the global lock).
-            const stat = file.stat(io) catch |err| switch (err) {
-                error.Canceled => |e| return e,
-                else => return true,
-            };
-            man.recent_problematic_timestamp = stat.mtime;
+            man.recent_problematic_timestamp = try fileSystemTime(man.cache) orelse return true;
             man.cache.recent_problematic_timestamp = man.recent_problematic_timestamp;
         }
 
         return timestamp.nanoseconds >= man.recent_problematic_timestamp.nanoseconds;
     }
 
+    pub const BeginDiscoveryOptions = struct {
+        /// Whether the process may also write the files that it uses. Then it does not matter if they are
+        /// written again with the same contents, and a file may have other contents after each run.
+        may_write_inputs: bool = false,
+    };
+
+    /// Call this after a miss, before another process starts that reads files which are only known when it is
+    /// done, for example from its dep file. They can change in the meantime. `addDiscoveredPath` only sees what
+    /// is in them afterwards. If that may not be what the process read, the next `check` is a miss.
+    pub fn beginDiscovery(m: *Manifest, options: BeginDiscoveryOptions) (Allocator.Error || Io.Cancelable)!void {
+        assert(m.state == .miss);
+        assert(m.discovery == null);
+        const cache = m.cache;
+        const gpa = cache.gpa;
+        const io = cache.io;
+
+        // Files that were written just before can have the current timestamp, so this waits for the next one.
+        // Some file systems only count seconds, which would take too long.
+        const now: Moment = try .now(cache);
+        var start = now;
+        for (0..20) |_| {
+            if (start.file_system.nanoseconds > now.file_system.nanoseconds) break;
+            try io.sleep(.fromMilliseconds(1), .awake);
+            start = try .now(cache);
+        }
+
+        m.discovery = .{
+            .options = options,
+            .start = start,
+            .files = .empty,
+            .contents = &.{},
+        };
+        const d = &m.discovery.?;
+        d.contents = m.readPreviousManifest() catch |err| switch (err) {
+            error.Canceled, error.OutOfMemory => |e| return e,
+            else => return, // The timestamps have to be enough.
+        };
+        var off: usize = 0;
+        while (off + 1 < d.contents.len) {
+            const file_off: File.Offset = @fromBackingInt(@intCast(off));
+            const file = file_off.getFallible(d.contents) catch break;
+            const path = file_off.pathFallible(d.contents) catch break;
+            if (file.flags.prefix >= cache.prefixes_len) break;
+            off += File.sizeOf(path.len);
+            if (file.flags.metadata_only) continue;
+            const state = m.readAgain(file, file_off.pathOrDot(d.contents)) catch |err| switch (err) {
+                error.Canceled, error.OutOfMemory => |e| return e,
+                else => null, // It does not exist any more, for example.
+            };
+            try d.files.put(gpa, file_off.flagsAndPath(d.contents), .{
+                .state = state,
+                .unknown_count = file.unknownCount(),
+            });
+        }
+    }
+
+    fn readPreviousManifest(m: *const Manifest) ![]u8 {
+        const gpa = m.cache.gpa;
+        const io = m.cache.io;
+        const manifest_file = m.manifest_file.?;
+        const size = std.math.cast(u32, (try manifest_file.stat(io)).size) orelse return error.FileTooBig;
+        const contents = try gpa.alloc(u8, size);
+        errdefer gpa.free(contents);
+        if (try manifest_file.readPositionalAll(io, contents, 0) != size) return error.EndOfStream;
+        return contents;
+    }
+
+    /// Returns the current metadata and digest of a file in a manifest.
+    fn readAgain(m: *const Manifest, file: *const File, path: []const u8) !Discovery.FileState {
+        const gpa = m.cache.gpa;
+        const io = m.cache.io;
+        const parent_dir = m.cache.prefixes()[file.flags.prefix].handle;
+        const stat = try parent_dir.statFile(io, path, .{});
+        if (Stat.eql(.init(stat), file.stat())) return .{ .stat = stat, .digest = file.digest };
+
+        var digest: BinDigest = undefined;
+        if (file.flags.is_directory) {
+            const dir = try parent_dir.openDir(io, path, .{ .iterate = true, .access_sub_paths = false });
+            defer dir.close(io);
+            var dir_contents: std.ArrayList(u8) = .empty;
+            defer dir_contents.deinit(gpa);
+            const dir_stat = try dir.stat(io);
+            try hashDir(gpa, io, dir, &digest, &dir_contents);
+            return .{ .stat = dir_stat, .digest = digest };
+        }
+        const opened_file = try parent_dir.openFile(io, path, .{ .mode = .read_only });
+        defer opened_file.close(io);
+        const file_stat = try opened_file.stat(io);
+        try hashFile(io, opened_file, &digest);
+        return .{ .stat = file_stat, .digest = digest };
+    }
+
     pub const AddDiscoveredPathOptions = struct {
         discovered_path: DiscoveredPath,
         handle: PathHandle = .{ .file = null },
+        /// The metadata from when the file was used. If it is not the same any more and there are no
+        /// `contents`, the next `check` is a miss.
         stat: ?Stat = null,
         /// If it is a directory, there is a special encoding required for contents, which
         /// is null-separated sorted entries, each one prefixed with `File.Kind`.
@@ -1827,6 +2013,8 @@ pub const Manifest = struct {
     } || Allocator.Error || Io.Cancelable;
 
     /// Add a file or directory as a dependency of process being cached, after cache miss occurs.
+    /// If its contents are only read now, it is necessary to know that they are the ones that were used: with
+    /// `AddDiscoveredPathOptions.stat`, or with `beginDiscovery`.
     ///
     /// See also:
     /// * `addInputPath`
@@ -1861,10 +2049,13 @@ pub const Manifest = struct {
         m.files.lockPointers();
         defer m.files.unlockPointers();
 
+        var other_digest: ?BinDigest = null;
         const file_offset = if (gop.found_existing) h: {
             m.contents.shrinkRetainingCapacity(@backingInt(new_file_offset));
             const existing_off = gop.key_ptr.*;
             const header = existing_off.get(m.contents.items);
+            if (gop.index >= m.input_paths.items.len and header.flags.metadata_only == options.metadata_only)
+                other_digest = header.digest;
             // If it trips, the same file path has been added to the cache
             // manifest both as a directory and as a normal file, making the
             // intended caching behavior ambiguous.
@@ -1875,26 +2066,26 @@ pub const Manifest = struct {
         } else new_file_offset;
 
         const header = file_offset.get(m.contents.items);
+        // It was used twice, and changed between.
+        defer if (other_digest) |*digest| if (!mem.eql(u8, digest, &header.digest)) header.setUnknown(io, 0);
 
-        if (options.stat) |stat| {
+        if (options.stat) |stat| if (header.flags.metadata_only or options.contents != null) {
             try header.setStat(m, stat);
             if (header.flags.metadata_only) {
                 header.hashFromMetadata();
-            } else if (options.contents) |contents| {
+            } else {
                 var hasher = hasher_init;
-                hasher.update(contents);
+                hasher.update(options.contents.?);
                 hasher.final(&header.digest);
             }
             return;
-        }
+        };
 
-        const need_stat = options.stat == null;
-        const metadata_only = header.flags.metadata_only;
         const prefix = header.flags.prefix;
 
         switch (options.handle) {
             .dir => |opt_handle| if (opt_handle) |handle| {
-                try populateDirectory(m, header, need_stat, handle, options.contents, metadata_only, options.diagnostic);
+                try populateDirectory(m, file_offset, handle, options);
             } else {
                 const dir = cache.prefixes()[prefix].handle;
                 const sub_path = file_offset.path(m.contents.items);
@@ -1909,11 +2100,11 @@ pub const Manifest = struct {
                     },
                 };
                 defer handle.close(io);
-                try populateDirectory(m, header, need_stat, handle, options.contents, metadata_only, options.diagnostic);
+                try populateDirectory(m, file_offset, handle, options);
             },
 
             .file => |opt_handle| if (opt_handle) |handle| {
-                try populateFile(m, header, need_stat, handle, options.contents, metadata_only, options.diagnostic);
+                try populateFile(m, file_offset, handle, options);
             } else {
                 const dir = cache.prefixes()[prefix].handle;
                 const sub_path = file_offset.path(m.contents.items);
@@ -1925,7 +2116,7 @@ pub const Manifest = struct {
                     },
                 };
                 defer handle.close(io);
-                try populateFile(m, header, need_stat, handle, options.contents, metadata_only, options.diagnostic);
+                try populateFile(m, file_offset, handle, options);
             },
         }
     }
@@ -1940,6 +2131,7 @@ pub const Manifest = struct {
     };
 
     /// Add a GNU make style dep file as a dependency of process being cached, after cache miss occurs.
+    /// Call `beginDiscovery` before the process starts.
     ///
     /// See also:
     /// * `addDiscoveredPath
@@ -1990,85 +2182,107 @@ pub const Manifest = struct {
 
     fn populateFile(
         m: *Manifest,
-        file: *File,
-        need_stat: bool,
+        file_offset: File.Offset,
         handle: Io.File,
-        contents: ?[]const u8,
-        metadata_only: bool,
-        diagnostic: ?*AddDiscoveredPathDiagnostic,
+        options: AddDiscoveredPathOptions,
     ) AddDiscoveredPathError!void {
         const io = m.cache.io;
+        const file = file_offset.get(m.contents.items);
 
-        if (need_stat) {
-            const stat = handle.stat(io) catch |err| switch (err) {
-                error.Canceled => |e| return e,
-                else => |e| {
-                    if (diagnostic) |d| d.* = .{ .stat_file = e };
-                    return error.FileSystemFailure;
-                },
-            };
-            try file.setStat(m, .init(stat));
-        }
-        if (metadata_only) {
+        const stat = handle.stat(io) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => |e| {
+                if (options.diagnostic) |d| d.* = .{ .stat_file = e };
+                return error.FileSystemFailure;
+            },
+        };
+        try file.setStat(m, .init(stat));
+        if (file.flags.metadata_only) {
             file.hashFromMetadata();
-            return;
+            return m.expectUnchanged(file_offset, options.stat, stat);
         }
-        if (contents) |bytes| {
+        if (options.contents) |bytes| {
             var hasher = hasher_init;
             hasher.update(bytes);
             hasher.final(&file.digest);
-        } else {
-            hashFile(io, handle, &file.digest) catch |err| switch (err) {
-                error.Canceled => |e| return e,
-                else => |e| {
-                    if (diagnostic) |d| d.* = .{ .read_file = e };
-                    return error.FileSystemFailure;
-                },
-            };
+            return;
         }
+        hashFile(io, handle, &file.digest) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => |e| {
+                if (options.diagnostic) |d| d.* = .{ .read_file = e };
+                return error.FileSystemFailure;
+            },
+        };
+        const stat_after = handle.stat(io) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => |e| {
+                if (options.diagnostic) |d| d.* = .{ .stat_file = e };
+                return error.FileSystemFailure;
+            },
+        };
+        m.expectUnchanged(file_offset, options.stat, stat_after);
     }
 
     fn populateDirectory(
         m: *Manifest,
-        file: *File,
-        need_stat: bool,
+        file_offset: File.Offset,
         handle: Io.Dir,
-        contents: ?[]const u8,
-        metadata_only: bool,
-        diagnostic: ?*AddDiscoveredPathDiagnostic,
+        options: AddDiscoveredPathOptions,
     ) AddDiscoveredPathError!void {
         const cache = m.cache;
         const io = cache.io;
         const gpa = cache.gpa;
+        const file = file_offset.get(m.contents.items);
 
-        if (need_stat) {
-            const stat = handle.stat(io) catch |err| switch (err) {
-                error.Canceled => |e| return e,
-                else => |e| {
-                    if (diagnostic) |d| d.* = .{ .stat_dir = e };
-                    return error.FileSystemFailure;
-                },
-            };
-            try file.setStat(m, .init(stat));
-        }
-        if (metadata_only) {
+        const stat = handle.stat(io) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => |e| {
+                if (options.diagnostic) |d| d.* = .{ .stat_dir = e };
+                return error.FileSystemFailure;
+            },
+        };
+        try file.setStat(m, .init(stat));
+        if (file.flags.metadata_only) {
             file.hashFromMetadata();
-            return;
+            return m.expectUnchanged(file_offset, options.stat, stat);
         }
-        if (contents) |bytes| {
+        if (options.contents) |bytes| {
             var hasher = hasher_init;
             hasher.update(bytes);
             hasher.final(&file.digest);
-        } else {
-            const prev_contents_len = m.all_input_content.items.len;
-            defer m.all_input_content.shrinkRetainingCapacity(prev_contents_len);
-            hashDir(gpa, io, handle, &file.digest, &m.all_input_content) catch |err| switch (err) {
-                error.OutOfMemory, error.Canceled => |e| return e,
-                else => |e| {
-                    if (diagnostic) |d| d.* = .{ .read_dir = e };
-                    return error.FileSystemFailure;
-                },
-            };
+            return;
+        }
+        const prev_contents_len = m.all_input_content.items.len;
+        defer m.all_input_content.shrinkRetainingCapacity(prev_contents_len);
+        hashDir(gpa, io, handle, &file.digest, &m.all_input_content) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => |e| {
+                if (options.diagnostic) |d| d.* = .{ .read_dir = e };
+                return error.FileSystemFailure;
+            },
+        };
+        const stat_after = handle.stat(io) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => |e| {
+                if (options.diagnostic) |d| d.* = .{ .stat_dir = e };
+                return error.FileSystemFailure;
+            },
+        };
+        m.expectUnchanged(file_offset, options.stat, stat_after);
+    }
+
+    /// `stat` must be from after the contents were read, so that this also finds a change in that time.
+    fn expectUnchanged(m: *Manifest, file_offset: File.Offset, used_stat: ?Stat, stat: Io.File.Stat) void {
+        const io = m.cache.io;
+        const file = file_offset.get(m.contents.items);
+        if (used_stat) |used| {
+            if (!used.eql(.init(stat))) file.setUnknown(io, 0);
+        } else if (m.discovery) |*discovery| {
+            const flags_and_path = file_offset.flagsAndPath(m.contents.items);
+            if (discovery.isUnchanged(io, flags_and_path, stat, &file.digest)) return;
+            const previous_count = if (discovery.files.get(flags_and_path)) |previous| previous.unknown_count else 0;
+            file.setUnknown(io, previous_count +| 1);
         }
     }
 
@@ -2231,6 +2445,7 @@ pub const Manifest = struct {
         m.contents.deinit(gpa);
         m.input_paths.deinit(gpa);
         m.all_input_content.deinit(gpa);
+        if (m.discovery) |*discovery| discovery.deinit(gpa);
         m.* = undefined;
     }
 
@@ -2287,18 +2502,21 @@ pub const Manifest = struct {
             const prev_contents_len: File.Offset = @fromBackingInt(@intCast(m.contents.items.len));
             try m.contents.appendSlice(gpa, copy_bytes);
 
+            // Flags are already copied but the prefix is supposed to be filtered by `prefix_map`.
+            const other_file = prev_contents_len.get(m.contents.items);
+            other_file.flags.prefix = @intCast(prefix_map[other_file.flags.prefix]);
+
             const gop = m.files.getOrPutAssumeCapacityContext(prev_contents_len, .{
                 .contents = m.contents.items,
             });
 
             if (gop.found_existing) {
+                const file = gop.key_ptr.get(m.contents.items);
+                // It was used twice, and changed between.
+                if (file.flags.metadata_only == other_file.flags.metadata_only and
+                    !mem.eql(u8, &file.digest, &other_file.digest)) file.setUnknown(m.cache.io, 0);
                 m.contents.shrinkRetainingCapacity(@backingInt(prev_contents_len));
-                continue;
             }
-
-            // Flags are already copied but the prefix is supposed to be filtered by `prefix_map`.
-            const other_file = prev_contents_len.get(m.contents.items);
-            other_file.flags.prefix = @intCast(prefix_map[other_file.flags.prefix]);
         }
     }
 
@@ -2989,6 +3207,170 @@ test "Manifest with files added after initial hash" {
         }
 
         try testing.expect(!mem.eql(u8, &digest1, &digest3));
+    }
+}
+
+test "a file that changes while another process uses it" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cwd = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(cwd);
+
+    var cache: Cache = .{
+        .io = io,
+        .gpa = gpa,
+        .manifest_dir = try tmp.dir.createDirPathOpen(io, "manifests", .{}),
+        .cwd = cwd,
+    };
+    defer cache.manifest_dir.close(io);
+    cache.addPrefix(.{ .path = null, .handle = Io.Dir.cwd() });
+    const root: Directory = .{ .path = std.testing.TmpDir.parent_dir_path, .handle = tmp.dir };
+    cache.addPrefix(root);
+
+    // `beginDiscovery` does not wait for a file system that only counts seconds.
+    const first_timestamp = try testGetCurrentFileTimestamp(io, tmp.dir);
+    for (0..10) |_| {
+        try io.sleep(.fromMilliseconds(1), .awake);
+        if ((try testGetCurrentFileTimestamp(io, tmp.dir)).nanoseconds != first_timestamp.nanoseconds) break;
+    } else return error.SkipZigTest;
+
+    const Change = enum { none, other_contents, same_contents, older_file };
+    const S = struct {
+        /// Returns whether the next build would be a cache hit.
+        fn build(c: *Cache, dir: Directory, id: usize, options: Manifest.BeginDiscoveryOptions, change: Change) !bool {
+            var diag: Manifest.CheckDiagnostic = undefined;
+            const digest = digest: {
+                var man = c.obtain();
+                defer man.deinit();
+                man.hash.add(id);
+                try testing.expect(try man.check(&diag, .none) != .hit);
+                try man.beginDiscovery(options);
+
+                // The process reads the file here. Then it changes.
+                switch (change) {
+                    .none => {},
+                    .other_contents => try dir.handle.writeFile(c.io, .{ .sub_path = "file", .data = "other" }),
+                    .same_contents => try dir.handle.writeFile(c.io, .{ .sub_path = "file", .data = "same" }),
+                    .older_file => try dir.handle.rename("older", dir.handle, "file", c.io),
+                }
+                try man.addDiscoveredPath(.{ .discovered_path = .{ .unresolved = .{ .root_dir = dir, .sub_path = "file" } } });
+                const digest = man.missDigestHex();
+                try man.finalize();
+                break :digest digest;
+            };
+            var man = c.obtain();
+            defer man.deinit();
+            man.hash.add(id);
+            if (try man.check(&diag, .none) != .hit) return false;
+            try testing.expectEqualStrings(&digest, &man.hitDigestHex());
+            return true;
+        }
+    };
+
+    for ([_]struct { Change, Manifest.BeginDiscoveryOptions, bool }{
+        .{ .none, .{}, true },
+        .{ .other_contents, .{}, false },
+        .{ .same_contents, .{}, false },
+        .{ .older_file, .{}, false },
+        .{ .other_contents, .{ .may_write_inputs = true }, false },
+        .{ .same_contents, .{ .may_write_inputs = true }, true },
+    }, 0..) |case, id| {
+        const change, const options, const expected = case;
+        try tmp.dir.writeFile(io, .{ .sub_path = "older", .data = "older" });
+        // A file that did not exist before, or that the previous manifest does not have.
+        try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "first" });
+        if (change == .other_contents) try testing.expect(!try S.build(&cache, root, id, options, change));
+        try testing.expect(try S.build(&cache, root, id, options, .none));
+
+        try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "same" });
+        try testing.expectEqual(expected, try S.build(&cache, root, id, options, change));
+        if (!expected) try testing.expect(try S.build(&cache, root, id, options, .none));
+    }
+
+    // If it happens each time, the process does it.
+    for ([_]bool{ false, true }, 100..) |may_write_inputs, id| {
+        const options: Manifest.BeginDiscoveryOptions = .{ .may_write_inputs = may_write_inputs };
+        for (0..5) |i| {
+            try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "first" });
+            const expected = may_write_inputs and i == 3;
+            try testing.expectEqual(expected, try S.build(&cache, root, id, options, .other_contents));
+        }
+    }
+}
+
+test "a file with other contents than those that were used" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cwd = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(cwd);
+
+    var cache: Cache = .{
+        .io = io,
+        .gpa = gpa,
+        .manifest_dir = try tmp.dir.createDirPathOpen(io, "manifests", .{}),
+        .cwd = cwd,
+    };
+    defer cache.manifest_dir.close(io);
+    cache.addPrefix(.{ .path = null, .handle = Io.Dir.cwd() });
+    const root: Directory = .{ .path = std.testing.TmpDir.parent_dir_path, .handle = tmp.dir };
+    cache.addPrefix(root);
+    for (0..3) |_| cache.addPrefix(root); // `addDiscoveredManifest` needs 5.
+    const discovered_path: Manifest.DiscoveredPath = .{ .unresolved = .{ .root_dir = root, .sub_path = "file" } };
+
+    const S = struct {
+        fn obtain(c: *Cache, id: []const u8, is_hit: bool) !Manifest {
+            var man = c.obtain();
+            errdefer man.deinit();
+            man.hash.addBytes(id);
+            var diag: Manifest.CheckDiagnostic = undefined;
+            try testing.expectEqual(is_hit, try man.check(&diag, .none) == .hit);
+            return man;
+        }
+    };
+
+    for ([_]bool{ false, true }) |is_changed| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = if (is_changed) "old" else "contents" });
+        const stat: Manifest.Stat = .init(try tmp.dir.statFile(io, "file", .{}));
+        {
+            var first = try S.obtain(&cache, "first", false);
+            defer first.deinit();
+            try first.addDiscoveredPath(.{ .discovered_path = discovered_path });
+            if (is_changed) try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "new contents" });
+
+            // Only the metadata from when it was used is known.
+            var second = try S.obtain(&cache, "second", false);
+            defer second.deinit();
+            try second.addDiscoveredPath(.{ .discovered_path = discovered_path, .stat = stat });
+            _ = second.missDigest();
+            try second.finalize();
+
+            // Both manifests are right, but they used other contents.
+            var third = try S.obtain(&cache, "third", false);
+            defer third.deinit();
+            try third.addDiscoveredPath(.{ .discovered_path = discovered_path });
+            try third.addDiscoveredManifest(&first, .{ 0, 1, 2, 3, 4 });
+            _ = third.missDigest();
+            try third.finalize();
+
+            var fourth = try S.obtain(&cache, "fourth", false);
+            defer fourth.deinit();
+            try fourth.addDiscoveredManifest(&first, .{ 0, 1, 2, 3, 4 });
+            try fourth.addDiscoveredPath(.{ .discovered_path = discovered_path });
+            _ = fourth.missDigest();
+            try fourth.finalize();
+        }
+        for ([_][]const u8{ "second", "third", "fourth" }) |id| {
+            var man = try S.obtain(&cache, id, !is_changed);
+            man.deinit();
+        }
     }
 }
 

@@ -282,6 +282,9 @@
         .error_limit = .{
             .path = "error_limit",
         },
+        .cache_race = .{
+            .path = "cache_race",
+        },
     },
     .paths = .{
         "build.zig",

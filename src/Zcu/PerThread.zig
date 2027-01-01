@@ -161,6 +161,8 @@ pub fn update(
             comp.time_report.?.stats.real_ns_files = ns;
         };
 
+        zcu.update_start = try .now(comp.cache_parent);
+
         var astgen_group: Io.Group = .init;
         defer astgen_group.cancel(io);
 
@@ -237,7 +239,9 @@ pub fn update(
                         man,
                         &comp.dirs,
                         file.source,
-                        if (file.source != null) file.stat else null,
+                        // Without the source, this is from the AstGen cache, and the file can have other
+                        // contents by now.
+                        file.stat,
                     );
                 };
                 result catch |err| switch (err) {
@@ -656,11 +660,14 @@ pub fn updateFile(
             comp.time_report.?.stats.cpu_ns_parse += ns_parse;
         }
 
+        // Otherwise, other contents could have the same metadata, and would get this ZIR.
+        const can_cache = !zcu.update_start.isMaybeBefore(io, stat.mtime);
+
         timer = comp.startTimer();
         switch (file.getMode()) {
             .zig => {
                 file.zir = try AstGen.generate(gpa, file.tree.?);
-                Zcu.saveZirCache(gpa, &cache_file_writer, stat, &file.zir.?) catch |err| switch (err) {
+                if (can_cache) Zcu.saveZirCache(gpa, &cache_file_writer, stat, &file.zir.?) catch |err| switch (err) {
                     error.OutOfMemory => |e| return e,
                     else => log.warn("unable to write cached ZIR code for {f} to {f}{s}: {t}", .{
                         file.path.fmt(comp), cache_directory, &hex_digest, err,
@@ -669,7 +676,7 @@ pub fn updateFile(
             },
             .zon => {
                 file.zoir = try ZonGen.generate(gpa, file.tree.?, .{});
-                Zcu.saveZoirCache(&cache_file_writer, stat, &file.zoir.?) catch |err| {
+                if (can_cache) Zcu.saveZoirCache(&cache_file_writer, stat, &file.zoir.?) catch |err| {
                     log.warn("unable to write cached ZOIR code for {f} to {f}{s}: {t}", .{
                         file.path.fmt(comp), cache_directory, &hex_digest, err,
                     });

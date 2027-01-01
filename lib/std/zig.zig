@@ -1868,6 +1868,8 @@ pub fn buildExeSubprocess(
 ) BuildExeSubprocessError!BuildExeSubprocessResult {
     const cmd: SubprocessCommand = .{ .argv = options.argv };
 
+    if (options.cache_manifest) |man| try man.beginDiscovery(.{});
+
     var child = std.process.spawn(io, .{
         .argv = options.argv,
         .environ_map = options.environ_map,

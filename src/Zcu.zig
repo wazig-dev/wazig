@@ -314,6 +314,10 @@ references: ?References = null,
 /// Reset to `false` at the start of each update in `Compilation.update`.
 skip_analysis_this_update: bool = false,
 
+/// When this update started. A file that changed since then, or right before, can change again and keep its
+/// timestamp, if the file system only counts seconds, for example.
+update_start: Cache.Moment = undefined,
+
 test_functions: std.array_hash_map.Auto(InternPool.Nav.Index, void) = .empty,
 
 global_assembly: std.array_hash_map.Auto(AnalUnit, []u8) = .empty,

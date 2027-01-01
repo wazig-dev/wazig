@@ -593,6 +593,8 @@ pub fn make(
             return;
         }
 
+        if (!has_side_effects) try man.beginDiscovery(.{ .may_write_inputs = true });
+
         // We do not know the final output paths yet; use temporary directory to run the command.
         var rand_int: u64 = undefined;
         io.random(@ptrCast(&rand_int));
