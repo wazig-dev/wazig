@@ -895,11 +895,15 @@ pub const WipFunc = struct {
                 @intCast(func_length),
                 dwarf.endian,
             );
-            if (debug.is_empty) std.leb.writeUnsignedFixed(
-                AbbrevCode.decl_size,
-                di_w.buffered()[0..AbbrevCode.decl_size],
-                @intCast(try dwarf.refAbbrevCode(di_nw.mf, debug.empty_abbrev_code)),
-            ) else try di_w.writeUleb128(@backingInt(AbbrevCode.null));
+            if (debug.is_empty) {
+                // This can move the buffer of `di_w`.
+                const abbrev_code = try dwarf.refAbbrevCode(di_nw.mf, debug.empty_abbrev_code);
+                std.leb.writeUnsignedFixed(
+                    AbbrevCode.decl_size,
+                    di_w.buffered()[0..AbbrevCode.decl_size],
+                    @intCast(abbrev_code),
+                );
+            } else try di_w.writeUleb128(@backingInt(AbbrevCode.null));
             try dwarf.genDebugInfoPadding(di_w, di_nw.unusedNodeLen());
         }
         fn finishDebugLine(debug: *Debug) link.EmitError!void {
@@ -1135,11 +1139,15 @@ pub const WipFunc = struct {
             const di_nw = &debug.info_writer;
             const di_w = &di_nw.interface;
             const block_size = comptime uleb128Size(@backingInt(AbbrevCode.block));
-            if (debug.is_empty) std.leb.writeUnsignedFixed(
-                block_size,
-                di_w.buffered()[block.abbrev_code_offset..][0..block_size],
-                @intCast(try dwarf.refAbbrevCode(di_nw.mf, .empty_block)),
-            ) else try di_w.writeUleb128(@backingInt(AbbrevCode.null));
+            if (debug.is_empty) {
+                // This can move the buffer of `di_w`.
+                const abbrev_code = try dwarf.refAbbrevCode(di_nw.mf, .empty_block);
+                std.leb.writeUnsignedFixed(
+                    block_size,
+                    di_w.buffered()[block.abbrev_code_offset..][0..block_size],
+                    @intCast(abbrev_code),
+                );
+            } else try di_w.writeUleb128(@backingInt(AbbrevCode.null));
             std.mem.writeInt(
                 u32,
                 di_nw.interface.buffered()[block.high_pc_offset..][0..4],
@@ -1228,11 +1236,15 @@ pub const WipFunc = struct {
             const di_nw = &debug.info_writer;
             const di_w = &di_nw.interface;
             const inlined_func_size = comptime uleb128Size(@backingInt(AbbrevCode.inlined_func));
-            if (debug.is_empty) std.leb.writeUnsignedFixed(
-                inlined_func_size,
-                di_w.buffered()[block.abbrev_code_offset..][0..inlined_func_size],
-                @intCast(try dwarf.refAbbrevCode(di_nw.mf, .empty_inlined_func)),
-            ) else try di_w.writeUleb128(@backingInt(AbbrevCode.null));
+            if (debug.is_empty) {
+                // This can move the buffer of `di_w`.
+                const abbrev_code = try dwarf.refAbbrevCode(di_nw.mf, .empty_inlined_func);
+                std.leb.writeUnsignedFixed(
+                    inlined_func_size,
+                    di_w.buffered()[block.abbrev_code_offset..][0..inlined_func_size],
+                    @intCast(abbrev_code),
+                );
+            } else try di_w.writeUleb128(@backingInt(AbbrevCode.null));
             std.mem.writeInt(
                 u32,
                 di_w.buffered()[block.high_pc_offset..][0..4],

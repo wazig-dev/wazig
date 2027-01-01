@@ -662,6 +662,23 @@ const Section = struct {
         /// unnecessary dependency of the output binary on the compiler's host architecture.
         free_head: RelaIndex.Optional,
     },
+    /// If this is a `SHT_RELA` section of an object file, this has one item for each entry, including
+    /// the deleted ones. New entries are always at the end, until `flushOutputRelocs` removes the
+    /// deleted ones. Otherwise, this is empty.
+    rela_owners: std.ArrayList(RelaOwner) = .empty,
+
+    /// What refers to an entry of a `SHT_RELA` section with its field `rela_index`.
+    const RelaOwner = packed struct(u32) {
+        kind: enum(u1) { symbol_reloc, node_reloc },
+        index: u31,
+
+        fn setRelaIndex(owner: RelaOwner, elf: *Elf, rela_index: RelaIndex) void {
+            switch (owner.kind) {
+                .symbol_reloc => elf.symbol_relocs.items[owner.index].rela_index = rela_index.toOptional(),
+                .node_reloc => elf.node_relocs.items[owner.index].rela_index = rela_index.toOptional(),
+            }
+        }
+    };
 
     const Contents = enum {
         /// The linker has created the section, and knows what is in it. Unused space is fine everywhere.
@@ -834,6 +851,7 @@ const Section = struct {
                     const ent_size = @sizeOf(class.ElfN().Rela);
                     assert(elf.targetLoad(&shdr.entsize) == ent_size);
                     const free_len: u32 = free_len: {
+                        if (elf.ehdrType() == .REL) break :free_len 0; // see `rela_owners`
                         const opt_free_head = rela_shndx.get(elf).rela.free_head;
                         const free_head = opt_free_head.unwrap() orelse break :free_len 0;
                         const relas: []const class.ElfN().Rela = @ptrCast(@alignCast(
@@ -848,6 +866,9 @@ const Section = struct {
                 },
             };
             try node.ensureMinimumSize(elf.base.comp.gpa, &elf.mf, need_size);
+            if (elf.ehdrType() == .REL) {
+                try rela_shndx.get(elf).rela_owners.ensureUnusedCapacity(elf.base.comp.gpa, n);
+            }
         }
 
         /// Asserts that `rela_shndx` is a `SHT_RELA` section and deletes the `ElfN.Rela` entry at
@@ -899,13 +920,20 @@ const Section = struct {
             /// or an index into `.dynsym` is contextual.
             raw_sym_index: u32,
             addend: i64,
+            /// Only for object files.
+            owner: ?RelaOwner = null,
         }) RelaIndex {
+            assert((opts.owner != null) == (elf.ehdrType() == .REL));
+            const reuse_index: ?RelaIndex = if (opts.owner) |owner| reuse_index: {
+                rela_shndx.get(elf).rela_owners.appendAssumeCapacity(owner);
+                break :reuse_index null;
+            } else rela_shndx.get(elf).rela.free_head.unwrap();
             switch (elf.shdrPtr(rela_shndx)) {
                 inline else => |shdr, class| {
                     assert(elf.targetLoad(&shdr.type) == .RELA);
                     const ent_size = @sizeOf(class.ElfN().Rela);
                     assert(elf.targetLoad(&shdr.entsize) == ent_size);
-                    const new_index: RelaIndex = if (rela_shndx.get(elf).rela.free_head.unwrap()) |free_head| new_index: {
+                    const new_index: RelaIndex = if (reuse_index) |free_head| new_index: {
                         const relas: []class.ElfN().Rela = @ptrCast(@alignCast(
                             rela_shndx.get(elf).ni.slice(&elf.mf)[0..@intCast(elf.targetLoad(&shdr.size))],
                         ));
@@ -1036,6 +1064,93 @@ const Section = struct {
                     }
                     const unsigned: class.ElfN().Addr = @intCast(new_addend);
                     elf.targetStore(&relas[@backingInt(index)].addend, @bitCast(unsigned));
+                },
+            }
+        }
+
+        /// Asserts that `rela_shndx` is a `SHT_RELA` section of an object file, and removes all deleted
+        /// entries from it. The others keep their order. This matters for code which gets the address of
+        /// a thread-local variable: other linkers expect that the relocation for the call of
+        /// `__tls_get_addr` is the next one after the relocation for the variable.
+        fn relaCompact(rela_shndx: Index, elf: *Elf) void {
+            const section = rela_shndx.get(elf);
+            switch (elf.shdrPtr(rela_shndx)) {
+                inline else => |shdr, class| {
+                    const Rela = class.ElfN().Rela;
+                    assert(elf.targetLoad(&shdr.type) == .RELA);
+                    assert(elf.targetLoad(&shdr.entsize) == @sizeOf(Rela));
+                    const relas: []Rela = @ptrCast(@alignCast(
+                        section.ni.slice(&elf.mf)[0..@intCast(elf.targetLoad(&shdr.size))],
+                    ));
+
+                    // The entries of what changed in earlier updates are at the end, so there is usually
+                    // little to do.
+                    var new_len: u32 = @intCast(relas.len);
+                    var opt_free = section.rela.free_head;
+                    while (opt_free.unwrap()) |free| {
+                        new_len = @min(new_len, @backingInt(free));
+                        opt_free = @fromBackingInt(@intCast(elf.targetLoad(&relas[@backingInt(free)].offset)));
+                    }
+                    if (new_len == relas.len) return;
+
+                    const none_reloc_type = MachineRelocType.none(elf).unwrap(elf);
+                    for (new_len..relas.len) |old_index| {
+                        const info = elf.targetLoad(&relas[old_index].info);
+                        if (info.type == none_reloc_type and info.sym == 0) continue; // deleted
+                        relas[new_len] = relas[old_index];
+                        const owner = section.rela_owners.items[old_index];
+                        section.rela_owners.items[new_len] = owner;
+                        owner.setRelaIndex(elf, @fromBackingInt(new_len));
+                        new_len += 1;
+                    }
+                    @memset(std.mem.sliceAsBytes(relas[new_len..]), 0);
+                    elf.targetStore(&shdr.size, @intCast(new_len * @sizeOf(Rela)));
+                    section.rela_owners.shrinkRetainingCapacity(new_len);
+                    section.rela.free_head = .none;
+                },
+            }
+        }
+
+        /// Asserts that `rela_shndx` is a `SHT_RELA` section of an object file without deleted entries,
+        /// and sorts its entries by `offset`.
+        fn relaSort(rela_shndx: Index, elf: *Elf) void {
+            const section = rela_shndx.get(elf);
+            assert(section.rela.free_head == .none);
+            switch (elf.shdrPtr(rela_shndx)) {
+                inline else => |shdr, class| {
+                    const Context = struct {
+                        /// `targetLoad` would find this out for each entry, which takes much longer.
+                        endian: std.lang.Endian,
+                        relas: []class.ElfN().Rela,
+                        owners: []RelaOwner,
+
+                        pub fn lessThan(ctx: @This(), lhs: usize, rhs: usize) bool {
+                            return ctx.offset(lhs) < ctx.offset(rhs);
+                        }
+                        fn offset(ctx: @This(), index: usize) class.ElfN().Addr {
+                            return std.mem.toNative(class.ElfN().Addr, ctx.relas[index].offset, ctx.endian);
+                        }
+                        pub fn swap(ctx: @This(), a: usize, b: usize) void {
+                            std.mem.swap(class.ElfN().Rela, &ctx.relas[a], &ctx.relas[b]);
+                            std.mem.swap(RelaOwner, &ctx.owners[a], &ctx.owners[b]);
+                        }
+                    };
+                    assert(elf.targetLoad(&shdr.type) == .RELA);
+                    assert(elf.targetLoad(&shdr.entsize) == @sizeOf(class.ElfN().Rela));
+                    const ctx: Context = .{
+                        .endian = elf.targetEndian(),
+                        .relas = @ptrCast(@alignCast(
+                            section.ni.slice(&elf.mf)[0..@intCast(elf.targetLoad(&shdr.size))],
+                        )),
+                        .owners = section.rela_owners.items,
+                    };
+                    for (1..@max(ctx.relas.len, 1)) |index| {
+                        if (ctx.lessThan(index, index - 1)) break;
+                    } else return;
+                    std.sort.pdqContext(0, ctx.relas.len, ctx);
+                    for (ctx.owners, 0..) |owner, index| {
+                        owner.setRelaIndex(elf, @fromBackingInt(@intCast(index)));
+                    }
                 },
             }
         }
@@ -5299,6 +5414,7 @@ pub fn deinit(elf: *Elf) void {
     const gpa = elf.base.comp.gpa;
     elf.mf.deinit(gpa);
     elf.nodes.deinit(gpa);
+    for (elf.shdrs.items) |*section| section.rela_owners.deinit(gpa);
     elf.shdrs.deinit(gpa);
     elf.phdrs.deinit(gpa);
     elf.symtab.deinit(gpa);
@@ -8811,6 +8927,18 @@ fn flushSectionEnds(elf: *Elf) std.mem.Allocator.Error!void {
             Symbol.Id.global(stop_gsi).flushMoved(elf, shndx.vaddr(elf) + end);
     }
 }
+/// In an object file, removes deleted relocations, because GNU ld and gold do not accept them. Also
+/// sorts the relocations of `.eh_frame`. Otherwise, GNU ld makes no `.eh_frame_hdr` for the program.
+/// Must be called when everything is at its final place.
+fn flushOutputRelocs(elf: *Elf) void {
+    assert(elf.ehdrType() == .REL);
+    for (1..elf.shdrs.items.len + 1) |i| {
+        const shndx: Section.Index = @fromBackingInt(@intCast(i));
+        if (shndx.type(elf) != .RELA) continue;
+        shndx.relaCompact(elf);
+        if (std.mem.eql(u8, shndx.name(elf).slice(elf), ".rela.eh_frame")) shndx.relaSort(elf);
+    }
+}
 /// Gives everything in sections which a program uses as an array its final place: in the order in which
 /// other linkers have it, and without unused space. Only the ZCU has unused space in its nodes, and
 /// an incremental update can change their sizes.
@@ -10793,12 +10921,12 @@ fn addRelocAssumeCapacity(
         .REL => {
             const rela_shndx = elf.getNodeShndx(node).get(elf).rela.shndx;
             const rela_index = rela_shndx.relaAddOneAssumeCapacity(elf, .{
+                .owner = .{ .kind = .symbol_reloc, .index = @intCast(elf.symbol_relocs.items.len) },
                 .type = @"type",
                 // This field needs to equal the offset into the section, which is *not* necessarily
-                // the same thing as our `offset`, which is the offset into `node`. We could compute
-                // the section offset now, but there's no point, because `flushMovedNodeRelocs` will
-                // eventually do it for us anyway, so just init to 0.
-                .offset = 0,
+                // the same thing as our `offset`, which is the offset into `node`. If `node` moves,
+                // `flushMovedNodeRelocs` updates it. In an incremental update, it may stay in place.
+                .offset = elf.getNodeVAddr(node) + offset,
                 .raw_sym_index = @backingInt(target.index(elf)),
                 .addend = addend,
             });
@@ -11397,6 +11525,7 @@ fn addNodeRelocAssumeCapacity(
         .REL => {
             const rela_shndx = elf.getNodeShndx(node).get(elf).rela.shndx;
             const rela_index = rela_shndx.relaAddOneAssumeCapacity(elf, .{
+                .owner = .{ .kind = .node_reloc, .index = @intCast(elf.node_relocs.items.len) },
                 .type = switch (elf.ehdrMachine()) {
                     .AARCH64 => .{ .AARCH64 = switch (@"type") {
                         .abs32 => .ABS32,
@@ -11424,15 +11553,15 @@ fn addNodeRelocAssumeCapacity(
                     } },
                 },
                 // This field needs to equal the offset into the section, which is *not* necessarily
-                // the same thing as our `offset`, which is the offset into `node`. We could compute
-                // the section offset now, but there's no point, because `flushMovedNodeRelocs` will
-                // eventually do it for us anyway, so just init to 0.
-                .offset = 0,
+                // the same thing as our `offset`, which is the offset into `node`. If `node` moves,
+                // `flushMovedNodeRelocs` updates it. In an incremental update, it may stay in place.
+                .offset = elf.getNodeVAddr(node) + offset,
                 .raw_sym_index = @backingInt(switch (shndx.get(elf).lsi) {
                     .null => unreachable,
                     else => |lsi| lsi.index(),
                 }),
-                .addend = 0,
+                // Likewise, `flushMovedTarget` updates this if `target` moves.
+                .addend = @bitCast(elf.computeNodeSectionOffset(target) +% @as(u64, @bitCast(addend))),
             });
             elf.node_relocs.appendAssumeCapacity(.{
                 .node = node.toOptional(),
@@ -12442,6 +12571,7 @@ fn flushInner(
 
     while (try elf.idle()) {}
     try elf.flushSectionEnds();
+    if (elf.ehdrType() == .REL) elf.flushOutputRelocs();
 
     assert(elf.input_pending_index == elf.inputs.items.len);
     assert(elf.input_section_pending_index == elf.input_sections.items.len);

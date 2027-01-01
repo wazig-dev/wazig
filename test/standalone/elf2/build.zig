@@ -28,6 +28,7 @@ pub fn build(b: *Build) void {
     for ([_]bool{ false, true }) |use_new_linker| for ([_]bool{ false, true }) |use_llvm| for ([_]bool{ false, true }) |pie|
         addSections(b, test_step, x86_64_linux_target, use_new_linker, use_llvm, pie);
     addObjects(b, test_step, x86_64_linux_target);
+    addUpdatedObject(b, test_step, x86_64_linux_target);
 
     for ([_]bool{ false, true }) |use_new_linker| for ([_]bool{ false, true }) |pie| {
         addWeakExterns(b, test_step, x86_64_linux_target, .static, use_new_linker, pie);
@@ -255,6 +256,42 @@ fn addObjects(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget) v
         const run = b.addRunArtifact(exe);
         run.expectExitCode(0);
         run.expectStdOutEqual("order 1 2, common 5, sum 7\n");
+        run.skip_foreign_checks = true;
+        test_step.dependOn(&run.step);
+    }
+}
+
+/// An incremental update must leave an object file that other linkers and debuggers understand.
+fn addUpdatedObject(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget) void {
+    const update = b.addExecutable(.{
+        .name = "update-object",
+        .root_module = b.createModule(.{ .root_source_file = b.path("updates/main.zig"), .target = b.graph.host }),
+    });
+    const run_update = b.addRunArtifact(update);
+    run_update.addFileArg(.zig_exe);
+    run_update.addDirectoryArg(.zig_lib);
+    const object = run_update.addOutputFileArg("object.o");
+    run_update.setCwd(b.tmpPath());
+
+    for ([_]bool{ false, true }) |use_lld| {
+        const exe = b.addExecutable(.{
+            .name = if (use_lld) "elf2-updated-object-lld" else "elf2-updated-object",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("updates/use.zig"),
+                .target = target,
+                .optimize = .debug,
+                .link_libc = true, // for `__tls_get_addr`
+            }),
+            .linkage = .static,
+        });
+        exe.use_llvm = use_lld;
+        if (use_lld) exe.use_lld = true else exe.use_new_linker = true;
+        exe.root_module.addObjectFile(object);
+
+        const run = b.addRunArtifact(exe);
+        run.expectExitCode(0);
+        run.expectStdErrMatch("object.zig:11:");
+        run.expectStdErrMatch("use.zig:10:");
         run.skip_foreign_checks = true;
         test_step.dependOn(&run.step);
     }
