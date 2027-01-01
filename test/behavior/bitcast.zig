@@ -788,3 +788,81 @@ test "@bitCast array of bool to vector" {
     const array: [4]bool = static.toVector(.{ true, false, true, true });
     try expect(array[0] and !array[1] and array[2] and array[3]);
 }
+
+test "@bitCast between vectors if no element size is a multiple of the other one" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    // Some of these casts are wrong with optimization, because of other bugs in LLVM.
+    if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch.endian() == .big) return error.SkipZigTest;
+
+    const S = struct {
+        fn Elems(comptime V: type) type {
+            return [@typeInfo(V).vector.len]@typeInfo(V).vector.child;
+        }
+        fn cast(comptime Dest: type, v: anytype) Elems(Dest) {
+            return @as(Dest, @bitCast(v));
+        }
+        /// The same with an integer. LLVM can make a cast between vectors of that, too.
+        fn castParts(comptime Dest: type, v: anytype) Elems(Dest) {
+            const int: @Int(.unsigned, @bitSizeOf(@TypeOf(v))) = @bitCast(v);
+            const bits = @bitSizeOf(Dest) / @typeInfo(Dest).vector.len;
+            var result: Elems(Dest) = undefined;
+            inline for (&result, 0..) |*elem, i| elem.* = @bitCast(@as(@Int(.unsigned, bits), @truncate(int >> i * bits)));
+            return result;
+        }
+        noinline fn castElems(comptime Dest: type, comptime Src: type, comptime parts: bool, elems: *const Elems(Src)) Elems(Dest) {
+            var v: Src = undefined;
+            inline for (0..elems.len) |i| v[i] = elems[i];
+            return if (parts) castParts(Dest, v) else cast(Dest, v);
+        }
+        noinline fn castTwice(comptime Dest: type, comptime Middle: type, comptime Src: type, elems: *const Elems(Src)) Elems(Dest) {
+            var v: Src = undefined;
+            inline for (0..elems.len) |i| v[i] = elems[i];
+            const middle: Middle = @bitCast(v);
+            return @as(Dest, @bitCast(middle));
+        }
+        fn doTheTest(comptime Src: type, comptime Dest: type, comptime src: Elems(Src)) !void {
+            const v: Src = src;
+            const dest = comptime cast(Dest, v);
+            var elems = src;
+            _ = &elems;
+            try expectEqual(dest, castElems(Dest, Src, false, &elems));
+            try expectEqual(dest, castElems(Dest, Src, true, &elems));
+            // LLVM can calculate these.
+            try expectEqual(dest, cast(Dest, v));
+            try expectEqual(dest, castParts(Dest, v));
+        }
+        fn testTwice(comptime Src: type, comptime Middle: type, comptime Dest: type, comptime src: Elems(Src)) !void {
+            var elems = src;
+            _ = &elems;
+            try expectEqual(comptime cast(Dest, @as(Src, src)), castTwice(Dest, Middle, Src, &elems));
+        }
+    };
+    try comptime expectEqual(
+        [3]u32{ 0x22111111, 0x33332222, 0x44444433 },
+        S.cast(@Vector(3, u32), @Vector(4, u24){ 0x111111, 0x222222, 0x333333, 0x444444 }),
+    );
+
+    try S.doTheTest(@Vector(4, u24), @Vector(3, u32), .{ 0x111111, 0x222222, 0x333333, 0x444444 });
+    try S.doTheTest(@Vector(3, u32), @Vector(4, u24), .{ 0x01234567, 0x89abcdef, 0xfedcba98 });
+    try S.doTheTest(@Vector(3, i32), @Vector(2, i48), .{ -0x01234567, -0x6fedcba9, 0x76543210 });
+    try S.doTheTest(@Vector(2, u48), @Vector(3, f32), .{ 0x89ab_40490fdb, 0xc0200000_3fc0 });
+    try S.doTheTest(@Vector(3, u8), @Vector(4, u6), .{ 0x12, 0xab, 0xf0 });
+    try S.doTheTest(@Vector(8, u5), @Vector(5, u8), .{ 1, 30, 3, 28, 5, 26, 7, 24 });
+    if (builtin.zig_backend != .stage2_aarch64) // TODO
+        try S.doTheTest(@Vector(2, u160), @Vector(5, u64), .{
+            0x11111111_2222222233333333_4444444455555555,
+            0x66666666_7777777788888888_99999999aaaaaaaa,
+        });
+    try S.doTheTest(@Vector(5, u64), @Vector(4, f80), .{
+        0xc000000000000000, 0xa000000000003fff, 0xe000000000000000, 0x900000000000c000, 0x4001a00000000000,
+    });
+    try S.doTheTest(@Vector(4, f80), @Vector(5, i64), .{ 1.5, -2.5, 3.14, 1e100 });
+
+    try S.testTwice(@Vector(2, u48), @Vector(6, u16), @Vector(3, u32), .{ 0x222211111111, 0x333333332222 });
+    try S.testTwice(@Vector(4, u48), @Vector(12, u16), @Vector(8, u24), .{
+        0x222222111111, 0x444444333333, 0x666666555555, 0x888888777777,
+    });
+}

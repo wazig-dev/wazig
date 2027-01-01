@@ -5940,10 +5940,16 @@ fn airBitCast(fg: *FuncGen, inst: Air.Inst.Index, safety: bool) Allocator.Error!
     const o = fg.object;
     const zcu = o.zcu;
 
-    const ty_op = fg.air.instructions.items(.data)[@backingInt(inst)].ty_op;
-    const operand_ty = fg.typeOf(ty_op.operand);
+    const air_datas = fg.air.instructions.items(.data);
+    var operand_ref = air_datas[@backingInt(inst)].ty_op.operand;
+    // LLVM would make one cast out of two in a row, which can be one that `bitCast` avoids.
+    while (operand_ref.toIndex()) |operand_inst| switch (fg.air.instructions.items(.tag)[@backingInt(operand_inst)]) {
+        .bit_cast, .bit_cast_safe => operand_ref = air_datas[@backingInt(operand_inst)].ty_op.operand,
+        else => break,
+    };
+    const operand_ty = fg.typeOf(operand_ref);
     const dest_ty = fg.typeOfIndex(inst);
-    var operand = try fg.resolveInst(ty_op.operand);
+    var operand = try fg.resolveInst(operand_ref);
 
     // We have the following `Air.Legalize` features enabled:
     //
@@ -5976,7 +5982,7 @@ fn airBitCast(fg: *FuncGen, inst: Air.Inst.Index, safety: bool) Allocator.Error!
         const int_ty = try o.builder.intType(@intCast(dest_ty.bitSize(zcu)));
         const as_int = if (operand_ty.isVector(zcu)) try fg.vectorToInt(operand, operand_ty, int_ty) else operand;
         break :result if (dest_ty.isVector(zcu)) try fg.intToVector(as_int, int_ty, dest_ty) else as_int;
-    } else try fg.wip.cast(.bitcast, operand, llvm_dest_ty, "");
+    } else try fg.bitCast(operand, llvm_dest_ty);
     if (safety and dest_ty.zigTypeTag(zcu) == .@"enum" and !dest_ty.isNonexhaustiveEnum(zcu)) {
         const llvm_fn = try o.getIsNamedEnumValueFunction(dest_ty);
         const is_valid_enum_val = try fg.wip.call(
@@ -5996,6 +6002,119 @@ fn airBitCast(fg: *FuncGen, inst: Air.Inst.Index, safety: bool) Allocator.Error!
         fg.wip.cursor = .{ .block = ok_block };
     }
     return result;
+}
+
+/// Same as a `bitcast`, but LLVM 22 takes elements from the wrong bits in casts between two vectors if neither element
+/// size is a multiple of the other one, such as `<2 x i160>` to `<5 x i64>`. InstCombine and constant folding do that.
+/// A cast through an integer does not help, because LLVM makes one cast out of two. It also makes such a cast out of a
+/// shift and a truncation, if a part of an integer is used that was a vector before: `<2 x i160>` to `i320` to `i64`.
+///
+/// So for these casts, this calculates the result from the elements. They only exist on little-endian, because
+/// `Air.Legalize` scalarizes casts between types with different lengths on big-endian.
+fn bitCast(fg: *FuncGen, operand: Builder.Value, dest_ty: Builder.Type) Allocator.Error!Builder.Value {
+    const builder = &fg.object.builder;
+    const operand_ty = operand.typeOfWip(&fg.wip);
+    const operand_bits: u64 = operand_ty.scalarBits(builder);
+    const dest_bits: u64 = dest_ty.scalarBits(builder);
+    const is_right = if (!operand_ty.isVector(builder))
+        true
+    else if (dest_ty.isVector(builder))
+        operand_bits % dest_bits == 0 or dest_bits % operand_bits == 0
+    else if (!dest_ty.isInteger(builder))
+        true
+    else for (2..@intCast(dest_bits)) |part_bits| {
+        if (dest_bits % part_bits == 0 and operand_bits % part_bits != 0 and part_bits % operand_bits != 0) break false;
+    } else true;
+    if (is_right) return fg.wip.cast(.bitcast, operand, dest_ty, "");
+    assert(fg.object.zcu.getTarget().cpu.arch.endian() == .little);
+
+    const ints = try fg.castToInts(operand);
+    if (!dest_ty.isVector(builder)) return fg.extractBits(ints, 0, dest_bits);
+    const dest_int_ty = try builder.intType(@intCast(dest_bits));
+    var dest = try builder.poisonValue(try dest_ty.changeScalar(dest_int_ty, builder));
+    for (0..dest_ty.vectorLen(builder)) |index| {
+        const elem = try fg.extractBits(ints, index * dest_bits, dest_bits);
+        dest = try fg.wip.insertElement(dest, elem, try builder.intValue(.i32, index), "");
+    }
+    return fg.wip.cast(.bitcast, dest, dest_ty, "");
+}
+
+/// Casts a float to an integer, or a vector of floats to a vector of integers.
+fn castToInts(fg: *FuncGen, operand: Builder.Value) Allocator.Error!Builder.Value {
+    const builder = &fg.object.builder;
+    const operand_ty = operand.typeOfWip(&fg.wip);
+    const int_ty = try builder.intType(operand_ty.scalarBits(builder));
+    return fg.wip.cast(.bitcast, operand, try operand_ty.changeScalar(int_ty, builder), "");
+}
+
+/// Returns `len` bits of an integer, or of a vector of integers that has the lowest bits in the first element, as an
+/// integer. See `bitCast`.
+fn extractBits(fg: *FuncGen, ints: Builder.Value, offset: u64, len: u64) Allocator.Error!Builder.Value {
+    const builder = &fg.object.builder;
+    const ints_ty = ints.typeOfWip(&fg.wip);
+    const elem_ty = ints_ty.scalarType(builder);
+    const elem_bits: u64 = elem_ty.scalarBits(builder);
+    const result_ty = try builder.intType(@intCast(len));
+    const first: usize = @intCast(offset / elem_bits);
+    const end: usize = @intCast(@divCeil(offset + len, elem_bits));
+
+    if (offset % elem_bits == 0 and len % elem_bits == 0 and end - first > 1) {
+        // See `bitCast`.
+        assert(fg.object.zcu.getTarget().cpu.arch.endian() == .little);
+        if (std.math.isPowerOfTwo(len)) {
+            // No part of these can be wrong.
+            const mask = try fg.gpa.alloc(Builder.Constant, end - first);
+            defer fg.gpa.free(mask);
+            for (mask, first..) |*mask_elem, index| mask_elem.* = try builder.intConst(.i32, index);
+            const mask_ty = try builder.vectorType(.normal, @intCast(mask.len), .i32);
+            // `Builder` looks up the type of the result, so it must exist.
+            _ = try ints_ty.changeLength(@intCast(mask.len), builder);
+            const elems = try fg.wip.shuffleVector(
+                ints,
+                try builder.poisonValue(ints_ty),
+                try builder.vectorValue(mask_ty, mask),
+                "",
+            );
+            return fg.wip.cast(.bitcast, elems, result_ty, "");
+        }
+        // LLVM makes one cast out of all elements with shifts, but not out of parts with a power of two bits.
+        var int: Builder.Value = .none;
+        var int_len: u64 = 0;
+        while (int_len < len) {
+            const part_len = std.math.floorPowerOfTwo(u64, len - int_len);
+            var part = try fg.wip.cast(.zext, try fg.extractBits(ints, offset + int_len, part_len), result_ty, "");
+            if (int_len != 0) {
+                part = try fg.wip.bin(.@"shl nuw", part, try builder.intValue(result_ty, int_len), "");
+                part = try fg.wip.bin(.@"or", int, part, "");
+            }
+            int = part;
+            int_len += part_len;
+        }
+        return int;
+    }
+
+    // If the last element has more bits than the result needs, its shift would lose them. AggressiveInstCombine ignores
+    // that if it makes one load out of the loads of all elements, and then the result has these bits. It only does that
+    // for elements with a power of two bits, so put all bits of these together first.
+    const is_wide = len > elem_bits and std.math.isPowerOfTwo(elem_bits);
+    const int_offset = if (is_wide) first * elem_bits else offset;
+    const int_ty = if (is_wide) try builder.intType(@intCast((end - first) * elem_bits)) else result_ty;
+    var int: Builder.Value = .none;
+    for (first..end) |index| {
+        const elem_offset = index * elem_bits;
+        var part = if (ints_ty.isVector(builder))
+            try fg.wip.extractElement(ints, try builder.intValue(.i32, index), "")
+        else
+            ints;
+        if (elem_offset < int_offset)
+            part = try fg.wip.bin(.lshr, part, try builder.intValue(elem_ty, int_offset - elem_offset), "");
+        part = try fg.wip.conv(.unsigned, part, .unneeded, int_ty, "");
+        if (elem_offset > int_offset)
+            part = try fg.wip.bin(.shl, part, try builder.intValue(int_ty, elem_offset - int_offset), "");
+        int = if (int == .none) part else try fg.wip.bin(.@"or", int, part, "");
+    }
+    if (offset != int_offset) int = try fg.wip.bin(.lshr, int, try builder.intValue(int_ty, offset - int_offset), "");
+    return fg.wip.conv(.unsigned, int, .unneeded, result_ty, "");
 }
 
 /// Returns the bits of an `f80` or `f128` that is by-ref, or of a vector of them, as integers.
@@ -6070,27 +6189,18 @@ fn softFloatFromBits(fg: *FuncGen, operand: Builder.Value, dest_ty: Type) Alloca
     const dest_scalar_ty = dest_ty.scalarType(zcu);
     const scalar_bits = dest_scalar_ty.floatBits(zcu.getTarget());
 
-    const len = elementCount(dest_ty, zcu);
-
-    const operand_scalar_int_ty = try o.intType(scalar_bits, .as_value);
-    const bitcasted_operand = try fg.wip.cast(.bitcast, operand, if (len) |l|
-        try o.builder.vectorType(.normal, l, operand_scalar_int_ty)
-    else
-        operand_scalar_int_ty, "");
+    // These parts are taken directly from `operand`, because LLVM would make one cast out of two, see `bitCast`.
+    const ints = try fg.castToInts(operand);
     const dest_scalar_size = dest_scalar_ty.abiSize(zcu);
     const result_ptr = try fg.buildZigAlloca(dest_ty, .none);
-    for (0..len orelse 1) |index| {
-        const operand_elem = if (len) |_|
-            try fg.wip.extractElement(bitcasted_operand, try o.builder.intValue(.i32, index), "elementwise.operand_elem")
-        else
-            bitcasted_operand;
+    for (0..elementCount(dest_ty, zcu) orelse 1) |index| {
+        const offset = index * scalar_bits;
         switch (scalar_bits) {
             else => unreachable,
             80 => {
                 const f80_layout = o.softF80Layout(.{}) catch unreachable;
-                const mantissa = try fg.wip.cast(.trunc, operand_elem, .i64, "bitCast.mantissa");
-                const shifted_exponent = try fg.wip.bin(.lshr, operand_elem, try o.builder.intValue(.i80, 64), "bitCast.shifted_exponent");
-                const exponent = try fg.wip.cast(.@"trunc nuw", shifted_exponent, .i16, "bitCast.exponent");
+                const mantissa = try fg.extractBits(ints, offset, 64);
+                const exponent = try fg.extractBits(ints, offset + 64, 16);
                 try fg.store(
                     try fg.ptraddConst(result_ptr, dest_scalar_size * index + f80_layout.mantissa_offset),
                     f80_layout.alignment.offset(f80_layout.mantissa_offset),
@@ -6108,9 +6218,8 @@ fn softFloatFromBits(fg: *FuncGen, operand: Builder.Value, dest_ty: Type) Alloca
             },
             128 => {
                 const f128_layout = o.softF128Layout(.{}) catch unreachable;
-                const lo = try fg.wip.cast(.trunc, operand_elem, .i64, "bitCast.lo");
-                const shifted_hi = try fg.wip.bin(.lshr, operand_elem, try o.builder.intValue(.i128, 64), "bitCast.shifted_hi");
-                const hi = try fg.wip.cast(.@"trunc nuw", shifted_hi, .i64, "bitCast.hi");
+                const lo = try fg.extractBits(ints, offset, 64);
+                const hi = try fg.extractBits(ints, offset + 64, 64);
                 try fg.store(
                     try fg.ptraddConst(result_ptr, dest_scalar_size * index + f128_layout.lo_offset),
                     f128_layout.alignment.offset(f128_layout.lo_offset),
