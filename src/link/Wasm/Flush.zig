@@ -3613,8 +3613,9 @@ fn wantSegmentMerge(
     const a_category = a_id.category(wasm);
     if (a_category != b_category) return false;
     if (a_category == .tls or b_category == .tls) return false;
-    if (a_id.isPassive(wasm) != b_id.isPassive(wasm)) return false;
+    // Objects for threads have passive zeros, others do not. Only one group of zeros can be left out of the file.
     if (b_category == .zero) return true;
+    if (a_id.isPassive(wasm) != b_id.isPassive(wasm)) return false;
     const a_name = a_id.name(wasm);
     const b_name = b_id.name(wasm);
     const a_prefix, _ = splitSegmentName(a_name);
