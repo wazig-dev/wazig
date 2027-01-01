@@ -251,16 +251,19 @@ pub fn binToHex(bin_digest: BinDigest) HexDigest {
 }
 
 pub const Lock = struct {
-    manifest_file: Io.File,
+    /// Can be null on WASI, which has no locks.
+    manifest_file: ?Io.File,
 
     pub fn release(lock: *Lock, io: Io) void {
-        if (builtin.os.tag == .windows) {
-            // Windows does not guarantee that locks are immediately unlocked when
-            // the file handle is closed. See LockFileEx documentation.
-            lock.manifest_file.unlock(io);
-        }
+        if (lock.manifest_file) |manifest_file| {
+            if (builtin.os.tag == .windows) {
+                // Windows does not guarantee that locks are immediately unlocked when
+                // the file handle is closed. See LockFileEx documentation.
+                manifest_file.unlock(io);
+            }
 
-        lock.manifest_file.close(io);
+            manifest_file.close(io);
+        }
         lock.* = undefined;
     }
 };
@@ -924,6 +927,7 @@ pub const Manifest = struct {
         // We'll try to open the cache with an exclusive lock, but if that would block
         // and `want_shared_lock` is set, a shared lock might be sufficient, so we'll
         // open with a shared lock instead.
+        var attempt: u32 = 0;
         while (true) {
             if (man.cache.manifest_dir.createFile(io, manifest_file_path, .{
                 .read = true,
@@ -952,7 +956,7 @@ pub const Manifest = struct {
                     // disambiguates by returning EEXIST, indicating original
                     // failure was a race, or ENOENT, indicating deletion of
                     // the directory of our open handle.
-                    if (!builtin.os.tag.isDarwin() and builtin.os.tag != .wasi) return fail(diag, .{ .manifest_create = error.FileNotFound });
+                    if (!builtin.os.tag.isDarwin() and !builtin.os.tag.isWasi()) return fail(diag, .{ .manifest_create = error.FileNotFound });
 
                     if (man.cache.manifest_dir.createFile(io, manifest_file_path, .{
                         .read = true,
@@ -970,6 +974,12 @@ pub const Manifest = struct {
                         error.Canceled => |e| return e,
                         else => |e| return fail(diag, .{ .manifest_create = e }),
                     }
+                },
+                // With Wasmtime on Windows, this can also mean that another process is replacing the file.
+                error.AccessDenied => {
+                    if (!builtin.os.tag.isWasi() or attempt == 10) return fail(diag, .{ .manifest_create = error.AccessDenied });
+                    attempt += 1;
+                    try io.sleep(.fromMilliseconds(attempt), .awake);
                 },
                 error.Canceled => |e| return e,
                 else => |e| return fail(diag, .{ .manifest_create = e }),
@@ -2107,17 +2117,24 @@ pub const Manifest = struct {
             m.contents.appendAssumeCapacity(0);
             defer _ = m.contents.pop().?;
 
-            if (builtin.os.tag == .wasi) {
+            if (builtin.os.tag.isWasi()) {
+                // WASI has no locks, so other processes can read the manifest at any time. They must
+                // only see complete ones.
+                const dir = m.cache.manifest_dir;
                 var rand_int: u64 = undefined;
                 io.random(@ptrCast(&rand_int));
                 const tmp_name = "tmp_" ++ std.fmt.hex(rand_int);
-                const tmp_file = try m.cache.manifest_dir.createFile(io, tmp_name, .{ .truncate = true });
-                errdefer m.cache.manifest_dir.deleteFile(io, tmp_name) catch {};
-                errdefer tmp_file.close(io);
-                try tmp_file.writePositionalAll(io, m.contents.items, 0);
-                try Io.Dir.rename(m.cache.manifest_dir, tmp_name, m.cache.manifest_dir, &m.manifest_hex_digest, io);
+                errdefer dir.deleteFile(io, tmp_name) catch {};
+                try dir.writeFile(io, .{ .sub_path = tmp_name, .data = m.contents.items });
+                // On Windows, Wasmtime cannot move or replace a file that is open.
                 manifest_file.close(io);
-                m.manifest_file = tmp_file;
+                m.manifest_file = null;
+                m.have_exclusive_lock = false;
+                Io.Dir.rename(dir, tmp_name, dir, &m.manifest_hex_digest, io) catch |err| switch (err) {
+                    // Another process has the manifest open. At worst, there is a cache miss next time.
+                    error.AccessDenied => dir.deleteFile(io, tmp_name) catch {},
+                    else => |e| return e,
+                };
             } else {
                 try manifest_file.setLength(io, m.contents.items.len);
                 try manifest_file.writePositionalAll(io, m.contents.items, 0);
@@ -2149,7 +2166,7 @@ pub const Manifest = struct {
     /// Don't forget to call `finalize` before this!
     pub fn toOwnedLock(self: *Manifest) Lock {
         defer self.manifest_file = null;
-        return .{ .manifest_file = self.manifest_file.? };
+        return .{ .manifest_file = if (builtin.os.tag.isWasi()) self.manifest_file else self.manifest_file.? };
     }
 
     pub const SelfContainedFiles = struct {
@@ -2680,7 +2697,7 @@ test "a damaged manifest is replaced" {
         }
         digest = man.missDigestHex();
         try man.finalize();
-        const manifest_len = (try man.manifest_file.?.stat(io)).size;
+        const manifest_len = (try cache.manifest_dir.statFile(io, &man.manifest_hex_digest, .{})).size;
         if (i == 0) {
             len = manifest_len;
             // Without the byte that ends it.
@@ -2688,6 +2705,38 @@ test "a damaged manifest is replaced" {
             defer file.close(io);
             try file.setLength(io, len - 1);
         } else try testing.expectEqual(len, manifest_len);
+    }
+}
+
+test "without locks on WASI, other processes only see complete manifests" {
+    if (!builtin.os.tag.isWasi()) return error.SkipZigTest;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var cache: Cache = .{
+        .io = io,
+        .gpa = testing.allocator,
+        .manifest_dir = try tmp.dir.createDirPathOpen(io, "manifests", .{}),
+        .cwd = undefined,
+    };
+    defer cache.manifest_dir.close(io);
+
+    for (0..3) |i| {
+        var man = cache.obtain();
+        defer man.deinit();
+        var diag: Manifest.CheckDiagnostic = undefined;
+        const result = try man.check(&diag, .none);
+        if (i == 2) try testing.expectEqual(.hit, result);
+        if (result == .hit) continue;
+        // Another process opens the manifest before this one writes it. On Windows, that can prevent the
+        // replacement, and the next one writes it.
+        const other_file = if (i == 0) try cache.manifest_dir.openFile(io, &man.manifest_hex_digest, .{}) else null;
+        defer if (other_file) |file| file.close(io);
+        _ = man.missDigest();
+        try man.finalize();
+        if (other_file) |file| try testing.expectEqual(0, (try file.stat(io)).size);
     }
 }
 

@@ -652,7 +652,10 @@ fn openatWasi(fd: c_int, path: [*]const u8, oflag: c_int) callconv(.c) c_int {
     const fs_flags: wasi.fdflags_t = @bitCast(@as(u16, @truncate(@as(u32, @bitCast(oflag)) & 0xfff)));
     const max_int: u64 = @bitCast(max);
     const inheriting_int: u64 = @bitCast(fs_rights_inheriting);
-    const fs_rights_base: wasi.rights_t = @bitCast(max_int & inheriting_int);
+    // These are never left out without an error. In a folder that the program opened itself, Wasmtime allows
+    // to write, but does not say so.
+    const mode_int: u64 = @bitCast(wasi.rights_t{ .FD_READ = max.FD_READ, .FD_WRITE = max.FD_WRITE });
+    const fs_rights_base: wasi.rights_t = @bitCast((max_int & inheriting_int) | mode_int);
     const oflags: wasi.oflags_t = @bitCast(@as(u16, @truncate((@as(u32, @bitCast(oflag)) >> 12) & 0xfff)));
 
     var newfd: wasi.fd_t = 0;

@@ -4839,7 +4839,7 @@ fn addPendingInput(wasm: *Wasm, kind: @FieldType(PendingInput, "kind"), obj: lin
     try wasm.pending_inputs.ensureUnusedCapacity(gpa, 1);
     // Much of the inputs is not used, such as the debug information if the output is stripped. In an
     // incremental build, others may change the files while we still need the old contents.
-    const can_map = builtin.os.tag != .wasi and wasm.base.comp.cache_use != .incremental and
+    const can_map = !builtin.os.tag.isWasi() and wasm.base.comp.cache_use != .incremental and
         !wasm.base.isStaticLib() and size > 0 and !try wasm.isOldOutput(obj.file);
     const map: ?Io.File.MemoryMap = if (can_map) Io.File.MemoryMap.create(io, obj.file, .{
         .len = size,

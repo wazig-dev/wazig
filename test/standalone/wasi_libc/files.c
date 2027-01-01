@@ -317,6 +317,30 @@ static void test_access_modes(void) {
     check_access_mode("/files", O_RDONLY);
 }
 
+/// In folders that the program opened itself, `openat` has to open files as in `/files`.
+static void test_opened_folders(void) {
+    static const int flags[] = {O_RDONLY | O_DIRECTORY, O_SEARCH | O_DIRECTORY};
+    CHECK(mkdir("/files/opened", 0777) == 0 && mkdir("/files/opened/inner", 0777) == 0);
+    for (int i = 0; i < 4; i++) {
+        char buffer[8];
+        int folder = open("/files/opened", flags[i % 2]);
+        int inner = openat(folder, "inner", flags[i / 2]);
+        CHECK(folder >= 0 && inner >= 0);
+        int fd = openat(inner, "file", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        CHECK(fd >= 0);
+        check_write(fd, "12345");
+        CHECK(close(fd) == 0);
+        fd = openat(inner, "file", O_RDWR);
+        CHECK(fd >= 0 && ftruncate(fd, 4) == 0 && read(fd, buffer, 8) == 4);
+        check_write(fd, "67");
+        CHECK(close(fd) == 0);
+        fd = openat(inner, "file", O_RDONLY);
+        CHECK(fd >= 0 && read(fd, buffer, 8) == 6 && memcmp(buffer, "123467", 6) == 0);
+        CHECK_FAILS(write(fd, "x", 1), EBADF);
+        CHECK(close(fd) == 0 && close(inner) == 0 && close(folder) == 0);
+    }
+}
+
 /// Each write to `/dev/full` fails. Only Linux has this file.
 static void test_full_disk(void) {
     static char data[10000];
@@ -534,6 +558,7 @@ int test_files(void) {
     test_paths();
     test_error_codes();
     test_access_modes();
+    test_opened_folders();
     test_full_disk();
     test_folders();
     test_many_files();

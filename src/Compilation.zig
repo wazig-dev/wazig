@@ -419,7 +419,7 @@ pub const Path = struct {
     /// * There are no "." or ".." components
     /// * There is no trailing path separator
     ///
-    /// There is a leading separator iff `root` is `.none` *and* `builtin.target.os.tag != .wasi`.
+    /// There is a leading separator iff `root` is `.none` *and* `!builtin.target.os.tag.isWasi()`.
     ///
     /// If this `Path` exactly represents a `Root`, the sub path is "", not ".".
     sub_path: []u8,
@@ -3525,7 +3525,7 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
             const tmp_dir_sub_path = "tmp" ++ s ++ std.fmt.hex(tmp_dir_rand_int);
             const o_sub_path = "o" ++ s ++ hex_digest;
 
-            const flush_before_publish = (builtin.os.tag == .wasi and comp.getTarget().ofmt != .macho) or
+            const flush_before_publish = (builtin.os.tag.isWasi() and comp.getTarget().ofmt != .macho) or
                 comp.getTarget().ofmt == .wasm;
             if (flush_before_publish) {
                 comp.digest = bin_digest;
@@ -3979,6 +3979,12 @@ fn renameTmpIntoCache(
                     try cache_directory.handle.deleteTree(io, o_sub_path);
                     continue;
                 },
+                // With Wasmtime on Windows, another process can have the directory open.
+                .wasi, .wasip2, .wasip3 => {
+                    replaceExistingCacheDirFiles(io, cache_directory, tmp_dir_sub_path, o_sub_path) catch
+                        return error.AccessDenied;
+                    break;
+                },
                 else => return error.AccessDenied,
             },
             error.DirNotEmpty => {
@@ -4019,6 +4025,14 @@ fn replaceExistingCacheDirFiles(
         var move_it = tmp_dir.iterate();
         while (try move_it.next(io)) |entry| {
             if (entry.kind != .file) return error.Unexpected;
+            if (builtin.os.tag.isWasi()) skip: {
+                // With Wasmtime on Windows, files that other processes have open cannot be replaced, and they
+                // cannot open one while it is replaced. Because of the digest, the old file is the same if it
+                // is complete.
+                const old = o_dir.statFile(io, entry.name, .{}) catch break :skip;
+                const new = try tmp_dir.statFile(io, entry.name, .{});
+                if (old.size == new.size) continue;
+            }
             try Io.Dir.rename(tmp_dir, entry.name, o_dir, entry.name, io);
         }
     }

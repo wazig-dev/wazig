@@ -356,6 +356,29 @@ class Smoke:
         (self.work / "hello").chmod(0o755)  # WASI cannot set the executable bit.
         self.expect(self.run([str(self.work / "hello")]), "hello from zig")
 
+    def concurrent_processes(self) -> None:
+        """WASI has no file locks, but processes with the same new cache must not use files that are not finished."""
+        folder = self.work / "concurrent"
+        folder.mkdir()
+        shutil.copy(self.work / "hello.zig", folder)
+        cmd = [*self.compiler, "build-exe", "hello.zig", "-target", "x86_64-linux"]
+        log.info("$ %s (4 processes)", " ".join(cmd))
+        processes = [
+            subprocess.Popen(
+                [*cmd, f"-femit-bin=hello{i}"],
+                cwd=folder,
+                env=self.env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            for i in range(4)
+        ]
+        outputs = [process.communicate()[0] for process in processes]
+        for process, output in zip(processes, outputs, strict=True):
+            if process.returncode != 0:
+                raise RuntimeError(f"Exit status {process.returncode} from {process.args}:\n{output}")
+
     def native(self) -> None:
         exe = "hello.exe" if os.name == "nt" else "hello"
         self.run([*self.compiler, "build-exe", "hello.zig", f"-femit-bin={exe}"])
@@ -1459,8 +1482,10 @@ def main(argv: list[str] | None = None) -> None:
         smoke.identity()
         if args.flavor != "wazigi":
             smoke.native()
-        elif sys.platform == "linux":
-            smoke.linux_executable()
+        else:
+            smoke.concurrent_processes()
+            if sys.platform == "linux":
+                smoke.linux_executable()
         if args.flavor == "wazig":
             smoke.mixed_languages(wasmtime)
             smoke.cc_cache()
