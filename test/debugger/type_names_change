@@ -1,0 +1,124 @@
+#skip x86_64-linux-none-whole-selfhosted-old-nopic
+#skip x86_64-linux-none-whole-selfhosted-old-pic
+#skip x86_64-linux-none-whole-selfhosted-new-nopic
+#skip x86_64-linux-none-whole-selfhosted-new-pic
+#skip x86_64-linux-none-incremental-selfhosted-old-nopic
+
+#exe {
+-Mroot=main.zig
+#}
+#write main.zig {
+pub fn main() void {
+    @import("o.zig").call();
+}
+#}
+
+#write o.zig {
+/// The same type for all arguments.
+fn Same(comptime n: u32) type {
+    _ = n;
+    return struct { a: u32 };
+}
+pub noinline fn call() void {
+    const First = struct { b: u32 };
+    const s: Same(1) = .{ .a = 5 };
+    const t: First = .{ .b = 7 };
+    use(&s, &t);
+}
+noinline fn use(s: *const Same(1), t: *const anyopaque) void {
+    _ = .{ s, t };
+}
+#}
+#update
+#check gdb {
+(gdb) break o.use
+#...
+(gdb) run
+#...
+(gdb) ptype s
+type = const struct Same(1) {
+    u32 a;
+} *
+(gdb) up
+#...
+(gdb) print t
+$1 = {b = 7}
+(gdb) ptype t
+type = struct call.First {
+    u32 b;
+}
+#}
+
+#write o.zig {
+/// The same type for all arguments.
+fn Same(comptime n: u32) type {
+    _ = n;
+    return struct { a: u32 };
+}
+pub noinline fn call() void {
+    const Second = struct { b: u32 };
+    const s: Same(2) = .{ .a = 5 };
+    const t: Second = .{ .b = 7 };
+    use(&s, &t);
+}
+noinline fn use(s: *const Same(2), t: *const anyopaque) void {
+    _ = .{ s, t };
+}
+#}
+#update {
+other names for the same fields#}
+#check gdb {
+(gdb) break o.use
+#...
+(gdb) run
+#...
+(gdb) ptype s
+type = const struct Same(2) {
+    u32 a;
+} *
+(gdb) up
+#...
+(gdb) print t
+$1 = {b = 7}
+(gdb) ptype t
+type = struct call.Second {
+    u32 b;
+}
+#}
+
+#write o.zig {
+/// The same type for all arguments.
+fn Same(comptime n: u32) type {
+    _ = n;
+    return struct { a: u32 };
+}
+pub noinline fn call() void {
+    const First = struct { b: u32 };
+    const s: Same(1) = .{ .a = 5 };
+    const t: First = .{ .b = 7 };
+    use(&s, &t);
+}
+noinline fn use(s: *const Same(1), t: *const anyopaque) void {
+    _ = .{ s, t };
+}
+#}
+#update {
+the first names again#}
+#check gdb {
+(gdb) break o.use
+#...
+(gdb) run
+#...
+(gdb) ptype s
+type = const struct Same(1) {
+    u32 a;
+} *
+(gdb) up
+#...
+(gdb) print t
+$1 = {b = 7}
+(gdb) ptype t
+type = struct call.First {
+    u32 b;
+}
+#}

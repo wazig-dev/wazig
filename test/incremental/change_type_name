@@ -1,0 +1,445 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const Mode = enum { fast, slow };
+fn Queue(comptime mode: Mode) type {
+    return struct {
+        const queue_mode = mode;
+    };
+}
+/// `State` and `Item` do not capture anything, so they are the same types for all arguments.
+fn Parser(comptime options: struct { depth: u32 }) type {
+    return struct {
+        stack: [options.depth]State,
+        const State = enum { start, end };
+        fn Item() type {
+            const Local = struct { a: u8 };
+            return Local;
+        }
+    };
+}
+/// The same type for all arguments.
+fn Same(comptime n: u32) type {
+    _ = n;
+    return union { a: u8 };
+}
+/// The same type for all arguments, too.
+fn Wrapper(comptime T: type) type {
+    _ = T;
+    return struct { a: u8 };
+}
+const P = Parser(.{ .depth = 4 });
+const A = Same(1);
+const B = Same(2);
+
+pub fn main() void {
+    const S = struct {
+        a: u8,
+        const Inner = struct { b: u8 };
+    };
+    const U = union { a: u8 };
+    const E = enum { a };
+    const O = opaque {};
+    const R = @Struct(.auto, null, &.{"a"}, &.{u8}, &@splat(.{}));
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    inline for (.{ S, S.Inner, U, E, O, R, Queue(.fast), P.State, P.Item(), A, B, Wrapper(B) }) |T| w.interface.print("{s}\n", .{@typeName(T)}) catch {};
+}
+#}
+#update
+#check stdout {
+main.main.S
+main.main.S.Inner
+main.main.U
+main.main.E
+main.main.O
+main.main.R
+main.Queue(.fast)
+main.Parser(.{ .depth = 4 }).State
+main.Parser(.{ .depth = 4 }).Item.Local
+main.Same(1)
+main.Same(1)
+main.Wrapper(main.Same(1))
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const Mode = enum { fast, slow };
+fn Queue(comptime mode: Mode) type {
+    return struct {
+        const queue_mode = mode;
+    };
+}
+/// `State` and `Item` do not capture anything, so they are the same types for all arguments.
+fn Parser(comptime options: struct { depth: u32 }) type {
+    return struct {
+        stack: [options.depth]State,
+        const State = enum { start, end };
+        fn Item() type {
+            const Local = struct { a: u8 };
+            return Local;
+        }
+    };
+}
+/// The same type for all arguments.
+fn Same(comptime n: u32) type {
+    _ = n;
+    return union { a: u8 };
+}
+/// The same type for all arguments, too.
+fn Wrapper(comptime T: type) type {
+    _ = T;
+    return struct { a: u8 };
+}
+const P = Parser(.{ .depth = 4 });
+const A = Same(1);
+const B = Same(2);
+
+pub fn main() void {
+    const S2 = struct {
+        a: u8,
+        const Inner = struct { b: u8 };
+    };
+    const U2 = union { a: u8 };
+    const E2 = enum { a };
+    const O2 = opaque {};
+    const R2 = @Struct(.auto, null, &.{"a"}, &.{u8}, &@splat(.{}));
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    inline for (.{ S2, S2.Inner, U2, E2, O2, R2, Queue(.fast), P.State, P.Item(), A, B, Wrapper(B) }) |T| w.interface.print("{s}\n", .{@typeName(T)}) catch {};
+}
+#}
+#update {
+local variables get other names#}
+#check stdout {
+main.main.S2
+main.main.S2.Inner
+main.main.U2
+main.main.E2
+main.main.O2
+main.main.R2
+main.Queue(.fast)
+main.Parser(.{ .depth = 4 }).State
+main.Parser(.{ .depth = 4 }).Item.Local
+main.Same(1)
+main.Same(1)
+main.Wrapper(main.Same(1))
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const Mode = enum { fast, slow };
+fn Queue(comptime mode: Mode) type {
+    return struct {
+        const queue_mode = mode;
+    };
+}
+/// `State` and `Item` do not capture anything, so they are the same types for all arguments.
+fn Parser(comptime options: struct { depth: u32 }) type {
+    return struct {
+        stack: [options.depth]State,
+        const State = enum { start, end };
+        fn Item() type {
+            const Local = struct { a: u8 };
+            return Local;
+        }
+    };
+}
+/// The same type for all arguments.
+fn Same(comptime n: u32) type {
+    _ = n;
+    return union { a: u8 };
+}
+/// The same type for all arguments, too.
+fn Wrapper(comptime T: type) type {
+    _ = T;
+    return struct { a: u8 };
+}
+const P = Parser(.{ .depth = 8 });
+const A = Same(1);
+const B = Same(2);
+
+pub fn main() void {
+    const S2 = struct {
+        a: u8,
+        const Inner = struct { b: u8 };
+    };
+    const U2 = union { a: u8 };
+    const E2 = enum { a };
+    const O2 = opaque {};
+    const R2 = @Struct(.auto, null, &.{"a"}, &.{u8}, &@splat(.{}));
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    inline for (.{ S2, S2.Inner, U2, E2, O2, R2, Queue(.fast), P.State, P.Item(), A, B, Wrapper(B) }) |T| w.interface.print("{s}\n", .{@typeName(T)}) catch {};
+}
+#}
+#update {
+another argument#}
+#check stdout {
+main.main.S2
+main.main.S2.Inner
+main.main.U2
+main.main.E2
+main.main.O2
+main.main.R2
+main.Queue(.fast)
+main.Parser(.{ .depth = 8 }).State
+main.Parser(.{ .depth = 8 }).Item.Local
+main.Same(1)
+main.Same(1)
+main.Wrapper(main.Same(1))
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const Mode = enum { quick, slow };
+fn Queue(comptime mode: Mode) type {
+    return struct {
+        const queue_mode = mode;
+    };
+}
+/// `State` and `Item` do not capture anything, so they are the same types for all arguments.
+fn Parser(comptime options: struct { depth: u32 }) type {
+    return struct {
+        stack: [options.depth]State,
+        const State = enum { start, end };
+        fn Item() type {
+            const Local = struct { a: u8 };
+            return Local;
+        }
+    };
+}
+/// The same type for all arguments.
+fn Same(comptime n: u32) type {
+    _ = n;
+    return union { a: u8 };
+}
+/// The same type for all arguments, too.
+fn Wrapper(comptime T: type) type {
+    _ = T;
+    return struct { a: u8 };
+}
+const P = Parser(.{ .depth = 8 });
+const A = Same(1);
+const B = Same(2);
+
+pub fn main() void {
+    const S2 = struct {
+        a: u8,
+        const Inner = struct { b: u8 };
+    };
+    const U2 = union { a: u8 };
+    const E2 = enum { a };
+    const O2 = opaque {};
+    const R2 = @Struct(.auto, null, &.{"a"}, &.{u8}, &@splat(.{}));
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    inline for (.{ S2, S2.Inner, U2, E2, O2, R2, Queue(.quick), P.State, P.Item(), A, B, Wrapper(B) }) |T| w.interface.print("{s}\n", .{@typeName(T)}) catch {};
+}
+#}
+#update {
+an argument gets another name#}
+#check stdout {
+main.main.S2
+main.main.S2.Inner
+main.main.U2
+main.main.E2
+main.main.O2
+main.main.R2
+main.Queue(.quick)
+main.Parser(.{ .depth = 8 }).State
+main.Parser(.{ .depth = 8 }).Item.Local
+main.Same(1)
+main.Same(1)
+main.Wrapper(main.Same(1))
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const Mode = enum { quick, slow };
+fn Queue(comptime mode: Mode) type {
+    return struct {
+        const queue_mode = mode;
+    };
+}
+/// `State` and `Item` do not capture anything, so they are the same types for all arguments.
+fn Parser(comptime options: struct { depth: u32 }) type {
+    return struct {
+        stack: [options.depth]State,
+        const State = enum { start, end };
+        fn Item() type {
+            const Local = struct { a: u8 };
+            return Local;
+        }
+    };
+}
+/// The same type for all arguments.
+fn Same(comptime n: u32) type {
+    _ = n;
+    return union { a: u8 };
+}
+/// The same type for all arguments, too.
+fn Wrapper(comptime T: type) type {
+    _ = T;
+    return struct { a: u8 };
+}
+const P = Parser(.{ .depth = 8 });
+const A = Same(1);
+const B = Same(2);
+
+pub fn main() void {
+    const S2 = struct {
+        a: u8,
+        const Inner = struct { b: u8 };
+    };
+    const U2 = union { a: u8 };
+    const E2 = enum { a };
+    const O2 = opaque {};
+    const R2 = @Struct(.auto, null, &.{"a"}, &.{u8}, &@splat(.{}));
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    inline for (.{ S2, S2.Inner, U2, E2, O2, R2, Queue(.quick), P.State, P.Item(), B, Wrapper(B) }) |T| w.interface.print("{s}\n", .{@typeName(T)}) catch {};
+}
+#}
+#update {
+the first name of a type is not used any more#}
+#check stdout {
+main.main.S2
+main.main.S2.Inner
+main.main.U2
+main.main.E2
+main.main.O2
+main.main.R2
+main.Queue(.quick)
+main.Parser(.{ .depth = 8 }).State
+main.Parser(.{ .depth = 8 }).Item.Local
+main.Same(2)
+main.Wrapper(main.Same(2))
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const Mode = enum { quick, slow };
+fn Queue(comptime mode: Mode) type {
+    return struct {
+        const queue_mode = mode;
+    };
+}
+/// `State` and `Item` do not capture anything, so they are the same types for all arguments.
+fn Parser(comptime options: struct { depth: u32 }) type {
+    return struct {
+        stack: [options.depth]State,
+        const State = enum { start, end };
+        fn Item() type {
+            const Local = struct { a: u8 };
+            return Local;
+        }
+    };
+}
+/// The same type for all arguments.
+fn Same(comptime n: u32) type {
+    _ = n;
+    return union { a: u8 };
+}
+/// The same type for all arguments, too.
+fn Wrapper(comptime T: type) type {
+    _ = T;
+    return struct { a: u8 };
+}
+const P = Parser(.{ .depth = 16 });
+const B = Same(2);
+
+pub fn main() void {
+    const S2 = struct {
+        a: u8,
+        const Inner = struct { b: u8 };
+    };
+    const U2 = union { a: u8 };
+    const E2 = enum { a };
+    const O2 = opaque {};
+    const R2 = @Struct(.auto, null, &.{"a"}, &.{u8}, &@splat(.{}));
+    const state: P.State = 3;
+    _ = state;
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    inline for (.{ S2, S2.Inner, U2, E2, O2, R2, Queue(.quick), P.State, P.Item(), B, Wrapper(B) }) |T| w.interface.print("{s}\n", .{@typeName(T)}) catch {};
+}
+#}
+#update {
+names in errors#}
+#check errors {
+main.zig:43:28: error: expected type 'main.Parser(.{ .depth = 16 }).State', found 'comptime_int'
+main.zig:14:23: note: enum declared here
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const Mode = enum { fast, slow };
+fn Queue(comptime mode: Mode) type {
+    return struct {
+        const queue_mode = mode;
+    };
+}
+/// `State` and `Item` do not capture anything, so they are the same types for all arguments.
+fn Parser(comptime options: struct { depth: u32 }) type {
+    return struct {
+        stack: [options.depth]State,
+        const State = enum { start, end };
+        fn Item() type {
+            const Local = struct { a: u8 };
+            return Local;
+        }
+    };
+}
+/// The same type for all arguments.
+fn Same(comptime n: u32) type {
+    _ = n;
+    return union { a: u8 };
+}
+/// The same type for all arguments, too.
+fn Wrapper(comptime T: type) type {
+    _ = T;
+    return struct { a: u8 };
+}
+const P = Parser(.{ .depth = 4 });
+const B = Same(3);
+
+pub fn main() void {
+    const S = struct {
+        a: u8,
+        const Inner = struct { b: u8 };
+    };
+    const U = union { a: u8 };
+    const E = enum { a };
+    const O = opaque {};
+    const R = @Struct(.auto, null, &.{"a"}, &.{u8}, &@splat(.{}));
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    inline for (.{ S, S.Inner, U, E, O, R, Queue(.fast), P.State, P.Item(), B, Wrapper(B) }) |T| w.interface.print("{s}\n", .{@typeName(T)}) catch {};
+}
+#}
+#update {
+everything at once, and back to the first argument#}
+#check stdout {
+main.main.S
+main.main.S.Inner
+main.main.U
+main.main.E
+main.main.O
+main.main.R
+main.Queue(.fast)
+main.Parser(.{ .depth = 4 }).State
+main.Parser(.{ .depth = 4 }).Item.Local
+main.Same(3)
+main.Wrapper(main.Same(3))
+#}

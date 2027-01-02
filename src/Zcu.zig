@@ -345,6 +345,17 @@ all_type_references: std.ArrayList(TypeReference) = .empty,
 /// Freelist of indices in `all_type_references`.
 free_type_references: std.ArrayList(u32) = .empty,
 
+/// The types with a reference for which `TypeReference.gives_name` is false, or was false before.
+types_with_other_names: std.array_hash_map.Auto(InternPool.Index, void) = .empty,
+/// See `findStaleTypeNames`. Consumed by the next update.
+stale_type_names: struct {
+    /// The declarations of the types.
+    decls: std.array_hash_map.Auto(InternPool.TrackedInst.Index, void),
+    /// The reachable units which use the declarations. They have to be analyzed before other units, in
+    /// reverse order, because the first one gives the new type its name.
+    units: std.ArrayList(AnalUnit),
+} = .{ .decls = .empty, .units = .empty },
+
 /// Populated by analysis of `AnalUnit.wrap(.{ .memoized_state = s })`, where `s` depends on the element.
 std_lang_decl_values: StdLangDecl.Memoized = .initFill(.none),
 
@@ -915,6 +926,12 @@ pub const TypeReference = struct {
     next: u32,
     /// The source location of the reference.
     src: LazySrcLoc,
+    /// Whether the type would also have its name if this was the first reference. Types which only
+    /// differ in something that they do not capture are the same type, for example `F(1)` and `F(2)`
+    /// for `fn F(comptime n: u32) type { return struct {}; }`. Only the first name is used.
+    gives_name: bool,
+    /// The `Zcu.generation` in which the `AnalUnit` was analyzed.
+    generation: u32,
 };
 
 /// The container that structs, enums, unions, and opaques have.
@@ -3080,6 +3097,9 @@ pub fn deinit(zcu: *Zcu) void {
         zcu.type_reference_table.deinit(gpa);
         zcu.all_type_references.deinit(gpa);
         zcu.free_type_references.deinit(gpa);
+        zcu.types_with_other_names.deinit(gpa);
+        zcu.stale_type_names.decls.deinit(gpa);
+        zcu.stale_type_names.units.deinit(gpa);
 
         zcu.clearReferences();
 
@@ -3490,6 +3510,11 @@ fn markDependersPotentiallyOutdated(zcu: *Zcu, dependee: InternPool.Dependee) Al
 /// recursive analysis (all of its previously-marked dependencies are already up-to-date), because
 /// recursive analysis can cause over-analysis on incremental updates.
 pub fn findOutdatedToAnalyze(zcu: *Zcu) Allocator.Error!?AnalUnit {
+    // These are only a few units in few updates, so the order does not matter for the speed.
+    while (zcu.stale_type_names.units.pop()) |unit| {
+        if (zcu.outdated.contains(unit) or zcu.potentially_outdated.contains(unit)) return unit;
+    }
+
     // We prioritize functions, because the sooner they get analyzed, the sooner they can be send to
     // the codegen backend and linker, which are usually running in parallel (so this can increase
     // parallelism).
@@ -3567,6 +3592,8 @@ pub fn mapOldZirToNew(
     gpa: Allocator,
     old_zir: *const Zir,
     new_zir: *const Zir,
+    /// Type declarations in `old_zir` which are not mapped. See `Zcu.stale_type_names`.
+    stale_type_names: *const std.AutoHashMapUnmanaged(Zir.Inst.Index, void),
     inst_map: *std.AutoHashMapUnmanaged(Zir.Inst.Index, Zir.Inst.Index),
 ) Allocator.Error!void {
     // Contain ZIR indexes of namespace declaration instructions, e.g. struct_decl, union_decl, etc.
@@ -3599,11 +3626,12 @@ pub fn mapOldZirToNew(
         const old_tag = old_zir.instructions.items(.data)[@backingInt(match_item.old_inst)].extended.opcode;
         const new_tag = new_zir.instructions.items(.data)[@backingInt(match_item.new_inst)].extended.opcode;
         if (old_tag != new_tag) continue;
+        if (stale_type_names.contains(match_item.old_inst)) continue;
         switch (old_tag) {
             .struct_decl => {
                 const old = old_zir.getStructDecl(match_item.old_inst);
                 const new = new_zir.getStructDecl(match_item.new_inst);
-                if (old.name_strategy != new.name_strategy) continue;
+                if (!eqlTypeNameStrategy(old_zir, match_item.old_inst, old.name_strategy, new_zir, match_item.new_inst, new.name_strategy)) continue;
                 if (old.captures.len != new.captures.len) continue;
                 if (old.field_names.len != new.field_names.len) continue;
                 if (old.layout != new.layout) continue;
@@ -3623,7 +3651,7 @@ pub fn mapOldZirToNew(
             .union_decl => {
                 const old = old_zir.getUnionDecl(match_item.old_inst);
                 const new = new_zir.getUnionDecl(match_item.new_inst);
-                if (old.name_strategy != new.name_strategy) continue;
+                if (!eqlTypeNameStrategy(old_zir, match_item.old_inst, old.name_strategy, new_zir, match_item.new_inst, new.name_strategy)) continue;
                 if (old.captures.len != new.captures.len) continue;
                 if (old.field_names.len != new.field_names.len) continue;
                 if (old.kind != new.kind) continue;
@@ -3634,7 +3662,7 @@ pub fn mapOldZirToNew(
             .enum_decl => {
                 const old = old_zir.getEnumDecl(match_item.old_inst);
                 const new = new_zir.getEnumDecl(match_item.new_inst);
-                if (old.name_strategy != new.name_strategy) continue;
+                if (!eqlTypeNameStrategy(old_zir, match_item.old_inst, old.name_strategy, new_zir, match_item.new_inst, new.name_strategy)) continue;
                 if (old.captures.len != new.captures.len) continue;
                 if (old.field_names.len != new.field_names.len) continue;
                 if (old.nonexhaustive != new.nonexhaustive) continue;
@@ -3645,7 +3673,7 @@ pub fn mapOldZirToNew(
             .opaque_decl => {
                 const old = old_zir.getOpaqueDecl(match_item.old_inst);
                 const new = new_zir.getOpaqueDecl(match_item.new_inst);
-                if (old.name_strategy != new.name_strategy) continue;
+                if (!eqlTypeNameStrategy(old_zir, match_item.old_inst, old.name_strategy, new_zir, match_item.new_inst, new.name_strategy)) continue;
                 if (old.captures.len != new.captures.len) continue;
             },
             else => unreachable,
@@ -3683,6 +3711,8 @@ pub fn mapOldZirToNew(
             ) |old_inst_index, new_inst_index| {
                 // These instructions don't have declarations, so we just modify `inst_map` directly.
 
+                if (stale_type_names.contains(old_inst_index)) continue;
+
                 // But first: a mapping must not change an instruction's tag, so ignore any
                 // candidates which would.
                 const old_inst = old_zir.instructions.get(@backingInt(old_inst_index));
@@ -3696,9 +3726,11 @@ pub fn mapOldZirToNew(
                     continue;
                 }
                 if (old_inst.tag == .extended) switch (old_inst.data.extended.opcode) {
-                    // The name strategy, see above.
+                    // These declare types too, see above.
                     .reify_enum, .reify_struct, .reify_union => {
-                        if (old_inst.data.extended.small != new_inst.data.extended.small) continue;
+                        const old_name_strategy: Zir.Inst.NameStrategy = @fromBackingInt(@intCast(old_inst.data.extended.small));
+                        const new_name_strategy: Zir.Inst.NameStrategy = @fromBackingInt(@intCast(new_inst.data.extended.small));
+                        if (!eqlTypeNameStrategy(old_zir, old_inst_index, old_name_strategy, new_zir, new_inst_index, new_name_strategy)) continue;
                     },
                     else => {},
                 };
@@ -3797,6 +3829,8 @@ pub fn mapOldZirToNew(
             ) |old_inst_index, new_inst_index| {
                 // These instructions don't have declarations, so we just modify `inst_map` directly.
 
+                if (stale_type_names.contains(old_inst_index)) continue;
+
                 // But first: a mapping must not change an instruction's tag, so ignore any
                 // candidates which would.
                 const old_inst = old_zir.instructions.get(@backingInt(old_inst_index));
@@ -3810,9 +3844,11 @@ pub fn mapOldZirToNew(
                     continue;
                 }
                 if (old_inst.tag == .extended) switch (old_inst.data.extended.opcode) {
-                    // The name strategy, see above.
+                    // These declare types too, see above.
                     .reify_enum, .reify_struct, .reify_union => {
-                        if (old_inst.data.extended.small != new_inst.data.extended.small) continue;
+                        const old_name_strategy: Zir.Inst.NameStrategy = @fromBackingInt(@intCast(old_inst.data.extended.small));
+                        const new_name_strategy: Zir.Inst.NameStrategy = @fromBackingInt(@intCast(new_inst.data.extended.small));
+                        if (!eqlTypeNameStrategy(old_zir, old_inst_index, old_name_strategy, new_zir, new_inst_index, new_name_strategy)) continue;
                     },
                     else => {},
                 };
@@ -3828,6 +3864,21 @@ pub fn mapOldZirToNew(
             }
         }
     }
+}
+
+fn eqlTypeNameStrategy(
+    old_zir: *const Zir,
+    old_inst: Zir.Inst.Index,
+    old: Zir.Inst.NameStrategy,
+    new_zir: *const Zir,
+    new_inst: Zir.Inst.Index,
+    new: Zir.Inst.NameStrategy,
+) bool {
+    if (old != new) return false;
+    if (old != .dbg_var) return true;
+    const old_name = old_zir.typeDeclVarName(old_inst) orelse return new_zir.typeDeclVarName(new_inst) == null;
+    const new_name = new_zir.typeDeclVarName(new_inst) orelse return false;
+    return std.mem.eql(u8, old_name, new_name);
 }
 
 /// Ensure this function's body is or will be analyzed and emitted. This should
@@ -4104,11 +4155,18 @@ pub fn addUnitReference(
     gop.value_ptr.* = @intCast(ref_idx);
 }
 
-pub fn addTypeReference(zcu: *Zcu, src_unit: AnalUnit, referenced_type: InternPool.Index, ref_src: LazySrcLoc) Allocator.Error!void {
+pub fn addTypeReference(
+    zcu: *Zcu,
+    src_unit: AnalUnit,
+    referenced_type: InternPool.Index,
+    ref_src: LazySrcLoc,
+    gives_name: bool,
+) Allocator.Error!void {
     const gpa = zcu.gpa;
 
     zcu.referencesChange(src_unit);
 
+    if (!gives_name) try zcu.types_with_other_names.put(gpa, referenced_type, {});
     try zcu.type_reference_table.ensureUnusedCapacity(gpa, 1);
 
     const ref_idx = zcu.free_type_references.pop() orelse idx: {
@@ -4124,9 +4182,140 @@ pub fn addTypeReference(zcu: *Zcu, src_unit: AnalUnit, referenced_type: InternPo
         .referenced = referenced_type,
         .next = if (gop.found_existing) gop.value_ptr.* else std.math.maxInt(u32),
         .src = ref_src,
+        .gives_name = gives_name,
+        .generation = zcu.generation,
     };
 
     gop.value_ptr.* = @intCast(ref_idx);
+}
+
+/// Another reference of the same unit to the same type gives the type its name.
+pub fn setTypeReferenceGivesName(zcu: *Zcu, src_unit: AnalUnit, referenced_type: InternPool.Index) void {
+    var idx = zcu.type_reference_table.get(src_unit).?;
+    while (zcu.all_type_references.items[idx].referenced != referenced_type) {
+        idx = zcu.all_type_references.items[idx].next;
+    }
+    zcu.all_type_references.items[idx].gives_name = true;
+}
+
+/// Called after the analysis of an incremental update. Finds types which are still in use, but
+/// nothing gives them their names any more: the argument of a generic function or the name of an enum
+/// field in it has changed, for example. Returns whether there are any. Then the next update makes
+/// new types for their declarations, with the right names.
+pub fn findStaleTypeNames(zcu: *Zcu) Allocator.Error!bool {
+    if (zcu.types_with_other_names.count() == 0) return false;
+
+    const tracy_trace = tracy.trace(@src());
+    defer tracy_trace.end();
+
+    const gpa = zcu.gpa;
+
+    // A complete visit of all references takes long, and is rarely necessary.
+    try zcu.correctReferences();
+    if (zcu.references == null or !try zcu.findStaleTypeNamesInner()) {
+        log.debug("stale type names: complete visit", .{});
+        _ = try zcu.resolveReferences();
+        const complete = try zcu.findStaleTypeNamesInner();
+        assert(complete);
+    }
+    const decls = &zcu.stale_type_names.decls;
+    if (decls.count() == 0) return false;
+
+    const units = &zcu.stale_type_names.units;
+    units.clearRetainingCapacity();
+    for (zcu.type_reference_table.keys()) |unit| {
+        if (zcu.hasStaleTypeName(unit) and try zcu.isReachable(unit)) try units.append(gpa, unit);
+    }
+    // What changes in this update probably changes in the next ones, too. So the name should come from
+    // something else if possible.
+    std.mem.sort(AnalUnit, units.items, zcu, struct {
+        fn lessThan(z: *const Zcu, a: AnalUnit, b: AnalUnit) bool {
+            return z.typeReferencesGeneration(a) > z.typeReferencesGeneration(b);
+        }
+    }.lessThan);
+    log.debug("stale type names: {d} declarations, {d} units", .{ decls.count(), units.items.len });
+    return true;
+}
+
+fn typeReferencesGeneration(zcu: *const Zcu, unit: AnalUnit) u32 {
+    return zcu.all_type_references.items[zcu.type_reference_table.get(unit).?].generation;
+}
+
+/// Returns `false` if only a complete visit of all references can tell.
+fn findStaleTypeNamesInner(zcu: *Zcu) Allocator.Error!bool {
+    const gpa = zcu.gpa;
+    const refs = &zcu.references.?;
+
+    // Whether a reachable unit refers to the type by the name that it has, and by another name.
+    const Names = struct { own: References.Reachable, other: References.Reachable };
+    var types: std.array_hash_map.Auto(InternPool.Index, Names) = .empty;
+    defer types.deinit(gpa);
+    for (zcu.type_reference_table.keys(), zcu.type_reference_table.values()) |unit, first_ref| {
+        var idx = first_ref;
+        while (idx != std.math.maxInt(u32)) {
+            const ref = zcu.all_type_references.items[idx];
+            idx = ref.next;
+            if (!zcu.types_with_other_names.contains(ref.referenced)) continue;
+            const reachable = refs.reachable(unit);
+            if (reachable == .no) break;
+            const gop = try types.getOrPutValue(gpa, ref.referenced, .{ .own = .no, .other = .no });
+            const name = if (ref.gives_name) &gop.value_ptr.own else &gop.value_ptr.other;
+            if (name.* != .yes) name.* = reachable;
+        }
+    }
+
+    const decls = &zcu.stale_type_names.decls;
+    for (types.keys(), types.values()) |ty, names| {
+        if (names.own == .yes or names.other == .no) continue;
+        if (names.own == .uncertain or names.other == .uncertain) return false;
+        try decls.put(gpa, Type.fromInterned(ty).typeDeclInst(zcu).?, {});
+    }
+    return true;
+}
+
+/// Whether `unit` uses a declaration in `zcu.stale_type_names`.
+fn hasStaleTypeName(zcu: *const Zcu, unit: AnalUnit) bool {
+    var idx = zcu.type_reference_table.get(unit) orelse return false;
+    while (idx != std.math.maxInt(u32)) {
+        const ref = zcu.all_type_references.items[idx];
+        idx = ref.next;
+        const decl = Type.fromInterned(ref.referenced).typeDeclInst(zcu) orelse continue;
+        if (zcu.stale_type_names.decls.contains(decl)) return true;
+    }
+    return false;
+}
+
+/// Everything that uses a declaration in `zcu.stale_type_names` has to be analyzed again, although
+/// its source code did not change. Called before the analysis of an incremental update.
+pub fn markStaleTypeNamesOutdated(zcu: *Zcu) Allocator.Error!void {
+    const gpa = zcu.gpa;
+    if (zcu.stale_type_names.decls.count() == 0) return;
+    if (std.debug.runtime_safety) zcu.outdated_lock.lockUncancelable(zcu.comp.io);
+    defer if (std.debug.runtime_safety) zcu.outdated_lock.unlock(zcu.comp.io);
+    for (zcu.type_reference_table.keys()) |unit| {
+        if (!zcu.hasStaleTypeName(unit) or zcu.outdated.contains(unit)) continue;
+        const opt_po_entry = zcu.potentially_outdated.fetchSwapRemove(unit);
+        const po_dep_count = if (opt_po_entry) |e| e.value else 0;
+        try zcu.outdated.putNoClobber(gpa, unit, po_dep_count);
+        if (po_dep_count == 0) switch (unit.unwrap()) {
+            .func => |func| try zcu.outdated_ready.funcs.put(gpa, func, {}),
+            else => try zcu.outdated_ready.other.put(gpa, unit, {}),
+        };
+        if (opt_po_entry == null) try zcu.markTransitiveDependersPotentiallyOutdated(unit);
+    }
+    zcu.updateTracyOutdatedPlots();
+}
+
+/// Ignores the result of `findStaleTypeNames`, now and in the next updates.
+pub fn forgetStaleTypeNames(zcu: *Zcu) void {
+    var i: usize = zcu.types_with_other_names.count();
+    while (i > 0) {
+        i -= 1;
+        const decl = Type.fromInterned(zcu.types_with_other_names.keys()[i]).typeDeclInst(zcu).?;
+        if (zcu.stale_type_names.decls.contains(decl)) zcu.types_with_other_names.swapRemoveAt(i);
+    }
+    zcu.stale_type_names.decls.clearRetainingCapacity();
+    zcu.stale_type_names.units.clearRetainingCapacity();
 }
 
 /// Must be called before the references of `unit` change.
@@ -4457,8 +4646,11 @@ pub fn resolveReferences(zcu: *Zcu) Allocator.Error!*const References.UnitMap {
 pub fn isReachable(zcu: *Zcu, unit: AnalUnit) Allocator.Error!bool {
     try zcu.correctReferences();
     if (zcu.references) |*refs| {
-        if (!refs.units.contains(unit)) return false;
-        if (!refs.uncertain_units.contains(unit)) return true;
+        switch (refs.reachable(unit)) {
+            .no => return false,
+            .yes => return true,
+            .uncertain => {},
+        }
     }
     return (try zcu.resolveReferences()).contains(unit);
 }

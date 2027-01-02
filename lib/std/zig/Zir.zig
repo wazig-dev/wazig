@@ -5712,6 +5712,22 @@ pub const UnwrappedEnumDecl = struct {
     };
 };
 
+/// For a type with `Inst.NameStrategy.dbg_var`, returns the name of the local variable. Returns
+/// `null` if the type is not the value of the variable, for example because of a coercion.
+pub fn typeDeclVarName(zir: *const Zir, type_decl: Inst.Index) ?[:0]const u8 {
+    // TODO: this logic is questionable. We ideally should be traversing the `Block` rather than relying on the order of AstGen instructions.
+    const ref = type_decl.toRef();
+    const tags = zir.instructions.items(.tag);
+    const datas = zir.instructions.items(.data);
+    for (@backingInt(type_decl)..tags.len) |i| switch (tags[i]) {
+        .dbg_var_ptr, .dbg_var_val => if (datas[i].str_op.operand == ref) {
+            return datas[i].str_op.getStr(zir.*);
+        },
+        else => {},
+    };
+    return null;
+}
+
 pub fn getOpaqueDecl(zir: *const Zir, opaque_decl: Inst.Index) UnwrappedOpaqueDecl {
     const inst_data = zir.instructions.get(@backingInt(opaque_decl));
     assert(inst_data.tag == .extended);

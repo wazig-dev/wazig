@@ -798,6 +798,8 @@ fn loadZirZoirCache(
 
 const UpdatedFile = struct {
     file: *Zcu.File,
+    /// The same as `file.zir` if the file did not change.
+    old_zir: *const Zir,
     inst_map: std.AutoHashMapUnmanaged(Zir.Inst.Index, Zir.Inst.Index),
 };
 
@@ -831,6 +833,8 @@ fn updateZirRefs(pt: Zcu.PerThread) (Io.Cancelable || Allocator.Error)!void {
     const tracy_trace = trace(@src());
     defer tracy_trace.end();
 
+    defer zcu.stale_type_names.decls.clearRetainingCapacity();
+
     // We need to visit every updated File for every TrackedInst in InternPool.
     // This only includes Zig files; ZON files are omitted.
     var updated_files: std.array_hash_map.Auto(Zcu.File.Index, UpdatedFile) = .empty;
@@ -846,6 +850,7 @@ fn updateZirRefs(pt: Zcu.PerThread) (Io.Cancelable || Allocator.Error)!void {
         if (file.module_changed) {
             try updated_files.putNoClobber(gpa, file_index, .{
                 .file = file,
+                .old_zir = undefined,
                 // We intentionally don't map any instructions here; that's the point, the whole file is outdated!
                 .inst_map = .{},
             });
@@ -861,15 +866,24 @@ fn updateZirRefs(pt: Zcu.PerThread) (Io.Cancelable || Allocator.Error)!void {
                 continue;
             },
         }
-        const old_zir = file.prev_zir orelse continue;
+
+        var stale_type_names: std.AutoHashMapUnmanaged(Zir.Inst.Index, void) = .empty;
+        defer stale_type_names.deinit(gpa);
+        for (zcu.stale_type_names.decls.keys()) |tracked_inst| {
+            const inst = tracked_inst.resolveFull(ip) orelse continue;
+            if (inst.file == file_index) try stale_type_names.put(gpa, inst.inst, {});
+        }
+
         const new_zir = &file.zir.?;
+        const old_zir = file.prev_zir orelse if (stale_type_names.count() > 0) new_zir else continue;
         const gop = try updated_files.getOrPut(gpa, file_index);
         assert(!gop.found_existing);
         gop.value_ptr.* = .{
             .file = file,
+            .old_zir = old_zir,
             .inst_map = .{},
         };
-        try Zcu.mapOldZirToNew(gpa, old_zir, new_zir, &gop.value_ptr.inst_map);
+        try Zcu.mapOldZirToNew(gpa, old_zir, new_zir, &stale_type_names, &gop.value_ptr.inst_map);
     }
 
     if (updated_files.count() == 0)
@@ -899,7 +913,7 @@ fn updateZirRefs(pt: Zcu.PerThread) (Io.Cancelable || Allocator.Error)!void {
             };
             tracked_inst.inst = .wrap(new_inst);
 
-            const old_zir = file.prev_zir.?.*;
+            const old_zir = updated_file.old_zir.*;
             const old_tag = old_zir.instructions.items(.tag)[@backingInt(old_inst)];
             const old_data = old_zir.instructions.items(.data)[@backingInt(old_inst)];
 
@@ -1028,9 +1042,12 @@ fn updateZirRefs(pt: Zcu.PerThread) (Io.Cancelable || Allocator.Error)!void {
     }
 
     try ip.rehashTrackedInsts(gpa, io, pt.tid);
+    try zcu.markStaleTypeNamesOutdated();
 
     for (updated_files.keys(), updated_files.values()) |file_index, updated_file| {
         const file = updated_file.file;
+        // The file is only here because of stale names of types in it.
+        if (file.prev_zir == null and !file.module_changed) continue;
 
         if (file.prev_zir) |prev_zir| {
             prev_zir.deinit(gpa);

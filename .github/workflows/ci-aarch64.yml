@@ -100,6 +100,7 @@ jobs:
             -Dtest-filter=change_layout \
             -Dtest-filter=change_section_of_global \
             -Dtest-filter=change_stack_trace \
+            -Dtest-filter=change_type_name \
             -Dtest-filter=grow_ \
             -Dtest-filter=line_number \
             -Dtest-filter=remove_types \

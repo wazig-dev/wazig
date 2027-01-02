@@ -189,7 +189,7 @@ fn lowerExprAnonResTy(self: *LowerZon, node: Zoir.Node.Index) CompileError!Inter
                     break :ty .fromInterned(wip.finish(ip, new_namespace_index));
                 },
             };
-            try self.sema.addTypeReferenceEntry(self.nodeSrc(node), struct_ty);
+            try self.sema.addTypeReferenceEntry(self.nodeSrc(node), struct_ty, true);
             // No need for `ensureNamespaceUpToDate` because this type's namespace is always empty.
             try self.sema.ensureLayoutResolved(struct_ty, self.nodeSrc(node), .init);
 
