@@ -30,6 +30,9 @@
 //!   * `use pkg:name/iface [as name];` outside of interfaces and worlds.
 //!   * Resources: empty bodies (`resource R;`), `{}`-bodies with
 //!     `constructor`, named methods, and `static` methods.
+//!   * Getters and setters, `<name>: [static] get() -> <type>;` and
+//!     `<name>: [static] set(<name>: <type>) [-> <type>];`, everywhere
+//!     where `func` can be.
 //!   * `func(p: T, …,)` — trailing comma in parameter lists.
 //!   * Types: all primitives (`u8/u16/u32/u64`, `s8/s16/s32/s64`,
 //!     `f32/f64`, `bool`, `char`, `string`); `list<T>`, `list<T, N>`,
@@ -174,6 +177,12 @@ const Parser = struct {
             .at = tok.span.slice(self.source),
             .msg = try std.fmt.allocPrint(self.allocator, fmt, args),
         };
+        return error.UnexpectedToken;
+    }
+
+    /// `at` is a part of the source.
+    fn failAt(self: *Parser, at: []const u8, comptime fmt: []const u8, args: anytype) ParseError {
+        if (self.diag) |d| d.* = .{ .at = at, .msg = try std.fmt.allocPrint(self.allocator, fmt, args) };
         return error.UnexpectedToken;
     }
 
@@ -573,9 +582,7 @@ const Parser = struct {
                 // `name: [async] func(...) [-> result];`
                 const name = try self.identText(head, "a name");
                 _ = try self.expect(.colon);
-                const is_async = try self.eatIf(.kw_async);
-                _ = try self.expect(.kw_func);
-                const f = try self.parseFuncSignature(is_async);
+                const f = try self.parseFunc(try self.nextNonDoc(), false);
                 _ = try self.expect(.semicolon);
                 return .{ .func = .{ .docs = docs, .name = name, .func = f } };
             },
@@ -716,8 +723,7 @@ const Parser = struct {
                         if (head.tag == .kw_static) kind = .static else is_async = true;
                         head = try self.nextNonDoc();
                     }
-                    if (head.tag != .kw_func) return self.failExpected(head, "`func`");
-                    const f = try self.parseFuncSignature(is_async);
+                    const f = try self.parseFunc(head, is_async);
                     _ = try self.expect(.semicolon);
                     try methods.append(self.allocator, .{
                         .docs = m_docs,
@@ -745,7 +751,60 @@ const Parser = struct {
         };
     }
 
+    /// Parses a function without its name. `is_async` is for an `async` in front of `head`.
+    fn parseFunc(self: *Parser, head: lexer.Tok, is_async: bool) ParseError!ast.Func {
+        switch (head.tag) {
+            .kw_func => return self.parseFuncSignature(is_async),
+            .kw_async => if (!is_async) return self.parseFunc(try self.nextNonDoc(), true),
+            else => if (!is_async) if (try self.accessorAt(head)) |accessor| return self.parseAccessor(head, accessor),
+        }
+        return self.failExpected(head, "`func`");
+    }
+
+    /// `get` and `set` are not keywords. They can also be the name of an interface here.
+    fn accessorAt(self: *Parser, t: lexer.Tok) ParseError!?ast.Accessor {
+        if (t.tag != .id) return null;
+        const accessor = std.meta.stringToEnum(ast.Accessor, t.span.slice(self.source)) orelse return null;
+        return if ((try self.peekNonDoc()).tag == .lparen) accessor else null;
+    }
+
+    /// Parses what is after `get` or `set`. The encoder checks types that have a name.
+    fn parseAccessor(self: *Parser, head: lexer.Tok, accessor: ast.Accessor) ParseError!ast.Func {
+        const params = try self.parseParams();
+        switch (accessor) {
+            .get => if (params.len != 0) return self.failAt(params[0].name, "a getter cannot have parameters", .{}),
+            .set => switch (params.len) {
+                0 => return self.failTok(head, "a setter needs a parameter", .{}),
+                1 => {},
+                else => return self.failAt(params[1].name, "a setter can only have one parameter", .{}),
+            },
+        }
+        var result: ?ast.Type = null;
+        if (try self.eatIf(.arrow)) {
+            const t = try self.nextNonDoc();
+            result = try self.parseTypeFromTok(t);
+            const is_allowed = switch (result.?) {
+                .name => true,
+                .result => |r| (r.ok != null) == (accessor == .get),
+                else => accessor == .get,
+            };
+            if (!is_allowed) return self.failTok(t, "{s}", .{accessor.resultRule()});
+        } else if (accessor == .get) {
+            return self.failTok(head, "a getter has to return a value", .{});
+        }
+        return .{ .params = params, .result = result, .accessor = accessor };
+    }
+
     fn parseFuncSignature(self: *Parser, is_async: bool) ParseError!ast.Func {
+        const params = try self.parseParams();
+        return .{
+            .params = params,
+            .result = if (try self.eatIf(.arrow)) try self.parseType() else null,
+            .is_async = is_async,
+        };
+    }
+
+    fn parseParams(self: *Parser) ParseError![]const ast.Param {
         _ = try self.expect(.lparen);
         var params = std.ArrayList(ast.Param).empty;
         if (!(try self.eatIf(.rparen))) {
@@ -767,15 +826,7 @@ const Parser = struct {
                 break;
             }
         }
-        var result: ?ast.Type = null;
-        if (try self.eatIf(.arrow)) {
-            result = try self.parseType();
-        }
-        return .{
-            .params = try params.toOwnedSlice(self.allocator),
-            .result = result,
-            .is_async = is_async,
-        };
+        return params.toOwnedSlice(self.allocator);
     }
 
     fn parseType(self: *Parser) ParseError!ast.Type {
@@ -1024,18 +1075,12 @@ const Parser = struct {
             .colon => {
                 _ = try self.nextTok(); // consume `:`
                 const after_colon = try self.nextNonDoc();
+                if (after_colon.tag == .kw_func or after_colon.tag == .kw_async or try self.accessorAt(after_colon) != null) {
+                    const f = try self.parseFunc(after_colon, false);
+                    _ = try self.expect(.semicolon);
+                    return .{ .named_func = .{ .docs = docs, .name = head_text, .func = f } };
+                }
                 switch (after_colon.tag) {
-                    .kw_func => {
-                        const f = try self.parseFuncSignature(false);
-                        _ = try self.expect(.semicolon);
-                        return .{ .named_func = .{ .docs = docs, .name = head_text, .func = f } };
-                    },
-                    .kw_async => {
-                        _ = try self.expect(.kw_func);
-                        const f = try self.parseFuncSignature(true);
-                        _ = try self.expect(.semicolon);
-                        return .{ .named_func = .{ .docs = docs, .name = head_text, .func = f } };
-                    },
                     .kw_interface => {
                         _ = try self.expect(.lbrace);
                         var items = std.ArrayList(ast.InterfaceItem).empty;
@@ -1812,6 +1857,15 @@ test "parse #513: messages for wrong syntax" {
         .{ "interface i { type a = stream<char>; }", "1:31: a `stream` cannot have the type `char`" },
         .{ "interface i { record type { a: u8 } }", "1:22: expected a name, found the keyword `type`; as a name, write `%type`" },
         .{ "interface i { resource r { a: u8; } }", "1:31: expected `func`, found `u8`" },
+        .{ "interface i { a: async get() -> u8; }", "1:24: expected `func`, found `get`" },
+        .{ "world w { import a: %get() -> u8; }", "1:25: expected `;`, found `(`" },
+        .{ "world w { import a: get(); }", "1:21: a getter has to return a value" },
+        .{ "world w { import a: get(b: u8) -> u8; }", "1:25: a getter cannot have parameters" },
+        .{ "world w { import a: get() -> result<_, u8>; }", "1:30: a `result` that a getter returns needs a type for its value" },
+        .{ "interface i { resource r { a: static set(); } }", "1:38: a setter needs a parameter" },
+        .{ "interface i { a: set(b: u8, c: u8); }", "1:29: a setter can only have one parameter" },
+        .{ "interface i { a: set(b: u8) -> u8; }", "1:32: a setter can only return nothing, or a `result` without a type for its value" },
+        .{ "interface i { a: set(b: u8) -> result<u8>; }", "1:32: a setter can only return nothing, or a `result` without a type for its value" },
         .{ "interface i { stream; }", "1:15: expected a function, a type, `use` or `}`, found `stream`" },
         .{ "@external-id(\"a\") interface i { }", "1:2: the annotation `@external-id` is not supported" },
         .{ "@since(version = 1.0.0 interface i { }", "1:39: expected `)`, " ++ eof },

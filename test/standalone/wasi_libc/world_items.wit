@@ -26,6 +26,8 @@ world importer {
   resource log {
     constructor(name: string) -> result<log, string>;
     write: func(place: spot);
+    level: set(value: u8);
+    level: get() -> u8;
   }
   record entry { place: spot, to: log }
 
@@ -37,5 +39,9 @@ world importer {
   }
   import second-shapes: shapes;
   import count: func(words: map<string, u32>, limits: list<u32, 2>) -> u32;
+  import limit: get() -> u32;
+  import limit: set(value: u32) -> result;
   export run: func();
+  export running: get() -> bool;
+  export running: set(value: bool);
 }

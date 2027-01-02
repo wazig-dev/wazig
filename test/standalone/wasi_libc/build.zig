@@ -824,7 +824,7 @@ fn addWorldItemsTests(
             const compile = b.addSystemCommand(&.{
                 "wasmtime", "compile", "-W",
                 "component-model-async=y,component-model-more-async-builtins=y," ++
-                    "component-model-fixed-length-lists=y,component-model-implements=y",
+                    "component-model-fixed-length-lists=y,component-model-implements=y,component-model-accessors=y",
                 "-o",
             });
             _ = compile.addOutputFileArg("world_items.cwasm");

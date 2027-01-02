@@ -14,13 +14,21 @@ __attribute__((constructor)) static void start(void) { puts("started"); }
 #ifdef IMPORTER
 IMPORT("$root", "[constructor]log") void new_log(const char *name, size_t len, void *result);
 IMPORT("$root", "[method]log.write") void write_log(int32_t log, int32_t x, int32_t y);
+IMPORT("$root", "[method][get]log.level") int32_t log_level(int32_t log);
+IMPORT("$root", "[method][set]log.level") void set_log_level(int32_t log, int32_t level);
 IMPORT("$root", "[resource-drop]log") void drop_log(int32_t log);
 IMPORT("$root", "add") void add(int32_t x, int32_t y, int32_t log, void *result);
 IMPORT("$root", "count") int32_t count(const void *words, size_t len, int32_t limit0, int32_t limit1);
+IMPORT("$root", "[get]limit") int32_t limit(void);
+IMPORT("$root", "[set]limit") int32_t set_limit(int32_t limit);
 IMPORT("other", "move") void move(int32_t x, int32_t y, point *result);
 IMPORT("other", "later") int32_t later(int32_t x);
 IMPORT("other", "[async-lower]later") int32_t start_later(int32_t x, int32_t *result);
 IMPORT("second-shapes", "center") void center(const point *points, size_t len, point *result);
+
+static int running;
+EXPORT("[get]running") int32_t is_running(void) { return running; }
+EXPORT("[set]running") void set_running(int32_t value) { running = value; }
 
 EXPORT("run") void run(void) {
     struct { uint8_t is_err; int32_t log; size_t len; } made;
@@ -29,12 +37,14 @@ EXPORT("run") void run(void) {
     point p;
     move(1, 2, &p);
     center(&p, 1, &p);
+    set_log_level(made.log, log_level(made.log) + 1);
     write_log(made.log, p.x, p.y);
     drop_log(made.log);
     add(p.x, p.y, made.log, &made);
     struct { string name; uint32_t count; } words[] = {{{"word", 4}, 1}};
     if (count(words, 1, 2, 3)) abort();
     if (start_later(later(1), &p.x) != 0) abort();
+    if (set_limit(limit() + 1)) abort();
 }
 #else
 EXPORT("greet") string *greet(const char *name, size_t len, int32_t x, int32_t y, int32_t mood) {
