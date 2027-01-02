@@ -2033,7 +2033,7 @@ pub fn buildComponentWithOptions(
     defer core.deinit();
     const export_core_info = try probeCoreExports(stripped_core);
     stripped_core = try renameAsyncCalls(ar, stripped_core, &core, decoded, export_core_info.is_memory64);
-    stripped_core = try addTaskHooks(alloc, ar, build_opts, stripped_core, core, decoded);
+    stripped_core = try addExportWrappers(alloc, ar, build_opts, stripped_core, &core, decoded, export_core_info.is_memory64);
     const core_iface = core.interface;
 
     // ── Phase 1: collect resource-providing and func-bearing imports.
@@ -5210,30 +5210,50 @@ fn renameAsyncCalls(
 }
 
 /// Adds wrappers to the core module for what the host can call. See `task_hooks.zig`.
-fn addTaskHooks(
+fn addExportWrappers(
     alloc: std.mem.Allocator,
     ar: std.mem.Allocator,
     opts: BuildComponentOptions,
     core_bytes: []u8,
-    core: core_imports.Owned,
+    core: *core_imports.Owned,
     world: metadata_decode.DecodedWorld,
+    is_memory64: bool,
 ) ![]u8 {
-    if (coreFuncExport(core.interface, task_hooks.hook_name) == null) return core_bytes;
+    if (coreFuncExport(core.interface, task_hooks.hook_name) == null and !is_memory64) return core_bytes;
 
+    const exports = try ar.dupe(core_imports.ExportEntry, core.interface.exports);
+    core.interface.exports = exports;
     var functions: std.ArrayList([]const u8) = .empty;
+    var with_rep64: std.ArrayList(task_hooks.WithRep64) = .empty;
     for (try world.externsWithRoot(ar)) |ext| if (ext.is_export) for (ext.funcs) |func| {
-        try functions.append(ar, if (std.mem.eql(u8, ext.qualified_name, root_name))
+        const name = if (std.mem.eql(u8, ext.qualified_name, root_name))
             func.name
         else
-            try std.fmt.allocPrint(ar, "{s}#{s}", .{ ext.qualified_name, func.name }));
+            try std.fmt.allocPrint(ar, "{s}#{s}", .{ ext.qualified_name, func.name });
+        try functions.append(ar, name);
+        if (!is_memory64) continue;
+        const ftr: component_abi.FuncTypeRef = .{
+            .func = func.sig,
+            .resolver = .{ .inst_decls = ext.inst_decls, .world_decls = world.world_decls },
+        };
+        const params32 = (try component_abi.exportCoreSigForArch(ar, ftr, true, .sync)).params;
+        const params64 = try component_abi.exportParamsWithRep64(ar, ftr);
+        if (std.mem.eql(core_wtypes.ValType, params32, params64)) continue;
+        for ([_][]const u8{ "", "[async-lift]", "[async-lift-stackful]" }) |prefix| {
+            try narrowReps(ar, exports, try std.mem.concat(ar, u8, &.{ prefix, name }), params32, params64, &with_rep64);
+        }
     };
     var destructors: std.ArrayList([]const u8) = .empty;
     for (try collectExportedResources(ar, world, core_bytes)) |resource| {
-        if (resource.dtor_export) |name| try destructors.append(ar, name);
+        const name = resource.dtor_export orelse continue;
+        try destructors.append(ar, name);
+        if (is_memory64) try narrowReps(ar, exports, name, &.{.i32}, &.{.i64}, &with_rep64);
     }
+
     return task_hooks.wrapExports(ar, core_bytes, &core.module, .{
         .functions = functions.items,
         .destructors = destructors.items,
+        .with_rep64 = with_rep64.items,
     }) catch |err| switch (err) {
         error.InvalidTaskHook => return failExport(
             alloc,
@@ -5243,6 +5263,30 @@ fn addTaskHooks(
         ),
         else => |e| return e,
     };
+}
+
+/// If the export takes representations of resources as an `i64`, this adds it to `with_rep64`, and changes its type to
+/// that of the wrapper. `params32` and `params64` are what it can take.
+fn narrowReps(
+    ar: std.mem.Allocator,
+    exports: []core_imports.ExportEntry,
+    name: []const u8,
+    params32: []const core_wtypes.ValType,
+    params64: []const core_wtypes.ValType,
+    with_rep64: *std.ArrayList(task_hooks.WithRep64),
+) !void {
+    for (exports) |*exp| {
+        if (exp.kind != .func or !std.mem.eql(u8, exp.name, name)) continue;
+        const sig = &(exp.sig orelse return);
+        if (sig.params.len != params32.len) return;
+        const params = try ar.dupe(core_wtypes.ValType, sig.params);
+        for (params, params32, params64) |*param, param32, param64| {
+            if (param.* == param64) param.* = param32;
+        }
+        if (std.mem.eql(core_wtypes.ValType, params, sig.params)) return;
+        sig.params = params;
+        return with_rep64.append(ar, .{ .name = name, .host_params = params });
+    }
 }
 
 /// Whether one of the imports after or before `imports[index]` has the same module and the name `field`.

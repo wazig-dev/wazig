@@ -73,6 +73,7 @@ pub fn build(b: *std.Build) void {
     addWitDepsTests(b, optimize, link_step, run_step);
     addFailedComponentTest(b, run_step);
     addWorldItemsTests(b, optimize, link_step, run_step);
+    addResourcesTests(b, optimize, link_step, run_step);
     addWitErrorTests(b, optimize, link_step);
     addPollReadTests(b, optimize, .wasip2, link_step, run_step);
     addStdinTests(b, optimize, link_step, run_step);
@@ -878,6 +879,51 @@ fn addWorldItemsTests(
     }
 }
 
+/// One component uses a resource of the other one.
+fn addResourcesTests(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    link_step: *std.Build.Step,
+    run_step: *std.Build.Step,
+) void {
+    const compose_exe = b.addExecutable(.{
+        .name = "compose",
+        .root_module = b.createModule(.{ .root_source_file = b.path("compose.zig"), .target = b.graph.host }),
+    });
+    for ([_]std.Target.Cpu.Arch{ .wasm32, .wasm64 }) |cpu_arch| {
+        const compose = b.addRunArtifact(compose_exe);
+        for ([_][]const u8{ "provider", "user" }) |world| {
+            const exe = b.addExecutable(.{
+                .name = b.fmt("resources-{s}-{t}", .{ world, cpu_arch }),
+                .root_module = b.createModule(.{
+                    .target = b.resolveTargetQuery(.{ .cpu_arch = cpu_arch, .os_tag = .wasip3 }),
+                    .optimize = optimize,
+                    // `compose.zig` does not support components that import WASI.
+                    .link_libc = false,
+                    .sanitize_c = .trap,
+                }),
+            });
+            exe.wasi_exec_model = .reactor;
+            exe.wit_path = b.path("resources.wit");
+            exe.wit_world = world;
+            exe.root_module.addCSourceFile(.{
+                .file = b.path("resources.c"),
+                .flags = if (std.mem.eql(u8, world, "user")) &.{ "-ffreestanding", "-DUSER" } else &.{"-ffreestanding"},
+            });
+            link_step.dependOn(&exe.step);
+            compose.addArtifactArg(exe);
+        }
+        compose.addArgs(&.{ "test:resources/counters", "run" });
+        const component = compose.addOutputFileArg("resources.wasm");
+
+        const run = b.addSystemCommand(&(wasmtime_preview3 ++ [_][]const u8{
+            "-W", "component-model-memory64=y", "--invoke", "run()",
+        }));
+        run.addFileArg(component);
+        run.expectStdOutEqual("0\n");
+        run_step.dependOn(&run.step);
+    }
+}
 /// A message says where the mistake in the WIT files is.
 fn addWitErrorTests(b: *std.Build, optimize: std.builtin.OptimizeMode, link_step: *std.Build.Step) void {
     const files = b.addWriteFiles();

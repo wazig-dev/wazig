@@ -6,6 +6,8 @@
 //!
 //! This is a convention of `wasm-tools`, see `crates/wit-component/src/encoding/fixup.rs` there. It has the wrappers in
 //! a module of their own. Here, they are in the core module, so nothing else in the component has to change.
+//!
+//! On wasm64, functions can get a wrapper without the hook too, see `Names.with_rep64`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -49,21 +51,37 @@ pub const Names = struct {
     /// The functions that the WIT world exports: `<interface>#<function>`, or the function if the world itself has it.
     functions: []const []const u8,
     destructors: []const []const u8,
+    /// Exports for these functions and destructors that take representations of resources as an `i64`.
+    with_rep64: []const WithRep64 = &.{},
+};
+
+pub const WithRep64 = struct {
+    name: []const u8,
+    /// What the host passes. Here, the representations are an `i32`, see `types.zig`.
+    host_params: []const ValType,
 };
 
 pub const Error = error{ OutOfMemory, InvalidCoreModule, InvalidTaskHook };
 
-/// Returns the module with wrappers, or the same one if it has no hook. `module` has to be what `core_bytes` contains.
+/// Returns the module with wrappers, or the same one if it needs none. `module` has to be what `core_bytes` contains.
 pub fn wrapExports(arena: Allocator, core_bytes: []u8, module: *const Module, names: Names) Error![]u8 {
     var exports: std.StringHashMapUnmanaged(usize) = .empty;
     for (module.exports.items, 0..) |exp, i| {
         if (exp.kind == .func) try exports.put(arena, exp.name, i);
     }
-    const hook = module.exports.items[exports.get(hook_name) orelse return core_bytes].var_.index;
-    const hook_type = functionType(module, hook) orelse return error.InvalidCoreModule;
-    if (!std.mem.eql(ValType, hook_type.params, &.{.i32}) or hook_type.results.len != 0) return error.InvalidTaskHook;
+    const hook: ?u32 = if (exports.get(hook_name)) |exp| module.exports.items[exp].var_.index else null;
+    if (hook) |function| {
+        const hook_type = functionType(module, function) orelse return error.InvalidCoreModule;
+        if (!std.mem.eql(ValType, hook_type.params, &.{.i32}) or hook_type.results.len != 0) return error.InvalidTaskHook;
+    }
 
-    var wrappers: Wrappers = .{ .arena = arena, .module = module, .exports = exports, .hook = hook };
+    var wrappers: Wrappers = .{
+        .arena = arena,
+        .module = module,
+        .exports = exports,
+        .hook = hook,
+        .with_rep64 = names.with_rep64,
+    };
     for (names.functions) |name| {
         try wrappers.add("[async-lift]", name, .{ .start = .async_start, .finish = .by_result });
         try wrappers.add("[callback][async-lift]", name, .{ .start = .async_resume, .finish = .by_result });
@@ -104,8 +122,11 @@ const Wrappers = struct {
     arena: Allocator,
     module: *const Module,
     exports: std.StringHashMapUnmanaged(usize),
-    hook: u32,
+    hook: ?u32,
+    with_rep64: []const WithRep64,
     list: std.ArrayList(Wrapper) = .empty,
+    /// The types after those of the module.
+    types: std.ArrayList(core_module.FuncSignature) = .empty,
 
     const Wrapper = struct {
         /// The index in the exports of the module.
@@ -116,22 +137,31 @@ const Wrappers = struct {
 
     fn add(wrappers: *Wrappers, prefix: []const u8, name: []const u8, hooks: Hooks) Error!void {
         const arena = wrappers.arena;
-        const exp = wrappers.exports.get(try std.mem.concat(arena, u8, &.{ prefix, name })) orelse return;
+        const export_name = try std.mem.concat(arena, u8, &.{ prefix, name });
+        const exp = wrappers.exports.get(export_name) orelse return;
+        const host_params = for (wrappers.with_rep64) |with_rep64| {
+            if (std.mem.eql(u8, with_rep64.name, export_name)) break with_rep64.host_params;
+        } else null;
+        if (wrappers.hook == null and host_params == null) return;
         const function = wrappers.module.exports.items[exp].var_.index;
         const func_type = functionType(wrappers.module, function) orelse return error.InvalidCoreModule;
         // `build_component.zig` reports functions with the wrong type.
         if (hooks.finish == .by_result and !std.mem.eql(ValType, func_type.results, &.{.i32})) return;
 
         var body: std.ArrayList(u8) = .empty;
-        if (hooks.finish == .by_result) {
+        const finish = if (wrappers.hook == null) .none else hooks.finish;
+        if (finish == .by_result) {
             try body.appendSlice(arena, &.{ 1, 1, i32_type }); // the result
         } else {
             try body.append(arena, 0);
         }
         if (hooks.start) |event| try wrappers.callHook(&body, event);
-        for (0..func_type.params.len) |param| try instruction(arena, &body, local_get, @intCast(param));
+        for (0..func_type.params.len) |param| {
+            try instruction(arena, &body, local_get, @intCast(param));
+            if (host_params) |params| if (params[param] != func_type.params[param]) try body.append(arena, i64_extend_i32_u);
+        }
         try instruction(arena, &body, call, function);
-        switch (hooks.finish) {
+        switch (finish) {
             .none => {},
             .always => |event| try wrappers.callHook(&body, event),
             .by_result => {
@@ -141,7 +171,7 @@ const Wrappers = struct {
                 try instruction(arena, &body, i32_const, @backingInt(Event.async_finish));
                 try instruction(arena, &body, local_get, result);
                 try body.append(arena, select);
-                try instruction(arena, &body, call, wrappers.hook);
+                try instruction(arena, &body, call, wrappers.hook.?);
                 try instruction(arena, &body, local_get, result);
             },
         }
@@ -149,16 +179,20 @@ const Wrappers = struct {
 
         try wrappers.list.append(arena, .{
             .exp = exp,
-            .type_index = wrappers.module.funcs.items[function].decl.type_var.index,
+            .type_index = if (host_params) |params| type_index: {
+                try wrappers.types.append(arena, .{ .params = params, .results = func_type.results });
+                break :type_index @intCast(wrappers.module.module_types.items.len + wrappers.types.items.len - 1);
+            } else wrappers.module.funcs.items[function].decl.type_var.index,
             .body = body.items,
         });
     }
 
     fn callHook(wrappers: *const Wrappers, body: *std.ArrayList(u8), event: Event) Allocator.Error!void {
+        const hook = wrappers.hook orelse return;
         // Small enough to be the same as a signed number.
         comptime for (std.enums.values(Event)) |value| std.debug.assert(@backingInt(value) < 64);
         try instruction(wrappers.arena, body, i32_const, @backingInt(event));
-        try instruction(wrappers.arena, body, call, wrappers.hook);
+        try instruction(wrappers.arena, body, call, hook);
     }
 
     fn apply(wrappers: *const Wrappers, core_bytes: []const u8) Error![]u8 {
@@ -175,6 +209,25 @@ const Wrappers = struct {
             var section: Reader = .{ .bytes = try r.take(try r.takeU32()) };
             var body: std.ArrayList(u8) = .empty;
             switch (id) {
+                type_section => {
+                    const count = try section.takeU32();
+                    try appendU32(arena, &body, count + @as(u32, @intCast(wrappers.types.items.len)));
+                    try body.appendSlice(arena, section.rest());
+                    for (wrappers.types.items) |func_type| {
+                        try body.append(arena, func_form);
+                        for ([_][]const ValType{ func_type.params, func_type.results }) |list| {
+                            try appendU32(arena, &body, @intCast(list.len));
+                            for (list) |val_type| try body.append(arena, switch (val_type) {
+                                .i32 => i32_type,
+                                .i64 => 0x7e,
+                                .f32 => 0x7d,
+                                .f64 => 0x7c,
+                                // No function of a WIT world has these.
+                                else => return error.InvalidCoreModule,
+                            });
+                        }
+                    }
+                },
                 function_section => {
                     const count = try section.takeU32();
                     try appendU32(arena, &body, count + @as(u32, @intCast(wrappers.list.items.len)));
@@ -243,7 +296,8 @@ const Wrappers = struct {
             try appendU32(arena, &new, try names.takeU32() + @as(u32, @intCast(wrappers.list.items.len)));
             try new.appendSlice(arena, names.rest());
             for (wrappers.list.items, first..) |wrapper, function| {
-                const name = try std.mem.concat(arena, u8, &.{ "hook-", wrappers.module.exports.items[wrapper.exp].name });
+                const prefix = if (wrappers.hook == null) "rep-" else "hook-";
+                const name = try std.mem.concat(arena, u8, &.{ prefix, wrappers.module.exports.items[wrapper.exp].name });
                 try appendU32(arena, &new, @intCast(function));
                 try appendU32(arena, &new, @intCast(name.len));
                 try new.appendSlice(arena, name);
@@ -257,12 +311,14 @@ const Wrappers = struct {
 };
 
 const custom_section = 0;
+const type_section = 1;
 const function_section = 3;
 const export_section = 7;
 const code_section = 10;
 /// In the section `name`.
 const function_names = 1;
 
+const func_form = 0x60;
 const i32_type = 0x7f;
 const end = 0x0b;
 const call = 0x10;
@@ -270,6 +326,7 @@ const select = 0x1b;
 const local_get = 0x20;
 const local_set = 0x21;
 const i32_const = 0x41;
+const i64_extend_i32_u = 0xad;
 
 fn instruction(arena: Allocator, body: *std.ArrayList(u8), opcode: u8, immediate: u32) Allocator.Error!void {
     try body.append(arena, opcode);
@@ -314,6 +371,7 @@ const Reader = struct {
 const testing = std.testing;
 const build_component = @import("build_component.zig");
 const core_imports = @import("adapter/core_imports.zig");
+const loader = @import("loader.zig");
 
 const test_wit =
     \\package t:t;
@@ -416,6 +474,87 @@ test "wrappers call the hook at the start and at the end" {
         if (std.mem.eql(u8, exp.name, "other")) try testing.expectEqual(@as(u32, 9), exp.var_.index);
     }
     try testing.expectEqual(@as(usize, 11 + 9), module.funcs.items.len);
+}
+
+test "wrappers extend the representations of resources on wasm64" {
+    const wit =
+        \\package t:t;
+        \\interface i {
+        \\  resource r {
+        \\    constructor(x: u64);
+        \\    get: func(x: u64, o: option<borrow<r>>) -> f64;
+        \\    wait: async func();
+        \\    many: func(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32, h: u32,
+        \\      i: u32, j: u32, k: u32, l: u32, m: u32, n: u32, o: u32, p: u32);
+        \\  }
+        \\}
+        \\world w { export i; }
+    ;
+    const functions = [_]build_component.ExportTestFunc{
+        .{ .name = "t:t/i#[constructor]r", .params = &.{.i64}, .results = &.{.i32} },
+        .{
+            .name = "t:t/i#[method]r.get",
+            .params = &.{ .i64, .i64, .i32, .i64 },
+            .results = &.{.f64},
+            .body = &.{ 0x44, 0, 0, 0, 0, 0, 0, 0, 0, end },
+        },
+        .{ .name = "[async-lift-stackful]t:t/i#[method]r.wait", .params = &.{.i64}, .results = &.{} },
+        // This is a pointer to the parameters.
+        .{ .name = "t:t/i#[method]r.many", .params = &.{.i64}, .results = &.{} },
+        .{ .name = "t:t/i#[dtor]r", .params = &.{.i64}, .results = &.{} },
+        .{ .name = "cabi_realloc", .params = &.{ .i64, .i64, .i64, .i64 }, .results = &.{.i64} },
+    };
+    const hook: build_component.ExportTestFunc = .{ .name = hook_name, .params = &.{.i32}, .results = &.{} };
+    for ([_]bool{ false, true }) |has_hook| {
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const core_bytes = try build_component.buildExportTestCoreWithOptions(
+            arena,
+            wit,
+            "w",
+            &.{},
+            if (has_hook) &(functions ++ .{hook}) else &functions,
+            .{ .export_memory = true, .memory64 = true },
+        );
+        const component = try loader.load(try build_component.buildComponent(arena, core_bytes), arena);
+        var core = try core_imports.extract(testing.allocator, component.core_modules[0].data);
+        defer core.deinit();
+
+        const Case = struct { usize, []const ValType, []const u8 };
+        const cases: []const Case = if (has_hook) &.{
+            .{ 1, &.{ .i32, .i64, .i32, .i32 }, &.{
+                i32_const, 0, call,             6,    local_get, 0,         i64_extend_i32_u, local_get, 1, local_get, 2,
+                local_get, 3, i64_extend_i32_u, call, 1,         i32_const, 1,                call,      6, end,
+            } },
+            .{ 2, &.{.i32}, &.{ i32_const, 2, call, 6, local_get, 0, i64_extend_i32_u, call, 2, i32_const, 5, call, 6, end } },
+            .{ 3, &.{.i64}, &.{ i32_const, 0, call, 6, local_get, 0, call, 3, i32_const, 1, call, 6, end } },
+            .{ 4, &.{.i32}, &.{ i32_const, 8, call, 6, local_get, 0, i64_extend_i32_u, call, 4, i32_const, 9, call, 6, end } },
+        } else &.{
+            .{ 1, &.{ .i32, .i64, .i32, .i32 }, &.{
+                local_get, 0, i64_extend_i32_u, local_get, 1, local_get, 2, local_get, 3, i64_extend_i32_u, call, 1, end,
+            } },
+            .{ 2, &.{.i32}, &.{ local_get, 0, i64_extend_i32_u, call, 2, end } },
+            .{ 4, &.{.i32}, &.{ local_get, 0, i64_extend_i32_u, call, 4, end } },
+        };
+        for (cases) |case| {
+            const function, const params, const body = case;
+            const exp = core.interface.findExport(functions[function].name).?;
+            try testing.expectEqualSlices(ValType, params, exp.sig.?.params);
+            try testing.expectEqualSlices(ValType, functions[function].results, exp.sig.?.results);
+            const index = for (core.module.exports.items) |other| {
+                if (std.mem.eql(u8, other.name, exp.name)) break other.var_.index;
+            } else unreachable;
+            try testing.expectEqualSlices(u8, body, core.module.funcs.items[index].code_bytes);
+        }
+        if (!has_hook) {
+            try testing.expectEqual(functions.len + cases.len, core.module.funcs.items.len);
+            try testing.expectEqualSlices(ValType, &.{.i64}, core.interface.findExport(functions[3].name).?.sig.?.params);
+        }
+        for (component.types) |type_def| {
+            if (type_def == .resource) try testing.expectEqual(.i32, type_def.resource.rep);
+        }
+    }
 }
 
 test "a hook with a wrong type is an error" {

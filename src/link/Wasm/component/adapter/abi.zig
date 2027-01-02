@@ -766,7 +766,7 @@ pub fn exportCoreSigForArch(
     const ptr_ty: wtypes.ValType = if (is_memory64) .i64 else .i32;
 
     var params = std.ArrayList(wtypes.ValType).empty;
-    for (ftr.func.params) |p| try flattenSlots(arena, p.type, ftr.resolver, ptr_ty, 0, &params);
+    for (ftr.func.params) |p| try flattenSlots(arena, p.type, ftr.resolver, .{ .ptr = ptr_ty }, 0, &params);
     if (params.items.len > MAX_FLAT_PARAMS) {
         params.clearRetainingCapacity();
         try params.append(arena, ptr_ty);
@@ -777,9 +777,9 @@ pub fn exportCoreSigForArch(
         .sync => {
             switch (ftr.func.results) {
                 .none => {},
-                .unnamed => |vt| try flattenSlots(arena, vt, ftr.resolver, ptr_ty, 0, &results),
+                .unnamed => |vt| try flattenSlots(arena, vt, ftr.resolver, .{ .ptr = ptr_ty }, 0, &results),
                 .named => |list| for (list) |nv|
-                    try flattenSlots(arena, nv.type, ftr.resolver, ptr_ty, 0, &results),
+                    try flattenSlots(arena, nv.type, ftr.resolver, .{ .ptr = ptr_ty }, 0, &results),
             }
             if (results.items.len > MAX_FLAT_RESULTS) {
                 results.clearRetainingCapacity();
@@ -794,6 +794,16 @@ pub fn exportCoreSigForArch(
         .params = try params.toOwnedSlice(arena),
         .results = try results.toOwnedSlice(arena),
     };
+}
+
+/// Like the parameters of `exportCoreSigForArch` on wasm64, but with an `i64` for each borrowed handle. C code of
+/// wit-bindgen has that for the resources that the component exports, because it gets their representation, a pointer.
+pub fn exportParamsWithRep64(arena: Allocator, ftr: FuncTypeRef) Error![]const wtypes.ValType {
+    var params = std.ArrayList(wtypes.ValType).empty;
+    for (ftr.func.params) |p| {
+        try flattenSlots(arena, p.type, ftr.resolver, .{ .ptr = .i64, .borrow = .i64 }, 0, &params);
+    }
+    return if (params.items.len > MAX_FLAT_PARAMS) &.{.i64} else params.items;
 }
 
 /// The post-return function takes the synchronous guest export's core results
@@ -834,14 +844,14 @@ pub fn lowerCoreSigForArch(
     const ptr_ty: wtypes.ValType = if (is_memory64) .i64 else .i32;
 
     var params = std.ArrayList(wtypes.ValType).empty;
-    for (ft.params) |p| try flattenSlots(arena, p.type, resolver, ptr_ty, 0, &params);
+    for (ft.params) |p| try flattenSlots(arena, p.type, resolver, .{ .ptr = ptr_ty }, 0, &params);
 
     var results = std.ArrayList(wtypes.ValType).empty;
     switch (ft.results) {
         .none => {},
-        .unnamed => |vt| try flattenSlots(arena, vt, resolver, ptr_ty, 0, &results),
+        .unnamed => |vt| try flattenSlots(arena, vt, resolver, .{ .ptr = ptr_ty }, 0, &results),
         .named => |list| for (list) |nv|
-            try flattenSlots(arena, nv.type, resolver, ptr_ty, 0, &results),
+            try flattenSlots(arena, nv.type, resolver, .{ .ptr = ptr_ty }, 0, &results),
     }
 
     if (ft.is_async) {
@@ -882,12 +892,18 @@ pub fn lowerCoreSigForArch(
 
 const wtypes = @import("../core_types.zig");
 
+/// The types of the slots that are not the same everywhere.
+const SlotTypes = struct {
+    ptr: wtypes.ValType,
+    borrow: wtypes.ValType = .i32,
+};
+
 /// Append the canon-ABI flat slot types of `vt` into `out`.
 fn flattenSlots(
     arena: Allocator,
     vt: ctypes.ValType,
     resolver: TypeResolver,
-    ptr_ty: wtypes.ValType,
+    types: SlotTypes,
     depth: u32,
     out: *std.ArrayList(wtypes.ValType),
 ) Error!void {
@@ -900,15 +916,16 @@ fn flattenSlots(
         .s64, .u64 => try out.append(arena, .i64),
         .f32 => try out.append(arena, .f32),
         .f64 => try out.append(arena, .f64),
-        .own, .borrow => try out.append(arena, .i32),
+        .own => try out.append(arena, .i32),
+        .borrow => try out.append(arena, types.borrow),
         .error_context => try out.append(arena, .i32),
         .string => {
-            try out.append(arena, ptr_ty);
-            try out.append(arena, ptr_ty);
+            try out.append(arena, types.ptr);
+            try out.append(arena, types.ptr);
         },
         .list => {
-            try out.append(arena, ptr_ty);
-            try out.append(arena, ptr_ty);
+            try out.append(arena, types.ptr);
+            try out.append(arena, types.ptr);
         },
         .type_idx,
         .record,
@@ -920,7 +937,7 @@ fn flattenSlots(
         => |idx| {
             if (resolver.resolveLocalScoped(idx)) |r| {
                 const sub = TypeResolver{ .inst_decls = r.inst_decls, .world_decls = resolver.world_decls };
-                try flattenTypeDefSlots(arena, r.td, sub, ptr_ty, depth + 1, out);
+                try flattenTypeDefSlots(arena, r.td, sub, types, depth + 1, out);
             } else {
                 // Unresolvable (likely outer-aliased resource handle).
                 // Default depends on the leaf shape.
@@ -941,17 +958,17 @@ fn flattenTypeDefSlots(
     arena: Allocator,
     td: ctypes.TypeDef,
     resolver: TypeResolver,
-    ptr_ty: wtypes.ValType,
+    types: SlotTypes,
     depth: u32,
     out: *std.ArrayList(wtypes.ValType),
 ) Error!void {
     switch (td) {
-        .val => |vt| try flattenSlots(arena, vt, resolver, ptr_ty, depth, out),
+        .val => |vt| try flattenSlots(arena, vt, resolver, types, depth, out),
         .record => |r| {
-            for (r.fields) |f| try flattenSlots(arena, f.type, resolver, ptr_ty, depth, out);
+            for (r.fields) |f| try flattenSlots(arena, f.type, resolver, types, depth, out);
         },
         .tuple => |t| {
-            for (t.fields) |fty| try flattenSlots(arena, fty, resolver, ptr_ty, depth, out);
+            for (t.fields) |fty| try flattenSlots(arena, fty, resolver, types, depth, out);
         },
         .flags => |f| {
             const slots = (f.names.len + 31) / 32;
@@ -967,7 +984,7 @@ fn flattenTypeDefSlots(
             for (v.cases) |c| {
                 if (c.type) |vt| {
                     var case_slots = std.ArrayList(wtypes.ValType).empty;
-                    try flattenSlots(arena, vt, resolver, ptr_ty, depth, &case_slots);
+                    try flattenSlots(arena, vt, resolver, types, depth, &case_slots);
                     try joinInto(arena, &payload, case_slots.items);
                 }
             }
@@ -975,7 +992,7 @@ fn flattenTypeDefSlots(
         },
         .option => |o| {
             try out.append(arena, .i32);
-            try flattenSlots(arena, o.inner, resolver, ptr_ty, depth, out);
+            try flattenSlots(arena, o.inner, resolver, types, depth, out);
         },
         .result => |r| {
             try out.append(arena, .i32);
@@ -983,20 +1000,20 @@ fn flattenTypeDefSlots(
             inline for (.{ r.ok, r.err }) |maybe_vt| {
                 if (maybe_vt) |vt| {
                     var case_slots = std.ArrayList(wtypes.ValType).empty;
-                    try flattenSlots(arena, vt, resolver, ptr_ty, depth, &case_slots);
+                    try flattenSlots(arena, vt, resolver, types, depth, &case_slots);
                     try joinInto(arena, &payload, case_slots.items);
                 }
             }
             try out.appendSlice(arena, payload.items);
         },
         .list, .map => {
-            try out.append(arena, ptr_ty);
-            try out.append(arena, ptr_ty);
+            try out.append(arena, types.ptr);
+            try out.append(arena, types.ptr);
         },
         .fixed_list => |l| for (0..l.len) |_| {
             // The caller only needs to know that there are too many.
             if (out.items.len > MAX_FLAT_PARAMS) break;
-            try flattenSlots(arena, l.element, resolver, ptr_ty, depth, out);
+            try flattenSlots(arena, l.element, resolver, types, depth, out);
         },
         .resource => try out.append(arena, .i32),
         .future, .stream => try out.append(arena, .i32),

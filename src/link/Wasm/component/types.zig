@@ -125,7 +125,7 @@ pub const StreamType = struct {
 pub const ResourceType = struct {
     /// Destructor function index (in the canon function index space), or null.
     destructor: ?u32 = null,
-    /// Representation type (always i32 per spec).
+    /// Representation type. On wasm64, wit-component uses `i64`, but Wasmtime 52 only supports `i32`.
     rep: CoreValType = .i32,
 };
 
