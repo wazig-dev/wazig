@@ -351,6 +351,7 @@ static void test_chdir(void) {
     CHECK(mkdir("..b", 0777) == 0 && mkdir("c..", 0777) == 0);
     check_chdir("..b", "/folder2/cwd/./inner/..b");
     check_chdir("../c../", "/folder2/cwd/./inner/c..");
+    CHECK_FAILS(rmdir("./."), EINVAL);
     check_chdir_fails("../missing/..", ENOENT);
     check_chdir_fails("missing/../..", ENOENT);
     check_chdir_fails("../../file/..", ENOTDIR);

@@ -1419,6 +1419,8 @@ fn addPathThreadsTest(
         }),
     });
     exe.root_module.addCSourceFile(.{ .file = b.path("path_threads.c") });
+    // It fills its memory.
+    exe.max_memory = 64 << 20;
     link_step.dependOn(&exe.step);
 
     const run = b.addSystemCommand(&.{ "sh", "-c", run_with_folder, "sh" });

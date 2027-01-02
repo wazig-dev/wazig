@@ -1,4 +1,5 @@
-// While a thread waits for a file, another thread uses other paths. `/files` and `/folder1` are the same empty folder.
+// While a thread waits for a file, another thread uses other paths. So they can't share memory for them, and if there is
+// no memory left, paths still have to work. `/files` and `/folder1` are the same empty folder.
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -30,6 +31,23 @@ static void *change_folder(void *path) {
     return NULL;
 }
 
+static void test_without_memory(void) {
+    static char longer[600] = "/files/folder/";
+    struct stat info;
+    CHECK(chdir("/files/folder") == 0 && close(open("file", O_WRONLY | O_CREAT, 0666)) == 0);
+    for (int i = 0; i < 250; i++) strcat(longer, "./");
+    strcat(longer, "file");
+
+    static void *volatile block;
+    for (size_t size = 1 << 20; size > 0; size /= 2) while ((block = malloc(size)) != NULL);
+    CHECK(stat("/files/folder/file", &info) == 0 && stat("file", &info) == 0 && access("../folder/file", F_OK) == 0);
+    CHECK(stat(longer, &info) == 0);
+    errno = 0;
+    CHECK(stat(longer + strlen("/files/folder/"), &info) == -1 && errno == ENOMEM);
+    CHECK(stat("missing", &info) == -1 && errno == ENOENT);
+    CHECK(rename("file", "other") == 0 && unlink("other") == 0);
+}
+
 int main(void) {
     pthread_t thread;
     struct stat first, info;
@@ -51,6 +69,8 @@ int main(void) {
         CHECK(chdir("/files/folder") == 0 && pthread_join(thread, NULL) == 0 && getcwd(cwd, sizeof(cwd)) == cwd);
         CHECK(strcmp(cwd, "/files/folder") == 0 || strcmp(cwd, "/folder1/a-longer-name") == 0);
     }
+
+    test_without_memory();
     puts("ok");
     return 0;
 }
