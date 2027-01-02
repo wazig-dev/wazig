@@ -963,7 +963,7 @@ pub const Index = enum(u32) {
                         };
                     _, const parent_vi = vi.valueParent(isel);
                     switch (parent_vi.parent(isel)) {
-                        .unallocated => parent_vi.setParent(isel, .{ .stack_slot = parent_vi.allocStackSlot(isel) }),
+                        .unallocated => parent_vi.setParent(isel, .{ .stack_slot = try parent_vi.allocStackSlot(isel) }),
                         else => {},
                     }
                     break :only;
@@ -974,7 +974,7 @@ pub const Index = enum(u32) {
         } else {
             _, const parent_vi = vi.valueParent(isel);
             switch (parent_vi.parent(isel)) {
-                .unallocated => parent_vi.setParent(isel, .{ .stack_slot = parent_vi.allocStackSlot(isel) }),
+                .unallocated => parent_vi.setParent(isel, .{ .stack_slot = try parent_vi.allocStackSlot(isel) }),
                 else => {},
             }
         }
@@ -1023,7 +1023,7 @@ pub const Index = enum(u32) {
         const offset_from_parent: i65, const parent_vi = def_vi.valueParent(isel);
         const stack_slot = switch (parent_vi.parent(isel)) {
             .unallocated => slot: {
-                const new_slot = parent_vi.allocStackSlot(isel);
+                const new_slot = try parent_vi.allocStackSlot(isel);
                 // Loading tracked parts can materialize another part's
                 // address; publish the slot before that can reenter.
                 parent_vi.setParent(isel, .{ .stack_slot = new_slot });
@@ -1563,14 +1563,10 @@ pub const Index = enum(u32) {
         return Value.Materialize.liveOut(.{ .vi = vi, .ra = ra, .defines_promoted_local = true }, isel);
     }
 
-    pub fn allocStackSlot(vi: Value.Index, isel: *Select) Value.Indirect {
-        const offset = vi.alignment(isel).forward(isel.stack_size);
-        isel.stack_size = @intCast(offset + vi.size(isel));
-        tracking_log.debug("${d} -> [sp, #0x{x}]", .{ @backingInt(vi), @abs(offset) });
-        return .{
-            .base = .sp,
-            .offset = @intCast(offset),
-        };
+    pub fn allocStackSlot(vi: Value.Index, isel: *Select) !Value.Indirect {
+        const stack_slot = try isel.allocStack(vi.alignment(isel), vi.size(isel));
+        tracking_log.debug("${d} -> [sp, #0x{x}]", .{ @backingInt(vi), @abs(stack_slot.offset) });
+        return stack_slot;
     }
 
     /// Whether the value is a constant or an address, or a part of one.
@@ -1585,12 +1581,12 @@ pub const Index = enum(u32) {
 
     /// The memory location of a value that lives in a stack slot,
     /// allocating the slot if necessary, or null for any other memory.
-    pub fn stackLocation(initial_vi: Value.Index, isel: *Select) ?struct { base: Register.Alias, offset: i65 } {
+    pub fn stackLocation(initial_vi: Value.Index, isel: *Select) !?struct { base: Register.Alias, offset: i65 } {
         var vi = initial_vi;
         var offset: i65 = vi.get(isel).offset_from_parent;
         parent: switch (vi.parent(isel)) {
             .unallocated => {
-                const stack_slot = vi.allocStackSlot(isel);
+                const stack_slot = try vi.allocStackSlot(isel);
                 vi.setParent(isel, .{ .stack_slot = stack_slot });
                 continue :parent .{ .stack_slot = stack_slot };
             },
@@ -1609,7 +1605,7 @@ pub const Index = enum(u32) {
         var offset: i65 = vi.get(isel).offset_from_parent + initial_offset;
         parent: switch (vi.parent(isel)) {
             .unallocated => {
-                const stack_slot = vi.allocStackSlot(isel);
+                const stack_slot = try vi.allocStackSlot(isel);
                 vi.setParent(isel, .{ .stack_slot = stack_slot });
                 continue :parent .{ .stack_slot = stack_slot };
             },
@@ -1638,7 +1634,7 @@ pub const Index = enum(u32) {
             .stack_address => |stack_address| {
                 // The address has no memory of its own: store it to a new
                 // stack slot for this use.
-                const stack_slot = vi.allocStackSlot(isel);
+                const stack_slot = try vi.allocStackSlot(isel);
                 offset += stack_slot.offset;
                 try isel.addSubImmediate(
                     .add,
@@ -2326,7 +2322,7 @@ pub const Materialize = struct {
                 // Not every definition of the value defines its padding, so it
                 // is never live in a register. A copy keeps it in memory.
                 if (mat.vi.hasConstantRoot(isel)) break :free try mat.emitUndefined(isel, size);
-                if (mat.vi.stackLocation(isel)) |location|
+                if (try mat.vi.stackLocation(isel)) |location|
                     break :free try isel.loadReg(mat.ra, size, .unsigned, location.base, location.offset);
             }
             if (vi.register(isel)) |ra| {
@@ -2719,7 +2715,7 @@ pub const Materialize = struct {
                                                         .addend = ptr.byte_offset,
                                                     },
                                                 });
-                                                if (nav_value.getExtern(ip)) |_| {
+                                                if (Select.navIsInGot(ip, nav)) {
                                                     try isel.emit(.ldr(mat.ra.x(), .{ .unsigned_offset = .{
                                                         .base = mat.ra.x(),
                                                         .offset = 0,

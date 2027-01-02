@@ -84,6 +84,8 @@ jobs:
           done
           # With few other symbols, its exports make the linker enlarge its lists.
           "$zig" test --zig-lib-dir lib -fno-llvm test/behavior/export_builtin.zig || failed=1
+          # A static program relocates itself, and the offsets of its thread-local variables are fixed.
+          "$zig" test --zig-lib-dir lib -fno-llvm -fPIE test/behavior/threadlocal.zig || failed=1
           exit "$failed"
 
       # The old ELF linker, because the new one does not support aarch64. This compiler can't compile C.

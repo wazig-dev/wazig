@@ -219,7 +219,7 @@ fn emitInner(
             mir.body[nav_reloc.reloc.label],
             body_end - Instruction.size * (1 + nav_reloc.reloc.label),
             nav_reloc.reloc.addend,
-            if (ip.getNav(nav_reloc.nav).getExtern(ip)) |_| .got_load else .direct,
+            if (Select.navIsInGot(ip, nav_reloc.nav)) .got_load else .direct,
         );
     }
     for (mir.uav_relocs) |uav_reloc| try emitReloc(
@@ -549,6 +549,7 @@ const Instruction = @import("encoding.zig").Instruction;
 const InternPool = @import("../../InternPool.zig");
 const link = @import("../../link.zig");
 const Mir = @This();
+const Select = @import("Select.zig");
 const std = @import("std");
 const target_util = @import("../../target.zig");
 const Zcu = @import("../../Zcu.zig");

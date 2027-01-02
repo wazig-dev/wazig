@@ -1712,12 +1712,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index, block_pred: ?Air.In
                 }
                 const ptr_ra = try ptr_vi.value.defReg(isel) orelse break :unused;
 
-                const ty = air.data(air.inst_index).ty;
-                const slot_size = ty.childType(zcu).abiSize(zcu);
-                const slot_align = ty.ptrAlignment(zcu);
-                const slot_offset = slot_align.forward(isel.stack_size);
-                isel.stack_size = @intCast(slot_offset + slot_size);
-                try isel.addSubImmediate(.add, ptr_ra.x(), .sp, slot_offset, .{ .scratch = ptr_ra.x() });
+                try isel.stackAddress(ptr_ra, try isel.allocLocal(air.data(air.inst_index).ty));
             }
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
@@ -3550,7 +3545,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index, block_pred: ?Air.In
                         if (field_vi.value.parent(isel) == .unallocated) direct: {
                             const union_slot: Value.Indirect = switch (agg_vi.parent(isel)) {
                                 .unallocated => slot: {
-                                    const new_slot = agg_vi.allocStackSlot(isel);
+                                    const new_slot = try agg_vi.allocStackSlot(isel);
                                     agg_vi.setParent(isel, .{ .stack_slot = new_slot });
                                     break :slot new_slot;
                                 },
@@ -4619,7 +4614,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index, block_pred: ?Air.In
                             .nav = ty_nav.nav,
                             .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                         });
-                        if (nav.getExtern(ip)) |_|
+                        if (navIsInGot(ip, ty_nav.nav))
                             try isel.emit(.ldr(ptr_ra.x(), .{ .unsigned_offset = .{ .base = ptr_ra.x(), .offset = 0 } }))
                         else
                             try isel.emit(.add(ptr_ra.x(), ptr_ra.x(), .{ .immediate = 0 }));
@@ -5103,10 +5098,10 @@ pub fn layout(
             } else save_index += 1;
         }
         try isel.emitDebug(.{ .cfi = .{ .def_cfa = .{ .reg = Register.Alias.sp.dwarfNum(), .off = saves_size - first_offset.? } } });
-        const offset = stack_size + first_offset.?;
+        const offset = @as(u25, stack_size) + first_offset.?;
         const offset_lo: u12 = @truncate(offset >> 0);
-        const offset_hi: u12 = @truncate(offset >> 12);
-        if (isel.stack_align != .@"16" or (offset_lo > 0 and offset_hi > 0)) {
+        const offset_hi: u13 = @intCast(offset >> 12);
+        if (isel.stack_align != .@"16" or (offset_lo > 0 and offset_hi > 0) or offset_hi > std.math.maxInt(u12)) {
             const fp_offset = @as(i11, first_offset.?) - frame_record_offset;
             try isel.emit(if (fp_offset >= 0)
                 .add(.sp, .fp, .{ .immediate = @intCast(fp_offset) })
@@ -5114,7 +5109,7 @@ pub fn layout(
                 .sub(.sp, .fp, .{ .immediate = @intCast(-fp_offset) }));
         } else {
             if (offset_hi > 0) try isel.emit(.add(.sp, .sp, .{
-                .shifted_immediate = .{ .immediate = offset_hi, .lsl = .@"12" },
+                .shifted_immediate = .{ .immediate = @intCast(offset_hi), .lsl = .@"12" },
             }));
             if (offset_lo > 0) try isel.emit(.add(.sp, .sp, .{
                 .immediate = offset_lo,
@@ -8843,7 +8838,7 @@ fn selectVaArg(isel: *Select, inst: Air.Inst.Index) !void {
             try isel.emit(.b(@intCast((isel.instructions.items.len + 1 - done_label) << 2)));
             if (copy_ra) |ra| {
                 // Its parts are not next to each other there.
-                const slot = passed_vi.allocStackSlot(isel);
+                const slot = try passed_vi.allocStackSlot(isel);
                 try isel.emit(.orr(address_ra.x(), .xzr, .{ .register = offs_ra.x() }));
                 var index: u12 = parts_len;
                 while (index > 0) {
@@ -10555,7 +10550,7 @@ fn divideRoundedWide(isel: *Select, res_vi: Value.Index, ty: ZigType, lhs_ref: A
     try isel.values.ensureUnusedCapacity(zcu.gpa, 1);
     const rem_vi = isel.initValue(.u128).ref(isel);
     defer rem_vi.deref(isel);
-    const rem_slot = rem_vi.allocStackSlot(isel);
+    const rem_slot = try rem_vi.allocStackSlot(isel);
     rem_vi.setParent(isel, .{ .stack_slot = rem_slot });
 
     try call.prepareReturn(isel);
@@ -10739,7 +10734,7 @@ fn floatFromIntWide(isel: *Select, dst_vi: Value.Index, dst_ty: ZigType, src_ty:
     try isel.values.ensureUnusedCapacity(zcu.gpa, 1);
     const buffer_vi = isel.initValue(buffer_ty).ref(isel);
     defer buffer_vi.deref(isel);
-    const buffer_slot = buffer_vi.allocStackSlot(isel);
+    const buffer_slot = try buffer_vi.allocStackSlot(isel);
     buffer_vi.setParent(isel, .{ .stack_slot = buffer_slot });
     const bits = dst_ty.floatBits(isel.target);
     try call.prepareReturn(isel);
@@ -11123,6 +11118,15 @@ fn asmConstraintAlternative(constraint: []const u8) []const u8 {
             return alternative;
     }
     return constraint;
+}
+
+/// Whether the address of `nav_index` is loaded from the GOT.
+pub fn navIsInGot(ip: *const InternPool, nav_index: InternPool.Nav.Index) bool {
+    const @"extern" = ip.getNav(nav_index).getExtern(ip) orelse return false;
+    return switch (@"extern".relocation) {
+        .any => true,
+        .pcrel => false,
+    };
 }
 
 pub fn tlsNavAddress(isel: *Select, dst_ra: Register.Alias, nav_index: InternPool.Nav.Index, addend: u64) !void {
@@ -11859,7 +11863,7 @@ fn tailCall(isel: *Select, inst: Air.Inst.Index) !void {
         var target_reloc = reloc;
         target_reloc.reloc.label = @intCast(isel.instructions.items.len);
         try isel.nav_relocs.append(zcu.gpa, target_reloc);
-        if (ip.getNav(reloc.nav).getExtern(ip) != null)
+        if (navIsInGot(ip, reloc.nav))
             try isel.emit(.ldr(target_ra.x(), .{ .unsigned_offset = .{ .base = target_ra.x(), .offset = 0 } }))
         else
             try isel.emit(.add(target_ra.x(), target_ra.x(), .{ .immediate = 0 }));
@@ -12224,7 +12228,7 @@ fn partsMatch(isel: *Select, a_vi: Value.Index, b_vi: Value.Index) bool {
 
 /// Moves each lane of the `bool` vector `arg_vi` to where the callee expects it.
 fn passSplitLanes(isel: *Select, lanes: CallAbiIterator.SplitLanes, ty: ZigType, arg_vi: Value.Index) !void {
-    const slot = isel.initSplitLanesSlot(lanes);
+    const slot = try isel.initSplitLanesSlot(lanes);
     const bits_ra = try isel.allocIntReg();
     defer isel.freeReg(bits_ra);
     const lane_ra = try isel.allocIntReg();
@@ -12269,10 +12273,8 @@ pub fn defineSplitLanes(
     }
 }
 
-pub fn initSplitLanesSlot(isel: *Select, lanes: CallAbiIterator.SplitLanes) Value.Indirect {
-    const offset = std.mem.alignForward(u24, isel.stack_size, 16);
-    isel.stack_size = offset + lanes.len / 8;
-    return .{ .base = .sp, .offset = @intCast(offset) };
+pub fn initSplitLanesSlot(isel: *Select, lanes: CallAbiIterator.SplitLanes) !Value.Indirect {
+    return isel.allocStack(.@"16", lanes.len / 8);
 }
 
 /// `switch_br` and `loop_switch_br`: a branch table when the cases are
@@ -12319,7 +12321,7 @@ fn beginLoopSwitch(isel: *Select, inst: Air.Inst.Index) !*Loop {
     const loop = isel.loops.getPtr(inst).?;
     try isel.values.ensureUnusedCapacity(zcu.gpa, 1);
     const cond_vi = isel.initValue(isel.air.typeOf(isel.air.unwrapSwitch(inst).operand, &zcu.intern_pool));
-    cond_vi.setParent(isel, .{ .stack_slot = cond_vi.allocStackSlot(isel) });
+    cond_vi.setParent(isel, .{ .stack_slot = try cond_vi.allocStackSlot(isel) });
     try isel.live_values.putNoClobber(zcu.gpa, inst, cond_vi.ref(isel));
     loop.live_registers = isel.live_registers;
     loop.repeat_list = Loop.empty_list;
@@ -14001,12 +14003,12 @@ const CopyBase = struct {
     vi: Value.Index,
     vi_offset: u64,
 
-    fn direct(isel: *Select, vi: Value.Index, vi_offset: u64, chunks: []const CopyChunk) ?CopyBase {
+    fn direct(isel: *Select, vi: Value.Index, vi_offset: u64, chunks: []const CopyChunk) !?CopyBase {
         var parent_vi = vi;
         var offset: i65 = parent_vi.get(isel).offset_from_parent + vi_offset;
         parent: switch (parent_vi.parent(isel)) {
             .unallocated => {
-                const stack_slot = parent_vi.allocStackSlot(isel);
+                const stack_slot = try parent_vi.allocStackSlot(isel);
                 parent_vi.setParent(isel, .{ .stack_slot = stack_slot });
                 continue :parent .{ .stack_slot = stack_slot };
             },
@@ -14112,7 +14114,7 @@ fn copyInline(isel: *Select, dst: CopyOperand, src: CopyOperand, size: u64, over
     for ([_]CopyOperand{ dst, src }) |operand| {
         switch (operand) {
             .ptr => |vi| bases[bases_len] = CopyBase.ptr(isel, vi, chunks),
-            .value => |value| bases[bases_len] = CopyBase.direct(isel, value.vi, value.offset, chunks) orelse switch (isel.tryAllocIntReg()) {
+            .value => |value| bases[bases_len] = try CopyBase.direct(isel, value.vi, value.offset, chunks) orelse switch (isel.tryAllocIntReg()) {
                 .allocated => |ra| .{ .ra = ra, .offset = 0, .kind = .address, .vi = value.vi, .vi_offset = value.offset },
                 .fill_candidate, .out_of_registers => return false,
             },
@@ -14702,12 +14704,18 @@ pub fn use(isel: *Select, air_ref: Air.Inst.Ref) !Value.Index {
 /// Allocates the stack slot that an `alloc` or `ret_ptr` of type `ptr_ty` points to.
 fn allocLocal(isel: *Select, ptr_ty: ZigType) !Value.Indirect {
     const zcu = isel.pt.zcu;
-    const slot_size = ptr_ty.childType(zcu).abiSize(zcu);
-    const slot_offset = ptr_ty.ptrAlignment(zcu).forward(isel.stack_size);
-    isel.stack_size = std.math.cast(u24, slot_offset + slot_size) orelse
-        return isel.fail("stack frame too large: {d} bytes", .{slot_offset + slot_size});
-    tracking_log.debug("local -> [sp, #0x{x}]", .{slot_offset});
-    return .{ .base = .sp, .offset = @intCast(slot_offset) };
+    const slot = try isel.allocStack(ptr_ty.ptrAlignment(zcu), ptr_ty.childType(zcu).abiSize(zcu));
+    tracking_log.debug("local -> [sp, #0x{x}]", .{@abs(slot.offset)});
+    return slot;
+}
+
+pub fn allocStack(isel: *Select, alignment: InternPool.Alignment, size: u64) !Value.Indirect {
+    const offset = alignment.forward(isel.stack_size);
+    // `layout` aligns the size of the frame.
+    if (std.math.cast(u24, InternPool.Alignment.@"16".forward(offset + size)) == null)
+        return isel.fail("stack frame too large: {d} bytes", .{offset + size});
+    isel.stack_size = @intCast(offset + size);
+    return .{ .base = .sp, .offset = @intCast(offset) };
 }
 
 /// An instruction that computes its operand plus a constant offset, without
@@ -14980,7 +14988,7 @@ fn fillMemory(isel: *Select, dst_ra: Register.Alias) Error!bool {
     };
     assert(dst_vi.get(isel).location_payload.small.register == dst_ra);
     const dst_size = dst_vi.size(isel);
-    if (dst_vi.stackLocation(isel)) |location| switch (dst_size) {
+    if (try dst_vi.stackLocation(isel)) |location| switch (dst_size) {
         else => if (memoryOffsetFits(dst_size, location.offset)) {
             // Reload straight from the stack slot: `ldr dst, [sp, #offset]`.
             dst_live_vi.* = .allocating;

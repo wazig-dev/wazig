@@ -305,7 +305,7 @@ inline fn getDynamicSymbol() [*]const elf.Dyn {
                 @compileError("PIE startup is not yet supported for this target!");
             },
         },
-        .stage2_x86_64 => @extern([*]const elf.Dyn, .{
+        .stage2_aarch64, .stage2_x86_64 => @extern([*]const elf.Dyn, .{
             .name = "_DYNAMIC",
             .linkage = .weak,
             .visibility = .hidden,
