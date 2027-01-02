@@ -11105,7 +11105,8 @@ pub fn navIsInGot(ip: *const InternPool, nav_index: InternPool.Nav.Index) bool {
     const @"extern" = ip.getNav(nav_index).getExtern(ip) orelse return false;
     return switch (@"extern".relocation) {
         .any => true,
-        .pcrel => false,
+        // It can be null, which is too far away for an address relative to the code.
+        .pcrel => @"extern".linkage == .weak,
     };
 }
 
@@ -14708,10 +14709,11 @@ fn allocLocal(isel: *Select, ptr_ty: ZigType) !Value.Indirect {
 
 pub fn allocStack(isel: *Select, alignment: InternPool.Alignment, size: u64) !Value.Indirect {
     const offset = alignment.forward(isel.stack_size);
+    const new_size = offset +| size;
     // `layout` aligns the size of the frame.
-    if (std.math.cast(u24, InternPool.Alignment.@"16".forward(offset + size)) == null)
-        return isel.fail("stack frame too large: {d} bytes", .{offset + size});
-    isel.stack_size = @intCast(offset + size);
+    if (new_size > comptime InternPool.Alignment.@"16".backward(std.math.maxInt(u24)))
+        return isel.fail("stack frame too large: {d} bytes", .{new_size});
+    isel.stack_size = @intCast(new_size);
     return .{ .base = .sp, .offset = @intCast(offset) };
 }
 

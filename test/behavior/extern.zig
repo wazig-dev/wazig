@@ -166,6 +166,31 @@ test "weak externs in constants can be null" {
 
 const a_constant: i32 = 1;
 
+test "hidden weak externs with an address relative to the code can be null" {
+    if (builtin.zig_backend != .stage2_aarch64 or builtin.object_format != .elf) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn variable() ?*const i32 {
+            return @extern(?*const i32, .{
+                .name = "a_missing_hidden_variable",
+                .linkage = .weak,
+                .visibility = .hidden,
+                .relocation = .pcrel,
+            });
+        }
+        noinline fn function() ?*const weak.Function {
+            return @extern(?*const weak.Function, .{
+                .name = "a_missing_hidden_function",
+                .linkage = .weak,
+                .visibility = .hidden,
+                .relocation = .pcrel,
+            });
+        }
+    };
+    try expect(S.variable() == null);
+    try expect(S.function() == null);
+}
+
 test "other externs are not null at comptime" {
     const variable: ?*const anyopaque = @extern(*const anyopaque, .{ .name = "a_mystery_symbol" });
     const function = @extern(?*const weak.Function, .{ .name = "a_mystery_function" });

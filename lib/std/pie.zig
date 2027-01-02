@@ -305,7 +305,13 @@ inline fn getDynamicSymbol() [*]const elf.Dyn {
                 @compileError("PIE startup is not yet supported for this target!");
             },
         },
-        .stage2_aarch64, .stage2_x86_64 => @extern([*]const elf.Dyn, .{
+        // The address of a weak symbol would be loaded from the GOT, which is not relocated yet.
+        .stage2_aarch64 => @extern([*]const elf.Dyn, .{
+            .name = "_DYNAMIC",
+            .visibility = .hidden,
+            .relocation = .pcrel,
+        }),
+        .stage2_x86_64 => @extern([*]const elf.Dyn, .{
             .name = "_DYNAMIC",
             .linkage = .weak,
             .visibility = .hidden,
