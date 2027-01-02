@@ -270,6 +270,19 @@ fn initSections(elf_file: *Elf) !void {
             );
     }
 
+    // Without this section, GNU ld makes the stack of the whole program executable.
+    const note_gnu_stack = elf_file.sectionByName(".note.GNU-stack") orelse
+        try elf_file.addSection(.{
+            .name = try elf_file.insertShString(".note.GNU-stack"),
+            .type = elf.SHT_PROGBITS,
+            .addralign = 1,
+        });
+    // The members of a static library have their own.
+    if (elf_file.base.isObject()) for (elf_file.objects.items) |index| {
+        if (elf_file.file(index).?.object.requiresExecutableStack())
+            elf_file.sections.items(.shdr)[note_gnu_stack].sh_flags = elf.SHF_EXECINSTR;
+    };
+
     try initGroups(elf_file);
     try elf_file.initSymtab();
     try elf_file.initShStrtab();

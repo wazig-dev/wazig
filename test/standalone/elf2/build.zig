@@ -29,6 +29,8 @@ pub fn build(b: *Build) void {
         addSections(b, test_step, x86_64_linux_target, use_new_linker, use_llvm, pie);
     addObjects(b, test_step, x86_64_linux_target);
     addUpdatedObject(b, test_step, x86_64_linux_target);
+    for ([_]std.Target.Cpu.Arch{ .x86_64, .aarch64, .riscv64 }) |cpu_arch| addStack(b, test_step, false, cpu_arch);
+    for ([_]std.Target.Cpu.Arch{ .x86_64, .loongarch64, .sparc64 }) |cpu_arch| addStack(b, test_step, true, cpu_arch);
 
     for ([_]bool{ false, true }) |use_new_linker| for ([_]bool{ false, true }) |pie| {
         addWeakExterns(b, test_step, x86_64_linux_target, .static, use_new_linker, pie);
@@ -294,6 +296,62 @@ fn addObjects(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget) v
         run.skip_foreign_checks = true;
         test_step.dependOn(&run.step);
     }
+}
+
+/// GNU ld makes the stack of a program executable if one of its object files has no `.note.GNU-stack` section.
+fn addStack(b: *Build, test_step: *Build.Step, use_new_linker: bool, cpu_arch: std.Target.Cpu.Arch) void {
+    const check = b.addExecutable(.{
+        .name = "check-stack",
+        .root_module = b.createModule(.{ .root_source_file = b.path("stack/check.zig"), .target = b.graph.host }),
+    });
+    for ([_]enum { object, library, exe }{ .object, .library, .exe }) |kind| for ([_]enum {
+        none,
+        missing,
+        executable,
+    }{ .none, .missing, .executable }) |assembly| {
+        if (assembly != .none and cpu_arch != .x86_64) continue;
+        const name = b.fmt("{s}-stack-{t}-{t}-{t}", .{ if (use_new_linker) "elf2" else "elf", cpu_arch, kind, assembly });
+        const module = b.createModule(.{
+            .root_source_file = b.path(if (kind == .exe) "hello.zig" else "objects/object.zig"),
+            .target = b.resolveTargetQuery(.{ .cpu_arch = cpu_arch, .os_tag = .linux }),
+            .optimize = .debug,
+        });
+        const compile = switch (kind) {
+            .object => b.addObject(.{ .name = name, .root_module = module }),
+            .library => b.addLibrary(.{ .name = name, .root_module = module, .linkage = .static }),
+            .exe => b.addExecutable(.{ .name = name, .root_module = module, .linkage = .static }),
+        };
+        compile.use_lld = false;
+        compile.use_new_linker = use_new_linker;
+        switch (assembly) {
+            .none => {},
+            else => module.addAssemblyFile(b.path(b.fmt("stack/{t}.s", .{assembly}))),
+        }
+        if (kind == .exe and assembly == .executable) {
+            compile.expect_errors = .{ .contains = "error: object file requires an executable stack, which is not supported" };
+            _ = compile.getEmittedBin(); // otherwise, nothing links it
+            test_step.dependOn(&compile.step);
+            continue;
+        }
+
+        const run = b.addRunArtifact(check);
+        run.addArtifactArg(compile);
+        run.expectStdOutEqual(switch (kind) {
+            .object, .exe => if (assembly == .executable) "executable\n" else "not executable\n",
+            .library => library: {
+                const input = switch (assembly) {
+                    // For these, LLVM makes an object file, and the new linker adds its own one.
+                    .none => if (use_new_linker and cpu_arch != .x86_64) "not executable\n" else "",
+                    .missing, .executable => b.fmt("{t}\n", .{assembly}),
+                };
+                break :library if (use_new_linker)
+                    b.fmt("{s}not executable\n", .{input})
+                else
+                    b.fmt("not executable\n{s}", .{input});
+            },
+        });
+        test_step.dependOn(&run.step);
+    };
 }
 
 /// An incremental update must leave an object file that other linkers and debuggers understand.

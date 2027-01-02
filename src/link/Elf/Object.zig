@@ -422,6 +422,14 @@ fn skipShdr(self: *Object, index: u32, debug_fmt_strip: bool) bool {
     return ignore;
 }
 
+/// For example, GCC needs one for pointers to nested functions.
+pub fn requiresExecutableStack(self: Object) bool {
+    return for (self.shdrs.items) |shdr| {
+        if (shdr.sh_flags & elf.SHF_EXECINSTR != 0 and
+            mem.eql(u8, self.getString(shdr.sh_name), ".note.GNU-stack")) break true;
+    } else false;
+}
+
 fn initSymbols(
     self: *Object,
     gpa: Allocator,

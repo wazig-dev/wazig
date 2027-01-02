@@ -882,7 +882,10 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
     try self.resolveMergeSections();
 
     for (self.objects.items) |index| {
-        try self.file(index).?.object.convertCommonSymbols(self);
+        const object = self.file(index).?.object;
+        if (object.requiresExecutableStack())
+            return self.failFile(index, "object file requires an executable stack, which is not supported", .{});
+        try object.convertCommonSymbols(self);
     }
     self.markImportsExports();
 

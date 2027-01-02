@@ -5568,7 +5568,7 @@ fn initHeaders(
             shnum += @intFromBool(plt.got_plt != null); // .got.plt
             shnum += 1; // .plt
             shnum += @intFromBool(plt.plt_sec != null); // .plt_sec
-        }
+        } else shnum += 1; // .note.GNU-stack
         break :shnum shnum;
     };
 
@@ -6772,6 +6772,11 @@ fn initHeaders(
             .node_align = elf.mf.flags.block_size,
             .manual_size = true,
         });
+        // Without this section, GNU ld makes the stack of the whole program executable. It gets
+        // `SHF_EXECINSTR` if an input asks for an executable stack.
+        const note_gnu_stack = try elf.addSection(elf.ni.elf, .{ .name = ".note.GNU-stack" });
+        // The section is always empty, and `flushSectionEnds` keeps it only if it is not `.known`.
+        note_gnu_stack.get(elf).contents = .custom;
     }
     if (elf.ni.tls.unwrap()) |tls_segment_ni| elf.shndx.tdata = try elf.addSection(tls_segment_ni, .{
         .name = ".tdata",
@@ -9380,6 +9385,14 @@ fn loadObject(
                 if (section.shdr.name >= shstrtab.len) continue;
                 const name = std.mem.sliceTo(shstrtab[section.shdr.name..], 0);
                 if (!comp.config.any_unwind_tables and std.mem.eql(u8, name, ".eh_frame")) continue;
+                if (elf.ehdrType() != .REL and std.mem.eql(u8, name, ".note.GNU-stack")) {
+                    if (section.shdr.flags.shf.EXECINSTR) return diags.failParse(
+                        path,
+                        "object file requires an executable stack, which is not supported",
+                        .{},
+                    );
+                    continue;
+                }
                 const opts: struct {
                     shndx: Section.Index,
                     node_fixed: bool,
