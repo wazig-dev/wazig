@@ -183000,8 +183000,12 @@ fn splitType(self: *CodeGen, comptime parts_len: usize, ty: Type) ![parts_len]Ty
                 };
             },
             .float => .f32,
-            .float_combine => try pt.arrayType(.{ .len = 2, .child = .f32_type }),
-            .sse => .f64,
+            // If members of a union have an `f32` at the same offset, the last part can be only 4 bytes.
+            .float_combine, .sse => switch (@min(ty.abiSize(zcu) - part_i * 8, 8)) {
+                4 => .f32,
+                8 => if (class == .sse) .f64 else try pt.arrayType(.{ .len = 2, .child = .f32_type }),
+                else => break,
+            },
             else => break,
         };
     } else {
@@ -184555,10 +184559,9 @@ const Temp = struct {
                 => unreachable,
             });
             const part_size = switch (class) {
-                .integer, .sse, .memory => @min(8 * @as(u7, next_class_index - class_index), remaining_abi_size),
+                .integer, .sse, .float_combine, .memory => @min(8 * @as(u7, next_class_index - class_index), remaining_abi_size),
                 .x87 => 16,
                 .float => 4,
-                .float_combine => 8,
                 .sseup,
                 .x87up,
                 .none,
@@ -184574,15 +184577,15 @@ const Temp = struct {
             };
             try dst.writeReg(part_disp, switch (class) {
                 .integer => try cg.registerPartType(@intCast(part_size)),
-                .sse => switch (part_size) {
+                .sse, .float_combine => switch (part_size) {
                     else => unreachable,
+                    4 => .f32,
                     8 => .f64,
                     16 => .vector_2_f64,
                     32 => .vector_4_f64,
                 },
                 .x87 => .f80,
                 .float => .f32,
-                .float_combine => .f64,
                 .sseup,
                 .x87up,
                 .memory,

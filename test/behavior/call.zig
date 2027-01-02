@@ -1579,3 +1579,62 @@ test "structs that begin with two floats are written from registers" {
         try expectEqual(4, S.Test(T).taggedUnion(x, &x, 4));
     }
 }
+
+test "unions with the last f32 in more than one member" {
+    const S = struct {
+        const Vec2 = extern struct { x: f32, y: f32 };
+        const Vec3 = extern struct { x: f32, y: f32, z: f32 };
+
+        fn Test(comptime U: type) type {
+            return struct {
+                /// `last` is written first, but is directly behind `value` in memory.
+                const Before = struct { last: f32, value: U align(8) };
+
+                noinline fn result(x: *const U) callconv(.c) U {
+                    return x.*;
+                }
+                noinline fn second(x: U, y: U, n: u32) callconv(.c) U {
+                    return if (n == 0) y else second(y, x, n - 1);
+                }
+                noinline fn store(x: U, array: *[4]U) callconv(.c) void {
+                    array[1] = x;
+                    array[2] = result(&x);
+                }
+                noinline fn field(x: U, expected: *const [3]f32) callconv(.c) bool {
+                    return isField(.{ .last = 9, .value = x }, expected) and
+                        isField(.{ .last = 9, .value = result(&x) }, expected);
+                }
+                noinline fn isField(x: Before, expected: *const [3]f32) bool {
+                    return x.last == 9 and std.mem.eql(f32, &x.value.a, expected);
+                }
+                noinline fn optional(x: U, expected: *const [3]f32) callconv(.c) bool {
+                    return isOptional(x, expected) and isOptional(result(&x), expected);
+                }
+                noinline fn isOptional(x: ?U, expected: *const [3]f32) bool {
+                    return std.mem.eql(f32, &x.?.a, expected);
+                }
+            };
+        }
+    };
+    inline for (.{
+        extern union { a: [3]f32, b: S.Vec3 },
+        extern union { a: [3]f32, b: S.Vec3, c: extern struct { xy: S.Vec2, z: f32 } },
+        extern union { a: [3]f32, b: extern struct { x: u32, yz: [2]f32 } },
+        extern union { a: [3]f32, b: extern struct { x: u32, yz: [2]f32 }, c: S.Vec3, d: S.Vec2 },
+        extern union { a: [3]f32, b: extern union { a: S.Vec3, b: f32 } },
+    }) |U| {
+        const T = S.Test(U);
+        const expected = [3]f32{ 1.5, -2.5, 3.5 };
+        const other = [3]f32{ 4, 5, 6 };
+        var x: U = .{ .a = expected };
+        _ = &x;
+        try expectEqual(expected, T.result(&x).a);
+        try expectEqual(expected, T.second(.{ .a = other }, x, 0).a);
+        try expectEqual(expected, T.second(x, .{ .a = other }, 1).a);
+        var array: [4]U = @splat(.{ .a = other });
+        T.store(x, &array);
+        for (array, [4][3]f32{ other, expected, expected, other }) |u, e| try expectEqual(e, u.a);
+        try expect(T.field(x, &expected));
+        try expect(T.optional(x, &expected));
+    }
+}
