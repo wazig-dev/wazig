@@ -144,6 +144,9 @@ link_z_relro: bool = true,
 /// Allow relocations to be lazily processed after load.
 link_z_lazy: bool = false,
 
+/// Make the stack executable. GCC needs this for pointers to nested functions.
+link_z_execstack: bool = false,
+
 /// Common page size
 link_z_common_page_size: ?u64 = null,
 

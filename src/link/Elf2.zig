@@ -51,6 +51,10 @@ shndx: struct {
     dynamic: Section.Index,
     hash: Section.Index,
     tdata: Section.Index,
+    /// Has no node of its own: see `flushSegmentBounds`.
+    relro_padding: Section.Index,
+    /// `.note.GNU-stack`, only in an object file.
+    note_gnu_stack: Section.Index,
     rela_dyn: Section.Index,
     rela_plt: Section.Index,
     gnu_version: Section.Index,
@@ -2762,6 +2766,11 @@ fn ensureDynsymHashCapacity(elf: *Elf, max_dynsym_count: u32) Error!void {
             const trailing: []info.Int() = @ptrCast(section_slice[@sizeOf(info.Header())..]);
 
             header.* = .{ .nbucket = new_nbucket, .nchain = cur_dynsym_count };
+            switch (elf.shdrPtr(elf.shndx.hash)) {
+                inline else => |shdr| elf.targetStore(&shdr.size, @intCast(
+                    @sizeOf(info.Header()) + (new_nbucket + cur_dynsym_count) * @sizeOf(info.Int()),
+                )),
+            }
             if (elf.targetEndian() != std.lang.Endian.native) {
                 std.mem.byteSwapAllFields(info.Header(), header);
             }
@@ -5288,6 +5297,8 @@ fn create(
             .dynamic = .UNDEF,
             .hash = .UNDEF,
             .tdata = .UNDEF,
+            .relro_padding = .UNDEF,
+            .note_gnu_stack = .UNDEF,
             .rela_dyn = .UNDEF,
             .rela_plt = .UNDEF,
             .gnu_version = .UNDEF,
@@ -5568,6 +5579,7 @@ fn initHeaders(
             shnum += @intFromBool(plt.got_plt != null); // .got.plt
             shnum += 1; // .plt
             shnum += @intFromBool(plt.plt_sec != null); // .plt_sec
+            shnum += 1; // .relro_padding
         } else shnum += 1; // .note.GNU-stack
         break :shnum shnum;
     };
@@ -5660,7 +5672,8 @@ fn initHeaders(
 
     const expected_nodes_len = @as(usize, if (is_archive) 3 else 0) + // .archive, .archive_header, .archive_elf_member_header
         3 + // `.elf`, `.ehdr`, and `.shdr` nodes
-        (shnum - 1) + // -1 because the SHN_UNDEF shdr does not have a `.section` node
+        (shnum - 1) - // -1 because the SHN_UNDEF shdr does not have a `.section` node
+        @intFromBool(@"type" != .REL) + // `.relro_padding` does not have one, either
         (phnum -| 1) + // -1 because the GNU_STACK phdr does not have a `.segment` node
         @intFromBool(have_eh_frame and @"type" != .REL); // eh_frame_footer
 
@@ -6078,7 +6091,7 @@ fn initHeaders(
                     .paddr = 0,
                     .filesz = 0,
                     .memsz = @intCast(elf.options.stack_size orelse 0),
-                    .flags = .{ .R = true, .W = true },
+                    .flags = .{ .R = true, .W = true, .X = elf.options.z_execstack },
                     .@"align" = 1,
                 };
 
@@ -6176,6 +6189,11 @@ fn initHeaders(
         .node_align = node_block_align,
     }));
     if (@"type" != .REL) {
+        elf.shndx.relro_padding = try elf.addSection(elf.ni.data_rel_ro, .{
+            .name = ".relro_padding",
+            .flags = .{ .WRITE = true, .ALLOC = true },
+            .node = .segment,
+        });
         elf.shndx.got = try elf.addSection(elf.ni.data_rel_ro, .{
             .name = ".got",
             .type = .PROGBITS,
@@ -6774,14 +6792,15 @@ fn initHeaders(
         });
         // Without this section, GNU ld makes the stack of the whole program executable. It gets
         // `SHF_EXECINSTR` if an input asks for an executable stack.
-        const note_gnu_stack = try elf.addSection(elf.ni.elf, .{ .name = ".note.GNU-stack" });
+        elf.shndx.note_gnu_stack = try elf.addSection(elf.ni.elf, .{ .name = ".note.GNU-stack" });
         // The section is always empty, and `flushSectionEnds` keeps it only if it is not `.known`.
-        note_gnu_stack.get(elf).contents = .custom;
+        elf.shndx.note_gnu_stack.get(elf).contents = .custom;
     }
     if (elf.ni.tls.unwrap()) |tls_segment_ni| elf.shndx.tdata = try elf.addSection(tls_segment_ni, .{
         .name = ".tdata",
         .flags = .{ .WRITE = true, .ALLOC = true, .TLS = true },
         .node_align = node_block_align,
+        .node = if (@"type" == .REL) .floating else .header, // see `flushSegmentBounds`
     });
     switch (comp.config.debug_format) {
         .strip => {},
@@ -7016,8 +7035,12 @@ fn computeNodeVAddr(elf: *Elf, ni: MappedFile.Node.Index) u64 {
         => unreachable,
         .elf => return 0,
         .ehdr, .shdr => unreachable,
-        .segment => |phndx| switch (elf.phdrSlice()) {
-            inline else => |phdr| elf.targetLoad(&phdr[phndx].vaddr),
+        .segment => |phndx| {
+            // Its program header can start later: see `flushSegmentBounds`.
+            if (parent_ni == elf.ni.data_rel_ro) break :parent_vaddr elf.computeNodeVAddr(parent_ni);
+            break :parent_vaddr switch (elf.phdrSlice()) {
+                inline else => |phdr| elf.targetLoad(&phdr[phndx].vaddr),
+            };
         },
         .section, .section_manual_size => |shndx| {
             if (!shndx.flags(elf).TLS or elf.ehdrType() == .REL) break :parent_vaddr shndx.vaddr(elf);
@@ -7711,6 +7734,7 @@ fn mapInputSection(elf: *Elf, opts: struct {
         shndx.get(elf).contents = .fromName(name);
         return shndx;
     };
+    if (existing_shndx == elf.shndx.relro_padding) return error.SectionTypeConflict;
     switch (elf.shdrPtr(existing_shndx)) {
         inline else => |shdr| switch (elf.targetLoad(&shdr.type)) {
             // See `flushSectionEnds`.
@@ -8967,6 +8991,59 @@ fn flushSectionEnds(elf: *Elf) std.mem.Allocator.Error!void {
             Symbol.Id.global(stop_gsi).flushMoved(elf, shndx.vaddr(elf) + end);
     }
 }
+/// GNU strip and objcopy make new program headers from the sections, so `PT_TLS` and `PT_GNU_RELRO` must
+/// start and end with one. Must be called after `flushSectionEnds`.
+fn flushSegmentBounds(elf: *Elf) void {
+    assert(elf.ehdrType() != .REL);
+
+    // They only count what is in the sections of `PT_TLS`. But it must keep its size, because on some targets,
+    // code contains offsets from its end. So each section ends where the next one starts. `.tdata` is the first.
+    if (elf.ni.tls.unwrap()) |tls_ni| {
+        _, var end: u64 = tls_ni.location(&elf.mf).resolve(&elf.mf);
+        var section_oni = tls_ni.last(&elf.mf);
+        while (section_oni.unwrap()) |section_ni| : (section_oni = section_ni.prev(&elf.mf)) {
+            const offset, _ = section_ni.location(&elf.mf).resolve(&elf.mf);
+            elf.getNodeShndx(section_ni).setSize(elf, end - offset);
+            end = offset;
+        }
+        assert(end == 0);
+    }
+
+    // They move the start of `PT_GNU_RELRO` to its first section, and keep the size. But they move the end of
+    // the `PT_LOAD` segment around it to the last section, so there is always a section at the end of RELRO.
+    const ni = elf.ni.data_rel_ro;
+    _, const size = ni.location(&elf.mf).resolve(&elf.mf);
+    const vaddr = elf.computeNodeVAddr(ni);
+    const offset = elf.computeNodeElfOffset(ni);
+    const end_vaddr = vaddr + size;
+    var first_vaddr = end_vaddr;
+    var last_end_vaddr = vaddr;
+    for (1..elf.shdrs.items.len + 1) |i| {
+        const shndx: Section.Index = @fromBackingInt(@intCast(i));
+        if (shndx == elf.shndx.relro_padding or !shndx.flags(elf).ALLOC or shndx.size(elf) == 0) continue;
+        const section_vaddr = shndx.vaddr(elf);
+        if (section_vaddr < vaddr or section_vaddr >= end_vaddr) continue;
+        first_vaddr = @min(first_vaddr, section_vaddr);
+        last_end_vaddr = @max(last_end_vaddr, section_vaddr + shndx.size(elf));
+    }
+    elf.shndx.relro_padding.setSize(elf, @intFromBool(last_end_vaddr < end_vaddr));
+    switch (elf.shdrPtr(elf.shndx.relro_padding)) {
+        inline else => |shdr| {
+            elf.targetStore(&shdr.addr, @intCast(end_vaddr - 1));
+            elf.targetStore(&shdr.offset, @intCast(offset + size - 1));
+        },
+    }
+    switch (elf.phdrSlice()) {
+        inline else => |phdr| {
+            const ph = &phdr[elf.getNode(ni).segment];
+            elf.targetStore(&ph.offset, @intCast(offset + first_vaddr - vaddr));
+            elf.targetStore(&ph.vaddr, @intCast(first_vaddr));
+            elf.targetStore(&ph.paddr, @intCast(first_vaddr));
+            elf.targetStore(&ph.filesz, @intCast(end_vaddr - first_vaddr));
+            elf.targetStore(&ph.memsz, @intCast(end_vaddr - first_vaddr));
+        },
+    }
+}
 /// In an object file, removes deleted relocations, because GNU ld and gold do not accept them. Also
 /// sorts the relocations of `.eh_frame`. Otherwise, GNU ld makes no `.eh_frame_hdr` for the program.
 /// Must be called when everything is at its final place.
@@ -9385,12 +9462,19 @@ fn loadObject(
                 if (section.shdr.name >= shstrtab.len) continue;
                 const name = std.mem.sliceTo(shstrtab[section.shdr.name..], 0);
                 if (!comp.config.any_unwind_tables and std.mem.eql(u8, name, ".eh_frame")) continue;
-                if (elf.ehdrType() != .REL and std.mem.eql(u8, name, ".note.GNU-stack")) {
-                    if (section.shdr.flags.shf.EXECINSTR) return diags.failParse(
-                        path,
-                        "object file requires an executable stack, which is not supported",
-                        .{},
-                    );
+                // As in other linkers, only its name and `SHF_EXECINSTR` matter.
+                if (std.mem.eql(u8, name, ".note.GNU-stack")) {
+                    if (!section.shdr.flags.shf.EXECINSTR) continue;
+                    if (elf.ehdrType() == .REL) {
+                        switch (elf.shdrPtr(elf.shndx.note_gnu_stack)) {
+                            inline else => |shdr| elf.targetStore(&shdr.flags, .{ .shf = .{ .EXECINSTR = true } }),
+                        }
+                    } else if (!elf.options.z_execstack) {
+                        var err = try diags.addErrorWithNotes(1);
+                        try err.addMsg("object file requires an executable stack; use -z execstack", .{});
+                        err.addNote("while parsing {f}{f}", .{ path, fmtMemberString(member) });
+                        return error.AlreadyReported;
+                    }
                     continue;
                 }
                 const opts: struct {
@@ -10799,6 +10883,13 @@ fn addSection(elf: *Elf, segment_ni: MappedFile.Node.Index, opts: struct {
     entsize: std.elf.Word = 0,
     node_align: Alignment = .@"1",
     manual_size: bool = false,
+    node: enum {
+        floating,
+        /// The first node in `segment_ni`, which must not have other header nodes.
+        header,
+        /// `segment_ni` itself.
+        segment,
+    } = .floating,
 }) Error!Section.Index {
     switch (opts.type) {
         .NULL => assert(opts.size == 0),
@@ -10812,10 +10903,10 @@ fn addSection(elf: *Elf, segment_ni: MappedFile.Node.Index, opts: struct {
     const gpa = elf.base.comp.gpa;
     try elf.nodes.ensureUnusedCapacity(gpa, 1);
     try elf.shdrs.ensureUnusedCapacity(gpa, 1);
-    const want_symbol = opts.flags.ALLOC or switch (opts.type) {
+    const want_symbol = opts.node != .segment and (opts.flags.ALLOC or switch (opts.type) {
         .NULL, .PROGBITS, .NOBITS, .X86_64_UNWIND => elf.ehdrType() == .REL,
         else => false,
-    };
+    });
 
     const shstrtab_entry = try elf.string(.shstrtab, opts.name);
     const shndx: Section.Index, const new_shdr_size = shndx: switch (elf.ehdrPtr()) {
@@ -10851,15 +10942,23 @@ fn addSection(elf: *Elf, segment_ni: MappedFile.Node.Index, opts: struct {
         .EXEC, .DYN => segment_ni,
     };
     assert(opts.addralign.check(opts.size));
-    const ni = elf.addNodeAssumeCapacity(try parent_ni.addFloatingChild(gpa, &elf.mf, .{
+    const node_opts: MappedFile.Node.AddOptions = .{
         .size = opts.node_align.forward(opts.size),
         .alignment = opts.addralign.max(opts.node_align),
         .resized = opts.size > 0,
         .bubbles_moved = opts.flags.ALLOC,
-    }), switch (opts.manual_size) {
-        false => .{ .section = shndx },
-        true => .{ .section_manual_size = shndx },
-    });
+    };
+    const ni = switch (opts.node) {
+        .floating, .header => |position| elf.addNodeAssumeCapacity(switch (position) {
+            .floating => try parent_ni.addFloatingChild(gpa, &elf.mf, node_opts),
+            .header => try parent_ni.addOnlyHeaderChild(gpa, &elf.mf, node_opts),
+            .segment => unreachable,
+        }, switch (opts.manual_size) {
+            false => .{ .section = shndx },
+            true => .{ .section_manual_size = shndx },
+        }),
+        .segment => parent_ni,
+    };
     const addr = elf.computeNodeVAddr(ni);
     elf.shdrs.appendAssumeCapacity(.{
         .lsi = if (want_symbol) try elf.addLocalSymbol(.{
@@ -12621,7 +12720,7 @@ fn flushInner(
         while (try elf.idle()) {}
     }
     try elf.flushSectionEnds();
-    if (elf.ehdrType() == .REL) elf.flushOutputRelocs();
+    if (elf.ehdrType() == .REL) elf.flushOutputRelocs() else elf.flushSegmentBounds();
 
     assert(elf.input_pending_index == elf.inputs.items.len);
     assert(elf.input_section_pending_index == elf.input_sections.items.len);

@@ -97,6 +97,7 @@ pub const Elf = struct {
     z_nocopyreloc: bool,
     z_now: bool,
     z_relro: bool,
+    z_execstack: bool,
     z_common_page_size: ?u64,
     z_max_page_size: ?u64,
     rpath_list: []const []const u8,
@@ -156,6 +157,7 @@ pub const Elf = struct {
             .z_nocopyreloc = options.z_nocopyreloc,
             .z_now = options.z_now,
             .z_relro = options.z_relro,
+            .z_execstack = options.z_execstack,
             .z_common_page_size = options.z_common_page_size,
             .z_max_page_size = options.z_max_page_size,
             .rpath_list = options.rpath_list,
@@ -1153,6 +1155,10 @@ fn elfLink(lld: *Lld, arena: Allocator) !void {
         if (!elf.z_relro) {
             // LLD defaults to -zrelro
             try argv.append("-znorelro");
+        }
+        if (elf.z_execstack) {
+            // LLD defaults to -znoexecstack
+            try argv.append("-zexecstack");
         }
         if (elf.z_common_page_size) |size| {
             try argv.append("-z");

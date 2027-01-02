@@ -31,6 +31,7 @@ pub fn build(b: *Build) void {
     addUpdatedObject(b, test_step, x86_64_linux_target);
     for ([_]std.Target.Cpu.Arch{ .x86_64, .aarch64, .riscv64 }) |cpu_arch| addStack(b, test_step, false, cpu_arch);
     for ([_]std.Target.Cpu.Arch{ .x86_64, .loongarch64, .sparc64 }) |cpu_arch| addStack(b, test_step, true, cpu_arch);
+    addExecutableStack(b, test_step, x86_64_linux_target);
 
     for ([_]bool{ false, true }) |use_new_linker| for ([_]bool{ false, true }) |pie| {
         addWeakExterns(b, test_step, x86_64_linux_target, .static, use_new_linker, pie);
@@ -184,20 +185,40 @@ fn addThreadLocal(
     exe.use_llvm = use_llvm;
     exe.pie = pie;
 
-    const run = b.addRunArtifact(exe);
-    run.expectExitCode(0);
-    run.expectStdOutEqual(
+    const expected_stdout =
         \\1122334455667788 0, 5 6 7 eight 6 5 6, 9 true, 5
         \\1122334455667788 0, 5 6 7 eight 6 5 6, 9 true, 5
         \\1 1, 6 6 7 changed 6 6 6, 1 true, 6
         \\
-    );
+    ;
+    const run = b.addRunArtifact(exe);
+    run.expectExitCode(0);
+    run.expectStdOutEqual(expected_stdout);
     run.skip_foreign_checks = true;
     test_step.dependOn(&run.step);
     addHeadersCheck(b, test_step, exe);
+    if (target.result.cpu.arch == .x86_64) addStripped(b, test_step, exe, expected_stdout);
+}
+
+/// GNU strip makes new program headers from the sections, but the program must stay the same.
+fn addStripped(b: *Build, test_step: *Build.Step, exe: *Build.Step.Compile, expected_stdout: []const u8) void {
+    if (b.graph.host.result.cpu.arch != .x86_64 or b.graph.host.result.os.tag != .linux) return;
+    // Only GNU strip has this name.
+    const strip_path = b.findProgram(.{ .names = &.{"x86_64-linux-gnu-strip"} }) orelse return;
+    const strip = b.addSystemCommand(&.{ strip_path, "-o" });
+    const stripped = strip.addOutputFileArg(exe.name);
+    strip.addArtifactArg(exe);
+    strip.expectExitCode(0);
+
+    const run = Build.Step.Run.create(b, b.fmt("run stripped {s}", .{exe.name}));
+    run.addFileArg(stripped);
+    run.expectExitCode(0);
+    run.expectStdOutEqual(expected_stdout);
+    test_step.dependOn(&run.step);
 }
 
 /// Older systems only find the program headers, and with them the thread-local variables, in the first segment.
+/// GNU strip and objcopy need sections at the start and end of some segments.
 fn addHeadersCheck(b: *Build, test_step: *Build.Step, compile: *Build.Step.Compile) void {
     const check = b.addExecutable(.{
         .name = "check-headers",
@@ -308,8 +329,10 @@ fn addStack(b: *Build, test_step: *Build.Step, use_new_linker: bool, cpu_arch: s
         none,
         missing,
         executable,
-    }{ .none, .missing, .executable }) |assembly| {
+        unusual, // type and flags
+    }{ .none, .missing, .executable, .unusual }) |assembly| {
         if (assembly != .none and cpu_arch != .x86_64) continue;
+        if (assembly == .unusual and kind != .object) continue;
         const name = b.fmt("{s}-stack-{t}-{t}-{t}", .{ if (use_new_linker) "elf2" else "elf", cpu_arch, kind, assembly });
         const module = b.createModule(.{
             .root_source_file = b.path(if (kind == .exe) "hello.zig" else "objects/object.zig"),
@@ -328,7 +351,7 @@ fn addStack(b: *Build, test_step: *Build.Step, use_new_linker: bool, cpu_arch: s
             else => module.addAssemblyFile(b.path(b.fmt("stack/{t}.s", .{assembly}))),
         }
         if (kind == .exe and assembly == .executable) {
-            compile.expect_errors = .{ .contains = "error: object file requires an executable stack, which is not supported" };
+            compile.expect_errors = .{ .contains = "error: object file requires an executable stack; use -z execstack" };
             _ = compile.getEmittedBin(); // otherwise, nothing links it
             test_step.dependOn(&compile.step);
             continue;
@@ -337,12 +360,16 @@ fn addStack(b: *Build, test_step: *Build.Step, use_new_linker: bool, cpu_arch: s
         const run = b.addRunArtifact(check);
         run.addArtifactArg(compile);
         run.expectStdOutEqual(switch (kind) {
-            .object, .exe => if (assembly == .executable) "executable\n" else "not executable\n",
+            .object, .exe => switch (assembly) {
+                .none, .missing => "not executable\n",
+                .executable, .unusual => "executable\n",
+            },
             .library => library: {
                 const input = switch (assembly) {
                     // For these, LLVM makes an object file, and the new linker adds its own one.
                     .none => if (use_new_linker and cpu_arch != .x86_64) "not executable\n" else "",
                     .missing, .executable => b.fmt("{t}\n", .{assembly}),
+                    .unusual => unreachable,
                 };
                 break :library if (use_new_linker)
                     b.fmt("{s}not executable\n", .{input})
@@ -352,6 +379,31 @@ fn addStack(b: *Build, test_step: *Build.Step, use_new_linker: bool, cpu_arch: s
         });
         test_step.dependOn(&run.step);
     };
+}
+
+/// With `-z execstack`, every linker accepts an object file that requires an executable stack.
+fn addExecutableStack(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget) void {
+    for ([_]enum { old, new, lld }{ .old, .new, .lld }) |linker| {
+        const exe = b.addExecutable(.{
+            .name = b.fmt("elf-executable-stack-{t}", .{linker}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("stack/main.zig"),
+                .target = target,
+                .optimize = .debug,
+            }),
+            .linkage = .static,
+        });
+        exe.use_llvm = linker == .lld;
+        exe.use_lld = linker == .lld;
+        exe.use_new_linker = linker == .new;
+        exe.link_z_execstack = true;
+        exe.root_module.addAssemblyFile(b.path("stack/executable.s"));
+
+        const run = b.addRunArtifact(exe);
+        run.expectExitCode(0);
+        run.skip_foreign_checks = true;
+        test_step.dependOn(&run.step);
+    }
 }
 
 /// An incremental update must leave an object file that other linkers and debuggers understand.
@@ -611,9 +663,10 @@ fn addDynamic(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget, u
 
     const run = b.addRunArtifact(exe);
     run.expectExitCode(0);
-    run.expectStdOutEqual("environ 1, library 5\n");
+    run.expectStdOutEqual("environ 1, library 5 39\n");
     run.skip_foreign_checks = true;
     test_step.dependOn(&run.step);
+    addStripped(b, test_step, exe, "environ 1, library 5 39\n");
 }
 
 /// The debug information has unused space between units, which readers must skip.

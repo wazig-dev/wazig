@@ -1042,7 +1042,8 @@ pub const Step = extern struct {
             has_wit_world: bool = false,
             has_wasi_adapter: bool = false,
             auto_inline: DefaultingBool,
-            _: u2 = 0,
+            link_z_execstack: bool,
+            _: u1 = 0,
         };
 
         pub fn isDynamicLibrary(compile: *const Compile) bool {
