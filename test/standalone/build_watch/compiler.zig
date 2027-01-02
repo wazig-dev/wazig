@@ -4,7 +4,7 @@
 //! For `+path`, it also reads that file. For `save later`, it changes `src/main.zig` after it has read it, like somebody
 //! who saves it then. With the argument `gate`, it waits while `main.zig` changes files. It also waits before it reads
 //! the files if `unwatched/hold` exists. With the argument `rewrite`, it writes the same into a file again. With the
-//! argument `copy`, it copies `src/saved`.
+//! argument `copy`, it copies `src/saved`, and can also change other inputs of its own.
 //! It refuses a program with the name `refused` at once.
 
 const std = @import("std");
@@ -20,7 +20,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, args[1], "generate")) return generate(io, arena);
     if (std.mem.eql(u8, args[1], "gate")) return gate(io, arena, args[2]);
     if (std.mem.eql(u8, args[1], "rewrite")) return rewrite(io, arena, args[2]);
-    if (std.mem.eql(u8, args[1], "copy")) return copy(io, arena, args[2], args.len > 3);
+    if (std.mem.eql(u8, args[1], "copy")) return copy(io, arena, args[2], if (args.len > 3) args[3] else "");
 
     const is_app = for (args) |arg| {
         if (std.mem.eql(u8, arg, "refused")) std.process.fatal("no such option", .{});
@@ -119,15 +119,19 @@ fn rewrite(io: Io, arena: std.mem.Allocator, path: []const u8) !void {
     try rewrites.writePositionalAll(io, ".", try rewrites.length(io));
 }
 
-/// With `changes_input`, it then also changes another input of its own.
-fn copy(io: Io, arena: std.mem.Allocator, output_path: []const u8, changes_input: bool) !void {
+fn copy(io: Io, arena: std.mem.Allocator, output_path: []const u8, changes: []const u8) !void {
     const cwd: Io.Dir = .cwd();
     const data = try cwd.readFileAlloc(io, "src/saved", arena, .unlimited);
     try cwd.writeFile(io, .{ .sub_path = output_path, .data = data });
-    if (!changes_input) return;
+    if (changes.len == 0) return;
     try cwd.writeFile(io, .{ .sub_path = "seen", .data = data });
     const own = try cwd.readFileAlloc(io, "src/own", arena, .unlimited);
-    try cwd.writeFile(io, .{ .sub_path = "src/own", .data = try arena.print("{s}.", .{own}) });
+    if (std.mem.eql(u8, changes, "one")) return cwd.writeFile(io, .{ .sub_path = "src/own", .data = try arena.print("{s}.", .{own}) });
+    const runs = try cwd.readFileAlloc(io, "runs", arena, .unlimited);
+    try cwd.writeFile(io, .{ .sub_path = "runs", .data = try arena.print("{s}.", .{runs}) });
+    const path = if (runs.len % 2 == 0) "src/own" else "src/own2";
+    if (std.mem.eql(u8, changes, "replace in turn")) try cwd.deleteFile(io, path);
+    try cwd.writeFile(io, .{ .sub_path = path, .data = runs });
 }
 
 /// Runs at the end of a build. `main.zig` waits for the new line in `gates`, then it changes files, and then it
