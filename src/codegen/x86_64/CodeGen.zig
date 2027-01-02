@@ -184575,7 +184575,7 @@ const Temp = struct {
                 },
                 .x87 => .f80,
                 .float => .f32,
-                .float_combine => .vector_2_f32,
+                .float_combine => .f64,
                 .sseup,
                 .x87up,
                 .memory,

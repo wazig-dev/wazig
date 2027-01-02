@@ -1507,3 +1507,75 @@ test "small structs of all sizes with the calling convention of C" {
         try expectEqual(sum, S.forward(&expected, S.of(x + 1)));
     }
 }
+
+test "structs that begin with two floats are written from registers" {
+    const S = struct {
+        fn Bytes(comptime len: usize) type {
+            return extern struct { x: f32 align(1), y: f32 align(1), z: [len]u8 };
+        }
+        fn Test(comptime T: type) type {
+            return struct {
+                /// `last` is written first, but is directly behind `value` in memory.
+                const Before = struct { last: [8]u8, value: T align(16) };
+                const Tagged = union(enum) { none, value: T };
+
+                noinline fn result(x: *const T) callconv(.c) T {
+                    return x.*;
+                }
+                noinline fn field(x: T, expected: *const T, n: u32) callconv(.c) u32 {
+                    var a: u32 = n;
+                    _ = &a;
+                    const ok = isField(.{ .last = @splat(0xa5), .value = x }, expected) and
+                        isField(.{ .last = @splat(0xa5), .value = result(expected) }, expected);
+                    return if (ok) a else 0;
+                }
+                noinline fn isField(x: Before, expected: *const T) bool {
+                    return std.mem.allEqual(u8, &x.last, 0xa5) and std.meta.eql(x.value, expected.*);
+                }
+                noinline fn optional(x: T, expected: *const T, n: u32) callconv(.c) u32 {
+                    var a: u32 = n;
+                    _ = &a;
+                    return if (isOptional(x, expected) and isOptional(result(expected), expected)) a else 0;
+                }
+                noinline fn isOptional(x: ?T, expected: *const T) bool {
+                    return std.meta.eql(x.?, expected.*);
+                }
+                noinline fn errorUnion(x: T, expected: *const T, n: u32) callconv(.c) u32 {
+                    var a: u32 = n;
+                    _ = &a;
+                    return if (isErrorUnion(x, expected) and isErrorUnion(result(expected), expected)) a else 0;
+                }
+                noinline fn isErrorUnion(x: anyerror!T, expected: *const T) bool {
+                    return std.meta.eql(x catch return false, expected.*);
+                }
+                noinline fn taggedUnion(x: T, expected: *const T, n: u32) callconv(.c) u32 {
+                    var a: u32 = n;
+                    _ = &a;
+                    const ok = isTaggedUnion(.{ .value = x }, expected) and
+                        isTaggedUnion(.{ .value = result(expected) }, expected);
+                    return if (ok) a else 0;
+                }
+                noinline fn isTaggedUnion(x: Tagged, expected: *const T) bool {
+                    return x == .value and std.meta.eql(x.value, expected.*);
+                }
+            };
+        }
+    };
+    inline for (.{
+        extern struct { x: f32, y: f32, z: f32 },
+        S.Bytes(1),
+        S.Bytes(2),
+        S.Bytes(3),
+        S.Bytes(4),
+        S.Bytes(5),
+        S.Bytes(6),
+        S.Bytes(7),
+    }) |T| {
+        var x: T = .{ .x = 1.5, .y = -2.5, .z = undefined };
+        if (@TypeOf(x.z) == f32) x.z = 3.5 else @memset(&x.z, 0x5a);
+        try expectEqual(1, S.Test(T).field(x, &x, 1));
+        try expectEqual(2, S.Test(T).optional(x, &x, 2));
+        try expectEqual(3, S.Test(T).errorUnion(x, &x, 3));
+        try expectEqual(4, S.Test(T).taggedUnion(x, &x, 4));
+    }
+}
