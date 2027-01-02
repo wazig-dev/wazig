@@ -82,13 +82,13 @@ noinline fn smallTypes(n: u32) struct { bool, enum(u8) { a, b, c }, anyerror, ?*
         opt = if (opt == null) &values[i % 3] else null;
         ptr = &values[(i + 1) % 3];
     }
-    return .{ flag, @enumFromInt(@intFromEnum(e)), err, opt, ptr };
+    return .{ flag, @fromBackingInt(@intCast(@backingInt(e))), err, opt, ptr };
 }
 
 test "promoted bool, enum, error, optional pointer and pointer locals" {
     const r = smallTypes(7);
     try expectEqual(true, r[0]);
-    try expectEqual(@as(u8, 1), @intFromEnum(r[1]));
+    try expectEqual(@as(u8, 1), @backingInt(r[1]));
     try expectEqual(error.Second, r[2]);
     try expectEqual(@as(u32, 10), r[3].?.*);
     try expectEqual(@as(u32, 20), r[4].*);

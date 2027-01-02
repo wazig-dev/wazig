@@ -302,9 +302,9 @@ pub fn build(b: *std.Build) !void {
             "git",
             "-C", b.fmt("{f}", .{b.root}), // affects the --git-dir argument
             "--git-dir", ".git", // affected by the -C argument
-            "describe", "--match",    "*.*.*", //
+            "describe", "--match", "*.*.*", //
             "--exclude", "v*", //
-            "--tags",   "--abbrev=9",
+            "--tags",    "--abbrev=9",
         }, &code, .ignore) catch {
             break :v version_string;
         };

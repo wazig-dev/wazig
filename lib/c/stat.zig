@@ -387,7 +387,7 @@ fn utimesLinux(path: [*:0]const u8, times: ?*const [2]Timeval) callconv(.c) c_in
 fn futimesatWasi(dirfd: c_int, pathname: ?[*:0]const u8, times: ?*const [2]WasiTimeval) callconv(.c) c_int {
     if (times) |tv| {
         if (@as(u64, @bitCast(tv[0].tv_usec)) >= 1000000 or @as(u64, @bitCast(tv[1].tv_usec)) >= 1000000) {
-            std.c._errno().* = @intFromEnum(std.c.E.INVAL);
+            std.c._errno().* = @backingInt(std.c.E.INVAL);
             return -1;
         }
         const ts = [2]Ts{

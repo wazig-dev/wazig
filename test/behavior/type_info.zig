@@ -369,7 +369,6 @@ test "type info: function type info" {
 }
 
 fn testFunction() !void {
-
     const S = struct {
         export fn typeInfoFoo() callconv(.c) usize {
             unreachable;

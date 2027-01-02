@@ -42,8 +42,8 @@ success
 #update {
 remove the first of the paths, and add the other export#}
 #check errors {
-main.zig:37:9: error: exported symbol collision: value
-main.zig:31:9: note: other symbol here
+main.zig:36:9: error: exported symbol collision: value
+main.zig:30:9: note: other symbol here
 #}
 
 #write main.zig 6/main.zig
@@ -71,7 +71,7 @@ success
 #update {
 reference the error from somewhere else#}
 #check errors {
-main.zig:26:5: error: reached
+main.zig:25:5: error: reached
 #}
 
 #write main.zig 10/main.zig
@@ -85,8 +85,8 @@ success
 #update {
 reference the other export from a new comptime declaration#}
 #check errors {
-main.zig:35:9: error: exported symbol collision: value
-main.zig:29:9: note: other symbol here
+main.zig:34:9: error: exported symbol collision: value
+main.zig:28:9: note: other symbol here
 #}
 
 #write main.zig 12/main.zig
@@ -100,8 +100,8 @@ success
 #update {
 add an exported declaration#}
 #check errors {
-main.zig:38:1: error: exported symbol collision: value
-main.zig:29:9: note: other symbol here
+main.zig:37:1: error: exported symbol collision: value
+main.zig:28:9: note: other symbol here
 #}
 
 #write main.zig 14/main.zig

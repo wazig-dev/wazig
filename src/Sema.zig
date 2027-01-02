@@ -9769,6 +9769,11 @@ fn zirElemPtrLoad(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError
     const uncoerced_elem_index = sema.resolveInst(extra.rhs);
     const elem_index = try sema.coerce(block, .usize, uncoerced_elem_index, elem_index_src);
     const elem_ptr = try elemPtr(sema, block, src, array_ptr, elem_index, sema.typeOf(uncoerced_elem_index), elem_index_src, false, true);
+    if (sema.resolveValue(elem_index) == null) {
+        // Without this, `analyzeLoad` would say that the pointer is runtime-known, not the index.
+        const elem_ty = sema.typeOf(elem_ptr).childType(sema.pt.zcu);
+        try sema.validateRuntimeElemAccess(block, elem_index_src, elem_ty, src);
+    }
     return analyzeLoad(sema, block, src, elem_ptr, elem_index_src);
 }
 
