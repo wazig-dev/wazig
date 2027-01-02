@@ -101,3 +101,23 @@ test "truncate on vectors" {
     try comptime S.doTheTest();
     try S.doTheTest();
 }
+
+test "truncate a vector of 3 elements and store it" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn store(comptime T: type, v: @Vector(3, T), dest: *@Vector(3, u8)) void {
+            dest.* = @truncate(v);
+        }
+    };
+    inline for (.{ u16, u32, u48, u64, u128 }) |T| {
+        var v: @Vector(3, T) = .{ 0x1188, 0x2200, 0x33f0 };
+        const p: *volatile @Vector(3, T) = &v;
+        var dest: @Vector(3, u8) = undefined;
+        S.store(T, p.*, &dest);
+        try expect(dest[0] == 0x88 and dest[1] == 0x00 and dest[2] == 0xf0);
+    }
+}

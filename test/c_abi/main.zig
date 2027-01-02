@@ -691,6 +691,12 @@ test "@Vector(16, bool)" {
     c_test_vector_16_bool();
 }
 
+extern fn c_test_set_bool_elements(c_int) void;
+
+test "C code sets elements of vectors of bool" {
+    for (0..3) |shift| c_test_set_bool_elements(@intCast(shift));
+}
+
 comptime {
     skip: {
         if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows) break :skip;

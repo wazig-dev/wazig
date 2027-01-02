@@ -610,6 +610,26 @@ void c_test_vector_16_bool(void) {
     });
 }
 
+// In memory, these vectors are integers.
+static __attribute__((noinline)) Vector_8_bool set_vector_8_bool(int shift) {
+    Vector_8_bool vec = false;
+    for (int i = 0; i < 8; i++) vec[i] = (i + shift) % 3 == 0;
+    return vec;
+}
+
+static __attribute__((noinline)) void set_vector_16_bool(Vector_16_bool *vec, int i, bool x) {
+    (*vec)[i] = x;
+}
+
+void c_test_set_bool_elements(int shift) {
+    Vector_8_bool vec_8 = set_vector_8_bool(shift);
+    for (int i = 0; i < 8; i++) assert_or_panic(vec_8[i] == ((i + shift) % 3 == 0));
+
+    Vector_16_bool vec_16 = true;
+    set_vector_16_bool(&vec_16, shift + 7, false);
+    for (int i = 0; i < 16; i++) assert_or_panic(vec_16[i] == (i != shift + 7));
+}
+
 typedef bool Vector_32_bool __attribute__((ext_vector_type(32)));
 
 Vector_32_bool zig_ret_vector_32_bool(void);

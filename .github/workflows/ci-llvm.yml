@@ -77,7 +77,7 @@ concurrency:
 
 env:
   ZIG_VERSION: "0.17.1"
-  LLVM_VERSION: "22.1.8-p1"
+  LLVM_VERSION: "22.1.8-wazig.1"
   WASMTIME_VERSION: "52.0.0"
   VERSION: 0.0.0-ci.${{ github.run_number }}
 
@@ -94,16 +94,16 @@ jobs:
 
       - name: Fetch pinned Zig and LLVM
         run: |
-          python3 scripts/fetch_release_input.py --out-dir "$RUNNER_TEMP" "zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
-          python3 scripts/fetch_release_input.py --out-dir "$RUNNER_TEMP" --exclude-bin \
-            "llvm-zig-${LLVM_VERSION}-x86_64-linux.tar.xz"
+          python3 scripts/fetch_release_input.py --out-dir "$RUNNER_TEMP" \
+            "zig-x86_64-linux-${ZIG_VERSION}.tar.xz" \
+            "llvm-${LLVM_VERSION}-x86_64-linux.tar.xz"
 
       # For the baseline CPU, as in a release, because the other jobs can run on other CPUs.
       - name: Build the compiler
         run: |
           ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/zig-x86_64-linux-${ZIG_VERSION}/zig" build \
             --prefix "$RUNNER_TEMP/stage3" \
-            --search-prefix "$RUNNER_TEMP/llvm-zig-${LLVM_VERSION}-x86_64-linux" \
+            --search-prefix "$RUNNER_TEMP/llvm-${LLVM_VERSION}-x86_64-linux" \
             -Denable-llvm=true \
             -Dstatic-llvm \
             -Duse-zig-libcxx \
@@ -393,6 +393,13 @@ jobs:
             "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target aarch64-linux \
               --test-cmd qemu-aarch64-static --test-cmd-bin "test/behavior/$file.zig"
           done
+          # LLVM had bugs with these that are only for aarch64. In Debug, it never finished.
+          for file in bitcast bit_shifting truncate; do
+            for mode in Debug ReleaseSmall; do
+              "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target aarch64-linux "-O$mode" \
+                --test-cmd qemu-aarch64-static --test-cmd-bin "test/behavior/$file.zig"
+            done
+          done
           # Fewer results fit in registers of 32 bits, and LLVM can only do tail calls if we know which ones.
           "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target x86-linux \
             --test-filter "tail call" test/behavior/vector_elementwise.zig
@@ -457,6 +464,12 @@ jobs:
       - name: Run the behavior tests with the LLVM backend
         run: |
           "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target x86_64-linux -mcpu=x86_64_v3 test/behavior.zig
+          # These had wrong results because of bugs in LLVM's optimizations, some only for one of the CPUs.
+          for cpu in baseline x86_64_v3; do
+            for name in bitcast bit_shifting truncate; do
+              "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target x86_64-linux "-mcpu=$cpu" -OReleaseSmall "test/behavior/$name.zig"
+            done
+          done
           # LLVM only merges functions if it optimizes, which changes the types of calls.
           "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target wasm32-wasi -OReleaseSmall --test-cmd wasmtime --test-cmd-bin test/behavior.zig
           for name in call floatop vector vector_elementwise; do
