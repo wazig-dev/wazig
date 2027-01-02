@@ -1,6 +1,6 @@
 //! Links Windows resources, a DLL without its import library, static libraries, and what Windows needs to unwind
-//! the stack. Also the debug information of objects. `dump.zig` shows what is in the programs and in the DLLs, and
-//! on Windows the programs also run.
+//! the stack. Also the debug information of objects, and a program that is too large. `dump.zig` shows what is in
+//! the programs and in the DLLs, and on Windows the programs also run.
 
 const std = @import("std");
 
@@ -20,6 +20,20 @@ pub fn build(b: *std.Build) void {
     const compile_third = b.addSystemCommand(&.{ b.graph.zig_exe, "rc", "/:auto-includes", "none", "--" });
     compile_third.addFileArg(b.path("third.rc"));
     const third = compile_third.addOutputFileArg("third.res");
+
+    const debug_object = b.addObject(.{
+        .name = "object",
+        .root_module = debugModule(b, target, "object"),
+        .use_llvm = false,
+        .use_lld = false,
+    });
+    const debug_library = b.addLibrary(.{
+        .name = "library",
+        .linkage = .static,
+        .root_module = debugModule(b, target, "library"),
+        .use_llvm = false,
+        .use_lld = false,
+    });
 
     for (std.enums.values(Linker)) |linker| {
         const use_llvm = linker != .own;
@@ -184,7 +198,6 @@ pub fn build(b: *std.Build) void {
         for ([_][]const u8{ "kernel32", "ntdll" }) |name| unwind_object.root_module.linkSystemLibrary(name, .{});
         addUnwind(b, test_step, dump, unwind_object);
 
-        if (use_lld) continue;
         for ([_]bool{ false, true }) |strip| {
             const debug_info = b.addLibrary(.{
                 .name = "debug_info",
@@ -196,18 +209,29 @@ pub fn build(b: *std.Build) void {
                     .strip = strip,
                 }),
                 .use_llvm = use_llvm,
-                .use_lld = false,
+                .use_lld = use_lld,
             });
             debug_info.root_module.addCSourceFile(.{ .file = b.path("debug_info.cpp"), .flags = &.{"-DNAME=direct"} });
             for ([_][]const u8{ "-DNAME=first", "-DNAME=second" }) |define| debug_info.root_module.linkLibrary(
                 addLibrary(b, target, .debug, "debug_info.cpp", &.{define}),
             );
+            debug_info.root_module.addObject(debug_object);
+            debug_info.root_module.linkLibrary(debug_library);
+            for ([_][]const u8{ "kernel32", "ntdll" }) |name| debug_info.root_module.linkSystemLibrary(name, .{});
             const run_dump = b.addRunArtifact(dump);
             run_dump.addArg("symbols");
             run_dump.addFileArg(debug_info.getEmittedBin());
-            run_dump.addArgs(&.{ "call", "direct", "first", "second", "shared" });
-            run_dump.expectStdOutEqual(if (strip) "no DWARF information\n" else
-                \\call is at debug_info.zig:5
+            // With LLD, the rest is in the PDB file.
+            run_dump.addArgs(&.{ "*object_pointer", "*library_pointer" });
+            if (!use_lld) run_dump.addArgs(&.{ "call", "direct", "first", "second", "shared" });
+            run_dump.expectStdOutEqual(if (strip) "no DWARF information\n" else if (use_lld)
+                \\function is at debug_object.zig:9
+                \\function is at debug_object.zig:9
+                \\
+            else
+                \\function is at debug_object.zig:9
+                \\function is at debug_object.zig:9
+                \\call is at debug_info.zig:13
                 \\direct is at debug_info.cpp:7
                 \\first is at debug_info.cpp:7
                 \\second is at debug_info.cpp:7
@@ -217,6 +241,25 @@ pub fn build(b: *std.Build) void {
             test_step.dependOn(&run_dump.step);
         }
 
+        for ([_]*std.Build.Step.Compile{ debug_object, debug_library }) |input| {
+            const trace = b.addExecutable(.{
+                .name = b.fmt("trace_{s}_{t}", .{ input.name, linker }),
+                .root_module = b.createModule(.{ .root_source_file = b.path("trace.zig"), .target = target, .optimize = .debug }),
+                .use_llvm = use_llvm,
+                .use_lld = use_lld,
+            });
+            trace.root_module.addObject(debug_object);
+            trace.root_module.linkLibrary(debug_library);
+            const run = b.addRunArtifact(trace);
+            run.addArg(input.name);
+            run.skip_foreign_checks = true;
+            run.expectExitCode(3);
+            run.expectStdErrMatch("debug_object.zig:10:17: 0x");
+            run.expectStdErrMatch("trace.zig:");
+            test_step.dependOn(&run.step);
+        }
+
+        if (use_lld) continue;
         const direct = b.addExecutable(.{
             .name = "direct",
             .root_module = b.createModule(.{
@@ -264,6 +307,19 @@ pub fn build(b: *std.Build) void {
     duplicate.expectStdErrMatch("duplicate resource [id: FOO, type: RCDATA");
     test_step.dependOn(&duplicate.step);
 
+    const too_large = b.addSystemCommand(&.{
+        b.graph.zig_exe, "build-exe", "-target", "x86_64-windows", "-fno-llvm", "-fno-lld", "-fstrip",
+    });
+    too_large.addFileArg(b.addWriteFiles().add("large.zig",
+        \\export var large: [3 << 30]u8 = undefined;
+        \\pub fn main() void {}
+        \\
+    ));
+    _ = too_large.addPrefixedOutputFileArg("-femit-bin=", "large.exe");
+    too_large.expectExitCode(1);
+    too_large.expectStdErrMatch("error: the program is too large: Windows only supports up to 2 GiB");
+    test_step.dependOn(&too_large.step);
+
     for ([_][2][]const u8{ .{ "text.dll", "not a valid DLL" }, .{ "text.res", "is not a compiled resource file" } }) |case| {
         const invalid = b.addSystemCommand(&.{
             b.graph.zig_exe, "build-exe", "-target", "x86_64-windows", "-fno-llvm", "-fno-lld",
@@ -275,6 +331,18 @@ pub fn build(b: *std.Build) void {
         invalid.expectStdErrMatch(case[1]);
         test_step.dependOn(&invalid.step);
     }
+}
+
+fn debugModule(b: *std.Build, target: std.Build.ResolvedTarget, name: []const u8) *std.Build.Module {
+    const module = b.createModule(.{
+        .root_source_file = b.path("debug_object.zig"),
+        .target = target,
+        .optimize = .debug,
+    });
+    const options = b.addOptions();
+    options.addOption([]const u8, "name", name);
+    module.addOptions("options", options);
+    return module;
 }
 
 fn addLibrary(

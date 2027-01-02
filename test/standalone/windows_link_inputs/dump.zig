@@ -115,8 +115,8 @@ fn findExport(image: Image, wanted: []const u8) !u64 {
     return error.NoExport;
 }
 
-/// Prints what is at the addresses of these exports: functions, and their lines. This finds the sections like
-/// `std.debug.SelfInfo`.
+/// Prints what is at the addresses of these exports: functions, and their lines. `*` is for a variable with the
+/// address of a function. This finds the sections like `std.debug.SelfInfo`.
 fn printSymbols(image: Image, names: []const []const u8, arena: std.mem.Allocator, w: *std.Io.Writer) !void {
     const Dwarf = std.debug.Dwarf;
     if (image.file.getSectionByName(".debug_info") == null) return w.writeAll("no DWARF information\n");
@@ -130,7 +130,13 @@ fn printSymbols(image: Image, names: []const []const u8, arena: std.mem.Allocato
     var dwarf: Dwarf = .{ .sections = sections };
     try dwarf.open(arena, .little);
     var symbols: std.ArrayList(std.debug.Symbol) = .empty;
-    for (names) |name| try dwarf.getSymbols(arena, arena, .little, try findExport(image, name), false, &symbols);
+    for (names) |name| {
+        const address = if (std.mem.cutPrefix(u8, name, "*")) |variable|
+            int(u64, image.loaded(@intCast(try findExport(image, variable) - image.file.getImageBase())), 0)
+        else
+            try findExport(image, name);
+        try dwarf.getSymbols(arena, arena, .little, address, false, &symbols);
+    }
     for (symbols.items) |symbol| {
         const location = symbol.source_location orelse return error.NoLine;
         const file_name = std.fs.path.basename(location.file_name);
