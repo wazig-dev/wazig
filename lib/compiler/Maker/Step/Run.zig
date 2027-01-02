@@ -579,13 +579,8 @@ pub fn make(
             // We already know the final output paths; use them directly.
             const digest = if (has_side_effects) man.hash.final() else man.missDigestHex();
             const output_dir_path = "o" ++ Dir.path.sep_str ++ &digest;
-            if (!has_side_effects and output_placeholders.items.len != 0) {
-                // The step already ran with these inputs, but failed, or the cache does not know the result any more.
-                cache_root.handle.deleteTree(io, output_dir_path) catch |err|
-                    return step.fail(maker, "failed to remove tree {qf}: {t}", .{
-                        Path{ .root_dir = cache_root, .sub_path = output_dir_path }, err,
-                    });
-            }
+            if (!has_side_effects and output_placeholders.items.len != 0)
+                try removeOldOutputs(io, cache_root.handle, output_dir_path);
             try populateGeneratedStdIo(maker, &conf_run, &digest);
             try populateGeneratedPathsCreateDirs(arena, run_index, maker, output_dir_path, output_placeholders.items, switch (conf_run.flags.stdio) {
                 .infer_from_args, .inherit, .check, .zig_test => .{ .argv = argv_list.items },
@@ -742,6 +737,34 @@ pub fn make(
     // pass or fail based on the process termination. Here we free the memory since
     // the step has succeeded.
     step.clearFailedCommand(gpa);
+}
+
+/// Removes the outputs of an earlier run with the same inputs, which failed, or whose result the cache does not know
+/// any more. Else old files would stay there, and some programs refuse to overwrite a file.
+///
+/// If something cannot be removed, for example because a program uses it, it stays there.
+fn removeOldOutputs(io: Io, cache_dir: Dir, sub_path: []const u8) Io.Cancelable!void {
+    cache_dir.access(io, sub_path, .{}) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => return,
+    };
+    var rand_int: u64 = undefined;
+    io.random(@ptrCast(&rand_int));
+    const tmp_path = "tmp" ++ Dir.path.sep_str ++ std.fmt.hex(rand_int);
+    // This also works if there are read-only folders, whose files cannot be deleted.
+    const old_path = if (moveToTmp(io, cache_dir, sub_path, tmp_path)) tmp_path else |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => sub_path,
+    };
+    cache_dir.deleteTree(io, old_path) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => {},
+    };
+}
+
+fn moveToTmp(io: Io, cache_dir: Dir, sub_path: []const u8, tmp_path: []const u8) !void {
+    try cache_dir.createDirPath(io, "tmp");
+    try cache_dir.rename(sub_path, cache_dir, tmp_path, io);
 }
 
 /// The cache is not used for steps with side effects, so the folder of their outputs does not depend on the input

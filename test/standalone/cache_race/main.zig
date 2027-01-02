@@ -2,6 +2,7 @@
 //! right at any time of the change, so this does not depend on timing. Without the checks in
 //! `std.Build.Cache.Manifest`, some of them are wrong.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const Io = std.Io;
 
@@ -176,13 +177,23 @@ fn testRun(compiler: Compiler, maker: []const u8) !void {
         \\    const cwd: Dir = .cwd();
         \\    const args = try init.minimal.args.toSlice(arena);
         \\    // Here, somebody else saves the file.
-        \\    cwd.rename(args[2], cwd, args[1], io) catch |err| if (err != error.FileNotFound) return err;
+        \\    const is_changed = if (cwd.rename(args[2], cwd, args[1], io)) true else |err| switch (err) {
+        \\        error.FileNotFound => false,
+        \\        else => |e| return e,
+        \\    };
         \\    const version = try cwd.readFileAlloc(io, args[1], arena, .unlimited);
         \\    // Like many programs, this one refuses to overwrite a file.
         \\    try cwd.writeFile(io, .{ .sub_path = args[4], .data = version, .flags = .{ .exclusive = true } });
         \\    try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ args[5], version }), .data = "" });
         \\    const old_log = cwd.readFileAlloc(io, args[3], arena, .unlimited) catch "";
         \\    try cwd.writeFile(io, .{ .sub_path = args[3], .data = try arena.print("{s}x", .{old_log}) });
+        \\    // The next build cannot delete the file in this folder.
+        \\    if (is_changed and args.len == 6 and @import("builtin").os.tag != .windows) {
+        \\        const folder = try std.fs.path.join(arena, &.{ args[5], "read-only" });
+        \\        try cwd.createDirPath(io, folder);
+        \\        try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ folder, "file" }), .data = "" });
+        \\        try cwd.setFilePermissions(io, folder, .fromMode(0o555), .{});
+        \\    }
         \\    if (args.len > 6) try cwd.writeFile(io, .{ .sub_path = args[6], .data = "output.txt: tool.zig\n" });
         \\}
     );
@@ -200,6 +211,7 @@ fn testRun(compiler: Compiler, maker: []const u8) !void {
             },
             .environ_map = compiler.init.environ_map,
         });
+        errdefer std.debug.print("{s}\n", .{result.stderr});
         for (names) |name| {
             const output = try cwd.readFileAlloc(io, try arena.print("zig-out/{s}", .{name}), arena, .unlimited);
             try compiler.expectVersion(output, result.stderr, version);
@@ -208,7 +220,20 @@ fn testRun(compiler: Compiler, maker: []const u8) !void {
             var folder = try cwd.openDir(io, try arena.print("zig-out/{s}.folder", .{name}), .{ .iterate = true });
             defer folder.close(io);
             var it = folder.iterate();
-            while (try it.next(io)) |entry| try compiler.expectVersion(entry.name, result.stderr, version);
+            while (try it.next(io)) |entry| {
+                if (version == 1 and std.mem.eql(u8, entry.name, "read-only")) continue;
+                try compiler.expectVersion(entry.name, result.stderr, version);
+            }
+        }
+    }
+    if (builtin.os.tag != .windows) {
+        // So that somebody can delete the cache of this test.
+        var tmp = try cwd.openDir(io, "cache/tmp", .{ .iterate = true });
+        defer tmp.close(io);
+        var it = tmp.iterate();
+        while (try it.next(io)) |entry| {
+            const path = try arena.print("{s}/folder/read-only", .{entry.name});
+            tmp.setFilePermissions(io, path, .fromMode(0o755), .{}) catch {};
         }
     }
     // The third build took the result of the second one from the cache.
