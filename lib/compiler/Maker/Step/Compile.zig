@@ -20,6 +20,9 @@ const PkgConfig = @import("../PkgConfig.zig");
 zig_process: ?*Step.ZigProcess = null,
 /// Populated by `make`, used by `Run`.
 config: ?std.zig.Server.Message.Config = null,
+/// Held while this is installed. Several steps can install it to the same path, and on Windows, a file that a
+/// program uses cannot be replaced. So only the first of them may write it.
+install_mutex: Io.Mutex = .init,
 /// Whether the compiler sent the files to watch since `make` was called.
 received_inputs: bool = false,
 
