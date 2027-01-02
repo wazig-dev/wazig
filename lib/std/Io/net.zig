@@ -1481,16 +1481,13 @@ pub const Stream = struct {
             const header = io_w.buffered();
             const handle = w.stream.socket.handle;
             const n = io.vtable.netWriteFile(io.userdata, handle, header, file_reader, limit) catch |err| switch (err) {
-                error.Canceled => {
-                    w.err = error.Canceled;
-                    return error.WriteFailed;
-                },
                 error.EndOfStream,
                 error.Unimplemented,
                 error.ReadFailed,
                 => |e| return e,
                 else => |e| {
                     w.write_file_err = e;
+                    w.err = e;
                     return error.WriteFailed;
                 },
             };

@@ -4754,6 +4754,8 @@ pub const SIG = if (is_mips) enum(u32) {
 
     pub const IOT: SIG = .ABRT;
     pub const POLL: SIG = .IO;
+    /// Deprecated, an old typing error.
+    pub const XFZ: SIG = .XFSZ;
 
     // /arch/mips/include/uapi/asm/signal.h#L25
     HUP = 1,
@@ -4786,7 +4788,7 @@ pub const SIG = if (is_mips) enum(u32) {
     VTALRM = 28,
     PROF = 29,
     XCPU = 30,
-    XFZ = 31,
+    XFSZ = 31,
     _,
 } else if (is_sparc) enum(u32) {
     pub const BLOCK = 1;

@@ -9,11 +9,14 @@ const assert = std.debug.assert;
 
 io: Io,
 file: File,
+/// Why a write to `interface` failed, also if it was `sendFile`.
 err: ?Error = null,
 mode: Mode = .positional,
 /// Tracks the true seek position in the file. To obtain the logical position,
 /// use `logicalPos`.
 pos: u64 = 0,
+/// Set together with `err` if `sendFile` failed while the operating system copied the data. Only this has
+/// the errors that are not in `Error`.
 write_file_err: ?WriteFileError = null,
 seek_err: ?SeekError = null,
 interface: Io.Writer,
@@ -158,16 +161,18 @@ fn sendFilePositional(w: *Writer, file_reader: *Io.File.Reader, limit: Io.Limit)
             }
             return 0;
         },
-        error.Canceled => {
-            w.err = error.Canceled;
-            return error.WriteFailed;
-        },
         error.EndOfStream,
         error.Unimplemented,
         error.ReadFailed,
         => |e| return e,
+        error.CorruptedData => |e| {
+            w.write_file_err = e;
+            w.err = error.InputOutput;
+            return error.WriteFailed;
+        },
         else => |e| {
             w.write_file_err = e;
+            w.err = e;
             return error.WriteFailed;
         },
     };
@@ -179,16 +184,18 @@ fn sendFileStreaming(w: *Writer, file_reader: *Io.File.Reader, limit: Io.Limit) 
     const io = w.io;
     const header = w.interface.buffered();
     const n = io.vtable.fileWriteFileStreaming(io.userdata, w.file, header, file_reader, limit) catch |err| switch (err) {
-        error.Canceled => {
-            w.err = error.Canceled;
-            return error.WriteFailed;
-        },
         error.EndOfStream,
         error.Unimplemented,
         error.ReadFailed,
         => |e| return e,
+        error.CorruptedData => |e| {
+            w.write_file_err = e;
+            w.err = error.InputOutput;
+            return error.WriteFailed;
+        },
         else => |e| {
             w.write_file_err = e;
+            w.err = e;
             return error.WriteFailed;
         },
     };
