@@ -4091,6 +4091,15 @@ fn processSpawn(userdata: ?*anyopaque, options: process.SpawnOptions) process.Sp
     const spawned = try ev.spawn(options);
     defer fileClose(ev, &.{spawned.err_pipe});
 
+    var child: process.Child = .{
+        .id = spawned.pid,
+        .thread_handle = {},
+        .stdin = spawned.stdin,
+        .stdout = spawned.stdout,
+        .stderr = spawned.stderr,
+        .request_resource_usage_statistics = options.request_resource_usage_statistics,
+    };
+
     // Wait for the child to report any errors in or before `execvpe`.
     var child_err: ForkBailError = undefined;
     ev.readAll(spawned.err_pipe, @ptrCast(&child_err)) catch |read_err| {
@@ -4106,15 +4115,13 @@ fn processSpawn(userdata: ?*anyopaque, options: process.SpawnOptions) process.Sp
                 // alive so the resource does not risk being leaked.
             },
         }
-        return .{
-            .id = spawned.pid,
-            .thread_handle = {},
-            .stdin = spawned.stdin,
-            .stdout = spawned.stdout,
-            .stderr = spawned.stderr,
-            .request_resource_usage_statistics = options.request_resource_usage_statistics,
-        };
+        // Not earlier, because the caller can start another program with this node after an error.
+        options.progress_node.setIpcFile(ev, .{ .handle = spawned.prog_fd, .flags = .{ .nonblocking = true } });
+        return child;
     };
+    _ = reap(spawned.pid); // It exits after the report.
+    ev.childCleanup(&child);
+    if (spawned.prog_fd != -1) closeFd(spawned.prog_fd);
     return child_err;
 }
 
@@ -4135,6 +4142,7 @@ const prog_fileno = @max(c.STDIN_FILENO, c.STDOUT_FILENO, c.STDERR_FILENO) + 1;
 const Spawned = struct {
     pid: c.pid_t,
     err_pipe: File,
+    prog_fd: c.fd_t,
     stdin: ?File,
     stdout: ?File,
     stderr: ?File,
@@ -4260,11 +4268,10 @@ fn spawn(ev: *Evented, options: process.SpawnOptions) process.SpawnError!Spawned
 
     if (prog_pipe[1] != -1) closeFd(prog_pipe[1]);
 
-    options.progress_node.setIpcFile(ev, .{ .handle = prog_pipe[0], .flags = .{ .nonblocking = true } });
-
     return .{
         .pid = pid,
         .err_pipe = err_pipe[0],
+        .prog_fd = prog_pipe[0],
         .stdin = switch (options.stdin) {
             .pipe => .{ .handle = stdin_pipe[1], .flags = .{ .nonblocking = false } },
             else => null,
@@ -4575,12 +4582,19 @@ fn childKill(userdata: ?*anyopaque, child: *process.Child) void {
         .SRCH => |err| errnoBug(err) catch return,
         else => |err| unexpectedErrno(err) catch return,
     };
-    var status: c_int = undefined;
-    while (true) switch (c.errno(c.wait4(pid, &status, 0, null))) {
+    switch (reap(pid)) {
         .SUCCESS => return,
-        .INTR => {},
         .CHILD => |err| errnoBug(err) catch return, // Double-free.
         else => |err| unexpectedErrno(err) catch return,
+    }
+}
+
+/// Waits for the end of the child.
+fn reap(pid: c.pid_t) c.E {
+    var status: c_int = undefined;
+    while (true) switch (c.errno(c.wait4(pid, &status, 0, null))) {
+        .INTR => {},
+        else => |err| return err,
     };
 }
 

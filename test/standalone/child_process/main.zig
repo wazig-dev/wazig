@@ -1,3 +1,4 @@
+const builtin = @import("builtin");
 const std = @import("std");
 const Io = std.Io;
 
@@ -71,6 +72,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const missing_child_path = try std.mem.concat(gpa, u8, &.{ child_path, "_intentionally_missing" });
     defer gpa.free(missing_child_path);
     try std.testing.expectError(error.FileNotFound, std.process.run(gpa, io, .{ .argv = &.{missing_child_path} }));
+
+    if (builtin.os.tag != .windows) try testProgress(gpa, &environ_map, child_path, missing_child_path);
 }
 
 /// One thread starts to read the output of the child, and another one waits for it.
@@ -114,6 +117,56 @@ fn testOtherThread(io: Io, child_path: []const u8) !void {
     try batch.awaitConcurrent(io, .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } });
     try std.testing.expectError(error.EndOfStream, batch.next().?.result.file_read_streaming);
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 42 }, try child.wait(io));
+}
+
+/// If a program cannot be started, the pipe for its progress is closed, and another program can use the node.
+fn testProgress(
+    gpa: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+    child_path: []const u8,
+    missing_child_path: []const u8,
+) !void {
+    // Without a terminal, there is only progress if `ZIG_PROGRESS` is set.
+    const pipe = try Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
+    const block = try environ_map.createPosixBlock(gpa, .{ .zig_progress_fd = pipe[1] });
+    defer block.deinit(gpa);
+    var threaded: Io.Threaded = .init(gpa, .{ .argv0 = .empty, .environ = .{ .block = block } });
+    defer threaded.deinit();
+    const io = threaded.io();
+    defer for (pipe) |fd| Io.File.close(.{ .handle = fd, .flags = .{ .nonblocking = true } }, io);
+
+    const root_node = std.Progress.start(io, .{});
+    defer root_node.end();
+    const node = root_node.start("child", 0);
+    defer node.end();
+    try std.testing.expect(node.index != .none);
+
+    const before = countOpenFiles();
+    for (0..10) |_| try std.testing.expectError(error.FileNotFound, std.process.spawn(io, .{
+        .argv = &.{missing_child_path},
+        .progress_node = node,
+    }));
+    try std.testing.expectEqual(before, countOpenFiles());
+
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ child_path, "hello arg" },
+        .stdin = .pipe,
+        .stdout = .ignore,
+        .progress_node = node,
+    });
+    try child.stdin.?.writeStreamingAll(io, "hello from stdin");
+    child.stdin.?.close(io);
+    child.stdin = null;
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 42 }, try child.wait(io));
+}
+
+fn countOpenFiles() usize {
+    const posix = std.posix;
+    var count: usize = 0;
+    for (0..1000) |fd| {
+        if (posix.errno(posix.system.fcntl(@intCast(fd), posix.F.GETFD, @as(u32, 0))) == .SUCCESS) count += 1;
+    }
+    return count;
 }
 
 var parent_test_error = false;

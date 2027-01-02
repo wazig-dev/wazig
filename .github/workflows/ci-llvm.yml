@@ -30,6 +30,7 @@ on:
       - test/incremental/**
       - test/standalone/build_watch/**
       - test/standalone/cache_race/**
+      - test/standalone/child_process/**
       - test/standalone/elf2/**
       - test/standalone/elf_linker_choice/**
       - test/standalone/elf_section_arrays/**
@@ -333,6 +334,12 @@ jobs:
         if: *after-setup
         run: |
           cd test/standalone/cache_race
+          ZIG_LIB_DIR="$GITHUB_WORKSPACE/lib" "$RUNNER_TEMP/stage3/bin/zig" build test
+
+      - name: Start programs, also missing ones
+        if: *after-setup
+        run: |
+          cd test/standalone/child_process
           ZIG_LIB_DIR="$GITHUB_WORKSPACE/lib" "$RUNNER_TEMP/stage3/bin/zig" build test
 
       - name: Link Windows resources and DLLs with both linkers

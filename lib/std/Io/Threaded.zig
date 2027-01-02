@@ -16067,6 +16067,7 @@ fn processSpawnUnsupported(userdata: ?*anyopaque, options: process.SpawnOptions)
 const Spawned = struct {
     pid: posix.pid_t,
     err_fd: posix.fd_t,
+    prog_fd: posix.fd_t,
     stdin: ?File,
     stdout: ?File,
     stderr: ?File,
@@ -16252,11 +16253,11 @@ fn spawnPosix(t: *Threaded, options: process.SpawnOptions) process.SpawnError!Sp
     if (options.stderr == .pipe) closeFd(stderr_pipe[1]);
 
     if (prog_pipe[1] != -1) closeFd(prog_pipe[1]);
-    options.progress_node.setIpcFile(t, .{ .handle = prog_pipe[0], .flags = .{ .nonblocking = true } });
 
     return .{
         .pid = pid,
         .err_fd = err_pipe[0],
+        .prog_fd = prog_pipe[0],
         .stdin = switch (options.stdin) {
             .pipe => .{ .handle = stdin_pipe[1], .flags = .{ .nonblocking = false } },
             else => null,
@@ -16317,8 +16318,20 @@ fn processSpawnPosix(userdata: ?*anyopaque, options: process.SpawnOptions) proce
     const spawned = try spawnPosix(t, options);
     defer closeFd(spawned.err_fd);
 
+    var child: process.Child = .{
+        .id = spawned.pid,
+        .thread_handle = {},
+        .stdin = spawned.stdin,
+        .stdout = spawned.stdout,
+        .stderr = spawned.stderr,
+        .request_resource_usage_statistics = options.request_resource_usage_statistics,
+    };
+
     // Wait for the child to report any errors in or before `execvpe`.
     if (readIntFd(spawned.err_fd)) |child_err_int| {
+        _ = reapPosix(spawned.pid); // It exits after the report.
+        childCleanupPosix(&child);
+        if (spawned.prog_fd != -1) closeFd(spawned.prog_fd);
         const child_err: process.SpawnError = @errorCast(@errorFromInt(child_err_int));
         return child_err;
     } else |read_err| switch (read_err) {
@@ -16333,14 +16346,9 @@ fn processSpawnPosix(userdata: ?*anyopaque, options: process.SpawnOptions) proce
         },
     }
 
-    return .{
-        .id = spawned.pid,
-        .thread_handle = {},
-        .stdin = spawned.stdin,
-        .stdout = spawned.stdout,
-        .stderr = spawned.stderr,
-        .request_resource_usage_statistics = options.request_resource_usage_statistics,
-    };
+    // Not earlier, because the caller can start another program with this node after an error.
+    options.progress_node.setIpcFile(t, .{ .handle = spawned.prog_fd, .flags = .{ .nonblocking = true } });
+    return child;
 }
 
 fn childWait(userdata: ?*anyopaque, child: *process.Child) process.Child.WaitError!process.Child.Term {
@@ -16549,13 +16557,20 @@ fn childKillPosix(child: *process.Child) !void {
         else => |err| return posix.unexpectedErrno(err),
     };
 
+    switch (reapPosix(pid)) {
+        .SUCCESS => return,
+        .CHILD => |err| return errnoBug(err), // Double-free.
+        else => |err| return posix.unexpectedErrno(err),
+    }
+}
+
+/// Waits for the end of the child. Intentionally uncancelable.
+fn reapPosix(pid: posix.pid_t) posix.E {
     if (have_wait4) {
         var status: if (builtin.link_libc) c_int else i32 = undefined;
         while (true) switch (posix.errno(posix.system.wait4(pid, &status, 0, null))) {
-            .SUCCESS => return,
             .INTR => continue,
-            .CHILD => |err| return errnoBug(err), // Double-free.
-            else => |err| return posix.unexpectedErrno(err),
+            else => |err| return err,
         };
     }
 
@@ -16563,19 +16578,15 @@ fn childKillPosix(child: *process.Child) !void {
         const linux = std.os.linux; // Bypass libc which has the wrong signature.
         var info: linux.siginfo_t = undefined;
         while (true) switch (linux.errno(linux.waitid(.PID, pid, &info, linux.W.EXITED, null))) {
-            .SUCCESS => return,
             .INTR => continue,
-            .CHILD => |err| return errnoBug(err), // Double-free.
-            else => |err| return posix.unexpectedErrno(err),
+            else => |err| return err,
         };
     }
 
     var status: if (builtin.link_libc) c_int else i32 = undefined;
     while (true) switch (posix.errno(posix.system.waitpid(pid, &status, 0))) {
-        .SUCCESS => return,
         .INTR => continue,
-        .CHILD => |err| return errnoBug(err), // Double-free.
-        else => |err| return posix.unexpectedErrno(err),
+        else => |err| return err,
     };
 }
 
@@ -16871,62 +16882,49 @@ fn processSpawnWindows(userdata: ?*anyopaque, options: process.SpawnOptions) pro
         else => |status| return windows.unexpectedStatus(status),
     };
 
+    var std_files: [3]?windows.HANDLE = @splat(null);
+    errdefer for (std_files) |std_file| if (std_file) |handle| windows.CloseHandle(handle);
+    for (
+        [_]process.SpawnOptions.StdIo{ options.stdin, options.stdout, options.stderr },
+        &std_files,
+        0..,
+    ) |stdio, *std_file, i| switch (stdio) {
+        .file => |file| std_file.* = try OpenFile(&.{}, .{
+            .access_mask = .{
+                .STANDARD = .{ .SYNCHRONIZE = true },
+                .GENERIC = .{ .READ = i == 0, .WRITE = i != 0 },
+            },
+            .dir = file.handle,
+            .sa = &.{
+                .nLength = @sizeOf(windows.SECURITY_ATTRIBUTES),
+                .lpSecurityDescriptor = null,
+                .bInheritHandle = .TRUE,
+            },
+            .creation = .OPEN,
+        }),
+        else => {},
+    };
+
     var siStartInfo: windows.STARTUPINFOW = .{
         .cb = @sizeOf(windows.STARTUPINFOW),
         .dwFlags = windows.STARTF_USESTDHANDLES,
         .hStdInput = switch (options.stdin) {
             .inherit => peb.ProcessParameters.hStdInput,
-            .file => |file| try OpenFile(&.{}, .{
-                .access_mask = .{
-                    .STANDARD = .{ .SYNCHRONIZE = true },
-                    .GENERIC = .{ .READ = true },
-                },
-                .dir = file.handle,
-                .sa = &.{
-                    .nLength = @sizeOf(windows.SECURITY_ATTRIBUTES),
-                    .lpSecurityDescriptor = null,
-                    .bInheritHandle = .TRUE,
-                },
-                .creation = .OPEN,
-            }),
+            .file => std_files[0],
             .ignore => nul_handle,
             .pipe => stdin_pipe[1],
             .close => null,
         },
         .hStdOutput = switch (options.stdout) {
             .inherit => peb.ProcessParameters.hStdOutput,
-            .file => |file| try OpenFile(&.{}, .{
-                .access_mask = .{
-                    .STANDARD = .{ .SYNCHRONIZE = true },
-                    .GENERIC = .{ .WRITE = true },
-                },
-                .dir = file.handle,
-                .sa = &.{
-                    .nLength = @sizeOf(windows.SECURITY_ATTRIBUTES),
-                    .lpSecurityDescriptor = null,
-                    .bInheritHandle = .TRUE,
-                },
-                .creation = .OPEN,
-            }),
+            .file => std_files[1],
             .ignore => nul_handle,
             .pipe => stdout_pipe[1],
             .close => null,
         },
         .hStdError = switch (options.stderr) {
             .inherit => peb.ProcessParameters.hStdError,
-            .file => |file| try OpenFile(&.{}, .{
-                .access_mask = .{
-                    .STANDARD = .{ .SYNCHRONIZE = true },
-                    .GENERIC = .{ .WRITE = true },
-                },
-                .dir = file.handle,
-                .sa = &.{
-                    .nLength = @sizeOf(windows.SECURITY_ATTRIBUTES),
-                    .lpSecurityDescriptor = null,
-                    .bInheritHandle = .TRUE,
-                },
-                .creation = .OPEN,
-            }),
+            .file => std_files[2],
             .ignore => nul_handle,
             .pipe => stderr_pipe[1],
             .close => null,
@@ -18500,6 +18498,7 @@ fn spawnDarwin(
     return .{
         .pid = pid,
         .err_fd = -1,
+        .prog_fd = -1,
         .stdin = switch (stdin) {
             .pipe => .{ .handle = stdin_pipe[1], .flags = .{ .nonblocking = false } },
             else => null,

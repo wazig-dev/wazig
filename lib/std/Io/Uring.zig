@@ -4304,6 +4304,15 @@ fn processSpawn(userdata: ?*anyopaque, options: process.SpawnOptions) process.Sp
     defer cancel_region.deinit();
     defer ev.closeAsync(spawned.err_fd);
 
+    var child: process.Child = .{
+        .id = spawned.pid,
+        .thread_handle = {},
+        .stdin = spawned.stdin,
+        .stdout = spawned.stdout,
+        .stderr = spawned.stderr,
+        .request_resource_usage_statistics = options.request_resource_usage_statistics,
+    };
+
     // Wait for the child to report any errors in or before `execvpe`.
     var child_err: ForkBailError = undefined;
     ev.readAll(&cancel_region, spawned.err_fd, @ptrCast(&child_err)) catch |read_err| {
@@ -4319,15 +4328,13 @@ fn processSpawn(userdata: ?*anyopaque, options: process.SpawnOptions) process.Sp
                 // alive so the resource does not risk being leaked.
             },
         }
-        return .{
-            .id = spawned.pid,
-            .thread_handle = {},
-            .stdin = spawned.stdin,
-            .stdout = spawned.stdout,
-            .stderr = spawned.stderr,
-            .request_resource_usage_statistics = options.request_resource_usage_statistics,
-        };
+        // Not earlier, because the caller can start another program with this node after an error.
+        options.progress_node.setIpcFile(ev, .{ .handle = spawned.prog_fd, .flags = .{ .nonblocking = true } });
+        return child;
     };
+    _ = ev.reap(&cancel_region, spawned.pid); // It exits after the report.
+    ev.childCleanup(&child);
+    if (spawned.prog_fd != -1) ev.closeAsync(spawned.prog_fd);
     return child_err;
 }
 
@@ -4336,6 +4343,7 @@ const prog_fileno = @max(linux.STDIN_FILENO, linux.STDOUT_FILENO, linux.STDERR_F
 const Spawned = struct {
     pid: pid_t,
     err_fd: fd_t,
+    prog_fd: fd_t,
     stdin: ?File,
     stdout: ?File,
     stderr: ?File,
@@ -4461,11 +4469,10 @@ fn spawn(ev: *Evented, options: process.SpawnOptions) process.SpawnError!Spawned
 
     if (prog_pipe[1] != -1) ev.closeAsync(prog_pipe[1]);
 
-    options.progress_node.setIpcFile(ev, .{ .handle = prog_pipe[0], .flags = .{ .nonblocking = true } });
-
     return .{
         .pid = pid,
         .err_fd = err_pipe[0],
+        .prog_fd = prog_pipe[0],
         .stdin = switch (options.stdin) {
             .pipe => .{ .handle = stdin_pipe[1], .flags = .{ .nonblocking = false } },
             else => null,
@@ -4833,9 +4840,18 @@ fn childKill(userdata: ?*anyopaque, child: *process.Child) void {
     };
     maybe_sync.leaveSync(ev);
 
+    switch (ev.reap(&maybe_sync.cancel_region, pid)) {
+        .SUCCESS => return,
+        .CHILD => |err| return errnoBug(err) catch {}, // Double-free.
+        else => |err| return unexpectedErrno(err) catch {},
+    }
+}
+
+/// Waits for the end of the child. Asserts that `cancel_region` is blocked.
+fn reap(ev: *Evented, cancel_region: *CancelRegion, pid: pid_t) linux.E {
     var info: linux.siginfo_t = undefined;
     while (true) {
-        const thread = maybe_sync.cancel_region.awaitIoUring() catch |err| switch (err) {
+        const thread = cancel_region.awaitIoUring() catch |err| switch (err) {
             error.Canceled => unreachable, // blocked
         };
         thread.enqueue().* = .{
@@ -4847,7 +4863,7 @@ fn childKill(userdata: ?*anyopaque, child: *process.Child) void {
             .addr = 0,
             .len = @backingInt(linux.P.PID),
             .rw_flags = 0,
-            .user_data = @intFromPtr(maybe_sync.cancel_region.fiber),
+            .user_data = @intFromPtr(cancel_region.fiber),
             .buf_index = 0,
             .personality = 0,
             .splice_fd_in = linux.W.EXITED,
@@ -4855,11 +4871,9 @@ fn childKill(userdata: ?*anyopaque, child: *process.Child) void {
             .resv = 0,
         };
         ev.yield(null, .nothing);
-        switch (maybe_sync.cancel_region.errno()) {
-            .SUCCESS => return,
+        switch (cancel_region.errno()) {
             .INTR, .CANCELED => {},
-            .CHILD => |err| return errnoBug(err) catch {}, // Double-free.
-            else => |err| return unexpectedErrno(err) catch {},
+            else => |err| return err,
         }
     }
 }

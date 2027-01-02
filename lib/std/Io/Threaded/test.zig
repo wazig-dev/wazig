@@ -231,6 +231,70 @@ test "cancel blocked read from pipe" {
     try future.cancel(io);
 }
 
+test "a program that cannot be started leaves nothing open" {
+    if (!std.process.can_spawn) return error.SkipZigTest;
+
+    var threaded: Io.Threaded = .init(testing.allocator, .{
+        .argv0 = .empty,
+        .environ = .empty,
+    });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const file = try tmp_dir.dir.createFile(io, "a", .{ .read = true });
+    defer file.close(io);
+
+    const rounds = 10;
+    var before: usize = undefined;
+    for (0..rounds + 1) |i| {
+        for ([_]std.process.SpawnOptions.StdIo{ .pipe, .{ .file = file }, .ignore }) |stdio| {
+            try testing.expectError(error.FileNotFound, std.process.spawn(io, .{
+                .argv = &.{"./intentionally_missing"},
+                .stdin = stdio,
+                .stdout = stdio,
+                .stderr = stdio,
+            }));
+        }
+        // The first round opens files that stay open, such as /dev/null.
+        if (i == 0) before = try countOpenFiles();
+    }
+    const after = try countOpenFiles();
+    // Windows itself can open and close a few.
+    try testing.expect(after < before + rounds);
+
+    if (builtin.target.os.tag == .linux) {
+        const linux = std.os.linux;
+        var info: linux.siginfo_t = undefined;
+        switch (linux.errno(linux.waitid(.ALL, 0, &info, linux.W.EXITED | linux.W.NOHANG | linux.W.NOWAIT, null))) {
+            .SUCCESS => try testing.expectEqual(0, info.fields.common.first.piduid.pid),
+            .CHILD => {},
+            else => |err| return std.posix.unexpectedErrno(err),
+        }
+    }
+}
+
+fn countOpenFiles() !usize {
+    if (builtin.target.os.tag == .windows) {
+        var count: windows.ULONG = undefined;
+        try testing.expectEqual(.SUCCESS, windows.ntdll.NtQueryInformationProcess(
+            windows.GetCurrentProcess(),
+            .HandleCount,
+            &count,
+            @sizeOf(windows.ULONG),
+            null,
+        ));
+        return count;
+    }
+    const posix = std.posix;
+    var count: usize = 0;
+    for (0..1000) |fd| {
+        if (posix.errno(posix.system.fcntl(@intCast(fd), posix.F.GETFD, @as(u32, 0))) == .SUCCESS) count += 1;
+    }
+    return count;
+}
+
 test "send a file to a pipe or a socket" {
     switch (builtin.target.os.tag) {
         .windows, .wasi, .wasip2, .wasip3 => return error.SkipZigTest,
