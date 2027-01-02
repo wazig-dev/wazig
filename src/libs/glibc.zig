@@ -1183,7 +1183,7 @@ fn queueSharedObjects(comp: *Compilation, so_files: BuiltSharedObjects) std.Io.C
         }
     }
 
-    try comp.queuePrelinkTasks(task_buffer[0..task_buffer_i]);
+    comp.addPrelinkJobTasks(.{ .lib = "glibc" }, task_buffer[0..task_buffer_i]);
 }
 
 fn buildSharedLib(

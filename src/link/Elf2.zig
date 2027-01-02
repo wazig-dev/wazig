@@ -12714,11 +12714,13 @@ fn flushInner(
     try elf.prepareDynamic();
     try elf.arrangeArraySections();
 
+    try elf.updateAddresses();
     while (try elf.idle()) {}
     if (elf.ehdrType() != .REL and elf.overflowed_reloc_count > 0) {
         try elf.packSegments();
         while (try elf.idle()) {}
     }
+    if (!comp.config.incremental) try elf.flushAllPadding();
     try elf.flushSectionEnds();
     if (elf.ehdrType() == .REL) elf.flushOutputRelocs() else elf.flushSegmentBounds();
 
@@ -12785,6 +12787,31 @@ fn entryName(elf: *const Elf) ?[]const u8 {
         .enabled => "_start",
         .named => |named| named,
     };
+}
+
+/// See `link.File.updateAddresses`.
+pub fn updateAddresses(elf: *Elf) link.Error!void {
+    if (elf.ehdrType() == .REL) return;
+    var phndx: u32 = 0;
+    while (phndx < elf.phdrs.items.len) {
+        const is_loadable = switch (elf.phdrSlice()) {
+            inline else => |phdr| switch (elf.targetLoad(&phdr[phndx].type)) {
+                .NULL, .LOAD => true,
+                else => false,
+            },
+        };
+        if (is_loadable) if (elf.phdrs.items[phndx].unwrap()) |ni| {
+            const clean_moved = ni.cleanMoved(&elf.mf);
+            const clean_resized = ni.cleanResized(&elf.mf);
+            if (clean_moved) try elf.flushMoved(ni);
+            if (clean_resized) try elf.flushResized(ni);
+            if (clean_moved or clean_resized) {
+                phndx = 0; // the order of the segments can be different now
+                continue;
+            }
+        };
+        phndx += 1;
+    }
 }
 
 pub fn idle(elf: *Elf) link.Error!bool {
@@ -12929,7 +12956,8 @@ pub fn idle(elf: *Elf) link.Error!bool {
             defer idle_prog_node.end();
             if (clean_moved) try elf.flushMoved(ni);
             if (clean_resized) try elf.flushResized(ni);
-            if (clean_moved or clean_resized or clean_next_moved) try elf.flushPadding(ni);
+            // Otherwise, `flushAllPadding` does it once.
+            if (comp.config.incremental or elf.getNode(ni) == .archive_header) try elf.flushPadding(ni);
             break :task;
         }
     }
@@ -13710,9 +13738,8 @@ fn flushMoved(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!void
 /// have been updated as needed by the caller, and updates the `@"align"`, `vaddr`, `paddr`, and
 /// `memsz` fields of the segment, in order to place it at a valid virtual address.
 ///
-/// TODO: this function is currently a source of non-determinism in the linker, because handling the
-/// moving or resizing of a segment could reorder them and thereby affect how we handle *future*
-/// changes to segments.
+/// Handling the moving or resizing of a segment can reorder them and thereby affect how we handle *future*
+/// changes to segments. So this must happen at the same points each time, see `updateAddresses`.
 fn allocateSegmentLoadAddress(elf: *Elf, orig_phndx: u32) std.mem.Allocator.Error!void {
     const segment_ni = elf.phdrs.items[orig_phndx].unwrap().?;
     assert(elf.getNode(segment_ni).segment == orig_phndx);
@@ -14014,6 +14041,36 @@ fn flushResized(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!vo
     }
 }
 
+/// Must be called when everything is at its final place. Padding that `idle` writes before that can leave
+/// bytes in what is padding at the end, and when `idle` runs is different each time.
+fn flushAllPadding(elf: *Elf) std.mem.Allocator.Error!void {
+    for (elf.nodes.items(.tags), 0..) |tag, i| switch (tag) {
+        .debug_addr,
+        .debug_str_offsets,
+        .unit_padding,
+        .unit_frame_cie,
+        .unit_debug_info_header,
+        .unit_debug_line_header,
+        .unit_debug_rnglists,
+        .const_debug_info,
+        .global_debug_info,
+        .func_frame_fde,
+        .func_debug_info,
+        .func_debug_line,
+        .decl_debug_info,
+        => try elf.flushPadding(@fromBackingInt(@intCast(i))),
+        else => {},
+    };
+}
+
+/// The rest of some padding after its header. This can also have bytes of something that was there before.
+fn clearPadding(elf: *Elf, w: *Io.Writer) void {
+    // Updates would read all unused space again each time.
+    if (elf.base.comp.config.incremental) return;
+    const unused = w.unusedCapacitySlice();
+    if (!std.mem.allEqual(u8, unused, 0)) @memset(unused, 0);
+}
+
 fn flushPadding(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!void {
     const trace = tracy.trace(@src());
     defer trace.end();
@@ -14228,8 +14285,11 @@ fn flushPadding(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!vo
                                     },
                                     .unit_debug_line_header,
                                     .func_debug_line,
-                                    => Dwarf.genDebugLinePadding(&fw, fw.unusedCapacityLen()) catch
-                                        unreachable,
+                                    => {
+                                        Dwarf.genDebugLinePadding(&fw, fw.unusedCapacityLen()) catch
+                                            unreachable;
+                                        elf.clearPadding(&fw);
+                                    },
                                 }
                                 return;
                             },
@@ -14240,6 +14300,7 @@ fn flushPadding(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!vo
                         }
                         elf.dwarf.updateUnitLength(fw.buffer, unit_padding_offset);
                         elf.dwarf.updateUnitLength(unit_padding, unit_padding.len);
+                        elf.clearPadding(&fw);
                         return;
                     },
                 }
@@ -14261,6 +14322,7 @@ fn flushPadding(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!vo
                     };
                     elf.dwarf.updateUnitLength(slice, size);
                     elf.dwarf.updateUnitLength(fw.buffer, fw.buffer.len);
+                    elf.clearPadding(&fw);
                 },
                 .unit_padding => {
                     elf.dwarf.updateUnitLength(slice, slice.len);
@@ -14268,7 +14330,8 @@ fn flushPadding(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!vo
                     if (shndx == elf.shndx.debug_info)
                         elf.dwarf.finishDebugInfoUnitPadding(&fw) catch unreachable
                     else if (shndx.debugFrameFormat(elf) != null)
-                        elf.finishFramePadding(&fw);
+                        return elf.finishFramePadding(&fw);
+                    elf.clearPadding(&fw);
                 },
                 .unit_frame_cie, .func_frame_fde => {
                     elf.dwarf.updateUnitLength(slice, slice.len);
@@ -14279,10 +14342,16 @@ fn flushPadding(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!vo
                 .global_debug_info,
                 .func_debug_info,
                 .decl_debug_info,
-                => elf.dwarf.genDebugInfoPadding(&fw, fw.buffer.len) catch unreachable,
+                => {
+                    elf.dwarf.genDebugInfoPadding(&fw, fw.buffer.len) catch unreachable;
+                    elf.clearPadding(&fw);
+                },
                 .unit_debug_line_header,
                 .func_debug_line,
-                => Dwarf.genDebugLinePadding(&fw, fw.buffer.len) catch unreachable,
+                => {
+                    Dwarf.genDebugLinePadding(&fw, fw.buffer.len) catch unreachable;
+                    elf.clearPadding(&fw);
+                },
             }
         },
         .unit_frame, .unit_debug_info, .unit_debug_line => {
@@ -14297,7 +14366,7 @@ fn flushPadding(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!vo
 /// The rest of a CIE which only fills unused space. Nothing executes it, but what links an object file
 /// reads the instructions in it.
 fn finishFramePadding(elf: *Elf, w: *Io.Writer) void {
-    if (elf.ehdrType() == .REL) @memset(w.unusedCapacitySlice(), std.dwarf.CFA.nop);
+    if (elf.ehdrType() == .REL) @memset(w.unusedCapacitySlice(), std.dwarf.CFA.nop) else elf.clearPadding(w);
 }
 
 /// If `gsi` does not have a PLT entry, adds one and returns `true`. If `gsi` already has a PLT

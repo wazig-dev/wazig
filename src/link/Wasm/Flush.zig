@@ -673,7 +673,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                     if (!gop.found_existing) {
                         const int_tag_ty = Zcu.Type.fromInterned(data.ip_index).backingIntType(zcu);
                         gop.value_ptr.* = .{ .tag_name = .{
-                            .symbol_name = try wasm.internStringFmt("__zig_tag_index_{d}", .{data.ip_index}),
+                            .symbol_name = try wasm.internStringFmt("__zig_tag_index_{d}", .{gop.index}),
                             .type_index = try wasm.internFunctionType(.auto, &.{int_tag_ty.ip_index}, .u32, false),
                         } };
                     }

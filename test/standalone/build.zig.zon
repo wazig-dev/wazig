@@ -225,6 +225,9 @@
         .coff_dwarf = .{
             .path = "coff_dwarf",
         },
+        .reproducible_builds = .{
+            .path = "reproducible_builds",
+        },
         .compiler_rt_panic = .{
             .path = "compiler_rt_panic",
         },

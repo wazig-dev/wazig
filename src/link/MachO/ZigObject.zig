@@ -877,10 +877,9 @@ pub fn uavSymbol(
             return @fromBackingInt(@intCast(metadata.symbol_index));
     }
 
+    // Not the index of `uav`, which depends on the order in which threads add values.
     var name_buf: [32]u8 = undefined;
-    const name = std.mem.print(&name_buf, "__anon_{d}", .{
-        @backingInt(uav),
-    }) catch unreachable;
+    const name = std.mem.print(&name_buf, "__anon_{d}", .{self.symbols.items.len}) catch unreachable;
     const sym_index = self.lowerConst(
         macho_file,
         pt,

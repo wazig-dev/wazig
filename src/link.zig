@@ -1113,6 +1113,24 @@ pub const File = struct {
         }
     }
 
+    /// The address of a section or segment depends on how large the ones before it were at that time. `idle` is
+    /// called non-deterministically, so it must never find one that still needs an address. Call this before the
+    /// first task and after each task.
+    pub fn updateAddresses(base: *File) void {
+        const comp = base.comp;
+        switch (base.tag) {
+            else => {},
+            inline .elf2, .coff => |tag| {
+                dev.check(tag.devFeature());
+                @as(*tag.Type(), @fieldParentPtr("base", base)).updateAddresses() catch |err| switch (err) {
+                    error.OutOfMemory => comp.link_diags.setAllocFailure(),
+                    error.Canceled => comp.io.recancel(),
+                    error.AlreadyReported => {},
+                };
+            },
+        }
+    }
+
     pub fn updateErrorData(base: *File, pt: Zcu.PerThread) Error!void {
         if (base.comp.zcu.?.llvm_object != null) return;
         switch (base.tag) {
@@ -1499,6 +1517,7 @@ pub const File = struct {
             },
             else => base.comp.link_prog_node.completeOne(),
         }
+        base.updateAddresses();
 
         base.post_prelink = true;
     }
@@ -1731,6 +1750,7 @@ pub fn doPrelinkTask(comp: *Compilation, task: PrelinkTask) void {
     if (base.tag != .lld) {
         assert(!base.post_prelink);
     }
+    defer base.updateAddresses();
 
     var timer = comp.startTimer();
     defer if (timer.finish(io)) |ns| {
@@ -1999,6 +2019,7 @@ pub fn doZcuTask(comp: *Compilation, tid: Zcu.PerThread.Id, task: ZcuTask) void 
     const active = zcu.activate(tid);
     defer active.deactivate();
     const pt = active.pt;
+    defer if (comp.bin_file) |lf| lf.updateAddresses();
 
     var timer = comp.startTimer();
 

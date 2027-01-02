@@ -42,7 +42,26 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
+    try checkObjectTimes(try std.Io.Dir.cwd().readFileAlloc(init.io, args[2], arena, .unlimited));
     try checkRelocations(try std.Io.Dir.cwd().readFileAlloc(init.io, args[3], arena, .unlimited));
+}
+
+/// All objects are in the cache. With their time, the program would be different after the cache was empty.
+fn checkObjectTimes(app: []const u8) !void {
+    const header = std.mem.bytesToValue(macho.mach_header_64, app[0..@sizeOf(macho.mach_header_64)]);
+    var commands: macho.LoadCommandIterator = try .init(&header, app[@sizeOf(macho.mach_header_64)..]);
+    const symtab = while (try commands.next()) |command| {
+        if (command.hdr.cmd == .SYMTAB) break command.cast(macho.symtab_command).?;
+    } else unreachable;
+    const symbols: []align(1) const macho.nlist_64 =
+        @ptrCast(app[symtab.symoff..][0 .. symtab.nsyms * @sizeOf(macho.nlist_64)]);
+    var count: usize = 0;
+    for (symbols) |symbol| {
+        if (symbol.n_type.stab != .oso) continue;
+        if (symbol.n_value != 0) return fail("an object has the time {d}", .{symbol.n_value});
+        count += 1;
+    }
+    if (count < 3) return fail("only {d} objects in the debug map", .{count});
 }
 
 /// `dsymutil` needs a relocation for every address in debug info. Other programs ignore these, so the

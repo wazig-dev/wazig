@@ -6638,6 +6638,7 @@ pub fn flush(
             .{coff.mf.io_err.?},
         ),
     };
+    try coff.updateAddresses();
     while (try coff.idle()) {}
 
     try coff.checkAlignments();
@@ -7234,6 +7235,17 @@ fn resolve(coff: *Coff) !bool {
     if (coff.exports_complete and coff.pending_special_symbol != .none) return true;
     if (coff.symbol_table.pending_symbol_index < coff.symbol_table.symbols.count()) return true;
     return false;
+}
+
+/// See `link.File.updateAddresses`.
+pub fn updateAddresses(coff: *Coff) link.Error!void {
+    if (!coff.isImage()) return;
+    const header_ni = Node.known.header;
+    if (header_ni.cleanResized(&coff.mf)) try coff.flushResized(header_ni);
+    for (coff.section_table.values()) |*section| {
+        const ni = section.si.get(coff).ni.unwrap().?;
+        if (ni.cleanResized(&coff.mf)) try coff.flushResized(ni);
+    }
 }
 
 pub fn idle(coff: *Coff) !bool {
