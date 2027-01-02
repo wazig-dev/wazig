@@ -26,9 +26,9 @@ fn collectRoots(roots: *std.array_list.Managed(*Atom), elf_file: *Elf) !void {
         }
     }
 
-    // A static program only has a `.dynsym` if it is position-independent, also with `-rdynamic`.
-    const has_dynsym = !elf_file.base.isStatic() or elf_file.base.comp.config.pie;
-    if (has_dynsym) for (elf_file.objects.items) |index| {
+    // No dynamic linker looks for the exports of a static program. A static PIE with `-rdynamic` has them in
+    // `.dynsym`, but they would only keep code that nothing uses, for example of libc.
+    if (!elf_file.base.isStatic()) for (elf_file.objects.items) |index| {
         const object = elf_file.file(index).?.object;
         const first_global = object.first_global orelse continue;
         for (0..object.globals().len) |i| {

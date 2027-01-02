@@ -40,6 +40,7 @@ pub fn build(b: *Build) void {
         if (b.graph.host.result.cpu.arch == .x86_64 and b.graph.host.result.os.tag == .linux)
             addWeakExterns(b, test_step, b.graph.host, .dynamic, use_new_linker, pie);
     };
+    addStaticExports(b, test_step);
     for ([_]bool{ false, true }) |use_llvm| addStackTrace(b, test_step, x86_64_linux_target, use_llvm);
     for ([_]bool{ false, true }) |use_llvm| addConstructors(b, test_step, x86_64_linux_target, use_llvm);
 
@@ -715,6 +716,32 @@ fn addExports(
     run.addArtifactArg(library);
     run.expectExitCode(0);
     run.expectStdOutEqual(b.fmt("zig 1 2, c 3 4 5 6 7 8, unused 0, plugins {d}\n", .{@as(u8, if (rdynamic) 9 else 0)}));
+    run.skip_foreign_checks = true;
+    test_step.dependOn(&run.step);
+}
+
+/// Nothing can look for the exports of a static program, so it must not keep what it does not need of libc. For
+/// riscv64, the old linker can't even link all of that.
+fn addStaticExports(b: *Build, test_step: *Build.Step) void {
+    const exe = b.addExecutable(.{
+        .name = "elf-exports-static-pie",
+        .root_module = b.createModule(.{
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .riscv64, .os_tag = .linux, .abi = .musl }),
+            .optimize = .fast,
+            .link_libc = true,
+        }),
+        .linkage = .static,
+    });
+    exe.root_module.addCSourceFile(.{ .file = b.path("plt/main.c") });
+    exe.use_llvm = true;
+    exe.use_lld = false;
+    exe.use_new_linker = false;
+    exe.pie = true;
+    exe.rdynamic = true;
+
+    const run = b.addRunArtifact(exe);
+    run.expectExitCode(0);
+    run.expectStdOutEqual("42 =b\n");
     run.skip_foreign_checks = true;
     test_step.dependOn(&run.step);
 }
