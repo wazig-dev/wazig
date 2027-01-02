@@ -4048,6 +4048,26 @@ fn buildOutputType(
         }
     }
 
+    if (arg_mode == .build and !create_module.resolved_options.have_zcu and
+        (emit_asm != .no or emit_llvm_ir != .no or emit_llvm_bc != .no))
+    {
+        // Clang writes these files, but only for one C source file.
+        const c_source_files = create_module.c_source_files.items;
+        const unsupported: ?[]const u8 = if (c_source_files.len > 1)
+            "several C source files"
+        else if (c_source_files.len == 1) switch (c_source_files[0].ext orelse Compilation.classifyFileExt(c_source_files[0].src_path)) {
+            .assembly, .assembly_with_cpp => "an assembly file",
+            else => null,
+        } else null;
+        if (unsupported) |source| {
+            if (emit_bin == .no) fatal("cannot write the assembly or LLVM IR of {s}", .{source});
+            warn("the assembly or LLVM IR of {s} is not written", .{source});
+            emit_asm = .no;
+            emit_llvm_ir = .no;
+            emit_llvm_bc = .no;
+        }
+    }
+
     var cleanup_emit_bin_dir: ?Io.Dir = null;
     defer if (cleanup_emit_bin_dir) |*dir| dir.close(io);
 
@@ -4131,6 +4151,18 @@ fn buildOutputType(
 
     const default_llvm_bc_basename = try arena.print("{s}.bc", .{root_name});
     const emit_llvm_bc_resolved = emit_llvm_bc.resolve(io, default_llvm_bc_basename, output_to_cache);
+
+    if (arg_mode == .build) for ([_]Compilation.CreateOptions.Emit{
+        emit_asm_resolved, emit_llvm_ir_resolved, emit_llvm_bc_resolved,
+    }) |emit| switch (emit) {
+        .no, .yes_cache => {},
+        // For example `x.ll` with `-femit-llvm-ir`.
+        .yes_path => |path| for (create_module.c_source_files.items) |file| {
+            const output = try fs.path.resolve(arena, &.{ cwd_path, path });
+            const input = try fs.path.resolve(arena, &.{ cwd_path, file.src_path });
+            if (mem.eql(u8, output, input)) fatal("the output file {q} is also an input file", .{path});
+        },
+    };
 
     const emit_docs_resolved = emit_docs.resolve(io, "docs", output_to_cache);
 

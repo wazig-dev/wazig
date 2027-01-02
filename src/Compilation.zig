@@ -1311,6 +1311,7 @@ pub const MiscTask = enum {
     compiler_rt,
     libzigc,
     link_depfile,
+    emit_from_c_object,
     docs_copy,
     docs_wasm,
 
@@ -3508,12 +3509,12 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
         return;
     }
 
-    if (comp.zcu == null and comp.config.output_mode == .Obj and comp.c_objects.items.len == 1) {
-        // This is `zig build-obj foo.c`. We can emit asm and LLVM IR/bitcode.
+    if (comp.emitsFromCObject()) {
         const c_obj_path = comp.c_objects.items[0].status.success.object_path;
         if (comp.emit_asm) |path| try comp.emitFromCObject(arena, c_obj_path, ".s", path);
         if (comp.emit_llvm_ir) |path| try comp.emitFromCObject(arena, c_obj_path, ".ll", path);
         if (comp.emit_llvm_bc) |path| try comp.emitFromCObject(arena, c_obj_path, ".bc", path);
+        if (anyErrors(comp)) return;
     }
 
     switch (comp.cache_use) {
@@ -4239,14 +4240,19 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
     man.hash.addOptionalBytes(opts.module_definition_file);
 }
 
+/// Whether the assembly and LLVM IR come from Clang. Without Zig code, there is one file of each kind for the
+/// only C source file.
+fn emitsFromCObject(comp: *const Compilation) bool {
+    return comp.zcu == null and comp.c_source_files.len == 1;
+}
+
 fn emitFromCObject(
     comp: *Compilation,
     arena: Allocator,
     c_obj_path: Cache.Path,
     new_ext: []const u8,
     unresolved_emit_path: []const u8,
-) Allocator.Error!void {
-    const io = comp.io;
+) (Allocator.Error || Io.Cancelable)!void {
     // The dirname and stem (i.e. everything but the extension), of the sub path of the C object.
     // We'll append `new_ext` to it to get the path to the right thing (asm, LLVM IR, etc).
     const c_obj_dir_and_stem: []const u8 = p: {
@@ -4260,14 +4266,36 @@ fn emitFromCObject(
     };
     const emit_path = comp.resolveEmitPath(unresolved_emit_path);
 
-    Io.Dir.copyFile(
-        src_path.root_dir.handle,
-        src_path.sub_path,
-        emit_path.root_dir.handle,
-        emit_path.sub_path,
-        io,
-        .{},
-    ) catch |err| log.err("unable to copy '{f}' to '{f}': {t}", .{ src_path, emit_path, err });
+    copyInPlace(comp.io, src_path, emit_path) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => comp.setMiscFailure(
+            .emit_from_c_object,
+            "unable to copy '{f}' to '{f}': {t}",
+            .{ src_path, emit_path, err },
+        ),
+    };
+}
+
+/// Unlike `Io.Dir.copyFile`, this does not replace the file, which can be a device such as `/dev/null`. As in
+/// LLVM, "-" is stdout.
+fn copyInPlace(io: Io, src_path: Cache.Path, dest_path: Cache.Path) !void {
+    const src_file = try src_path.root_dir.handle.openFile(io, src_path.sub_path, .{});
+    defer src_file.close(io);
+    const is_stdout = mem.eql(u8, dest_path.sub_path, "-");
+    const dest_file: Io.File = if (is_stdout)
+        .stdout()
+    else
+        try dest_path.root_dir.handle.createFile(io, dest_path.sub_path, .{});
+    defer if (!is_stdout) dest_file.close(io);
+
+    var buffer: [4096]u8 = undefined;
+    var src_reader = src_file.reader(io, &.{});
+    var dest_writer = dest_file.writerStreaming(io, &buffer);
+    _ = dest_writer.interface.sendFileAll(&src_reader, .unlimited) catch |err| switch (err) {
+        error.ReadFailed => return src_reader.err.?,
+        error.WriteFailed => return dest_writer.err orelse dest_writer.write_file_err.?,
+    };
+    dest_writer.interface.flush() catch return dest_writer.err.?;
 }
 
 /// Having the file open for writing is problematic as far as executing the
@@ -6256,6 +6284,130 @@ fn reportRetryableWin32ResourceError(
     }
 }
 
+/// A file that Clang writes for a C source file. It can only write one of them at a time.
+const ClangOutput = enum {
+    object,
+    @"asm",
+    llvm_ir,
+    llvm_bc,
+
+    fn args(output: ClangOutput) []const []const u8 {
+        return switch (output) {
+            .object => &.{"-c"},
+            .@"asm" => &.{"-S"},
+            .llvm_ir => &.{ "-emit-llvm", "-S" },
+            .llvm_bc => &.{ "-emit-llvm", "-c" },
+        };
+    }
+
+    fn fileExt(output: ClangOutput, target: *const std.Target) [:0]const u8 {
+        return switch (output) {
+            .object => target.ofmt.fileExt(target.cpu.arch),
+            .@"asm" => ".s",
+            .llvm_ir => ".ll",
+            .llvm_bc => ".bc",
+        };
+    }
+};
+
+/// Runs Clang for one output file. `argv` has all other arguments.
+fn runClang(
+    comp: *Compilation,
+    arena: Allocator,
+    c_object: *CObject,
+    argv: *std.array_list.Managed([]const u8),
+    output: ClangOutput,
+    out_path: []const u8,
+    out_diag_path: ?[]const u8,
+) (Allocator.Error || Io.Cancelable || error{AlreadyReported})!void {
+    const gpa = comp.gpa;
+    const io = comp.io;
+
+    const common_len = argv.items.len;
+    defer argv.shrinkRetainingCapacity(common_len);
+
+    switch (comp.clang_preprocessor_mode) {
+        .no => {
+            try argv.appendSlice(output.args());
+            try argv.appendSlice(&.{ "-o", out_path });
+        },
+        .yes => try argv.appendSlice(&.{ "-E", "-o", out_path }),
+        .pch => try argv.appendSlice(&.{ "-Xclang", "-emit-pch", "-o", out_path }),
+        .stdout => try argv.append("-E"),
+        .version => try argv.append("--version"),
+    }
+    // For LTO, Clang writes LLVM IR instead of assembly.
+    if (output == .@"asm" and !comp.clang_passthrough_mode) try argv.append("-fno-lto");
+    if (out_diag_path) |diag_file_path| {
+        try argv.appendSlice(&.{ "--serialize-diagnostics", diag_file_path });
+    }
+
+    if (comp.verbose_cc) {
+        try dumpArgv(io, argv.items);
+    }
+
+    if (std.process.can_spawn) {
+        var diags: EvalZigLlvmProcessDiagnostics = undefined;
+        const result = comp.evalZigLlvmProcess(arena, &diags, argv.items) catch |err| switch (err) {
+            else => |e| return e,
+            error.EvalZigLlvmFail => return comp.failCObj(
+                c_object,
+                "failed to evaluate zig clang '{s}': {f}",
+                .{ argv.items[0], diags },
+            ),
+        };
+
+        if (comp.clang_passthrough_mode) {
+            switch (result.term) {
+                .exited => |code| {
+                    if (code != 0 or comp.clang_preprocessor_mode == .version) {
+                        std.process.exit(code);
+                    }
+                },
+                else => std.process.abort(),
+            }
+        } else {
+            switch (result.term) {
+                .exited => |code| if (code != 0) if (out_diag_path) |diag_file_path| {
+                    const bundle = CObject.Diag.Bundle.parse(gpa, io, diag_file_path) catch |err| {
+                        log.err("{}: failed to parse clang diagnostics: {s}", .{ err, result.stderr });
+                        return comp.failCObj(c_object, "clang exited with code {d}", .{code});
+                    };
+                    return comp.failCObjWithOwnedDiagBundle(c_object, bundle);
+                } else {
+                    log.err("clang failed with stderr: {s}", .{result.stderr});
+                    return comp.failCObj(c_object, "clang exited with code {d}", .{code});
+                },
+                .signal => |sig| {
+                    log.err("clang failed with stderr: {s}", .{result.stderr});
+                    return comp.failCObj(c_object, "clang terminated with signal {t}", .{sig});
+                },
+                .stopped => |sig| {
+                    log.err("clang failed with stderr: {s}", .{result.stderr});
+                    return comp.failCObj(c_object, "clang stopped with signal {t}", .{sig});
+                },
+                .unknown => {
+                    log.err("clang terminated with stderr: {s}", .{result.stderr});
+                    return comp.failCObj(c_object, "clang terminated unexpectedly", .{});
+                },
+            }
+        }
+    } else {
+        const exit_code = try clangMain(arena, argv.items);
+        if (exit_code != 0) {
+            if (comp.clang_passthrough_mode) {
+                std.process.exit(exit_code);
+            } else {
+                return comp.failCObj(c_object, "clang exited with code {d}", .{exit_code});
+            }
+        }
+        if (comp.clang_passthrough_mode) switch (comp.clang_preprocessor_mode) {
+            .stdout, .version => std.process.exit(0),
+            else => {},
+        };
+    }
+}
+
 fn updateCObject(
     comp: *Compilation,
     c_object: *CObject,
@@ -6291,7 +6443,20 @@ fn updateCObject(
     var man = comp.obtainCObjectCacheManifest(c_object.src.owner);
     defer man.deinit();
 
+    var outputs_buffer: [4]ClangOutput = undefined;
+    var outputs: std.ArrayList(ClangOutput) = .initBuffer(&outputs_buffer);
+    if (comp.clang_passthrough_mode or comp.emitsFromCObject()) {
+        if (comp.emit_bin != null) outputs.appendAssumeCapacity(.object);
+        if (comp.emit_asm != null) outputs.appendAssumeCapacity(.@"asm");
+        if (comp.emit_llvm_ir != null) outputs.appendAssumeCapacity(.llvm_ir);
+        if (comp.emit_llvm_bc != null) outputs.appendAssumeCapacity(.llvm_bc);
+    }
+    // Without an output file, Clang still has to find errors.
+    if (outputs.items.len == 0) outputs.appendAssumeCapacity(.object);
+
     man.hash.add(comp.clang_preprocessor_mode);
+    man.hash.add(outputs.items.len);
+    for (outputs.items) |output| man.hash.add(output);
     man.hash.addOptionalBytes(comp.emit_asm);
     man.hash.addOptionalBytes(comp.emit_llvm_ir);
     man.hash.addOptionalBytes(comp.emit_llvm_bc);
@@ -6322,11 +6487,14 @@ fn updateCObject(
         "-"
     else
         c_source_basename[0 .. c_source_basename.len - fs.path.extension(c_source_basename).len];
+    // The files in the cache have this name, which depends on the other files.
+    man.hash.addBytes(o_basename_noext);
 
     const target = comp.getTarget();
     assert(target.ofmt != .c);
     const o_ext = target.ofmt.fileExt(target.cpu.arch);
     const ext = c_object.src.ext orelse classifyFileExt(c_object.src.src_path);
+
     const digest = d: {
         if (!comp.disable_c_depfile) {
             var diagnostic: Cache.Manifest.CheckDiagnostic = undefined;
@@ -6345,20 +6513,7 @@ fn updateCObject(
         var argv: std.array_list.Managed([]const u8) = .init(gpa);
         defer argv.deinit();
 
-        // In case we are doing passthrough mode, we need to detect -S and -emit-llvm.
-        const out_ext = e: {
-            if (!comp.clang_passthrough_mode)
-                break :e o_ext;
-            if (comp.emit_asm != null)
-                break :e ".s";
-            if (comp.emit_llvm_ir != null)
-                break :e ".ll";
-            if (comp.emit_llvm_bc != null)
-                break :e ".bc";
-
-            break :e o_ext;
-        };
-        const o_basename = try std.fmt.allocPrint(arena, "{s}{s}", .{ o_basename_noext, out_ext });
+        const o_basename = try std.fmt.allocPrint(arena, "{s}{s}", .{ o_basename_noext, outputs.items[0].fileExt(target) });
         try argv.appendSlice(&[_][]const u8{ self_exe_path, "clang" });
         // if "ext" is explicit, add "-x <lang>". Otherwise let clang do its thing.
         if (c_object.src.ext != null or ext.clangNeedsLanguageOverride()) {
@@ -6487,30 +6642,6 @@ fn updateCObject(
         try argv.appendSlice(c_object.src.extra_flags);
         try argv.appendSlice(c_object.src.cache_exempt_flags);
 
-        try argv.ensureUnusedCapacity(6);
-        switch (comp.clang_preprocessor_mode) {
-            .no => argv.appendSliceAssumeCapacity(&.{ "-c", "-o", out_obj_path }),
-            .yes => argv.appendSliceAssumeCapacity(&.{ "-E", "-o", out_obj_path }),
-            .pch => argv.appendSliceAssumeCapacity(&.{ "-Xclang", "-emit-pch", "-o", out_obj_path }),
-            .stdout => argv.appendAssumeCapacity("-E"),
-            .version => argv.appendAssumeCapacity("--version"),
-        }
-        if (out_diag_path) |diag_file_path| {
-            argv.appendSliceAssumeCapacity(&.{ "--serialize-diagnostics", diag_file_path });
-        } else if (comp.clang_passthrough_mode) {
-            if (comp.emit_asm != null) {
-                argv.appendAssumeCapacity("-S");
-            } else if (comp.emit_llvm_ir != null) {
-                argv.appendSliceAssumeCapacity(&.{ "-emit-llvm", "-S" });
-            } else if (comp.emit_llvm_bc != null) {
-                argv.appendAssumeCapacity("-emit-llvm");
-            }
-        }
-
-        if (comp.verbose_cc) {
-            try dumpArgv(io, argv.items);
-        }
-
         // Just to save disk space, we delete the files that are never needed again.
         defer if (out_diag_path) |diag_file_path| zig_cache_tmp_dir.deleteFile(io, fs.path.basename(diag_file_path)) catch |err| switch (err) {
             error.FileNotFound => {}, // the file wasn't created due to an error we reported
@@ -6522,65 +6653,13 @@ fn updateCObject(
         };
         if (out_dep_path != null) try man.beginDiscovery(.{});
 
-        if (std.process.can_spawn) {
-            var diags: EvalZigLlvmProcessDiagnostics = undefined;
-            const result = comp.evalZigLlvmProcess(arena, &diags, argv.items) catch |err| switch (err) {
-                else => |e| return e,
-                error.EvalZigLlvmFail => return comp.failCObj(
-                    c_object,
-                    "failed to evaluate zig clang '{s}': {f}",
-                    .{ argv.items[0], diags },
-                ),
-            };
-
-            if (comp.clang_passthrough_mode) {
-                switch (result.term) {
-                    .exited => |code| {
-                        if (code != 0 or comp.clang_preprocessor_mode == .version) {
-                            std.process.exit(code);
-                        }
-                    },
-                    else => std.process.abort(),
-                }
-            } else {
-                switch (result.term) {
-                    .exited => |code| if (code != 0) if (out_diag_path) |diag_file_path| {
-                        const bundle = CObject.Diag.Bundle.parse(gpa, io, diag_file_path) catch |err| {
-                            log.err("{}: failed to parse clang diagnostics: {s}", .{ err, result.stderr });
-                            return comp.failCObj(c_object, "clang exited with code {d}", .{code});
-                        };
-                        return comp.failCObjWithOwnedDiagBundle(c_object, bundle);
-                    } else {
-                        log.err("clang failed with stderr: {s}", .{result.stderr});
-                        return comp.failCObj(c_object, "clang exited with code {d}", .{code});
-                    },
-                    .signal => |sig| {
-                        log.err("clang failed with stderr: {s}", .{result.stderr});
-                        return comp.failCObj(c_object, "clang terminated with signal {t}", .{sig});
-                    },
-                    .stopped => |sig| {
-                        log.err("clang failed with stderr: {s}", .{result.stderr});
-                        return comp.failCObj(c_object, "clang stopped with signal {t}", .{sig});
-                    },
-                    .unknown => {
-                        log.err("clang terminated with stderr: {s}", .{result.stderr});
-                        return comp.failCObj(c_object, "clang terminated unexpectedly", .{});
-                    },
-                }
-            }
-        } else {
-            const exit_code = try clangMain(arena, argv.items);
-            if (exit_code != 0) {
-                if (comp.clang_passthrough_mode) {
-                    std.process.exit(exit_code);
-                } else {
-                    return comp.failCObj(c_object, "clang exited with code {d}", .{exit_code});
-                }
-            }
-            if (comp.clang_passthrough_mode) switch (comp.clang_preprocessor_mode) {
-                .stdout, .version => std.process.exit(0),
-                else => {},
-            };
+        var out_paths: [4][]const u8 = undefined;
+        out_paths[0] = out_obj_path;
+        for (outputs.items, 0..) |output, i| {
+            if (i != 0) out_paths[i] = try comp.tmpFilePath(arena, try std.fmt.allocPrint(arena, "{s}{s}", .{
+                o_basename_noext, output.fileExt(target),
+            }));
+            try comp.runClang(arena, c_object, &argv, output, out_paths[i], out_diag_path);
         }
 
         if (out_dep_path) |raw_dep_file_path| {
@@ -6681,24 +6760,27 @@ fn updateCObject(
             ),
         };
         defer o_dir.close(io);
-        const tmp_basename = fs.path.basename(out_obj_path);
-        Io.Dir.rename(zig_cache_tmp_dir, tmp_basename, o_dir, o_basename, io) catch |err| switch (err) {
-            error.Canceled => |e| return e,
-            else => |e| return comp.failCObjRetryable(
-                c_object,
-                "failed to rename 'tmp{c}{s}' into '{f}{c}{s}{c}{s}': {t}",
-                .{
-                    fs.path.sep,
-                    tmp_basename,
-                    comp.dirs.local_cache,
-                    fs.path.sep,
-                    o_sub_path,
-                    fs.path.sep,
-                    o_basename,
-                    e,
-                },
-            ),
-        };
+        for (outputs.items, out_paths[0..outputs.items.len]) |output, out_path| {
+            const tmp_basename = fs.path.basename(out_path);
+            const basename = try std.fmt.allocPrint(arena, "{s}{s}", .{ o_basename_noext, output.fileExt(target) });
+            Io.Dir.rename(zig_cache_tmp_dir, tmp_basename, o_dir, basename, io) catch |err| switch (err) {
+                error.Canceled => |e| return e,
+                else => |e| return comp.failCObjRetryable(
+                    c_object,
+                    "failed to rename 'tmp{c}{s}' into '{f}{c}{s}{c}{s}': {t}",
+                    .{
+                        fs.path.sep,
+                        tmp_basename,
+                        comp.dirs.local_cache,
+                        fs.path.sep,
+                        o_sub_path,
+                        fs.path.sep,
+                        basename,
+                        e,
+                    },
+                ),
+            };
+        }
         break :d digest;
     };
 
