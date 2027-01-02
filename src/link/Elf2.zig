@@ -53,6 +53,8 @@ shndx: struct {
     tdata: Section.Index,
     /// Has no node of its own: see `flushSegmentBounds`.
     relro_padding: Section.Index,
+    /// `.note.GNU-stack`, only in an object file.
+    note_gnu_stack: Section.Index,
     rela_dyn: Section.Index,
     rela_plt: Section.Index,
     gnu_version: Section.Index,
@@ -5296,6 +5298,7 @@ fn create(
             .hash = .UNDEF,
             .tdata = .UNDEF,
             .relro_padding = .UNDEF,
+            .note_gnu_stack = .UNDEF,
             .rela_dyn = .UNDEF,
             .rela_plt = .UNDEF,
             .gnu_version = .UNDEF,
@@ -6088,7 +6091,7 @@ fn initHeaders(
                     .paddr = 0,
                     .filesz = 0,
                     .memsz = @intCast(elf.options.stack_size orelse 0),
-                    .flags = .{ .R = true, .W = true },
+                    .flags = .{ .R = true, .W = true, .X = elf.options.z_execstack },
                     .@"align" = 1,
                 };
 
@@ -6789,9 +6792,9 @@ fn initHeaders(
         });
         // Without this section, GNU ld makes the stack of the whole program executable. It gets
         // `SHF_EXECINSTR` if an input asks for an executable stack.
-        const note_gnu_stack = try elf.addSection(elf.ni.elf, .{ .name = ".note.GNU-stack" });
+        elf.shndx.note_gnu_stack = try elf.addSection(elf.ni.elf, .{ .name = ".note.GNU-stack" });
         // The section is always empty, and `flushSectionEnds` keeps it only if it is not `.known`.
-        note_gnu_stack.get(elf).contents = .custom;
+        elf.shndx.note_gnu_stack.get(elf).contents = .custom;
     }
     if (elf.ni.tls.unwrap()) |tls_segment_ni| elf.shndx.tdata = try elf.addSection(tls_segment_ni, .{
         .name = ".tdata",
@@ -9459,12 +9462,19 @@ fn loadObject(
                 if (section.shdr.name >= shstrtab.len) continue;
                 const name = std.mem.sliceTo(shstrtab[section.shdr.name..], 0);
                 if (!comp.config.any_unwind_tables and std.mem.eql(u8, name, ".eh_frame")) continue;
-                if (elf.ehdrType() != .REL and std.mem.eql(u8, name, ".note.GNU-stack")) {
-                    if (section.shdr.flags.shf.EXECINSTR) return diags.failParse(
-                        path,
-                        "object file requires an executable stack, which is not supported",
-                        .{},
-                    );
+                // As in other linkers, only its name and `SHF_EXECINSTR` matter.
+                if (std.mem.eql(u8, name, ".note.GNU-stack")) {
+                    if (!section.shdr.flags.shf.EXECINSTR) continue;
+                    if (elf.ehdrType() == .REL) {
+                        switch (elf.shdrPtr(elf.shndx.note_gnu_stack)) {
+                            inline else => |shdr| elf.targetStore(&shdr.flags, .{ .shf = .{ .EXECINSTR = true } }),
+                        }
+                    } else if (!elf.options.z_execstack) {
+                        var err = try diags.addErrorWithNotes(1);
+                        try err.addMsg("object file requires an executable stack; use -z execstack", .{});
+                        err.addNote("while parsing {f}{f}", .{ path, fmtMemberString(member) });
+                        return error.AlreadyReported;
+                    }
                     continue;
                 }
                 const opts: struct {

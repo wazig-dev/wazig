@@ -11,6 +11,7 @@ z_origin: bool,
 z_nocopyreloc: bool,
 z_now: bool,
 z_relro: bool,
+z_execstack: bool,
 /// TODO make this non optional and resolve the default in open()
 z_common_page_size: ?u64,
 /// TODO make this non optional and resolve the default in open()
@@ -303,6 +304,7 @@ pub fn createEmpty(
         .z_nocopyreloc = options.z_nocopyreloc,
         .z_now = options.z_now,
         .z_relro = options.z_relro,
+        .z_execstack = options.z_execstack,
         .z_common_page_size = options.z_common_page_size,
         .z_max_page_size = options.z_max_page_size,
         .soname = options.soname,
@@ -883,8 +885,8 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
 
     for (self.objects.items) |index| {
         const object = self.file(index).?.object;
-        if (object.requiresExecutableStack())
-            return self.failFile(index, "object file requires an executable stack, which is not supported", .{});
+        if (!self.z_execstack and object.requiresExecutableStack())
+            return self.failFile(index, "object file requires an executable stack; use -z execstack", .{});
         try object.convertCommonSymbols(self);
     }
     self.markImportsExports();
@@ -1100,6 +1102,11 @@ fn dumpArgvInit(self: *Elf, arena: Allocator) !void {
         if (self.z_now) {
             try argv.append(gpa, "-z");
             try argv.append(gpa, "now");
+        }
+
+        if (self.z_execstack) {
+            try argv.append(gpa, "-z");
+            try argv.append(gpa, "execstack");
         }
 
         if (self.base.isStatic()) {
@@ -2220,7 +2227,7 @@ fn initSpecialPhdrs(self: *Elf) !void {
     if (self.phdr_indexes.gnu_stack == .none) {
         self.phdr_indexes.gnu_stack = (try self.addPhdr(.{
             .type = @backingInt(elf.PT.GNU_STACK),
-            .flags = elf.PF_W | elf.PF_R,
+            .flags = if (self.z_execstack) elf.PF_X | elf.PF_W | elf.PF_R else elf.PF_W | elf.PF_R,
             .memsz = self.base.stack_size,
             .@"align" = 1,
         })).toOptional();

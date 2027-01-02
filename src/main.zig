@@ -768,6 +768,8 @@ const compile_usage =
     \\    lazy                         Don't force all relocations to be processed on load
     \\    relro                        (default) Force all relocations to be read-only after processing
     \\    norelro                      Don't force all relocations to be read-only after processing
+    \\    execstack                    Make the stack executable, as needed for nested functions of GCC
+    \\    noexecstack                  (default) Don't make the stack executable
     \\    common-page-size=[bytes]     Set the common page size for ELF binaries
     \\    max-page-size=[bytes]        Set the max page size for ELF binaries
     \\  -dynamic                       Force output to be dynamically linked
@@ -1150,6 +1152,7 @@ fn buildOutputType(
     var linker_z_origin = false;
     var linker_z_now = true;
     var linker_z_relro = true;
+    var linker_z_execstack = false;
     var linker_z_common_page_size: ?u64 = null;
     var linker_z_max_page_size: ?u64 = null;
     var linker_tsaware = false;
@@ -1965,6 +1968,10 @@ fn buildOutputType(
                             linker_z_relro = true;
                         } else if (mem.eql(u8, z_arg, "norelro")) {
                             linker_z_relro = false;
+                        } else if (mem.eql(u8, z_arg, "execstack")) {
+                            linker_z_execstack = true;
+                        } else if (mem.eql(u8, z_arg, "noexecstack")) {
+                            linker_z_execstack = false;
                         } else if (prefixedIntArg(z_arg, "common-page-size=")) |int| {
                             linker_z_common_page_size = int;
                         } else if (prefixedIntArg(z_arg, "max-page-size=")) |int| {
@@ -3275,8 +3282,10 @@ fn buildOutputType(
                         linker_z_origin = true;
                     } else if (mem.eql(u8, z_arg, "nocopyreloc")) {
                         linker_z_nocopyreloc = true;
+                    } else if (mem.eql(u8, z_arg, "execstack")) {
+                        linker_z_execstack = true;
                     } else if (mem.eql(u8, z_arg, "noexecstack")) {
-                        // noexecstack is the default when linking with LLD
+                        linker_z_execstack = false;
                     } else if (mem.eql(u8, z_arg, "now")) {
                         linker_z_now = true;
                     } else if (mem.eql(u8, z_arg, "lazy")) {
@@ -4310,6 +4319,7 @@ fn buildOutputType(
         .linker_z_origin = linker_z_origin,
         .linker_z_now = linker_z_now,
         .linker_z_relro = linker_z_relro,
+        .linker_z_execstack = linker_z_execstack,
         .linker_z_common_page_size = linker_z_common_page_size,
         .linker_z_max_page_size = linker_z_max_page_size,
         .linker_tsaware = linker_tsaware,

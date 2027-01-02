@@ -755,6 +755,7 @@ fn lowerZigArgs(
     if (conf_comp.link_z_max_page_size.value) |size| (try zig_args.addManyAsArray(gpa, 2)).* = .{
         "-z", try arena.print("max-page-size={d}", .{size}),
     };
+    if (conf_comp.flags4.link_z_execstack) (try zig_args.addManyAsArray(gpa, 2)).* = .{ "-z", "execstack" };
     if (conf_comp.flags.link_z_defs) (try zig_args.addManyAsArray(gpa, 2)).* = .{ "-z", "defs" };
 
     try zig_args.ensureUnusedCapacity(gpa, 2);
