@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <wasi/libc.h>
@@ -81,6 +82,23 @@ static void test_access_modes(void) {
     CHECK(folder >= 0 && access_mode(folder) == O_RDONLY && close(folder) == 0);
     CHECK(access_mode(STDIN_FILENO) == O_RDONLY);
     CHECK(access_mode(STDOUT_FILENO) == O_WRONLY && access_mode(STDERR_FILENO) == O_WRONLY);
+}
+
+/// Files never wait, but programs such as the tests of CPython read the flag again.
+static void test_nonblock(void) {
+    int fd = open(path, O_RDWR), other = open(path, O_WRONLY | O_NONBLOCK), on = 1, off = 0;
+    CHECK(fd >= 0 && fcntl(fd, F_GETFL) == O_RDWR);
+    CHECK(other >= 0 && fcntl(other, F_GETFL) == (O_WRONLY | O_NONBLOCK));
+    CHECK(fcntl(fd, F_SETFL, O_NONBLOCK) == 0 && fcntl(fd, F_GETFL) == (O_RDWR | O_NONBLOCK));
+    // Unlike `O_APPEND`, this does not move writes to the end.
+    CHECK(write(fd, "hel", 3) == 3 && lseek(fd, 0, SEEK_CUR) == 3 && write(fd, "lo", 2) == 2);
+    check_content(fd);
+    CHECK(fcntl(fd, F_SETFL, O_APPEND | O_NONBLOCK) == 0);
+    CHECK(fcntl(fd, F_GETFL) == (O_RDWR | O_APPEND | O_NONBLOCK));
+    CHECK(fcntl(fd, F_SETFL, 0) == 0 && fcntl(fd, F_GETFL) == O_RDWR);
+    CHECK(ioctl(fd, FIONBIO, &on) == 0 && fcntl(fd, F_GETFL) == (O_RDWR | O_NONBLOCK));
+    CHECK(ioctl(fd, FIONBIO, &off) == 0 && fcntl(fd, F_GETFL) == O_RDWR);
+    CHECK(close(fd) == 0 && close(other) == 0);
 }
 
 static void test_is_open(void) {
@@ -175,6 +193,7 @@ int main(int argc, char **argv) {
     test_access_modes();
     test_many();
     test_is_open();
+    test_nonblock();
     puts("ok");
     fflush(stdout);
     // The last one is for messages.
