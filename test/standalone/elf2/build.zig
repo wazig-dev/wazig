@@ -11,6 +11,8 @@ pub fn build(b: *Build) void {
         addOne(b, test_step, b.graph.host, true, .dynamic, false, false, "elf2-hello-native-llvm-dynamic");
         for ([_]bool{ false, true }) |use_llvm| addDynamic(b, test_step, b.graph.host, use_llvm);
         for ([_]bool{ false, true }) |use_llvm| addThreadLocal(b, test_step, b.graph.host, .dynamic, use_llvm, true);
+        addExports(b, test_step, b.graph.host, .debug, true);
+        addExports(b, test_step, b.graph.host, .fast, false);
     }
 
     const x86_64_linux_target: Build.ResolvedTarget = b.resolveTargetQuery(.{
@@ -667,6 +669,54 @@ fn addDynamic(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget, u
     run.skip_foreign_checks = true;
     test_step.dependOn(&run.step);
     addStripped(b, test_step, exe, "environ 1, library 5 39\n");
+}
+
+/// Without unused sections, a library still has what it exports, and a program what its libraries and plugins need.
+/// The old linker is the only one of our own that removes unused sections.
+fn addExports(
+    b: *Build,
+    test_step: *Build.Step,
+    target: Build.ResolvedTarget,
+    optimize: std.lang.OptimizeMode,
+    rdynamic: bool,
+) void {
+    const library = b.addLibrary(.{
+        .name = "exports",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("exports/library.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+        .linkage = .dynamic,
+    });
+    library.root_module.addCSourceFile(.{ .file = b.path("exports/library.c") });
+    const exe = b.addExecutable(.{
+        .name = b.fmt("elf-exports-{t}", .{optimize}),
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("exports/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+        .linkage = .dynamic,
+    });
+    exe.rdynamic = rdynamic;
+    exe.root_module.linkLibrary(library);
+    for ([_]*Build.Step.Compile{ library, exe }) |compile| {
+        compile.use_llvm = true;
+        compile.use_lld = false;
+        compile.use_new_linker = false;
+        compile.link_gc_sections = true;
+        compile.link_function_sections = true;
+    }
+
+    const run = b.addRunArtifact(exe);
+    run.addArtifactArg(library);
+    run.expectExitCode(0);
+    run.expectStdOutEqual(b.fmt("zig 1 2, c 3 4 5 6 7 8, unused 0, plugins {d}\n", .{@as(u8, if (rdynamic) 9 else 0)}));
+    run.skip_foreign_checks = true;
+    test_step.dependOn(&run.step);
 }
 
 /// The debug information has unused space between units, which readers must skip.

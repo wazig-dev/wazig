@@ -26,17 +26,20 @@ fn collectRoots(roots: *std.array_list.Managed(*Atom), elf_file: *Elf) !void {
         }
     }
 
-    for (elf_file.objects.items) |index| {
+    // A static program only has a `.dynsym` if it is position-independent, also with `-rdynamic`.
+    const has_dynsym = !elf_file.base.isStatic() or elf_file.base.comp.config.pie;
+    if (has_dynsym) for (elf_file.objects.items) |index| {
         const object = elf_file.file(index).?.object;
+        const first_global = object.first_global orelse continue;
         for (0..object.globals().len) |i| {
-            const ref = object.resolveSymbol(@intCast(i), elf_file);
+            const ref = object.resolveSymbol(@intCast(first_global + i), elf_file);
             const sym = elf_file.symbol(ref) orelse continue;
             if (sym.file(elf_file).?.index() != object.index) continue;
             if (sym.flags.@"export") {
                 try markSymbol(sym, roots, elf_file);
             }
         }
-    }
+    };
 
     const atomRoots = struct {
         fn atomRoots(file: File, rs: anytype, ef: *Elf) !void {

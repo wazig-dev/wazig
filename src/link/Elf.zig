@@ -2038,6 +2038,13 @@ fn initSyntheticSections(self: *Elf) !void {
         });
     }
 
+    if (self.plt.symbols.items.len > 0 or self.plt_got.symbols.items.len > 0) switch (target.cpu.arch) {
+        .x86_64, .aarch64 => {},
+        else => |arch| return comp.link_diags.fail(
+            "the old ELF linker does not support a procedure linkage table for {t}; use -fllvm -flld",
+            .{arch},
+        ),
+    };
     if (self.plt.symbols.items.len > 0) {
         if (self.section_indexes.plt == null) {
             self.section_indexes.plt = try self.addSection(.{
