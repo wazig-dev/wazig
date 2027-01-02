@@ -1302,9 +1302,34 @@ test "pointer to an array whose size does not fit in u64" {
     inline for (.{ 1 << 60, 1 << 61, (1 << 61) + 1, std.math.maxInt(usize) }) |len| {
         try expect(S.at(len, @ptrCast(&bytes), 2) == 3);
     }
-    if (builtin.zig_backend == .stage2_wasm) return; // TODO: the compiler crashes for elements of 4 GiB or more
     const words = [_]u32{ 1, 2, 3 };
     try expect(S.nested(@ptrCast(&words)) == 3);
+}
+
+test "pointers to elements of 4 GiB or more" {
+    if (builtin.cpu.arch != .wasm64) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn constIndex(comptime size: usize, p: *const [4][size]u8) usize {
+            return @intFromPtr(&p[3]) - @intFromPtr(p);
+        }
+        noinline fn runtimeIndex(comptime size: usize, p: *const [4][size]u8, i: usize) usize {
+            return @intFromPtr(&p[i]) - @intFromPtr(p);
+        }
+        noinline fn manyItem(comptime size: usize, p: [*]const [size]u8) usize {
+            return @intFromPtr(&p[3]) - @intFromPtr(p);
+        }
+        noinline fn firstRow(comptime size: usize, p: *const [4][size]u8) u8 {
+            return p[0][1];
+        }
+    };
+    const bytes = [_]u8{ 1, 2 };
+    inline for (.{ (1 << 32) - 1, 1 << 32, (1 << 32) + 1, 1 << 40 }) |size| {
+        try expect(S.constIndex(size, @ptrCast(&bytes)) == 3 * size);
+        try expect(S.runtimeIndex(size, @ptrCast(&bytes), 2) == 2 * size);
+        try expect(S.manyItem(size, @ptrCast(&bytes)) == 3 * size);
+        try expect(S.firstRow(size, @ptrCast(&bytes)) == 2);
+    }
 }
 
 test "arrays of up to 16 bytes from elements of all sizes" {

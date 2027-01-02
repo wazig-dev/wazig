@@ -14552,7 +14552,7 @@ const SroaAnalysis = struct {
                 const bin_op = self.cg.air.extraData(Air.Bin, data.ty_pl.payload).data;
                 const ptr_ty = self.cg.typeOf(bin_op.lhs);
                 const elem_ty = data.ty_pl.ty.childType(zcu);
-                const elem_size: u32 = @intCast(elem_ty.abiSize(zcu));
+                const elem_size = elem_ty.abiSize(zcu);
                 self.markEscaped(bin_op.rhs);
 
                 if (self.getRef(bin_op.lhs)) |ref| {
@@ -14567,11 +14567,11 @@ const SroaAnalysis = struct {
                         }
                     } else if (ref.kind == .ptr and !ptr_ty.isVolatilePtr(zcu)) {
                         if (self.constIndex(bin_op.rhs)) |idx| {
-                            const elem_off = ref.offset + idx * elem_size;
-                            if (elem_off + elem_size <= self.roots.items[ref.root_id].size) {
+                            const elem_off = ref.offset +| idx *| elem_size;
+                            if (elem_off +| elem_size <= self.roots.items[ref.root_id].size) {
                                 try self.inst_refs.put(self.cg.gpa, inst, .{
                                     .root_id = ref.root_id,
-                                    .offset = elem_off,
+                                    .offset = @intCast(elem_off),
                                     .kind = .ptr,
                                 });
                             } else {
