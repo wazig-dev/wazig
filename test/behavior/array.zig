@@ -1306,3 +1306,66 @@ test "pointer to an array whose size does not fit in u64" {
     const words = [_]u32{ 1, 2, 3 };
     try expect(S.nested(@ptrCast(&words)) == 3);
 }
+
+test "arrays of up to 16 bytes from elements of all sizes" {
+    const S = struct {
+        fn Test(comptime T: type, comptime len: usize) type {
+            return struct {
+                const Array = [len]T;
+                const Before = struct { array: Array align(8), last: u8 };
+
+                noinline fn pass(x: *const Array, out: *Array) void {
+                    take(switch (len) {
+                        2 => .{ x[0], x[1] },
+                        3 => .{ x[0], x[1], x[2] },
+                        4 => .{ x[0], x[1], x[2], x[3] },
+                        5 => .{ x[0], x[1], x[2], x[3], x[4] },
+                        else => comptime unreachable,
+                    }, out);
+                }
+                noinline fn take(x: Array, out: *Array) void {
+                    out.* = x;
+                }
+                noinline fn result(x: T, y: T) Array {
+                    return switch (len) {
+                        2 => .{ x, y },
+                        3 => .{ x, y, x },
+                        4 => .{ x, y, x, y },
+                        5 => .{ x, y, x, y, x },
+                        else => comptime unreachable,
+                    };
+                }
+                noinline fn field(x: T, y: T, last: u8) Before {
+                    return .{ .array = result(x, y), .last = last };
+                }
+            };
+        }
+    };
+    inline for (.{
+        [1]u8,                                [2]u8,
+        [3]u8,                                [4]u8,
+        [5]u8,                                [6]u8,
+        [7]u8,                                [8]u8,
+        [3]u16,                               [1][5]u8,
+        struct { a: [5]u8 },                  struct { a: u8, b: u8, c: u8 },
+        extern struct { a: [2]u8, b: [5]u8 }, extern struct { a: u16, b: [3]u8 },
+        extern struct { a: [2][3]u8, b: u8 },
+    }) |T| {
+        inline for (2..6) |len| {
+            if (len * @sizeOf(T) > 16) continue;
+            const Test = S.Test(T, len);
+            var expected: Test.Array = undefined;
+            for (std.mem.asBytes(&expected), 1..) |*byte, i| byte.* = @intCast(i);
+            var actual: Test.Array = undefined;
+            Test.pass(&expected, &actual);
+            for (expected, actual) |e, a| try expectEqual(e, a);
+            const x, const y = expected[0..2].*;
+            const before = Test.field(x, y, 99);
+            for (Test.result(x, y), before.array, 0..) |a, b, i| {
+                try expectEqual(if (i % 2 == 0) x else y, a);
+                try expectEqual(if (i % 2 == 0) x else y, b);
+            }
+            try expectEqual(99, before.last);
+        }
+    }
+}
