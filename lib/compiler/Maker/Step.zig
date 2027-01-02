@@ -881,11 +881,15 @@ pub fn cacheHit(s: *Step, maker: *Maker, man: *Cache.Manifest, parent_progress_n
 ///
 /// Must be accompanied with `finalizeManifestAndWatch`.
 pub fn cacheHitWatched(s: *Step, maker: *Maker, man: *Cache.Manifest, parent_progress_node: std.Progress.Node) !bool {
-    // If a file is missing for a moment, this fails. The step has to run again when the file is back.
-    if (maker.watch) try setWatchInputsFromManifest(s, maker, man);
+    // `check` changes the contents.
+    const inputs = if (maker.watch) try maker.gpa.dupe(u8, man.contents.items) else &.{};
+    defer maker.gpa.free(inputs);
     var diag: Cache.Manifest.CheckDiagnostic = undefined;
-    const status = man.check(&diag, parent_progress_node) catch |err|
+    const status = man.check(&diag, parent_progress_node) catch |err| {
+        // If a file is missing for a moment, the step has to run again when the file is back.
+        if (maker.watch) try setWatchInputs(s, maker, man, man.files.keys()[0..man.input_paths.items.len], inputs);
         return failWithCacheError(s, maker, man, &diag, err);
+    };
     const hit = .hit == status; // TODO cache miss reason in the build summary
     s.result_cached = hit;
     // The above call to hit() populates the manifest with files, so in case of
@@ -928,11 +932,21 @@ pub fn finalizeManifestAndWatch(s: *Step, maker: *Maker, man: *Cache.Manifest) !
 }
 
 pub fn setWatchInputsFromManifest(s: *Step, maker: *Maker, man: *Cache.Manifest) !void {
+    return setWatchInputs(s, maker, man, man.files.keys(), man.contents.items);
+}
+
+fn setWatchInputs(
+    s: *Step,
+    maker: *Maker,
+    man: *const Cache.Manifest,
+    files: []const Cache.Manifest.File.Offset,
+    contents: []const u8,
+) !void {
     clearWatchInputs(s, maker);
-    for (man.files.keys(), 0..) |file_offset, i| {
+    for (files, 0..) |file_offset, i| {
         // Nothing to watch because this dependency edge is modeled instead via `dependants`.
         if (i < man.input_paths.items.len and man.input_paths.items[i].is_generated) continue;
-        try addWatchInputFromManifestFile(s, maker, &man.borrowFiles(), man.cache.prefixes(), file_offset);
+        try addWatchInputFromManifestFile(s, maker, contents, man.cache.prefixes(), file_offset);
     }
 }
 
@@ -942,21 +956,23 @@ pub fn addWatchInputsFromManifestFiles(
     scf: *const Cache.Manifest.SelfContainedFiles,
     prefixes: []const Cache.Directory,
 ) !void {
-    for (scf.files.keys()) |file_offset| try addWatchInputFromManifestFile(s, maker, scf, prefixes, file_offset);
+    for (scf.files.keys()) |file_offset| {
+        try addWatchInputFromManifestFile(s, maker, scf.contents.items, prefixes, file_offset);
+    }
 }
 
 fn addWatchInputFromManifestFile(
     s: *Step,
     maker: *Maker,
-    scf: *const Cache.Manifest.SelfContainedFiles,
+    contents: []const u8,
     prefixes: []const Cache.Directory,
     file_offset: Cache.Manifest.File.Offset,
 ) !void {
     const graph = maker.graph;
     const arena = graph.arena; // TODO don't leak into process arena
     // The file path data is freed when the cache manifest is cleaned up at the end of `make`.
-    const sub_path = try arena.dupe(u8, scf.path(file_offset));
-    const file = file_offset.get(scf.contents.items);
+    const sub_path = try arena.dupe(u8, file_offset.path(contents));
+    const file = file_offset.getConst(contents);
     const path: Path = .{
         .root_dir = prefixes[file.flags.prefix],
         .sub_path = sub_path,
@@ -1075,7 +1091,7 @@ pub fn addSourceWatchInput(step: *Step, maker: *Maker, path: Path) (Allocator.Er
     });
 }
 
-pub fn hasWatchInput(step: *const Step, path: Path) bool {
+fn hasWatchInput(step: *const Step, path: Path) bool {
     const files = step.inputs.table.get(.{
         .root_dir = path.root_dir,
         .sub_path = Dir.path.dirname(path.sub_path) orelse "",

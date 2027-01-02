@@ -1572,10 +1572,15 @@ fn addLinkedFiles(w: *Watch, steps: []const Configuration.Step.Index) Changes.Er
     }
     if (!any_links) return false;
 
+    const gpa = w.maker.gpa;
     const arena = w.maker.graph.arena; // TODO don't leak into the process arena
+    // The inputs of the step, if it uses a link. The keys are the result of `Changes.hashPath`.
+    var known: std.array_hash_map.Auto(u64, void) = .empty;
+    defer known.deinit(gpa);
     var any_new = false;
     for (steps) |step_index| {
         const step = w.maker.stepByIndex(step_index);
+        known.clearRetainingCapacity();
         var i: usize = 0;
         while (i < step.inputs.table.count()) : (i += 1) {
             const path = step.inputs.table.keys()[i];
@@ -1587,8 +1592,19 @@ fn addLinkedFiles(w: *Watch, steps: []const Configuration.Step.Index) Changes.Er
                 const name = step.inputs.table.values()[i].items[file_i];
                 const linked_path = links.table.getPtr(name) orelse continue;
                 if (linked_path.* == null) linked_path.* = try findLinkedFile(w, arena, path, name);
-                if (step.hasWatchInput(linked_path.*.?)) continue;
-                try step.addWatchInputPath(w.maker, linked_path.*.?);
+                if (known.count() == 0) {
+                    for (step.inputs.table.keys(), step.inputs.table.values()) |directory, *files| {
+                        for (files.items) |file| try known.put(gpa, Changes.hashPath(directory, file), {});
+                    }
+                }
+                const target = linked_path.*.?;
+                const directory: Cache.Path = .{
+                    .root_dir = target.root_dir,
+                    .sub_path = Io.Dir.path.dirname(target.sub_path) orelse "",
+                };
+                const gop = try known.getOrPut(gpa, Changes.hashPath(directory, target.basename()));
+                if (gop.found_existing) continue;
+                try step.addWatchInputPath(w.maker, target);
                 any_new = true;
             }
         }
