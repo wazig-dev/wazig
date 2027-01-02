@@ -824,6 +824,49 @@ test "tail call that passes on a parameter in memory" {
     _ = .{ &big, &small };
     try expect(S.sum(big, .{ .values = @splat(100) }, small, 8, 0) == 36 + 8 * 1100);
 }
+
+test "tail call of a variadic function" {
+    if (builtin.zig_backend != .stage2_llvm) return error.SkipZigTest;
+    const in_registers = switch (builtin.cpu.arch) {
+        .aarch64, .aarch64_be => !builtin.os.tag.isDarwin(),
+        .arm, .armeb, .thumb, .thumbeb, .loongarch32, .loongarch64, .riscv32, .riscv64, .s390x, .sparc64 => true,
+        .x86, .x86_64 => false, // see test/cases/compile_errors/tail_call_with_variadic_arguments.zig
+        else => return error.SkipZigTest,
+    };
+
+    const S = struct {
+        const Big = extern struct { values: [8]u64 };
+        const constant: Big = .{ .values = .{ 1, 2, 3, 4, 5, 6, 7, 8 } };
+
+        noinline fn sum(count: c_int, ...) callconv(.c) u64 {
+            var args = @cVaStart();
+            defer @cVaEnd(&args);
+            var total: u64 = 0;
+            for (0..@intCast(count)) |_| total += @intCast(@cVaArg(&args, c_int));
+            return total;
+        }
+        noinline fn callSum(count: c_int, ...) callconv(.c) u64 {
+            if (!in_registers) return @call(.always_tail, sum, .{0});
+            return @call(.always_tail, sum, .{ count, @as(c_int, 20), @as(c_int, 30) });
+        }
+
+        noinline fn last(big: Big, ...) callconv(.c) u64 {
+            var args = @cVaStart();
+            defer @cVaEnd(&args);
+            return big.values[7] + @cVaArg(&args, Big).values[7];
+        }
+        noinline fn callLast(big: Big, ...) callconv(.c) u64 {
+            return @call(.always_tail, last, .{ big, constant });
+        }
+    };
+    // These are not the arguments of the callee.
+    try expect(S.callSum(2, @as(c_int, 1), @as(c_int, 2)) == if (in_registers) 50 else 0);
+    if (!in_registers or builtin.cpu.arch.isArm()) return; // `Big` is not in registers on ARM
+    var big = S.constant;
+    big.values[7] = 100;
+    try expect(S.callLast(big) == 108);
+}
+
 test "tail call with potentially extended types" {
     if (builtin.zig_backend == .stage2_wasm and comptime !builtin.cpu.has(.wasm, .tail_call)) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_x86_64) return error.SkipZigTest; // TODO

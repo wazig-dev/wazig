@@ -811,21 +811,30 @@ fn checkTailCall(fg: *FuncGen, inst: Air.Inst.Index) TodoError!void {
     }
 
     const args = fg.air.unwrapCall(inst).args;
-    // LLVM would do a normal call.
-    if (zcu.getTarget().cpu.arch == .sparc64 and try fg.sparc64ArgumentsSize(fn_info, ret_strat, args) > sparc64_argument_registers * 8) {
-        return fg.todo("tail call with arguments on the stack", .{});
+    // There can be more arguments than parameters.
+    const arg_types = try fg.gpa.alloc(InternPool.Index, args.len);
+    defer fg.gpa.free(arg_types);
+    for (arg_types, args) |*arg_type, arg| arg_type.* = fg.typeOf(arg).toIntern();
+
+    if (zcu.getTarget().cpu.arch == .sparc64) {
+        // LLVM would do a normal call.
+        if (try fg.sparc64ArgumentsSize(fn_info, ret_strat, arg_types) > sparc64_argument_registers * 8) {
+            return fg.todo("tail call with arguments on the stack", .{});
+        }
+    } else if (fn_info.is_var_args) {
+        try fg.checkVariadicTailCall(fn_info, ret_strat, arg_types);
     }
 
     // The memory of this function does not exist any more when the callee reads its parameters. But this
-    // function can pass on its own parameters, and constants.
+    // function can pass on constants, and its own parameters that are not in this memory.
     var it = iterateParamTypes(o, fn_info.cc, fn_info.is_var_args, fn_info.param_types, .fromInterned(fn_info.return_type), ret_strat);
-    while (try it.next()) |lowering| {
+    while (try it.nextCall(arg_types)) |lowering| {
         switch (lowering) {
             .byref => if (it.byval_attr != null) continue, // LLVM copies it.
             .byref_mut => {},
             .byval => {
                 // LLVM passes a pointer to a copy of most vectors.
-                const param_ty: Type = .fromInterned(fn_info.param_types[it.zig_index - 1]);
+                const param_ty: Type = .fromInterned(arg_types[it.zig_index - 1]);
                 if (fn_info.cc != .x86_64_win or !param_ty.isVector(zcu)) continue;
                 const len = param_ty.vectorLen(zcu);
                 switch (x86_64_abi.classifyWindows(param_ty, zcu, zcu.getTarget(), .arg)) {
@@ -837,17 +846,102 @@ fn checkTailCall(fg: *FuncGen, inst: Air.Inst.Index) TodoError!void {
             else => continue,
         }
         const arg = fg.tupleElement(args[it.zig_index - 1]);
+        // The callee can change a `byref_mut` parameter, so it needs memory of its own. But `va_arg` makes a copy.
+        const is_mutable = lowering == .byref_mut and !it.is_variadic;
         const can_pass_on = isByRef(fg.typeOf(arg), zcu) and if (arg.toIndex()) |arg_inst|
-            fg.air.instructions.items(.tag)[@backingInt(arg_inst)] == .arg
+            fg.air.instructions.items(.tag)[@backingInt(arg_inst)] == .arg and
+                // If it was in registers, this is an `alloca`.
+                fg.wip.instructions.items(.tag)[@backingInt((try fg.resolveInst(arg)).unwrap().instruction)] == .arg
         else
-            lowering == .byref;
-        // The callee can change a `byref_mut` parameter, so it needs memory of its own.
-        const is_shared = lowering == .byref_mut and for (args, 1..) |other, i| {
+            lowering != .byval and !is_mutable;
+        const is_shared = is_mutable and for (args, 1..) |other, i| {
             if (i != it.zig_index and fg.tupleElement(other) == arg) break true;
         } else false;
         if (can_pass_on and !is_shared) continue;
         return fg.todo("tail call with a new value of type '{f}', which is passed in memory", .{fg.typeOf(arg).fmt(zcu)});
     }
+}
+
+/// The caller of this function did not reserve memory for the variadic arguments of the callee. So all arguments
+/// have to be in registers, if there are variadic ones.
+fn checkVariadicTailCall(
+    fg: *FuncGen,
+    fn_info: Object.FuncInfo,
+    ret_strat: FnReturnStrat,
+    arg_types: []const InternPool.Index,
+) TodoError!void {
+    const o = fg.object;
+    const zcu = o.zcu;
+    const target = zcu.getTarget();
+    const is_arm = target.cpu.arch.isArm();
+    const has_variadic_args = arg_types.len > fn_info.param_types.len;
+    if (!has_variadic_args and !is_arm) return;
+    const registers: u64 = switch (target.cpu.arch) {
+        .aarch64, .aarch64_be => if (target.os.tag.isDarwin()) 0 else 8,
+        .arm, .armeb, .thumb, .thumbeb => 4,
+        .loongarch32, .loongarch64 => 8,
+        .riscv32, .riscv32be, .riscv64, .riscv64be => if (target.cpu.has(.riscv, .e)) 6 else 8,
+        .s390x => 4, // for floats, and one more for integers
+        // For x86_64, LLVM sets all registers again to what they were when this function was called.
+        else => 0,
+    };
+    if (registers == 0) return fg.todo("tail call with variadic arguments, which LLVM can't pass correctly for this target", .{});
+    const register_size: u64 = @divExact(target.ptrBitWidth(), 8);
+
+    // Some CPUs also have registers for floats. This counts all of them together, which can only be too much.
+    var used: u64 = if (ret_strat == .sret and !target.cpu.arch.isAarch64()) 1 else 0;
+    var it = iterateParamTypes(o, fn_info.cc, fn_info.is_var_args, fn_info.param_types, .fromInterned(fn_info.return_type), ret_strat);
+    while (try it.nextCall(arg_types)) |lowering| {
+        const arg_ty: Type = .fromInterned(arg_types[it.zig_index - 1]);
+        const size = arg_ty.abiSize(zcu);
+        // The first one of two registers has an even number.
+        const first = if (arg_ty.abiAlignment(zcu).toByteUnits().? > register_size) std.mem.alignForward(u64, used, 2) else used;
+        const values: u64 = switch (lowering) {
+            .no_bits => continue,
+            .byref, .byref_mut => {
+                // For `byval`, LLVM passes the value. On ARM, its first part is in the registers that are left, and
+                // LLVM stores them in the stack frame.
+                if (is_arm and it.byval_attr != null and !it.is_variadic and first < registers) {
+                    return fg.todo("tail call of a variadic function with a parameter of type '{f}', which is partly in registers", .{arg_ty.fmt(zcu)});
+                }
+                used += if (it.byval_attr != null) registers + 1 else 1;
+                continue;
+            },
+            .byval => values: {
+                if (is_arm) break :values if (arg_ty.isVector(zcu)) armVectorRegisters(arg_ty, zcu) else 1;
+                // LLVM can put large integers and floats, and vectors, into memory and pass a pointer.
+                const in_memory = size > 2 * register_size or
+                    (it.is_variadic and arg_ty.isVector(zcu) and !target.cpu.arch.isAarch64());
+                break :values if (in_memory) registers + 1 else 1;
+            },
+            .slice => 2,
+            .abi_sized_int => 1,
+            .multiple_llvm_types => it.types_len,
+            .float_array, .i32_array, .i64_array => |len| len,
+        };
+        used = first + @max(values, @divCeil(size, register_size));
+    }
+    if (has_variadic_args and used > registers) {
+        return fg.todo("tail call with variadic arguments that may not fit into registers", .{});
+    }
+    // For `@cVaStart`, LLVM stores the registers that are left after the parameters in the stack frame. Then it can't
+    // do a tail call on ARM.
+    if (is_arm and (has_variadic_args or used < registers) and
+        std.mem.findScalar(Air.Inst.Tag, fg.air.instructions.items(.tag), .c_va_start) != null)
+    {
+        return fg.todo("tail call in a function that uses '@cVaStart'", .{});
+    }
+}
+
+/// How many registers for integers LLVM uses on ARM for a vector that `armVector` does not change.
+fn armVectorRegisters(ty: Type, zcu: *const Zcu) u64 {
+    const target = zcu.getTarget();
+    const len = ty.vectorLen(zcu);
+    const elem_size = ty.childType(zcu).abiSize(zcu);
+    const is_soft_float = target.abi.float() == .soft or target.cpu.has(.arm, .soft_float);
+    // Without registers for vectors, each element is in its own.
+    if (len == 1 or is_soft_float or !target.cpu.has(.arm, .neon)) return len * @divCeil(elem_size, 4);
+    return @divExact(std.mem.alignForward(u64, len * elem_size, 8), 4);
 }
 
 const sparc64_argument_registers = 6;
@@ -858,14 +952,9 @@ fn sparc64ArgumentsSize(
     fg: *FuncGen,
     fn_info: Object.FuncInfo,
     ret_strat: FnReturnStrat,
-    args: []const Air.Inst.Ref,
+    arg_types: []const InternPool.Index,
 ) Allocator.Error!u64 {
     const o = fg.object;
-    // There can be more arguments than parameters.
-    const arg_types = try fg.gpa.alloc(InternPool.Index, args.len);
-    defer fg.gpa.free(arg_types);
-    for (arg_types, args) |*arg_type, arg| arg_type.* = fg.typeOf(arg).toIntern();
-
     var it = iterateParamTypes(o, fn_info.cc, fn_info.is_var_args, fn_info.param_types, .fromInterned(fn_info.return_type), ret_strat);
     // The pointers for the result and for the error return trace.
     var size: u64 = @as(u64, it.llvm_index) * 8;
