@@ -429,6 +429,18 @@ jobs:
           "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target arm-linux-musleabihf \
             --test-filter "tail call" --test-cmd qemu-arm-static --test-cmd-bin test/behavior/vector_elementwise.zig
 
+      # For 32-bit x86 and Arm, LLVM calls functions of compiler_rt with an `i128` in another way than C. Besides
+      # conversions of floats, it only does that for divisions by a power of two: with ReleaseSmall, and for `@divExact`.
+      - name: Run the behavior tests for divisions by powers of two with the LLVM backend for x86 and arm
+        if: *after-setup
+        run: |
+          for mode in Debug ReleaseSmall; do
+            "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target x86-linux "-O$mode" \
+              test/behavior/power_of_two_division.zig
+            "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target arm-linux-musleabihf "-O$mode" \
+              --test-cmd qemu-arm-static --test-cmd-bin test/behavior/power_of_two_division.zig
+          done
+
       # On these targets, LLVM has no `f80`. aarch64 has 128-bit atomics, on big-endian only with LSE, and s390x is big-endian.
       - name: Run the behavior tests for floats with the LLVM backend for aarch64 and s390x
         if: *after-setup

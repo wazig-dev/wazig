@@ -6,6 +6,9 @@ const Log2Int = std.math.Log2Int;
 const compiler_rt = @import("../compiler_rt.zig");
 const symbol = compiler_rt.symbol;
 
+/// LLVM expects the 128-bit results of these functions in r0 to r3.
+const arm_int128_result = compiler_rt.want_aeabi or (builtin.cpu.arch.isArm() and builtin.object_format != .c);
+
 comptime {
     symbol(&__fixhfsi, "__fixhfsi");
     symbol(&__fixhfdi, "__fixhfdi");
@@ -15,25 +18,23 @@ comptime {
     if (compiler_rt.want_aeabi) {
         symbol(&__aeabi_f2iz, "__aeabi_f2iz");
         symbol(&__aeabi_f2lz, "__aeabi_f2lz");
-        symbol(&__aeabi_fixsfti, "__fixsfti");
     } else {
         symbol(&__fixsfsi, "__fixsfsi");
         symbol(&__fixsfdi, "__fixsfdi");
         if (compiler_rt.want_windows_arm_abi) symbol(&__fixsfdi, "__stoi64");
-        symbol(&__fixsfti, "__fixsfti");
     }
+    symbol(if (arm_int128_result) &__aeabi_fixsfti else &__fixsfti, "__fixsfti");
     symbol(&__fixsfei, "__fixsfei");
 
     if (compiler_rt.want_aeabi) {
         symbol(&__aeabi_d2iz, "__aeabi_d2iz");
         symbol(&__aeabi_d2lz, "__aeabi_d2lz");
-        symbol(&__aeabi_fixdfti, "__fixdfti");
     } else {
         symbol(&__fixdfsi, "__fixdfsi");
         symbol(&__fixdfdi, "__fixdfdi");
         if (compiler_rt.want_windows_arm_abi) symbol(&__fixdfdi, "__dtoi64");
-        symbol(&__fixdfti, "__fixdfti");
     }
+    symbol(if (arm_int128_result) &__aeabi_fixdfti else &__fixdfti, "__fixdfti");
     symbol(&__fixdfei, "__fixdfei");
 
     symbol(&__fixxfsi, "__fixxfsi");
@@ -278,25 +279,23 @@ comptime {
     if (compiler_rt.want_aeabi) {
         symbol(&__aeabi_f2uiz, "__aeabi_f2uiz");
         symbol(&__aeabi_f2ulz, "__aeabi_f2ulz");
-        symbol(&__aeabi_fixunssfti, "__fixunssfti");
     } else {
         symbol(&__fixunssfsi, "__fixunssfsi");
         symbol(&__fixunssfdi, "__fixunssfdi");
         if (compiler_rt.want_windows_arm_abi) symbol(&__fixunssfdi, "__stou64");
-        symbol(&__fixunssfti, "__fixunssfti");
     }
+    symbol(if (arm_int128_result) &__aeabi_fixunssfti else &__fixunssfti, "__fixunssfti");
     symbol(&__fixunssfei, "__fixunssfei");
 
     if (compiler_rt.want_aeabi) {
         symbol(&__aeabi_d2uiz, "__aeabi_d2uiz");
         symbol(&__aeabi_d2ulz, "__aeabi_d2ulz");
-        symbol(&__aeabi_fixunsdfti, "__fixunsdfti");
     } else {
         symbol(&__fixunsdfsi, "__fixunsdfsi");
         symbol(&__fixunsdfdi, "__fixunsdfdi");
         if (compiler_rt.want_windows_arm_abi) symbol(&__fixunsdfdi, "__dtou64");
-        symbol(&__fixunsdfti, "__fixunsdfti");
     }
+    symbol(if (arm_int128_result) &__aeabi_fixunsdfti else &__fixunsdfti, "__fixunsdfti");
     symbol(&__fixunsdfei, "__fixunsdfei");
 
     symbol(&__fixunsxfsi, "__fixunsxfsi");
