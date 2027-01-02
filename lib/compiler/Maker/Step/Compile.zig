@@ -297,6 +297,9 @@ fn lowerZigArgs(
 
     const root_module = conf_comp.root_module.get(conf);
 
+    if (root_module.flags.dwarf_format == .default and try isOnlyForOwnCoffLinker(arena, conf, compile_index, &conf_comp))
+        try zig_args.append(gpa, "-gdwarf32");
+
     if (root_module.resolved_target.get(conf).?.query.unwrap()) |query| {
         if (query.get(conf).flags.object_format.unwrap()) |ofmt| {
             try zig_args.append(gpa, try arena.print("-ofmt={t}", .{ofmt}));
@@ -1272,6 +1275,40 @@ const CliNamedModules = struct {
         return result;
     }
 };
+
+/// Whether the step is a static library or an object for Windows, and everything that links it uses our own
+/// linker. That only keeps DWARF, but the default for C code is CodeView, as LLD needs it for a PDB file.
+fn isOnlyForOwnCoffLinker(
+    arena: Allocator,
+    conf: *const Configuration,
+    compile_index: Configuration.Step.Index,
+    conf_comp: *const Configuration.Step.Compile,
+) !bool {
+    if (conf_comp.rootModuleTarget(conf).flags.os_tag != .windows) return false;
+    switch (conf_comp.flags3.kind) {
+        .lib => if (conf_comp.isDynamicLibrary()) return false,
+        .obj, .test_obj => {},
+        .exe, .@"test" => return false,
+    }
+    var module_graph: ModuleGraph = .empty;
+    var is_linked = false;
+    for (conf.steps, 0..) |*step, step_index| {
+        const image = step.extended.cast(conf, Configuration.Step.Compile) orelse continue;
+        switch (image.flags3.kind) {
+            .lib => if (!image.isDynamicLibrary()) continue,
+            .obj, .test_obj => continue,
+            .exe, .@"test" => {},
+        }
+        const image_index: Configuration.Step.Index = @fromBackingInt(@intCast(step_index));
+        const dependencies = try getCompileDependencies(arena, &module_graph, conf, image_index, false);
+        if (std.mem.findScalar(Configuration.Step.Index, dependencies, compile_index) == null) continue;
+        const uses_lld = image.flags2.use_lld.toBool() orelse
+            (image.flags2.use_llvm.toBool() orelse true or image.root_module.get(conf).root_source_file == .none);
+        if (uses_lld) return false;
+        is_linked = true;
+    }
+    return is_linked;
+}
 
 pub fn getCompileDependencies(
     arena: Allocator,

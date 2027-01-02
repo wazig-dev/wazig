@@ -415,7 +415,7 @@ pub fn addCases(cases: *Context, params: *const Context.CaseParameters, target: 
         ,
         .unwind = .any,
         .expect_panic = true,
-        .expect = if (target.os.tag == .windows and params.use_llvm != false)
+        .expect = if (target.os.tag == .windows and params.use_lld != false)
             // LLVM doesn't emit column info in the binary annotations for inlinee callees in PDBs,
             // so the first location has only a row.
             \\panic: oh no
@@ -474,7 +474,7 @@ pub fn addCases(cases: *Context, params: *const Context.CaseParameters, target: 
         .unwind = .any,
         .expect_panic = true,
         // This condition serves a similar purpose as in "inline panic".
-        .expect = if (target.os.tag == .windows and params.use_llvm != false)
+        .expect = if (target.os.tag == .windows and params.use_lld != false)
             \\panic: oh no
             \\source.zig:11: [address] in baz
             \\    @panic("oh no");

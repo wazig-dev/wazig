@@ -40,6 +40,7 @@ pub fn buildStaticLib(comp: *Compilation, prog_node: std.Progress.Node) BuildErr
         .emit_bin = true,
         .root_optimize_mode = comp.compilerRtOptMode(),
         .root_strip = comp.compilerRtStrip(),
+        .debug_format = comp.compilerRtDebugFormat(),
         .link_libc = true,
         .any_unwind_tables = unwind_tables != .none,
         // For WebAssembly, LLVM bitcode exposes libunwind's module-assembly exception tag as a

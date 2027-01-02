@@ -8514,6 +8514,7 @@ pub fn buildOutputFromZig(
         .emit_bin = true,
         .root_optimize_mode = optimize_mode,
         .root_strip = strip,
+        .debug_format = comp.compilerRtDebugFormat(),
         .link_libc = comp.config.link_libc,
         // Only our own backend can switch the thread-local variables of cooperative threads.
         .use_llvm = if (wasip3_mt) false else null,
@@ -8675,6 +8676,7 @@ pub fn build_crt_file(
         .emit_bin = true,
         .root_optimize_mode = comp.compilerRtOptMode(),
         .root_strip = comp.compilerRtStrip(),
+        .debug_format = comp.compilerRtDebugFormat(),
         .link_libc = false,
         .any_unwind_tables = comp.root_mod.unwind_tables != .none,
         .lto = switch (output_mode) {
@@ -8874,6 +8876,17 @@ pub fn compilerRtOptMode(comp: Compilation) std.lang.Optimize {
 /// compiler-rt, libcxx, libc, libunwind, etc.
 pub fn compilerRtStrip(comp: Compilation) bool {
     return comp.root_mod.strip;
+}
+
+/// This decides the format of debug info for all zig-provided libraries. `null` is the default. For Windows,
+/// that depends on the linker of the program, which the sub-compilation does not know.
+pub fn compilerRtDebugFormat(comp: Compilation) ?Config.DebugFormat {
+    if (comp.root_mod.resolved_target.result.ofmt != .coff or comp.config.use_lld) return null;
+    return switch (comp.config.debug_format) {
+        .strip, .code_view => null,
+        // Clang only supports the other one for ELF.
+        .dwarf => .{ .dwarf = .@"32" },
+    };
 }
 
 pub const EvalZigLlvmProcessDiagnostics = union(enum) {
