@@ -1,0 +1,61 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip x86_64-linux-none-incremental-selfhosted-new-nopic
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+#skip wasm32-wasi-none-incremental-llvm-old-nopic
+#skip aarch64-macos-incremental-selfhosted-old-pie
+#exe {
+-Mroot=main.zig
+#}
+#write main.zig {
+const sizes = @import("sizes.zig");
+const U = union(enum) { array: [sizes.temporary]u8, number: u8 };
+var global: U = .{ .number = 3 };
+fn local(index: usize) u8 {
+    var array: [sizes.local]u8 = undefined;
+    const ptr: *volatile u8 = &array[index];
+    ptr.* = 1;
+    return ptr.*;
+}
+fn temporary(ptr: *volatile U) u8 {
+    return switch (ptr.*) {
+        .array => |*array| array[1],
+        .number => |number| number,
+    };
+}
+pub fn main() u8 {
+    return local(sizes.local - 1) + temporary(&global);
+}
+#}
+#write sizes.zig {
+pub const local = 1000;
+pub const temporary = 1000;
+#}
+#update
+#check exit {
+4#}
+#write sizes.zig {
+pub const local = 1 << 24;
+pub const temporary = 1000;
+#}
+#update {
+too large for the instructions that change the stack pointer#}
+#check errors {
+main.zig:4:1: error: stack frame too large: 16777216 bytes
+#}
+#write sizes.zig {
+pub const local = 1000;
+pub const temporary = 1 << 24;
+#}
+#update
+#check errors {
+main.zig:10:1: error: stack frame too large: 16777225 bytes
+#}
+#write sizes.zig {
+pub const local = 2000;
+pub const temporary = 2000;
+#}
+#update
+#check exit {
+4#}

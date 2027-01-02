@@ -274,7 +274,7 @@ fn generateAttempt(
     isel.verify(false);
     for (split_lanes.items) |*param| {
         const air_inst_index, const lanes, const slot = .{ param[0], param[1], &param[2] };
-        slot.* = isel.initSplitLanesSlot(lanes);
+        slot.* = try isel.initSplitLanesSlot(lanes);
         isel.live_values.get(air_inst_index).?.setParent(&isel, .{ .stack_slot = slot.* });
     }
 
