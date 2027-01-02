@@ -184,20 +184,40 @@ fn addThreadLocal(
     exe.use_llvm = use_llvm;
     exe.pie = pie;
 
-    const run = b.addRunArtifact(exe);
-    run.expectExitCode(0);
-    run.expectStdOutEqual(
+    const expected_stdout =
         \\1122334455667788 0, 5 6 7 eight 6 5 6, 9 true, 5
         \\1122334455667788 0, 5 6 7 eight 6 5 6, 9 true, 5
         \\1 1, 6 6 7 changed 6 6 6, 1 true, 6
         \\
-    );
+    ;
+    const run = b.addRunArtifact(exe);
+    run.expectExitCode(0);
+    run.expectStdOutEqual(expected_stdout);
     run.skip_foreign_checks = true;
     test_step.dependOn(&run.step);
     addHeadersCheck(b, test_step, exe);
+    if (target.result.cpu.arch == .x86_64) addStripped(b, test_step, exe, expected_stdout);
+}
+
+/// GNU strip makes new program headers from the sections, but the program must stay the same.
+fn addStripped(b: *Build, test_step: *Build.Step, exe: *Build.Step.Compile, expected_stdout: []const u8) void {
+    if (b.graph.host.result.cpu.arch != .x86_64 or b.graph.host.result.os.tag != .linux) return;
+    // Only GNU strip has this name.
+    const strip_path = b.findProgram(.{ .names = &.{"x86_64-linux-gnu-strip"} }) orelse return;
+    const strip = b.addSystemCommand(&.{ strip_path, "-o" });
+    const stripped = strip.addOutputFileArg(exe.name);
+    strip.addArtifactArg(exe);
+    strip.expectExitCode(0);
+
+    const run = Build.Step.Run.create(b, b.fmt("run stripped {s}", .{exe.name}));
+    run.addFileArg(stripped);
+    run.expectExitCode(0);
+    run.expectStdOutEqual(expected_stdout);
+    test_step.dependOn(&run.step);
 }
 
 /// Older systems only find the program headers, and with them the thread-local variables, in the first segment.
+/// GNU strip and objcopy need sections at the start and end of some segments.
 fn addHeadersCheck(b: *Build, test_step: *Build.Step, compile: *Build.Step.Compile) void {
     const check = b.addExecutable(.{
         .name = "check-headers",
@@ -611,9 +631,10 @@ fn addDynamic(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget, u
 
     const run = b.addRunArtifact(exe);
     run.expectExitCode(0);
-    run.expectStdOutEqual("environ 1, library 5\n");
+    run.expectStdOutEqual("environ 1, library 5 39\n");
     run.skip_foreign_checks = true;
     test_step.dependOn(&run.step);
+    addStripped(b, test_step, exe, "environ 1, library 5 39\n");
 }
 
 /// The debug information has unused space between units, which readers must skip.
