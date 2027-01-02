@@ -16608,12 +16608,62 @@ __fp16 c_f16(__fp16 a) {
 #endif
 
 typedef struct {
+#ifdef __x86_64__
+    // Clang passes a struct with an `__fp16` in memory. GCC does not have that type.
+    _Float16 a;
+#else
     __fp16 a;
+#endif
 } f16_struct;
 f16_struct c_f16_struct(f16_struct a) {
     assert_or_panic(a.a == 12);
     return (f16_struct){34};
 }
+
+// With soft float, where `long double` has 8 bytes, LLVM crashes for two `_Float16` in one register.
+#if defined __x86_64__ && __SIZEOF_LONG_DOUBLE__ == 16
+// These return one of the two structs or unions. The other arguments show if it is in the wrong place.
+#define F16_MEMBERS(name, ...) \
+    typedef __VA_ARGS__ F16_##name; \
+    F16_##name c_f16_##name(int index, double a, F16_##name x, int b, F16_##name y, _Float16 c) { \
+        if (a != 1 || b != 2 || c != 3) return (F16_##name){0}; \
+        return index == 0 ? x : y; \
+    } \
+    F16_##name c_variadic_f16_##name(int index, ...) { \
+        va_list list; \
+        va_start(list, index); \
+        double a = va_arg(list, double); \
+        F16_##name x = va_arg(list, F16_##name); \
+        int b = va_arg(list, int); \
+        F16_##name y = va_arg(list, F16_##name); \
+        va_end(list); \
+        return c_f16_##name(index, a, x, b, y, 3); \
+    } \
+    F16_##name c_call_f16_##name( \
+        F16_##name (*f)(int, double, F16_##name, int, F16_##name, _Float16), \
+        F16_##name (*variadic)(int, ...), int index, F16_##name x \
+    ) { \
+        F16_##name v[2] = {0}; \
+        v[index] = x; \
+        return f ? f(index, 1, v[0], 2, v[1], 3) : variadic(index, 1.0, v[0], 2, v[1]); \
+    }
+F16_MEMBERS(1, struct { _Float16 a[1]; })
+F16_MEMBERS(2, struct { _Float16 a, b; })
+F16_MEMBERS(3, struct { _Float16 a[3]; })
+F16_MEMBERS(5, struct { _Float16 a[5]; })
+// A struct of 7 is missing because of a bug in clang: with optimizations, `va_arg` reads other values.
+F16_MEMBERS(8, struct { _Float16 a[8]; })
+F16_MEMBERS(9, struct { _Float16 a[9]; })
+F16_MEMBERS(f32, struct { float a; _Float16 b; })
+F16_MEMBERS(f32_f32, struct { float a, b; _Float16 c; })
+F16_MEMBERS(f64, struct { _Float16 a; double b; })
+F16_MEMBERS(i16, struct { _Float16 a; int16_t b; _Float16 c[3]; })
+F16_MEMBERS(i64, struct { _Float16 a; int64_t b; })
+F16_MEMBERS(nested, struct { struct { _Float16 a; struct { _Float16 b; } c[2]; } a[2]; })
+F16_MEMBERS(union_f32, union { _Float16 a[2]; float b; })
+F16_MEMBERS(union_i32, union { _Float16 a[2]; int32_t b; })
+F16_MEMBERS(union_5, union { _Float16 a[5]; _Float16 b; })
+#endif
 
 #if (defined __x86_64__ || defined __i386__) && !defined _MSC_VER
 typedef long double f80;

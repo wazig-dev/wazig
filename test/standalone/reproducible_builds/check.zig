@@ -9,14 +9,15 @@ const paths = [_][]const u8{ "app", "app.dSYM/Contents/Resources/DWARF/app" };
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
+    const command = args[3];
 
     var first: [paths.len][]const u8 = undefined;
     for (thread_options, 0..) |threads, i| {
         // Compiler-rt has to be built first, which is much faster without optimization.
         const argv = try std.mem.concat(arena, []const u8, &.{
-            &.{ args[1], "build-exe", args[3], "-fno-llvm", "-fno-lld", "--debug-rt", threads, "-femit-bin=app" },
+            &.{ args[1], command, args[4], "-fno-llvm", "-fno-lld", "--debug-rt", threads, "-femit-bin=app" },
             &.{ "--zig-lib-dir", args[2], "--cache-dir", "cache" },
-            @ptrCast(args[4..]),
+            @ptrCast(args[5..]),
         });
         for (paths) |path| Io.Dir.cwd().deleteFile(init.io, path) catch |err| switch (err) {
             error.FileNotFound => {},
@@ -27,7 +28,8 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("{s}", .{result.stderr});
             return error.TestFailed;
         }
-        var has_error_set = false;
+        // `app.zig` has the error set.
+        var has_error_set = !std.mem.eql(u8, command, "build-exe");
         for (paths, &first) |path, *expected| {
             const contents = Io.Dir.cwd().readFileAlloc(init.io, path, arena, .unlimited) catch |err| switch (err) {
                 error.FileNotFound => "",

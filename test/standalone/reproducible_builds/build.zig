@@ -20,16 +20,15 @@ pub fn build(b: *std.Build) void {
         &.{ "-target", "x86_64-windows" },
         &.{ "-target", "wasm32-wasi" },
     }) |args| {
-        const run = b.addRunArtifact(check);
-        run.addFileArg(.zig_exe);
-        run.addDirectoryArg(.zig_lib);
-        run.addFileArg(b.path("app.zig"));
-        run.addArgs(args);
-        run.setCwd(b.tmpPath());
-        run.has_side_effects = true;
-        run.expectExitCode(0);
-        test_step.dependOn(&run.step);
+        addCheck(b, check, "build-exe", b.path("app.zig"), args);
     }
+
+    // Many functions with loops and with variables that have short names. The compiler leaves unused memory after such
+    // a name, which is different in each run.
+    addCheck(b, check, "test", b.path("../../behavior/vector_elementwise.zig"), &.{
+        "-target",       "x86_64-linux",         "--test-no-exec",
+        "--test-filter", "compare all elements",
+    });
 
     // The linker gets the objects in the order of the C files, and prefers the first weak definition.
     for ([_]bool{ false, true }) |use_new_linker| {
@@ -49,4 +48,23 @@ pub fn build(b: *std.Build) void {
         run.expectExitCode(1);
         test_step.dependOn(&run.step);
     }
+}
+
+fn addCheck(
+    b: *std.Build,
+    check: *std.Build.Step.Compile,
+    command: []const u8,
+    root_source_file: std.Build.LazyPath,
+    args: []const []const u8,
+) void {
+    const run = b.addRunArtifact(check);
+    run.addFileArg(.zig_exe);
+    run.addDirectoryArg(.zig_lib);
+    run.addArg(command);
+    run.addFileArg(root_source_file);
+    run.addArgs(args);
+    run.setCwd(b.tmpPath());
+    run.has_side_effects = true;
+    run.expectExitCode(0);
+    b.default_step.dependOn(&run.step);
 }

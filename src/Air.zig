@@ -2267,6 +2267,91 @@ pub fn unwrapSwitch(air: *const Air, switch_inst: Inst.Index) UnwrappedSwitch {
     };
 }
 
+/// Calls `visit(context, operand)` for each operand of `inst`, but not for the instructions in its bodies.
+///
+/// To look for an operand in all words of an instruction and of `extra` is not the same. Words with another
+/// meaning can look like one, and some of them are not the same each time that the compiler runs, such as the
+/// unused bytes after the name of a variable, and indexes of the `InternPool`.
+pub fn visitOperands(
+    air: *const Air,
+    zcu: *const Zcu,
+    inst: Inst.Index,
+    context: anytype,
+    comptime visit: fn (@TypeOf(context), Inst.Ref) void,
+) void {
+    const tag = air.instructions.items(.tag)[@backingInt(inst)];
+    const data = air.instructions.items(.data)[@backingInt(inst)];
+    const visitExtra = struct {
+        fn visitExtra(a: *const Air, c: @TypeOf(context), comptime T: type, index: u32) void {
+            const extra = a.extraData(T, index).data;
+            inline for (@typeInfo(T).@"struct".field_names) |name| {
+                if (@TypeOf(@field(extra, name)) == Inst.Ref) visit(c, @field(extra, name));
+            }
+        }
+    }.visitExtra;
+    const shape: Inline.Shape = Inline.shape(tag) orelse Forward.ownShape(tag) orelse switch (tag) {
+        .legalize_compiler_rt_call => {
+            for (air.unwrapCompilerRtCall(inst).args) |arg| visit(context, arg);
+            return;
+        },
+        .legalize_vec_store_elem => .pl_op_bin,
+        .legalize_vec_elem_val => .bin_op,
+        .work_item_id, .work_group_size, .work_group_id => .none,
+        .spirv_runtime_array_len => .ty_pl_struct_field,
+        else => unreachable, // only in AIR that Sema has not finished
+    };
+    switch (shape) {
+        .none, .ty, .arg, .ty_nav, .dbg_stmt, .repeat, .ty_pl_block, .ty_pl_dbg_inline_block => {},
+        .un_op => visit(context, data.un_op),
+        .bin_op => {
+            visit(context, data.bin_op.lhs);
+            visit(context, data.bin_op.rhs);
+        },
+        .ty_op => visit(context, data.ty_op.operand),
+        .atomic_load => visit(context, data.atomic_load.ptr),
+        .prefetch => visit(context, data.prefetch.ptr),
+        .reduce => visit(context, data.reduce.operand),
+        .br => visit(context, data.br.operand),
+        .ty_pl_bin => visitExtra(air, context, Bin, data.ty_pl.payload),
+        .ty_pl_struct_field => visitExtra(air, context, StructField, data.ty_pl.payload),
+        .ty_pl_field_parent_ptr => visitExtra(air, context, FieldParentPtr, data.ty_pl.payload),
+        .ty_pl_vector_cmp => visitExtra(air, context, VectorCmp, data.ty_pl.payload),
+        .ty_pl_cmpxchg => visitExtra(air, context, Cmpxchg, data.ty_pl.payload),
+        .ty_pl_union_init => visitExtra(air, context, UnionInit, data.ty_pl.payload),
+        .ty_pl_try_ptr => visitExtra(air, context, TryPtr, data.ty_pl.payload),
+        .ty_pl_aggregate_init => {
+            const len: usize = @intCast(data.ty_pl.ty.arrayLenIp(&zcu.intern_pool));
+            const elements: []const Inst.Ref = @ptrCast(air.extra.items[data.ty_pl.payload..][0..len]);
+            for (elements) |element| visit(context, element);
+        },
+        .ty_pl_shuffle_one => visit(context, air.unwrapShuffleOne(zcu, inst).operand),
+        .ty_pl_shuffle_two => {
+            const shuffle = air.unwrapShuffleTwo(zcu, inst);
+            visit(context, shuffle.operand_a);
+            visit(context, shuffle.operand_b);
+        },
+        .ty_pl_asm => {
+            const unwrapped_asm = air.unwrapAsm(inst);
+            for (unwrapped_asm.outputs) |output| visit(context, output);
+            for (unwrapped_asm.inputs) |input| visit(context, input);
+        },
+        .pl_op_bin => {
+            visit(context, data.pl_op.operand);
+            visitExtra(air, context, Bin, data.pl_op.payload);
+        },
+        .pl_op_atomic_rmw => {
+            visit(context, data.pl_op.operand);
+            visitExtra(air, context, AtomicRmw, data.pl_op.payload);
+        },
+        .pl_op_call => {
+            visit(context, data.pl_op.operand);
+            for (air.unwrapCall(inst).args) |arg| visit(context, arg);
+        },
+        // The items of a switch are constants.
+        .pl_op_cond_br, .pl_op_switch_br, .pl_op_try, .pl_op_name, .pl_op_immediate => visit(context, data.pl_op.operand),
+    }
+}
+
 pub const UnwrappedDbgInlineBlock = struct {
     func: InternPool.Index,
     body: []const Inst.Index,

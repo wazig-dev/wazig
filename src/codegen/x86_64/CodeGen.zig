@@ -183000,9 +183000,12 @@ fn splitType(self: *CodeGen, comptime parts_len: usize, ty: Type) ![parts_len]Ty
                 };
             },
             .float => .f32,
-            // If members of a union have an `f32` at the same offset, the last part can be only 4 bytes.
+            // If members of a union have an `f32` at the same offset, the last part can be only 4 bytes. With `f16`, it
+            // can also be 2 or 6 bytes.
             .float_combine, .sse => switch (@min(ty.abiSize(zcu) - part_i * 8, 8)) {
+                2 => .f16,
                 4 => .f32,
+                6 => try self.registerPartType(6),
                 8 => if (class == .sse) .f64 else try pt.arrayType(.{ .len = 2, .child = .f32_type }),
                 else => break,
             },
@@ -184579,7 +184582,9 @@ const Temp = struct {
                 .integer => try cg.registerPartType(@intCast(part_size)),
                 .sse, .float_combine => switch (part_size) {
                     else => unreachable,
+                    2 => .f16,
                     4 => .f32,
+                    6 => try cg.registerPartType(6),
                     8 => .f64,
                     16 => .vector_2_f64,
                     32 => .vector_4_f64,
