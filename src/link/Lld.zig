@@ -2033,6 +2033,7 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
         var component_error: []const u8 = undefined;
         var component_options: wasm_component.LinkComponentOptions = .{
             .exec_model = if (comp.config.output_mode == .Lib) .reactor else comp.config.wasi_exec_model,
+            .has_entry = wasm.entry_name != null,
             .wasi_version = if (target.os.tag == .wasip3) .p3 else .p2,
             .wit_source = wit_sources.wit_source,
             .wit_world = wasm.wit_world,

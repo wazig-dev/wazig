@@ -121,6 +121,8 @@ pub const WasiImport = struct {
 
 pub const LinkComponentOptions = struct {
     exec_model: std.builtin.WasiExecModel = .command,
+    /// Without one, a WIT world decides whether a command has `wasi:cli/run`.
+    has_entry: bool = true,
     wasi_version: WasiVersion = .p2,
     wit_source: ?[]const u8 = null,
     wit_world: ?[]const u8 = null,
@@ -417,6 +419,14 @@ fn exportsLiftedFunc(
         if (exportsFunc(core_iface, candidate)) return true;
     }
     return false;
+}
+
+/// Whether the module has the start of a command for this version of WASI.
+fn exportsRun(arena: Allocator, core_iface: *const adapter.core_imports.CoreInterface, version: WasiVersion) !bool {
+    return exportsLiftedFunc(arena, core_iface, switch (version) {
+        .p2 => "wasi:cli/run@0.2.6#run",
+        .p3 => "wasi:cli/run@0.3.0#run",
+    });
 }
 
 /// Name of a function that the encoded world exports and the module does not.
@@ -1127,16 +1137,12 @@ fn addMissingWasi(
             if (!ext.is_export and std.mem.eql(u8, ext.qualified_name, name) and hasImported(ext, imp)) break;
         } else try missing.append(arena, imp);
     }
-    // The version of WASI whose `wasi:cli/run` the module exports and the world does not.
-    const run_version: ?WasiVersion = for ([_]WasiVersion{ .p2, .p3 }) |version| {
-        const run = switch (version) {
-            .p2 => "wasi:cli/run@0.2.6",
-            .p3 => "wasi:cli/run@0.3.0",
-        };
-        if (!coreExportsInterface(core_iface, run)) continue;
-        for (world.decoded.externs) |ext| {
-            if (ext.is_export and std.mem.eql(u8, ext.qualified_name, run)) break;
-        } else break version;
+    // The version of WASI whose `wasi:cli/run` the module exports. If the world exports one, also of another version,
+    // the program starts with that.
+    const run_version: ?WasiVersion = for (world.decoded.externs) |ext| {
+        if (ext.is_export and std.mem.startsWith(u8, ext.qualified_name, "wasi:cli/run@")) break null;
+    } else for ([_]WasiVersion{ diag.opts.wasi_version, .p2, .p3 }) |version| {
+        if (try exportsRun(arena, core_iface, version)) break version;
     } else null;
     if (missing.items.len == 0 and run_version == null) return core_wasm;
 
@@ -1146,12 +1152,14 @@ fn addMissingWasi(
         .{ .exec_model = if (run_version == null) .reactor else .command },
         if (run_version) |version| version == .p3 else is_p3,
     );
-    // For versions of WASI that are not bundled.
-    var sources: std.ArrayList([]const u8) = .empty;
-    if (diag.opts.wit_source) |source| try sources.append(arena, source);
-    try sources.appendSlice(arena, diag.opts.component_types);
-    for (diag.opts.wit_deps) |source| try sources.append(arena, source.text);
-    wasi_world.other_sources = sources.items;
+    if (missing.items.len != 0) {
+        // For versions of WASI that are not bundled.
+        var sources: std.ArrayList([]const u8) = .empty;
+        if (diag.opts.wit_source) |source| try sources.append(arena, source);
+        try sources.appendSlice(arena, diag.opts.component_types);
+        for (diag.opts.wit_deps) |source| try sources.append(arena, source.text);
+        wasi_world.other_sources = sources.items;
+    }
     const wasi_payload = try encodeWorldForCore(arena, wasi_world, &missing_iface, diag);
     const extra: ComponentWorld = try .init(arena, pruneEncodedWorldForCore(arena, wasi_payload, &missing_iface), .utf8, false);
     const section_name = try std.fmt.allocPrint(arena, "component-type:{s}", .{world_name});
@@ -1305,7 +1313,13 @@ pub fn linkComponent(
         const world_name = shortWorldName(world.name);
         const section_name = try std.fmt.allocPrint(ar, "component-type:{s}", .{world_name});
         working_core = try embedCustomSection(ar, core_wasm, section_name, final_payload);
-        if (has_component_types) working_core = try addMissingWasi(ar, working_core, core_iface, world_name, final_payload, is_p3, &diag);
+        if (has_component_types) {
+            working_core = try addMissingWasi(ar, working_core, core_iface, world_name, final_payload, is_p3, &diag);
+        } else if (opts.exec_model == .command and opts.has_entry and try exportsRun(ar, core_iface, opts.wasi_version)) {
+            // `encodeWorldForCore` added the imports already. If the WIT files have only a part of an interface, that is a mistake.
+            const only_exports: adapter.core_imports.CoreInterface = .{ .imports = &.{}, .exports = core_iface.exports };
+            working_core = try addMissingWasi(ar, working_core, &only_exports, world_name, final_payload, is_p3, &diag);
+        }
         if (opts.string_encoding != .utf8) try addSelectedEncodings(ar, &string_encodings, opts, is_p3, gpa);
     } else if (existing_meta) |meta| {
         working_core = try addMissingWasi(ar, core_wasm, core_iface, meta.world_name, meta.payload, is_p3, &diag);
@@ -2584,6 +2598,115 @@ test "linkComponent: a program with the adapter and its own `wasi:cli/run`" {
         // `wasi:cli/run` of the adapter would call it.
         for (component.core_modules[1..]) |module| try testing.expect(std.mem.find(u8, module.data, "_start") == null);
     }
+}
+
+test "linkComponent: a command starts if its WIT world does not export `wasi:cli/run` (#711)" {
+    const testing = std.testing;
+    const app = "import store; }";
+    const run_p2 = "wasi:cli/run@0.2.6";
+    const run_p3 = "wasi:cli/run@0.3.0";
+    const old_run = "export wasi:cli/run@0.2.0; } package wasi:cli@0.2.0 { interface run { run: func() -> result; } }";
+    for ([_]struct {
+        version: WasiVersion = .p3,
+        exec_model: std.builtin.WasiExecModel = .command,
+        /// Follows `package a:b; interface store { f: func() -> u32; } world w {`.
+        wit: []const u8 = app,
+        /// Functions of the program.
+        runs: []const []const u8 = &.{run_p3 ++ "#run"},
+        has_entry: bool = true,
+        needs_adapter: bool = false,
+        /// Whether the world can also be from `--component-type`.
+        has_component_type: bool = true,
+        /// Of the component.
+        exports: []const []const u8 = &.{run_p3},
+        imports_store: bool = true,
+    }{
+        .{},
+        .{ .needs_adapter = true },
+        .{ .runs = &.{"[async-lift-stackful]" ++ run_p3 ++ "#run"} },
+        .{ .version = .p2, .runs = &.{run_p2 ++ "#run"}, .exports = &.{run_p2} },
+        .{ .version = .p2, .runs = &.{run_p2 ++ "#run"}, .exports = &.{run_p2}, .needs_adapter = true },
+        // The version of the target comes first.
+        .{ .runs = &.{ run_p2 ++ "#run", run_p3 ++ "#run" } },
+        .{ .version = .p2, .runs = &.{ run_p3 ++ "#run", run_p2 ++ "#run" }, .exports = &.{run_p2} },
+        // Another function.
+        .{ .runs = &.{run_p3 ++ "#runner"}, .exports = &.{} },
+        // Only what the program has for the target.
+        .{ .version = .p2, .runs = &.{run_p3 ++ "#run"}, .exports = &.{}, .has_component_type = false },
+        .{ .wit = "import store; export wasi:cli/run@0.3.0; }" },
+        .{ .wit = "import store; include wasi:cli/command@0.3.0; }" },
+        // An import is not enough.
+        .{ .wit = "import store; import wasi:cli/run@0.3.0; }" },
+        // The program starts with the version of its world.
+        .{
+            .version = .p2,
+            .wit = old_run,
+            .runs = &.{ run_p2 ++ "#run", "wasi:cli/run@0.2.0#run" },
+            .exports = &.{"wasi:cli/run@0.2.0"},
+            .imports_store = false,
+        },
+        .{ .exec_model = .reactor, .runs = &.{}, .exports = &.{} },
+        .{ .exec_model = .reactor, .runs = &.{}, .exports = &.{}, .needs_adapter = true },
+        // The world decides.
+        .{ .exec_model = .reactor, .exports = &.{}, .has_component_type = false },
+        .{ .has_entry = false, .exports = &.{}, .has_component_type = false },
+    }) |case| for ([_]bool{ false, true }) |is_component_type| {
+        if (is_component_type and !case.has_component_type) continue;
+        errdefer std.debug.print("{t}, {s}, from --component-type: {}\n", .{ case.version, case.wit, is_component_type });
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var imports: std.ArrayList(build_component.ExportTestImport) = .empty;
+        if (case.imports_store) try imports.append(arena, .{
+            .module = "a:b/store",
+            .field = "f",
+            .params = &.{},
+            .results = &.{.i32},
+        });
+        if (case.needs_adapter) try imports.append(arena, .{
+            .module = "wasi_snapshot_preview1",
+            .field = "proc_exit",
+            .params = &.{.i32},
+            .results = &.{},
+        });
+        const funcs = try arena.alloc(build_component.ExportTestFunc, case.runs.len);
+        for (funcs, case.runs) |*func, run| func.* = .{
+            .name = run,
+            .params = &.{},
+            .results = if (run[0] == '[') &.{} else &.{.i32},
+        };
+        const core = try adapter.adapter.stripComponentTypeSections(arena, try build_component.buildExportTestCoreWithOptions(
+            arena,
+            "package a:b; world w { }",
+            "w",
+            imports.items,
+            funcs,
+            .{ .export_memory = true },
+        ));
+
+        const source = try std.fmt.allocPrint(
+            arena,
+            "package a:b; interface store {{ f: func() -> u32; }} world w {{ {s}",
+            .{case.wit},
+        );
+        var options: LinkComponentOptions = .{
+            .exec_model = case.exec_model,
+            .has_entry = case.has_entry,
+            .wasi_version = case.version,
+        };
+        // A command always has the world `command` if only `--component-type` adds one.
+        if (is_component_type) {
+            options.component_types = &.{source};
+            options.wit_source = "package a:c; world empty { }";
+        } else options.wit_source = source;
+        const component = try loader.load(try linkComponent(arena, core, options), arena);
+        try testing.expectEqual(case.exports.len, component.exports.len);
+        for (case.exports, component.exports) |name, item| try testing.expectEqualStrings(name, item.name);
+        for (component.imports) |item| {
+            if (std.mem.eql(u8, item.name, "a:b/store")) break;
+        } else try testing.expect(!case.imports_store);
+    };
 }
 
 test "linkComponent: an adapter of the user with a post-return function" {

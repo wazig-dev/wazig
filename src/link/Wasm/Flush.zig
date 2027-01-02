@@ -2947,6 +2947,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         var component_error: []const u8 = undefined;
         const component_bytes = Wasm.component.linkComponent(gpa, binary_bytes.items, .{
             .exec_model = wasm.componentExecModel(),
+            .has_entry = wasm.entry_name != .none,
             .wasi_version = if (target.os.tag == .wasip3) .p3 else .p2,
             .wit_source = wit_sources.wit_source,
             .wit_world = wasm.wit_world,

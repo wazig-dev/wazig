@@ -729,6 +729,8 @@ fn addWorldItemsTests(
         .{ .os_tag = .wasip3 },
         .{ .os_tag = .wasip3, .use_lld = true },
         .{ .os_tag = .wasip3, .kind = .importer },
+        .{ .os_tag = .wasip3, .kind = .command },
+        .{ .os_tag = .wasip3, .kind = .command, .use_lld = true },
         .{ .os_tag = .wasip2 },
         .{ .os_tag = .wasip2, .use_lld = true },
         .{ .os_tag = .wasip2, .kind = .importer },
@@ -757,7 +759,8 @@ fn addWorldItemsTests(
         link_step.dependOn(&exe.step);
 
         if (case.kind == .command) {
-            const run = b.addRunArtifact(exe);
+            // The world does not export `wasi:cli/run`.
+            const run = if (case.os_tag == .wasip3) addRunPreview3(b, exe, null) else b.addRunArtifact(exe);
             run.expectStdOutEqual("started\nmain\n");
             run_step.dependOn(&run.step);
             continue;

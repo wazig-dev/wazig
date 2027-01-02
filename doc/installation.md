@@ -200,6 +200,8 @@ To build a component from your own WIT, pass `-mexec-model=reactor`, `-fwit-path
 | An asynchronous lift with a callback | `[async-lift]` before the plain name, plus `[callback][async-lift]` before the callback's plain name |
 | A stackful asynchronous lift | `[async-lift-stackful]` before the plain name |
 
+For a program with `main`, leave out `-mexec-model=reactor`. The component then also exports `wasi:cli/run`, which is what `wasmtime run` starts. Your world does not have to export it.
+
 Your WIT does not have to define the interfaces of WASI that the program or libc needs, because `wazig` brings WASI 0.2.6, 0.2.12, and 0.3.0. If your WIT defines a part of one of these packages, such as only `run` of `wasi:cli@0.3.0`, that part is used, and the interfaces and worlds that it lacks come from `wazig`. Each interface has to be complete, though: if yours lacks a function or a type that is needed, the build fails and names it.
 
 What is before the `#` is also the module of functions that the program imports, such as `example:math/ops@0.1.0` for `mul`. Functions that the world imports directly are in the module `$root`, and so are the functions of a resource that the world itself has.
