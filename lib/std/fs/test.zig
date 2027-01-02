@@ -2714,7 +2714,6 @@ test "write positional empty buffer" {
 }
 
 test "access smoke test" {
-    if (native_os.isWasi()) return error.SkipZigTest;
     if (native_os == .windows) return error.SkipZigTest;
     if (native_os == .openbsd) return error.SkipZigTest;
 

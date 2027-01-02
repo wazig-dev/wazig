@@ -1,4 +1,4 @@
-//! Uses the functions of Preview 1 without libc. On Preview 2 and 3, they are in `std/os/wasi`.
+//! Uses the functions of Preview 1, and `std.Io`, without libc. On Preview 2 and 3, they are in `std/os/wasi`.
 const builtin = @import("builtin");
 const std = @import("std");
 const wasi = std.os.wasi;
@@ -38,7 +38,23 @@ fn checkSocketFunctions(expected: wasi.errno_t, fd: wasi.fd_t) !void {
     try expectEqual(expected, wasi.sock_send(fd, &output, output.len, 0, &count));
 }
 
+/// In a folder that the program opened itself, this has to work as in `/files`.
+fn checkAccess() !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const files: std.Io.Dir = .{ .handle = files_fd };
+    try files.createDirPath(io, "folder/inner");
+    const folder = try files.openDir(io, "folder", .{});
+    defer folder.close(io);
+    try folder.writeFile(io, .{ .sub_path = "file", .data = "x" });
+    for ([_]std.Io.Dir.AccessOptions{ .{}, .{ .read = true }, .{ .write = true }, .{ .read = true, .write = true } }) |options| {
+        for ([_][]const u8{ "file", "inner" }) |path| try folder.access(io, path, options);
+        try std.testing.expectError(error.FileNotFound, folder.access(io, "missing", options));
+    }
+}
+
 pub fn main() !void {
+    try checkAccess();
+
     const file = try open(files_fd, "file", .{ .CREAT = true });
     for ([_]wasi.fd_t{ 0, 1, 2, files_fd, file }) |fd| try checkSocketFunctions(.NOTSOCK, fd);
     try expectEqual(.SUCCESS, wasi.fd_close(file));

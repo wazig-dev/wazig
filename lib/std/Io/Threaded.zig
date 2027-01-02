@@ -4529,8 +4529,20 @@ fn dirAccessWasi(
             rights.FD_READ = true;
         }
     }
-    if (options.write)
-        rights.FD_WRITE = true;
+    // For a folder that the program opened itself, Wasmtime leaves out `FD_WRITE`, and always reports
+    // `PATH_CREATE_FILE`. So ask it to create a folder without a name, which never works. Only these two errors say
+    // that the folder is read-only. For a folder that is not, the error depends on the host.
+    // Other hosts only report the rights that `dirOpenDirWasi` asked for, which are not `FD_WRITE` and `FD_SYNC`.
+    // Wasmtime reports `FD_SYNC` anyway. Without it, `FD_WRITE` is really missing.
+    if (options.write and !directory.fs_rights_inheriting.FD_WRITE) {
+        const is_writable = native_os == .wasi and directory.fs_rights_inheriting.PATH_CREATE_FILE and
+            directory.fs_rights_inheriting.FD_SYNC and
+            switch (wasi.path_create_directory(dir.handle, "", 0)) {
+                .PERM, .ROFS => false,
+                else => true,
+            };
+        if (!is_writable) return error.AccessDenied;
+    }
 
     // No validation for execution.
 
