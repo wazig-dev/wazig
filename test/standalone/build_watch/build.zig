@@ -8,7 +8,8 @@
 //! changes. In the test `wit`, the WIT files of a component change.
 //!
 //! In the test `new_inputs`, files change while a build runs that uses them for the first time. In the test
-//! `configuration`, `build.zig` has an error, at the start and later.
+//! `configuration`, `build.zig` has an error, at the start and later. In the test `saves`, somebody saves a file again
+//! and again, each time right after the last output.
 //!
 //! In the test `refused`, `zig build` shows the message of a compiler that refuses its arguments, also
 //! if the compiler ends before `zig build` has written to it.
@@ -33,10 +34,12 @@ pub fn build(b: *std.Build) void {
     const main = addProgram(b, "main", b.path("main.zig"));
     const maker = addProgram(b, "maker", std.Build.LazyPath.zig_lib.path(b, "compiler/Maker.zig"));
     const compiler = addProgram(b, "compiler", b.path("compiler.zig"));
-    for ([_][]const u8{ "watch", "server", "library", "old_linker", "run", "macho", "wit", "new_inputs", "configuration", "refused", "exit", "max_rss", "dll" }) |test_name| {
+    for ([_][]const u8{ "watch", "server", "library", "old_linker", "run", "macho", "wit", "new_inputs", "configuration", "saves", "refused", "exit", "max_rss", "dll" }) |test_name| {
         if (std.mem.eql(u8, test_name, "old_linker") and builtin.os.tag != .linux) continue;
         // There, changes are lost while a build runs.
-        const changes_during_build = std.mem.eql(u8, test_name, "new_inputs") or std.mem.eql(u8, test_name, "configuration");
+        const changes_during_build = for ([_][]const u8{ "new_inputs", "configuration", "saves" }) |name| {
+            if (std.mem.eql(u8, test_name, name)) break true;
+        } else false;
         if (changes_during_build and builtin.os.tag == .macos) continue;
         if (std.mem.eql(u8, test_name, "dll") and builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) continue;
         const run = b.addRunArtifact(main);

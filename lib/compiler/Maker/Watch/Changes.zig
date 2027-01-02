@@ -1,10 +1,12 @@
 //! Compares the timestamps of inputs with the time when the steps ran, to find changes that
 //! - nothing noticed, because the directory was not watched yet: it was used for the first time by the last
 //!   build, or the program just started, or `build.zig` changed. Then the step runs again.
-//! - steps made themselves. Then they do not run again and again.
+//! - steps made themselves. Then they do not run again and again. Timestamps cannot tell this, because somebody else can
+//!   save a file at the same time. So see `Memory` for the files that already changed during the build before.
 
 const Changes = @This();
 
+const builtin = @import("builtin");
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -30,43 +32,236 @@ histories: std.array_hash_map.Auto(Step.Index, History) = .empty,
 current: ?Time = null,
 /// For the step of the last call of `addNewInput`.
 search: ?struct { Step.Index, Search } = null,
-arena: std.heap.ArenaAllocator.State = .{},
-/// The result of `getWriters`. Allocated in `arena`.
-writers: ?[]const Period = null,
 /// What is at each path, or null if nothing is there.
 directories: std.array_hash_map.Custom(Cache.Path, ?Stat, Cache.Path.TableAdapter, false) = .empty,
 
 pub const StepSet = std.array_hash_map.Auto(Step.Index, void);
 const Hash = std.crypto.auth.siphash.SipHash128(1, 3);
-/// For `History.count`.
-const max_count = 15;
+/// For `Memory.File.count`. It is that high because somebody else could save a file each time while the same step runs, for
+/// example a script that waits for its output. To build too often is better than to miss a change.
+const max_count = 100;
 
 pub const Error = Allocator.Error || Io.Cancelable;
 
-/// The inputs of a step that changed during the builds before, since the last change that was certainly not made
-/// by a step.
-pub const History = struct {
-    /// Null if there was no change.
+/// The inputs of a step that changed during the last builds.
+const History = struct {
+    /// Null if there was no change, or if somebody else changed something.
     contents: ?[Hash.mac_length]u8 = null,
-    /// How many times in a row the step ran again because builds changed them to something else. Starts that were
-    /// delayed only count if nothing else happened for that time.
-    count: u8 = 0,
-    /// How many of these runs in a row did not change the contents.
+    /// How many runs in a row changed something, but not the contents.
     same_count: u8 = 0,
     /// Whether the next run of the step is one of these runs.
     runs_again: bool = false,
-    /// Whether some of the last changes were at a time when no step ran that can have made them.
-    has_others: bool = false,
+    /// The metadata of the files when no timestamp told what changed.
+    metadata: ?[Hash.mac_length]u8 = null,
+    /// How many times in a row that was so, each time with other metadata.
+    metadata_count: u8 = 0,
     has_warned: bool = false,
-    /// Since the warning, the files that steps change each time. Changes of others come from somebody else.
-    usual_files: Files = .{},
     /// `start` of the step that the rest is about.
     start: i64 = 0,
+};
 
-    fn resetCount(history: *History) void {
-        if (!history.has_warned) history.count = 0;
+/// What the last builds changed. It is kept when `build.zig` changes.
+///
+/// To find out if a step changes a file, its metadata is read before and after the step runs. But only for files that
+/// already changed during the build before, because that would take long if there are many.
+pub const Memory = struct {
+    configuration: History = .{},
+    mutex: Io.Mutex = .init,
+    /// The keys are the result of `hashPath`.
+    files: std.array_hash_map.Auto(u64, File) = .empty,
+
+    /// For `File.writer`.
+    const configuration_writer: Step.Index = @fromBackingInt(std.math.maxInt(u32));
+
+    const File = struct {
+        /// `sub_path` is allocated with `gpa`.
+        path: Cache.Path,
+        /// Whether this is for the names in a directory.
+        is_list: bool,
+        /// After the last build.
+        last: State,
+        /// Right after the last step that changed it. Null if none did during this build.
+        after: ?State = null,
+        /// The last step that changed it.
+        writer: Step.Index = configuration_writer,
+        /// Whether this step also ran during this build, and did not change it.
+        was_kept: bool = false,
+        /// How many times in a row a step changed it, in builds that only started because of such changes. Builds without
+        /// that step do not count.
+        count: u8 = 0,
+        /// Whether it is not known yet if steps change it.
+        is_new: bool = true,
+    };
+
+    /// A hash of the metadata.
+    const State = enum(u64) {
+        missing = 0,
+        _,
+
+        fn init(stat: ?Stat) State {
+            const s = stat orelse return .missing;
+            var hasher: std.hash.Wyhash = .init(0);
+            std.hash.autoHash(&hasher, s.inode);
+            std.hash.autoHash(&hasher, s.size);
+            std.hash.autoHash(&hasher, s.mtime.nanoseconds);
+            // On Windows, a virus scanner also changes this, mostly some milliseconds after the file was written.
+            if (builtin.os.tag != .windows) std.hash.autoHash(&hasher, s.ctime.nanoseconds);
+            return @fromBackingInt(hasher.final());
+        }
+
+        fn read(io: Io, path: Cache.Path) Io.Cancelable!State {
+            return .init(try statFile(io, path.root_dir.handle, path.subPathOrDot()));
+        }
+    };
+
+    /// The files before a step runs.
+    pub const Snapshot = struct {
+        states: std.array_hash_map.Auto(u64, State) = .empty,
+        /// For directories. The keys are the result of `hashPath`.
+        names: std.array_hash_map.Auto(u64, void) = .empty,
+
+        pub fn deinit(snapshot: *Snapshot, gpa: Allocator) void {
+            snapshot.states.deinit(gpa);
+            snapshot.names.deinit(gpa);
+        }
+    };
+
+    pub fn deinit(memory: *Memory, gpa: Allocator) void {
+        memory.clear(gpa);
+        memory.files.deinit(gpa);
+    }
+
+    fn clear(memory: *Memory, gpa: Allocator) void {
+        while (memory.files.count() > 0) memory.removeAt(gpa, memory.files.count() - 1);
+    }
+
+    fn removeAt(memory: *Memory, gpa: Allocator, index: usize) void {
+        gpa.free(memory.files.values()[index].path.sub_path);
+        memory.files.swapRemoveAt(index);
+    }
+
+    /// Returns null if it is already there. Sets `path` and `is_list`.
+    fn add(memory: *Memory, gpa: Allocator, directory: Cache.Path, name: []const u8, file: File) Allocator.Error!?*File {
+        const gop = try memory.files.getOrPut(gpa, hashPath(directory, name));
+        if (gop.found_existing) return null;
+        errdefer _ = memory.files.pop();
+        const is_list = std.mem.eql(u8, name, ".");
+        gop.value_ptr.* = file;
+        gop.value_ptr.is_list = is_list;
+        gop.value_ptr.path = .{
+            .root_dir = directory.root_dir,
+            .sub_path = if (is_list or name.len == 0)
+                try gpa.dupe(u8, directory.sub_path)
+            else
+                try Io.Dir.path.join(gpa, &.{ directory.sub_path, name }),
+        };
+        return gop.value_ptr;
+    }
+
+    /// Call this right before a step runs.
+    pub fn takeSnapshot(memory: *Memory, io: Io, gpa: Allocator) Error!Snapshot {
+        try memory.mutex.lock(io);
+        defer memory.mutex.unlock(io);
+        var snapshot: Snapshot = .{};
+        errdefer snapshot.deinit(gpa);
+        for (memory.files.keys(), memory.files.values()) |key, file| {
+            try snapshot.states.put(gpa, key, try .read(io, file.path));
+            if (!file.is_list) continue;
+            const directory = try openDirectory(io, file.path) orelse continue;
+            defer directory.close(io);
+            var it = directory.iterate();
+            while (try nextEntry(io, &it)) |entry| try snapshot.names.put(gpa, hashPath(file.path, entry.name), {});
+        }
+        return snapshot;
+    }
+
+    /// Call this right after a step ran.
+    fn compare(
+        memory: *Memory,
+        io: Io,
+        gpa: Allocator,
+        snapshot: *const Snapshot,
+        writer: Step.Index,
+        /// False if there was nothing to do.
+        has_run: bool,
+        /// If a program runs for a long time, it is normal that somebody saves a file each time.
+        is_slow: bool,
+    ) Error!void {
+        try memory.mutex.lock(io);
+        defer memory.mutex.unlock(io);
+        for (snapshot.states.keys(), snapshot.states.values()) |key, before| {
+            const file = memory.files.getPtr(key) orelse continue;
+            const after: State = try .read(io, file.path);
+            if (after == before) {
+                if (has_run and file.writer == writer) file.was_kept = true;
+                continue;
+            }
+            // Otherwise, a step that ran at the same time changed it, and nothing did after that.
+            if (file.after != after) {
+                file.after = after;
+                file.writer = writer;
+            }
+            if (is_slow) file.count = 0;
+            if (!file.is_list) continue;
+            // The step can use another name each time.
+            const path = file.path;
+            const count = file.count;
+            const directory = try openDirectory(io, path) orelse continue;
+            defer directory.close(io);
+            var it = directory.iterate();
+            while (try nextEntry(io, &it)) |entry| {
+                if (snapshot.names.contains(hashPath(path, entry.name))) continue;
+                const new = try memory.add(gpa, path, entry.name, .{
+                    .path = undefined,
+                    .is_list = undefined,
+                    .last = .missing,
+                    .writer = writer,
+                    .count = count,
+                    .is_new = false,
+                }) orelse continue;
+                new.after = try .read(io, new.path);
+            }
+        }
+    }
+
+    pub fn compareConfiguration(memory: *Memory, io: Io, gpa: Allocator, snapshot: *const Snapshot) Error!void {
+        return memory.compare(io, gpa, snapshot, configuration_writer, true, false);
+    }
+
+    /// Somebody can save a file each time when an earlier step is done. Then it looks as if this step changes it. To find
+    /// out, it starts later than usual after some builds.
+    fn isInDoubt(memory: *Memory, io: Io, writer: Step.Index) Io.Cancelable!bool {
+        try memory.mutex.lock(io);
+        defer memory.mutex.unlock(io);
+        for (memory.files.values()) |file| {
+            if (file.writer == writer and file.count >= 5 and file.count < 10) return true;
+        }
+        return false;
     }
 };
+
+pub fn hashPath(directory: Cache.Path, name: []const u8) u64 {
+    var hasher: std.hash.Wyhash = .init(0);
+    for ([_][]const u8{ directory.root_dir.path orelse "", directory.sub_path, name }) |part| {
+        hasher.update(part);
+        hasher.update(&.{0});
+    }
+    return hasher.final();
+}
+
+fn openDirectory(io: Io, path: Cache.Path) Io.Cancelable!?Io.Dir {
+    return path.root_dir.handle.openDir(io, path.subPathOrDot(), .{ .iterate = true }) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => return null,
+    };
+}
+
+fn nextEntry(io: Io, it: *Io.Dir.Iterator) Io.Cancelable!?Io.Dir.Entry {
+    return it.next(io) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => return null,
+    };
+}
 
 /// In nanoseconds. Not related to the timestamps of files.
 pub fn now(io: Io) i64 {
@@ -129,17 +324,36 @@ fn fileSystemTime(cache: *const Cache) Io.Cancelable!?Io.Timestamp {
 
 /// Call this right before the step looks at its inputs. If a step that it depends on has just written files, they can
 /// have the same timestamp as changes after the start. So this waits for the next one, mostly for about 1 ms.
-pub fn startStep(maker: *const Maker, step_index: Step.Index) Io.Cancelable!void {
+pub fn startStep(maker: *const Maker, step_index: Step.Index) Io.Cancelable!Memory.Snapshot {
+    const io = maker.graph.io;
     const step = maker.stepByIndex(step_index);
-    const has_new_files = now(maker.graph.io) - lastWrite(maker, step_index) < precise;
+    if (step.extended == .run and try maker.watch_memory.isInDoubt(io, step_index))
+        try io.sleep(.fromMilliseconds(250), .awake);
+    const has_new_files = now(io) - lastWrite(maker, step_index) < precise;
     step.file_system_start = if (has_new_files) try nextFileSystemTime(&maker.graph.cache) else 0;
-    step.start = now(maker.graph.io);
+    var snapshot: Memory.Snapshot = .{};
+    if (canWriteInputs(step)) snapshot = maker.watch_memory.takeSnapshot(io, maker.gpa) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        error.OutOfMemory => .{}, // The changes count as those of somebody else.
+    };
+    step.start = now(io);
+    return snapshot;
 }
 
-/// Call this when the step is done.
-pub fn endStep(maker: *const Maker, step_index: Step.Index) void {
+/// Call this when the step is done. `has_run` is false if one that it depends on failed.
+pub fn endStep(maker: *const Maker, step_index: Step.Index, snapshot: *const Memory.Snapshot, has_run: bool) Io.Cancelable!void {
+    const io = maker.graph.io;
     const step = maker.stepByIndex(step_index);
-    step.end = if (canWriteInputs(step)) now(maker.graph.io) else lastWrite(maker, step_index);
+    if (!canWriteInputs(step)) {
+        step.end = lastWrite(maker, step_index);
+        return;
+    }
+    step.end = now(io);
+    const is_slow = step.end - step.start > 5 * std.time.ns_per_s;
+    maker.watch_memory.compare(io, maker.gpa, snapshot, step_index, has_run and !step.result_cached, is_slow) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        error.OutOfMemory => {},
+    };
 }
 
 /// When the last of the steps was done that this one depends on, also through others, and that can write files.
@@ -184,65 +398,52 @@ const Stat = struct {
     /// the link and what it leads to.
     ctime: Io.Timestamp,
     mtime: Io.Timestamp,
-};
-
-/// If there are more than it can have, `contains` is always true.
-const Files = struct {
-    hashes: [8]u64 = undefined,
-    len: usize = 0,
-
-    fn hash(path: Cache.Path, name: []const u8) u64 {
-        var hasher: std.hash.Wyhash = .init(0);
-        for ([_][]const u8{ path.root_dir.path orelse "", path.sub_path, name }) |part| {
-            hasher.update(part);
-            hasher.update(&.{0});
-        }
-        return hasher.final();
-    }
-
-    fn add(files: *Files, file: u64) void {
-        if (files.len < files.hashes.len) files.hashes[files.len] = file;
-        files.len +|= 1;
-    }
-
-    fn contains(files: *const Files, file: u64) bool {
-        return files.len > files.hashes.len or std.mem.findScalar(u64, files.hashes[0..files.len], file) != null;
-    }
+    inode: Io.File.INode,
+    size: u64,
 };
 
 /// Looks for changes after a step started.
 const Search = struct {
     is_configuration: bool,
     period: Period,
-    /// When the steps ran that may have made the changes.
-    writers: []const Period = &.{},
-    usual_files: ?*const Files = null,
+    /// To find out who made the changes.
+    memory: ?*Memory = null,
+    /// Without it, a file of `memory` only has to be another one than after the last build.
+    use_timestamps: bool = true,
     any: bool = false,
-    /// The files that changed at the time of `writers`.
-    files: Files = .{},
-    /// Whether there are changes at another time, or of a file that is not in `usual_files`.
+    /// Whether somebody else changed a file.
     any_others: bool = false,
-
-    fn add(s: *Search, stat: Stat, path: Cache.Path, name: []const u8) void {
-        var has_changed = false;
-        var is_other = false;
-        for ([_]Io.Timestamp{ stat.ctime, stat.mtime }) |timestamp| {
-            if (!s.period.contains(timestamp)) continue;
-            has_changed = true;
-            for (s.writers) |period| {
-                if (period.contains(timestamp)) break;
-            } else is_other = true;
-        }
-        if (!has_changed) return;
-        s.any = true;
-        const file = Files.hash(path, name);
-        if (!is_other) s.files.add(file);
-        if (s.usual_files) |usual| {
-            if (!usual.contains(file)) is_other = true;
-        }
-        if (is_other) s.any_others = true;
-    }
+    /// Whether a step or somebody else changed a file.
+    any_unknown: bool = false,
+    /// The lowest `Memory.File.count` of the changes that steps made.
+    count: u8 = std.math.maxInt(u8),
 };
+
+/// `stat` is null if the file does not exist. Then `timestamps` are those of the directory.
+fn addStat(c: *Changes, s: *Search, directory: Cache.Path, name: []const u8, timestamps: Stat, stat: ?Stat) Allocator.Error!void {
+    if (s.use_timestamps and !s.period.contains(timestamps.ctime) and !s.period.contains(timestamps.mtime)) return;
+    const memory = s.memory orelse {
+        s.any = true;
+        return;
+    };
+    const state: Memory.State = .init(stat);
+    const new = try memory.add(c.maker.gpa, directory, name, .{
+        .path = undefined,
+        .is_list = undefined,
+        .last = state,
+    });
+    const file = new orelse memory.files.getPtr(hashPath(directory, name)).?;
+    if (file.is_new) {
+        s.any_unknown = true;
+    } else if (file.after == state) {
+        // Nobody waits for an output of `build.zig`, so 15 times are enough.
+        const extra: u8 = if (file.writer == Memory.configuration_writer) max_count - 15 else 0;
+        s.count = @min(s.count, file.count +| extra);
+    } else if (file.after != null or file.last != state) {
+        s.any_others = true;
+    } else return;
+    s.any = true;
+}
 
 pub fn deinit(c: *Changes) void {
     const gpa = c.maker.gpa;
@@ -252,17 +453,12 @@ pub fn deinit(c: *Changes) void {
     c.postponed.deinit(gpa);
     c.histories.deinit(gpa);
     c.directories.deinit(gpa);
-    c.arena.promote(gpa).deinit();
 }
 
 /// The metadata that was read before can be out of date now.
 pub fn reset(c: *Changes) void {
     c.current = null;
     c.search = null;
-    c.writers = null;
-    var arena = c.arena.promote(c.maker.gpa);
-    _ = arena.reset(.free_all);
-    c.arena = arena.state;
     c.directories.clearRetainingCapacity();
 }
 
@@ -304,7 +500,7 @@ pub fn addSuspect(c: *Changes, step_index: Step.Index) Allocator.Error!void {
     try c.suspects.put(c.maker.gpa, step_index, {});
 }
 
-/// Steps come after the ones that they depend on.
+/// Call this before `judge`. Steps come after the ones that they depend on.
 pub fn sortSuspects(c: *Changes) void {
     const Order = struct {
         c: *const Changes,
@@ -315,78 +511,58 @@ pub fn sortSuspects(c: *Changes) void {
         }
     };
     c.suspects.sort(Order{ .c = c });
-}
-
-/// Returns when the steps ran that may have changed inputs. A step can also write the input of one that does not depend
-/// on it. They are in order, and do not overlap.
-fn getWriters(c: *Changes) Error![]const Period {
-    if (c.writers) |writers| return writers;
-    const current = try c.getCurrent();
-    var arena = c.arena.promote(c.maker.gpa);
-    defer c.arena = arena.state;
-    var periods: std.ArrayList(Period) = .empty;
-    try periods.append(arena.allocator(), current.periodOf(c.maker.stepByIndex(c.configurationIndex())));
-    for (c.maker.step_stack.keys()) |step_index| {
-        const step = c.maker.stepByIndex(step_index);
-        if (canWriteInputs(step)) try periods.append(arena.allocator(), current.periodOf(step));
+    for (c.maker.watch_memory.files.values()) |*file| {
+        if (file.after != null) file.count +|= 1 else if (file.was_kept) file.count = 0;
     }
-    std.mem.sort(Period, periods.items, {}, Period.lessThan);
-    var len: usize = 0;
-    for (periods.items) |period| {
-        if (len > 0 and period.start.nanoseconds <= periods.items[len - 1].end.nanoseconds) {
-            const end = &periods.items[len - 1].end;
-            end.nanoseconds = @max(end.nanoseconds, period.end.nanoseconds);
-        } else {
-            periods.items[len] = period;
-            len += 1;
-        }
-    }
-    c.writers = periods.items[0..len];
-    return c.writers.?;
 }
 
 /// For a change that was certainly not made by a step.
 pub fn addOther(c: *Changes, step_index: Step.Index) void {
+    // The steps can be others now.
+    if (c.isConfiguration(step_index)) c.maker.watch_memory.clear(c.maker.gpa);
     const history = c.getHistory(step_index) orelse return;
     history.contents = null;
-    history.resetCount();
-}
-
-/// Nothing changed for a while.
-pub fn countDelayed(c: *Changes) void {
-    for (c.delayed.keys()) |step_index| {
-        if (c.getHistory(step_index)) |history| history.count += 1;
-    }
 }
 
 fn getHistory(c: *Changes, step_index: Step.Index) ?*History {
-    return if (c.isConfiguration(step_index)) c.maker.configuration_history else c.histories.getPtr(step_index);
+    return if (c.isConfiguration(step_index)) &c.maker.watch_memory.configuration else c.histories.getPtr(step_index);
 }
 
 /// Call this after `judge` was called for all suspects. `is_last` tells if none of them has to run again because of it.
-pub fn finish(c: *Changes, is_last: bool) void {
-    // Before that, the histories are necessary: steps can also change the inputs of each other in turn.
+pub fn finish(c: *Changes, is_last: bool) Io.Cancelable!void {
+    const gpa = c.maker.gpa;
+    const memory = c.maker.watch_memory;
+    // Before that, all of it is necessary: steps can also change the inputs of each other in turn.
     if (is_last) {
         // The inputs of the other steps that ran did not change.
-        if (c.suspects.contains(c.configurationIndex()) or
-            c.maker.configuration_history.start == c.maker.configuration_start.?.now)
-        {
-            c.maker.configuration_history.resetCount();
-        } else {
-            c.maker.configuration_history.* = .{};
-        }
+        const configuration = &memory.configuration;
+        if (!c.suspects.contains(c.configurationIndex()) and configuration.start != c.maker.configuration_start.?.now)
+            configuration.* = .{};
+        configuration.metadata_count = 0;
         var i = c.histories.count();
         while (i > 0) {
             i -= 1;
             const step_index = c.histories.keys()[i];
             const history = &c.histories.values()[i];
-            if (c.suspects.contains(step_index) or history.start == c.maker.stepByIndex(step_index).start) {
-                history.resetCount();
-            } else {
-                c.histories.swapRemoveAt(i);
-                c.removeWaiting(step_index);
-            }
+            history.metadata_count = 0;
+            if (c.suspects.contains(step_index) or history.start == c.maker.stepByIndex(step_index).start) continue;
+            c.histories.swapRemoveAt(i);
+            c.removeWaiting(step_index);
         }
+    }
+    var i = memory.files.count();
+    while (i > 0) {
+        i -= 1;
+        const file = &memory.files.values()[i];
+        // After the warning, the next builds also are about it.
+        if (is_last and file.count < max_count) {
+            memory.removeAt(gpa, i);
+            continue;
+        }
+        file.last = try .read(c.maker.graph.io, file.path);
+        file.after = null;
+        file.was_kept = false;
+        file.is_new = false;
     }
     c.suspects.clearRetainingCapacity();
     c.reset();
@@ -398,20 +574,19 @@ fn removeWaiting(c: *Changes, step_index: Step.Index) void {
     _ = c.postponed.swapRemove(step_index);
 }
 
-/// Returns whether the step has to run again now, or adds it to `delayed` or `postponed`.
+/// Returns whether the step has to run again now, or adds it to `delayed` or `postponed`. It only does the latter if steps
+/// made the last changes. If that is not known, the step runs again.
 ///
-/// If only steps can have changed its inputs, and the contents are the same as before the step ran, it does not have
-/// to. But somebody else could also have changed them while it ran, and then changed them back after it read them. So
-/// the same has to happen in two more runs, the second one when nothing else changes.
+/// If the contents are the same as before the step ran, it does not have to. But somebody else could also have changed them
+/// while it ran, and then changed them back after it read them. So the same has to happen in two more runs, the second one
+/// when nothing else changes.
 ///
-/// If the contents are others each time, a step could do that, and it would never end. But somebody else could
-/// also change the inputs each time while the steps run. So try it some more times when nothing else changes. That is
-/// also so if no step can have done it, because a file server can have another clock.
+/// If the contents are others each time, it would never end. So it stops after many builds, the last ones when nothing else
+/// changes.
 pub fn judge(c: *Changes, w: *Watch, step_index: Step.Index) Error!bool {
     const gpa = c.maker.gpa;
     var search = try c.startSearch(step_index);
-    search.writers = try c.getWriters();
-    const current = c.current.?;
+    search.memory = c.maker.watch_memory;
 
     if (!c.isConfiguration(step_index)) {
         const gop = try c.histories.getOrPut(gpa, step_index);
@@ -419,48 +594,57 @@ pub fn judge(c: *Changes, w: *Watch, step_index: Step.Index) Error!bool {
     }
     const history = c.getHistory(step_index).?;
     const step = c.maker.stepByIndex(step_index);
-    if (history.has_warned) search.usual_files = &history.usual_files;
     const has_run = history.start != step.start;
+    history.start = step.start;
     if (has_run) c.removeWaiting(step_index);
+
     var hash: Hash = .init(&@splat(0));
-    var changed_path: ?Cache.Path = null;
-    for (step.inputs.table.keys(), step.inputs.table.values()) |path, *files| {
-        if (!w.mayHaveChanged(path)) continue;
-        search.any = false;
-        try c.find(path, files.items, &search);
-        if (!search.any) continue;
-        changed_path = path;
-        try c.hashFiles(path, files.items, &search, &hash);
-    }
-    // For example, a program opened a file for writing but wrote nothing, or it changed before the step started, or a
-    // file server has another clock. Then the metadata tells if there was a change since the last time.
-    const only_metadata = changed_path == null;
-    if (only_metadata) {
-        hash.update("metadata");
+    const path = try c.findChanges(w, step, &search, &hash) orelse path: {
+        // For example, a program opened a file for writing but wrote nothing, or it changed before the step started, or a
+        // file server has another clock. Then the metadata tells if there was a change since the last time.
+        var any_directory = false;
         for (step.inputs.table.keys(), step.inputs.table.values()) |path, *files| {
             if (!w.mayHaveChanged(path)) continue;
-            changed_path = path;
+            any_directory = true;
             try c.hashFiles(path, files.items, &search, &hash);
         }
+        if (!any_directory) return true;
+        var metadata: [Hash.mac_length]u8 = undefined;
+        hash.final(&metadata);
+        if (history.metadata) |*old| if (std.mem.eql(u8, old, &metadata)) {
+            if (has_run) history.runs_again = false;
+            return false;
+        };
+        history.metadata = metadata;
+        history.metadata_count +|= 1;
+        if (history.metadata_count < 3) {
+            history.contents = null;
+            return true;
+        }
+        // This is slower if there are many files.
+        search.use_timestamps = false;
+        hash = .init(&@splat(0));
+        break :path try c.findChanges(w, step, &search, &hash) orelse return false;
+    };
+    if (search.use_timestamps) history.metadata_count = 0;
+    // The steps can be others now.
+    if (search.is_configuration and (search.any_others or search.any_unknown)) {
+        for (c.maker.watch_memory.files.values()) |*file| file.count = 0;
     }
-    const path = changed_path orelse return true;
+    if (search.any_others) {
+        history.contents = null;
+        return true;
+    }
+
     var contents: [Hash.mac_length]u8 = undefined;
     hash.final(&contents);
-
     const is_same = if (history.contents) |*old| std.mem.eql(u8, old, &contents) else false;
-    const had_others = history.has_others;
     history.contents = contents;
-    history.start = step.start;
-    history.has_others = search.any_others;
-    if (is_same and only_metadata) {
-        if (has_run) history.runs_again = false;
-        return false;
-    }
-    // Only steps wrote the same again, after this one ran.
-    if (is_same and !search.any_others and !has_run) return false;
+    // The same was written again, after this step ran.
+    if (is_same and !has_run) return false;
     const ran_again = history.runs_again;
     history.runs_again = true;
-    if (is_same and !search.any_others) {
+    if (is_same) {
         history.same_count = if (ran_again) history.same_count + 1 else 1;
         switch (history.same_count) {
             1 => return true,
@@ -470,38 +654,36 @@ pub fn judge(c: *Changes, w: *Watch, step_index: Step.Index) Error!bool {
         return false;
     }
     history.same_count = 0;
-    // If a program runs for a long time, it is normal that the source files change each time. But `build.zig` can take
-    // that long on a slow computer, and somebody changes its files less often.
-    if (!search.is_configuration and current.now - step.start > 5 * std.time.ns_per_s) {
-        history.count = 0;
-        return true;
-    }
-    // After the warning, only changes by somebody else are a reason to run again.
-    if (history.has_warned and !search.any_others) history.count = max_count;
-    if (history.count < 10) {
-        history.count += 1;
-        return true;
-    }
-    if (history.count < max_count) {
+    if (search.any_unknown or search.count < max_count - 5) return true;
+    if (search.count < max_count) {
         try c.delayed.put(gpa, step_index, {});
         return false;
     }
     if (!history.has_warned) {
         history.has_warned = true;
-        history.usual_files = search.files;
         const name = if (c.isConfiguration(step_index)) "build.zig" else name: {
             const configuration = &c.maker.scanned_config.configuration;
             break :name step_index.ptr(configuration).name.slice(configuration);
         };
         std.log.warn("each build changes something in {f}, and '{s}' uses it; waiting for another change", .{ path, name });
     }
-    if (search.any_others and !had_others) {
-        history.count = 10; // If that happens again in the next build, the one after it is delayed, but not left out.
-        return true;
-    }
     try c.postponed.put(gpa, step_index, {});
     history.runs_again = false;
     return false;
+}
+
+/// Returns a directory with changes, or null if there are none. Adds the contents to `hash`, but not if `any_others`.
+fn findChanges(c: *Changes, w: *Watch, step: *const MakerStep, search: *Search, hash: *Hash) Error!?Cache.Path {
+    var changed_path: ?Cache.Path = null;
+    for (step.inputs.table.keys(), step.inputs.table.values()) |path, *files| {
+        if (!w.mayHaveChanged(path)) continue;
+        search.any = false;
+        try c.find(path, files.items, search);
+        if (!search.any) continue;
+        changed_path = path;
+        if (!search.any_others) try c.hashFiles(path, files.items, search, hash);
+    }
+    return changed_path;
 }
 
 fn configurationIndex(c: *const Changes) Step.Index {
@@ -512,9 +694,8 @@ fn isConfiguration(c: *const Changes, step_index: Step.Index) bool {
     return step_index == c.configurationIndex();
 }
 
-/// Whether the step ran, and may have written files that are inputs of another step or of itself.
+/// Whether the step can write files that are inputs of another step or of itself.
 fn canWriteInputs(step: *const MakerStep) bool {
-    if (step.start == 0) return false;
     return switch (step.extended) {
         .fmt, .install_artifact, .install_dir, .install_file, .obj_copy, .run, .update_source_files, .write_file => true,
         .check_file, .compile, .config_header, .fail, .find_program, .options, .top_level, .translate_c => false,
@@ -531,28 +712,21 @@ fn find(c: *Changes, path: Cache.Path, basenames: []const []const u8, search: *S
 
     const io = graph.io;
     const directory_stat = try c.statDirectory(path) orelse return;
-    const directory = path.root_dir.handle.openDir(io, path.subPathOrDot(), .{ .iterate = true }) catch |err| switch (err) {
-        error.Canceled => |e| return e,
-        else => return,
-    };
+    const directory = try openDirectory(io, path) orelse return;
     defer directory.close(io);
     for (basenames) |basename| {
         if (!std.mem.eql(u8, basename, ".")) {
-            search.add(try statFile(io, directory, basename) orelse missing: {
-                // It can have been there before.
-                if (search.is_configuration and c.maker.configuration_files.wasMissing(path, basename)) continue;
-                break :missing directory_stat;
-            }, path, basename);
+            const stat = try statFile(io, directory, basename);
+            // It can have been missing before.
+            if (stat == null and search.is_configuration and c.maker.configuration_files.wasMissing(path, basename)) continue;
+            try c.addStat(search, path, basename, stat orelse directory_stat, stat);
             continue;
         }
-        search.add(directory_stat, path, basename);
+        try c.addStat(search, path, basename, directory_stat, directory_stat);
         var it = directory.iterate();
-        while (it.next(io) catch |err| switch (err) {
-            error.Canceled => |e| return e,
-            else => null,
-        }) |entry| {
+        while (try nextEntry(io, &it)) |entry| {
             if (entry.kind == .directory) continue; // It is an input of its own.
-            if (try statFile(io, directory, entry.name)) |stat| search.add(stat, path, entry.name);
+            if (try statFile(io, directory, entry.name)) |stat| try c.addStat(search, path, entry.name, stat, stat);
         }
     }
 }
@@ -567,8 +741,10 @@ fn findReplaced(c: *Changes, path: Cache.Path, search: *Search) Error!void {
     try c.findReplaced(parent, search);
     const parent_stat = try c.statDirectory(parent) orelse return;
     if (!search.period.contains(parent_stat.ctime)) return;
-    const stat = try c.statDirectory(path) orelse parent_stat;
-    search.add(.{ .ctime = stat.ctime, .mtime = stat.ctime }, path, "");
+    const stat = try c.statDirectory(path);
+    var timestamps = stat orelse parent_stat;
+    timestamps.mtime = timestamps.ctime;
+    try c.addStat(search, path, "", timestamps, stat);
 }
 
 fn statDirectory(c: *Changes, path: Cache.Path) Error!?Stat {
@@ -582,7 +758,7 @@ fn statDirectory(c: *Changes, path: Cache.Path) Error!?Stat {
 
 /// Returns null if nothing is there.
 fn statFile(io: Io, directory: Io.Dir, sub_path: []const u8) Io.Cancelable!?Stat {
-    const unknown: Stat = .{ .ctime = .zero, .mtime = .zero };
+    const unknown: Stat = .{ .ctime = .zero, .mtime = .zero, .inode = 0, .size = 0 };
     var stat = directory.statFile(io, sub_path, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.Canceled => |e| return e,
         error.FileNotFound, error.NotDir => return null,
@@ -597,7 +773,7 @@ fn statFile(io: Io, directory: Io.Dir, sub_path: []const u8) Io.Cancelable!?Stat
         };
         ctime.nanoseconds = @max(ctime.nanoseconds, stat.ctime.nanoseconds);
     }
-    return .{ .ctime = ctime, .mtime = stat.mtime };
+    return .{ .ctime = ctime, .mtime = stat.mtime, .inode = stat.inode, .size = stat.size };
 }
 
 /// Only reads the files that changed.
@@ -606,10 +782,7 @@ fn hashFiles(c: *Changes, path: Cache.Path, basenames: []const []const u8, searc
     const io = c.maker.graph.io;
     hash.update(path.sub_path);
     hash.update(&.{0});
-    const directory = path.root_dir.handle.openDir(io, path.subPathOrDot(), .{ .iterate = true }) catch |err| switch (err) {
-        error.Canceled => |e| return e,
-        else => return,
-    };
+    const directory = try openDirectory(io, path) orelse return;
     defer directory.close(io);
 
     var arena_allocator: std.heap.ArenaAllocator = .init(gpa);
@@ -622,10 +795,7 @@ fn hashFiles(c: *Changes, path: Cache.Path, basenames: []const []const u8, searc
             continue;
         }
         var it = directory.iterate();
-        while (it.next(io) catch |err| switch (err) {
-            error.Canceled => |e| return e,
-            else => null,
-        }) |entry| try names.put(arena, try arena.dupe(u8, entry.name), {});
+        while (try nextEntry(io, &it)) |entry| try names.put(arena, try arena.dupe(u8, entry.name), {});
     }
     std.mem.sort([]const u8, names.keys(), {}, struct {
         fn lessThan(_: void, a: []const u8, b: []const u8) bool {

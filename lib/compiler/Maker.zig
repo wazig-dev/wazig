@@ -66,8 +66,7 @@ skip_oom_steps: bool,
 unit_test_timeout_ns: ?u64,
 watch: bool,
 configuration_start: ?Watch.Changes.Time,
-/// It is kept when `build.zig` changes.
-configuration_history: *Watch.Changes.History,
+watch_memory: *Watch.Changes.Memory,
 configuration_files: *const ConfigurationFiles,
 protocol_server: ?*AvoidableServer,
 protocol_server_mutex: Io.Mutex,
@@ -794,7 +793,8 @@ pub fn main(init: process.Init.Minimal) !void {
     } else null;
     // Received while the server was about to configure again.
     var pending_message: ?Client.Message.Header = null;
-    var configuration_history: Watch.Changes.History = .{};
+    var watch_memory: Watch.Changes.Memory = .{};
+    defer watch_memory.deinit(gpa);
 
     // The ones of the last configuration without an error.
     var last_files: ConfigurationFiles = .{};
@@ -825,7 +825,7 @@ pub fn main(init: process.Init.Minimal) !void {
 
             .watch = watch_flag,
             .configuration_start = configuration_start,
-            .configuration_history = &configuration_history,
+            .watch_memory = &watch_memory,
             .configuration_files = &files,
             .web_server = web_server,
             .protocol_server = protocol_server,
@@ -858,7 +858,9 @@ pub fn main(init: process.Init.Minimal) !void {
         // to request a rebuild. If it returns error.FailedButCacheIntact
         // we can even still do file system watching and automatically
         // rebuild on source changes.
-        if (configure(&graph, .{
+        var snapshot = try watch_memory.takeSnapshot(io, gpa);
+        defer snapshot.deinit(gpa);
+        const configure_result = configure(&graph, .{
             .configure_argv = configure_argv.items,
             .conf_argv_index_build_root = conf_argv_index_build_root,
             .cached_passthru_configure = cached_passthru_configure.items,
@@ -877,7 +879,9 @@ pub fn main(init: process.Init.Minimal) !void {
             .forks = forks.items,
             .files = &files,
             .error_bundle = if (protocol_server != null) &configure_error_bundle else null,
-        })) |scanned_config| {
+        });
+        try watch_memory.compareConfiguration(io, gpa, &snapshot);
+        if (configure_result) |scanned_config| {
             if (help_menu) {
                 scanned_config.printUsage(&graph, initStdoutWriter(io)) catch |err| switch (err) {
                     error.WriteFailed => return stdout_writer_allocation.err.?,
@@ -2968,7 +2972,8 @@ fn makeStep(
             ) catch @panic("TODO propagate error when failing to send protocol message");
         };
 
-        if (maker.watch) try Watch.Changes.startStep(maker, step_index);
+        var snapshot: Watch.Changes.Memory.Snapshot = if (maker.watch) try Watch.Changes.startStep(maker, step_index) else .{};
+        defer snapshot.deinit(gpa);
 
         const new_state: Step.State = for (deps) |dep_index| {
             const dep_make_step = maker.stepByIndex(dep_index);
@@ -2996,7 +3001,10 @@ fn makeStep(
             error.Canceled => |e| return e,
         };
 
-        if (maker.watch) Watch.Changes.endStep(maker, step_index);
+        if (maker.watch) try Watch.Changes.endStep(maker, step_index, &snapshot, switch (new_state) {
+            .dependency_failure, .dependency_skipped => false,
+            else => true,
+        });
 
         switch (new_state) {
             // The step did not run. If its dependency writes a file that the step used before, and

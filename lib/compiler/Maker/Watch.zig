@@ -1512,16 +1512,26 @@ fn markStepDirty(w: *Watch, step_index: Configuration.Step.Index) MarkError!bool
 fn finishUpdate(w: *Watch) MarkError!?WaitResult {
     if (!w.after_update) return null;
     w.after_update = false;
-    const changes = &w.changes;
     w.is_result_of_update = true;
-    var any_dirty = false;
-    defer changes.finish(!any_dirty and changes.delayed.count() == 0);
-    defer switch (builtin.os.tag) {
+    const any_dirty = markSuspectsDirty(w);
+    const is_delayed = w.changes.delayed.count() > 0;
+    const is_last = if (any_dirty) |any| !any and !is_delayed else |_| false;
+    try w.changes.finish(is_last);
+    switch (builtin.os.tag) {
         .linux, .windows => for (w.os.handle_table.keys()) |id| {
             getDir(w, id).has_changed = false;
         },
         else => {},
-    };
+    }
+    if (try any_dirty) return .dirty;
+    if (is_delayed) return .clean; // `wait` has to use another timeout.
+    w.is_result_of_update = false;
+    return null;
+}
+
+fn markSuspectsDirty(w: *Watch) MarkError!bool {
+    const changes = &w.changes;
+    var any_dirty = false;
     // If a step has to run again, the ones that depend on it also do. They do not need a reason of their own.
     changes.sortSuspects();
     for (changes.suspects.keys()) |step_index| {
@@ -1530,10 +1540,7 @@ fn finishUpdate(w: *Watch) MarkError!?WaitResult {
         any_dirty = true;
         _ = try w.maker.invalidateResult(step);
     }
-    if (any_dirty) return .dirty;
-    if (changes.delayed.count() > 0) return .clean; // `wait` has to use another timeout.
-    w.is_result_of_update = false;
-    return null;
+    return any_dirty;
 }
 
 /// Returns false if nothing changed in the directory since the last call of `finishUpdate`.
@@ -1699,10 +1706,7 @@ pub fn wait(w: *Watch, timeout: Timeout) !WaitResult {
     const is_delayed = timeout == .none and delayed.count() > 0;
     w.is_result_of_update = false;
     var result = try Os.wait(w, if (is_delayed) .{ .ms = 5000 } else timeout);
-    if (is_delayed and result == .timeout) {
-        w.changes.countDelayed();
-        result = .dirty;
-    }
+    if (is_delayed and result == .timeout) result = .dirty;
     if (result == .dirty and !w.is_result_of_update) for ([_]*Changes.StepSet{ delayed, &w.changes.postponed }) |steps| {
         defer steps.clearRetainingCapacity();
         for (steps.keys()) |step_index| _ = try w.maker.invalidateResult(w.maker.stepByIndex(step_index));

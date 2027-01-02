@@ -61,6 +61,19 @@ const new_inputs_build_zig =
     \\}
 ;
 
+const saves_build_zig =
+    \\pub fn build(b: *@import("std").Build) void {
+    \\    const copy = b.addSystemCommand(&.{ b.graph.zig_exe, "copy" });
+    \\    const output = copy.addOutputFileArg("output");
+    \\    copy.addFileInput(b.path("src/saved"));
+    \\    if (b.option(bool, "changes-input", "") orelse false) {
+    \\        copy.addFileInput(b.path("src/own"));
+    \\        copy.addArg("changes input");
+    \\    }
+    \\    b.default_step.dependOn(&b.addInstallFile(output, "output").step);
+    \\}
+;
+
 const library_build_zig =
     \\pub fn build(b: *@import("std").Build) void {
     \\    const app = b.addExecutable(.{ .name = "app", .root_module = module(b, "main") });
@@ -348,6 +361,7 @@ pub fn main(init: std.process.Init) !void {
     try init.environ_map.put("REAL_COMPILER", real_compiler);
     if (std.mem.eql(u8, test_name, "exit")) return testExit(init, maker, compiler, zig_lib);
     if (std.mem.eql(u8, test_name, "configuration")) return testConfiguration(init, maker, compiler, zig_lib);
+    if (std.mem.eql(u8, test_name, "saves")) return testSaves(init, maker, compiler, zig_lib);
     if (std.mem.eql(u8, test_name, "new_inputs")) {
         try testNewInputs(init, maker, compiler, zig_lib, .watch);
         try testNewInputs(init, maker, compiler, zig_lib, .server);
@@ -1157,6 +1171,47 @@ fn waitForFailedBuild(io: Io, arena: std.mem.Allocator, mode: Mode, old_count: u
     }
     try fail(io, arena, "no build after a change of the copied folder");
     unreachable;
+}
+
+/// Somebody saves a file again and again, each time right after the last output. Each of these changes has to be built
+/// at once, also if a step changes another input of its own each time.
+fn testSaves(init: std.process.Init, maker: []const u8, compiler: []const u8, zig_lib: []const u8) !void {
+    const io = init.io;
+    const arena = init.arena.allocator();
+    const cwd: Io.Dir = .cwd();
+
+    try cwd.createDirPath(io, "src");
+    try cwd.createDirPath(io, "unwatched");
+    try cwd.writeFile(io, .{ .sub_path = "build.zig", .data = saves_build_zig });
+    try cwd.writeFile(io, .{ .sub_path = "src/own", .data = "" });
+    for ([_]bool{ false, true }) |changes_input| {
+        try cwd.writeFile(io, .{ .sub_path = "src/saved", .data = "0" });
+        var child = try start(init, maker, compiler, zig_lib, .watch, if (changes_input) &.{"-Dchanges-input"} else &.{});
+        defer child.kill(io);
+        // The step writes `seen` before it changes its input, so this also saves the file while the step still runs.
+        const output_path = if (changes_input) "seen" else "zig-out/output";
+        var late_count: usize = 0;
+        for (0..31) |number| {
+            const data = try arena.print("{d}", .{number});
+            if (number > 0) try writeFile(io, "src/saved", data);
+            const start_time: Io.Timestamp = .now(io, .awake);
+            while (true) {
+                try io.sleep(.fromMilliseconds(1), .awake);
+                const duration = start_time.untilNow(io, .awake);
+                const output = cwd.readFileAlloc(io, output_path, arena, .unlimited) catch "";
+                if (std.mem.eql(u8, output, data)) {
+                    // A build that waits for other changes takes at least 5 seconds.
+                    if (number > 0 and duration.toSeconds() >= 4) late_count += 1;
+                    break;
+                }
+                if (duration.toSeconds() >= max_wait / 10) return fail(io, arena, try arena.print("no build of {s}", .{data}));
+            }
+        }
+        if (late_count > 2) return fail(io, arena, "builds that waited without a reason");
+        const log = try cwd.readFileAlloc(io, "log", arena, .unlimited);
+        if (std.mem.find(u8, log, "each build changes something in") != null)
+            return fail(io, arena, "a warning without a reason");
+    }
 }
 
 /// Only counts builds that ended. The server does not show errors, but sends a message for each step.
