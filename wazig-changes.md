@@ -2,6 +2,94 @@
 
 This document catalogs the compiler, linker, standard library, and C library (`lib/c`) changes on the `wazig` branch, originally branched from the Zig 0.17.0 release ([`7647adab80`](https://github.com/cataggar/zig/commit/7647adab80dd088f4de3610fd245915a912eb6ad)) and updated to the Zig 0.17.1 release ([`be248cc1fd`](https://codeberg.org/ziglang/zig/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe)). Changes are grouped into self-contained functional areas with their commits, pull requests, and affected files.
 
+## v1.0.0-beta.7
+
+Changes since `v1.0.0-beta.6`. Numbers such as (#778) are pull requests of [wazig-dev/wazig](https://github.com/wazig-dev/wazig/pulls?q=is%3Apr).
+
+### Changes that can break existing builds
+
+- If parts of a program use compatible versions of an interface, such as WASI 0.2.0 and 0.2.8, the component only imports the newest one of them, so the host must have this version. This counts all versions that any WIT of the program names. If two compatible versions define something differently, this is an error. The official versions of WASI have no such differences. (#778)
+- It is an error if an object file needs an executable stack, such as those from GCC with pointers to nested functions, with all ELF linkers. Before, wazig's own linkers ignored it, and the program crashed later. Use `-z execstack`. (#745, #802)
+- With the LLVM backend, a tail call (`@call(.always_tail, ...)`) of a C function with `...` is a compile error if LLVM cannot do it right. On x86_64, this is each such call with an additional argument. Before, the callee got wrong values, or the compiler crashed. (#830)
+- `max_rss` of a run step in `build.zig` is checked now. A command that needs more memory prints an error message, but the build goes on. (#823)
+- On Windows, a run step fails if it has to replace a DLL next to the installed program that another program still uses. Before, the program ran with the old DLL. (#823)
+- If a program writes one of its own input files again with the same contents, its run step runs in the next three builds before it is cached. Before, it was cached at once. (#824)
+
+### WebAssembly and WASI
+
+- **Different versions of WASI in one program** work together. If parts of a program had bindings for different versions of an interface, such as 0.2.0 and 0.2.8, they could not share handles: "handle index 1 used with the wrong type". Now they can, as with `wasm-tools component new`. This includes the versions that libc, the standard library, and the event loop of .NET use. In a test with a library and a program with bindings for 0.2.0 to 0.2.12, all 640 combinations work, and 64 did before. Programs with interfaces of their own that have versions also link if the WIT comes from `wasm-tools component embed --emit-canonical-names`. (#778)
+- **`-fwasi-adapter`** accepts the adapters of Wasmtime 48 and 52. (#778)
+- **Getters and setters in WIT files,** such as `counter: get() -> u32;`, work with `-fwit-path` and `--component-type`. They were an error before. Wasmtime 52 needs `-W component-model-accessors=y` for such components. (#779)
+- **Programs with `main` and a WIT world of their own** start, also if the world does not export `wasi:cli/run`. Before, there was no message, but programs for WASI Preview 3, and Zig programs without libc on Preview 2, did not start. (#748)
+- **Smaller worlds:** with the new option `-fwit-prune`, or `-Wl,--wit-prune` for `wazig cc`, the component leaves out functions, types, and interfaces of its world that the program does not use, as with `wasm-tools`. So a host does not need to have them. A library that exports an interface with a resource, and another interface that uses it, works with metadata from `wasm-tools component embed` and old versions of wit-bindgen, too. On Preview 3, this needs `-fwit-prune` if the metadata is in an object file. (#813)
+- **Canceling tasks on Preview 3 with threads:** `cancel` also ends a write to standard output or standard error at once, if the host writes in the background. Nothing is written twice or in a wrong order, and the program waits at its end until the host has written everything that it accepted. Only a trap loses it. The command line tool of Wasmtime 52 stops the whole program while a pipe is full, so there, such a task still waits. (#746)
+- **Nonblocking sockets without libc:** reading from and writing to them with `std.Io.File` returns `error.WouldBlock`, as with libc. It was `error.Unexpected`, and in Debug, writing stopped the program. WASI programs without libc get 120 to 200 bytes larger. (#746)
+- **Paths in libc:**
+  - On Preview 1, a program with several folders still finds them after it has closed descriptor 3. In Node.js, `openat(3, ...)` before the first path no longer ends the program. (#738)
+  - `linkat` works with two relative or two absolute paths. Zig 0.17.1 has this bug, too. (#738)
+  - After `chdir("..")`, relative paths still work if the folder that the program came from is removed. (#738)
+  - On Preview 3 with threads, two threads can use paths at the same time. Before, in a test with a timeout for the program in Wasmtime, `remove` deleted another empty folder in 74 of 300 attempts. (#738)
+  - If there is not enough memory for a path, the error is `ENOMEM`. It was `ENOENT`. (#749)
+- **Access for writing on Preview 1:** `faccessat` with `W_OK`, and `std.Io.Dir.access` with `.write = true`, are right for folders that the program opened. They always said "permission denied" there, and so does Zig 0.17.1. (#749)
+- **`fcntl` on Preview 2 with libc:** `F_GETFL` shows `O_NONBLOCK` of files. Python's test `test_blocking` checks this. (#772)
+- **Self-hosted WebAssembly backend:** the compiler no longer crashes for pointers to array elements of 4 GiB or more on wasm64. (#800)
+
+### Incremental builds and `--watch`
+
+- **Files:** if a program cannot be started, `std.process.spawn` leaves no pipes and no zombie behind on Linux and the BSDs. `wazig build --watch -fqemu` tries this for every program of another CPU, so they added up. Zig 0.17.1 has the same bug. (#750)
+- **Errors in `build.zig` no longer end `wazig build --watch`,** also not at the start. It shows the error, and tries again when `build.zig`, one of its imports, or `build.zig.zon` changes. So it also goes on if an editor empties `build.zig` before it writes it. In a test with changes of `build.zig`, 57 of 225 rounds ended it before, and now none. (#822)
+- **No missed changes after a generator:** a file that is saved up to 20 ms after another step has written files is built. In random sessions on Linux, 24 of 800 rounds missed a change, and now none. On macOS, a change that is saved while `build.zig` runs can still be missed. (#822)
+- **Steps that change their own input:** steps that only open their input for writing, and steps that write each other's input, no longer start builds without end. A step that writes other contents each time runs about 100 times, and then there is a warning. It was about 25 times before, but then a file that a script saved during such builds could get lost. A run step whose input is missing for a moment runs again when the file is back. (#822, #864)
+- **Symbolic links and programs in `PATH`:** on Linux and Windows, `--watch` notices changes of a file that a symbolic link leads to. If a program from `findProgramLazy` changes, steps that install or copy it run again. Zig 0.17.1 notices neither. (#822)
+- **Names of types after an update:** `@typeName`, compile errors, and debug information show the right names if a variable or an enum field gets another name, or if the arguments of a generic function change. Before, a compile error could speak of `Parser(.{ .depth = 4 }).State` after a change to `.depth = 8`. (#829)
+- **LLVM:** the compiler no longer crashes if one update changes two types that are used together, for example in one tuple. In rare cases, this also happened without LLVM. (#821)
+- **Input files that change for a moment:** if an input file of a run step, an object file, a static library, or a linker script changes before the program reads it, and is changed back before the next build, the cache no longer keeps the result of the other contents. Zig 0.17.1 has the same code. (#824)
+
+### Linkers
+
+- **Executable stacks:** object files and static libraries from wazig's own ELF linkers say that they need no executable stack. Before, GNU ld made the stack of the whole program executable if one object file was compiled without LLVM, which is the default for Debug on x86_64 Linux. Zig 0.17.1 has the same bug. (#745)
+- **`-z execstack`** and `-z noexecstack` work with all ELF linkers, for `build-exe`, `build-lib`, and `cc`. Build scripts have `link_z_execstack`. (#802)
+- **New ELF linker,** which incremental builds use:
+  - Programs and libraries still work after GNU `strip`, `strip -g`, and `objcopy`. Before, programs with glibc did not start, programs with thread-local variables could use wrong values, and the dynamic linker did not find the symbols of libraries with more than a few exports. Zig 0.17.1 has the same bugs. (#802)
+- **The same file each time:** programs from the self-hosted backends, and from wazig's own linkers, no longer differ between two runs of the same command. In a test, 12 builds of the build runner for Linux gave 12 different files, and now one. This is for Linux, macOS, Windows, and WebAssembly. The debug information also has the real type of some error sets in place of `anyerror`. If two C files have a weak definition of the same function, the order on the command line decides which one the program uses, and not which file compiled faster. Some things can still differ: for Windows and with the new ELF linker, the debug information has the times of source files, also of those that `addOptions` generates ([#855](https://github.com/wazig-dev/wazig/issues/855)). On x86_64, a few functions with loops can have other code ([#846](https://github.com/wazig-dev/wazig/issues/846)). For macOS with LLVM, the debug information has a random path ([#797](https://github.com/wazig-dev/wazig/issues/797)). (#838)
+- **Older ELF linker** (`-fno-new-linker`): shared libraries from LLVM export their functions again in release modes, and programs keep what their plugins need. Before, such a library linked without a message, but exported nothing, as in Zig 0.17.1. This only happened with `-fno-lld`. For CPUs for which this linker cannot call functions in shared libraries, such as riscv64, it reports an error now. (#847)
+
+### Windows
+
+- **Stack traces** have names and lines for C and C++ code, for static libraries, and for `-fllvm -fno-lld`, if wazig's own linker links the program (`-fno-lld`, `-fno-llvm`, and `wazigb`). They only had addresses before. In a C++ program, 1,198 of 2,945 functions had no name or no line, and now it is one. gdb finds them, too. A hello world in Debug without LLVM has 6.4 instead of 5.1 MB, mostly because of the debug information of the C library of MinGW. With `-fstrip`, the size is the same. Code from MSVC still only has addresses. (#816)
+- **Objects and static libraries** for Windows from the self-hosted backend have debug information, so stack traces have names and lines if wazig's linker, LLD, or GNU ld links them. In Debug, they had none before. `linksection` names with more than 8 characters are right in objects. (#845)
+- **Large programs for Windows:** if a program or DLL needs more than 2 GiB, which Windows does not load, wazig's own linker reports an error. It crashed before, or made a program that does not start. C code with a large array without a value, such as `static char buffer[3000000];`, links. (#845)
+- If `std.process.spawn` fails, files that were given as standard input, output, or error are no longer left open. (#750)
+- **New DLLs:** if a run step depends on the installation of its program, but not of its DLL, the program no longer runs with the DLL of an earlier build from `zig-out/bin`. The run step replaces it first. A DLL from another step, such as one for a test, and a signed DLL that is up to date stay. If the run step depends on a command, nothing changes. (#823)
+
+### Compiler, build system, and standard library
+
+- **`std.Thread.spawn`** works with small stacks in programs that link glibc, and the thread can use all of the size that the program asked for. It panicked before, for example with 256 KB, and so does Zig 0.17.1. The stacks need more address space: on 32-bit x86, 3,162 threads with 1 MiB each fit into a program, instead of 4,000. (#740)
+- **Memory of commands:** `wazig build --summary all` shows how much memory a command of a run step needed, and `max_rss` counts for it. It was always unknown before, as in Zig 0.17.1. (#823)
+- **Run steps with side effects** that only differ in an input no longer have the same output folder, where one could get the output of the other one. If a run step without side effects runs again, for example after an error, its old outputs are deleted first. (#822, #824)
+- **Assembly and LLVM IR of C files:** `wazig build-obj x.c -fno-emit-bin -femit-asm=x.s`, `-femit-llvm-ir`, and `-femit-llvm-bc` write their files, also in `build-exe` and `build-lib`, and with `getEmittedAsm` in `build.zig`. Before, this ended with `FileNotFound`, or nothing was written without a message. With several C files, there is a warning now. (#823)
+- **`wazig objdump`** reads DLLs and programs for Windows from wazig's own linker, and others with debug sections. Before, it failed for 667 of the 680 DLLs and programs of Wine. (#808)
+- **Compile errors:** if an index into a slice of types is only known at runtime, the error names the index again, as in Zig 0.17.1. (#808)
+- **Tests:** CI now runs the tests for compile errors, linkers, and formatting, and those of the standard library for 32-bit x86. (#808)
+
+### LLVM backend
+
+- **Large types and switches:** a `switch` with labels over all of `u64` and types of 2^61 bytes or more no longer crash the compiler. Release builds did not crash, but the debug information had a wrong size. (#751)
+- **LLVM 22.1.8-wazig.1:** LLVM, Clang, and LLD come from [wazig-dev/llvm](https://github.com/wazig-dev/llvm) now. It is the same LLVM 22.1.8 with fixes for wrong results, most of them only with optimization. Zig 0.17.1 has all of these bugs:
+  - `@bitCast` between vectors, if the size of neither element is a multiple of the other one, such as `@Vector(4, u24)` and `@Vector(3, u32)`. In Debug for aarch64, the compiler never finished for some of them.
+  - An integer with fewer bits than the two values in memory that it is put together from, such as a `u12` from two bytes.
+  - On aarch64, a constant vector of 17 or more `bool` of which one element is set, and a vector of 3 elements that is truncated to `u8` and stored.
+  - On x86_64, also in Debug, an integer that is used as a vector of `bool` to select bytes or other small values, if it has 12, 20, or 33 bits, for example.
+  - `@shuffle` of some elements of an integer that is used as a vector of `bool` or `u4`.
+  - In C, setting one element of a vector of `bool`. All elements were zero with optimization, or the compiler crashed. With `-flto`, the program did not link. (#842)
+- **Debug information of huge types,** such as a pointer to `?[1 << 61]u8` or `[1 << 63]u8`, no longer crashes the compiler. (#830)
+
+### Self-hosted backends
+
+- **C unions on x86_64:** functions with `callconv(.c)` can have a union like `extern union { a: [3]f32, b: extern struct { x: f32, y: f32, z: f32 } }` as a parameter or a result. That is usual for vectors in C libraries. There was the error `TODO implement splitType`, as in Zig 0.17.1. (#788)
+- **Arrays on aarch64:** the compiler no longer crashes for small arrays as arguments whose elements have 5 to 7 bytes, for example. (#788)
+- **`@bitReverse(x % y)` and `@splat(x % y)`** on x86_64 use the remainder for integers of up to 8 bits. They used the quotient, without a message, and so does Zig 0.17.1. (#752)
+
 ## v1.0.0-beta.6
 
 Changes since `v1.0.0-beta.5`. Numbers such as (#639) are pull requests of [wazig-dev/wazig](https://github.com/wazig-dev/wazig/pulls?q=is%3Apr).
