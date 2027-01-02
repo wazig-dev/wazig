@@ -9,7 +9,7 @@
 //!
 //! In the test `new_inputs`, files change while a build runs that uses them for the first time. In the test
 //! `configuration`, `build.zig` has an error, at the start and later. In the test `saves`, somebody saves a file again
-//! and again, each time right after the last output.
+//! and again, each time right after the last output. In the test `in_turn`, a step changes one of its inputs each time.
 //!
 //! In the test `refused`, `zig build` shows the message of a compiler that refuses its arguments, also
 //! if the compiler ends before `zig build` has written to it.
@@ -34,10 +34,10 @@ pub fn build(b: *std.Build) void {
     const main = addProgram(b, "main", b.path("main.zig"));
     const maker = addProgram(b, "maker", std.Build.LazyPath.zig_lib.path(b, "compiler/Maker.zig"));
     const compiler = addProgram(b, "compiler", b.path("compiler.zig"));
-    for ([_][]const u8{ "watch", "server", "library", "old_linker", "run", "macho", "wit", "new_inputs", "configuration", "saves", "refused", "exit", "max_rss", "dll" }) |test_name| {
+    for ([_][]const u8{ "watch", "server", "library", "old_linker", "run", "macho", "wit", "new_inputs", "configuration", "saves", "in_turn", "refused", "exit", "max_rss", "dll" }) |test_name| {
         if (std.mem.eql(u8, test_name, "old_linker") and builtin.os.tag != .linux) continue;
         // There, changes are lost while a build runs.
-        const changes_during_build = for ([_][]const u8{ "new_inputs", "configuration", "saves" }) |name| {
+        const changes_during_build = for ([_][]const u8{ "new_inputs", "configuration", "saves", "in_turn" }) |name| {
             if (std.mem.eql(u8, test_name, name)) break true;
         } else false;
         if (changes_during_build and builtin.os.tag == .macos) continue;

@@ -66,9 +66,9 @@ const saves_build_zig =
     \\    const copy = b.addSystemCommand(&.{ b.graph.zig_exe, "copy" });
     \\    const output = copy.addOutputFileArg("output");
     \\    copy.addFileInput(b.path("src/saved"));
-    \\    if (b.option(bool, "changes-input", "") orelse false) {
-    \\        copy.addFileInput(b.path("src/own"));
-    \\        copy.addArg("changes input");
+    \\    if (b.option([]const u8, "changes", "")) |changes| {
+    \\        for ([_][]const u8{ "src/own", "src/own2" }) |path| copy.addFileInput(b.path(path));
+    \\        copy.addArg(changes);
     \\    }
     \\    b.default_step.dependOn(&b.addInstallFile(output, "output").step);
     \\}
@@ -362,6 +362,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, test_name, "exit")) return testExit(init, maker, compiler, zig_lib);
     if (std.mem.eql(u8, test_name, "configuration")) return testConfiguration(init, maker, compiler, zig_lib);
     if (std.mem.eql(u8, test_name, "saves")) return testSaves(init, maker, compiler, zig_lib);
+    if (std.mem.eql(u8, test_name, "in_turn")) return testInTurn(init, maker, compiler, zig_lib);
     if (std.mem.eql(u8, test_name, "new_inputs")) {
         try testNewInputs(init, maker, compiler, zig_lib, .watch);
         try testNewInputs(init, maker, compiler, zig_lib, .server);
@@ -1180,13 +1181,10 @@ fn testSaves(init: std.process.Init, maker: []const u8, compiler: []const u8, zi
     const arena = init.arena.allocator();
     const cwd: Io.Dir = .cwd();
 
-    try cwd.createDirPath(io, "src");
-    try cwd.createDirPath(io, "unwatched");
-    try cwd.writeFile(io, .{ .sub_path = "build.zig", .data = saves_build_zig });
-    try cwd.writeFile(io, .{ .sub_path = "src/own", .data = "" });
+    try writeSavesSources(io);
     for ([_]bool{ false, true }) |changes_input| {
         try cwd.writeFile(io, .{ .sub_path = "src/saved", .data = "0" });
-        var child = try start(init, maker, compiler, zig_lib, .watch, if (changes_input) &.{"-Dchanges-input"} else &.{});
+        var child = try start(init, maker, compiler, zig_lib, .watch, if (changes_input) &.{"-Dchanges=one"} else &.{});
         defer child.kill(io);
         // The step writes `seen` before it changes its input, so this also saves the file while the step still runs.
         const output_path = if (changes_input) "seen" else "zig-out/output";
@@ -1212,6 +1210,39 @@ fn testSaves(init: std.process.Init, maker: []const u8, compiler: []const u8, zi
         if (std.mem.find(u8, log, "each build changes something in") != null)
             return fail(io, arena, "a warning without a reason");
     }
+}
+
+/// A step changes one of its inputs each time, but not the same one. That must not start an endless number of builds.
+fn testInTurn(init: std.process.Init, maker: []const u8, compiler: []const u8, zig_lib: []const u8) !void {
+    const io = init.io;
+    const arena = init.arena.allocator();
+    const cwd: Io.Dir = .cwd();
+
+    try writeSavesSources(io);
+    for ([_][]const u8{ "-Dchanges=in turn", "-Dchanges=replace in turn" }) |option| {
+        try cwd.writeFile(io, .{ .sub_path = "runs", .data = "" });
+        try cwd.writeFile(io, .{ .sub_path = "src/saved", .data = option });
+        var child = try start(init, maker, compiler, zig_lib, .watch, &.{option});
+        defer child.kill(io);
+        try waitForLog(io, arena, "each build changes something in", 1);
+
+        // This also starts only a few builds.
+        const count = (try cwd.readFileAlloc(io, "runs", arena, .unlimited)).len;
+        const data = try arena.print("{s} again", .{option});
+        try writeFile(io, "src/saved", data);
+        try waitUntilSeen(io, arena, data);
+        try io.sleep(.fromSeconds(3), .awake);
+        const new_count = (try cwd.readFileAlloc(io, "runs", arena, .unlimited)).len;
+        if (new_count > count + 5) return fail(io, arena, try arena.print("{d} builds after one change", .{new_count - count}));
+    }
+}
+
+fn writeSavesSources(io: Io) !void {
+    const cwd: Io.Dir = .cwd();
+    try cwd.createDirPath(io, "src");
+    try cwd.createDirPath(io, "unwatched");
+    try cwd.writeFile(io, .{ .sub_path = "build.zig", .data = saves_build_zig });
+    for ([_][]const u8{ "src/own", "src/own2" }) |path| try cwd.writeFile(io, .{ .sub_path = path, .data = "" });
 }
 
 /// Only counts builds that ended. The server does not show errors, but sends a message for each step.

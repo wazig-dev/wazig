@@ -86,11 +86,28 @@ pub const Memory = struct {
         writer: Step.Index = configuration_writer,
         /// Whether this step also ran during this build, and did not change it.
         was_kept: bool = false,
-        /// How many times in a row a step changed it, in builds that only started because of such changes. Builds without
-        /// that step do not count.
+        /// How many times in a row that was so.
+        kept_count: u8 = 0,
+        /// How many times in a row the step ran since the first change, in builds that only started because of such
+        /// changes. It can also change several files in turn.
         count: u8 = 0,
         /// Whether it is not known yet if steps change it.
         is_new: bool = true,
+
+        fn resetCount(file: *File) void {
+            file.count = 0;
+            file.kept_count = 0;
+        }
+
+        /// Whether the step does not run again because of a change that it made.
+        fn isOverLimit(file: *const File) bool {
+            return file.limitedCount() >= max_count;
+        }
+
+        fn limitedCount(file: *const File) u8 {
+            // Nobody waits for an output of `build.zig`, so 15 times are enough.
+            return file.count +| if (file.writer == configuration_writer) @as(u8, max_count - 15) else 0;
+        }
     };
 
     /// A hash of the metadata.
@@ -201,7 +218,7 @@ pub const Memory = struct {
                 file.after = after;
                 file.writer = writer;
             }
-            if (is_slow) file.count = 0;
+            if (is_slow) file.resetCount();
             if (!file.is_list) continue;
             // The step can use another name each time.
             const path = file.path;
@@ -228,13 +245,35 @@ pub const Memory = struct {
         return memory.compare(io, gpa, snapshot, configuration_writer, true, false);
     }
 
+    /// Call this after a build.
+    fn countBuild(memory: *Memory) void {
+        for (memory.files.values()) |*file| {
+            if (file.after != null) {
+                file.count +|= 1 +| file.kept_count;
+                file.kept_count = 0;
+            } else if (file.was_kept) {
+                file.kept_count += 1;
+                // After the warning, the step is another one now if it changes none of its files.
+                if (file.kept_count > 10 or (file.isOverLimit() and !memory.anyOverLimit(file.writer))) file.resetCount();
+            }
+        }
+    }
+
+    /// Whether this step changed a file again after the warning.
+    fn anyOverLimit(memory: *const Memory, writer: Step.Index) bool {
+        for (memory.files.values()) |*file| {
+            if (file.after != null and file.writer == writer and file.isOverLimit()) return true;
+        }
+        return false;
+    }
+
     /// Somebody can save a file each time when an earlier step is done. Then it looks as if this step changes it. To find
     /// out, it starts later than usual after some builds.
     fn isInDoubt(memory: *Memory, io: Io, writer: Step.Index) Io.Cancelable!bool {
         try memory.mutex.lock(io);
         defer memory.mutex.unlock(io);
         for (memory.files.values()) |file| {
-            if (file.writer == writer and file.count >= 5 and file.count < 10) return true;
+            if (file.writer == writer and file.count >= 5 and file.count < 20) return true;
         }
         return false;
     }
@@ -415,7 +454,7 @@ const Search = struct {
     any_others: bool = false,
     /// Whether a step or somebody else changed a file.
     any_unknown: bool = false,
-    /// The lowest `Memory.File.count` of the changes that steps made.
+    /// The lowest `Memory.File.limitedCount` of the changes that steps made.
     count: u8 = std.math.maxInt(u8),
 };
 
@@ -436,10 +475,9 @@ fn addStat(c: *Changes, s: *Search, directory: Cache.Path, name: []const u8, tim
     if (file.is_new) {
         s.any_unknown = true;
     } else if (file.after == state) {
-        // Nobody waits for an output of `build.zig`, so 15 times are enough.
-        const extra: u8 = if (file.writer == Memory.configuration_writer) max_count - 15 else 0;
-        s.count = @min(s.count, file.count +| extra);
+        s.count = @min(s.count, file.limitedCount());
     } else if (file.after != null or file.last != state) {
+        if (file.after == null) file.resetCount();
         s.any_others = true;
     } else return;
     s.any = true;
@@ -511,9 +549,7 @@ pub fn sortSuspects(c: *Changes) void {
         }
     };
     c.suspects.sort(Order{ .c = c });
-    for (c.maker.watch_memory.files.values()) |*file| {
-        if (file.after != null) file.count +|= 1 else if (file.was_kept) file.count = 0;
-    }
+    c.maker.watch_memory.countBuild();
 }
 
 /// For a change that was certainly not made by a step.
@@ -554,8 +590,9 @@ pub fn finish(c: *Changes, is_last: bool) Io.Cancelable!void {
     while (i > 0) {
         i -= 1;
         const file = &memory.files.values()[i];
-        // After the warning, the next builds also are about it.
-        if (is_last and file.count < max_count) {
+        // After the warning, the next builds also are about the files that steps changed in turn.
+        if (is_last and c.postponed.count() > 0 and file.count >= max_count / 2) file.count = max_count;
+        if (is_last and !file.isOverLimit()) {
             memory.removeAt(gpa, i);
             continue;
         }
@@ -629,7 +666,7 @@ pub fn judge(c: *Changes, w: *Watch, step_index: Step.Index) Error!bool {
     if (search.use_timestamps) history.metadata_count = 0;
     // The steps can be others now.
     if (search.is_configuration and (search.any_others or search.any_unknown)) {
-        for (c.maker.watch_memory.files.values()) |*file| file.count = 0;
+        for (c.maker.watch_memory.files.values()) |*file| file.resetCount();
     }
     if (search.any_others) {
         history.contents = null;
