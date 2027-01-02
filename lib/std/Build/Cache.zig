@@ -400,6 +400,8 @@ pub const Manifest = struct {
         have_digest: bool,
         /// See `AddInputPathOptions.is_generated`.
         is_generated: bool,
+        /// From when the file was hashed. Unlike `File`, it always has the real metadata.
+        stat: ?Stat = null,
         contents: struct {
             pop_off: enum(u32) { unpopulated = std.math.maxInt(u32), _ },
             req_len: enum(u32) { unrequested = std.math.maxInt(u32) - 1, requested = std.math.maxInt(u32), _ },
@@ -633,16 +635,28 @@ pub const Manifest = struct {
         /// For a file whose contents may be others than the ones that were used. No contents have this digest,
         /// so the manifest is never a hit, and the artifacts are not in the same place as those of another
         /// build that used the contents that the file has now.
-        fn setUnknown(file: *File, io: Io, unknown_count: u8) void {
+        fn setUnknown(file: *File, io: Io, counts: UnknownCounts) void {
             file.size = std.math.maxInt(u64);
-            file.mtime = unknown_count;
+            file.mtime = @as(u16, @bitCast(counts));
             file.inode = 0;
             io.random(&file.digest);
         }
 
-        /// How often in a row the file changed while the process used it. See `Discovery.max_unknown_count`.
-        fn unknownCount(file: *const File) u8 {
-            return if (file.size == std.math.maxInt(u64)) @truncate(@as(u64, @bitCast(file.mtime))) else 0;
+        fn isUnknown(file: *const File) bool {
+            return file.size == std.math.maxInt(u64);
+        }
+
+        const UnknownCounts = packed struct(u16) {
+            /// How often in a row a file that was only known after it was used changed in that time. See
+            /// `max_unknown_count`.
+            changed: u8 = 0,
+            /// How often in a row an input file was written again with the same contents while it was used.
+            rewritten: u8 = 0,
+        };
+
+        fn unknownCounts(file: *const File) UnknownCounts {
+            if (!file.isUnknown()) return .{};
+            return @bitCast(@as(u16, @truncate(@as(u64, @bitCast(file.mtime)))));
         }
 
         /// Returns true if the stat was changed. Updates the `file` with the new stat value.
@@ -737,6 +751,11 @@ pub const Manifest = struct {
         }
     };
 
+    /// A process that writes other contents to one of its inputs each time would never be a hit, and with
+    /// `zig build --watch` it would run again and again. So if a file changes more often than this in a
+    /// row, this is supposed to be the reason.
+    const max_unknown_count = 3;
+
     /// What is known about files before another process reads them.
     const Discovery = struct {
         options: BeginDiscoveryOptions,
@@ -754,11 +773,6 @@ pub const Manifest = struct {
             unknown_count: u8,
         };
         const FileState = struct { stat: Io.File.Stat, digest: BinDigest };
-
-        /// A process that writes other contents to one of its inputs each time would never be a hit, and with
-        /// `zig build --watch` it would run again and again. So if a file changes more often than this in a
-        /// row, this is supposed to be the reason.
-        const max_unknown_count = 3;
 
         fn unknownCount(d: *const Discovery, flags_and_path: []const u8) u8 {
             // A new file can be one that has another name each time.
@@ -880,6 +894,7 @@ pub const Manifest = struct {
             const existing_header = m.files.keys()[gop.index].get(m.contents.items);
             if (options.stat) |stat| {
                 existing_input_file.have_stat = true;
+                existing_input_file.stat = stat;
                 existing_header.size = stat.size;
                 existing_header.inode = stat.inode;
                 existing_header.mtime = @intCast(stat.mtime.toNanoseconds());
@@ -903,6 +918,7 @@ pub const Manifest = struct {
                 .contents = if (options.request_contents) .requested else .unrequested,
                 .have_digest = false,
                 .have_stat = options.stat != null,
+                .stat = options.stat,
                 .is_generated = options.is_generated,
             });
             assert(m.input_paths.items.len - 1 == gop.index);
@@ -1441,6 +1457,8 @@ pub const Manifest = struct {
                     .err = if (actual_is_directory) error.IsDir else error.NotDir,
                 } });
             }
+            // If the contents were read for another manifest, their metadata stays.
+            if (input_path.stat == null) input_path.stat = .init(actual_stat);
             try input_file.setStat(m, .init(actual_stat));
         }
 
@@ -1486,6 +1504,7 @@ pub const Manifest = struct {
                         .err = e,
                     } }),
                 };
+                input_path.stat = .init(actual_stat);
                 try input_file.setStat(m, .init(actual_stat));
             }
 
@@ -1530,6 +1549,7 @@ pub const Manifest = struct {
                         .err = e,
                     } }),
                 };
+                input_path.stat = .init(actual_stat);
                 try input_file.setStat(m, .init(actual_stat));
             }
 
@@ -1672,6 +1692,7 @@ pub const Manifest = struct {
                         .err = e,
                     } }),
                 };
+                input_path.stat = .init(actual_stat);
                 if (!try disk_file.setStatChanged(m, .init(actual_stat))) return .hit;
             }
 
@@ -1718,6 +1739,7 @@ pub const Manifest = struct {
                         .err = e,
                     } }),
                 };
+                input_path.stat = .init(actual_stat);
                 if (!try disk_file.setStatChanged(m, .init(actual_stat))) return .hit;
             }
 
@@ -1945,9 +1967,9 @@ pub const Manifest = struct {
             };
             try d.files.put(gpa, file_off.flagsAndPath(d.contents), .{
                 .state = state,
-                .unknown_count = file.unknownCount(),
+                .unknown_count = file.unknownCounts().changed,
             });
-            d.max_previous_count = @max(d.max_previous_count, file.unknownCount());
+            d.max_previous_count = @max(d.max_previous_count, file.unknownCounts().changed);
         }
     }
 
@@ -2082,6 +2104,10 @@ pub const Manifest = struct {
             assert(header.flags.is_directory == is_directory);
             if (!options.metadata_only)
                 header.flags.metadata_only = false;
+            // If the contents are still the ones from `check`, `checkInputsAgain` does the rest.
+            if (m.discovery) |*discovery| if (discovery.options.may_write_inputs and
+                gop.index < m.input_paths.items.len and !header.flags.metadata_only and
+                try m.checkInputAgain(gop.index) != .changed) return;
             break :h existing_off;
         } else new_file_offset;
 
@@ -2310,7 +2336,7 @@ pub const Manifest = struct {
     fn setUnknown(m: *Manifest, file_offset: File.Offset) void {
         const contents = m.contents.items;
         const previous_count = if (m.discovery) |*d| d.unknownCount(file_offset.flagsAndPath(contents)) else 0;
-        file_offset.get(contents).setUnknown(m.cache.io, previous_count +| 1);
+        file_offset.get(contents).setUnknown(m.cache.io, .{ .changed = previous_count +| 1 });
     }
 
     /// See also `hitDigestHex`.
@@ -2329,6 +2355,10 @@ pub const Manifest = struct {
     pub fn missDigest(m: *Manifest) BinDigest {
         assert(m.manifest_file != null);
         transitionToMissDiscovered(m);
+        // The process is done, so its artifacts can get another place if it is not known what they belong to.
+        if (m.discovery != null) m.checkInputsAgain() catch |err| switch (err) {
+            error.Canceled => m.cache.io.recancel(),
+        };
         m.state = .miss_digested;
         return finalDigest(m);
     }
@@ -2353,6 +2383,52 @@ pub const Manifest = struct {
         return bin_digest;
     }
 
+    /// `check` hashed the input files before they were used. If one of them changed since then, it is not known
+    /// which contents were used, so the next `check` has to be a miss, also if the file is changed back.
+    fn checkInputsAgain(m: *Manifest) Io.Cancelable!void {
+        for (m.files.keys()[0..m.input_paths.items.len], 0..) |file_off, i| {
+            const file = file_off.get(m.contents.items);
+            // Other metadata is always a miss.
+            if (file.flags.metadata_only or file.isUnknown()) continue;
+            switch (try m.checkInputAgain(i)) {
+                .same => {},
+                .changed => file.setUnknown(m.cache.io, .{}),
+                .rewritten => {
+                    // It may have had other contents for a moment. But if this happens each time, a process always
+                    // writes the same contents.
+                    const count = try m.previousRewrittenCount(file_off);
+                    if (count < max_unknown_count) file.setUnknown(m.cache.io, .{ .rewritten = count + 1 });
+                },
+            }
+        }
+    }
+
+    /// Compares an input file with the one that `check` hashed.
+    fn checkInputAgain(m: *const Manifest, input_index: usize) Io.Cancelable!enum { same, rewritten, changed } {
+        const file_off = m.files.keys()[input_index];
+        const file = file_off.getConst(m.contents.items);
+        const now = m.readAgain(file, file_off.pathOrDot(m.contents.items)) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => return .changed, // It does not exist any more, for example.
+        };
+        if (!mem.eql(u8, &now.digest, &file.digest)) return .changed;
+        const stat = m.input_paths.items[input_index].stat orelse return .same;
+        return if (stat.eql(.init(now.stat))) .same else .rewritten;
+    }
+
+    /// The input files are at the same place in the previous manifest, because its name depends on their paths.
+    fn previousRewrittenCount(m: *const Manifest, input_file_off: File.Offset) Io.Cancelable!u8 {
+        var file: File = undefined;
+        const bytes = mem.asBytes(&file);
+        const n = m.manifest_file.?.readPositionalAll(m.cache.io, bytes, @backingInt(input_file_off)) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => return 0,
+        };
+        return if (n == bytes.len) file.unknownCounts().rewritten else 0;
+    }
+
+    /// Call this when nobody reads the input files any more.
+    ///
     /// If `want_shared_lock` is true, this function automatically downgrades the
     /// lock from exclusive to shared.
     pub fn finalize(m: *Manifest) !void {
@@ -2361,6 +2437,8 @@ pub const Manifest = struct {
 
         assert(m.state == .miss_digested);
         assert(m.have_exclusive_lock);
+
+        try m.checkInputsAgain();
 
         {
             m.contents.appendAssumeCapacity(0);
@@ -3374,6 +3452,124 @@ test "a file that changes while another process uses it" {
             _ = man.missDigest();
             try man.finalize();
         }
+    }
+}
+
+test "an input file that changes after it was hashed" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cwd = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(cwd);
+
+    var cache: Cache = .{
+        .io = io,
+        .gpa = gpa,
+        .manifest_dir = try tmp.dir.createDirPathOpen(io, "manifests", .{}),
+        .cwd = cwd,
+    };
+    defer cache.manifest_dir.close(io);
+    cache.addPrefix(.{ .path = null, .handle = Io.Dir.cwd() });
+    const root: Directory = .{ .path = std.testing.TmpDir.parent_dir_path, .handle = tmp.dir };
+    cache.addPrefix(root);
+
+    const Change = enum { none, other_contents, same_contents, other_file, deleted, new_entry };
+    const Mode = enum {
+        plain,
+        /// The process may also have a dep file.
+        discovery,
+        /// The dep file has the input, too.
+        discovery_of_input,
+    };
+    const S = struct {
+        /// Changes an input while a process uses it, and then changes it back. Returns whether the next build
+        /// would be a cache hit.
+        fn build(c: *Cache, dir: Directory, id: usize, mode: Mode, change: Change, timestamp: ?Io.Timestamp) !bool {
+            const io_ = c.io;
+            const d = dir.handle;
+            var is_hit = false;
+            for ([_]bool{ false, true }) |is_done| {
+                try d.writeFile(io_, .{ .sub_path = "file", .data = "first" });
+                if (timestamp) |t| {
+                    const file = try d.openFile(io_, "file", .{ .mode = .read_write });
+                    defer file.close(io_);
+                    try file.setTimestamps(io_, .{ .modify_timestamp = .{ .new = t } });
+                }
+                if (change == .same_contents) try waitForNextTimestamp(io_, d);
+                var man = c.obtain();
+                defer man.deinit();
+                man.hash.add(id);
+                man.hash.add(mode);
+                const input: Path = .{ .root_dir = dir, .sub_path = "file" };
+                _ = try man.addInputPath(input, .{});
+                _ = try man.addInputPath(.{ .root_dir = dir, .sub_path = "dir" }, .{ .handle = .{ .dir = null } });
+                var diag: Manifest.CheckDiagnostic = undefined;
+                is_hit = try man.check(&diag, .none) == .hit;
+                if (is_done) break;
+
+                try testing.expect(!is_hit);
+                if (mode != .plain) try man.beginDiscovery(.{ .may_write_inputs = true });
+                switch (change) {
+                    .none => {},
+                    .other_contents => try d.writeFile(io_, .{ .sub_path = "file", .data = "other" }),
+                    // This looks like other contents for a moment.
+                    .same_contents => try d.writeFile(io_, .{ .sub_path = "file", .data = "first" }),
+                    .other_file => {
+                        try d.writeFile(io_, .{ .sub_path = "new", .data = "other" });
+                        try d.rename("new", d, "file", io_);
+                    },
+                    .deleted => try d.deleteFile(io_, "file"),
+                    .new_entry => try d.writeFile(io_, .{ .sub_path = "dir/new", .data = "" }),
+                }
+                if (mode == .discovery_of_input) try man.addDiscoveredPath(.{ .discovered_path = .{ .unresolved = input } });
+                _ = man.missDigest();
+                try man.finalize();
+                if (change == .new_entry) try d.deleteFile(io_, "dir/new");
+            }
+            return is_hit;
+        }
+
+        fn waitForNextTimestamp(i: Io, dir: Io.Dir) !void {
+            const first = try testGetCurrentFileTimestamp(i, dir);
+            for (0..100) |_| {
+                try i.sleep(.fromMilliseconds(1), .awake);
+                if ((try testGetCurrentFileTimestamp(i, dir)).nanoseconds != first.nanoseconds) return;
+            }
+            return error.SkipZigTest;
+        }
+    };
+    try tmp.dir.createDir(io, "dir", .default_dir);
+
+    for (std.enums.values(Mode)) |mode| {
+        for (std.enums.values(Change), 0..) |change, id| {
+            // A change that stays is for the dep file.
+            if (mode == .discovery_of_input and change != .none and change != .same_contents) continue;
+            switch (change) {
+                .none => {},
+                // If it happens each time, the process does it.
+                .same_contents => for (0..3) |_| try testing.expect(!try S.build(&cache, root, id, mode, change, null)),
+                else => {
+                    for (0..5) |_| try testing.expect(!try S.build(&cache, root, id, mode, change, null));
+                    // The process has not written the same contents each time.
+                    try testing.expect(!try S.build(&cache, root, id, mode, .same_contents, null));
+                    continue;
+                },
+            }
+            try testing.expect(try S.build(&cache, root, id, mode, change, null));
+        }
+
+        const id = 100;
+        try testing.expect(!try S.build(&cache, root, id, mode, .same_contents, null));
+        try testing.expect(try S.build(&cache, root, id, mode, .none, null));
+        try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "other inputs" });
+
+        // A file from a computer with another clock.
+        const future = Io.Timestamp.now(io, .real).addDuration(.fromSeconds(3600));
+        try testing.expect(!try S.build(&cache, root, id + 1, mode, .same_contents, future));
+        try testing.expect(try S.build(&cache, root, id + 1, mode, .none, future));
     }
 }
 

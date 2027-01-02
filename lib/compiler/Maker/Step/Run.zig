@@ -567,6 +567,13 @@ pub fn make(
             // We already know the final output paths; use them directly.
             const digest = if (has_side_effects) man.hash.final() else man.missDigestHex();
             const output_dir_path = "o" ++ Dir.path.sep_str ++ &digest;
+            if (!has_side_effects and output_placeholders.items.len != 0) {
+                // The step already ran with these inputs, but failed, or the cache does not know the result any more.
+                cache_root.handle.deleteTree(io, output_dir_path) catch |err|
+                    return step.fail(maker, "failed to remove tree {qf}: {t}", .{
+                        Path{ .root_dir = cache_root, .sub_path = output_dir_path }, err,
+                    });
+            }
             try populateGeneratedStdIo(maker, &conf_run, &digest);
             try populateGeneratedPathsCreateDirs(arena, run_index, maker, output_dir_path, output_placeholders.items, switch (conf_run.flags.stdio) {
                 .infer_from_args, .inherit, .check, .zig_test => .{ .argv = argv_list.items },
