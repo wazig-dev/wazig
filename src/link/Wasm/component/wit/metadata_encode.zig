@@ -64,7 +64,7 @@
 //! binding the resource's external name to that slot
 //! (`(type (eq <idx>))`). Members are emitted as ordinary func
 //! exports with their canonical-ABI names (`[constructor]R`,
-//! `[method]R.M`, `[static]R.M`); methods get an implicit
+//! `[method]R.M`, `[static]R.M`, `[method][get]R.M`); methods get an implicit
 //! `self: borrow<R>` prepended, constructors get `-> own<R>`
 //! appended unless they have a `result`. `[resource-drop]R` is *not*
 //! written into the encoded section — the consuming canon stage
@@ -319,10 +319,14 @@ pub fn encodeResolvedWorld(
         .type => |td| try own_items.append(ar, .{ .type = td }),
         .include => unreachable, // `expandWorldItems` replaces them.
     };
+    const own_types: wit_resolver.Resolver.Lookup = .{
+        .iface = .{ .name = world_name, .items = own_items.items },
+        .pkg = pkg_id,
+    };
     try collectUseRequests(ar, resolver, .{
         .name = world_name,
         .is_world = true,
-        .lookup = .{ .iface = .{ .name = world_name, .items = own_items.items }, .pkg = pkg_id },
+        .lookup = own_types,
     }, &alias_requests, allocator, diag);
 
     const ctx: InterfaceContext = .{
@@ -333,6 +337,8 @@ pub fn encodeResolvedWorld(
         .gpa = allocator,
         .diag = diag,
     };
+
+    try orderAccessors(ast.WorldItem, ctx, &body, expanded_items.items, own_types);
 
     // Each `export <iface>;` / `import <ns>:<pkg>/<iface>;` becomes a
     // type=instance-type decl followed by an export/import decl.
@@ -351,9 +357,10 @@ pub fn encodeResolvedWorld(
                 // They advance only the type index space
                 // (`body.type_idx`), never the instance index space.
                 if (we == .named_func) {
-                    const func_type_idx = try body.lowerFunc(we.named_func.func, .{});
+                    const func = we.named_func.func;
+                    const func_type_idx = try body.lowerFunc(func, .{});
                     const name = we.named_func.name;
-                    try body.declare(occurrence, name, name, .{ .func = func_type_idx }, &.{});
+                    try body.declare(occurrence, try formatFuncName(ar, func.accessor, name), name, .{ .func = func_type_idx }, &.{});
                     continue;
                 }
 
@@ -1104,6 +1111,7 @@ const Renames = struct {
             .params = params,
             .result = if (f.result) |t| try r.valueType(t) else null,
             .is_async = f.is_async,
+            .accessor = f.accessor,
         };
     }
 
@@ -1351,6 +1359,15 @@ fn emitItems(
     consumer: []const u8,
 ) EncodeError!void {
     builder.items = items;
+    const types: wit_resolver.Resolver.Lookup = .{ .iface = .{ .name = consumer, .items = items }, .pkg = pkg_ctx };
+    const own_items = try ctx.ar.dupe(ast.InterfaceItem, items);
+    try orderAccessors(ast.InterfaceItem, ctx, builder, own_items, types);
+    for (own_items) |*item| if (item.* == .type and item.type.kind == .resource) {
+        const members = try ctx.ar.dupe(ast.ResourceMethod, item.type.kind.resource);
+        try orderAccessors(ast.ResourceMethod, ctx, builder, members, types);
+        item.type.kind = .{ .resource = members };
+    };
+
     // Reorder iface items so type defs come out in dependency order
     // (forward references between named types are common in canonical
     // wasi-* files — `variant error-code` references `record
@@ -1359,15 +1376,81 @@ fn emitItems(
     // are then emitted in topological order (each type's name-deps
     // are emitted before it); funcs come last (they may reference
     // any name).
-    for (try sortIfaceItemsForEncoding(ctx.ar, items)) |ordered| switch (ordered) {
+    for (try sortIfaceItemsForEncoding(ctx.ar, own_items)) |ordered| switch (ordered) {
         .resource => |td| try builder.declareResource(td.name),
         .members => |td| try builder.emitResourceMembers(td.name, td.kind.resource),
         .item => |it| switch (it) {
-            .func => |f| try builder.emitFunc(f.name, f.name, f.func, .{}),
+            .func => |f| try builder.emitFunc(try formatFuncName(ctx.ar, f.func.accessor, f.name), f.name, f.func, .{}),
             .type => |td| try builder.emitTypeDef(td),
             .use => |u| try emitUse(ctx, builder, u, pkg_ctx, occurrence, consumer),
         },
     };
+}
+
+/// A function in an interface, a resource or a world.
+const NamedFunc = struct {
+    name: []const u8,
+    func: ast.Func,
+    is_static: bool = false,
+    is_export: bool = false,
+
+    fn init(item: anytype) ?NamedFunc {
+        return switch (@TypeOf(item)) {
+            ast.InterfaceItem => if (item == .func) .{ .name = item.func.name, .func = item.func.func } else null,
+            ast.ResourceMethod => .{ .name = item.name, .func = item.func, .is_static = item.kind == .static },
+            ast.WorldItem => switch (item) {
+                .import, .@"export" => |ext| if (ext == .named_func)
+                    .{ .name = ext.named_func.name, .func = ext.named_func.func, .is_export = item == .@"export" }
+                else
+                    null,
+                .use, .type, .include => null,
+            },
+            else => comptime unreachable,
+        };
+    }
+
+    fn isGetterOf(getter: NamedFunc, setter: NamedFunc) bool {
+        return getter.func.accessor == .get and getter.is_static == setter.is_static and
+            getter.is_export == setter.is_export and std.mem.eql(u8, getter.name, setter.name);
+    }
+};
+
+/// Moves a setter that is in front of its getter behind it, because components need this order and WIT does not.
+/// Fails if a setter has no getter, or if their types are wrong. `types` has the types that the functions use.
+fn orderAccessors(
+    comptime Item: type,
+    ctx: InterfaceContext,
+    builder: *BodyBuilder,
+    items: []Item,
+    types: wit_resolver.Resolver.Lookup,
+) EncodeError!void {
+    var i: usize = 0;
+    while (i < items.len) {
+        const func = NamedFunc.init(items[i]) orelse {
+            i += 1;
+            continue;
+        };
+        const accessor = func.func.accessor orelse {
+            i += 1;
+            continue;
+        };
+        if (func.func.result) |result| if (!ctx.resolver.canReturn(types, accessor, result))
+            return builder.fail(result.name, "{s}", .{accessor.resultRule()});
+        if (accessor == .get) {
+            i += 1;
+            continue;
+        }
+        const getter, const getter_idx = for (items, 0..) |item, idx| {
+            const getter = NamedFunc.init(item) orelse continue;
+            if (getter.isGetterOf(func)) break .{ getter, idx };
+        } else return builder.fail(func.name, "the {s}setter '{s}' needs a {s}getter with the same name", .{
+            if (func.is_static) "static " else "", func.name, if (func.is_static) "static " else "",
+        });
+        const param = func.func.params[0];
+        if (!ctx.resolver.isSameProperty(types, getter.func.result.?, param.type))
+            return builder.fail(param.name, "the setter '{s}' takes another type than its getter returns", .{func.name});
+        if (getter_idx < i) i += 1 else std.mem.rotate(Item, items[i .. getter_idx + 1], 1);
+    }
 }
 
 /// `use src.{T1, T2 as renamed};` — for each name N in an interface,
@@ -1422,17 +1505,21 @@ fn emitUse(
 
 /// Canonical-ABI external name for a resource member. Constructor
 /// uses just the resource name; method / static prefix the bracketed
-/// tag and qualify with `R.M`.
-fn formatResourceMemberName(
-    ar: Allocator,
-    kind: ast.ResourceMethodKind,
-    resource: []const u8,
-    member: []const u8,
-) ![]const u8 {
-    return switch (kind) {
-        .constructor => try std.fmt.allocPrint(ar, "[constructor]{s}", .{resource}),
-        .method => try std.fmt.allocPrint(ar, "[method]{s}.{s}", .{ resource, member }),
-        .static => try std.fmt.allocPrint(ar, "[static]{s}.{s}", .{ resource, member }),
+/// tag and qualify with `R.M`. Getters and setters have a second tag.
+fn formatResourceMemberName(ar: Allocator, resource: []const u8, member: ast.ResourceMethod) ![]const u8 {
+    if (member.kind == .constructor) return std.fmt.allocPrint(ar, "[constructor]{s}", .{resource});
+    return std.fmt.allocPrint(ar, "[{t}]{s}{s}.{s}", .{ member.kind, accessorTag(member.func.accessor), resource, member.name });
+}
+
+/// The same for a function that is not in a resource.
+fn formatFuncName(ar: Allocator, accessor: ?ast.Accessor, name: []const u8) ![]const u8 {
+    return if (accessor == null) name else std.fmt.allocPrint(ar, "{s}{s}", .{ accessorTag(accessor), name });
+}
+
+fn accessorTag(accessor: ?ast.Accessor) []const u8 {
+    return switch (accessor orelse return "") {
+        .get => "[get]",
+        .set => "[set]",
     };
 }
 
@@ -1680,7 +1767,7 @@ const BodyBuilder = struct {
     ) EncodeError!void {
         const resource_idx = self.name_map.get(name).?.type_idx;
         for (methods) |m| {
-            const ext_name = try formatResourceMemberName(self.ar, m.kind, name, m.name);
+            const ext_name = try formatResourceMemberName(self.ar, name, m);
             try self.emitFunc(ext_name, if (m.kind == .constructor) name else m.name, m.func, .{
                 .self_param = switch (m.kind) {
                     .method => .{ .name = "self", .type = try self.handleSlot(resource_idx, .borrow) },
@@ -1816,9 +1903,10 @@ fn uniqueName(ar: Allocator, name: []const u8) Allocator.Error![]const u8 {
     const lower = try std.ascii.allocLowerString(ar, name);
     if (lower[0] != '[' or std.mem.startsWith(u8, lower, "[constructor]")) return lower;
     // A method and a static function, or a method with the name of its resource and the resource.
-    const label = lower[std.mem.findScalar(u8, lower, ']').? + 1 ..];
-    const resource, const member = std.mem.cutScalar(u8, label, '.').?;
-    return if (std.mem.eql(u8, resource, member)) resource else label;
+    const label = lower[std.mem.findScalarLast(u8, lower, ']').? + 1 ..];
+    if (std.mem.cutScalar(u8, label, '.')) |parts| if (std.mem.eql(u8, parts[0], parts[1])) return parts[0];
+    // A getter and another function. Only a getter and a setter can have the same name.
+    return if (std.mem.find(u8, lower, accessorTag(.set)) != null) lower[lower.len - label.len - accessorTag(.set).len ..] else label;
 }
 
 // ── tests ──────────────────────────────────────────────────────────────────
@@ -2281,6 +2369,63 @@ test "metadata_encode #556: a record with a resource whose functions use the rec
     try testing.expectEqualStrings("hit", hit.name);
     const target = t.type_slots[hit.target].typedef.record.fields[0].type;
     try testing.expectEqualStrings("entity", t.type_slots[t.type_slots[target.type_idx].val.own].sub_resource);
+}
+
+test "metadata_encode #666: getters and setters" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A setter that is in front of its getter moves behind it. `get` and `set` are also names.
+    const world = try expectWorldNames(arena,
+        \\package a:b;
+        \\interface t {
+        \\    x: set(value: num) -> plain;
+        \\    f: func();
+        \\    x: get() -> wrapped;
+        \\    get: set(value: list<num>);
+        \\    get: get() -> list<u8>;
+        \\    set: func();
+        \\    type num = u8;
+        \\    type wrapped = result<num, string>;
+        \\    type plain = result<_, string>;
+        \\    resource r {
+        \\        constructor();
+        \\        a: static set(value: u8);
+        \\        b: get() -> r;
+        \\        b: set(value: own<r>) -> result;
+        \\        a: static get() -> u8;
+        \\    }
+        \\}
+        \\interface get { }
+        \\world v { import p: get() -> u8; resource s { a: get() -> u8; } }
+        \\world w {
+        \\    export q: set(value: n);
+        \\    import p2: set(value: u8);
+        \\    export q: get() -> result<n>;
+        \\    include v with { p as p2, s as s2 }
+        \\    use t.{num as n};
+        \\    import p: get;
+        \\    import t;
+        \\}
+    , "a:b/t (num) p n s2 [method][get]s2.a [get]p2 [set]p2 => [get]q => [set]q");
+    for ([_][]const u8{
+        "[constructor]r", "[method][get]r.b", "[method][set]r.b", "[static][get]r.a", "[static][set]r.a",
+        "f",              "[get]x",           "[set]x",           "[get]get",         "[set]get",
+        "set",
+    }, world.externs[0].funcs) |expected, func| try testing.expectEqualStrings(expected, func.name);
+    try testing.expectEqual(2, world.externs[0].funcs[2].sig.params.len);
+}
+
+test "metadata_encode #666: a getter and a setter with a deep type" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var source: std.Io.Writer.Allocating = .init(arena);
+    try source.writer.writeAll("package a:b; world w { type r0 = u8; import f: get() -> r70; import f: set(value: r70);");
+    for (1..71) |i| try source.writer.print(" record r{d} {{ a: r{d}, b: r{d} }}", .{ i, i - 1, i - 1 });
+    try source.writer.writeAll(" }");
+    const world = try metadata_decode.decode(arena, try encodeWorldFromSource(arena, source.written(), "w"));
+    try testing.expectEqual(2, world.func_externs.len);
 }
 
 test "metadata_encode #556: maps and lists with a fixed length" {

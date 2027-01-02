@@ -469,8 +469,9 @@ fn extractResourceName(field_name: []const u8) ?[]const u8 {
     const tag = field_name[1..close];
     const rest = field_name[close + 1 ..];
     if (std.mem.eql(u8, tag, "method") or std.mem.eql(u8, tag, "static")) {
-        const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
-        return rest[0..dot];
+        const label = std.mem.cutPrefix(u8, rest, "[get]") orelse std.mem.cutPrefix(u8, rest, "[set]") orelse rest;
+        const dot = std.mem.indexOfScalar(u8, label, '.') orelse return null;
+        return label[0..dot];
     }
     if (std.mem.eql(u8, tag, "constructor") or
         std.mem.eql(u8, tag, "resource-drop") or
@@ -1690,6 +1691,29 @@ test "linkComponent: worlds that define the same interface or function (#629)" {
             .message = "the WIT worlds 't:t/one' of an object file and 't:t/two' of the options define '[method]r.t' of 't:t/i' differently",
         },
         .{
+            .one = "world one { import f: get() -> u32; }",
+            .two = "world two { import f: get() -> u32; import f: set(x: u32); }",
+            .exports = &.{},
+        },
+        .{
+            .one = "world one { import f: get() -> u32; }",
+            .two = "world two { import f: func() -> u32; }",
+            .exports = &.{},
+            .message = "the WIT worlds 't:t/one' of an object file and 't:t/two' of the options define '[get]f' differently",
+        },
+        .{
+            .one = "world one { import f: get() -> u32; }",
+            .two = "world two { import f: interface { g: func(); } }",
+            .exports = &.{},
+            .message = "the WIT worlds 't:t/one' of an object file and 't:t/two' of the options define '[get]f' differently",
+        },
+        .{
+            .one = "interface i { t: get() -> u32; } world one { import i; }",
+            .two = "interface i { type t = u32; } world two { import i; }",
+            .exports = &.{},
+            .message = "the WIT worlds 't:t/one' of an object file and 't:t/two' of the options define '[get]t' of 't:t/i' differently",
+        },
+        .{
             .one = "world one { resource f; }",
             .two = "world two { import f: func(); }",
             .exports = &.{},
@@ -2468,6 +2492,21 @@ test "worldExportSymbols: says where a mistake in the WIT is" {
         .{ "world w { export f: func(); export f: i; }", "w.wit:1:36: the world exports more than one 'f'" },
         .{ "world w { import j: interface { a: func(); a: func(); } }", "w.wit:1:44: the interface has more than one 'a'" },
         .{ "world w { resource r { a: func(); a: static func(); } }", "w.wit:1:35: the world imports or defines more than one 'a'" },
+        .{ "world w { import f: func(); import f: get() -> u8; }", "w.wit:1:36: the world imports or defines more than one 'f'" },
+        .{ "world w { resource r { a: get() -> u8; a: static func(); } }", "w.wit:1:40: the world imports or defines more than one 'a'" },
+        .{ "world w { resource r { r: get() -> u8; } }", "w.wit:1:24: the world imports or defines more than one 'r'" },
+        .{ "world w { import f: get() -> u8; export f: set(a: u8); }", "w.wit:1:41: the setter 'f' needs a getter with the same name" },
+        .{ "world w { import f: get() -> u8; import F: set(a: u8); }", "w.wit:1:41: the setter 'F' needs a getter with the same name" },
+        .{ "world w { resource r { a: get() -> u8; a: static set(a: u8); } }", "w.wit:1:40: the static setter 'a' needs a static getter with the same name" },
+        .{ "world w { import f: set(a: u8); import f: get() -> u16; }", "w.wit:1:25: the setter 'f' takes another type than its getter returns" },
+        .{ "world w { type t = result<u8>; import f: get() -> t; import f: set(a: t); }", "w.wit:1:68: the setter 'f' takes another type than its getter returns" },
+        .{ "world w { resource r { a: get() -> r; a: set(b: borrow<r>); } }", "w.wit:1:46: the setter 'a' takes another type than its getter returns" },
+        .{ "world w { type t = result; import f: get() -> t; }", "w.wit:1:47: a `result` that a getter returns needs a type for its value" },
+        .{ "world w { type t = u8; import f: get() -> t; import f: set(a: t) -> t; }", "w.wit:1:69: a setter can only return nothing, or a `result` without a type for its value" },
+        .{ "world w { import f: get() -> t; import f: set(a: t); }", "w.wit:1:30: the type 't' does not exist" },
+        .{ "world w { import f: get() -> list<t>; import f: set(a: list<t>); }", "w.wit:1:35: the type 't' does not exist" },
+        .{ "world w { record r { a: t } import f: get() -> result<option<r>>; import f: set(a: option<r>); }", "w.wit:1:25: the type 't' does not exist" },
+        .{ "world w { import f: get() -> list<u8>; import f: set(a: list<s8>); }", "w.wit:1:54: the setter 'f' takes another type than its getter returns" },
         .{ "world w { import f: func(a: u8, a: u8); }", "w.wit:1:33: there is more than one 'a'" },
         .{ "world w { record r { a: u8, A: u8 } }", "w.wit:1:29: there is more than one 'A' (upper and lower case are the same)" },
         .{ "world w { enum e { } }", "w.wit:1:16: the type 'e' is empty" },
@@ -2758,6 +2797,7 @@ test "collectLiveMethodsForCore: a setter keeps its getter" {
         @as([]const []const u8, &.{ "[method][set]blob.position", "[method][get]blob.position" }),
         live.methods_by_namespace[0].methods,
     );
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"blob"}), live.methods_by_namespace[0].type_exports);
 }
 
 test "linkComponent: runs `_initialize` last" {

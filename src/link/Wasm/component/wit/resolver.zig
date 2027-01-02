@@ -144,7 +144,29 @@ pub const Resolver = struct {
         const original = self.findBundledInterface(.{ .name = source.iface.name }, source.pkg) orelse return null;
         const original_scope: TypeScope = .{ .resolver = self, .iface = original, .only_bundled = true };
         const type_name: ast.Type = .{ .name = name };
-        return if (scope.sameType(type_name, original_scope, type_name, max_type_depth)) null else .different;
+        const is_same = scope.sameType(type_name, original_scope, type_name, max_type_depth) catch false;
+        return if (is_same) null else .different;
+    }
+
+    /// Whether a function with this accessor can have the result `t`, a type of `iface`. Returns true
+    /// if nothing defines the type, because that is another mistake.
+    pub fn canReturn(self: Resolver, iface: Lookup, accessor: ast.Accessor, t: ast.Type) bool {
+        const scope: TypeScope = .{ .resolver = self, .iface = iface };
+        _, const result = scope.followNames(t) orelse return true;
+        return switch (accessor) {
+            .get => result != .result or result.result.ok != null,
+            .set => result == .result and result.result.ok == null,
+        };
+    }
+
+    /// Whether a setter takes the type that its getter returns, or the value of a `result` that the getter
+    /// returns. Like `canReturn`, returns true if there is another mistake.
+    pub fn isSameProperty(self: Resolver, iface: Lookup, getter: ast.Type, setter: ast.Type) bool {
+        const scope: TypeScope = .{ .resolver = self, .iface = iface };
+        const result_scope, const result = scope.followNames(getter) orelse return true;
+        if (result != .result) return scope.sameType(getter, scope, setter, max_type_depth) catch true;
+        const value = result.result.ok orelse return true;
+        return result_scope.sameType(value.*, scope, setter, max_type_depth) catch true;
     }
 
     /// Look up a world by reference. Same package-matching rules as
@@ -195,7 +217,16 @@ const TypeScope = struct {
     iface: Resolver.Lookup,
     only_bundled: bool = false,
 
-    const Definition = struct { scope: TypeScope, def: ast.TypeDef };
+    const Definition = struct {
+        scope: TypeScope,
+        def: ast.TypeDef,
+
+        /// Whether both are the same place in the WIT. Bundled packages of several versions can share their text.
+        fn isSame(a: Definition, b: Definition) bool {
+            return a.def.name.ptr == b.def.name.ptr and a.scope.iface.pkg.eql(b.scope.iface.pkg) and
+                a.scope.only_bundled == b.scope.only_bundled;
+        }
+    };
 
     /// Finds the definition that `name` stands for, which is not just another name.
     fn find(scope: TypeScope, name: []const u8, depth: usize) ?Definition {
@@ -220,10 +251,21 @@ const TypeScope = struct {
         return null;
     }
 
-    fn sameType(a: TypeScope, a_type: ast.Type, b: TypeScope, b_type: ast.Type, depth: usize) bool {
-        if (depth == 0) return false;
-        const a_def = if (typeName(a_type)) |name| a.find(name, depth) orelse return false else null;
-        const b_def = if (typeName(b_type)) |name| b.find(name, depth) orelse return false else null;
+    /// Returns the type that `t` stands for, and where its names are from. A type that only has a name, such as
+    /// a record, stays as it is. Returns null if nothing defines the name.
+    fn followNames(scope: TypeScope, t: ast.Type) ?struct { TypeScope, ast.Type } {
+        const found = scope.find(typeName(t) orelse return .{ scope, t }, max_type_depth) orelse return null;
+        return if (found.def.kind == .alias) found.scope.followNames(found.def.kind.alias) else .{ scope, t };
+    }
+
+    /// Nothing defines a name in one of the types, or they are too deep.
+    const CompareError = error{UnknownType};
+
+    fn sameType(a: TypeScope, a_type: ast.Type, b: TypeScope, b_type: ast.Type, depth: usize) CompareError!bool {
+        if (depth == 0) return error.UnknownType;
+        const a_def = if (typeName(a_type)) |name| a.find(name, depth) orelse return error.UnknownType else null;
+        const b_def = if (typeName(b_type)) |name| b.find(name, depth) orelse return error.UnknownType else null;
+        if (a_def != null and b_def != null and a_def.?.isSame(b_def.?)) return true;
         if (a_def) |def| if (def.def.kind == .alias)
             return def.scope.sameType(def.def.kind.alias, b, b_type, depth - 1);
         if (b_def) |def| if (def.def.kind == .alias)
@@ -232,30 +274,30 @@ const TypeScope = struct {
         if (std.meta.activeTag(a_type) != std.meta.activeTag(b_type)) return false;
         return switch (a_type) {
             .bool, .u8, .u16, .u32, .u64, .s8, .s16, .s32, .s64, .f32, .f64, .char, .string, .error_context => true,
-            .list => |element| a.sameType(element.*, b, b_type.list.*, depth - 1),
+            .list => |element| try a.sameType(element.*, b, b_type.list.*, depth - 1),
             .fixed_list => |list| list.len == b_type.fixed_list.len and
-                a.sameType(list.element.*, b, b_type.fixed_list.element.*, depth - 1),
-            .map => |map| a.sameType(map.key.*, b, b_type.map.key.*, depth - 1) and
-                a.sameType(map.value.*, b, b_type.map.value.*, depth - 1),
-            .option => |payload| a.sameType(payload.*, b, b_type.option.*, depth - 1),
-            .result => |result| a.sameOptionalType(result.ok, b, b_type.result.ok, depth - 1) and
-                a.sameOptionalType(result.err, b, b_type.result.err, depth - 1),
+                try a.sameType(list.element.*, b, b_type.fixed_list.element.*, depth - 1),
+            .map => |map| try a.sameType(map.key.*, b, b_type.map.key.*, depth - 1) and
+                try a.sameType(map.value.*, b, b_type.map.value.*, depth - 1),
+            .option => |payload| try a.sameType(payload.*, b, b_type.option.*, depth - 1),
+            .result => |result| try a.sameOptionalType(result.ok, b, b_type.result.ok, depth - 1) and
+                try a.sameOptionalType(result.err, b, b_type.result.err, depth - 1),
             .tuple => |types| types.len == b_type.tuple.len and for (types, b_type.tuple) |a_item, b_item| {
-                if (!a.sameType(a_item, b, b_item, depth - 1)) break false;
+                if (!try a.sameType(a_item, b, b_item, depth - 1)) break false;
             } else true,
-            .future => |payload| a.sameOptionalType(payload, b, b_type.future, depth - 1),
-            .stream => |element| a.sameOptionalType(element, b, b_type.stream, depth - 1),
-            .borrow => |name| a.sameType(.{ .name = name }, b, .{ .name = b_type.borrow }, depth - 1),
+            .future => |payload| try a.sameOptionalType(payload, b, b_type.future, depth - 1),
+            .stream => |element| try a.sameOptionalType(element, b, b_type.stream, depth - 1),
+            .borrow => |name| try a.sameType(.{ .name = name }, b, .{ .name = b_type.borrow }, depth - 1),
             .own, .name => unreachable, // Both types would have a definition.
         };
     }
 
-    fn sameOptionalType(a: TypeScope, a_type: ?*const ast.Type, b: TypeScope, b_type: ?*const ast.Type, depth: usize) bool {
+    fn sameOptionalType(a: TypeScope, a_type: ?*const ast.Type, b: TypeScope, b_type: ?*const ast.Type, depth: usize) CompareError!bool {
         if (a_type == null or b_type == null) return a_type == null and b_type == null;
         return a.sameType(a_type.?.*, b, b_type.?.*, depth);
     }
 
-    fn sameDefinition(a: Definition, b: Definition, depth: usize) bool {
+    fn sameDefinition(a: Definition, b: Definition, depth: usize) CompareError!bool {
         if (std.meta.activeTag(a.def.kind) != std.meta.activeTag(b.def.kind)) return false;
         switch (a.def.kind) {
             .alias => unreachable, // `sameType` follows aliases.
@@ -263,7 +305,7 @@ const TypeScope = struct {
                 if (fields.len != b.def.kind.record.len) return false;
                 for (fields, b.def.kind.record) |a_field, b_field| {
                     if (!std.mem.eql(u8, a_field.name, b_field.name)) return false;
-                    if (!a.scope.sameType(a_field.type, b.scope, b_field.type, depth)) return false;
+                    if (!try a.scope.sameType(a_field.type, b.scope, b_field.type, depth)) return false;
                 }
                 return true;
             },
@@ -273,7 +315,7 @@ const TypeScope = struct {
                     if (!std.mem.eql(u8, a_case.name, b_case.name)) return false;
                     const a_payload = if (a_case.type) |*payload| payload else null;
                     const b_payload = if (b_case.type) |*payload| payload else null;
-                    if (!a.scope.sameOptionalType(a_payload, b.scope, b_payload, depth)) return false;
+                    if (!try a.scope.sameOptionalType(a_payload, b.scope, b_payload, depth)) return false;
                 }
                 return true;
             },

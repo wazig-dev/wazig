@@ -67,7 +67,7 @@ const Kind = enum { interface, func, type };
 fn isOtherKind(externs: []const WorldExtern, is_export: bool, name: []const u8, kind: Kind) bool {
     for (externs) |ext| {
         if (ext.is_export != is_export) continue;
-        if (kind != .interface and std.mem.eql(u8, ext.qualified_name, name)) return true;
+        if (kind != .interface and std.mem.eql(u8, ext.qualified_name, uniqueName(name))) return true;
         if (std.mem.eql(u8, ext.qualified_name, root_name) and hasOtherItem(ext, name, kind)) return true;
     }
     return false;
@@ -85,13 +85,14 @@ fn hasOtherItem(ext: WorldExtern, name: []const u8, kind: Kind) bool {
     return for (ext.type_slots) |slot| {
         const type_name = typeName(slot) orelse continue;
         if (kind == .type and std.mem.eql(u8, type_name, name)) continue;
-        if (std.ascii.eqlIgnoreCase(type_name, name)) break true;
+        if (std.ascii.eqlIgnoreCase(type_name, uniqueName(name))) break true;
     } else false;
 }
 
-/// A resource can't have a method and a static function with the same name.
+/// A resource can't have a method and a static function with the same name. A getter shares its name only with its setter.
 fn uniqueName(name: []const u8) []const u8 {
-    return std.mem.cutPrefix(u8, name, "[method]") orelse std.mem.cutPrefix(u8, name, "[static]") orelse name;
+    const label = std.mem.cutPrefix(u8, name, "[method]") orelse std.mem.cutPrefix(u8, name, "[static]") orelse name;
+    return std.mem.cutPrefix(u8, label, "[get]") orelse label;
 }
 
 pub fn typeName(slot: metadata_decode.TypeSlot) ?[]const u8 {

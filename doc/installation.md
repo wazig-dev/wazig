@@ -196,6 +196,8 @@ To build a component from your own WIT, pass `-mexec-model=reactor`, `-fwit-path
 | `export add: func(...)` | `add` |
 | `export ops`, where the interface `ops` of `example:math@0.1.0` has `mul` | `example:math/ops@0.1.0#mul` |
 | `export extra: interface { ... }` that has `mul`, or `export extra: ops` | `extra#mul` |
+| `level: get() -> u32;` and `level: set(value: u32);` | `[get]level` and `[set]level` instead of `mul` or `add` |
+| The same in the resource `meter` | `[method][get]meter.level` and `[method][set]meter.level`, or `[static][get]meter.level` and `[static][set]meter.level` |
 | A synchronous lift of `async func` | The same plain name |
 | An asynchronous lift with a callback | `[async-lift]` before the plain name, plus `[callback][async-lift]` before the callback's plain name |
 | A stackful asynchronous lift | `[async-lift-stackful]` before the plain name |
@@ -214,7 +216,7 @@ Strings are UTF-8. For UTF-16, or for Latin-1 where that is enough, pass `-fwit-
 
 `--string-encoding` applies to all files from `--component-type`. For bindings with different encodings in one program, link the object file with the world instead, which `wit-bindgen c --string-encoding utf16` writes. Do not use the option for C#: `wit-bindgen csharp` always generates code for UTF-8, and .NET's own file for HTTP has UTF-8 bindings, too.
 
-Some newer features of WIT need a flag of Wasmtime: `list<T, N>` needs `-W component-model-fixed-length-lists=y`, an interface with another name, such as `export extra: ops`, needs `-W component-model-implements=y`, and `error-context` needs `-W component-model-error-context=y`. Wasmtime 52 cannot read the message of an `error-context` on `wasm64-wasip3`.
+Some newer features of WIT need a flag of Wasmtime: `list<T, N>` needs `-W component-model-fixed-length-lists=y`, an interface with another name, such as `export extra: ops`, needs `-W component-model-implements=y`, getters and setters need `-W component-model-accessors=y`, and `error-context` needs `-W component-model-error-context=y`. Wasmtime 52 cannot read the message of an `error-context` on `wasm64-wasip3`.
 
 An `[async-lift]` function returns `i32`, and its callback has the core signature `(i32, i32, i32) -> i32`. An `[async-lift-stackful]` function returns nothing. An async WIT function that uses the plain core name is synchronous and must return its result normally; if it imports `task.return`, the build fails and tells you to use `[async-lift-stackful]`.
 

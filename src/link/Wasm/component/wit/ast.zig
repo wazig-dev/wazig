@@ -109,6 +109,22 @@ pub const Func = struct {
     /// `async func(...)` — WASI 0.3 (P3) asynchronous function. Parsed
     /// and represented, but not yet lowerable to a component.
     is_async: bool = false,
+    accessor: ?Accessor = null,
+};
+
+/// `name: get() -> T;` or `name: set(value: T);`. Both have the same name in the AST, and
+/// `[get]name` or `[set]name` in a component.
+pub const Accessor = enum {
+    get,
+    set,
+
+    /// The rule for the type of the result, for error messages.
+    pub fn resultRule(accessor: Accessor) []const u8 {
+        return switch (accessor) {
+            .get => "a `result` that a getter returns needs a type for its value",
+            .set => "a setter can only return nothing, or a `result` without a type for its value",
+        };
+    }
 };
 
 pub const Field = struct {
@@ -138,7 +154,7 @@ pub const TypeDefKind = union(enum) {
     ///
     /// The body lists methods, static methods, and an optional
     /// constructor. The encoder synthesizes the canonical
-    /// `[method]R.M`, `[static]R.M`, `[constructor]R`, and
+    /// `[method]R.M`, `[static]R.M`, `[method][get]R.M`, `[constructor]R`, and
     /// `[resource-drop]R` external names; the implicit
     /// `self: borrow<R>` (methods) and `-> own<R>` (constructor)
     /// are not present in the AST.
