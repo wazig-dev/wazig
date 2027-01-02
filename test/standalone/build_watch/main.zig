@@ -797,11 +797,13 @@ const Gates = struct {
         return Io.Dir.cwd().deleteFile(gates.io, "unwatched/closed");
     }
 
-    /// Waits for a build after `close`.
+    /// Waits for a build after `close`. A change less than 20 ms after another step wrote files can be missed (#728), so
+    /// this waits some more.
     fn wait(gates: *const Gates, value: []const u8) !void {
         for (0..3000) |_| {
             try gates.io.sleep(.fromMilliseconds(100), .awake);
-            if (try gates.count() > gates.old_count and std.mem.find(u8, try gates.read(), value) != null) return;
+            if (try gates.count() > gates.old_count and std.mem.find(u8, try gates.read(), value) != null)
+                return gates.io.sleep(.fromMilliseconds(50), .awake);
         }
         return fail(gates.io, gates.arena, try gates.arena.print("no build with {s}", .{value}));
     }
