@@ -2322,9 +2322,8 @@ pub fn pointerDerivation(ptr_val: Value, arena: Allocator, zcu: *Zcu, opt_sema: 
                 const elem_ty = cur_derive.elem_ty.childType(zcu);
                 const elem_size = elem_ty.abiSize(zcu);
                 const start_idx = cur_offset / elem_size;
-                const end_idx = (cur_offset + need_bytes + elem_size - 1) / elem_size;
                 const start_off = start_idx * elem_size;
-                if (end_idx == start_idx + 1 and ptr_ty_info.flags.size == .one) {
+                if (need_bytes <= elem_size - (cur_offset - start_off) and ptr_ty_info.flags.size == .one) {
                     const parent = try arena.create(PointerDerivation);
                     parent.* = cur_derive;
                     cur_derive = .{
