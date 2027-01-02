@@ -41,6 +41,7 @@ on:
       - test/standalone/elf_section_arrays/**
       - test/standalone/macho_debug_info/**
       - test/standalone/musl_start/**
+      - test/standalone/run_output_paths/**
       - test/standalone/tsan/**
       - test/standalone/wasi_libc/**
       - test/standalone/wasi_sockets/**
@@ -344,8 +345,12 @@ jobs:
       - name: Start programs, also missing ones
         if: *after-setup
         run: |
-          cd test/standalone/child_process
-          ZIG_LIB_DIR="$GITHUB_WORKSPACE/lib" "$RUNNER_TEMP/stage3/bin/zig" build test
+          for name in child_process run_output_paths; do
+            (
+              cd "test/standalone/$name"
+              ZIG_LIB_DIR="$GITHUB_WORKSPACE/lib" "$RUNNER_TEMP/stage3/bin/zig" build test
+            )
+          done
 
       - name: Link Windows resources and DLLs with both linkers
         if: *after-setup

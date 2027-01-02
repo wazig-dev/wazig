@@ -517,7 +517,8 @@ pub const OpenFileOptions = struct {
     /// opened file:
     /// * `close`
     /// * `stat`
-    /// On Linux and FreeBSD, this corresponds to `std.posix.O.PATH`.
+    /// On Linux and FreeBSD, this corresponds to `std.posix.O.PATH`. On Windows, the file is opened without the
+    /// right to read its contents.
     path_only: bool = false,
     /// Open the file with an advisory lock to coordinate with other processes
     /// accessing it at the same time. An exclusive lock will prevent other

@@ -64,6 +64,7 @@ pub fn make(
                 man.hash.addBytesZ(key.slice(conf));
                 man.hash.addBytesZ(value.slice(conf));
             }
+            if (environ_map.keys.slice(conf).len == 0) man.hash.add(false); // The environment is not inherited.
         }
 
         for (conf_run.preopens.slice) |preopen| {
@@ -505,6 +506,7 @@ pub fn make(
                 man.hash.addBytes(bytes.slice(conf));
             },
             .lazy_path => |lazy_path| {
+                man.hash.add(std.meta.activeTag(conf_run.stdin.u)); // Not only an input.
                 const file_path = try maker.resolveLazyPathIndex(arena, lazy_path, run_index);
                 _ = try man.addInputPath(file_path, .{ .is_generated = maker.isWrittenByStep(lazy_path.get(conf)) });
             },
@@ -554,6 +556,8 @@ pub fn make(
                 .check, .zig_test, .protocol => false,
             };
 
+        if (has_side_effects) hashInputs(conf, &man.hash, &conf_run);
+
         if (!has_side_effects and try step.cacheHitWatched(maker, &man, progress_node)) {
             // Cache hit; skip running command.
             const digest = man.hitDigestHex();
@@ -567,6 +571,13 @@ pub fn make(
             // We already know the final output paths; use them directly.
             const digest = if (has_side_effects) man.hash.final() else man.missDigestHex();
             const output_dir_path = "o" ++ Dir.path.sep_str ++ &digest;
+            if (!has_side_effects and output_placeholders.items.len != 0) {
+                // The step already ran with these inputs, but failed, or the cache does not know the result any more.
+                cache_root.handle.deleteTree(io, output_dir_path) catch |err|
+                    return step.fail(maker, "failed to remove tree {qf}: {t}", .{
+                        Path{ .root_dir = cache_root, .sub_path = output_dir_path }, err,
+                    });
+            }
             try populateGeneratedStdIo(maker, &conf_run, &digest);
             try populateGeneratedPathsCreateDirs(arena, run_index, maker, output_dir_path, output_placeholders.items, switch (conf_run.flags.stdio) {
                 .infer_from_args, .inherit, .check, .zig_test => .{ .argv = argv_list.items },
@@ -723,6 +734,47 @@ pub fn make(
     // pass or fail based on the process termination. Here we free the memory since
     // the step has succeeded.
     step.clearFailedCommand(gpa);
+}
+
+/// The cache is not used for steps with side effects, so the folder of their outputs does not depend on the input
+/// files yet. Two steps that only differ in an input would overwrite each other's outputs.
+///
+/// It only depends on where the files come from, not on their contents. So the outputs of a step are in the same
+/// folder in each build, and the steps that use them do not run again if they are the same.
+fn hashInputs(conf: *const Configuration, hash: *Cache.HashHelper, conf_run: *const Configuration.Step.Run) void {
+    for (conf_run.args.slice) |arg_index| {
+        const arg = arg_index.get(conf);
+        switch (arg.flags.tag) {
+            .path_file, .file_content => hashLazyPath(conf, hash, arg.path.value.?),
+            .artifact => hash.add(@backingInt(arg.producer.value.?)),
+            else => {},
+        }
+    }
+    switch (conf_run.stdin.u) {
+        .lazy_path => |lazy_path| hashLazyPath(conf, hash, lazy_path),
+        .bytes, .none => {},
+    }
+    for (conf_run.file_inputs.slice) |lazy_path| hashLazyPath(conf, hash, lazy_path);
+}
+
+fn hashLazyPath(conf: *const Configuration, hash: *Cache.HashHelper, index: Configuration.LazyPath.Index) void {
+    const lazy_path = index.get(conf);
+    hash.add(@as(Configuration.LazyPath.Tag, lazy_path));
+    switch (lazy_path) {
+        .source_path => |source| {
+            hash.addBytes(if (source.owner.get(conf)) |package| package.hash.slice(conf) else "");
+            hash.addBytes(source.sub_path.slice(conf));
+        },
+        .relative => |relative| {
+            hash.add(@backingInt(relative.flags.base));
+            hash.addBytes(relative.sub_path.slice(conf));
+        },
+        .generated => |generated| {
+            hash.add(@backingInt(generated.index));
+            hash.add(generated.flags.up);
+            hash.addBytes(generated.sub_path.slice(conf));
+        },
+    }
 }
 
 pub fn deinit(run: *Run, gpa: Allocator, io: Io) void {
