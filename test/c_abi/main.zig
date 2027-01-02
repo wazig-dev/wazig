@@ -16982,6 +16982,70 @@ test "f16 struct" {
     try expect(a.a == 34);
 }
 
+test "structs and unions with f16" {
+    if (builtin.cpu.arch != .x86_64 or @sizeOf(c_longdouble) != 16) return error.SkipZigTest;
+
+    const S = struct {
+        fn check(comptime name: []const u8, comptime T: type, x: T) !void {
+            const F = fn (c_int, f64, T, c_int, T, f16) callconv(.c) T;
+            const Variadic = fn (c_int, ...) callconv(.c) T;
+            const Call = fn (?*const F, ?*const Variadic, c_int, T) callconv(.c) T;
+            const c_f16_members = @extern(*const F, .{ .name = "c_f16_" ++ name });
+            const c_variadic = @extern(*const Variadic, .{ .name = "c_variadic_f16_" ++ name });
+            const c_call = @extern(*const Call, .{ .name = "c_call_f16_" ++ name });
+            const static = struct {
+                fn members(index: c_int, a: f64, first: T, b: c_int, second: T, c: f16) callconv(.c) T {
+                    if (a != 1 or b != 2 or c != 3) return std.mem.zeroes(T);
+                    return if (index == 0) first else second;
+                }
+                fn variadic(index: c_int, ...) callconv(.c) T {
+                    var list = @cVaStart();
+                    defer @cVaEnd(&list);
+                    const a = @cVaArg(&list, f64);
+                    const first = @cVaArg(&list, T);
+                    const b = @cVaArg(&list, c_int);
+                    return members(index, a, first, b, @cVaArg(&list, T), 3);
+                }
+            };
+            for (0..2) |i| {
+                const index: c_int = @intCast(i);
+                var v: [2]T = @splat(std.mem.zeroes(T));
+                v[i] = x;
+                try expectSame(x, c_f16_members(index, 1, v[0], 2, v[1], 3));
+                try expectSame(x, c_variadic(index, @as(f64, 1), v[0], @as(c_int, 2), v[1]));
+                try expectSame(x, c_call(&static.members, null, index, x));
+                try expectSame(x, c_call(null, &static.variadic, index, x));
+            }
+        }
+        fn expectSame(expected: anytype, actual: @TypeOf(expected)) !void {
+            switch (@typeInfo(@TypeOf(expected))) {
+                .@"union" => try expectEqual(expected.a, actual.a),
+                else => try expectEqual(expected, actual),
+            }
+        }
+    };
+    try S.check("1", extern struct { a: [1]f16 }, .{ .a = .{5} });
+    try S.check("2", extern struct { a: f16, b: f16 }, .{ .a = 5, .b = 6 });
+    try S.check("3", extern struct { a: [3]f16 }, .{ .a = .{ 5, 6, 7 } });
+    try S.check("5", extern struct { a: [5]f16 }, .{ .a = .{ 5, 6, 7, 8, 9 } });
+    try S.check("8", extern struct { a: [8]f16 }, .{ .a = .{ 5, 6, 7, 8, 9, 10, 11, 12 } });
+    try S.check("9", extern struct { a: [9]f16 }, .{ .a = .{ 5, 6, 7, 8, 9, 10, 11, 12, 13 } });
+    try S.check("f32", extern struct { a: f32, b: f16 }, .{ .a = 5, .b = 6 });
+    try S.check("f32_f32", extern struct { a: f32, b: f32, c: f16 }, .{ .a = 5, .b = 6, .c = 7 });
+    try S.check("f64", extern struct { a: f16, b: f64 }, .{ .a = 5, .b = 6 });
+    try S.check("i16", extern struct { a: f16, b: i16, c: [3]f16 }, .{ .a = 5, .b = 6, .c = .{ 7, 8, 9 } });
+    try S.check("i64", extern struct { a: f16, b: i64 }, .{ .a = 5, .b = 6 });
+    const Inner = extern struct { b: f16 };
+    const Nested = extern struct { a: f16, c: [2]Inner };
+    try S.check("nested", extern struct { a: [2]Nested }, .{ .a = .{
+        .{ .a = 5, .c = .{ .{ .b = 6 }, .{ .b = 7 } } },
+        .{ .a = 8, .c = .{ .{ .b = 9 }, .{ .b = 10 } } },
+    } });
+    try S.check("union_f32", extern union { a: [2]f16, b: f32 }, .{ .a = .{ 5, 6 } });
+    try S.check("union_i32", extern union { a: [2]f16, b: i32 }, .{ .a = .{ 5, 6 } });
+    try S.check("union_5", extern union { a: [5]f16, b: f16 }, .{ .a = .{ 5, 6, 7, 8, 9 } });
+}
+
 extern fn c_f80(f80) f80;
 test "f80 bare" {
     if (!have_f80) return error.SkipZigTest;

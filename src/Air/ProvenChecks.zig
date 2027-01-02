@@ -64,12 +64,12 @@ pub fn unwrap(air: *const Air, block_inst: Air.Inst.Index) ?Check {
     return .{ .condition = cond_br.condition.toIndex() orelse return null, .leave = leave };
 }
 
-pub fn init(gpa: Allocator, air: *const Air) Allocator.Error!ProvenChecks {
+pub fn init(gpa: Allocator, air: *const Air, zcu: *const Zcu) Allocator.Error!ProvenChecks {
     const tags = air.instructions.items(.tag);
     if (std.mem.findScalar(Air.Inst.Tag, tags, .alloc) == null) return .{};
     var proven: ProvenChecks = .{ .notes = try gpa.alloc(u32, tags.len) };
     for (proven.notes, tags) |*note, tag| note.* = @intFromBool(tag == .alloc);
-    if (!proven.findEscapes(air)) @memset(proven.notes, 0);
+    proven.findEscapes(air, zcu, air.getMainBody());
     return proven;
 }
 
@@ -77,53 +77,33 @@ pub fn deinit(proven: *ProvenChecks, gpa: Allocator) void {
     gpa.free(proven.notes);
 }
 
-/// Forgets the locals whose address is used by anything but loads and stores. Returns false if that
-/// is not possible to tell.
-fn findEscapes(proven: *ProvenChecks, air: *const Air) bool {
-    for (air.instructions.items(.tag), air.instructions.items(.data)) |tag, data| switch (tag) {
+/// Forgets the locals whose address is used by anything but loads and stores in `body`. Instructions outside
+/// of all bodies are ignored since they can be undefined.
+fn findEscapes(proven: *ProvenChecks, air: *const Air, zcu: *const Zcu, body: []const Air.Inst.Index) void {
+    for (body) |inst| switch (air.instructions.items(.tag)[@backingInt(inst)]) {
         .alloc, .load, .dbg_var_ptr => {},
-        .store, .store_safe => proven.escape(data.bin_op.rhs),
-        else => switch (Inline.shape(tag) orelse Forward.ownShape(tag) orelse return false) {
-            .un_op => proven.escape(data.un_op),
-            .bin_op => {
-                proven.escape(data.bin_op.lhs);
-                proven.escape(data.bin_op.rhs);
-            },
-            .ty_op => proven.escape(data.ty_op.operand),
-            .atomic_load => proven.escape(data.atomic_load.ptr),
-            .prefetch => proven.escape(data.prefetch.ptr),
-            .reduce => proven.escape(data.reduce.operand),
-            .br => proven.escape(data.br.operand),
-            .pl_op_bin,
-            .pl_op_call,
-            .pl_op_atomic_rmw,
-            .pl_op_cond_br,
-            .pl_op_switch_br,
-            .pl_op_try,
-            .pl_op_name,
-            .pl_op_immediate,
-            => proven.escape(data.pl_op.operand),
-            .none, .ty, .arg, .ty_nav, .dbg_stmt, .repeat => {},
-            // The operands are all in `extra`.
-            .ty_pl_bin,
-            .ty_pl_struct_field,
-            .ty_pl_field_parent_ptr,
-            .ty_pl_vector_cmp,
-            .ty_pl_cmpxchg,
-            .ty_pl_union_init,
-            .ty_pl_aggregate_init,
-            .ty_pl_shuffle_one,
-            .ty_pl_shuffle_two,
-            .ty_pl_asm,
-            .ty_pl_try_ptr,
-            .ty_pl_block,
-            .ty_pl_dbg_inline_block,
-            => {},
+        .store, .store_safe => proven.escape(air.instructions.items(.data)[@backingInt(inst)].bin_op.rhs),
+        else => |tag| {
+            air.visitOperands(zcu, inst, proven, escape);
+            switch (tag) {
+                .block, .loop => proven.findEscapes(air, zcu, air.unwrapBlock(inst).body),
+                .dbg_inline_block => proven.findEscapes(air, zcu, air.unwrapDbgBlock(inst).body),
+                .@"try", .try_cold => proven.findEscapes(air, zcu, air.unwrapTry(inst).else_body),
+                .try_ptr, .try_ptr_cold => proven.findEscapes(air, zcu, air.unwrapTryPtr(inst).else_body),
+                .cond_br => {
+                    const cond_br = air.unwrapCondBr(inst);
+                    proven.findEscapes(air, zcu, cond_br.then_body);
+                    proven.findEscapes(air, zcu, cond_br.else_body);
+                },
+                .switch_br, .loop_switch_br => {
+                    var it = air.unwrapSwitch(inst).iterateCases();
+                    while (it.next()) |case| proven.findEscapes(air, zcu, case.body);
+                    proven.findEscapes(air, zcu, it.elseBody());
+                },
+                else => {},
+            }
         },
     };
-    // Something else in `extra` that looks like an operand only makes this know less.
-    for (air.extra.items) |word| proven.escape(@fromBackingInt(word));
-    return true;
 }
 
 fn escape(proven: *ProvenChecks, ref: Air.Inst.Ref) void {
@@ -464,8 +444,6 @@ fn sameInst(proven: *const ProvenChecks, air: *const Air, a: Air.Inst.Index, b: 
 
 const Air = @import("../Air.zig");
 const Allocator = std.mem.Allocator;
-const Forward = @import("Forward.zig");
-const Inline = @import("Inline.zig");
 const ProvenChecks = @This();
 const Zcu = @import("../Zcu.zig");
 const std = @import("std");

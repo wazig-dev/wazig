@@ -42,12 +42,7 @@ pub fn analyze(promotion: *Promotion, gpa: std.mem.Allocator, air: *const Air, z
 
     var locals: Locals = .empty;
     defer locals.deinit(gpa);
-    // Rather than know the operands of every instruction, removing the locals whose pointer is used
-    // by anything but a load, a store to it or its debug info looks for the reference in all of the
-    // words that could hold one. A word that only looks like a reference does no harm.
     try analyzeBody(gpa, &locals, air, zcu, air.getMainBody(), 0);
-    if (locals.count() == 0) return;
-    for (air.extra.items) |word| removeRef(&locals, @fromBackingInt(word));
 
     for (promotion_regs) |reg| {
         var heaviest: ?usize = null;
@@ -81,6 +76,7 @@ fn isPromotable(ptr_ty: Type, zcu: *const Zcu) bool {
 }
 
 /// Collects the promotable locals of `body`, which are declared before their uses, and counts the uses.
+/// Removes the locals whose pointer is used by anything but a load, a store to it or its debug info.
 /// Instructions outside of all bodies are ignored since they can be undefined.
 fn analyzeBody(
     gpa: std.mem.Allocator,
@@ -100,81 +96,29 @@ fn analyzeBody(
                 countUse(locals, data.bin_op.lhs, loop_depth);
                 removeRef(locals, data.bin_op.rhs);
             },
+            // Debug info can use a register.
+            .dbg_var_ptr => {},
+            else => air.visitOperands(zcu, inst, locals, removeRef),
+        }
+        switch (tag) {
             .block => try analyzeBody(gpa, locals, air, zcu, air.unwrapBlock(inst).body, loop_depth),
             .loop => try analyzeBody(gpa, locals, air, zcu, air.unwrapBlock(inst).body, loop_depth +| 1),
             .dbg_inline_block => try analyzeBody(gpa, locals, air, zcu, air.unwrapDbgBlock(inst).body, loop_depth),
-            .@"try", .try_cold => {
-                removeRef(locals, data.pl_op.operand);
-                try analyzeBody(gpa, locals, air, zcu, air.unwrapTry(inst).else_body, loop_depth);
-            },
+            .@"try", .try_cold => try analyzeBody(gpa, locals, air, zcu, air.unwrapTry(inst).else_body, loop_depth),
             .try_ptr, .try_ptr_cold => try analyzeBody(gpa, locals, air, zcu, air.unwrapTryPtr(inst).else_body, loop_depth),
             .cond_br => {
                 const cond_br = air.unwrapCondBr(inst);
-                removeRef(locals, cond_br.condition);
                 try analyzeBody(gpa, locals, air, zcu, cond_br.then_body, loop_depth);
                 try analyzeBody(gpa, locals, air, zcu, cond_br.else_body, loop_depth);
             },
             .switch_br, .loop_switch_br => {
                 const switch_br = air.unwrapSwitch(inst);
-                removeRef(locals, switch_br.operand);
                 const case_depth = if (tag == .loop_switch_br) loop_depth +| 1 else loop_depth;
                 var it = switch_br.iterateCases();
                 while (it.next()) |case| try analyzeBody(gpa, locals, air, zcu, case.body, case_depth);
                 try analyzeBody(gpa, locals, air, zcu, it.elseBody(), case_depth);
             },
-            // The words that these leave unused are undefined, and debug info can use a register.
-            .ret_ptr,
-            .breakpoint,
-            .dbg_empty_stmt,
-            .ret_addr,
-            .frame_addr,
-            .err_return_trace,
-            .c_va_start,
-            .trap,
-            .unreach,
-            .repeat,
-            .dbg_var_ptr,
-            => {},
-            .is_null,
-            .is_non_null,
-            .is_null_ptr,
-            .is_non_null_ptr,
-            .is_err,
-            .is_non_err,
-            .is_err_ptr,
-            .is_non_err_ptr,
-            .is_named_enum_value,
-            .tag_name,
-            .error_name,
-            .sqrt,
-            .sin,
-            .cos,
-            .tan,
-            .exp,
-            .exp2,
-            .log,
-            .log2,
-            .log10,
-            .floor,
-            .ceil,
-            .round,
-            .trunc_float,
-            .neg,
-            .neg_optimized,
-            .cmp_lte_errors_len,
-            .set_err_return_trace,
-            .c_va_end,
-            .ret,
-            .ret_safe,
-            .ret_load,
-            => removeRef(locals, data.un_op),
-            .atomic_load => removeRef(locals, data.atomic_load.ptr),
-            .prefetch => removeRef(locals, data.prefetch.ptr),
-            .reduce, .reduce_optimized => removeRef(locals, data.reduce.operand),
-            else => {
-                const words: *const [2]u32 = @ptrCast(&data);
-                for (words) |word| removeRef(locals, @fromBackingInt(word));
-            },
+            else => {},
         }
     }
 }

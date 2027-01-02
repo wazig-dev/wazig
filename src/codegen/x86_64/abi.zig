@@ -224,11 +224,8 @@ pub fn classifySystemV(ty: Type, zcu: *Zcu, target: *const std.Target, ctx: Cont
             80, 128 => return Class.two_integers,
         } else switch (ty.floatBits(zcu.getTarget())) { // `target` can have other features, which `c_longdouble` depends on
             else => unreachable,
-            16 => {
-                if (ctx == .other) return Class.stack;
-                // TODO clang doesn't allow __fp16 as .ret or .arg
-                return Class.f16;
-            },
+            // This is for `_Float16`. Clang passes a struct with an `__fp16` in memory, but GCC does not have that type.
+            16 => return Class.f16,
             32 => return Class.f32,
             64 => return Class.f64,
             // "The 64-bit mantissa of arguments of type long double
