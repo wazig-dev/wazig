@@ -125,6 +125,9 @@ const run_build_zig =
     \\    run.addFileArg(tool);
     \\    run_installed.addFileArg(tool);
     \\
+    \\    const copy = b.addWriteFiles().addCopyFile(tool, "tool");
+    \\    b.default_step.dependOn(&b.addInstallFile(tool, "installed_tool").step);
+    \\    b.default_step.dependOn(&b.addInstallFile(copy, "copied_tool").step);
     \\    // A run step that uses the cache, because it has an output.
     \\    const run_cached = b.addRunArtifact(app);
     \\    run_cached.addFileArg(b.path("src/data"));
@@ -469,6 +472,11 @@ fn testRun(init: std.process.Init, maker: []const u8, compiler: []const u8, zig_
             if (try wasSeen(io, arena, result, 100)) break;
         } else return fail(io, arena, try arena.print("no result after a change of {s} to: {s}", .{ path, data }));
         try io.sleep(.fromSeconds(1), .awake); // for a build that nobody asked for
+        if (!std.mem.eql(u8, path, "prefix/bin/tool")) continue;
+        for ([_][]const u8{ "zig-out/installed_tool", "zig-out/copied_tool" }) |tool| {
+            if (!std.mem.eql(u8, try cwd.readFileAlloc(io, tool, arena, .unlimited), data))
+                return fail(io, arena, try arena.print("{s} is not the new one", .{tool}));
+        }
     }
 
     const seen = try cwd.readFileAlloc(io, "seen", arena, .unlimited);

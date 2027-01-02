@@ -990,8 +990,9 @@ pub fn addWatchInput(step: *Step, maker: *Maker, arena: Allocator, lazy_file: La
             const resolved_path = try maker.relativePath(arena, relative, step);
             try addWatchInputPath(step, maker, resolved_path);
         },
-        // Nothing to watch because this dependency edge is modeled instead via `dependants`.
-        .generated => {},
+        .generated => if (try unwrittenPath(step, maker, lazy_file)) |found_path| {
+            try addWatchInputPath(step, maker, found_path);
+        },
     }
 }
 
@@ -1016,10 +1017,21 @@ pub fn addDirectoryWatchInput(step: *Step, maker: *Maker, lazy_directory: LazyPa
             const resolved_path = try maker.relativePath(arena, relative, step);
             try addDirectoryWatchInputFromPath(step, maker, resolved_path);
         },
-        // Nothing to watch because this dependency edge is modeled instead via `dependants`.
-        .generated => return false,
+        .generated => {
+            const found_path = try unwrittenPath(step, maker, lazy_directory) orelse return false;
+            try addDirectoryWatchInputFromPath(step, maker, found_path);
+        },
     }
     return true;
+}
+
+/// For a path of `findProgramLazy`. Returns null if a step writes the file. Then there is nothing to watch because this
+/// dependency edge is modeled instead via `dependants`.
+fn unwrittenPath(step: *Step, maker: *Maker, lazy_path: LazyPath) FailError!?Path {
+    if (maker.isWrittenByStep(lazy_path)) return null;
+    const arena = maker.graph.arena; // TODO don't leak into the process arena
+    const path = try maker.resolveGeneratedPath(arena, lazy_path.generated, step);
+    return .{ .root_dir = path.root_dir, .sub_path = try arena.dupe(u8, path.sub_path) };
 }
 
 /// Any changes inside the directory will trigger invalidation.

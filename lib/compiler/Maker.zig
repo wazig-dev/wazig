@@ -3869,20 +3869,25 @@ pub fn resolveLazyPath(
     return switch (lazy_path) {
         .source_path => |sp| try packagePath(maker, arena, sp.owner, sp.sub_path.slice(c)),
         .relative => |relative| try relativePath(maker, arena, relative, stepByIndex(maker, asking_step_index)),
-        .generated => |gen| {
-            const base = generatedPath(maker, gen.index);
-            var file_path = base;
-            for (0..gen.flags.up) |_| {
-                file_path.sub_path = Dir.path.dirname(file_path.sub_path) orelse {
-                    const s = stepByIndex(maker, asking_step_index);
-                    return s.fail(maker, "invalid LazyPath traversal: up {d} times from {f}", .{
-                        gen.flags.up, base,
-                    });
-                };
-            }
-            return file_path.join(arena, gen.sub_path.slice(c));
-        },
+        .generated => |generated| try resolveGeneratedPath(maker, arena, generated, stepByIndex(maker, asking_step_index)),
     };
+}
+
+pub fn resolveGeneratedPath(
+    maker: *const Maker,
+    arena: Allocator,
+    generated: Configuration.LazyPath.Generated,
+    asking_step: *Step,
+) error{ OutOfMemory, MakeFailed }!Path {
+    const base = generatedPath(maker, generated.index);
+    var file_path = base;
+    for (0..generated.flags.up) |_| {
+        file_path.sub_path = Dir.path.dirname(file_path.sub_path) orelse
+            return asking_step.fail(maker, "invalid LazyPath traversal: up {d} times from {f}", .{
+                generated.flags.up, base,
+            });
+    }
+    return file_path.join(arena, generated.sub_path.slice(&maker.scanned_config.configuration));
 }
 
 pub fn resolveLazyPathIndex(
