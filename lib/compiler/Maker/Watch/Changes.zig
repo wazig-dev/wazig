@@ -48,6 +48,10 @@ pub const History = struct {
     /// How many times in a row the step ran again because builds changed them to something else. Starts that were
     /// delayed only count if nothing else happened for that time.
     count: u8 = 0,
+    /// How many of these runs in a row did not change the contents.
+    same_count: u8 = 0,
+    /// Whether the next run of the step is one of these runs.
+    runs_again: bool = false,
     has_warned: bool = false,
     /// `start` of the step that the rest is about.
     start: i64 = 0,
@@ -259,8 +263,11 @@ fn removeWaiting(c: *Changes, step_index: Step.Index) void {
     _ = c.postponed.swapRemove(step_index);
 }
 
-/// Returns whether the step has to run again now, or adds it to `delayed` or `postponed`. It does not have to if
-/// only steps changed its inputs, and it already ran with the same contents.
+/// Returns whether the step has to run again now, or adds it to `delayed` or `postponed`.
+///
+/// If only steps can have changed its inputs, and the contents are the same as before the step ran, it does not have
+/// to. But somebody else could also have changed them while it ran, and then changed them back after it read them. So
+/// the same has to happen in two more runs, the second one when nothing else changes.
 ///
 /// If the contents are others each time, a step could do that, and it would never end. But somebody else could
 /// also change the inputs each time while the steps run. So try it some more times when nothing else changes.
@@ -283,7 +290,8 @@ pub fn judge(c: *Changes, w: *Watch, step_index: Step.Index) Error!bool {
     }
     const history = c.getHistory(step_index).?;
     const step = c.maker.stepByIndex(step_index);
-    if (history.start != step.start) c.removeWaiting(step_index);
+    const has_run = history.start != step.start;
+    if (has_run) c.removeWaiting(step_index);
     var hash: Hash = .init(&@splat(0));
     var changed_path: ?Cache.Path = null;
     for (step.inputs.table.keys(), step.inputs.table.values()) |path, *files| {
@@ -292,7 +300,7 @@ pub fn judge(c: *Changes, w: *Watch, step_index: Step.Index) Error!bool {
         try c.find(path, files.items, &search);
         if (!search.any) continue;
         changed_path = path;
-        try c.hashFiles(path, files.items, &hash);
+        try c.hashFiles(path, files.items, &search, &hash);
     }
     if (changed_path == null) {
         // For example, it changed before the step started, or a file server has another clock.
@@ -305,11 +313,25 @@ pub fn judge(c: *Changes, w: *Watch, step_index: Step.Index) Error!bool {
     const is_same = if (history.contents) |*old| std.mem.eql(u8, old, &contents) else false;
     history.contents = contents;
     history.start = step.start;
-    if (is_same and !search.any_others) return false;
+    // Only steps that depend on this one wrote the same again.
+    if (is_same and !search.any_others and !has_run) return false;
+    const ran_again = history.runs_again;
+    history.runs_again = true;
     if (search.any_others) {
+        history.same_count = 0;
         if (!history.has_warned) history.count = 0;
         return true;
     }
+    if (is_same) {
+        history.same_count = if (ran_again) history.same_count + 1 else 1;
+        switch (history.same_count) {
+            1 => return true,
+            2 => try c.delayed.put(gpa, step_index, {}),
+            else => history.runs_again = false,
+        }
+        return false;
+    }
+    history.same_count = 0;
     // If a program runs for a long time, it is normal that the source files change each time.
     if (current.now - step.start > 5 * std.time.ns_per_s) {
         history.count = 0;
@@ -324,6 +346,7 @@ pub fn judge(c: *Changes, w: *Watch, step_index: Step.Index) Error!bool {
         return false;
     }
     try c.postponed.put(gpa, step_index, {});
+    history.runs_again = false;
     if (history.has_warned) return false;
     history.has_warned = true;
     const configuration = &c.maker.scanned_config.configuration;
@@ -410,6 +433,10 @@ fn find(c: *Changes, path: Cache.Path, basenames: []const []const u8, search: *S
 /// Finds out if there can have been another directory at the path. What is in the new one can be old.
 fn findReplaced(c: *Changes, path: Cache.Path, search: *Search) Error!void {
     const parent = path.dirname() orelse return;
+    // The build creates folders in its own one, such as `.zig-cache`.
+    const graph = c.maker.graph;
+    if (path.root_dir.path == null and
+        std.mem.eql(u8, path.sub_path, graph.build_root_directory.path orelse graph.cache.cwd)) return;
     try c.findReplaced(parent, search);
     const parent_stat = try c.statDirectory(parent) orelse return;
     if (!search.period.contains(parent_stat.ctime)) return;
@@ -446,7 +473,8 @@ fn statFile(io: Io, directory: Io.Dir, sub_path: []const u8) Io.Cancelable!?Stat
     return .{ .ctime = ctime, .mtime = stat.mtime };
 }
 
-fn hashFiles(c: *Changes, path: Cache.Path, basenames: []const []const u8, hash: *Hash) Error!void {
+/// Only reads the files that changed.
+fn hashFiles(c: *Changes, path: Cache.Path, basenames: []const []const u8, search: *const Search, hash: *Hash) Error!void {
     const gpa = c.maker.gpa;
     const io = c.maker.graph.io;
     hash.update(path.sub_path);
@@ -481,14 +509,21 @@ fn hashFiles(c: *Changes, path: Cache.Path, basenames: []const []const u8, hash:
     for (names.keys()) |name| {
         hash.update(name);
         hash.update(&.{0});
-        hashFile(io, directory, name, hash) catch |err| switch (err) {
+        hashFile(io, directory, name, search.period, hash) catch |err| switch (err) {
             error.Canceled => |e| return e,
-            else => hash.update("\x00error"), // For example, it does not exist, or is a directory.
+            else => hash.update("\x00error"), // For example, it does not exist.
         };
     }
 }
 
-fn hashFile(io: Io, directory: Io.Dir, name: []const u8, hash: *Hash) !void {
+fn hashFile(io: Io, directory: Io.Dir, name: []const u8, period: Period, hash: *Hash) !void {
+    const stat = try directory.statFile(io, name, .{});
+    // To open something else could wait for another program.
+    if (stat.kind != .file) return hash.update("\x00other");
+    if (!period.contains(stat.ctime) and !period.contains(stat.mtime)) {
+        const metadata: [2]i128 = .{ stat.size, stat.mtime.nanoseconds };
+        return hash.update(std.mem.asBytes(&metadata));
+    }
     const file = try directory.openFile(io, name, .{});
     defer file.close(io);
     var buffer: [4096]u8 = undefined;

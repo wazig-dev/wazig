@@ -689,7 +689,12 @@ fn testNewInputs(init: std.process.Init, maker: []const u8, compiler: []const u8
         try gates.wait(value);
     }
 
-    // A new folder in one that is copied.
+    // A new folder in one that is copied. Nothing may wait for the other end of the pipe.
+    if (builtin.os.tag != .windows) {
+        var mkfifo = try std.process.spawn(io, .{ .argv = &.{ "mkfifo", "unwatched/moved/pipe" } });
+        _ = try mkfifo.wait(io);
+        try cwd.access(io, "unwatched/moved/pipe", .{});
+    }
     try gates.close();
     try cwd.rename("unwatched/moved", cwd, "only/moved", io);
     try gates.wait("configuration 3");
@@ -733,11 +738,32 @@ fn testNewInputs(init: std.process.Init, maker: []const u8, compiler: []const u8
     try gates.open();
     try waitUntilSeen(io, arena, "// 6");
 
+    // A file changes back while a build runs that read something else in between.
+    try gates.close();
+    try writeFile(io, "src/main.zig", "// 7");
+    try gates.wait("configuration 3");
+    try cwd.writeFile(io, .{ .sub_path = "unwatched/hold", .data = "" });
+    try writeFile(io, "src/main.zig", "// 8");
+    try gates.open();
+    for (0..max_wait) |_| {
+        try io.sleep(.fromMilliseconds(100), .awake);
+        cwd.access(io, "unwatched/holding", .{}) catch continue;
+        break;
+    } else return fail(io, arena, "no build of // 8");
+    try gates.close();
+    try writeFile(io, "src/main.zig", "// 9");
+    try cwd.deleteFile(io, "unwatched/holding");
+    try gates.wait("configuration 3");
+    try waitUntilSeen(io, arena, "// 9");
+    try writeFile(io, "src/main.zig", "// 8");
+    try gates.open();
+    try waitUntilSeen(io, arena, "// 8");
+
     // Otherwise, there is only one build after a change.
     try gates.waitForLast();
     const old_count = try gates.count();
-    try writeFile(io, "src/main.zig", "// 7");
-    try waitUntilSeen(io, arena, "// 7");
+    try writeFile(io, "src/main.zig", "// 10");
+    try waitUntilSeen(io, arena, "// 10");
     try gates.waitForLast();
     const builds = try gates.count() - old_count;
     if (builds != 1) return fail(io, arena, try arena.print("{d} builds after one change", .{builds}));

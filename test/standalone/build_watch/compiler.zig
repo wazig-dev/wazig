@@ -1,7 +1,8 @@
 //! In place of the compiler. For `app`, it only writes the source files to `seen`, and then does what
 //! `src/main.zig` says. It runs the real compiler for the build script. It is also the generator.
 //! For `many files`, it writes more files than Windows can report at once. For `slow`, it takes some time.
-//! For `+path`, it also reads that file. With the argument `gate`, it waits while `main.zig` changes files.
+//! For `+path`, it also reads that file. With the argument `gate`, it waits while `main.zig` changes files. It also
+//! waits before it reads the files if `unwatched/hold` exists.
 //! It refuses a program with the name `refused` at once.
 
 const std = @import("std");
@@ -44,6 +45,7 @@ pub fn main(init: std.process.Init) !void {
         // `main.zig` looks at the brackets to find out if an update is running.
         const updates = try Io.Dir.cwd().readFileAlloc(io, "updates", arena, .unlimited);
         try Io.Dir.cwd().writeFile(io, .{ .sub_path = "updates", .data = try arena.print("{s}(", .{updates}) });
+        try hold(io);
         const sources = try readSources(io, arena);
         if (std.mem.find(u8, sources, "slow") != null) try io.sleep(.fromSeconds(2), .awake);
         try Io.Dir.cwd().writeFile(io, .{ .sub_path = "updates", .data = try arena.print("{s}()", .{updates}) });
@@ -110,6 +112,16 @@ fn gate(io: Io, arena: std.mem.Allocator, value: []const u8) !void {
         try io.sleep(.fromMilliseconds(100), .awake);
     }
     try cwd.writeFile(io, .{ .sub_path = "unwatched/gates", .data = try arena.print("{s}\n", .{line}) });
+}
+
+fn hold(io: Io) !void {
+    const cwd: Io.Dir = .cwd();
+    cwd.access(io, "unwatched/hold", .{}) catch return;
+    try cwd.rename("unwatched/hold", cwd, "unwatched/holding", io);
+    for (0..3000) |_| {
+        cwd.access(io, "unwatched/holding", .{}) catch return;
+        try io.sleep(.fromMilliseconds(100), .awake);
+    }
 }
 
 fn getSourcePaths(io: Io, arena: std.mem.Allocator) ![]const []const u8 {
