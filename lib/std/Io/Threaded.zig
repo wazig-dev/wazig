@@ -4009,6 +4009,7 @@ fn dirStatFileWindows(
 ) Dir.StatFileError!File.Stat {
     const t: *Threaded = @ptrCast(@alignCast(userdata));
     const file = try dirOpenFileWindows(t, dir, sub_path, .{
+        .path_only = true,
         .follow_symlinks = options.follow_symlinks,
     });
     defer windows.CloseHandle(file.handle);
@@ -5391,7 +5392,12 @@ pub fn dirOpenFileWtf16(
         var result: w.HANDLE = undefined;
         switch (w.ntdll.NtCreateFile(
             &result,
-            .{
+            // Without the right to read the contents, Microsoft Defender does not check the file, which can
+            // take more than ten times as long as the rest.
+            if (flags.path_only) .{
+                .STANDARD = .{ .SYNCHRONIZE = true },
+                .SPECIFIC = .{ .FILE = .{ .READ_ATTRIBUTES = true } },
+            } else .{
                 .STANDARD = .{ .SYNCHRONIZE = true },
                 .GENERIC = .{
                     .READ = flags.isRead(),

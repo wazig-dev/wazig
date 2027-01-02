@@ -1961,6 +1961,14 @@ pub const Manifest = struct {
             if (file.flags.prefix >= cache.prefixes_len) break;
             off += File.sizeOf(path.len);
             if (file.flags.metadata_only) continue;
+            if (builtin.os.tag == .windows) {
+                // Microsoft Defender checks the file the first time that it is opened for reading, which changes
+                // its `ctime`. This should not happen later.
+                const parent_dir = cache.prefixes()[file.flags.prefix].handle;
+                if (parent_dir.openFile(io, file_off.pathOrDot(d.contents), .{})) |opened_file| {
+                    opened_file.close(io);
+                } else |err| if (err == error.Canceled) return error.Canceled;
+            }
             const state = m.readAgain(file, file_off.pathOrDot(d.contents)) catch |err| switch (err) {
                 error.Canceled, error.OutOfMemory => |e| return e,
                 else => null, // It does not exist any more, for example.
