@@ -1,6 +1,10 @@
 //! Makes one world of several. It imports and exports everything that one of them does, and its interfaces have
 //! the types and functions of all worlds, as after `Resolve::merge_worlds` of wit-parser. What several worlds
 //! have is taken from the first of them, so `WorldComparison` has to find conflicts before.
+//!
+//! If they import compatible versions of an interface, the result only imports the newest one, which has everything
+//! that one of them has, as after `Resolve::merge_world_imports_based_on_semver`. Newer versions count before older
+//! ones. The result keeps all versions that the worlds export.
 
 const WorldUnion = @This();
 
@@ -8,6 +12,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const ctypes = @import("types.zig");
+const extern_name = @import("extern_name.zig");
 const type_walk = @import("type_walk.zig");
 const WorldComparison = @import("WorldComparison.zig");
 const metadata_decode = @import("wit/metadata_decode.zig");
@@ -23,10 +28,24 @@ instance_count: u32 = 0,
 /// The instances that the result imports and exports. Null while the types of an interface are added.
 imports: std.StringHashMapUnmanaged(?u32) = .empty,
 exports: std.StringHashMapUnmanaged(?u32) = .empty,
+/// The imports of each interface, also in compatible versions, with the newest one first. The keys are from
+/// `extern_name.compatiblePart`.
+versions: std.StringHashMapUnmanaged(std.ArrayList(Version)) = .empty,
+/// Whether there are imports of several versions of an interface.
+has_several_versions: bool = false,
 /// An interface that needs itself, if the result is `error.InterfaceCycle`.
 cycle: []const u8 = undefined,
 
 pub const Error = error{ InvalidComponentType, InterfaceCycle } || metadata_encode.EncodeError || type_walk.Error;
+
+const Version = struct {
+    source: *const Source,
+    ext: metadata_decode.WorldExtern,
+
+    fn isNewer(_: void, a: Version, b: Version) bool {
+        return extern_name.isNewer(a.ext.qualified_name, b.ext.qualified_name);
+    }
+};
 
 /// A world of the result, or an interface in it. Each has its own type indices.
 const Scope = struct {
@@ -64,7 +83,36 @@ const Source = struct {
 pub fn init(arena: Allocator, worlds: []const DecodedWorld) Allocator.Error!WorldUnion {
     const sources = try arena.alloc(Source, worlds.len);
     for (sources, worlds) |*source, *world| source.* = try .init(arena, world, null, world.world_decls, world.type_slots);
-    return .{ .arena = arena, .worlds = sources };
+    var u: WorldUnion = .{ .arena = arena, .worlds = sources };
+    for (sources) |*source| for (source.world.externs) |ext| {
+        if (ext.is_export) continue;
+        const gop = try u.versions.getOrPutValue(arena, extern_name.compatiblePart(ext.qualified_name), .empty);
+        try gop.value_ptr.append(arena, .{ .source = source, .ext = ext });
+    };
+    var it = u.versions.valueIterator();
+    while (it.next()) |list| {
+        const first_name = list.items[0].ext.qualified_name;
+        for (list.items[1..]) |version| {
+            if (!std.mem.eql(u8, version.ext.qualified_name, first_name)) break;
+        } else continue;
+        u.has_several_versions = true;
+        std.mem.sort(Version, list.items, {}, Version.isNewer);
+    }
+    return u;
+}
+
+/// Returns the versions of an interface that the worlds import.
+fn importsOf(u: *const WorldUnion, name: []const u8) []const Version {
+    return u.versions.get(extern_name.compatiblePart(name)).?.items;
+}
+
+/// Appends the names of the imports that the result does not have, because it has a newer version.
+pub fn appendReplaced(u: *const WorldUnion, list: *std.ArrayList([]const u8)) Allocator.Error!void {
+    if (!u.has_several_versions) return;
+    for (u.worlds) |source| for (source.world.externs) |ext| {
+        if (ext.is_export or std.mem.eql(u8, u.importsOf(ext.qualified_name)[0].ext.qualified_name, ext.qualified_name)) continue;
+        try list.append(u.arena, ext.qualified_name);
+    };
 }
 
 /// Returns the component type. The result has the name of the first world.
@@ -83,7 +131,8 @@ pub fn encode(u: *WorldUnion) Error![]const u8 {
 }
 
 /// Returns the instance of an interface. It has what any of the worlds has in this interface.
-fn addInstance(u: *WorldUnion, is_export: bool, name: []const u8) Error!u32 {
+fn addInstance(u: *WorldUnion, is_export: bool, qualified_name: []const u8) Error!u32 {
+    const name = if (is_export) qualified_name else u.importsOf(qualified_name)[0].ext.qualified_name;
     const instances = if (is_export) &u.exports else &u.imports;
     const gop = try instances.getOrPut(u.arena, name);
     if (gop.found_existing) return gop.value_ptr.* orelse {
@@ -92,14 +141,22 @@ fn addInstance(u: *WorldUnion, is_export: bool, name: []const u8) Error!u32 {
     };
     gop.value_ptr.* = null;
 
+    var versions: std.ArrayList(Version) = .empty;
+    if (is_export) {
+        for (u.worlds) |*source| for (source.world.externs) |ext| {
+            if (ext.is_export and std.mem.eql(u8, ext.qualified_name, name))
+                try versions.append(u.arena, .{ .source = source, .ext = ext });
+        };
+    } else try versions.appendSlice(u.arena, u.importsOf(name));
+
     var scope: Scope = .{};
     var parts: std.ArrayList(Source) = .empty;
     var attributes: []const ctypes.ExternNameAttribute = &.{};
-    for (u.worlds) |*source| for (source.world.externs) |ext| {
-        if (ext.is_export != is_export or !std.mem.eql(u8, ext.qualified_name, name)) continue;
+    for (versions.items) |version| {
+        const ext = version.ext;
         if (attributes.len == 0) attributes = ext.attributes;
-        try parts.append(u.arena, try .init(u.arena, source.world, source, ext.inst_decls, ext.type_slots));
-    };
+        try parts.append(u.arena, try .init(u.arena, version.source.world, version.source, ext.inst_decls, ext.type_slots));
+    }
     // First add all interfaces that one of the worlds uses here, also for types that another world defines itself.
     // Otherwise, the order of the worlds decides whether there is a cycle.
     for (parts.items) |part| for (part.type_slots) |slot| if (slot == .alias_outer) {
@@ -263,6 +320,33 @@ test encode {
                 "world w { import k; use i.{r}; type t = u32; resource s { m: func(); } import n: interface { f: func(); } " ++
                 "import a: func(x: r); import c: func() -> t; export i; export b: func(); export d: func() -> s; }",
         },
+        // Compatible versions become the newest one, also where exports and other interfaces use them.
+        .{
+            .worlds = &.{
+                "world w { import a:b/i@1.0.0; export e; } interface e { use a:b/i@1.0.0.{r}; f: func(x: r); } " ++
+                    "package a:b@1.0.0 { interface t { type old = u8; } interface i { use t.{old}; resource r { a: func() -> old; } } }",
+                "world w { import k; use a:b/i@1.10.0.{r}; import f: func(x: r); } interface k { use a:b/i@1.10.0.{r}; f: func(x: r); } " ++
+                    "package a:b@1.10.0 { interface t { type new = u8; } interface i { use t.{new}; resource r { b: func() -> new; } } }",
+                "world w { import a:b/i@1.9.0; import a:b/i@2.0.0; export a:b/i@1.9.0; } " ++
+                    "package a:b@1.9.0 { interface i { resource r; f: func(x: borrow<r>); } } package a:b@2.0.0 { interface i { resource r; } }",
+            },
+            .joined = "world w { import k; import a:b/i@2.0.0; use a:b/i@1.10.0.{r}; import f: func(x: r); export a:b/i@1.9.0; export e; } " ++
+                "interface e { use a:b/i@1.10.0.{r}; f: func(x: r); } interface k { use a:b/i@1.10.0.{r}; f: func(x: r); } " ++
+                "package a:b@1.9.0 { interface i { resource r; f: func(x: borrow<r>); } } package a:b@2.0.0 { interface i { resource r; } } " ++
+                "package a:b@1.10.0 { interface t { type old = u8; type new = u8; } " ++
+                "interface i { use t.{old, new}; resource r { a: func() -> old; b: func() -> new; } f: func(x: borrow<r>); } }",
+        },
+        // For what the newest version lacks, the one before it counts, and not the order of the worlds.
+        .{
+            .worlds = &.{
+                "world w { import a:b/i@1.0.0; } package a:b@1.0.0 { interface i { use c:d/t.{r}; f: func(x: r); } } " ++
+                    "package c:d { interface t { record r { x: u32 } } }",
+                "world w { import a:b/i@1.1.0; } package a:b@1.1.0 { interface i { record r { x: u32 } f: func(x: r); } }",
+                "world w { import a:b/i@1.2.0; } package a:b@1.2.0 { interface i { g: func(); } }",
+            },
+            .joined = "world w { import c:d/t; import a:b/i@1.2.0; } package c:d { interface t { record r { x: u32 } } } " ++
+                "package a:b@1.2.0 { interface i { record r { x: u32 } f: func(x: r); g: func(); } }",
+        },
         // Another world defines what `j` uses, but the interfaces still need each other.
         .{
             .worlds = &.{
@@ -279,12 +363,15 @@ test encode {
             },
             .joined = null,
         },
-    }) |case| for (0..case.worlds.len) |rotation| for ([_]bool{ false, true }) |is_reversed| {
-        errdefer std.debug.print("{?s}, rotated by {d}, reversed: {}\n", .{ case.joined, rotation, is_reversed });
+    }) |case| for (0..case.worlds.len) |rotation| for ([_]bool{ false, true }) |is_reversed| for ([_]bool{ false, true }) |is_canonical| {
+        errdefer std.debug.print("{?s}, rotated by {d}, reversed: {}, canonical names: {}\n", .{
+            case.joined, rotation, is_reversed, is_canonical,
+        });
         const worlds = try arena.alloc(DecodedWorld, case.worlds.len);
         for (worlds, case.worlds) |*world, source| world.* = try decodeSource(arena, source);
         std.mem.rotate(DecodedWorld, worlds, rotation);
         if (is_reversed) std.mem.reverse(DecodedWorld, worlds);
+        if (is_canonical) worlds[0] = try withCanonicalNames(arena, worlds[0]);
 
         var joined: WorldUnion = try .init(arena, worlds);
         const result = joined.encode() catch |err| {
@@ -295,7 +382,7 @@ test encode {
         const actual = try metadata_decode.decode(arena, result);
         const expected = try decodeSource(arena, case.joined orelse return error.TestUnexpectedResult);
         var comparison: WorldComparison = try .init(arena, actual, expected);
-        try std.testing.expectEqual(null, try comparison.findConflict());
+        try std.testing.expectEqual(null, try comparison.findConflict(.same));
         try expectSameNames(arena, actual, expected);
     };
 }
@@ -303,6 +390,21 @@ test encode {
 fn decodeSource(arena: Allocator, source: []const u8) !DecodedWorld {
     const wit = try std.mem.concat(arena, u8, &.{ "package t:t; ", source });
     return metadata_decode.decode(arena, try metadata_encode.encodeWorldFromSource(arena, wit, "w"));
+}
+
+/// Encodes a world like `wasm-tools component embed --emit-canonical-names`, and decodes it again.
+fn withCanonicalNames(arena: Allocator, world: DecodedWorld) !DecodedWorld {
+    const decls = try arena.dupe(ctypes.Decl, world.world_decls);
+    for (decls) |*decl| switch (decl.*) {
+        inline .import, .@"export" => |*ext| {
+            const name = extern_name.compatiblePart(ext.name);
+            if (name.len == ext.name.len) continue;
+            ext.attributes = try arena.dupe(ctypes.ExternNameAttribute, &.{.{ .version_suffix = ext.name[name.len..] }});
+            ext.name = name;
+        },
+        else => {},
+    };
+    return metadata_decode.decode(arena, try metadata_encode.encodeWorldBody(arena, arena, world.name, world.qualified_name, decls, null));
 }
 
 fn expectSameNames(arena: Allocator, actual: DecodedWorld, expected: DecodedWorld) !void {

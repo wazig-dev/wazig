@@ -28,6 +28,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const ctypes = @import("../types.zig");
+const extern_name = @import("../extern_name.zig");
 const loader = @import("../loader.zig");
 
 pub const DecodeError = error{
@@ -162,6 +163,17 @@ pub const WorldExtern = struct {
     /// themselves to bodies that don't contain them).
     inst_decls: []const ctypes.Decl,
 };
+
+/// The imported interface for what a core module imports from `name`. Without that version, it is a compatible one, as
+/// in wit-component.
+pub fn findImport(externs: []const WorldExtern, name: []const u8) ?usize {
+    for (externs, 0..) |ext, i| {
+        if (!ext.is_export and std.mem.eql(u8, ext.qualified_name, name)) return i;
+    }
+    return for (externs, 0..) |ext, i| {
+        if (!ext.is_export and extern_name.isCompatible(ext.qualified_name, name)) break i;
+    } else null;
+}
 
 pub const DecodedWorld = struct {
     /// Bare world name, e.g. `adder`.
@@ -452,6 +464,30 @@ fn worldInstanceName(world_decls: []const ctypes.Decl, target: u32) ?[]const u8 
     return null;
 }
 
+/// Returns the declarations of a world with the full names of interfaces. With canonical names, as from
+/// `wasm-tools component embed --emit-canonical-names`, `a:b/c@0.2.6` is `a:b/c@0.2` with the version suffix `.6`.
+pub fn withFullNames(arena: Allocator, decls: []const ctypes.Decl) Allocator.Error![]const ctypes.Decl {
+    const result = try arena.dupe(ctypes.Decl, decls);
+    for (result) |*decl| switch (decl.*) {
+        inline .import, .@"export" => |*ext| {
+            const suffix = for (ext.attributes) |attribute| {
+                if (attribute == .version_suffix) break attribute.version_suffix;
+            } else continue;
+            var attributes: std.ArrayList(ctypes.ExternNameAttribute) = .empty;
+            var name = &ext.name;
+            for (ext.attributes) |attribute| if (attribute != .version_suffix) {
+                try attributes.append(arena, attribute);
+                // `ext.name` is a plain name, and this is the interface.
+                if (attribute == .implements) name = &attributes.items[attributes.items.len - 1].implements;
+            };
+            name.* = try std.mem.concat(arena, u8, &.{ name.*, suffix });
+            ext.attributes = attributes.items;
+        },
+        else => {},
+    };
+    return result;
+}
+
 /// Decode the given `component-type` custom-section payload.
 /// All returned slices borrow from `arena`.
 pub fn decode(arena: Allocator, ct_payload: []const u8) DecodeError!DecodedWorld {
@@ -468,14 +504,14 @@ pub fn decode(arena: Allocator, ct_payload: []const u8) DecodeError!DecodedWorld
     if (outer.decls[1] != .@"export") return error.UnsupportedShape;
     const world_qualified = outer.decls[1].@"export".name;
 
-    const world_body = outer.decls[0].type.component;
+    const world_decls = try withFullNames(arena, outer.decls[0].type.component.decls);
 
     // Walk world body. Every import and export names its type by slot
     // index, so the order of the decls only matters for the slots.
     var externs = std.ArrayList(WorldExtern).empty;
     var func_externs = std.ArrayList(FuncExtern).empty;
     var slots = std.ArrayList(TypeSlot).empty;
-    for (world_body.decls) |decl| switch (decl) {
+    for (world_decls) |decl| switch (decl) {
         .type, .alias => try slots.append(arena, try typeSlot(decl)),
         inline .import, .@"export" => |ext, tag| switch (ext.desc) {
             .type => try slots.append(arena, try typeSlot(decl)),
@@ -513,7 +549,7 @@ pub fn decode(arena: Allocator, ct_payload: []const u8) DecodeError!DecodedWorld
         .qualified_name = world_qualified,
         .externs = try externs.toOwnedSlice(arena),
         .func_externs = try func_externs.toOwnedSlice(arena),
-        .world_decls = world_body.decls,
+        .world_decls = world_decls,
         .type_slots = slots.items,
     };
 }

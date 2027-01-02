@@ -67,6 +67,19 @@ pub fn useUtf8(encodings: *StringEncodings, interface: []const u8, name: []const
     if (encoding) |e| e.* = .{};
 }
 
+/// For an import of bindings. If no world has that version of the interface, they use the encoding of `compatible`.
+pub fn addVersion(
+    encodings: *StringEncodings,
+    arena: Allocator,
+    interface: []const u8,
+    compatible: []const u8,
+    name: []const u8,
+) error{OutOfMemory}!void {
+    const encoding = encodings.get(false, compatible, name);
+    const gop = try encodings.functions.getOrPut(arena, .{ .is_export = false, .interface = interface, .name = name });
+    if (!gop.found_existing) gop.value_ptr.* = encoding;
+}
+
 pub fn get(encodings: StringEncodings, is_export: bool, interface: []const u8, name: []const u8) Encoding {
     return encodings.functions.get(.{ .is_export = is_export, .interface = interface, .name = name }) orelse .{};
 }

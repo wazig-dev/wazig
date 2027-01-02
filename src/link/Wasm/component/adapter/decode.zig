@@ -41,6 +41,7 @@ const Allocator = std.mem.Allocator;
 const ctypes = @import("../types.zig");
 const loader = @import("../loader.zig");
 const leb128 = @import("../leb128.zig");
+const metadata_decode = @import("../wit/metadata_decode.zig");
 
 pub const DecodeError = error{
     InvalidAdapterCore,
@@ -160,7 +161,7 @@ pub fn parse(arena: Allocator, ct_payload: []const u8) DecodeError!AdapterWorld 
     }
     if (outer.decls[1] != .@"export") return error.UnsupportedAdapterShape;
 
-    const body = outer.decls[0].type.component;
+    const body_decls = try metadata_decode.withFullNames(arena, outer.decls[0].type.component.decls);
     const world_qname = outer.decls[1].@"export".name;
 
     // Walk body decls, tagging:
@@ -171,7 +172,7 @@ pub fn parse(arena: Allocator, ct_payload: []const u8) DecodeError!AdapterWorld 
     var exports = std.ArrayList(ExportEntry).empty;
     var type_idx: u32 = 0;
     var inst_idx: u32 = 0;
-    for (body.decls, 0..) |d, i| {
+    for (body_decls, 0..) |d, i| {
         switch (d) {
             .type, .core_type => type_idx += 1,
             .alias => |a| {
@@ -219,7 +220,7 @@ pub fn parse(arena: Allocator, ct_payload: []const u8) DecodeError!AdapterWorld 
 
     return .{
         .component = comp,
-        .body_decls = body.decls,
+        .body_decls = body_decls,
         .body_type_count = type_idx,
         .imports = try imports.toOwnedSlice(arena),
         .exports = try exports.toOwnedSlice(arena),

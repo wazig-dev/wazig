@@ -1,0 +1,58 @@
+package test:versions;
+
+world libc {
+    import wasi:io/poll@0.2.8;
+}
+
+world no-libc {
+    import wasi:io/poll@0.2.8;
+    export wasi:cli/run@0.2.8;
+}
+
+/// Each version has functions that the other one lacks. An export uses both.
+world other-packages {
+    import test:shapes/shape@1.0.0;
+    import test:shapes/shape@1.1.0;
+    export test:shapes/user@1.0.0;
+    export test:shapes/user@1.1.0;
+}
+
+package test:shapes@1.0.0 {
+    interface shape {
+        resource shape {
+            name: func() -> string;
+        }
+        make: func() -> stream<shape>;
+    }
+    interface user {
+        use shape.{shape};
+        take: func(shape: borrow<shape>);
+    }
+}
+
+package test:shapes@1.1.0 {
+    interface shape {
+        resource shape {
+            area: func() -> f64;
+        }
+        make: func() -> stream<shape>;
+    }
+    interface user {
+        use shape.{shape};
+        take: func(shape: borrow<shape>);
+    }
+}
+
+package wasi:io@0.2.8 {
+    interface poll {
+        resource pollable {
+            block: func();
+        }
+    }
+}
+
+package wasi:cli@0.2.8 {
+    interface run {
+        run: func() -> result;
+    }
+}
