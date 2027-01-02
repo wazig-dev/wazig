@@ -600,6 +600,8 @@ pub const File = struct {
         component_types: []const []const u8 = &.{},
         /// How the program encodes strings for the WIT worlds of the options above.
         wit_string_encoding: Wasm.component.types.StringEncoding = .utf8,
+        /// Whether a component lacks the functions, types, and interfaces of its WIT worlds that nothing uses.
+        wit_prune: bool = false,
         wasi_adapter_path: ?[]const u8 = null,
         soname: ?[]const u8,
         print_gc_sections: bool,

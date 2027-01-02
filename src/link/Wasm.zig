@@ -95,6 +95,7 @@ wit_path: ?[]const u8 = null,
 wit_world: ?[]const u8 = null,
 component_types: []const []const u8 = &.{},
 wit_string_encoding: component.types.StringEncoding = .utf8,
+wit_prune: bool = false,
 wasi_adapter_path: ?[]const u8 = null,
 /// When true, will import the function table from the host environment.
 import_table: bool,
@@ -4721,6 +4722,7 @@ pub fn createEmpty(
         .wit_world = options.wit_world,
         .component_types = options.component_types,
         .wit_string_encoding = options.wit_string_encoding,
+        .wit_prune = options.wit_prune,
         .wasi_adapter_path = options.wasi_adapter_path,
 
         .string_bytes = .empty,

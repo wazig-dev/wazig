@@ -203,6 +203,8 @@ pub const DecodedWorld = struct {
     /// The type-index space of `world_decls`. The types that belong to the world itself are the
     /// `.export_eq` and `.sub_resource` slots.
     type_slots: []const TypeSlot,
+    /// Whether `useExports` changed the types, so that they are not those of the declarations.
+    has_changed_types: bool,
 
     /// `externs`, followed by the world's own imports and exports as if they were in two interfaces
     /// with the name `root_name`.
@@ -539,6 +541,8 @@ pub fn decode(arena: Allocator, ct_payload: []const u8) DecodeError!DecodedWorld
         .core_type => return error.UnsupportedShape,
     };
 
+    const has_changed_types = try useExports(arena, externs.items, &slots);
+
     // Bare world name is the part after `/` (and before `@`) of the
     // qualified name. Top-level export's name *would* give us the
     // bare form, but it's also derivable.
@@ -551,7 +555,36 @@ pub fn decode(arena: Allocator, ct_payload: []const u8) DecodeError!DecodedWorld
         .func_externs = try func_externs.toOwnedSlice(arena),
         .world_decls = world_decls,
         .type_slots = slots.items,
+        .has_changed_types = has_changed_types,
     };
+}
+
+/// If a world exports two interfaces, and one of them uses the other one, that is always the exported one. But
+/// `wasm-tools component embed` and old versions of wit-bindgen refer to the imported one if there is one, too.
+/// Returns whether that had to be changed. `world_slots` also gets the types of the exports that are used then.
+fn useExports(arena: Allocator, externs: []WorldExtern, world_slots: *std.ArrayList(TypeSlot)) Allocator.Error!bool {
+    var has_changed = false;
+    for (externs) |*ext| if (ext.is_export) {
+        const type_slots = try arena.dupe(TypeSlot, ext.type_slots);
+        for (type_slots) |*slot| {
+            if (slot.* != .alias_outer or slot.alias_outer >= world_slots.items.len) continue;
+            const used = world_slots.items[slot.alias_outer];
+            if (used != .alias_instance_export or used.alias_instance_export.instance_idx >= externs.len) continue;
+            const source = externs[used.alias_instance_export.instance_idx];
+            if (source.is_export) continue;
+            const export_idx = for (externs, 0..) |other, i| {
+                if (other.is_export and std.mem.eql(u8, other.qualified_name, source.qualified_name)) break i;
+            } else continue;
+            slot.* = .{ .alias_outer = @intCast(world_slots.items.len) };
+            try world_slots.append(arena, .{ .alias_instance_export = .{
+                .instance_idx = @intCast(export_idx),
+                .name = used.alias_instance_export.name,
+            } });
+            has_changed = true;
+        }
+        ext.type_slots = type_slots;
+    };
+    return has_changed;
 }
 
 /// The slot that a declaration adds to the type-index space.

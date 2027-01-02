@@ -134,6 +134,9 @@ pub const LinkComponentOptions = struct {
     /// How the program encodes strings for the worlds that the options above select. Objects have it in the
     /// metadata for their own world.
     string_encoding: types.StringEncoding = .utf8,
+    /// Whether to leave out functions, types, and interfaces of the worlds that nothing uses, like wit-component.
+    /// Otherwise, the component can import them, for example if the world is from an object.
+    prune: bool = false,
     /// The functions of WASI that the code of the program imports. If two parts of it import the same
     /// function, both are in here, while the module has only one import. Null if the linker does not say.
     wasi_imports: ?[]const WasiImport = null,
@@ -562,6 +565,8 @@ fn collectLiveMethodsForCore(
         if (std.mem.startsWith(u8, imp.module_name, "[")) {
             if (parseAsyncChannelFuncRef(imp.module_name)) |ref| {
                 if (ref.is_export) continue;
+                // The type of a stream or a future is that of a function, so this keeps the function, also if the
+                // module does not call it. wit-component leaves it out then.
                 try appendUniqueString(arena, &ns_list, if (std.mem.eql(u8, ref.iface, root_name)) ref.func_name else ref.iface);
             }
             continue;
@@ -1091,7 +1096,8 @@ fn checkVersions(
 /// Returns the encoded world with only the newest one of compatible versions of an interface that it imports.
 fn joinVersions(arena: Allocator, payload: []const u8, diag: *WorldDiagnostic) ![]const u8 {
     const world: ComponentWorld = try .init(arena, payload, .utf8, false);
-    return if (try world.hasSeveralVersions(arena)) joinWorlds(arena, &.{world}, diag) else payload;
+    const needs_join = world.decoded.has_changed_types or try world.hasSeveralVersions(arena);
+    return if (needs_join) joinWorlds(arena, &.{world}, diag) else payload;
 }
 
 /// Returns a world with everything that one of `worlds` has. It only imports the newest one of compatible versions
@@ -1169,11 +1175,14 @@ fn joinComponentTypes(
         } else false;
         if (!is_known) try encodings.add(arena, world.decoded, world.encoding);
     };
-    if (worlds.items.len == 1 and world_name != null and !try worlds.items[0].hasSeveralVersions(arena)) return core_wasm;
+    const is_single = worlds.items.len == 1 and world_name != null and !try worlds.items[0].hasSeveralVersions(arena);
+    if (is_single and !worlds.items[0].decoded.has_changed_types) return core_wasm;
 
-    const joined = try joinWorlds(arena, worlds.items, diag);
+    var world = try joinWorlds(arena, worlds.items, diag);
+    // Changed types alone are not a reason to leave out what nothing uses.
+    if (!is_single) world = pruneEncodedWorldForCore(arena, world, core_iface);
     const section_name = try std.fmt.allocPrint(arena, prefix ++ "{s}", .{world_name orelse "root"});
-    return embedCustomSection(arena, other_sections.items, section_name, pruneEncodedWorldForCore(arena, joined, core_iface));
+    return embedCustomSection(arena, other_sections.items, section_name, world);
 }
 
 const component_magic = "\x00asm\x0d\x00\x01\x00";
@@ -1276,7 +1285,7 @@ fn addAdapterWorld(
 ) ![]const u8 {
     const base: ComponentWorld = try .init(arena, adapter_world, .utf8, false);
     const program: ?ComponentWorld = if (program_world) |payload| try .init(arena, payload, .utf8, false) else null;
-    var world = try adapter.decode.parse(arena, if (program) |p|
+    const world = try adapter.decode.parse(arena, if (program) |p|
         try joinWorlds(arena, &.{ base, p }, diag)
     else
         try joinVersions(arena, adapter_world, diag));
@@ -1299,10 +1308,22 @@ fn addAdapterWorld(
         };
         try exports.append(arena, item.name);
     }
-    const live = try collectLiveMethodsForCore(arena, world.imports, modules);
+    return pruneWorld(arena, world, exports.items, modules);
+}
+
+/// Returns the encoded world with only these exports, and without the types, functions, and interfaces that neither
+/// they nor `modules` use.
+fn pruneWorld(
+    arena: Allocator,
+    original: adapter.decode.AdapterWorld,
+    exports: []const []const u8,
+    modules: *const adapter.core_imports.CoreInterface,
+) ![]const u8 {
+    const live = try collectLiveMethodsForCore(arena, original.imports, modules);
     // If this leaves out an interface, the types that only that one uses are left out the next time.
+    var world = original;
     while (true) {
-        const used = try adapter.world_gc.gcWorld(arena, world, live.namespaces, live.methods_by_namespace, exports.items);
+        const used = try adapter.world_gc.gcWorld(arena, world, live.namespaces, live.methods_by_namespace, exports);
         if (used.world.body_type_count == world.body_type_count) return used.payload_bytes;
         world = used.world;
     }
@@ -1420,6 +1441,12 @@ pub fn linkComponent(
     };
     if (!use_adapter) {
         if (try findMissingExport(ar, program_world.?, core_iface)) |name| return missingExport(gpa, opts, name);
+        if (opts.prune) {
+            const world = try adapter.decode.parse(ar, program_world.?);
+            const exports = try ar.alloc([]const u8, world.exports.len);
+            for (exports, world.exports) |*name, item| name.* = item.name;
+            build_options.world = try pruneWorld(ar, world, exports, core_iface);
+        }
         return build_component.buildComponentWithOptions(gpa, working_core, build_options);
     }
 
@@ -2243,6 +2270,135 @@ test "linkComponent: joins compatible versions of an interface (#692)" {
             try found.writer.writeByte('\n');
         }
         try std.testing.expectEqualStrings(case.expected, found.written());
+    };
+}
+
+test "linkComponent: leaves out what nothing uses (#637)" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const source =
+        \\package a:b;
+        \\interface shapes { record point { x: u32, y: u32 } resource shape; }
+        \\interface base {
+        \\  resource r { m: func(); }
+        \\  resource other { m: func() -> point; }
+        \\  type id = u32;
+        \\  record point { x: u32, y: u32 }
+        \\  type exported = u32;
+        \\}
+        \\// The function of the program only uses this through `i`.
+        \\interface between { use base.{id as number}; record pair { a: number, b: number } g: func(); }
+        \\interface i {
+        \\  use base.{r, point};
+        \\  use between.{pair};
+        \\  use shapes.{point as unused};
+        \\  f: func(x: borrow<r>) -> option<pair>;
+        \\  g: func(x: point) -> unused;
+        \\}
+        \\interface e { use base.{exported}; type kept = exported; h: func(); }
+        \\world w { import shapes; import i; export e; import top: func(x: u32); }
+    ;
+    const core = try build_component.buildExportTestCoreWithOptions(
+        arena,
+        "package t:t; world w { }",
+        "w",
+        &.{.{ .module = "a:b/i", .field = "f", .params = &.{ .i32, .i32 }, .results = &.{} }},
+        &.{.{ .name = "a:b/e#h", .params = &.{}, .results = &.{} }},
+        .{ .export_memory = true },
+    );
+    const without_world = try adapter.adapter.stripComponentTypeSections(arena, core);
+    const with_world = try embedCustomSection(
+        arena,
+        without_world,
+        "component-type:w",
+        try encodeWorldFromSource(arena, source, "w"),
+    );
+    for ([_]struct { []const u8, LinkComponentOptions }{
+        .{ with_world, .{} },
+        .{ with_world, .{ .prune = true } },
+        .{ without_world, .{ .prune = true, .wit_source = source } },
+        .{ without_world, .{ .prune = true, .component_types = &.{source} } },
+    }) |case| {
+        const linked, var opts = case;
+        errdefer std.debug.print("{}\n", .{opts});
+        opts.exec_model = .reactor;
+        const component = try loader.load(try linkComponent(arena, linked, opts), arena);
+        var found: std.Io.Writer.Allocating = .init(arena);
+        var import_idx: usize = 0;
+        // Each interface is imported after its type.
+        for (component.types) |def| if (def == .instance) {
+            try found.writer.print("{s}:", .{component.imports[import_idx].name});
+            for (def.instance.decls) |decl| if (decl == .@"export") try found.writer.print(" {s}", .{decl.@"export".name});
+            try found.writer.writeByte('\n');
+            import_idx += 1;
+        };
+        for (component.imports[import_idx..]) |import| try found.writer.print("{s}\n", .{import.name});
+        try std.testing.expectEqualStrings(if (opts.prune)
+            \\a:b/base: r exported id
+            \\a:b/between: number pair
+            \\a:b/i: r pair f
+            \\
+        else
+            \\a:b/shapes: point shape
+            \\a:b/base: r [method]r.m exported point id other [method]other.m
+            \\a:b/between: number pair g
+            \\a:b/i: r point pair unused f g
+            \\top
+            \\
+        , found.written());
+    }
+}
+
+test "linkComponent: an exported interface uses types of another export" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const source =
+        \\package a:b;
+        \\interface types { resource r; }
+        \\interface api { use types.{r}; f: func(x: borrow<r>); }
+        \\interface unrelated { g: func(); h: func(); type t = u32; }
+        \\world w { import types; import api; import unrelated; export types; export api; }
+    ;
+    const core = try build_component.buildExportTestCoreWithOptions(
+        arena,
+        source,
+        "w",
+        &.{.{ .module = "a:b/unrelated", .field = "g", .params = &.{}, .results = &.{} }},
+        &.{.{ .name = "a:b/api#f", .params = &.{.i32}, .results = &.{} }},
+        .{ .export_memory = true },
+    );
+    const without_world = try adapter.adapter.stripComponentTypeSections(arena, core);
+    const world = try encodeWorldFromSource(arena, source, "w");
+    const with_world = try embedCustomSection(arena, without_world, "component-type:w", world);
+    const expected = try linkComponent(arena, with_world, .{ .exec_model = .reactor });
+    try std.testing.expectEqual(3, (try loader.load(expected, arena)).imports.len);
+    const expected_pruned = try linkComponent(arena, with_world, .{ .exec_model = .reactor, .prune = true });
+    try std.testing.expectEqual(1, (try loader.load(expected_pruned, arena)).imports.len);
+
+    // `wasm-tools component embed` gives the exported `api` the type of the imported one, which has the import `types`.
+    const decoded = try wit.metadata_decode.decode(arena, world);
+    try std.testing.expect(!decoded.has_changed_types);
+    const decls = try arena.dupe(types.Decl, decoded.world_decls);
+    var api_types: std.ArrayList(*types.Decl) = .empty;
+    for (decls) |*decl| {
+        if (decl.* == .type and decl.type == .instance and decl.type.instance.decls[0] == .alias) try api_types.append(arena, decl);
+    }
+    try std.testing.expectEqual(2, api_types.items.len);
+    api_types.items[1].* = api_types.items[0].*;
+    const other_world = try wit.metadata_encode.encodeWorldBody(arena, arena, decoded.name, decoded.qualified_name, decls, null);
+    for ([_][]const u8{ "component-type:w", "component-type" }) |section_name| for ([_]bool{ false, true }) |prune| {
+        const actual = try linkComponent(
+            arena,
+            try embedCustomSection(arena, without_world, section_name, other_world),
+            .{ .exec_model = .reactor, .prune = prune },
+        );
+        // A section without a name can have several worlds, so this always leaves out what nothing uses.
+        const is_pruned = prune or std.mem.eql(u8, section_name, "component-type");
+        try std.testing.expectEqualSlices(u8, if (is_pruned) expected_pruned else expected, actual);
     };
 }
 
