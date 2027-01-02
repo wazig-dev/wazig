@@ -440,13 +440,15 @@ pub const Object = struct {
                 compiler_used_variable.ptrConst(&o.builder).global.setLinkage(.appending, &o.builder);
             }
 
+            // This is also needed without debug information, for the alignments of types. It comes before
+            // `anyerror`, because it can add that.
+            try o.type_pool.flushContainerTypes(pt, .{ .llvm = o });
+
             if (!o.builder.strip) {
                 if (o.debug_anyerror_fwd_ref.unwrap()) |fwd_ref| {
                     const debug_anyerror_type = try o.lowerDebugAnyerrorType();
                     o.builder.resolveDebugForwardReference(fwd_ref, debug_anyerror_type);
                 }
-
-                try o.flushTypePool(pt);
 
                 o.builder.resolveDebugForwardReference(
                     o.debug_enums_fwd_ref.unwrap().?,
@@ -1233,7 +1235,7 @@ pub const Object = struct {
         }
 
         try fg.wip.finish();
-        try o.flushTypePool(pt);
+        try o.type_pool.flushPending(pt, .{ .llvm = o });
     }
 
     fn workaroundPrivateSymbolBugs(target: *const std.Target, resolved: *const InternPool.Nav.Resolved) bool {
@@ -1398,10 +1400,6 @@ pub const Object = struct {
                 try o.debug_globals.append(o.gpa, debug_global_var_expr);
             }
         }
-    }
-
-    fn flushTypePool(o: *Object, pt: Zcu.PerThread) link.Error!void {
-        try o.type_pool.flushPending(pt, .{ .llvm = o });
     }
 
     pub fn updateExports(

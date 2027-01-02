@@ -1,0 +1,125 @@
+#skip x86_64-linux-none-whole-selfhosted-old-nopic
+#skip x86_64-linux-none-whole-selfhosted-old-pic
+#skip x86_64-linux-none-whole-selfhosted-new-nopic
+#skip x86_64-linux-none-whole-selfhosted-new-pic
+
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const S = struct { a: u32 = 1 };
+const E = enum { a, b };
+const U = union(enum) { x: u32 };
+noinline fn call(s: S, e: E, u: U) void {
+    _ = .{ &s, &e, &u };
+}
+pub fn main() void {
+    call(.{}, .a, .{ .x = 1 });
+}
+#}
+#update
+#check gdb {
+(gdb) break main.call
+#...
+(gdb) run
+#...
+(gdb) ptype s
+type = struct S {
+    u32 a;
+}
+(gdb) ptype e
+type = enum E {a, b}
+(gdb) ptype u
+type = union U {
+    u32 x;
+}
+#}
+
+#write main.zig {
+const S = struct { a: u32 = 1, b: u32 = 2 };
+const E = enum { a, b, c };
+const U = union(enum) { x: u32, y: u8 };
+noinline fn call(s: S, e: E, u: U) void {
+    _ = .{ &s, &e, &u };
+}
+pub fn main() void {
+    call(.{}, .a, .{ .x = 1 });
+}
+#}
+#update {
+each type gets one more field
+#}
+#check gdb {
+(gdb) break main.call
+#...
+(gdb) run
+#...
+(gdb) ptype s
+type = struct S {
+    u32 a;
+    u32 b;
+}
+(gdb) ptype e
+type = enum E {a, b, c}
+(gdb) ptype u
+type = union U {
+    u32 x;
+    u8 y;
+}
+#}
+
+#write main.zig {
+const S = struct { a: u32 = 1, b: u32 = 2, c: u32 = 3 };
+const E = enum { a, b, c, d };
+const U = union(enum) { x: u32, y: u8, z: u16 };
+noinline fn call(s: S, e: E, u: U) void {
+    _ = .{ &s, &e, &u };
+}
+pub fn main() void {
+    call(.{}, .a, .{ .x = 1 });
+    bad();
+}
+noinline fn bad() void {
+    @compileError("stop");
+}
+#}
+#update {
+and another one in an update that fails
+#}
+#check errors {
+main.zig:12:5: error: stop
+#}
+
+#write main.zig {
+const S = struct { a: u32 = 1, b: u32 = 2, c: u32 = 3 };
+const E = enum { a, b, c, d };
+const U = union(enum) { x: u32, y: u8, z: u16 };
+noinline fn call(s: S, e: E, u: U) void {
+    _ = .{ &s, &e, &u };
+}
+pub fn main() void {
+    call(.{}, .a, .{ .x = 1 });
+}
+#}
+#update
+#check gdb {
+(gdb) break main.call
+#...
+(gdb) run
+#...
+(gdb) ptype s
+type = struct S {
+    u32 a;
+    u32 b;
+    u32 c;
+}
+(gdb) ptype e
+type = enum E {a, b, c, d}
+(gdb) ptype u
+type = union U {
+    u32 x;
+    u8 y;
+    u16 z;
+}
+#}

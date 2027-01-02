@@ -1,0 +1,148 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+noinline fn isNull() bool {
+    return true;
+}
+noinline fn sum(t: anytype) u32 {
+    return @intCast(t[0].a + t[1].b);
+}
+noinline fn add(e: E, p: P) u32 {
+    return @backingInt(e) + @as(u32, @backingInt(p.e)) + p.rest;
+}
+pub fn main() u8 {
+    var t: struct { A, B } = .{ .{}, .{} };
+    _ = &t;
+    return @intCast(sum(t) + add(.y, .{}) + @intFromBool(isNull()));
+}
+const A = struct { a: u32 = 5 };
+const B = struct { b: u32 = 6 };
+const E = enum(u3) { x, y };
+const P = packed struct { e: E = .y, rest: u5 = 2 };
+#}
+#update
+#check exit {
+16#}
+
+#write main.zig {
+noinline fn isNull() bool {
+    return true;
+}
+noinline fn sum(t: anytype) u32 {
+    return @intCast(t[0].a + t[1].b);
+}
+noinline fn add(e: E, p: P) u32 {
+    return @backingInt(e) + @as(u32, @backingInt(p.e)) + p.rest;
+}
+pub fn main() u8 {
+    var t: struct { A, B } = .{ .{}, .{} };
+    _ = &t;
+    return @intCast(sum(t) + add(.y, .{}) + @intFromBool(isNull()));
+}
+const A = struct { a: u16 = 5 };
+const B = struct { b: u16 = 7 };
+const E = enum(u4) { x, y };
+const P = packed struct { e: E = .y, rest: u4 = 3 };
+#}
+#update {
+change both types in the tuple, and both types of the parameters
+#}
+#check exit {
+18#}
+
+#write main.zig {
+noinline fn isNull() bool {
+    var p: ?*const ?A = null;
+    var q: ?*const struct { B, P } = null;
+    _ = .{ &p, &q };
+    return p == null and q == null;
+}
+noinline fn sum(t: anytype) u32 {
+    return @intCast(t[0].a + t[1].b);
+}
+noinline fn add(e: E, p: P) u32 {
+    return @backingInt(e) + @as(u32, @backingInt(p.e)) + p.rest;
+}
+pub fn main() u8 {
+    var t: struct { A, B } = .{ .{}, .{} };
+    _ = &t;
+    return @intCast(sum(t) + add(.y, .{}) + @intFromBool(isNull()));
+}
+const Int = int: {
+    // The functions above are compiled while this is analyzed.
+    @setEvalBranchQuota(200_000);
+    var i: u32 = 0;
+    while (i < 100_000) i += 1;
+    break :int u64;
+};
+const A = struct { a: Int = 5 };
+const B = struct { b: u64 = 8 };
+const E = enum(u5) { x, y };
+const P = packed struct { e: E = .y, rest: u3 = 4 };
+#}
+#update {
+change them again, and use new types that contain them in a function that does not need their layouts
+#}
+#check exit {
+20#}
+
+#write main.zig {
+noinline fn isNull() bool {
+    var p: ?*const ?A = null;
+    var q: ?*const struct { B, P } = null;
+    _ = .{ &p, &q };
+    return p == null and q == null and @compileError("stop");
+}
+noinline fn sum(t: anytype) u32 {
+    return @intCast(t[0].a + t[1].b);
+}
+noinline fn add(e: E, p: P) u32 {
+    return @backingInt(e) + @as(u32, @backingInt(p.e)) + p.rest;
+}
+pub fn main() u8 {
+    var t: struct { A, B } = .{ .{}, .{} };
+    _ = &t;
+    return @intCast(sum(t) + add(.y, .{}) + @intFromBool(isNull()));
+}
+const A = struct { a: u8 = 5 };
+const B = struct { b: u8 = 9 };
+const E = enum(u2) { x, y };
+const P = packed struct { e: E = .y, rest: u6 = 5 };
+#}
+#update {
+change them in an update that fails
+#}
+#check errors {
+main.zig:5:40: error: stop
+#}
+
+#write main.zig {
+noinline fn isNull() bool {
+    var p: ?*const ?A = null;
+    var q: ?*const struct { B, P } = null;
+    _ = .{ &p, &q };
+    return p == null and q == null;
+}
+noinline fn sum(t: anytype) u32 {
+    return @intCast(t[0].a + t[1].b);
+}
+noinline fn add(e: E, p: P) u32 {
+    return @backingInt(e) + @as(u32, @backingInt(p.e)) + p.rest;
+}
+pub fn main() u8 {
+    var t: struct { A, B } = .{ .{}, .{} };
+    _ = &t;
+    return @intCast(sum(t) + add(.y, .{}) + @intFromBool(isNull()));
+}
+const A = struct { a: u8 = 5 };
+const B = struct { b: u8 = 9 };
+const E = enum(u2) { x, y };
+const P = packed struct { e: E = .y, rest: u6 = 5 };
+#}
+#update {
+fix only the error
+#}
+#check exit {
+22#}

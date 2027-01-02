@@ -756,7 +756,7 @@ pub fn flush(c: *C, arena: Allocator, tid: Zcu.PerThread.Id, prog_node: std.Prog
         .{ .c = c },
         .slice_const_u8_sentinel_0_type,
     );
-    try c.type_pool.flushPending(pt, .{ .c = c });
+    try c.type_pool.flushContainerTypes(pt, .{ .c = c });
 
     // Find the set of referenced NAVs; these are the ones we'll emit. It is important in this
     // backend that we only emit referenced NAVs, because other ones may contain code from past

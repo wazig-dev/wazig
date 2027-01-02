@@ -12,8 +12,8 @@
 /// To use `ConstPool`, the debug info implementation is required to:
 /// * forward `updateContainerType` calls to its `ConstPool`
 /// * expose some callback functions---see functions in `User`
-/// * ensure that any `get` call is eventually followed by a `flushPending` call
-/// * call `flushContainerTypes` after the analysis if it writes debug info during incremental updates
+/// * ensure that any `get` call is eventually followed by a `flushPending` or `flushContainerTypes` call
+/// * call `flushContainerTypes` after the analysis
 const ConstPool = @This();
 
 values: std.array_hash_map.Auto(InternPool.Index, void),
@@ -26,6 +26,8 @@ changed_containers: std.array_hash_map.Auto(InternPool.Index, void),
 /// Functions and types from `markChanged`, also those of files that were not alive since then. See
 /// `flushContainerTypes`.
 changed_decls: std.array_hash_map.Auto(Index, void),
+/// New in this incremental update, or in an earlier one that failed. See `flushPending`.
+new_consts: std.array_hash_map.Auto(Index, void),
 
 pub const empty: ConstPool = .{
     .values = .empty,
@@ -35,6 +37,7 @@ pub const empty: ConstPool = .{
     .container_dep_entries = .empty,
     .changed_containers = .empty,
     .changed_decls = .empty,
+    .new_consts = .empty,
 };
 
 pub fn deinit(pool: *ConstPool, gpa: Allocator) void {
@@ -45,6 +48,7 @@ pub fn deinit(pool: *ConstPool, gpa: Allocator) void {
     pool.container_dep_entries.deinit(gpa);
     pool.changed_containers.deinit(gpa);
     pool.changed_decls.deinit(gpa);
+    pool.new_consts.deinit(gpa);
 }
 
 pub const Index = enum(u32) {
@@ -162,19 +166,16 @@ pub fn updateContainerType(
     container_ty: InternPool.Index,
     success: bool,
 ) link.Error!void {
+    const gpa = pt.zcu.comp.gpa;
     if (success) {
-        const gpa = pt.zcu.comp.gpa;
         try pool.complete_containers.put(gpa, container_ty, {});
     } else {
         _ = pool.complete_containers.swapRemove(container_ty);
     }
-    switch (user) {
-        .coff, .elf, .elf2, .macho => if (pt.zcu.generation > 0) {
-            // A constant can contain other types which change in this update too. Their analysis may be
-            // running right now, so wait until it is done.
-            return pool.changed_containers.put(pt.zcu.comp.gpa, container_ty, {});
-        },
-        .c, .llvm => {},
+    if (pt.zcu.generation > 0) {
+        // A constant can contain other types which change in this update too. They may not be analyzed yet,
+        // so wait until they are.
+        return pool.changed_containers.put(gpa, container_ty, {});
     }
     var opt_dep = pool.container_deps.get(container_ty);
     while (opt_dep) |dep| : (opt_dep = dep.ptr(pool).next.unwrap()) {
@@ -182,19 +183,24 @@ pub fn updateContainerType(
     }
 }
 
-/// Emits the information for constants whose types or declarations have changed in an incremental
-/// update. Call this after all types were analyzed.
+/// Emits the information for constants which are new, or whose types or declarations have changed in an
+/// incremental update. Call this after all types were analyzed.
 pub fn flushContainerTypes(pool: *ConstPool, pt: Zcu.PerThread, user: User) link.Error!void {
-    if (pool.changed_containers.count() + pool.changed_decls.count() == 0) return;
     const gpa = pt.zcu.comp.gpa;
-    var outdated = try pool.changed_decls.clone(gpa);
+    var outdated: std.array_hash_map.Auto(Index, void) = .empty;
     defer outdated.deinit(gpa);
+    for (pool.changed_decls.keys()) |index| {
+        if (!pool.new_consts.contains(index)) try outdated.put(gpa, index, {});
+    }
     for (pool.changed_containers.keys()) |container_ty| {
         var opt_dep = pool.container_deps.get(container_ty);
         while (opt_dep) |dep| : (opt_dep = dep.ptr(pool).next.unwrap()) {
-            try outdated.put(gpa, dep.ptr(pool).depender, {});
+            const index = dep.ptr(pool).depender;
+            if (!pool.new_consts.contains(index)) try outdated.put(gpa, index, {});
         }
     }
+    // With `Dwarf.zig`, a new type can use the place of the one that it replaces, so it has to be last.
+    for (pool.new_consts.keys()) |index| try outdated.putNoClobber(gpa, index, {});
     var waiting: std.array_hash_map.Auto(Index, void) = .empty;
     defer waiting.deinit(gpa);
     for (outdated.keys()) |index| {
@@ -212,8 +218,9 @@ pub fn flushContainerTypes(pool: *ConstPool, pt: Zcu.PerThread, user: User) link
             .file_not_alive => try waiting.put(gpa, index, {}),
         }
     }
-    try pool.flushPending(pt, user);
+    try pool.updatePending(pt, user);
     pool.changed_containers.clearRetainingCapacity();
+    pool.new_consts.clearRetainingCapacity();
     std.mem.swap(@TypeOf(waiting), &pool.changed_decls, &waiting);
 }
 
@@ -305,7 +312,8 @@ pub fn isStale(pool: *const ConstPool, zcu: *const Zcu, val: InternPool.Index) A
 }
 
 /// After this is called, there may be a constant for which debug information (complete or not) has
-/// not yet been emitted, so the user must call `flushPending` at some point after this call.
+/// not yet been emitted, so the user must call `flushPending` or `flushContainerTypes` at some point after
+/// this call.
 pub fn get(pool: *ConstPool, pt: Zcu.PerThread, user: User, val: InternPool.Index) link.Error!ConstPool.Index {
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
@@ -334,7 +342,15 @@ pub fn markChanged(pool: *ConstPool, pt: Zcu.PerThread, val: InternPool.Index) A
 pub fn getIfExists(pool: *ConstPool, val: InternPool.Index) ?ConstPool.Index {
     return @fromBackingInt(@intCast(pool.values.getIndex(val) orelse return null));
 }
+/// In an incremental update, a new constant can contain types which are known from an earlier update, but
+/// are not analyzed again yet, so this leaves all new constants to `flushContainerTypes`.
 pub fn flushPending(pool: *ConstPool, pt: Zcu.PerThread, user: User) link.Error!void {
+    if (pt.zcu.generation == 0) return pool.updatePending(pt, user);
+    try pool.new_consts.ensureUnusedCapacity(pt.zcu.comp.gpa, pool.pending.items.len);
+    for (pool.pending.items) |index| pool.new_consts.putAssumeCapacityNoClobber(index, {});
+    pool.pending.clearRetainingCapacity();
+}
+fn updatePending(pool: *ConstPool, pt: Zcu.PerThread, user: User) link.Error!void {
     while (pool.pending.pop()) |pending_ty| {
         try pool.update(pt, user, pending_ty);
     }
@@ -369,12 +385,13 @@ fn checkType(pool: *const ConstPool, ty: Type, zcu: *const Zcu) bool {
         .undefined,
         .null,
         .error_set,
-        .@"opaque",
         .spirv,
         .frame,
         .@"anyframe",
         .enum_literal,
         => true,
+
+        .@"opaque" => !isLost(ty, zcu),
 
         .array, .vector => pool.checkType(ty.childType(zcu), zcu),
         .optional => pool.checkType(ty.optionalChild(zcu), zcu),
@@ -393,12 +410,19 @@ fn checkType(pool: *const ConstPool, ty: Type, zcu: *const Zcu) bool {
             }
             return true;
         } else {
-            return pool.complete_containers.contains(ty.toIntern());
+            return pool.complete_containers.contains(ty.toIntern()) and !isLost(ty, zcu);
         },
         .@"union", .@"enum" => {
-            return pool.complete_containers.contains(ty.toIntern());
+            return pool.complete_containers.contains(ty.toIntern()) and !isLost(ty, zcu);
         },
     };
+}
+/// Whether the source does not have the type any more. If a type is new in an update that fails, its
+/// information is written by a later one.
+fn isLost(ty: Type, zcu: *const Zcu) bool {
+    if (zcu.generation == 0) return false;
+    const inst = ty.typeDeclInstAllowGeneratedTag(zcu) orelse return false;
+    return inst.resolve(&zcu.intern_pool) == null;
 }
 fn registerTypeDeps(pool: *ConstPool, root: Index, ty: Type, zcu: *const Zcu) Allocator.Error!void {
     if (ty.isGenericPoison()) return;

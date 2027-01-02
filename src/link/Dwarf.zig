@@ -4858,7 +4858,7 @@ fn flushWriterError(dwarf: *Dwarf, pt: Zcu.PerThread) (UpdateError || Writer.Err
         }
         if (global_error_set_names.len > 0) try diw.writeUleb128(@backingInt(AbbrevCode.null));
         try dwarf.debug_info.section.replaceEntry(wip_nav.unit, wip_nav.entry, dwarf, wip_nav.debug_info.written());
-        try dwarf.const_pool.flushPending(pt, dwarf.constPoolUser());
+        try dwarf.const_pool.flushContainerTypes(pt, dwarf.constPoolUser());
     }
 
     const compile_unit_strings_sec, const compile_unit_strings = DebugInfo.compileUnitStrings(dwarf);

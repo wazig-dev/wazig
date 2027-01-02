@@ -1,0 +1,117 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+pub fn main() u8 {
+    return 1;
+}
+#}
+#update
+#check exit {
+1#}
+
+#write main.zig {
+pub fn main() u8 {
+    _ = isNull();
+    bad();
+    return 0;
+}
+noinline fn bad() void {
+    @compileError("stop");
+}
+noinline fn isNull() bool {
+    var handle: ?*Handle = null;
+    var reified: ?Reified = null;
+    var value: ?Struct = null;
+    var other: ?*const Other = null;
+    _ = .{ &handle, &reified, &value, &other };
+    return handle == null and reified == null and value == null and other == null;
+}
+const Handle = opaque {};
+const Reified = @Enum(u8, .exhaustive, &.{ "a", "b" }, &.{ 0, 1 });
+const Struct = struct { a: u32, b: union(enum) { c: u8, d: Handle2 } };
+const Handle2 = enum { e, f };
+const Other = @import("other.zig").Other;
+#}
+#write other.zig {
+pub const Other = struct { a: u32, b: Inner };
+const Inner = packed struct { a: u4, b: u4 };
+#}
+#update {
+new types in an update that fails
+#}
+#check errors {
+main.zig:7:5: error: stop
+#}
+
+#write main.zig {
+pub fn main() u8 {
+    return 2 + @as(u8, @intFromBool(isNull()));
+}
+noinline fn isNull() bool {
+    return true;
+}
+#}
+#update {
+the types are gone before they were in a program
+#}
+#check exit {
+3#}
+
+#write main.zig {
+pub fn main() u8 {
+    _ = isNull();
+    bad();
+    return 0;
+}
+noinline fn bad() void {
+    @compileError("stop");
+}
+noinline fn isNull() bool {
+    var handle: ?*Handle = null;
+    var reified: ?Reified = null;
+    var value: ?Struct = null;
+    var other: ?*const Other = null;
+    _ = .{ &handle, &reified, &value, &other };
+    return handle == null and reified == null and value == null and other == null;
+}
+const Handle = opaque {};
+const Reified = @Enum(u8, .exhaustive, &.{ "a", "b" }, &.{ 0, 1 });
+const Struct = struct { a: u32, b: union(enum) { c: u8, d: Handle2 } };
+const Handle2 = enum { e, f };
+const Other = @import("other.zig").Other;
+#}
+#update {
+the same again
+#}
+#check errors {
+main.zig:7:5: error: stop
+#}
+
+#write main.zig {
+pub fn main() u8 {
+    return 4 + @as(u8, @intFromBool(isNull()));
+}
+noinline fn isNull() bool {
+    var handle: ?*NewHandle = null;
+    var reified: ?NewReified = null;
+    var value: ?NewStruct = null;
+    var other: ?*const Other = null;
+    _ = .{ &handle, &reified, &value, &other };
+    return handle == null and reified == null and value == null and other == null;
+}
+const NewHandle = opaque {};
+const NewReified = @Enum(u8, .exhaustive, &.{ "a", "b" }, &.{ 0, 1 });
+const NewStruct = struct { a: u32, b: union(enum) { c: u8, d: Handle3 } };
+const Handle3 = enum { e, f };
+const Other = @import("other.zig").Other;
+#}
+#write other.zig {
+pub const Other = struct { a: u64, b: u8 };
+#}
+#update {
+the types have other names, and one has other fields
+#}
+#check exit {
+5#}

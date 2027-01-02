@@ -2,6 +2,7 @@
 #skip x86_64-linux-none-whole-selfhosted-old-pic
 #skip x86_64-linux-none-whole-selfhosted-new-nopic
 #skip x86_64-linux-none-whole-selfhosted-new-pic
+#skip x86_64-linux-none-incremental-selfhosted-old-nopic
 
 #exe {
 --dep foo -Mroot=main.zig

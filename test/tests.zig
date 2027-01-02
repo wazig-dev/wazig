@@ -2401,6 +2401,18 @@ pub const debugger_matrix: []const RunnerTarget = &.{
         .linker = .new,
         .pic = .pic,
     },
+    // For CPUs that the new linker does not support, this is the default.
+    .{
+        .target = .{
+            .cpu_arch = .x86_64,
+            .os_tag = .linux,
+            .abi = .none,
+        },
+        .cache_mode = .incremental,
+        .backend = .selfhosted,
+        .linker = .old,
+        .pic = .nopic,
+    },
     .{
         .target = .{
             .cpu_arch = .x86_64,
