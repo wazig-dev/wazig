@@ -8531,6 +8531,26 @@ fn memsetCopyElem(
     }
 }
 
+/// Copies `field` to the field or element at `offset` of `agg_vi`. It can be in two parts, for example if an
+/// element of an array crosses byte 8.
+fn initField(isel: *Select, agg_vi: Value.Index, agg_ty: ZigType, offset: u64, field_ty: ZigType, field: Air.Inst.Ref) !void {
+    const field_size = field_ty.abiSize(isel.pt.zcu);
+    const field_vi = try isel.use(field);
+    var agg_part_it = agg_vi.field(agg_ty, offset, field_size);
+    while (try agg_part_it.next(isel)) |agg_part| {
+        // The field's own parts can be different from those of the aggregate.
+        if (agg_part.vi.size(isel) == field_size) try agg_part.vi.copy(isel, field_ty, field_vi) else try agg_vi.copyField(
+            isel,
+            agg_ty,
+            offset + agg_part.offset,
+            field_vi,
+            field_ty,
+            agg_part.offset,
+            agg_part.vi.size(isel),
+        );
+    }
+}
+
 /// `aggregate_init` of structs, tuples, arrays and vectors.
 fn selectAggregateInit(isel: *Select, inst: Air.Inst.Index) !void {
     const zcu = isel.pt.zcu;
@@ -8584,18 +8604,12 @@ fn selectAggregateInit(isel: *Select, inst: Air.Inst.Index) !void {
                     break :array_init;
                 }
                 for (elems) |elem| {
-                    var agg_part_it = agg_vi.value.field(agg_ty, elem_offset, elem_size);
-                    const agg_part_vi = try agg_part_it.only(isel);
-                    try agg_part_vi.?.move(isel, elem);
+                    try isel.initField(agg_vi.value, agg_ty, elem_offset, elem_ty, elem);
                     elem_offset += elem_size;
                 }
                 switch (array_type.sentinel) {
                     .none => {},
-                    else => |sentinel| {
-                        var agg_part_it = agg_vi.value.field(agg_ty, elem_offset, elem_size);
-                        const agg_part_vi = try agg_part_it.only(isel);
-                        try agg_part_vi.?.move(isel, .fromIntern(sentinel));
-                    },
+                    else => |sentinel| try isel.initField(agg_vi.value, agg_ty, elem_offset, elem_ty, .fromIntern(sentinel)),
                 }
             },
             .struct_type => {
@@ -8631,20 +8645,7 @@ fn selectAggregateInit(isel: *Select, inst: Air.Inst.Index) !void {
                         field_offset = loaded_struct.field_offsets.get(ip)[field_index];
                         const field_size = field_ty.abiSize(zcu);
                         if (field_size == 0) continue;
-                        const field_vi = try isel.use(elems[field_index]);
-                        var agg_part_it = agg_vi.value.field(agg_ty, field_offset, field_size);
-                        while (try agg_part_it.next(isel)) |agg_part| {
-                            // The field's own parts can be different from those of the aggregate.
-                            if (agg_part.vi.size(isel) == field_size) try agg_part.vi.copy(isel, field_ty, field_vi) else try agg_vi.value.copyField(
-                                isel,
-                                agg_ty,
-                                field_offset + agg_part.offset,
-                                field_vi,
-                                field_ty,
-                                agg_part.offset,
-                                agg_part.vi.size(isel),
-                            );
-                        }
+                        try isel.initField(agg_vi.value, agg_ty, field_offset, field_ty, elems[field_index]);
                         field_offset += field_size;
                     }
                     assert(loaded_struct.alignment.forward(field_offset) == agg_vi.value.size(isel));
@@ -8667,20 +8668,7 @@ fn selectAggregateInit(isel: *Select, inst: Air.Inst.Index) !void {
                     field_offset = field_align.forward(field_offset);
                     const field_size = field_ty.abiSize(zcu);
                     if (field_size == 0) continue;
-                    const field_vi = try isel.use(elem);
-                    var agg_part_it = agg_vi.value.field(agg_ty, field_offset, field_size);
-                    while (try agg_part_it.next(isel)) |agg_part| {
-                        // The field's own parts can be different from those of the aggregate.
-                        if (agg_part.vi.size(isel) == field_size) try agg_part.vi.copy(isel, field_ty, field_vi) else try agg_vi.value.copyField(
-                            isel,
-                            agg_ty,
-                            field_offset + agg_part.offset,
-                            field_vi,
-                            field_ty,
-                            agg_part.offset,
-                            agg_part.vi.size(isel),
-                        );
-                    }
+                    try isel.initField(agg_vi.value, agg_ty, field_offset, field_ty, elem);
                     field_offset += field_size;
                 }
                 assert(tuple_align.forward(field_offset) == agg_vi.value.size(isel));

@@ -17586,6 +17586,34 @@ test "struct of a union and a float" {
     try expectEqual(1.5, result.b);
 }
 
+const unions_of_floats = struct {
+    const Vec3 = extern union { a: [3]f32, b: extern struct { x: f32, y: f32, z: f32 } };
+    const Vec3OrInt = extern union {
+        a: extern struct { x: f32, y: f32, z: f32 },
+        b: extern struct { x: u32, y: f32, z: f32 },
+        c: [3]f32,
+    };
+
+    extern fn c_cross(Vec3, Vec3OrInt, Vec3) Vec3;
+    extern fn c_ret_vec3_or_int(f32) Vec3OrInt;
+    extern fn c_test_cross() void;
+};
+
+export fn zig_cross(x: unions_of_floats.Vec3, y: unions_of_floats.Vec3OrInt, z: unions_of_floats.Vec3) unions_of_floats.Vec3 {
+    return .{ .b = .{
+        .x = x.b.y * y.a.z - x.b.z * y.a.y + z.a[0],
+        .y = x.b.z * y.a.x - x.b.x * y.a.z + z.a[1],
+        .z = x.b.x * y.a.y - x.b.y * y.a.x + z.a[2],
+    } };
+}
+
+test "unions with the last f32 in more than one member" {
+    const S = unions_of_floats;
+    const result = S.c_cross(.{ .a = .{ 1, 2, 3 } }, S.c_ret_vec3_or_int(4), .{ .a = .{ 100, 200, 300 } });
+    try expectEqual(.{ 97, 206, 297 }, result.a);
+    S.c_test_cross();
+}
+
 test "structs with an i128 between integers" {
     if (!have_i128) return error.SkipZigTest;
 

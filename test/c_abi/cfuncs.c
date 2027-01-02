@@ -17040,6 +17040,35 @@ struct UnionAndFloat c_struct_union_f32(struct UnionAndFloat x) {
     return result;
 }
 
+union Vec3 {
+    float a[3];
+    struct { float x, y, z; } b;
+};
+union Vec3OrInt {
+    struct { float x, y, z; } a;
+    struct { uint32_t x; float y, z; } b;
+    float c[3];
+};
+union Vec3 zig_cross(union Vec3, union Vec3OrInt, union Vec3);
+union Vec3 c_cross(union Vec3 x, union Vec3OrInt y, union Vec3 z) {
+    union Vec3 result;
+    result.b.x = x.b.y * y.a.z - x.b.z * y.a.y + z.a[0];
+    result.b.y = x.b.z * y.a.x - x.b.x * y.a.z + z.a[1];
+    result.b.z = x.b.x * y.a.y - x.b.y * y.a.x + z.a[2];
+    return result;
+}
+union Vec3OrInt c_ret_vec3_or_int(float x) {
+    return (union Vec3OrInt){.a = {x, x + 1, x + 2}};
+}
+void c_test_cross(void) {
+    union Vec3 result = zig_cross(
+        (union Vec3){.b = {1, 2, 3}}, (union Vec3OrInt){.a = {4, 5, 6}}, (union Vec3){.b = {100, 200, 300}}
+    );
+    assert_or_panic(result.b.x == 97);
+    assert_or_panic(result.b.y == 206);
+    assert_or_panic(result.b.z == 297);
+}
+
 #ifdef __SIZEOF_INT128__
 struct Int128AndInt {
     __int128 a;
