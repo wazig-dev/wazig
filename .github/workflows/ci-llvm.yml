@@ -224,6 +224,7 @@ jobs:
             -Dtest-target-filter=x86_64-linux-none-incremental-llvm \
             -Dtest-filter=change_layout \
             -Dtest-filter=change_inferred \
+            -Dtest-filter=change_type_name \
             -Dtest-filter=export \
             -Dtest-filter=fix_codegen_error \
             -Dtest-filter=remove_strong_use \
@@ -238,6 +239,7 @@ jobs:
             -Dtest-filter=change_section_array \
             -Dtest-filter=change_section_flags \
             -Dtest-filter=change_threadlocal \
+            -Dtest-filter=change_type_name \
             -Dtest-filter=change_undefined_symbols \
             -Dtest-filter=change_common_symbols \
             -Dtest-filter=change_dynamic_program \
@@ -365,6 +367,7 @@ jobs:
             -Dversion-string="$VERSION" \
             -Dtest-target-filter=x86_64-windows-none-incremental-selfhosted \
             -Dtest-filter=change_layout \
+            -Dtest-filter=change_type_name \
             -Dtest-filter=change_undefined_symbols \
             -Dtest-filter=change_windows_resource
 

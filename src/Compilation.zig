@@ -3195,6 +3195,26 @@ pub const UpdateError = error{
 
 /// Detect changes to source files, perform semantic analysis, and update the output files.
 pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateError!void {
+    if (comp.time_report) |*tr| {
+        tr.deinit(comp.gpa); // this is information about an old update
+        tr.* = .init;
+    }
+    // For a type such as `A(B(C(1)))`, the name of each of the three can be stale after the one in it.
+    for (0..10) |_| {
+        var stale_type_names = false;
+        try comp.updateOnce(main_progress_node, &stale_type_names);
+        if (!stale_type_names) return;
+    }
+    try comp.updateOnce(main_progress_node, null);
+}
+
+fn updateOnce(
+    comp: *Compilation,
+    main_progress_node: std.Progress.Node,
+    /// If this is set to `true`, nothing was written to the output files, and another update has to
+    /// follow. Few updates need that, see `Zcu.findStaleTypeNames`.
+    opt_stale_type_names: ?*bool,
+) UpdateError!void {
     const tracy_frame = tracy.namedFrame(comp.root_name);
     defer tracy_frame.end();
 
@@ -3209,10 +3229,6 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
     comp.clearMiscFailures();
     comp.link_diags.clearUpdateErrors();
     comp.last_update_was_cache_hit = false;
-    if (comp.time_report) |*tr| {
-        tr.deinit(gpa); // this is information about an old update
-        tr.* = .init;
-    }
 
     const wit_files = try arena.alloc(WitFiles, comp.wit_paths.len);
     for (wit_files, comp.wit_paths) |*files, wit_path| files.* = try WitFiles.find(arena, io, wit_path);
@@ -3466,6 +3482,16 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
         assert(zcu.cur_analysis_timer == null);
 
         if (!zcu.skip_analysis_this_update) {
+            // In the first update, all names are right.
+            if (comp.config.incremental and zcu.generation > 0 and try zcu.findStaleTypeNames()) {
+                if (opt_stale_type_names) |stale_type_names| {
+                    stale_type_names.* = true;
+                    return;
+                }
+                // Keep the names, because otherwise every update takes longer.
+                zcu.forgetStaleTypeNames();
+            }
+
             if (comp.config.is_test) {
                 // The `test_functions` decl has been intentionally postponed until now,
                 // at which point we must populate it with the list of test functions that

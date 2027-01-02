@@ -120,7 +120,7 @@ exports: std.ArrayList(Zcu.Export) = .empty,
 /// of data stored in `Zcu.all_references`. It exists to avoid adding references to
 /// a given `AnalUnit` multiple times.
 references: std.array_hash_map.Auto(AnalUnit, void) = .empty,
-type_references: std.array_hash_map.Auto(InternPool.Index, void) = .empty,
+type_references: std.array_hash_map.Auto(InternPool.Index, bool) = .empty,
 
 /// All dependencies registered so far by this `Sema`. This is a temporary duplicate
 /// of the main dependency data. It exists to avoid adding dependencies to a given
@@ -12985,7 +12985,7 @@ fn zirImport(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.
         .zig => {
             try pt.ensureFilePopulated(file_index);
             const ty: Type = .fromInterned(zcu.fileRootType(file_index));
-            try sema.addTypeReferenceEntry(operand_src, ty);
+            try sema.addTypeReferenceEntry(operand_src, ty, true);
             // No need for `ensureNamespaceUpToDate`, because `Zcu.PerThread.updateFileNamespace`
             // already made sure that all root file structs have up-to-date namespaces.
             return .fromType(ty);
@@ -19370,7 +19370,7 @@ fn structInitAnon(
         break :hash hasher.final();
     };
     const tracked_inst = try block.trackZir(inst);
-    const struct_ty: Type = switch (try ip.getReifiedStructType(gpa, io, pt.tid, .{
+    const struct_ty: Type, const gives_name: bool = switch (try ip.getReifiedStructType(gpa, io, pt.tid, .{
         .zir_index = tracked_inst,
         .type_hash = type_hash,
         .fields_len = extra_data.fields_len,
@@ -19380,7 +19380,7 @@ fn structInitAnon(
         .any_field_aligns = false,
         .packed_backing_int_type = .none,
     })) {
-        .existing => |ty| .fromInterned(ty),
+        .existing => |ty| .{ .fromInterned(ty), try sema.hasTypeName(block, ty, .anon, "struct", inst) },
         .wip => |wip| ty: {
             errdefer wip.cancel(ip, pt.tid);
             try sema.setTypeName(block, &wip, .anon, "struct", inst);
@@ -19407,10 +19407,10 @@ fn structInitAnon(
             });
             errdefer pt.destroyNamespace(new_namespace_index);
             if (zcu.comp.debugIncremental()) try zcu.incremental_debug_state.newType(zcu, wip.index);
-            break :ty .fromInterned(wip.finish(ip, new_namespace_index));
+            break :ty .{ .fromInterned(wip.finish(ip, new_namespace_index)), true };
         },
     };
-    try sema.addTypeReferenceEntry(src, struct_ty);
+    try sema.addTypeReferenceEntry(src, struct_ty, gives_name);
     // No need for `ensureNamespaceUpToDate` because this type's namespace is always empty.
     try sema.ensureLayoutResolved(struct_ty, src, .init);
 
@@ -20613,7 +20613,8 @@ fn zirReifyStruct(
         .packed_backing_int_type = if (backing_int_ty) |ty| ty.toIntern() else .none,
     })) {
         .existing => |ty| {
-            try sema.addTypeReferenceEntry(src, .fromInterned(ty));
+            const gives_name = try sema.hasTypeName(block, ty, name_strategy, "struct", inst);
+            try sema.addTypeReferenceEntry(src, .fromInterned(ty), gives_name);
             // No need for `ensureNamespaceUpToDate` because this type's namespace is always empty.
             return .fromIntern(ty);
         },
@@ -20677,7 +20678,7 @@ fn zirReifyStruct(
             });
             errdefer pt.destroyNamespace(new_namespace_index);
             if (zcu.comp.debugIncremental()) try zcu.incremental_debug_state.newType(zcu, wip.index);
-            try sema.addTypeReferenceEntry(src, .fromInterned(wip.index));
+            try sema.addTypeReferenceEntry(src, .fromInterned(wip.index), true);
             return .fromIntern(wip.finish(ip, new_namespace_index));
         },
     }
@@ -20857,7 +20858,8 @@ fn zirReifyUnion(
         .packed_backing_int_type = if (explicit_packed_backing_type) |ty| ty.toIntern() else .none,
     })) {
         .existing => |ty| {
-            try sema.addTypeReferenceEntry(src, .fromInterned(ty));
+            const gives_name = try sema.hasTypeName(block, ty, name_strategy, "union", inst);
+            try sema.addTypeReferenceEntry(src, .fromInterned(ty), gives_name);
             // No need for `ensureNamespaceUpToDate` because this type's namespace is always empty.
             return .fromIntern(ty);
         },
@@ -20898,7 +20900,7 @@ fn zirReifyUnion(
             });
             errdefer pt.destroyNamespace(new_namespace_index);
             if (zcu.comp.debugIncremental()) try zcu.incremental_debug_state.newType(zcu, wip.index);
-            try sema.addTypeReferenceEntry(src, .fromInterned(wip.index));
+            try sema.addTypeReferenceEntry(src, .fromInterned(wip.index), true);
             return .fromIntern(wip.finish(ip, new_namespace_index));
         },
     }
@@ -21022,7 +21024,8 @@ fn zirReifyEnum(
         .int_tag_type = tag_ty.toIntern(),
     })) {
         .existing => |ty| {
-            try sema.addTypeReferenceEntry(src, .fromInterned(ty));
+            const gives_name = try sema.hasTypeName(block, ty, name_strategy, "enum", inst);
+            try sema.addTypeReferenceEntry(src, .fromInterned(ty), gives_name);
             // No need for `ensureNamespaceUpToDate` because this type's namespace is always empty.
             return .fromIntern(ty);
         },
@@ -21050,7 +21053,7 @@ fn zirReifyEnum(
             });
             errdefer pt.destroyNamespace(new_namespace_index);
             if (zcu.comp.debugIncremental()) try zcu.incremental_debug_state.newType(zcu, wip.index);
-            try sema.addTypeReferenceEntry(src, .fromInterned(wip.index));
+            try sema.addTypeReferenceEntry(src, .fromInterned(wip.index), true);
             return .fromIntern(wip.finish(ip, new_namespace_index));
         },
     }
@@ -31156,11 +31159,18 @@ pub fn addTypeReferenceEntry(
     sema: *Sema,
     src: LazySrcLoc,
     referenced_type: Type,
+    /// See `Zcu.TypeReference.gives_name`.
+    gives_name: bool,
 ) !void {
     const zcu = sema.pt.zcu;
     const gop = try sema.type_references.getOrPut(sema.gpa, referenced_type.toIntern());
-    if (gop.found_existing) return;
-    try zcu.addTypeReference(sema.owner, referenced_type.toIntern(), src);
+    if (gop.found_existing) {
+        if (!gives_name or gop.value_ptr.*) return;
+        zcu.setTypeReferenceGivesName(sema.owner, referenced_type.toIntern());
+    } else {
+        try zcu.addTypeReference(sema.owner, referenced_type.toIntern(), src, gives_name);
+    }
+    gop.value_ptr.* = gives_name;
 }
 
 fn ensureMemoizedStateResolved(sema: *Sema, src: LazySrcLoc, stage: InternPool.MemoizedStateStage) SemaError!void {
@@ -35741,11 +35751,58 @@ pub fn setTypeName(
     inst: Zir.Inst.Index,
 ) CompileError!void {
     const pt = sema.pt;
-    const zcu = pt.zcu;
-    const comp = zcu.comp;
-    const gpa = comp.gpa;
-    const io = comp.io;
+    const gpa = sema.gpa;
+    const io = pt.zcu.comp.io;
+    const ip = &pt.zcu.intern_pool;
+
+    var suffix: std.Io.Writer.Allocating = .init(gpa);
+    defer suffix.deinit();
+    try sema.writeTypeNameSuffix(&suffix, name_strategy, anon_prefix, inst);
+    wip.setName(ip, try ip.getOrPutStringFmt(gpa, io, pt.tid, "{f}{s}", .{
+        block.type_name_ctx.fmt(ip), suffix.written(),
+    }, .no_embedded_nulls), try ip.getOrPutStringFmt(gpa, io, pt.tid, "{f}{s}", .{
+        block.type_fqn_ctx.fmt(ip), suffix.written(),
+    }, .no_embedded_nulls), switch (name_strategy) {
+        .parent => sema.owner.unwrap().nav_val.toOptional(),
+        .func, .anon, .dbg_var => .none,
+    });
+}
+
+/// Whether the type `ty`, which already existed, has the name that `setTypeName` gives to a new one.
+/// See `Zcu.TypeReference.gives_name`.
+fn hasTypeName(
+    sema: *Sema,
+    block: *Block,
+    ty: InternPool.Index,
+    name_strategy: Zir.Inst.NameStrategy,
+    anon_prefix: []const u8,
+    inst: Zir.Inst.Index,
+) CompileError!bool {
+    const zcu = sema.pt.zcu;
+    if (!zcu.comp.config.incremental) return true;
     const ip = &zcu.intern_pool;
+
+    const anon_name_counter = zcu.anon_name_counter;
+    defer zcu.anon_name_counter = anon_name_counter;
+
+    var name: std.Io.Writer.Allocating = .init(sema.gpa);
+    defer name.deinit();
+    name.writer.writeAll(block.type_fqn_ctx.toSlice(ip)) catch return error.OutOfMemory;
+    try sema.writeTypeNameSuffix(&name, name_strategy, anon_prefix, inst);
+    return eqlTypeNames(name.written(), Type.fromInterned(ty).containerTypeName(ip).fqn.toSlice(ip));
+}
+
+/// Writes what the name of a type has after the name of its context.
+fn writeTypeNameSuffix(
+    sema: *Sema,
+    aw: *std.Io.Writer.Allocating,
+    name_strategy: Zir.Inst.NameStrategy,
+    anon_prefix: []const u8,
+    inst: Zir.Inst.Index,
+) CompileError!void {
+    const zcu = sema.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const w = &aw.writer;
 
     strat: switch (name_strategy) {
         .anon => {
@@ -35756,33 +35813,17 @@ pub fn setTypeName(
             // TODO: that would be possible, by detecting line number changes and renaming
             // types appropriately. However, `@typeName` becomes a problem then. If we remove
             // that builtin from the language, we can consider this.
-            wip.setName(ip, try ip.getOrPutStringFmt(
-                gpa,
-                io,
-                pt.tid,
-                "{f}__{s}_{d}",
-                .{ block.type_name_ctx.fmt(ip), anon_prefix, zcu.anon_name_counter },
-                .no_embedded_nulls,
-            ), try ip.getOrPutStringFmt(
-                gpa,
-                io,
-                pt.tid,
-                "{f}__{s}_{d}",
-                .{ block.type_fqn_ctx.fmt(ip), anon_prefix, zcu.anon_name_counter },
-                .no_embedded_nulls,
-            ), .none);
+            w.print("__{s}_{d}", .{ anon_prefix, zcu.anon_name_counter }) catch return error.OutOfMemory;
             zcu.anon_name_counter += 1;
         },
-        .parent => wip.setName(ip, block.type_name_ctx, block.type_fqn_ctx, sema.owner.unwrap().nav_val.toOptional()),
+        .parent => {},
         .func => {
             const fn_info = sema.code.getFnInfo(ip.funcZirBodyInst(sema.func_index).resolve(ip) orelse {
                 return sema.failTransitive(.{ .lost_tracking = ip.funcZirBodyInst(sema.func_index) });
             });
             const zir_tags = sema.code.instructions.items(.tag);
 
-            var aw: std.Io.Writer.Allocating = .init(gpa);
-            defer aw.deinit();
-            const w = &aw.writer;
+            const start = aw.written().len;
             w.writeByte('(') catch return error.OutOfMemory;
 
             var arg_i: usize = 0;
@@ -35795,6 +35836,7 @@ pub fn setTypeName(
                     // function and the name doesn't matter since it will later
                     // result in a compile error.
                     const arg_val = sema.resolveValue(arg) orelse {
+                        aw.shrinkRetainingCapacity(start);
                         continue :strat .anon;
                     };
 
@@ -35818,35 +35860,31 @@ pub fn setTypeName(
             };
 
             w.writeByte(')') catch return error.OutOfMemory;
-            wip.setName(ip, try ip.getOrPutStringFmt(gpa, io, pt.tid, "{f}{s}", .{
-                block.type_name_ctx.fmt(ip),
-                aw.written(),
-            }, .no_embedded_nulls), try ip.getOrPutStringFmt(gpa, io, pt.tid, "{f}{s}", .{
-                block.type_fqn_ctx.fmt(ip),
-                aw.written(),
-            }, .no_embedded_nulls), .none);
         },
         .dbg_var => {
-            // TODO: this logic is questionable. We ideally should be traversing the `Block` rather than relying on the order of AstGen instructions.
-            const ref = inst.toRef();
-            const zir_tags = sema.code.instructions.items(.tag);
-            const zir_data = sema.code.instructions.items(.data);
-            const var_name = for (@backingInt(inst)..zir_tags.len) |i| switch (zir_tags[i]) {
-                .dbg_var_ptr, .dbg_var_val => if (zir_data[i].str_op.operand == ref) {
-                    break zir_data[i].str_op.getStr(sema.code);
-                },
-                else => {},
-            } else {
-                continue :strat .anon;
-            };
-            wip.setName(ip, try ip.getOrPutStringFmt(gpa, io, pt.tid, "{f}.{s}", .{
-                // this "{f}." should be elided, but there's currently no way to get the parent function
-                block.type_name_ctx.fmt(ip), var_name,
-            }, .no_embedded_nulls), try ip.getOrPutStringFmt(gpa, io, pt.tid, "{f}.{s}", .{
-                block.type_fqn_ctx.fmt(ip), var_name,
-            }, .no_embedded_nulls), .none);
+            const var_name = sema.code.typeDeclVarName(inst) orelse continue :strat .anon;
+            // the context should be elided, but there's currently no way to get the parent function
+            w.print(".{s}", .{var_name}) catch return error.OutOfMemory;
         },
     }
+}
+
+/// Ignores the numbers of types and generic functions, for example in `main.foo__struct_798`.
+fn eqlTypeNames(a: []const u8, b: []const u8) bool {
+    var a_i: usize = 0;
+    var b_i: usize = 0;
+    while (a_i < a.len and b_i < b.len) {
+        if (a[a_i] != b[b_i]) return false;
+        a_i += 1;
+        b_i += 1;
+        if (a[a_i - 1] != '_') continue;
+        for ([_][]const u8{ "__struct_", "__union_", "__enum_", "__opaque_", "__func_" }) |prefix| {
+            if (!mem.endsWith(u8, a[0..a_i], prefix)) continue;
+            while (a_i < a.len and std.ascii.isDigit(a[a_i])) a_i += 1;
+            while (b_i < b.len and std.ascii.isDigit(b[b_i])) b_i += 1;
+        }
+    }
+    return a_i == a.len and b_i == b.len;
 }
 
 fn zirStructDecl(
@@ -35872,7 +35910,7 @@ fn zirStructDecl(
 
     const captures = try sema.getCaptures(block, src, struct_decl.captures, struct_decl.capture_names);
 
-    const ty: Type = switch (try ip.getDeclaredStructType(gpa, io, pt.tid, .{
+    const ty: Type, const gives_name: bool = switch (try ip.getDeclaredStructType(gpa, io, pt.tid, .{
         .zir_index = tracked_inst,
         .captures = captures,
         .fields_len = @intCast(struct_decl.field_names.len),
@@ -35882,7 +35920,7 @@ fn zirStructDecl(
         .any_field_aligns = struct_decl.field_align_body_lens != null,
         .packed_backing_mode = if (struct_decl.backing_int_type_body != null) .explicit else .auto,
     })) {
-        .existing => |ty| .fromInterned(ty),
+        .existing => |ty| .{ .fromInterned(ty), try sema.hasTypeName(block, ty, struct_decl.name_strategy, "struct", inst) },
         .wip => |wip| ty: {
             errdefer wip.cancel(ip, pt.tid);
             try sema.setTypeName(block, &wip, struct_decl.name_strategy, "struct", inst);
@@ -35895,11 +35933,11 @@ fn zirStructDecl(
             errdefer pt.destroyNamespace(new_namespace_index);
             try pt.scanNamespace(new_namespace_index, struct_decl.decls);
             if (zcu.comp.debugIncremental()) try zcu.incremental_debug_state.newType(zcu, wip.index);
-            break :ty .fromInterned(wip.finish(ip, new_namespace_index));
+            break :ty .{ .fromInterned(wip.finish(ip, new_namespace_index)), true };
         },
     };
 
-    try sema.addTypeReferenceEntry(src, ty);
+    try sema.addTypeReferenceEntry(src, ty, gives_name);
     pt.ensureNamespaceUpToDate(ty.getNamespaceIndex(zcu)) catch |err| switch (err) {
         error.LostZirContainerDecl => unreachable, // we literally just tracked it
         else => |e| return e,
@@ -35930,7 +35968,7 @@ fn zirUnionDecl(
 
     const captures = try sema.getCaptures(block, src, union_decl.captures, union_decl.capture_names);
 
-    const ty: Type = switch (try ip.getDeclaredUnionType(gpa, io, pt.tid, .{
+    const ty: Type, const gives_name: bool = switch (try ip.getDeclaredUnionType(gpa, io, pt.tid, .{
         .zir_index = tracked_inst,
         .captures = captures,
         .fields_len = @intCast(union_decl.field_names.len),
@@ -35958,7 +35996,7 @@ fn zirUnionDecl(
             else => .auto,
         },
     })) {
-        .existing => |ty| .fromInterned(ty),
+        .existing => |ty| .{ .fromInterned(ty), try sema.hasTypeName(block, ty, union_decl.name_strategy, "union", inst) },
         .wip => |wip| ty: {
             errdefer wip.cancel(ip, pt.tid);
             try sema.setTypeName(block, &wip, union_decl.name_strategy, "union", inst);
@@ -35971,11 +36009,11 @@ fn zirUnionDecl(
             errdefer pt.destroyNamespace(new_namespace_index);
             try pt.scanNamespace(new_namespace_index, union_decl.decls);
             if (zcu.comp.debugIncremental()) try zcu.incremental_debug_state.newType(zcu, wip.index);
-            break :ty .fromInterned(wip.finish(ip, new_namespace_index));
+            break :ty .{ .fromInterned(wip.finish(ip, new_namespace_index)), true };
         },
     };
 
-    try sema.addTypeReferenceEntry(src, ty);
+    try sema.addTypeReferenceEntry(src, ty, gives_name);
     pt.ensureNamespaceUpToDate(ty.getNamespaceIndex(zcu)) catch |err| switch (err) {
         error.LostZirContainerDecl => unreachable, // we literally just tracked it
         else => |e| return e,
@@ -36006,14 +36044,14 @@ fn zirEnumDecl(
 
     const captures = try sema.getCaptures(block, src, enum_decl.captures, enum_decl.capture_names);
 
-    const ty: Type = switch (try ip.getDeclaredEnumType(gpa, io, pt.tid, .{
+    const ty: Type, const gives_name: bool = switch (try ip.getDeclaredEnumType(gpa, io, pt.tid, .{
         .zir_index = tracked_inst,
         .captures = captures,
         .fields_len = @intCast(enum_decl.field_names.len),
         .nonexhaustive = enum_decl.nonexhaustive,
         .int_tag_mode = if (enum_decl.tag_type_body != null) .explicit else .auto,
     })) {
-        .existing => |ty| .fromInterned(ty),
+        .existing => |ty| .{ .fromInterned(ty), try sema.hasTypeName(block, ty, enum_decl.name_strategy, "enum", inst) },
         .wip => |wip| ty: {
             errdefer wip.cancel(ip, pt.tid);
             try sema.setTypeName(block, &wip, enum_decl.name_strategy, "enum", inst);
@@ -36026,11 +36064,11 @@ fn zirEnumDecl(
             errdefer pt.destroyNamespace(new_namespace_index);
             try pt.scanNamespace(new_namespace_index, enum_decl.decls);
             if (zcu.comp.debugIncremental()) try zcu.incremental_debug_state.newType(zcu, wip.index);
-            break :ty .fromInterned(wip.finish(ip, new_namespace_index));
+            break :ty .{ .fromInterned(wip.finish(ip, new_namespace_index)), true };
         },
     };
 
-    try sema.addTypeReferenceEntry(src, ty);
+    try sema.addTypeReferenceEntry(src, ty, gives_name);
     pt.ensureNamespaceUpToDate(ty.getNamespaceIndex(zcu)) catch |err| switch (err) {
         error.LostZirContainerDecl => unreachable, // we literally just tracked it
         else => |e| return e,
@@ -36061,11 +36099,11 @@ fn zirOpaqueDecl(
 
     const captures = try sema.getCaptures(block, src, opaque_decl.captures, opaque_decl.capture_names);
 
-    const ty: Type = switch (try ip.getDeclaredOpaqueType(gpa, io, pt.tid, .{
+    const ty: Type, const gives_name: bool = switch (try ip.getDeclaredOpaqueType(gpa, io, pt.tid, .{
         .zir_index = tracked_inst,
         .captures = captures,
     })) {
-        .existing => |ty| .fromInterned(ty),
+        .existing => |ty| .{ .fromInterned(ty), try sema.hasTypeName(block, ty, opaque_decl.name_strategy, "opaque", inst) },
         .wip => |wip| ty: {
             errdefer wip.cancel(ip, pt.tid);
             try sema.setTypeName(block, &wip, opaque_decl.name_strategy, "opaque", inst);
@@ -36078,11 +36116,11 @@ fn zirOpaqueDecl(
             errdefer pt.destroyNamespace(new_namespace_index);
             try pt.scanNamespace(new_namespace_index, opaque_decl.decls);
             if (zcu.comp.debugIncremental()) try zcu.incremental_debug_state.newType(zcu, wip.index);
-            break :ty .fromInterned(wip.finish(ip, new_namespace_index));
+            break :ty .{ .fromInterned(wip.finish(ip, new_namespace_index)), true };
         },
     };
 
-    try sema.addTypeReferenceEntry(src, ty);
+    try sema.addTypeReferenceEntry(src, ty, gives_name);
     pt.ensureNamespaceUpToDate(ty.getNamespaceIndex(zcu)) catch |err| switch (err) {
         error.LostZirContainerDecl => unreachable, // we literally just tracked it
         else => |e| return e,

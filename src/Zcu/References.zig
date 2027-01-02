@@ -9,7 +9,8 @@
 //! * not in `units`: certainly not reachable
 //! * in `units`, but not in `uncertain_units`: certainly reachable
 //! * in `uncertain_units`: only a complete visit can tell
-//! Few units are ever asked for: those with exports or errors. See `Zcu.isReachable`.
+//! Few units are ever asked for: those with exports or errors, see `Zcu.isReachable`, and those which use types
+//! that have several names, see `Zcu.findStaleTypeNames`.
 //!
 //! The source locations of references change without a change to the graph, and the first path to a
 //! unit may be a different one. So, only a complete visit gives useful reference traces.
@@ -106,6 +107,13 @@ fn rootType(zcu: *Zcu, mod: *Module) ?InternPool.Index {
     const file = zcu.module_roots.get(mod).?.unwrap() orelse return null;
     const root_ty = zcu.fileRootType(file);
     return if (root_ty == .none) null else root_ty;
+}
+
+pub const Reachable = enum { no, uncertain, yes };
+
+pub fn reachable(refs: *const References, unit: AnalUnit) Reachable {
+    if (!refs.units.contains(unit)) return .no;
+    return if (refs.uncertain_units.contains(unit)) .uncertain else .yes;
 }
 
 pub fn isCurrent(refs: *const References, zcu: *Zcu) bool {
