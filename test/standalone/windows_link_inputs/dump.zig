@@ -1,7 +1,7 @@
 //! Prints the resources of a Windows program, and what it imports from one DLL. Or prints what a DLL exports,
 //! and checks its tables of base relocations and exceptions, and what its DWARF information says about `add`.
-//! Or prints whether a DLL has an import table. Or prints what the exception table of a program says about
-//! saved registers.
+//! Or prints what the DWARF information of a DLL says about some of its functions. Or prints whether a DLL has
+//! an import table. Or prints what the exception table of a program says about saved registers.
 
 const std = @import("std");
 const coff = std.coff;
@@ -55,7 +55,6 @@ fn printLibrary(image: Image, arena: std.mem.Allocator, w: *std.Io.Writer) !void
     const directories = image.file.getDataDirectories();
     const exports = image.loaded(directories[@backingInt(coff.IMAGE.DIRECTORY_ENTRY.EXPORT)].virtual_address);
     const names = image.loaded(int(u32, exports, 32));
-    var add_rva: ?u32 = null;
     try w.writeAll("exports:");
     for (0..int(u32, exports, 24)) |i| {
         const name = image.string(int(u32, names, 4 * i));
@@ -63,9 +62,6 @@ fn printLibrary(image: Image, arena: std.mem.Allocator, w: *std.Io.Writer) !void
         for ([_][]const u8{ "add", "answer", "remainder", "zero" }) |known| {
             if (std.mem.eql(u8, name, known)) try w.print(" {s}", .{name});
         }
-        if (!std.mem.eql(u8, name, "add")) continue;
-        const ordinal = int(u16, image.loaded(int(u32, exports, 36)), 2 * i);
-        add_rva = int(u32, image.loaded(int(u32, exports, 28)), 4 * @as(usize, ordinal));
     }
 
     const image_base = image.file.getImageBase();
@@ -95,7 +91,7 @@ fn printLibrary(image: Image, arena: std.mem.Allocator, w: *std.Io.Writer) !void
 
     _ = try checkExceptions(image);
     try w.writeAll("exception table: valid\n");
-    try printSymbol(image, image_base + add_rva.?, arena, w);
+    try printSymbols(image, &.{"add"}, arena, w);
 }
 
 fn isDebugInfo(image: Image, rva: u32) bool {
@@ -106,8 +102,22 @@ fn isDebugInfo(image: Image, rva: u32) bool {
     return false;
 }
 
-/// Prints the function at `address`, and its line. This finds the sections like `std.debug.SelfInfo`.
-fn printSymbol(image: Image, address: u64, arena: std.mem.Allocator, w: *std.Io.Writer) !void {
+/// Returns the address of something that a DLL exports.
+fn findExport(image: Image, wanted: []const u8) !u64 {
+    const directories = image.file.getDataDirectories();
+    const exports = image.loaded(directories[@backingInt(coff.IMAGE.DIRECTORY_ENTRY.EXPORT)].virtual_address);
+    const names = image.loaded(int(u32, exports, 32));
+    for (0..int(u32, exports, 24)) |i| {
+        if (!std.mem.eql(u8, image.string(int(u32, names, 4 * i)), wanted)) continue;
+        const ordinal = int(u16, image.loaded(int(u32, exports, 36)), 2 * i);
+        return image.file.getImageBase() + int(u32, image.loaded(int(u32, exports, 28)), 4 * @as(usize, ordinal));
+    }
+    return error.NoExport;
+}
+
+/// Prints what is at the addresses of these exports: functions, and their lines. This finds the sections like
+/// `std.debug.SelfInfo`.
+fn printSymbols(image: Image, names: []const []const u8, arena: std.mem.Allocator, w: *std.Io.Writer) !void {
     const Dwarf = std.debug.Dwarf;
     if (image.file.getSectionByName(".debug_info") == null) return w.writeAll("no DWARF information\n");
     var sections: Dwarf.SectionArray = @splat(null);
@@ -120,7 +130,7 @@ fn printSymbol(image: Image, address: u64, arena: std.mem.Allocator, w: *std.Io.
     var dwarf: Dwarf = .{ .sections = sections };
     try dwarf.open(arena, .little);
     var symbols: std.ArrayList(std.debug.Symbol) = .empty;
-    try dwarf.getSymbols(arena, arena, .little, address, false, &symbols);
+    for (names) |name| try dwarf.getSymbols(arena, arena, .little, try findExport(image, name), false, &symbols);
     for (symbols.items) |symbol| {
         const location = symbol.source_location orelse return error.NoLine;
         const file_name = std.fs.path.basename(location.file_name);
@@ -181,6 +191,11 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, args[1], "library")) {
         try printLibrary(image, arena, w);
+        return w.flush();
+    }
+
+    if (std.mem.eql(u8, args[1], "symbols")) {
+        try printSymbols(image, args[3..], arena, w);
         return w.flush();
     }
 

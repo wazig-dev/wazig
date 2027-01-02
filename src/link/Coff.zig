@@ -23,6 +23,7 @@ const ModuleDefinition = @import("../libs/mingw/def.zig").ModuleDefinition;
 const implib = @import("../libs/mingw/implib.zig");
 const Dll = @import("Coff/Dll.zig");
 pub const Debug = @import("Coff/Debug.zig");
+const InputDebug = @import("Coff/InputDebug.zig");
 const Path = std.Build.Cache.Path;
 const Alignment = MappedFile.Alignment;
 
@@ -93,6 +94,8 @@ pending_uavs: std.array_hash_map.Auto(Node.UavMapIndex, struct {
 }),
 unwind: UnwindTable,
 debug: ?Debug,
+input_debug: InputDebug,
+image_string_table_ni: MappedFile.Node.Index.Optional,
 relocs: std.ArrayList(Reloc),
 first_free_reloc: Reloc.Index,
 last_free_reloc: Reloc.Index,
@@ -1766,6 +1769,8 @@ fn create(
         .pending_uavs = .empty,
         .unwind = .empty,
         .debug = null,
+        .input_debug = .empty,
+        .image_string_table_ni = .none,
         .relocs = .empty,
         .first_free_reloc = .none,
         .last_free_reloc = .none,
@@ -1846,6 +1851,7 @@ pub fn deinit(coff: *Coff) void {
     coff.pending_uavs.deinit(gpa);
     coff.unwind.deinit(gpa);
     if (coff.debug) |*debug| debug.deinit(gpa);
+    coff.input_debug.deinit(gpa);
     coff.relocs.deinit(gpa);
     coff.* = undefined;
 }
@@ -2540,7 +2546,7 @@ fn computeNodeRva(coff: *Coff, ni: MappedFile.Node.Index) u32 {
     return @intCast(parent_rva + offset);
 }
 
-fn computeSymbolSectionOffset(
+pub fn computeSymbolSectionOffset(
     coff: *Coff,
     sym: *const Symbol,
     relative_to: enum { image, pseudo },
@@ -3614,8 +3620,11 @@ pub fn addSection(coff: *Coff, name: String, flags: std.coff.SectionHeader.Flags
         const virtual_size = coff.optionalHeaderField(.section_alignment);
         const rva: u32 = switch (section_index) {
             0 => @intCast(Node.known.header.location(&coff.mf).resolve(&coff.mf)[1]),
-            else => coff.section_table.values()[section_index - 1].si.get(coff).rva +
+            else => coff.section_table.values()[section_index - 1].si.get(coff).rva + std.mem.alignForward(
+                u32,
                 coff.targetLoad(&section_table[section_index - 1].virtual_size),
+                virtual_size,
+            ),
         };
 
         break :block .{ virtual_size, rva };
@@ -3646,7 +3655,7 @@ pub fn addSection(coff: *Coff, name: String, flags: std.coff.SectionHeader.Flags
     if (coff.isImage()) {
         const name_slice = name.toSlice(coff);
         @memset(&section.name, 0);
-        // `Debug` writes the longer names.
+        // `Debug.addSection` writes the longer names.
         if (name_slice.len <= section.name.len) @memcpy(section.name[0..name_slice.len], name_slice);
         switch (coff.optionalHeaderPtr()) {
             inline else => |optional_header| coff.targetStore(
@@ -4407,6 +4416,7 @@ fn loadObject(
             include,
             skip,
         },
+        debug_part: ?InputDebug.Part.Index,
     };
 
     const sections: []PendingInputSection = if (coff.isImage()) sections: {
@@ -4428,6 +4438,7 @@ fn loadObject(
                 .comdat_crc = 0,
                 .comdat_association = .UNDEFINED,
                 .comdat_result = .pending,
+                .debug_part = null,
             };
 
             const section_name_slice = if (section.header.name[0] == '/') name: {
@@ -4889,6 +4900,26 @@ fn loadObject(
             continue;
         }
 
+        if (InputDebug.isDwarf(section.name.toSlice(coff), section.header.flags)) {
+            // `input_debug` has it. If some of the code is not in the image, this is still valid.
+            section.comdat = .NONE;
+            section.comdat_result = .skip;
+            if (comp.config.debug_format != .dwarf) continue;
+            // GCC uses names like `.debug_frame$function`.
+            try coff.ensureUnusedStringCapacity(section.name.toSlice(coff).len);
+            const output_name = coff.objectSectionParentName(section.name.toSlice(coff));
+            section.debug_part = try coff.input_debug.addPart(
+                gpa,
+                coff.getOrPutStringAssumeCapacity(output_name),
+                ioi,
+                .{
+                    .offset = fl.offset + section.header.pointer_to_raw_data,
+                    .size = section.header.size_of_raw_data,
+                },
+            );
+            continue;
+        }
+
         if (section.header.flags.LNK_REMOVE or
             section.header.flags.MEM_DISCARDABLE)
         {
@@ -5301,11 +5332,15 @@ fn loadObject(
 
     const relocation_size = std.coff.Relocation.sizeOf();
     for (sections) |section| {
-        if (section.si == .null) continue;
+        if (section.debug_part) |debug_part| {
+            try coff.input_debug.startRelocs(gpa, debug_part, section.num_relocations);
+        } else {
+            if (section.si == .null) continue;
 
-        const loc_sym = section.si.get(coff);
-        assert(loc_sym.loc_relocs == .none);
-        loc_sym.loc_relocs = @fromBackingInt(@intCast(coff.relocs.items.len));
+            const loc_sym = section.si.get(coff);
+            assert(loc_sym.loc_relocs == .none);
+            loc_sym.loc_relocs = @fromBackingInt(@intCast(coff.relocs.items.len));
+        }
 
         if (section.num_relocations == 0) continue;
 
@@ -5328,6 +5363,32 @@ fn loadObject(
                         reloc.symbol_table_index,
                     },
                 );
+
+            if (section.debug_part) |debug_part| {
+                const target_part, const target_offset = if (symbol.section_number.hasIndex()) .{
+                    sections[symbol.section_number.toIndex()].debug_part,
+                    switch (symbol.value) {
+                        .static, .external => |value| value,
+                        else => 0,
+                    },
+                } else .{ null, 0 };
+                const debug_target: InputDebug.Reloc.Target = if (target_part) |part|
+                    .{ .part = part }
+                else if (symbol.si != .null)
+                    .{ .symbol = symbol.si }
+                else if (symbol.section_number == .UNDEFINED)
+                    .{ .global = symbol.name }
+                else
+                    .none;
+                coff.input_debug.addReloc(
+                    debug_part,
+                    reloc.virtual_address -% section.header.virtual_address,
+                    .{ .u16 = reloc.type },
+                    debug_target,
+                    target_offset,
+                );
+                continue;
+            }
 
             if (symbol.si == .null) {
                 assert(symbol.section_number == .UNDEFINED);
@@ -6570,6 +6631,13 @@ pub fn flush(
         ),
     };
     while (try coff.resolve()) {}
+    coff.input_debug.place(coff) catch |err| switch (err) {
+        else => |e| return e,
+        error.MappedFileIo => return comp.link_diags.fail(
+            "linker failed to add debug information: {t}",
+            .{coff.mf.io_err.?},
+        ),
+    };
     while (try coff.idle()) {}
 
     try coff.checkAlignments();
@@ -6624,6 +6692,7 @@ pub fn flush(
         };
         try coff.flushExceptionTable();
         if (coff.debug) |*debug| debug.flush(coff);
+        try coff.input_debug.flush(coff);
     } else {
         try coff.flushSectionAlignments();
         try coff.flushObjectExceptionTable();
@@ -8294,20 +8363,17 @@ fn flushResized(coff: *Coff, ni: MappedFile.Node.Index) !void {
                     ),
                 }
 
+                // Nothing is reserved for more headers, because there must be no gap after them.
                 if (size > coff.section_table.values()[0].si.get(coff).rva) try coff.virtualSlide(
                     0,
-                    std.mem.alignForward(
-                        u32,
-                        @intCast(size * 4),
-                        coff.optionalHeaderField(.section_alignment),
-                    ),
+                    std.mem.alignForward(u32, @intCast(size), coff.optionalHeaderField(.section_alignment)),
                 );
             }
         },
         .signature,
         .archive_member_header,
-        .image_string_table,
         => unreachable,
+        .image_string_table => {},
         .archive_member => |mi| {
             const content_ni = mi.get(coff).content_ni;
             const content_offset, _ = content_ni.location(&coff.mf).resolve(&coff.mf);
@@ -8375,8 +8441,14 @@ fn flushResized(coff: *Coff, ni: MappedFile.Node.Index) !void {
             coff.targetStore(&section.size_of_raw_data, @intCast(size));
             // It is cheap to move the sections after this one, so nothing is reserved. What reads debug
             // information takes everything up to the virtual size as a part of the contents.
-            coff.targetStore(&section.virtual_size, @intCast(size));
-            try coff.virtualSlide(section_index + 1, @intCast(sym.rva + size));
+            const virtual_size: u32 =
+                @intCast(coff.input_debug.sectionSize(coff, sym.section_number.name(coff)) orelse size);
+            coff.targetStore(&section.virtual_size, virtual_size);
+            try coff.virtualSlide(section_index + 1, sym.rva + std.mem.alignForward(
+                u32,
+                virtual_size,
+                coff.optionalHeaderField(.section_alignment),
+            ));
         },
         .debug_node => {},
         .input_section => {},
@@ -8588,7 +8660,11 @@ fn virtualSlide(coff: *Coff, start_section_index: usize, start_rva: u32) !void {
         const section_ni = section_sym.ni.unwrap().?;
         if (coff.getNode(section_ni) != .debug_section)
             try section_ni.childrenMoved(coff.base.comp.gpa, &coff.mf);
-        rva += coff.targetLoad(&header.virtual_size);
+        rva += std.mem.alignForward(
+            u32,
+            coff.targetLoad(&header.virtual_size),
+            coff.optionalHeaderField(.section_alignment),
+        );
     }
     switch (coff.optionalHeaderPtr()) {
         inline else => |optional_header| coff.targetStore(

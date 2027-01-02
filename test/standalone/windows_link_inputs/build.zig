@@ -1,5 +1,6 @@
 //! Links Windows resources, a DLL without its import library, static libraries, and what Windows needs to unwind
-//! the stack. `dump.zig` shows what is in the programs and in the DLLs, and on Windows the programs also run.
+//! the stack. Also the debug information of objects. `dump.zig` shows what is in the programs and in the DLLs, and
+//! on Windows the programs also run.
 
 const std = @import("std");
 
@@ -38,7 +39,7 @@ pub fn build(b: *std.Build) void {
         run_dump_library.addArg("library");
         run_dump_library.addFileArg(library.getEmittedBin());
         // LLD writes a PDB file instead.
-        const has_dwarf = linker == .own and optimize == .debug;
+        const has_dwarf = linker != .lld and optimize == .debug;
         run_dump_library.expectStdOutEqual(b.fmt(
             \\exports: add answer remainder zero
             \\base relocations: valid
@@ -184,6 +185,38 @@ pub fn build(b: *std.Build) void {
         addUnwind(b, test_step, dump, unwind_object);
 
         if (use_lld) continue;
+        for ([_]bool{ false, true }) |strip| {
+            const debug_info = b.addLibrary(.{
+                .name = "debug_info",
+                .linkage = .dynamic,
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("debug_info.zig"),
+                    .target = target,
+                    .optimize = .debug,
+                    .strip = strip,
+                }),
+                .use_llvm = use_llvm,
+                .use_lld = false,
+            });
+            debug_info.root_module.addCSourceFile(.{ .file = b.path("debug_info.cpp"), .flags = &.{"-DNAME=direct"} });
+            for ([_][]const u8{ "-DNAME=first", "-DNAME=second" }) |define| debug_info.root_module.linkLibrary(
+                addLibrary(b, target, .debug, "debug_info.cpp", &.{define}),
+            );
+            const run_dump = b.addRunArtifact(dump);
+            run_dump.addArg("symbols");
+            run_dump.addFileArg(debug_info.getEmittedBin());
+            run_dump.addArgs(&.{ "call", "direct", "first", "second", "shared" });
+            run_dump.expectStdOutEqual(if (strip) "no DWARF information\n" else
+                \\call is at debug_info.zig:5
+                \\direct is at debug_info.cpp:7
+                \\first is at debug_info.cpp:7
+                \\second is at debug_info.cpp:7
+                \\shared is at debug_info.cpp:3
+                \\
+            );
+            test_step.dependOn(&run_dump.step);
+        }
+
         const direct = b.addExecutable(.{
             .name = "direct",
             .root_module = b.createModule(.{

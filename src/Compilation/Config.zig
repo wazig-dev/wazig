@@ -604,7 +604,7 @@ pub fn resolve(options: Options) ResolveError!Config {
         if (options.debug_format) |x| break :b x;
         break :b switch (target.ofmt) {
             .elf, .macho, .wasm => .{ .dwarf = .@"32" },
-            .coff => if (options.have_zcu and !use_llvm and !use_lld and
+            .coff => if (!use_lld and
                 (options.output_mode == .Exe or (options.output_mode == .Lib and link_mode == .dynamic)) and
                 (root_optimize_mode == .debug or options.any_non_stripped))
                 // `link.File.Coff` writes no PDB file, only DWARF. That is a part of the image, so images

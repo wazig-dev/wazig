@@ -22,7 +22,7 @@ pending: std.array_hash_map.Auto(MappedFile.Node.Index, []u8),
 /// with the same name, if the program has one.
 externs: std.array_hash_map.Auto(InternPool.Nav.Index, Symbol.Index),
 
-const Section = enum {
+pub const Section = enum {
     debug_abbrev,
     debug_addr,
     debug_info,
@@ -102,20 +102,8 @@ pub fn prelink(coff: *Coff) Error!void {
     };
     const debug = &coff.debug.?;
 
-    {
-        const header = coff.headerPtr();
-        var flags = coff.targetLoad(&header.flags);
-        flags.DEBUG_STRIPPED = false;
-        coff.targetStore(&header.flags, flags);
-    }
     for (std.enums.values(Section)) |section| {
-        const si = try coff.addSection(try coff.getOrPutString(section.name()), .{
-            .CNT_INITIALIZED_DATA = true,
-            .MEM_DISCARDABLE = true,
-            .MEM_READ = true,
-        });
-        const ni = si.node(coff);
-        coff.nodes.set(@backingInt(ni), .{ .debug_section = si });
+        const ni = try addSection(coff, try coff.getOrPutString(section.name()));
         debug.sections.set(section, ni);
         if (!section.hasUnits()) continue;
         // If nothing else is at the start of the section, there is always space for this.
@@ -128,10 +116,10 @@ pub fn prelink(coff: *Coff) Error!void {
             else => debug.dwarf.genUnitPadding(&nw.interface),
         }) catch return nw.err.?;
     }
-    try debug.writeSectionNames(coff);
 
     const dwarf = &debug.dwarf;
-    dwarf.debug_abbrev.ni = .wrap(try addNode(coff, debug.sections.get(.debug_abbrev), .floating, .{}));
+    // Unused space refers to the table at the start of the section, see `Dwarf.genDebugInfoUnitPadding`.
+    dwarf.debug_abbrev.ni = .wrap(try addNode(coff, debug.sections.get(.debug_abbrev), .only_header, .{}));
     dwarf.debug_line_str.ni = .wrap(try addNode(coff, debug.sections.get(.debug_line_str), .floating, .{}));
     dwarf.debug_str.ni = .wrap(try addNode(coff, debug.sections.get(.debug_str), .floating, .{}));
     const debug_addr_ni = try addNode(coff, debug.sections.get(.debug_addr), .floating, .{
@@ -156,36 +144,55 @@ pub fn prelink(coff: *Coff) Error!void {
     }
 }
 
-/// The names do not fit into the headers of the sections, so these refer to a string table. It follows the
-/// symbol table, which is empty.
-fn writeSectionNames(debug: *Debug, coff: *Coff) Error!void {
+/// Adds a section for debug information. The program does not need it.
+pub fn addSection(coff: *Coff, name: Coff.String) Error!MappedFile.Node.Index {
     const gpa = coff.base.comp.gpa;
-    try coff.nodes.ensureUnusedCapacity(gpa, 1);
-    const ni = try Node.known.header.addHeaderChildAfter(gpa, &coff.mf, .wrap(Node.known.section_table), .{
-        .size = comptime size: {
-            var size = @sizeOf(u32);
-            for (std.enums.values(Section)) |section| size += section.name().len + 1;
-            break :size size;
-        },
-        .moved = true,
+    const mf = &coff.mf;
+    const si = try coff.addSection(name, .{
+        .CNT_INITIALIZED_DATA = true,
+        .MEM_DISCARDABLE = true,
+        .MEM_READ = true,
     });
-    coff.nodes.appendAssumeCapacity(.image_string_table);
+    coff.nodes.set(@backingInt(si.node(coff)), .{ .debug_section = si });
 
-    const table = ni.slice(&coff.mf);
-    var w: Io.Writer = .fixed(table);
-    w.writeInt(u32, @intCast(table.len), coff.targetEndian()) catch unreachable;
-    for (std.enums.values(Section)) |section| {
-        const si = coff.getNode(debug.sections.get(section)).debug_section;
-        const header_name = &si.get(coff).section_number.header(coff).name;
-        @memset(header_name, 0);
-        _ = std.mem.print(header_name, "/{d}", .{w.end}) catch unreachable;
-        w.writeAll(section.name()) catch unreachable;
-        w.writeByte(0) catch unreachable;
-    }
-    assert(w.end == table.len);
+    // The name does not fit into the header of the section, so that refers to a string table. It follows
+    // the symbol table, which is empty.
+    const table_ni = coff.image_string_table_ni.unwrap() orelse table_ni: {
+        try coff.nodes.ensureUnusedCapacity(gpa, 1);
+        const table_ni = try Node.known.header.addHeaderChildAfter(gpa, mf, .wrap(Node.known.section_table), .{
+            .size = @sizeOf(u32),
+            .moved = true,
+        });
+        coff.nodes.appendAssumeCapacity(.image_string_table);
+        coff.image_string_table_ni = .wrap(table_ni);
+        break :table_ni table_ni;
+    };
+    _, const offset = table_ni.location(mf).resolve(mf);
+    const name_slice = name.toSlice(coff);
+    try table_ni.resizeLeaf(gpa, mf, offset + name_slice.len + 1);
+    const table = table_ni.slice(mf);
+    std.mem.writeInt(u32, table[0..4], @intCast(table.len), coff.targetEndian());
+    @memcpy(table[@intCast(offset)..], name_slice[0 .. name_slice.len + 1]);
+
+    const header_name = &si.get(coff).section_number.header(coff).name;
+    @memset(header_name, 0);
+    _ = std.mem.print(header_name, "/{d}", .{offset}) catch unreachable;
+
+    const header = coff.headerPtr();
+    var flags = coff.targetLoad(&header.flags);
+    flags.DEBUG_STRIPPED = false;
+    coff.targetStore(&header.flags, flags);
+    return si.node(coff);
 }
 
-fn addNode(
+/// The section with this name, if a part of it is from here.
+pub fn sectionByName(name: []const u8) ?Section {
+    return for (std.enums.values(Section)) |section| {
+        if (std.mem.eql(u8, section.name(), name)) break section;
+    } else null;
+}
+
+pub fn addNode(
     coff: *Coff,
     parent_ni: MappedFile.Node.Index,
     position: enum { floating, only_header, only_footer },
@@ -722,12 +729,20 @@ fn finishUnit(debug: *Debug, section: Section, unit: []u8, end: usize) void {
     }
 }
 
+/// What a node for the contents of input objects needs to have behind these.
+pub const input_padding_size = 32;
+
+/// Hides the space behind the contents of input objects, which end at `end` in `ni`.
+pub fn finishInputs(debug: *Debug, coff: *Coff, section: Section, ni: MappedFile.Node.Index, end: u64) void {
+    if (section.hasUnits()) debug.finishUnit(section, nodeSpace(coff, ni)[@intCast(end)..], 0);
+}
+
 /// Avoids writing to a page of the output file if nothing in it changes.
-fn update(bytes: []u8, new_bytes: []const u8) void {
+pub fn update(bytes: []u8, new_bytes: []const u8) void {
     if (!std.mem.eql(u8, bytes, new_bytes)) @memcpy(bytes, new_bytes);
 }
 
-fn sectionOffset(coff: *Coff, ni: MappedFile.Node.Index) u64 {
+pub fn sectionOffset(coff: *Coff, ni: MappedFile.Node.Index) u64 {
     const mf = &coff.mf;
     var section_offset: u64 = 0;
     var parent_ni = ni;
@@ -740,7 +755,7 @@ fn sectionOffset(coff: *Coff, ni: MappedFile.Node.Index) u64 {
 }
 
 /// What is not in the image has the address 0.
-fn symbolValue(coff: *Coff, si: Symbol.Index) u64 {
+pub fn symbolValue(coff: *Coff, si: Symbol.Index) u64 {
     const sym = si.get(coff);
     const ni = sym.ni.unwrap() orelse return 0;
     if (coff.pseudo_section_table.get(.@".tls")) |tls_si| {

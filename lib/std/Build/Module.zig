@@ -214,6 +214,9 @@ pub const CreateOptions = struct {
     single_threaded: ?bool = null,
     strip: ?bool = null,
     unwind_tables: ?std.builtin.UnwindTables = null,
+    /// For Windows, this also chooses DWARF instead of CodeView. LLD needs CodeView to write a PDB file, and
+    /// wazig's own linker (`use_lld = false`) only keeps DWARF. So the default of C and C++ code in a static
+    /// library or an object depends on the programs and DLLs that link it.
     dwarf_format: ?std.dwarf.Format = null,
     code_model: std.builtin.CodeModel = .default,
     stack_protector: ?bool = null,

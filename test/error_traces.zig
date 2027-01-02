@@ -634,7 +634,7 @@ pub fn addCases(cases: *Context, params: *const Context.CaseParameters, target: 
         \\}
         ,
         .expect_error = "ThisIsSoSad",
-        .expect_trace = if (target.os.tag == .windows and params.use_llvm != false)
+        .expect_trace = if (target.os.tag == .windows and params.use_lld != false)
             // LLVM doesn't emit column info in the binary annotations for inlinee callees in PDBs,
             // so our expected result is slightly different for Windows than on other operating
             // systems.
