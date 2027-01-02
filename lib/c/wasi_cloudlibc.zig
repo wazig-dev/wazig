@@ -464,11 +464,11 @@ fn faccessatWasi(fd: c_int, path: [*]const u8, amode: c_int, flag: c_int) callco
         // For a folder that the program opened itself, Wasmtime leaves out `FD_WRITE`, and always reports
         // `PATH_CREATE_FILE`. So ask it to create a folder without a name, which never works. Only these two errors
         // say that the folder is read-only. For a folder that is not, the error depends on the host.
-        // Other hosts only report the rights that the program asked for when it opened the folder, and `std` does not
-        // ask for `FD_WRITE` and `FD_SYNC`. Wasmtime reports `FD_SYNC` anyway. Without it, `FD_WRITE` is really missing.
+        // Wasmtime still reports `FD_ALLOCATE`, which is for writing too. Without it, `FD_WRITE` is really missing: for
+        // example, WasmEdge leaves out both for a read-only folder.
         if ((amode & W_OK) != 0 and !directory.fs_rights_inheriting.FD_WRITE) {
             const is_writable = builtin.os.tag == .wasi and directory.fs_rights_inheriting.PATH_CREATE_FILE and
-                directory.fs_rights_inheriting.FD_SYNC and
+                directory.fs_rights_inheriting.FD_ALLOCATE and
                 switch (wasi.path_create_directory(@intCast(fd), "", 0)) {
                     .PERM, .ROFS => false,
                     else => true,

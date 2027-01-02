@@ -2830,13 +2830,19 @@ fn getFdEntry(fd: wasi.fd_t) ?*FdEntry {
     return if (entry.in_use) entry else null;
 }
 
+/// The value of a lock that nobody has, but that is for the thread that `unlockWord` has woken. Otherwise, 0 is free, 1
+/// is locked, and 2 is locked and other threads can wait for it.
+const lock_for_waiter = 3;
+
+/// This can't wait, so it also takes a lock that is for another thread. That one waits again, and gets it later.
 fn tryLockWord(word: *u32) bool {
     if (globalState().fd_lock_wait_fn == null) return true;
-    if (word.* == 0) {
-        word.* = 1;
-        return true;
+    switch (word.*) {
+        0 => word.* = 1,
+        lock_for_waiter => word.* = 2,
+        else => return false,
     }
-    return false;
+    return true;
 }
 
 fn lockWord(word: *u32) void {
@@ -2855,25 +2861,23 @@ fn lockWordInner(word: *u32, interrupt: ?*const Interrupt) bool {
         return true;
     }
     while (true) {
-        if (word.* == 0) {
+        if (word.* != lock_for_waiter) word.* = 2;
+        if (interrupt) |i| if (i.requested) return false;
+        _ = wait_fn(word, word.*);
+        if (word.* == 0 or word.* == lock_for_waiter) {
             // Preserve contended state (2) on slow-path acquire so any remaining
             // queued waiters are woken when this thread unlocks.
             word.* = 2;
             return true;
         }
-        word.* = 2;
-        if (interrupt) |i| if (i.requested) return false;
-        _ = wait_fn(word, 2);
     }
 }
 
+/// A thread that waits gets the lock next. Otherwise, a thread that locks and unlocks in a loop would keep it forever:
+/// threads are cooperative, and it waits for the host while it has the lock.
 fn unlockWord(word: *u32) void {
     const wake_fn = globalState().fd_lock_wake_fn orelse return;
-    const prev = word.*;
-    word.* = 0;
-    if (prev == 2) {
-        _ = wake_fn(word, 1, false);
-    }
+    word.* = if (word.* == 2 and wake_fn(word, 1, false) != 0) lock_for_waiter else 0;
 }
 
 fn lockFdEntry(entry: *FdEntry) void {
@@ -4815,7 +4819,9 @@ fn finishPendingTcpConnect(sock: *SocketState, block: bool) wasi.errno_t {
         }
     }
 
-    lockWord(&sock.conn_lock);
+    if (block) {
+        if (!lockWordInterruptible(&sock.conn_lock)) return .INTR;
+    } else if (!tryLockWord(&sock.conn_lock)) return .INPROGRESS;
     defer unlockWord(&sock.conn_lock);
     if (sock.connect_subtask < 0) {
         return switch (sock.state) {

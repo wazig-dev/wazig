@@ -16,13 +16,16 @@ pub fn main(init: std.process.Init) !void {
     if (arguments.len > 1) return testTwoWriters(io);
     try testAccept(io);
     try testConnect(io);
+    if (builtin.link_libc) try testPendingConnect(io);
     try testStream(io);
+    for ([_]bool{ false, true }) |with_poll| try testShutdown(io, with_poll);
     try testDatagrams(io);
     try testLookup(io);
     try testSleep(io);
     try testSync(io);
     try testStdin(io);
     try testSocketAsStdin(io);
+    try testFileWriters(io);
     try testOutput(io);
     try testEnd(io);
 }
@@ -88,6 +91,43 @@ fn testConnect(io: Io) !void {
     return error.TestUnexpectedResult;
 }
 
+/// Two tasks wait for a connection that `poll` has before. The second one then waits for the first one.
+fn testPendingConnect(io: Io) !void {
+    const c = std.c;
+    const S = struct {
+        fn write(io_: Io, file: Io.File) !void {
+            try pause(io_);
+            _ = try file.writeStreaming(io_, "", &.{"x"}, 1);
+        }
+    };
+    var server = try loopback.listen(io, .{ .kernel_backlog = 1 });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+    const address: c.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+    var sockets: [20]c.fd_t = undefined;
+    var len: usize = 0;
+    defer for (sockets[0..len]) |socket| {
+        _ = c.close(socket);
+    };
+    var fds: [1]c.pollfd = undefined;
+    while (len < sockets.len) {
+        const socket = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+        sockets[len] = socket;
+        len += 1;
+        try expectEqual(.SUCCESS, std.os.wasi.fd_fdstat_set_flags(socket, .{ .NONBLOCK = true }));
+        if (c.connect(socket, @ptrCast(&address), @sizeOf(c.sockaddr.in)) == 0) continue;
+        fds[0] = .{ .fd = socket, .events = c.POLL.OUT, .revents = 0 };
+        if (c.poll(&fds, fds.len, 10) == 0) break;
+    } else return error.TestUnexpectedResult;
+    const file: Io.File = .{ .handle = fds[0].fd, .flags = .{ .nonblocking = false } };
+    try expectEqual(.SUCCESS, std.os.wasi.fd_fdstat_set_flags(file.handle, .{}));
+    var tasks: [2]Io.Future(@typeInfo(@TypeOf(S.write)).@"fn".return_type.?) = undefined;
+    for (&tasks) |*task| task.* = try io.concurrent(S.write, .{ io, file });
+    try expectEqual(0, c.poll(&fds, fds.len, 50));
+    try pause(io);
+    for (&tasks) |*task| try expectError(error.Canceled, task.cancel(io));
+}
+
 fn testStream(io: Io) !void {
     const S = struct {
         fn read(io_: Io, stream: net.Stream, buffer: []u8) !void {
@@ -123,6 +163,48 @@ fn testStream(io: Io) !void {
         try S.read(io, connection, buffer[0..len]);
         count -= len;
     }
+}
+
+/// The first task writes, and ends the stream while the second one still waits to write to it.
+fn testShutdown(io: Io, with_poll: bool) !void {
+    const S = struct {
+        fn write(io_: Io, stream: net.Stream, data: []const u8) net.Stream.Writer.Error!void {
+            var writer = stream.writer(io_, &.{});
+            writer.interface.writeAll(data) catch return writer.err.?;
+        }
+        fn readAll(io_: Io, stream: net.Stream) !usize {
+            try pause(io_);
+            var buffer: [10_000]u8 = undefined;
+            var reader = stream.reader(io_, &.{});
+            var count: usize = 0;
+            while (true) {
+                const len = reader.interface.readSliceShort(&buffer) catch return reader.err.?;
+                count += len;
+                if (len < buffer.len) return count;
+            }
+        }
+    };
+    var server = try loopback.listen(io, .{});
+    defer server.deinit(io);
+    const client = try server.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    const connection = try server.accept(io);
+    defer connection.close(io);
+
+    // The system has no space for so many bytes. While the first task waits, the second one starts.
+    const data = try std.heap.page_allocator.alloc(u8, 4 << 20);
+    defer std.heap.page_allocator.free(data);
+    @memset(data, 'x');
+    var reader = try io.concurrent(S.readAll, .{ io, connection });
+    var second = try io.concurrent(S.write, .{ io, client, "y" });
+    try S.write(io, client, data);
+    if (builtin.link_libc and with_poll) {
+        var fds: [1]std.c.pollfd = .{.{ .fd = client.socket.handle, .events = std.c.POLL.OUT, .revents = 0 }};
+        try expectEqual(1, std.c.poll(&fds, fds.len, 0));
+    }
+    try client.shutdown(io, .send);
+    const has_written = if (second.await(io)) true else |_| false;
+    try expectEqual(data.len + @intFromBool(has_written), try reader.await(io));
 }
 
 fn testDatagrams(io: Io) !void {
@@ -264,6 +346,29 @@ fn testSocketAsStdin(io: Io) !void {
     try expectCanceled(io, S.write, .{ io, file });
     try expectEqual(.SUCCESS, wasi.fd_fdstat_set_flags(file.handle, .{ .NONBLOCK = true }));
     try expectError(error.WouldBlock, S.write(io, file));
+}
+
+/// Tasks that write to a file in a loop must not keep others from using it.
+fn testFileWriters(io: Io) !void {
+    const S = struct {
+        fn write(io_: Io, file: Io.File, count: *usize) Io.File.Writer.Error!noreturn {
+            while (true) count.* += try file.writeStreaming(io_, "", &.{"x"}, 1);
+        }
+    };
+    const file = try Io.Dir.cwd().createFile(io, "file", .{});
+    defer file.close(io);
+    var counts: [2]usize = @splat(0);
+    var tasks: [2]Io.Future(Io.File.Writer.Error!noreturn) = undefined;
+    for (&tasks, &counts) |*task, *count| task.* = try io.concurrent(S.write, .{ io, file, count });
+    for (0..10) |_| {
+        const old_counts = counts;
+        while (std.meta.eql(old_counts, counts)) try pause(io);
+        try file.writeStreamingAll(io, "main");
+    }
+    for (&tasks) |*task| try expectError(error.Canceled, task.cancel(io));
+    for (counts) |count| try expect(count > 0);
+    // No write has replaced another one.
+    try expectEqual(40 + counts[0] + counts[1], try file.length(io));
 }
 
 /// A task that writes in a loop must not keep others from writing.

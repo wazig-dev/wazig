@@ -4533,11 +4533,11 @@ fn dirAccessWasi(
     // For a folder that the program opened itself, Wasmtime leaves out `FD_WRITE`, and always reports
     // `PATH_CREATE_FILE`. So ask it to create a folder without a name, which never works. Only these two errors say
     // that the folder is read-only. For a folder that is not, the error depends on the host.
-    // Other hosts only report the rights that `dirOpenDirWasi` asked for, which are not `FD_WRITE` and `FD_SYNC`.
-    // Wasmtime reports `FD_SYNC` anyway. Without it, `FD_WRITE` is really missing.
+    // Wasmtime still reports `FD_ALLOCATE`, which is for writing too. Without it, `FD_WRITE` is really missing: for
+    // example, WasmEdge leaves out both for a read-only folder.
     if (options.write and !directory.fs_rights_inheriting.FD_WRITE) {
         const is_writable = native_os == .wasi and directory.fs_rights_inheriting.PATH_CREATE_FILE and
-            directory.fs_rights_inheriting.FD_SYNC and
+            directory.fs_rights_inheriting.FD_ALLOCATE and
             switch (wasi.path_create_directory(dir.handle, "", 0)) {
                 .PERM, .ROFS => false,
                 else => true,
@@ -10041,6 +10041,22 @@ fn dirOpenDirWasi(
         base.PATH_REMOVE_DIRECTORY = true;
         base.PATH_UNLINK_FILE = true;
     }
+    // Node.js and WasmEdge only allow these for what the program opens in this folder, so here are also the rights that
+    // `dirOpenFileWasi` and `dirCreateFileWasi` ask for.
+    var inheriting = base;
+    if (options.access_sub_paths) {
+        inheriting.FD_READ = true;
+        inheriting.FD_WRITE = true;
+        inheriting.FD_SEEK = true;
+        inheriting.FD_TELL = true;
+        inheriting.FD_SYNC = true;
+        inheriting.FD_DATASYNC = true;
+        inheriting.FD_ADVISE = true;
+        inheriting.FD_ALLOCATE = true;
+        inheriting.FD_FILESTAT_SET_SIZE = true;
+        inheriting.POLL_FD_READWRITE = true;
+    }
+    var has_asked_parent = false;
 
     const lookup_flags: wasi.lookupflags_t = .{ .SYMLINK_FOLLOW = options.follow_symlinks };
     const oflags: wasi.oflags_t = .{ .DIRECTORY = true };
@@ -10048,7 +10064,7 @@ fn dirOpenDirWasi(
     var fd: posix.fd_t = undefined;
     const syscall: Syscall = try .start();
     while (true) {
-        switch (wasi.path_open(dir.handle, lookup_flags, sub_path.ptr, sub_path.len, oflags, base, base, fdflags, &fd)) {
+        switch (wasi.path_open(dir.handle, lookup_flags, sub_path.ptr, sub_path.len, oflags, base, inheriting, fdflags, &fd)) {
             .SUCCESS => {
                 syscall.finish();
                 return .{ .handle = fd };
@@ -10058,6 +10074,17 @@ fn dirOpenDirWasi(
                 continue;
             },
             else => |e| {
+                // If `dir` is read-only, WasmEdge 0.14 only opens the folder with the rights that `dir` allows.
+                if (native_os == .wasi and e == .NOTCAPABLE and !has_asked_parent) {
+                    has_asked_parent = true;
+                    var parent: wasi.fdstat_t = undefined;
+                    if (wasi.fd_fdstat_get(dir.handle, &parent) == .SUCCESS) {
+                        const allowed: u64 = @bitCast(parent.fs_rights_inheriting);
+                        base = @bitCast(@as(u64, @bitCast(base)) & allowed);
+                        inheriting = @bitCast(@as(u64, @bitCast(inheriting)) & allowed);
+                        continue;
+                    }
+                }
                 syscall.finish();
                 switch (e) {
                     .FAULT => |err| return errnoBug(err),

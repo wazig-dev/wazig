@@ -78,6 +78,7 @@ pub fn build(b: *std.Build) void {
     addStdinTests(b, optimize, link_step, run_step);
     addFilesTests(b, optimize, link_step, run_step);
     addClosedStreamTests(b, optimize, link_step, run_step);
+    addOpenedFoldersTests(b, optimize, link_step, run_step);
     addFcloseThreadsTest(b, optimize, link_step, run_step);
     addPathThreadsTest(b, optimize, link_step, run_step);
     addExitTests(b, optimize, link_step, run_step);
@@ -1420,6 +1421,48 @@ const run_with_folder =
     \\status=$?; [ ! -e "$dir/result" ] || cat "$dir/result"
     \\rm -r "$dir"; exit $status
 ;
+
+fn addOpenedFoldersTests(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    link_step: *std.Build.Step,
+    run_step: *std.Build.Step,
+) void {
+    const node = b.findProgram(.{ .names = &.{"node"} });
+    for ([_]bool{ false, true }) |link_libc| {
+        const exe = b.addExecutable(.{
+            .name = if (link_libc) "opened-folders-libc" else "opened-folders",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("opened_folders.zig"),
+                .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi }),
+                .optimize = optimize,
+                .link_libc = link_libc,
+            }),
+        });
+        link_step.dependOn(&exe.step);
+
+        const run = b.addSystemCommand(&.{ "sh", "-c", run_with_folder, "sh" });
+        run.addArtifactArg(exe);
+        run.addArgs(&.{ "", "wasmtime", "run" });
+        run.expectStdOutEqual("ok\n");
+        run_step.dependOn(&run.step);
+
+        const run_node = b.addSystemCommand(&.{
+            "sh", "-c",
+            \\exe=$1; shift
+            \\dir=$(mktemp -d) || exit 1
+            \\"$@" "$exe" "$dir"
+            \\status=$?; rm -r "$dir"; exit $status
+            ,
+            "sh",
+        });
+        run_node.addArtifactArg(exe);
+        run_node.addArgs(&.{ node orelse continue, "--no-warnings" });
+        run_node.addFileArg(b.path("node.mjs"));
+        run_node.expectStdOutEqual("ok\n");
+        run_step.dependOn(&run_node.step);
+    }
+}
 
 fn addFcloseThreadsTest(
     b: *std.Build,
