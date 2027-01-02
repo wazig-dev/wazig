@@ -77,6 +77,7 @@ pub fn build(b: *std.Build) void {
     addFilesTests(b, optimize, link_step, run_step);
     addClosedStreamTests(b, optimize, link_step, run_step);
     addFcloseThreadsTest(b, optimize, link_step, run_step);
+    addPathThreadsTest(b, optimize, link_step, run_step);
     addExitTests(b, optimize, link_step, run_step);
 
     @import("headers.zig").addTests(b, link_step);
@@ -1342,6 +1343,33 @@ fn addFcloseThreadsTest(
 
     const run = b.addSystemCommand(&(wasmtime_preview3 ++ [_][]const u8{ "-W", "component-model-threading=y" }));
     run.addArtifactArg(exe);
+    run.expectStdOutEqual("ok\n");
+    run_step.dependOn(&run.step);
+}
+
+fn addPathThreadsTest(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    link_step: *std.Build.Step,
+    run_step: *std.Build.Step,
+) void {
+    const exe = b.addExecutable(.{
+        .name = "path-threads",
+        .root_module = b.createModule(.{
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasip3 }),
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    exe.root_module.addCSourceFile(.{ .file = b.path("path_threads.c") });
+    link_step.dependOn(&exe.step);
+
+    const run = b.addSystemCommand(&.{ "sh", "-c", run_with_folder, "sh" });
+    run.addArtifactArg(exe);
+    run.addArg("");
+    run.addArgs(&wasmtime_preview3);
+    // Only with a timeout, Wasmtime lets other threads run while a thread waits for a file.
+    run.addArgs(&.{ "-W", "component-model-threading=y,timeout=60s" });
     run.expectStdOutEqual("ok\n");
     run_step.dependOn(&run.step);
 }

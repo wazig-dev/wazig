@@ -268,6 +268,27 @@ static void test_paths(void) {
     }
 }
 
+/// Libc looks for the folders when it uses the first path. On Preview 1, closed folders are gone.
+static void test_closed_folders(void) {
+    CHECK(close(4) == 0 && close(6) == 0);
+    int fd = openat(3, "opened-first", O_WRONLY | O_CREAT, 0666);
+    CHECK(fd >= 0 && access("/files/opened-first", F_OK) == 0 && access("/folder2", F_OK) == 0);
+    CHECK(access("/folder40", F_OK) == 0 && access("/dev/null", F_OK) == 0 && close(fd) == 0);
+}
+
+static void test_links(void) {
+    struct stat first, other;
+    CHECK(mkdir("/files/links", 0777) == 0 && chdir("/files/links") == 0);
+    write_file("first", "x");
+    CHECK(linkat(AT_FDCWD, "first", AT_FDCWD, "second", 0) == 0);
+    CHECK(linkat(AT_FDCWD, "/files/links/second", AT_FDCWD, "/files/links/third", 0) == 0);
+    CHECK(link("third", "fourth") == 0);
+    CHECK(stat("first", &first) == 0 && stat("fourth", &other) == 0 && other.st_ino == first.st_ino);
+    CHECK_FAILS(linkat(AT_FDCWD, "missing", AT_FDCWD, "fifth", 0), ENOENT);
+    CHECK_FAILS(linkat(AT_FDCWD, "first", AT_FDCWD, "/missing/fifth", 0), ENOENT);
+    CHECK_FAILS(linkat(AT_FDCWD, "first", AT_FDCWD, "second", 0), EEXIST);
+}
+
 static void test_error_codes(void) {
     CHECK(mkdir("/files/folder", 0777) == 0 && mkdir("/files/folder/inner", 0777) == 0);
     CHECK(mkdir("/files/other", 0777) == 0);
@@ -312,13 +333,36 @@ static void test_chdir(void) {
     check_chdir_fails("missing/", ENOENT);
     check_file("file", "x");
 
-    // As in wasi-libc, `getcwd` does not simplify the path, and an empty path is the current folder.
+    // As in wasi-libc, `getcwd` keeps symbolic links, and an empty path is the current folder.
     check_chdir("folder-link", "/files/cwd/folder-link");
     check_chdir("", "/files/cwd/folder-link");
     check_chdir("..", "/files/cwd/folder-link/..");
     check_file("file", "x");
-    check_chdir("/files/cwd/inner/", "/files/cwd/inner/");
+    check_chdir("/files/cwd/inner/", "/files/cwd/inner");
     check_chdir_fails("../file", ENOTDIR);
+
+    // Paths still work if a folder that the program has left is removed.
+    CHECK(mkdir("a", 0777) == 0 && mkdir("a/b", 0777) == 0);
+    check_chdir("a/b", "/files/cwd/inner/a/b");
+    check_chdir("../..", "/files/cwd/inner");
+    CHECK(rmdir("a/b") == 0 && access("a", F_OK) == 0 && access("../inner/a", F_OK) == 0);
+    check_chdir("a//./../a", "/files/cwd/inner/a");
+    check_chdir("../../../../folder2/cwd/./inner/a/..", "/folder2/cwd/./inner");
+    CHECK(mkdir("..b", 0777) == 0 && mkdir("c..", 0777) == 0);
+    check_chdir("..b", "/folder2/cwd/./inner/..b");
+    check_chdir("../c../", "/folder2/cwd/./inner/c..");
+    check_chdir_fails("../missing/..", ENOENT);
+    check_chdir_fails("missing/../..", ENOENT);
+    check_chdir_fails("../../file/..", ENOTDIR);
+
+    // A `..` after a symbolic link is the parent of its target.
+    CHECK(chdir("/files/cwd") == 0 && mkdir("other", 0777) == 0 && symlink("../inner/a", "other/link") == 0);
+    check_chdir("other/link/..", "/files/cwd/other/link/..");
+    CHECK(access("..b", F_OK) == 0);
+    check_chdir("..b/../..", "/files/cwd/other/link/../..");
+    check_file("file", "x");
+    check_chdir("other/../inner", "/files/cwd/other/link/../../inner");
+    CHECK(access("c..", F_OK) == 0);
     // There is no `/`. All other tests use absolute paths.
     check_chdir_fails("/", ENOENT);
 }
@@ -400,6 +444,13 @@ static void test_folders(void) {
     for (int i = 1; i <= 40; i++) {
         char path[32];
         snprintf(path, sizeof(path), "/folder%d/shared", i);
+#ifdef __wasip1__
+        // `test_closed_folders` has closed these.
+        if (i == 1 || i == 3) {
+            CHECK_FAILS(open(path, O_RDONLY), ENOENT);
+            continue;
+        }
+#endif
         check_file(path, "x");
     }
 }
@@ -589,6 +640,7 @@ static void test_closed_standard_streams(void) {
 __attribute__((export_name("test-files")))
 #endif
 int test_files(void) {
+    test_closed_folders();
     test_append();
     test_renumber();
     test_freopen();
@@ -596,6 +648,7 @@ int test_files(void) {
     test_large_writes();
     test_paths();
     test_error_codes();
+    test_links();
     test_chdir();
     test_access_modes();
     test_opened_folders();

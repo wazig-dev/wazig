@@ -726,7 +726,10 @@ fn closeWasi(fd: std.c.fd_t) callconv(.c) c_int {
         return -1;
     }
     switch (std.os.wasi.fd_close(fd)) {
-        .SUCCESS => return 0,
+        .SUCCESS => {
+            @import("wasi_sources.zig").countClosedDescriptor();
+            return 0;
+        },
         else => |e| {
             std.c._errno().* = @backingInt(e);
             return -1;
