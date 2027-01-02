@@ -663,6 +663,7 @@ const WindowsThreadImpl = struct {
 
 const PosixThreadImpl = struct {
     const c = std.c;
+    const is_glibc = native_os == .linux and target.isGnuLibC();
 
     pub const ThreadHandle = c.pthread_t;
 
@@ -781,7 +782,12 @@ const PosixThreadImpl = struct {
         defer assert(c.pthread_attr_destroy(&attr) == .SUCCESS);
 
         // Use the same set of parameters used by the libc-less impl.
-        const stack_size = @max(config.stack_size, 16 * 1024);
+        var stack_size = @max(config.stack_size, 16 * 1024);
+        if (is_glibc) {
+            // This is more than 16 KiB for some CPUs, but does not contain thread-local variables.
+            const min_stack_size: usize = @intCast(c.sysconf(@backingInt(c._SC.THREAD_STACK_MIN)));
+            stack_size = @max(stack_size +| glibcStackReserve(), min_stack_size);
+        }
         assert(c.pthread_attr_setstacksize(&attr, stack_size) == .SUCCESS);
         // WASI does not support memory protection for stack guard pages.
         if (native_os != .wasip3) {
@@ -789,7 +795,7 @@ const PosixThreadImpl = struct {
         }
 
         var handle: c.pthread_t = undefined;
-        switch (c.pthread_create(
+        while (true) switch (c.pthread_create(
             &handle,
             &attr,
             Instance.entryFn,
@@ -798,9 +804,52 @@ const PosixThreadImpl = struct {
             .SUCCESS => return Impl{ .handle = handle },
             .AGAIN => return error.SystemResources,
             .PERM => unreachable,
-            .INVAL => unreachable,
+            .INVAL => {
+                // glibc can reserve more, for example if `GLIBC_TUNABLES` says so.
+                if (!is_glibc) unreachable;
+                if (stack_size >= SpawnConfig.default_stack_size) return error.SystemResources;
+                stack_size *= 2;
+                assert(c.pthread_attr_setstacksize(&attr, stack_size) == .SUCCESS);
+            },
             else => |err| return posix.unexpectedErrno(err),
-        }
+        };
+    }
+
+    /// Unlike musl, glibc takes the memory for the thread-local variables of a thread from its
+    /// stack. Returns how much bigger the stack has to be because of that. glibc has no public
+    /// function that returns the exact size.
+    fn glibcStackReserve() usize {
+        const static = struct {
+            var reserve: std.atomic.Value(usize) = .init(0);
+        };
+        // `dl_iterate_phdr` takes a lock that stays locked in the child if another thread has it
+        // during a `fork`, so call it only once. glibc calculates its size once too, when the
+        // program starts.
+        const known = static.reserve.load(.monotonic);
+        if (known != 0) return known;
+
+        const Tls = struct { size: usize, max_align: usize };
+        const callback = struct {
+            fn callback(info: *c.dl_phdr_info, _: usize, data: ?*anyopaque) callconv(.c) c_int {
+                const tls: *Tls = @ptrCast(@alignCast(data));
+                for (info.phdr[0..info.phnum]) |phdr| {
+                    if (phdr.type != .TLS) continue;
+                    tls.size += phdr.memsz + phdr.@"align";
+                    tls.max_align = @max(tls.max_align, phdr.@"align");
+                }
+                return 0;
+            }
+        }.callback;
+        var tls: Tls = .{ .size = 0, .max_align = 0 };
+        _ = c.dl_iterate_phdr(callback, &tls);
+
+        // glibc rounds the size of all variables (twice), the size of the stack, and the address of
+        // the thread descriptor to the biggest alignment. The descriptor, and the space for the
+        // variables of libraries that are loaded later, are about 4 KiB. Before version 2.27, the
+        // stack contained the guard page too.
+        const reserve = tls.size + 4 * tls.max_align + 32 * 1024 + std.heap.pageSize();
+        static.reserve.store(reserve, .monotonic);
+        return reserve;
     }
 
     fn getHandle(self: Impl) ThreadHandle {
@@ -2095,6 +2144,24 @@ test "Thread.getCurrentId" {
     const thread = try Thread.spawn(.{}, testThreadIdFn, .{&thread_current_id});
     thread.join();
     try std.testing.expect(Thread.getCurrentId() != thread_current_id);
+}
+
+test "spawn with a small stack" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+
+    const S = struct {
+        fn useMostOfStack(result: *u8) void {
+            var buffer: [48 * 1024]u8 = undefined;
+            const bytes: *volatile [buffer.len]u8 = &buffer;
+            for (bytes) |*byte| byte.* = 1;
+            result.* = bytes[0];
+        }
+    };
+    // glibc puts thread-local variables there too, and those of this test need more than this size.
+    var result: u8 = 0;
+    const thread = try Thread.spawn(.{ .stack_size = 64 * 1024 }, S.useMostOfStack, .{&result});
+    thread.join();
+    try std.testing.expectEqual(1, result);
 }
 
 test "thread local storage" {

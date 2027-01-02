@@ -2706,6 +2706,7 @@ pub const _SC = if (builtin.abi.isAndroid()) enum(c_int) {
     },
     .linux => enum(c_int) {
         PAGESIZE = 30,
+        THREAD_STACK_MIN = 75,
     },
     .netbsd => enum(c_int) {
         PAGESIZE = 28,
