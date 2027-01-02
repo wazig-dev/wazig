@@ -23,6 +23,8 @@ generation: Generation,
 maker: *Maker,
 /// Whether `wait` still looks at what changed before the last `update`. Steps could have done that.
 after_update: bool = false,
+/// Whether the last result of `wait` is about that.
+is_result_of_update: bool = false,
 changes: Changes,
 
 pub const have_impl = Os != void;
@@ -1473,11 +1475,11 @@ fn markStepSetDirty(w: *Watch, step_set: *StepSet, any_dirty: bool) MarkError!bo
 /// Returns false if the step already was dirty, or if only `finishUpdate` can tell.
 fn markStepDirty(w: *Watch, step_index: Configuration.Step.Index) MarkError!bool {
     const step = w.maker.stepByIndex(step_index);
-    if (!w.after_update) {
-        w.changes.addOther(step_index);
-    } else if (step.state == .precheck_done or try w.changes.addSuspect(step_index)) {
+    if (w.after_update) {
+        if (step.state != .precheck_done) try w.changes.addSuspect(step_index);
         return false;
     }
+    w.changes.addOther(step_index);
     return w.maker.invalidateResult(step);
 }
 
@@ -1486,21 +1488,27 @@ fn finishUpdate(w: *Watch) MarkError!?WaitResult {
     if (!w.after_update) return null;
     w.after_update = false;
     const changes = &w.changes;
-    defer changes.finish();
+    w.is_result_of_update = true;
+    var any_dirty = false;
+    defer changes.finish(!any_dirty and changes.delayed.count() == 0);
     defer switch (builtin.os.tag) {
         .linux, .windows => for (w.os.handle_table.keys()) |id| {
             getDir(w, id).has_changed = false;
         },
         else => {},
     };
-    var any_dirty = false;
+    // If a step has to run again, the ones that depend on it also do. They do not need a reason of their own.
+    changes.sortSuspects();
     for (changes.suspects.keys()) |step_index| {
         const step = w.maker.stepByIndex(step_index);
         if (step.state == .precheck_done or !try changes.judge(w, step_index)) continue;
-        if (try w.maker.invalidateResult(step)) any_dirty = true;
+        any_dirty = true;
+        _ = try w.maker.invalidateResult(step);
     }
     if (any_dirty) return .dirty;
-    return if (changes.delayed.count() > 0) .clean else null; // `wait` has to use another timeout.
+    if (changes.delayed.count() > 0) return .clean; // `wait` has to use another timeout.
+    w.is_result_of_update = false;
+    return null;
 }
 
 /// Returns false if nothing changed in the directory since the last call of `finishUpdate`.
@@ -1571,12 +1579,13 @@ pub fn wait(w: *Watch, timeout: Timeout) !WaitResult {
     }
     const delayed = &w.changes.delayed;
     const is_delayed = timeout == .none and delayed.count() > 0;
+    w.is_result_of_update = false;
     var result = try Os.wait(w, if (is_delayed) .{ .ms = 5000 } else timeout);
     if (is_delayed and result == .timeout) {
         w.changes.countDelayed();
         result = .dirty;
     }
-    if (result == .dirty) for ([_]*Changes.StepSet{ delayed, &w.changes.postponed }) |steps| {
+    if (result == .dirty and !w.is_result_of_update) for ([_]*Changes.StepSet{ delayed, &w.changes.postponed }) |steps| {
         defer steps.clearRetainingCapacity();
         for (steps.keys()) |step_index| _ = try w.maker.invalidateResult(w.maker.stepByIndex(step_index));
     };

@@ -1,8 +1,9 @@
 //! In place of the compiler. For `app`, it only writes the source files to `seen`, and then does what
 //! `src/main.zig` says. It runs the real compiler for the build script. It is also the generator.
 //! For `many files`, it writes more files than Windows can report at once. For `slow`, it takes some time.
-//! For `+path`, it also reads that file. With the argument `gate`, it waits while `main.zig` changes files. It also
-//! waits before it reads the files if `unwatched/hold` exists.
+//! For `+path`, it also reads that file. For `save later`, it changes `src/main.zig` after it has read it, like somebody
+//! who saves it then. With the argument `gate`, it waits while `main.zig` changes files. It also waits before it reads
+//! the files if `unwatched/hold` exists. With the argument `rewrite`, it writes the same into a file again.
 //! It refuses a program with the name `refused` at once.
 
 const std = @import("std");
@@ -17,6 +18,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(arena);
     if (std.mem.eql(u8, args[1], "generate")) return generate(io, arena);
     if (std.mem.eql(u8, args[1], "gate")) return gate(io, arena, args[2]);
+    if (std.mem.eql(u8, args[1], "rewrite")) return rewrite(io, arena, args[2]);
 
     const is_app = for (args) |arg| {
         if (std.mem.eql(u8, arg, "refused")) std.process.fatal("no such option", .{});
@@ -47,6 +49,8 @@ pub fn main(init: std.process.Init) !void {
         try Io.Dir.cwd().writeFile(io, .{ .sub_path = "updates", .data = try arena.print("{s}(", .{updates}) });
         try hold(io);
         const sources = try readSources(io, arena);
+        if (std.mem.find(u8, sources, "save later") != null)
+            try Io.Dir.cwd().writeFile(io, .{ .sub_path = source_paths[0], .data = "// later" });
         if (std.mem.find(u8, sources, "slow") != null) try io.sleep(.fromSeconds(2), .awake);
         try Io.Dir.cwd().writeFile(io, .{ .sub_path = "updates", .data = try arena.print("{s}()", .{updates}) });
         if (std.mem.find(u8, sources, "crash") != null) {
@@ -98,6 +102,19 @@ fn generate(io: Io, arena: std.mem.Allocator) !void {
         try cwd.writeFile(io, .{ .sub_path = "unwatched/new", .data = try arena.print("{s}.", .{input}) });
         try cwd.rename("unwatched/new", cwd, "data/input/file", io);
     }
+    // A program can do this if there is nothing to write.
+    if (std.mem.find(u8, input, "open file") != null) {
+        const file = try cwd.openFile(io, "data/input/file", .{ .mode = .read_write });
+        file.close(io);
+    }
+}
+
+fn rewrite(io: Io, arena: std.mem.Allocator, path: []const u8) !void {
+    const cwd: Io.Dir = .cwd();
+    try cwd.writeFile(io, .{ .sub_path = path, .data = try cwd.readFileAlloc(io, path, arena, .unlimited) });
+    const rewrites = try cwd.createFile(io, "rewrites", .{ .truncate = false });
+    defer rewrites.close(io);
+    try rewrites.writePositionalAll(io, ".", try rewrites.length(io));
 }
 
 /// Runs at the end of a build. `main.zig` waits for the new line in `gates`, then it changes files, and then it

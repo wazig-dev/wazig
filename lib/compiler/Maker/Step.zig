@@ -52,9 +52,13 @@ dependants: std.ArrayList(Configuration.Step.Index) = .empty,
 /// Populated within `make`. Implementation may choose to clear and repopulate,
 /// retain previous value, or update.
 inputs: Inputs = .init,
-/// When `make` was called, and when it was done. Only if `Maker.watch`. See `Watch.Changes.now`.
+/// When `make` was called. Only if `Maker.watch`. See `Watch.Changes.now`.
 start: i64 = 0,
+/// When `make` was done. If this step cannot write source files, it is the latest `end` of those that it depends on.
 end: i64 = 0,
+/// Files that change after the start get this timestamp or a later one, and others an older one. In nanoseconds, or 0
+/// if it is not known.
+file_system_start: i64 = 0,
 pending_deps: u32 = undefined,
 
 /// Array list and internal memory owned by process arena.
@@ -877,6 +881,8 @@ pub fn cacheHit(s: *Step, maker: *Maker, man: *Cache.Manifest, parent_progress_n
 ///
 /// Must be accompanied with `finalizeManifestAndWatch`.
 pub fn cacheHitWatched(s: *Step, maker: *Maker, man: *Cache.Manifest, parent_progress_node: std.Progress.Node) !bool {
+    // If a file is missing for a moment, this fails. The step has to run again when the file is back.
+    if (maker.watch) try setWatchInputsFromManifest(s, maker, man);
     var diag: Cache.Manifest.CheckDiagnostic = undefined;
     const status = man.check(&diag, parent_progress_node) catch |err|
         return failWithCacheError(s, maker, man, &diag, err);
@@ -930,13 +936,12 @@ pub fn setWatchInputsFromManifest(s: *Step, maker: *Maker, man: *Cache.Manifest)
     }
 }
 
-pub fn setWatchInputsFromManifestFiles(
+pub fn addWatchInputsFromManifestFiles(
     s: *Step,
     maker: *Maker,
     scf: *const Cache.Manifest.SelfContainedFiles,
     prefixes: []const Cache.Directory,
 ) !void {
-    clearWatchInputs(s, maker);
     for (scf.files.keys()) |file_offset| try addWatchInputFromManifestFile(s, maker, scf, prefixes, file_offset);
 }
 
@@ -1029,7 +1034,8 @@ pub fn addDirectoryWatchInputFromPath(step: *Step, maker: *Maker, path: Path) !v
     return addWatchInputFromPath(step, maker, path, ".");
 }
 
-fn addWatchInputPath(step: *Step, maker: *Maker, path: Path) Allocator.Error!void {
+/// `path` has to outlive the step.
+pub fn addWatchInputPath(step: *Step, maker: *Maker, path: Path) Allocator.Error!void {
     return addWatchInputFromPath(step, maker, .{
         .root_dir = path.root_dir,
         .sub_path = Dir.path.dirname(path.sub_path) orelse "",

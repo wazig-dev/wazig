@@ -1924,6 +1924,8 @@ pub fn buildExeSubprocess(
 
     var received_fs_inputs = false;
     var cache_hit = false;
+    var missing_input: ?[]const u8 = null;
+    defer if (missing_input) |path| gpa.free(path);
 
     var eos_err: error{EndOfStream}!void = {};
 
@@ -1987,9 +1989,9 @@ pub fn buildExeSubprocess(
                             sub_path[0] == 'b' and Dir.path.isSep(sub_path[1]),
                     }) catch |err| switch (err) {
                         error.Canceled, error.OutOfMemory => |e| return e,
-                        else => |e| {
-                            log.err("adding {t} {s} to cache failed: {t}", .{ prefix, sub_path, e });
-                            return error.AlreadyReported;
+                        // The compiler also sends imports that do not exist. Its message says more.
+                        error.FileSystemFailure => if (missing_input == null) {
+                            missing_input = try std.fmt.allocPrint(gpa, "{t} {s}", .{ prefix, sub_path });
                         },
                     };
                 }
@@ -2043,6 +2045,11 @@ pub fn buildExeSubprocess(
     if (error_bundle.errorMessageCount() > 0) {
         if (received_fs_inputs) return error.FailedButCacheIntact;
         return error.AlreadyReported;
+    }
+
+    if (missing_input) |path| {
+        log.err("adding {s} to cache failed", .{path});
+        return error.FailedButCacheIntact;
     }
 
     const base_path = result orelse {
