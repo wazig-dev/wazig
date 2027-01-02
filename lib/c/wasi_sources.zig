@@ -815,44 +815,35 @@ fn wasilibcResetPreopensImpl() callconv(.c) void {
 // =========================================================================
 // chdir.c
 // =========================================================================
-fn makeAbsolute(path: [*:0]const u8) ?[*:0]u8 {
-    const MakeAbsState = struct {
-        var buf: ?[*]u8 = null;
-        var buf_len: usize = 0;
-    };
-    if (path[0] == '/') return @ptrCast(@constCast(path));
-    if (path[0] == 0 or (path[0] == '.' and (path[1] == 0 or (path[1] == '/' and path[2] == 0)))) {
-        return wasilibc_cwd;
+/// The result is not longer than `absolutePathSize(path)`.
+fn writeAbsolutePath(buf: [*]u8, path: [*:0]const u8) void {
+    if (path[0] == '/') {
+        _ = strcpy(buf, path);
+        return;
     }
-
-    var p = path;
-    if (p[0] == '.' and p[1] == '/') p += 2;
-
-    const cwd_len = strlen(wasilibc_cwd);
-    const path_len = strlen(p);
-    const need_slash: usize = if (wasilibc_cwd[cwd_len - 1] == '/') 0 else 1;
-    const alloc_len = cwd_len + path_len + 1 + need_slash;
-    if (alloc_len > MakeAbsState.buf_len) {
-        const tmp = realloc(@ptrCast(MakeAbsState.buf), alloc_len) orelse return null;
-        MakeAbsState.buf = tmp;
-        MakeAbsState.buf_len = alloc_len;
-    }
-    const buf = MakeAbsState.buf.?;
     _ = strcpy(buf, wasilibc_cwd);
-    if (need_slash != 0) buf[cwd_len] = '/';
-    _ = strcpy(buf + cwd_len + need_slash, p);
-    return @ptrCast(buf);
+    if (path[0] == 0 or (path[0] == '.' and (path[1] == 0 or (path[1] == '/' and path[2] == 0)))) return;
+
+    const p = if (path[0] == '.' and path[1] == '/') path + 2 else path;
+    var len = strlen(wasilibc_cwd);
+    if (buf[len - 1] != '/') {
+        buf[len] = '/';
+        len += 1;
+    }
+    _ = strcpy(buf + len, p);
+}
+
+/// With a slash in the middle and a zero at the end.
+fn absolutePathSize(path: [*:0]const u8) usize {
+    return strlen(wasilibc_cwd) + 1 + strlen(path) + 1;
 }
 
 fn wasilibcFindRelpathAllocImpl(path: [*:0]const u8, abs_prefix: *[*:0]const u8, relative_buf: *?[*:0]u8, relative_buf_len: *usize, can_realloc: c_int) callconv(.c) c_int {
-    const abspath = makeAbsolute(path) orelse {
-        std.c._errno().* = ENOMEM;
-        return -1;
-    };
-    var rel: [*:0]const u8 = undefined;
-    const fd = wasilibcFindAbspathImpl(abspath, abs_prefix, &rel);
-    if (fd == -1) return -1;
-    const rel_len = strlen(rel);
+    var dir: Relpath = undefined;
+    if (!dir.find(path)) return -1;
+    defer dir.free();
+    abs_prefix.* = dir.prefix;
+    const rel_len = strlen(dir.path);
     if (relative_buf_len.* < rel_len + 1) {
         if (can_realloc == 0) {
             std.c._errno().* = ERANGE;
@@ -865,8 +856,8 @@ fn wasilibcFindRelpathAllocImpl(path: [*:0]const u8, abs_prefix: *[*:0]const u8,
         relative_buf.* = @ptrCast(tmp);
         relative_buf_len.* = rel_len + 1;
     }
-    _ = strcpy(@ptrCast(relative_buf.*.?), rel);
-    return fd;
+    _ = strcpy(@ptrCast(relative_buf.*.?), dir.path);
+    return dir.fd;
 }
 
 /// Removes `name/..` from an absolute path, so that it still works when the folder `name` is gone. If `name` is a
@@ -911,12 +902,13 @@ fn findParent(path: [*:0]u8, len: usize) ?usize {
 
 fn chdirImpl(path: [*:0]const u8) callconv(.c) c_int {
     // On Preview 3, another thread can call `chdir` while this one waits, so they do not share memory.
-    const copy = if (makeAbsolute(path)) |absolute| strdup(absolute) else null;
-    const abs_path = copy orelse {
+    const buf = malloc(absolutePathSize(path)) orelse {
         std.c._errno().* = ENOMEM;
         return -1;
     };
-    defer free(abs_path);
+    defer free(buf);
+    writeAbsolutePath(buf, path);
+    const abs_path: [*:0]u8 = @ptrCast(buf);
     removeParentNames(abs_path);
 
     var abs: [*:0]const u8 = undefined;
@@ -958,49 +950,70 @@ fn chdirImpl(path: [*:0]const u8) callconv(.c) c_int {
 // =========================================================================
 // posix.c - absolute path functions via preopen lookup
 // =========================================================================
-const RelpathBuffer = struct {
-    ptr: ?[*:0]u8 = null,
+const PathBuffer = struct {
+    ptr: ?[*]u8 = null,
     len: usize = 0,
 };
+var shared_path_buffer: PathBuffer = .{};
+var shared_old_path_buffer: PathBuffer = .{};
 
-/// Call `freeRelpath` if this finds a folder.
-fn findRelpathIn(shared: *RelpathBuffer, path: [*:0]const u8, relative: *[*:0]u8) c_int {
-    // On Preview 3, other threads can run while a call waits, and the call can need the path again after that.
-    var own: RelpathBuffer = .{};
-    const buffer = if (builtin.os.tag == .wasip3) &own else shared;
-    var abs: [*:0]const u8 = undefined;
-    const fd = wasilibcFindRelpathAllocImpl(path, &abs, &buffer.ptr, &buffer.len, 1);
-    if (buffer.ptr) |ptr| relative.* = ptr;
-    return fd;
-}
+/// A folder of the host, and a path in it.
+const Relpath = struct {
+    fd: c_int,
+    path: [*:0]const u8,
+    prefix: [*:0]const u8,
+    /// On Preview 3, other threads can run while a call waits, and the call can need the path again after that. So they
+    /// can't share memory. Calls also have to work if there is no memory left, so only long paths are allocated.
+    own: if (builtin.os.tag == .wasip3) struct { buffer: [256]u8, allocated: ?[*]u8 } else void,
 
-fn freeRelpath(relative: [*:0]u8) void {
-    if (builtin.os.tag == .wasip3) free(relative);
-}
+    /// If this returns true, call `free` later. If not, it has set `errno`.
+    fn find(dir: *Relpath, path: [*:0]const u8) bool {
+        return dir.findIn(&shared_path_buffer, path);
+    }
 
-fn findRelpath(path: [*:0]const u8, relative: *[*:0]u8) c_int {
-    const State = struct {
-        var buffer: RelpathBuffer = .{};
-    };
-    return findRelpathIn(&State.buffer, path, relative);
-}
+    fn findIn(dir: *Relpath, shared: *PathBuffer, path: [*:0]const u8) bool {
+        if (builtin.os.tag == .wasip3) dir.own.allocated = null;
+        const abspath = if (path[0] == '/')
+            path
+        else if (wasilibc_cwd[1] == 0)
+            // The current directory is `/`. `wasilibcFindAbspathImpl` does not need the slash.
+            if (path[0] == '.' and path[1] == '/') path + 2 else path
+        else joined: {
+            const buf = dir.pathBuffer(shared, absolutePathSize(path)) orelse {
+                std.c._errno().* = ENOMEM;
+                return false;
+            };
+            writeAbsolutePath(buf, path);
+            break :joined @as([*:0]const u8, @ptrCast(buf));
+        };
+        dir.fd = wasilibcFindAbspathImpl(abspath, &dir.prefix, &dir.path);
+        if (dir.fd == -1) dir.free();
+        return dir.fd != -1;
+    }
 
-fn findRelpathAlt(path: [*:0]const u8, relative: *[*:0]u8) c_int {
-    const State = struct {
-        var buffer: RelpathBuffer = .{};
-    };
-    return findRelpathIn(&State.buffer, path, relative);
-}
+    fn pathBuffer(dir: *Relpath, shared: *PathBuffer, len: usize) ?[*]u8 {
+        if (builtin.os.tag == .wasip3) {
+            if (len <= dir.own.buffer.len) return &dir.own.buffer;
+            dir.own.allocated = malloc(len);
+            return dir.own.allocated;
+        }
+        if (len > shared.len) {
+            shared.ptr = realloc(shared.ptr, len) orelse return null;
+            shared.len = len;
+        }
+        return shared.ptr;
+    }
+
+    fn free(dir: *Relpath) void {
+        if (builtin.os.tag == .wasip3) std.c.free(dir.own.allocated);
+    }
+};
 
 fn __wasilibc_open_nomode(path: [*:0]const u8, oflag: c_int) callconv(.c) c_int {
-    var relative_path: [*:0]u8 = undefined;
-    const dirfd = findRelpath(path, &relative_path);
-    if (dirfd == -1) {
-        std.c._errno().* = ENOENT;
-        return -1;
-    }
-    defer freeRelpath(relative_path);
-    return __wasilibc_nocwd_openat_nomode(dirfd, relative_path, oflag);
+    var dir: Relpath = undefined;
+    if (!dir.find(path)) return -1;
+    defer dir.free();
+    return __wasilibc_nocwd_openat_nomode(dir.fd, dir.path, oflag);
 }
 
 fn openImpl(path: [*:0]const u8, oflag: c_int, ...) callconv(.c) c_int {
@@ -1008,129 +1021,85 @@ fn openImpl(path: [*:0]const u8, oflag: c_int, ...) callconv(.c) c_int {
 }
 
 fn accessImpl(path: [*:0]const u8, amode: c_int) callconv(.c) c_int {
-    var relative_path: [*:0]u8 = undefined;
-    const dirfd = findRelpath(path, &relative_path);
-    if (dirfd == -1) {
-        std.c._errno().* = ENOENT;
-        return -1;
-    }
-    defer freeRelpath(relative_path);
-    return __wasilibc_nocwd_faccessat(dirfd, relative_path, amode, 0);
+    var dir: Relpath = undefined;
+    if (!dir.find(path)) return -1;
+    defer dir.free();
+    return __wasilibc_nocwd_faccessat(dir.fd, dir.path, amode, 0);
 }
 
 fn readlinkImpl(path: [*:0]const u8, buf: [*]u8, bufsiz: usize) callconv(.c) isize {
-    var relative_path: [*:0]u8 = undefined;
-    const dirfd = findRelpath(path, &relative_path);
-    if (dirfd == -1) {
-        std.c._errno().* = ENOENT;
-        return -1;
-    }
-    defer freeRelpath(relative_path);
-    return __wasilibc_nocwd_readlinkat(dirfd, relative_path, buf, bufsiz);
+    var dir: Relpath = undefined;
+    if (!dir.find(path)) return -1;
+    defer dir.free();
+    return __wasilibc_nocwd_readlinkat(dir.fd, dir.path, buf, bufsiz);
 }
 
 fn statImpl(path: [*:0]const u8, buf: *Stat) callconv(.c) c_int {
-    var relative_path: [*:0]u8 = undefined;
-    const dirfd = findRelpath(path, &relative_path);
-    if (dirfd == -1) {
-        std.c._errno().* = ENOENT;
-        return -1;
-    }
-    defer freeRelpath(relative_path);
-    return __wasilibc_nocwd_fstatat(dirfd, relative_path, buf, 0);
+    var dir: Relpath = undefined;
+    if (!dir.find(path)) return -1;
+    defer dir.free();
+    return __wasilibc_nocwd_fstatat(dir.fd, dir.path, buf, 0);
 }
 
 fn lstatImpl(path: [*:0]const u8, buf: *Stat) callconv(.c) c_int {
-    var relative_path: [*:0]u8 = undefined;
-    const dirfd = findRelpath(path, &relative_path);
-    if (dirfd == -1) {
-        std.c._errno().* = ENOENT;
-        return -1;
-    }
-    defer freeRelpath(relative_path);
-    return __wasilibc_nocwd_fstatat(dirfd, relative_path, buf, AT_SYMLINK_NOFOLLOW);
+    var dir: Relpath = undefined;
+    if (!dir.find(path)) return -1;
+    defer dir.free();
+    return __wasilibc_nocwd_fstatat(dir.fd, dir.path, buf, AT_SYMLINK_NOFOLLOW);
 }
 
 fn unlinkImpl(path: [*:0]const u8) callconv(.c) c_int {
-    var relative_path: [*:0]u8 = undefined;
-    const dirfd = findRelpath(path, &relative_path);
-    if (dirfd == -1) {
-        std.c._errno().* = ENOENT;
-        return -1;
-    }
-    defer freeRelpath(relative_path);
-    return wasilibcNocwdUnlinkatImpl(dirfd, relative_path);
+    var dir: Relpath = undefined;
+    if (!dir.find(path)) return -1;
+    defer dir.free();
+    return wasilibcNocwdUnlinkatImpl(dir.fd, dir.path);
 }
 
 fn rmdirImpl(path: [*:0]const u8) callconv(.c) c_int {
-    var relative_path: [*:0]u8 = undefined;
-    const dirfd = findRelpath(path, &relative_path);
-    if (dirfd == -1) {
-        std.c._errno().* = ENOENT;
-        return -1;
-    }
-    defer freeRelpath(relative_path);
-    return wasilibcNocwdRmdiratImpl(dirfd, relative_path);
+    var dir: Relpath = undefined;
+    if (!dir.find(path)) return -1;
+    defer dir.free();
+    return wasilibcNocwdRmdiratImpl(dir.fd, dir.path);
 }
 
 fn removeImpl(path: [*:0]const u8) callconv(.c) c_int {
-    var relative_path: [*:0]u8 = undefined;
-    const dirfd = findRelpath(path, &relative_path);
-    if (dirfd == -1) {
-        std.c._errno().* = ENOENT;
-        return -1;
-    }
-    defer freeRelpath(relative_path);
-    var r = wasilibcNocwdUnlinkatImpl(dirfd, relative_path);
+    var dir: Relpath = undefined;
+    if (!dir.find(path)) return -1;
+    defer dir.free();
+    var r = wasilibcNocwdUnlinkatImpl(dir.fd, dir.path);
     if (r != 0 and (std.c._errno().* == EISDIR or std.c._errno().* == ENOENT)) {
-        r = wasilibcNocwdRmdiratImpl(dirfd, relative_path);
+        r = wasilibcNocwdRmdiratImpl(dir.fd, dir.path);
         if (std.c._errno().* == ENOTDIR) std.c._errno().* = ENOENT;
     }
     return r;
 }
 
 fn mkdirImpl(path: [*:0]const u8, _: c_uint) callconv(.c) c_int {
-    var relative_path: [*:0]u8 = undefined;
-    const dirfd = findRelpath(path, &relative_path);
-    if (dirfd == -1) {
-        std.c._errno().* = ENOENT;
-        return -1;
-    }
-    defer freeRelpath(relative_path);
-    return __wasilibc_nocwd_mkdirat_nomode(dirfd, relative_path);
+    var dir: Relpath = undefined;
+    if (!dir.find(path)) return -1;
+    defer dir.free();
+    return __wasilibc_nocwd_mkdirat_nomode(dir.fd, dir.path);
 }
 
 fn opendirImpl(dirname: [*:0]const u8) callconv(.c) ?*anyopaque {
-    var relative_path: [*:0]u8 = undefined;
-    const dirfd = findRelpath(dirname, &relative_path);
-    if (dirfd == -1) {
-        std.c._errno().* = ENOENT;
-        return null;
-    }
-    defer freeRelpath(relative_path);
-    return __wasilibc_nocwd_opendirat(dirfd, relative_path);
+    var dir: Relpath = undefined;
+    if (!dir.find(dirname)) return null;
+    defer dir.free();
+    return __wasilibc_nocwd_opendirat(dir.fd, dir.path);
 }
 
-fn scandirImpl(dir: [*:0]const u8, namelist: *?*anyopaque, filter: ?*const anyopaque, compar: ?*const anyopaque) callconv(.c) c_int {
-    var relative_path: [*:0]u8 = undefined;
-    const dirfd = findRelpath(dir, &relative_path);
-    if (dirfd == -1) {
-        std.c._errno().* = ENOENT;
-        return -1;
-    }
-    defer freeRelpath(relative_path);
-    return __wasilibc_nocwd_scandirat(dirfd, relative_path, namelist, filter, compar);
+fn scandirImpl(path: [*:0]const u8, namelist: *?*anyopaque, filter: ?*const anyopaque, compar: ?*const anyopaque) callconv(.c) c_int {
+    var dir: Relpath = undefined;
+    if (!dir.find(path)) return -1;
+    defer dir.free();
+    return __wasilibc_nocwd_scandirat(dir.fd, dir.path, namelist, filter, compar);
 }
 
 fn symlinkImpl(target: [*:0]const u8, linkpath: [*:0]const u8) callconv(.c) c_int {
-    var relative_path: [*:0]u8 = undefined;
-    const dirfd = findRelpath(linkpath, &relative_path);
-    if (dirfd == -1) {
-        std.c._errno().* = ENOENT;
-        return -1;
-    }
-    defer freeRelpath(relative_path);
-    return __wasilibc_nocwd_symlinkat(target, dirfd, relative_path);
+    var dir: Relpath = undefined;
+    if (!dir.find(linkpath)) return -1;
+    defer dir.free();
+    return __wasilibc_nocwd_symlinkat(target, dir.fd, dir.path);
 }
 
 fn linkImpl(old: [*:0]const u8, new_path: [*:0]const u8) callconv(.c) c_int {
@@ -1138,19 +1107,13 @@ fn linkImpl(old: [*:0]const u8, new_path: [*:0]const u8) callconv(.c) c_int {
 }
 
 fn renameImpl(old: [*:0]const u8, new_path: [*:0]const u8) callconv(.c) c_int {
-    var old_relative: [*:0]u8 = undefined;
-    const old_dirfd = findRelpathAlt(old, &old_relative);
-    if (old_dirfd != -1) {
-        defer freeRelpath(old_relative);
-        var new_relative: [*:0]u8 = undefined;
-        const new_dirfd = findRelpath(new_path, &new_relative);
-        if (new_dirfd != -1) {
-            defer freeRelpath(new_relative);
-            return __wasilibc_nocwd_renameat(old_dirfd, old_relative, new_dirfd, new_relative);
-        }
-    }
-    std.c._errno().* = ENOENT;
-    return -1;
+    var old_dir: Relpath = undefined;
+    if (!old_dir.findIn(&shared_old_path_buffer, old)) return -1;
+    defer old_dir.free();
+    var new_dir: Relpath = undefined;
+    if (!new_dir.find(new_path)) return -1;
+    defer new_dir.free();
+    return __wasilibc_nocwd_renameat(old_dir.fd, old_dir.path, new_dir.fd, new_dir.path);
 }
 
 fn chmodImpl(_: [*:0]const u8, _: c_uint) callconv(.c) c_int {
@@ -1175,96 +1138,62 @@ fn fstatvfsImpl(_: c_int, _: *anyopaque) callconv(.c) c_int {
 }
 
 fn wasilibcAccessImpl(path: [*:0]const u8, mode: c_int, flags: c_int) callconv(.c) c_int {
-    var relative_path: [*:0]u8 = undefined;
-    const dirfd = findRelpath(path, &relative_path);
-    if (dirfd == -1) {
-        std.c._errno().* = ENOENT;
-        return -1;
-    }
-    defer freeRelpath(relative_path);
-    return __wasilibc_nocwd_faccessat(dirfd, relative_path, mode, flags);
+    var dir: Relpath = undefined;
+    if (!dir.find(path)) return -1;
+    defer dir.free();
+    return __wasilibc_nocwd_faccessat(dir.fd, dir.path, mode, flags);
 }
 
 fn wasilibcUtimensImpl(path: [*:0]const u8, times: ?*const anyopaque, flags: c_int) callconv(.c) c_int {
-    var relative_path: [*:0]u8 = undefined;
-    const dirfd = findRelpath(path, &relative_path);
-    if (dirfd == -1) {
-        std.c._errno().* = ENOENT;
-        return -1;
-    }
-    defer freeRelpath(relative_path);
-    return __wasilibc_nocwd_utimensat(dirfd, relative_path, times, flags);
+    var dir: Relpath = undefined;
+    if (!dir.find(path)) return -1;
+    defer dir.free();
+    return __wasilibc_nocwd_utimensat(dir.fd, dir.path, times, flags);
 }
 
 fn wasilibcStatImpl(path: [*:0]const u8, st: *Stat, flags: c_int) callconv(.c) c_int {
-    var relative_path: [*:0]u8 = undefined;
-    const dirfd = findRelpath(path, &relative_path);
-    if (dirfd == -1) {
-        std.c._errno().* = ENOENT;
-        return -1;
-    }
-    defer freeRelpath(relative_path);
-    return __wasilibc_nocwd_fstatat(dirfd, relative_path, st, flags);
+    var dir: Relpath = undefined;
+    if (!dir.find(path)) return -1;
+    defer dir.free();
+    return __wasilibc_nocwd_fstatat(dir.fd, dir.path, st, flags);
 }
 
 fn wasilibcLinkImpl(oldpath: [*:0]const u8, newpath: [*:0]const u8, flags: c_int) callconv(.c) c_int {
-    var old_relative: [*:0]u8 = undefined;
-    const old_dirfd = findRelpathAlt(oldpath, &old_relative);
-    if (old_dirfd != -1) {
-        defer freeRelpath(old_relative);
-        var new_relative: [*:0]u8 = undefined;
-        const new_dirfd = findRelpath(newpath, &new_relative);
-        if (new_dirfd != -1) {
-            defer freeRelpath(new_relative);
-            return __wasilibc_nocwd_linkat(old_dirfd, old_relative, new_dirfd, new_relative, flags);
-        }
-    }
-    std.c._errno().* = ENOENT;
-    return -1;
+    var old_dir: Relpath = undefined;
+    if (!old_dir.findIn(&shared_old_path_buffer, oldpath)) return -1;
+    defer old_dir.free();
+    var new_dir: Relpath = undefined;
+    if (!new_dir.find(newpath)) return -1;
+    defer new_dir.free();
+    return __wasilibc_nocwd_linkat(old_dir.fd, old_dir.path, new_dir.fd, new_dir.path, flags);
 }
 
 fn wasilibcLinkOldatImpl(olddirfd: c_int, oldpath: [*:0]const u8, newpath: [*:0]const u8, flags: c_int) callconv(.c) c_int {
-    var new_relative: [*:0]u8 = undefined;
-    const new_dirfd = findRelpath(newpath, &new_relative);
-    if (new_dirfd == -1) {
-        std.c._errno().* = ENOENT;
-        return -1;
-    }
-    defer freeRelpath(new_relative);
-    return __wasilibc_nocwd_linkat(olddirfd, oldpath, new_dirfd, new_relative, flags);
+    var new_dir: Relpath = undefined;
+    if (!new_dir.find(newpath)) return -1;
+    defer new_dir.free();
+    return __wasilibc_nocwd_linkat(olddirfd, oldpath, new_dir.fd, new_dir.path, flags);
 }
 
 fn wasilibcLinkNewatImpl(oldpath: [*:0]const u8, newdirfd: c_int, newpath: [*:0]const u8, flags: c_int) callconv(.c) c_int {
-    var old_relative: [*:0]u8 = undefined;
-    const old_dirfd = findRelpath(oldpath, &old_relative);
-    if (old_dirfd == -1) {
-        std.c._errno().* = ENOENT;
-        return -1;
-    }
-    defer freeRelpath(old_relative);
-    return __wasilibc_nocwd_linkat(old_dirfd, old_relative, newdirfd, newpath, flags);
+    var old_dir: Relpath = undefined;
+    if (!old_dir.find(oldpath)) return -1;
+    defer old_dir.free();
+    return __wasilibc_nocwd_linkat(old_dir.fd, old_dir.path, newdirfd, newpath, flags);
 }
 
 fn wasilibcRenameOldatImpl(fromdirfd: c_int, from: [*:0]const u8, to: [*:0]const u8) callconv(.c) c_int {
-    var to_relative: [*:0]u8 = undefined;
-    const to_dirfd = findRelpath(to, &to_relative);
-    if (to_dirfd == -1) {
-        std.c._errno().* = ENOENT;
-        return -1;
-    }
-    defer freeRelpath(to_relative);
-    return __wasilibc_nocwd_renameat(fromdirfd, from, to_dirfd, to_relative);
+    var to_dir: Relpath = undefined;
+    if (!to_dir.find(to)) return -1;
+    defer to_dir.free();
+    return __wasilibc_nocwd_renameat(fromdirfd, from, to_dir.fd, to_dir.path);
 }
 
 fn wasilibcRenameNewatImpl(from: [*:0]const u8, todirfd: c_int, to: [*:0]const u8) callconv(.c) c_int {
-    var from_relative: [*:0]u8 = undefined;
-    const from_dirfd = findRelpath(from, &from_relative);
-    if (from_dirfd == -1) {
-        std.c._errno().* = ENOENT;
-        return -1;
-    }
-    defer freeRelpath(from_relative);
-    return __wasilibc_nocwd_renameat(from_dirfd, from_relative, todirfd, to);
+    var from_dir: Relpath = undefined;
+    if (!from_dir.find(from)) return -1;
+    defer from_dir.free();
+    return __wasilibc_nocwd_renameat(from_dir.fd, from_dir.path, todirfd, to);
 }
 
 // =========================================================================
@@ -1584,39 +1513,31 @@ const Timeval = extern struct { tv_sec: i64, tv_usec: i64 };
 const Timespec = extern struct { tv_sec: i64, tv_nsec: i64 };
 
 fn utimeImpl(path: [*:0]const u8, times: ?*const Utimbuf) callconv(.c) c_int {
-    var relative_path: [*:0]u8 = undefined;
-    const dirfd = findRelpath(path, &relative_path);
-    if (dirfd == -1) {
-        std.c._errno().* = ENOENT;
-        return -1;
-    }
-    defer freeRelpath(relative_path);
+    var dir: Relpath = undefined;
+    if (!dir.find(path)) return -1;
+    defer dir.free();
     if (times) |t| {
         var ts: [2]Timespec = .{
             .{ .tv_sec = t.actime, .tv_nsec = 0 },
             .{ .tv_sec = t.modtime, .tv_nsec = 0 },
         };
-        return __wasilibc_nocwd_utimensat(dirfd, relative_path, @ptrCast(&ts), 0);
+        return __wasilibc_nocwd_utimensat(dir.fd, dir.path, @ptrCast(&ts), 0);
     }
-    return __wasilibc_nocwd_utimensat(dirfd, relative_path, null, 0);
+    return __wasilibc_nocwd_utimensat(dir.fd, dir.path, null, 0);
 }
 
 fn utimesImpl(path: [*:0]const u8, times: ?*const [2]Timeval) callconv(.c) c_int {
-    var relative_path: [*:0]u8 = undefined;
-    const dirfd = findRelpath(path, &relative_path);
-    if (dirfd == -1) {
-        std.c._errno().* = ENOENT;
-        return -1;
-    }
-    defer freeRelpath(relative_path);
+    var dir: Relpath = undefined;
+    if (!dir.find(path)) return -1;
+    defer dir.free();
     if (times) |t| {
         var ts: [2]Timespec = .{
             .{ .tv_sec = t[0].tv_sec, .tv_nsec = t[0].tv_usec * 1000 },
             .{ .tv_sec = t[1].tv_sec, .tv_nsec = t[1].tv_usec * 1000 },
         };
-        return __wasilibc_nocwd_utimensat(dirfd, relative_path, @ptrCast(&ts), 0);
+        return __wasilibc_nocwd_utimensat(dir.fd, dir.path, @ptrCast(&ts), 0);
     }
-    return __wasilibc_nocwd_utimensat(dirfd, relative_path, null, 0);
+    return __wasilibc_nocwd_utimensat(dir.fd, dir.path, null, 0);
 }
 
 // =========================================================================

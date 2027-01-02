@@ -351,6 +351,7 @@ static void test_chdir(void) {
     CHECK(mkdir("..b", 0777) == 0 && mkdir("c..", 0777) == 0);
     check_chdir("..b", "/folder2/cwd/./inner/..b");
     check_chdir("../c../", "/folder2/cwd/./inner/c..");
+    CHECK_FAILS(rmdir("./."), EINVAL);
     check_chdir_fails("../missing/..", ENOENT);
     check_chdir_fails("missing/../..", ENOENT);
     check_chdir_fails("../../file/..", ENOTDIR);
@@ -400,7 +401,7 @@ static void test_access_modes(void) {
     check_access_mode("/files", O_RDONLY);
 }
 
-/// In folders that the program opened itself, `openat` has to open files as in `/files`.
+/// In folders that the program opened itself, `openat` and `faccessat` have to work as in `/files`.
 static void test_opened_folders(void) {
     static const int flags[] = {O_RDONLY | O_DIRECTORY, O_SEARCH | O_DIRECTORY};
     CHECK(mkdir("/files/opened", 0777) == 0 && mkdir("/files/opened/inner", 0777) == 0);
@@ -420,6 +421,8 @@ static void test_opened_folders(void) {
         fd = openat(inner, "file", O_RDONLY);
         CHECK(fd >= 0 && read(fd, buffer, 8) == 6 && memcmp(buffer, "123467", 6) == 0);
         CHECK_FAILS(write(fd, "x", 1), EBADF);
+        CHECK(faccessat(inner, "file", R_OK | W_OK, 0) == 0 && faccessat(folder, "inner", R_OK | W_OK, 0) == 0);
+        CHECK_FAILS(faccessat(inner, "missing", W_OK, 0), ENOENT);
         CHECK(close(fd) == 0 && close(inner) == 0 && close(folder) == 0);
     }
 }
