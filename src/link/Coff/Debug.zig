@@ -1,11 +1,12 @@
-//! The debug information (DWARF) for the Zig code in an image.
+//! The debug information (DWARF) for the Zig code in an image or an object.
 //!
 //! `Dwarf` generates it together with the code, and in an incremental update, only for what changes. The
 //! program itself does not need these sections. So what depends on the place of something waits for `flush`,
 //! when nothing moves any more: addresses, offsets into other sections, and what fills unused space.
 //!
 //! That is also why the relocations are not in `Coff.relocs`. The loader would have to read the sections to
-//! apply those, and a reference to an extern from here must not import it.
+//! apply those, and a reference to an extern from here must not import it. An object gets its table of
+//! relocations in `flush`, too.
 
 dwarf: Dwarf,
 sections: std.enums.EnumArray(Section, MappedFile.Node.Index),
@@ -82,11 +83,13 @@ pub fn deinit(debug: *Debug, gpa: std.mem.Allocator) void {
     debug.* = undefined;
 }
 
-/// Adds the sections if the image gets debug information.
+/// Adds the sections if the output gets debug information.
 pub fn prelink(coff: *Coff) Error!void {
     const comp = coff.base.comp;
     const gpa = comp.gpa;
-    if (!coff.isImage() or comp.zcu == null or comp.config.use_llvm) return;
+    if (comp.zcu == null or comp.config.use_llvm) return;
+    // Objects for other CPUs only have data, see `Config.resolve`.
+    if (coff.targetLoad(&coff.headerPtr().machine) != .AMD64) return;
     const format = switch (comp.config.debug_format) {
         .dwarf => |format| format,
         .strip, .code_view => return,
@@ -150,10 +153,18 @@ pub fn addSection(coff: *Coff, name: Coff.String) Error!MappedFile.Node.Index {
     const mf = &coff.mf;
     const si = try coff.addSection(name, .{
         .CNT_INITIALIZED_DATA = true,
+        // In an image, the parts from different objects must directly follow each other.
+        .ALIGN = if (coff.isImage()) .NONE else .@"1BYTES",
         .MEM_DISCARDABLE = true,
         .MEM_READ = true,
     });
     coff.nodes.set(@backingInt(si.node(coff)), .{ .debug_section = si });
+
+    const header = coff.headerPtr();
+    var flags = coff.targetLoad(&header.flags);
+    flags.DEBUG_STRIPPED = false;
+    coff.targetStore(&header.flags, flags);
+    if (!coff.isImage()) return si.node(coff);
 
     // The name does not fit into the header of the section, so that refers to a string table. It follows
     // the symbol table, which is empty.
@@ -177,11 +188,6 @@ pub fn addSection(coff: *Coff, name: Coff.String) Error!MappedFile.Node.Index {
     const header_name = &si.get(coff).section_number.header(coff).name;
     @memset(header_name, 0);
     _ = std.mem.print(header_name, "/{d}", .{offset}) catch unreachable;
-
-    const header = coff.headerPtr();
-    var flags = coff.targetLoad(&header.flags);
-    flags.DEBUG_STRIPPED = false;
-    coff.targetStore(&header.flags, flags);
     return si.node(coff);
 }
 
@@ -611,6 +617,21 @@ pub fn prepareFlush(debug: *Debug, coff: *Coff, tid: Zcu.PerThread.Id) Error!voi
     dwarf.line_refs.apply(dwarf, &coff.mf);
 }
 
+/// Makes space for the relocations of an object. None can be added after this.
+pub fn placeRelocations(debug: *Debug, coff: *Coff) Error!void {
+    if (coff.isImage()) return;
+    var counts: std.enums.EnumArray(Section, u32) = .initFill(0);
+    for (coff.nodes.items(.tags), 0..) |tag, node_index| {
+        if (tag != .debug_node) continue;
+        var ri = coff.nodes.get(node_index).debug_node;
+        if (ri == .none) continue;
+        const count = counts.getPtr(debug.sectionOf(coff, @fromBackingInt(@intCast(node_index))));
+        while (ri != .none) : (ri = ri.get(debug).next) count.* += 1;
+    }
+    for (std.enums.values(Section)) |section|
+        try coff.resizeRelocationTable(debug.sectionNumber(coff, section), counts.get(section));
+}
+
 /// Everything in the image must be at its final address, and all nodes at their final offsets.
 pub fn flush(debug: *Debug, coff: *Coff) void {
     coff.mf.nodes_lock.lock();
@@ -643,17 +664,36 @@ pub fn flush(debug: *Debug, coff: *Coff) void {
     }
 
     debug.resolveExterns(coff);
+    const is_image = coff.isImage();
+    // How many relocations of each section are in the table.
+    var counts: std.enums.EnumArray(Section, u32) = .initFill(0);
     for (coff.nodes.items(.tags), 0..) |tag, node_index| {
         if (tag != .debug_node) continue;
         var ri = coff.nodes.get(node_index).debug_node;
         if (ri == .none) continue;
         const ni: MappedFile.Node.Index = @fromBackingInt(@intCast(node_index));
         const slice = ni.slice(&coff.mf);
+        const section = debug.sectionOf(coff, ni);
+        const node_offset = sectionOffset(coff, ni);
         while (ri != .none) {
             const reloc = ri.get(debug);
-            const value, const size = switch (reloc.target) {
-                .node => |target_ni| .{ sectionOffset(coff, target_ni), dwarf.secOffsetSize() },
-                .symbol => |target_si| .{ symbolValue(coff, target_si), @backingInt(dwarf.address_size) },
+            const size = switch (reloc.target) {
+                .node => dwarf.secOffsetSize(),
+                .symbol => @backingInt(dwarf.address_size),
+            };
+            const value = if (is_image) switch (reloc.target) {
+                .node => |target_ni| sectionOffset(coff, target_ni),
+                .symbol => |target_si| symbolValue(coff, target_si),
+            } else value: {
+                const target = debug.objectTarget(coff, reloc.target) orelse break :value 0;
+                const count = counts.getPtr(section);
+                count.* += 1;
+                const sri: Coff.Section.RelocationIndex = @fromBackingInt(count.*);
+                const entry = sri.entry(coff, debug.sectionNumber(coff, section)).?;
+                coff.targetStore(&entry.virtual_address, @intCast(node_offset + reloc.offset));
+                coff.targetStore(&entry.symbol_table_index, target.si.sti(coff).unwrap().?);
+                coff.targetStore(&entry.type, @backingInt(target.type));
+                break :value target.offset;
             };
             const bytes = slice[reloc.offset..][0..size];
             switch (size) {
@@ -664,6 +704,9 @@ pub fn flush(debug: *Debug, coff: *Coff) void {
             ri = reloc.next;
         }
     }
+    if (is_image) return;
+    for (std.enums.values(Section)) |section|
+        coff.setNumRelocations(debug.sectionNumber(coff, section), counts.get(section));
 }
 
 /// The space from the start of a node to the start of the next one.
@@ -754,6 +797,54 @@ pub fn sectionOffset(coff: *Coff, ni: MappedFile.Node.Index) u64 {
     return section_offset;
 }
 
+fn sectionOf(debug: *const Debug, coff: *Coff, ni: MappedFile.Node.Index) Section {
+    var section_ni = ni;
+    while (coff.getNode(section_ni) != .debug_section) section_ni = section_ni.parent(&coff.mf).unwrap().?;
+    return for (std.enums.values(Section)) |section| {
+        if (debug.sections.get(section) == section_ni) break section;
+    } else unreachable;
+}
+
+fn sectionNumber(debug: *const Debug, coff: *Coff, section: Section) Symbol.SectionNumber {
+    return coff.getNode(debug.sections.get(section)).debug_section.get(coff).section_number;
+}
+
+/// What a relocation in an object refers to, or `null` if the address is 0. LLD does not allow a relocation
+/// that does nothing.
+fn objectTarget(debug: *const Debug, coff: *Coff, target: Reloc.Target) ?struct {
+    /// It has an entry in the symbol table.
+    si: Symbol.Index,
+    offset: u64,
+    /// The linker writes an address into all 8 bytes, and the offset in a section into the first 4. The
+    /// others are zero, so this is also right for a field of 8 bytes.
+    type: std.coff.IMAGE.REL.AMD64,
+} {
+    switch (target) {
+        .node => |ni| return .{
+            .si = debug.sectionNumber(coff, debug.sectionOf(coff, ni)).symbol(coff),
+            .offset = sectionOffset(coff, ni),
+            .type = .SECREL,
+        },
+        .symbol => |si| {
+            const sym = si.get(coff);
+            if (sym.ni != .none) return .{
+                .si = sym.section_number.symbol(coff),
+                .offset = coff.computeSymbolSectionOffset(sym, .image),
+                .type = if (std.mem.startsWith(u8, sym.section_number.name(coff).toSlice(coff), ".tls"))
+                    .SECREL
+                else
+                    .ADDR64,
+            };
+            // Like in an image, debug information alone must not make the linker look for an extern.
+            if (sym.gmi != .none) {
+                const global_si = sym.gmi.symbol(coff);
+                if (global_si.sti(coff) != .none) return .{ .si = global_si, .offset = 0, .type = .ADDR64 };
+            }
+            return null;
+        },
+    }
+}
+
 /// What is not in the image has the address 0.
 pub fn symbolValue(coff: *Coff, si: Symbol.Index) u64 {
     const sym = si.get(coff);
@@ -774,6 +865,7 @@ fn resolveExterns(debug: *Debug, coff: *Coff) void {
     for (debug.externs.keys(), debug.externs.values()) |nav_index, si| {
         const sym = si.get(coff);
         sym.ni = .none;
+        sym.gmi = .none;
         const nav = ip.getNav(nav_index);
         if (nav.resolved == null) continue;
         const @"extern" = nav.getExtern(ip) orelse continue;
@@ -782,6 +874,7 @@ fn resolveExterns(debug: *Debug, coff: *Coff) void {
         sym.ni = global_sym.ni;
         sym.rva = global_sym.rva;
         sym.section_number = global_sym.section_number;
+        sym.gmi = global_sym.gmi;
     }
 }
 

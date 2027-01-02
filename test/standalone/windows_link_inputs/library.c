@@ -8,4 +8,7 @@ __attribute__((weak)) int shared(void) { return common; }
 __attribute__((section(".CRT$XLB"), used)) static void *writable;
 __attribute__((section(".CRT$XLC"), used)) static void *const read_only;
 
-int NAME(void) { return shared() + common; }
+// The object is smaller than this.
+static volatile char uninitialized[1 << 20];
+
+int NAME(void) { return shared() + common + uninitialized[common]; }

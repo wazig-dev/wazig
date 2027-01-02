@@ -283,8 +283,13 @@ const Module = struct {
                 const module = pdb.getModule(mod_index) catch |err| switch (err) {
                     error.InvalidDebugInfo,
                     error.MissingDebugInfo,
-                    error.OutOfMemory,
-                    => |e| return e,
+                    => |e| {
+                        // The object has no CodeView, for example if it is from GCC or from the self-hosted
+                        // backend. LLD keeps its DWARF in the image.
+                        if (di.dwarf != null) break :pdb;
+                        return e;
+                    },
+                    error.OutOfMemory => |e| return e,
 
                     error.ReadFailed,
                     error.EndOfStream,

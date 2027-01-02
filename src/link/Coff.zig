@@ -55,6 +55,9 @@ input_symbols: std.ArrayList(struct { si: Symbol.Index, name: String }),
 input_sections: std.ArrayList(Node.InputSection),
 input_section_pending_index: u32,
 inputs_complete: bool,
+/// The addresses in the image, or the sizes in the object, do not fit any more, see `checkSize`. Sections don't
+/// get smaller, so this is also true for all later incremental updates.
+too_large: bool,
 exports_complete: bool,
 /// The symbols which `updateExports` gave aliases. See `Symbol.Extra.next_alias_si`.
 exported_symbols: std.ArrayList(Symbol.Index),
@@ -227,7 +230,7 @@ pub const Node = union(enum) {
 
     image_section: Symbol.Index,
 
-    /// Images only. The program does not need it, so it can move without a change to anything else.
+    /// The program does not need it, so it can move without a change to anything else.
     debug_section: Symbol.Index,
     /// The value is the first relocation in the node.
     debug_node: Debug.Reloc.Index,
@@ -1284,6 +1287,7 @@ pub const Reloc = extern struct {
     };
 
     pub fn apply(reloc: *Reloc, coff: *Coff) !void {
+        if (coff.too_large) return;
         const loc_sym = reloc.loc.get(coff);
 
         const loc_sym_ni = loc_sym.ni.unwrap() orelse return;
@@ -1745,6 +1749,7 @@ fn create(
         .input_sections = .empty,
         .input_section_pending_index = 0,
         .inputs_complete = false,
+        .too_large = false,
         .exports_complete = false,
         .exported_symbols = .empty,
         .pending_special_symbol = .entry,
@@ -3369,8 +3374,8 @@ fn flushSymbolTableEntry(coff: *Coff, index: u32) !void {
                         .NULL,
                 };
             } else blk: switch (coff.getNode(sym.ni.unwrap().?)) {
-                .image_section => .{
-                    try coff.getOrPutSymbolName(.{ .slice = &sym.section_number.header(coff).name }),
+                .image_section, .debug_section => .{
+                    try coff.getOrPutSymbolName(.{ .string = sym.section_number.name(coff) }),
                     1,
                     .NULL,
                 },
@@ -3479,7 +3484,7 @@ fn flushSymbolTableEntry(coff: *Coff, index: u32) !void {
 
                 break :aux_init;
             } else switch (coff.getNode(sym.ni.unwrap().?)) {
-                .image_section => |sec_si| {
+                .image_section, .debug_section => |sec_si| {
                     assert(si == sec_si);
                     const header = sym.section_number.header(coff);
                     const aux_ptr = coff.symbolTableSectionAuxEntryPtr(sti.*).?;
@@ -3520,7 +3525,7 @@ fn flushSymbolTableEntry(coff: *Coff, index: u32) !void {
         .ABSOLUTE => sym.rva,
         .DEBUG => unreachable,
         else => switch (coff.getNode(sym.ni.unwrap().?)) {
-            .image_section => 0,
+            .image_section, .debug_section => 0,
             else => coff.computeSymbolSectionOffset(sym, .image),
         },
     });
@@ -3664,7 +3669,14 @@ pub fn addSection(coff: *Coff, name: String, flags: std.coff.SectionHeader.Flags
             ),
         }
     } else {
-        (try coff.getOrPutSymbolName(.{ .string = name })).store(coff, &section.name);
+        switch (try coff.getOrPutSymbolName(.{ .string = name })) {
+            .short => |short| section.name = short,
+            .long => |index| {
+                @memset(&section.name, 0);
+                _ = std.mem.print(&section.name, "/{d}", .{@backingInt(index)}) catch
+                    return coff.base.comp.link_diags.fail("the names in this object are too long", .{});
+            },
+        }
         try coff.pendingSymbolTableEntry(si);
     }
 
@@ -3998,22 +4010,46 @@ fn flushSectionAlignments(coff: *Coff) !void {
     }
 }
 
-fn flushNumRelocations(coff: *Coff, sn: Symbol.SectionNumber) void {
+pub fn resizeRelocationTable(coff: *Coff, sn: Symbol.SectionNumber, num_relocations: u32) Error!void {
+    const gpa = coff.base.comp.gpa;
     const section = sn.section(coff);
+    const size = (@as(u64, num_relocations) + 1) * std.coff.Relocation.sizeOf();
+    if (section.relocation_table_ni.unwrap()) |relocation_table_ni| {
+        try relocation_table_ni.resizeLeaf(gpa, &coff.mf, size);
+    } else if (num_relocations > 0) {
+        try coff.nodes.ensureUnusedCapacity(gpa, 1);
+        section.relocation_table_ni = .wrap(try coff.sectionParent().addFloatingChild(gpa, &coff.mf, .{
+            .size = size,
+            .alignment = .@"2",
+            .moved = true,
+            .resized = true,
+        }));
+        coff.nodes.appendAssumeCapacity(.{ .relocation_table = sn });
+    }
+    coff.setNumRelocations(sn, num_relocations);
+}
+
+/// The table must have enough space.
+pub fn setNumRelocations(coff: *Coff, sn: Symbol.SectionNumber, num_relocations: u32) void {
+    const section = sn.section(coff);
+    section.num_relocations = num_relocations;
+    if (section.relocation_table_ni == .none) return;
     const header = sn.header(coff);
     const header_num: u16 = @intCast(@min(section.num_relocations, std.math.maxInt(u16)));
     coff.targetStore(&header.number_of_relocations, header_num);
     if (coff.symbolTableSectionAuxEntryPtr(sn.symbol(coff).sti(coff))) |aux_ptr|
         coff.targetStore(&aux_ptr.number_of_relocations, header_num);
 
-    if (!section.hasExtendedRelocations()) return;
-    const table_ni = section.relocation_table_ni.unwrap().?;
-    const num_entry: *align(2) std.coff.Relocation = @ptrCast(@alignCast(table_ni.slice(&coff.mf)));
-    coff.targetStore(&num_entry.virtual_address, section.num_relocations + 1);
+    const is_extended = section.hasExtendedRelocations();
+    if (is_extended) {
+        const table_ni = section.relocation_table_ni.unwrap().?;
+        const num_entry: *align(2) std.coff.Relocation = @ptrCast(@alignCast(table_ni.slice(&coff.mf)));
+        coff.targetStore(&num_entry.virtual_address, section.num_relocations + 1);
+    }
 
     var flags = coff.targetLoad(&header.flags);
-    if (flags.LNK_NRELOC_OVFL) return;
-    flags.LNK_NRELOC_OVFL = true;
+    if (flags.LNK_NRELOC_OVFL == is_extended) return;
+    flags.LNK_NRELOC_OVFL = is_extended;
     coff.targetStore(&header.flags, flags);
     coff.flushRelocationTableMoved(sn);
 }
@@ -4047,7 +4083,6 @@ fn addRelocAssumeCapacity(
     addend: RelocAddend,
     @"type": Reloc.Type,
 ) !void {
-    const gpa = coff.base.comp.gpa;
     const target = target_si.get(coff);
 
     const ri: Reloc.Index = @fromBackingInt(@intCast(coff.relocs.items.len));
@@ -4085,22 +4120,7 @@ fn addRelocAssumeCapacity(
                 //       free reloc, then we can use the existing (cleared) .sri on the reloc
 
                 const section = loc_sn.section(coff);
-                section.num_relocations += 1;
-                const new_size = (section.num_relocations + 1) * std.coff.Relocation.sizeOf();
-
-                if (section.relocation_table_ni.unwrap()) |relocation_table_ni| {
-                    try relocation_table_ni.resizeLeaf(gpa, &coff.mf, new_size);
-                } else {
-                    section.relocation_table_ni = .wrap(try coff.sectionParent().addFloatingChild(gpa, &coff.mf, .{
-                        .size = new_size,
-                        .alignment = .@"2",
-                        .moved = true,
-                        .resized = true,
-                    }));
-                    coff.nodes.appendAssumeCapacity(.{ .relocation_table = loc_sn });
-                }
-
-                coff.flushNumRelocations(loc_sn);
+                try coff.resizeRelocationTable(loc_sn, section.num_relocations + 1);
 
                 // TODO: These need to allocate from a free list, once deleting relocs from the table is supported
                 break :blk @fromBackingInt(@intCast(section.num_relocations));
@@ -4482,7 +4502,9 @@ fn loadObject(
                     section_name_slice,
                 });
 
-            if (section.header.pointer_to_raw_data + section.header.size_of_raw_data > fl.size)
+            // Uninitialized data only has a size.
+            if (!section.header.flags.CNT_UNINITIALIZED_DATA and
+                @as(u64, section.header.pointer_to_raw_data) + section.header.size_of_raw_data > fl.size)
                 return diags.failParse(path, "bad raw data location in section {d} `{s}`", .{
                     section_i,
                     section_name_slice,
@@ -5119,13 +5141,14 @@ fn loadObject(
         const sym = section.si.get(coff);
         sym.ni = .wrap(ni);
         sym.section_number = section.parent_si.get(coff).section_number;
+        try coff.checkSectionSize(sym.section_number);
 
         coff.input_sections.addOneAssumeCapacity().* = .{
             .ioi = ioi,
             .si = section.si,
             .file_location = .{
                 .offset = fl.offset + section.header.pointer_to_raw_data,
-                .size = section.header.size_of_raw_data,
+                .size = if (section.header.flags.CNT_UNINITIALIZED_DATA) 0 else section.header.size_of_raw_data,
             },
             .first_li = @fromBackingInt(@intCast(coff.input_symbols.items.len)),
             .crc = section.comdat_crc,
@@ -6061,6 +6084,7 @@ fn updateNavInner(coff: *Coff, pt: Zcu.PerThread, nav_index: InternPool.Nav.Inde
     const nav = ip.getNav(nav_index);
     if (ip.indexToKey(nav.resolved.?.value) == .@"extern") return;
     if (!Type.fromInterned(nav.resolved.?.type).hasRuntimeBits(zcu)) return;
+    try coff.checkSize(Type.fromInterned(nav.resolved.?.type).abiSize(zcu));
 
     const nmi = try coff.navMapIndex(zcu, nav_index);
     const si = nmi.symbol(coff);
@@ -6094,6 +6118,7 @@ fn updateNavInner(coff: *Coff, pt: Zcu.PerThread, nav_index: InternPool.Nav.Inde
         };
 
         si.get(coff).setSize(coff, @intCast(nw.interface.end));
+        try coff.checkSectionSize(si.get(coff).section_number);
         try si.applyLocationRelocs(coff);
     }
 
@@ -6638,6 +6663,13 @@ pub fn flush(
             .{coff.mf.io_err.?},
         ),
     };
+    if (coff.debug) |*debug| debug.placeRelocations(coff) catch |err| switch (err) {
+        else => |e| return e,
+        error.MappedFileIo => return comp.link_diags.fail(
+            "linker failed to write debug information: {t}",
+            .{coff.mf.io_err.?},
+        ),
+    };
     try coff.updateAddresses();
     while (try coff.idle()) {}
 
@@ -6692,8 +6724,6 @@ pub fn flush(
             ),
         };
         try coff.flushExceptionTable();
-        if (coff.debug) |*debug| debug.flush(coff);
-        try coff.input_debug.flush(coff);
     } else {
         try coff.flushSectionAlignments();
         try coff.flushObjectExceptionTable();
@@ -6706,6 +6736,9 @@ pub fn flush(
         };
         while (try coff.idle()) {}
     };
+
+    if (coff.debug) |*debug| debug.flush(coff);
+    try coff.input_debug.flush(coff);
 
     if (comp.emit_implib) |raw_emit_path| {
         const implib_path = try comp.resolveEmitPathFlush(arena, .artifact, raw_emit_path);
@@ -7144,7 +7177,7 @@ fn resolve(coff: *Coff) !bool {
 
             coff.pending_input = null;
             coff.flushInputMember(pending_iami) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
+                error.OutOfMemory, error.AlreadyReported => |e| return e,
                 else => |e| return comp.link_diags.fail(
                     "linker failed to load archive member '{f}{f}': {t}",
                     .{
@@ -7253,6 +7286,7 @@ pub fn idle(coff: *Coff) !bool {
     coff.mf.nodes_lock.lock();
     defer coff.mf.nodes_lock.unlock();
 
+    try coff.checkSize(0);
     const comp = coff.base.comp;
     task: {
         // TODO: Idle task for flushing obj into lib
@@ -8427,10 +8461,11 @@ fn flushResized(coff: *Coff, ni: MappedFile.Node.Index) !void {
             const sym = si.get(coff);
             const section_index = sym.section_number.toIndex();
             const section = &coff.sectionTableSlice()[section_index];
+            try coff.checkOutputSize(size);
             coff.targetStore(&section.size_of_raw_data, @intCast(size));
             if (coff.isImage() and size > coff.targetLoad(&section.virtual_size)) {
                 // Reserve more, so that the sections after this one don't have to move each time. But
-                // Windows can't load a program that needs more than 2 GiB of address space.
+                // there is a limit, see `max_image_size`.
                 const reserved_size = size + @min(size * 3, 64 * 1024 * 1024);
                 const virtual_size = std.mem.alignForward(
                     u32,
@@ -8438,7 +8473,7 @@ fn flushResized(coff: *Coff, ni: MappedFile.Node.Index) !void {
                     coff.optionalHeaderField(.section_alignment),
                 );
                 coff.targetStore(&section.virtual_size, virtual_size);
-                try coff.virtualSlide(section_index + 1, sym.rva + virtual_size);
+                try coff.virtualSlide(section_index + 1, @as(u64, sym.rva) + virtual_size);
             }
 
             if (!coff.isImage()) {
@@ -8450,13 +8485,20 @@ fn flushResized(coff: *Coff, ni: MappedFile.Node.Index) !void {
             const sym = si.get(coff);
             const section_index = sym.section_number.toIndex();
             const section = &coff.sectionTableSlice()[section_index];
+            try coff.checkOutputSize(size);
             coff.targetStore(&section.size_of_raw_data, @intCast(size));
+            if (!coff.isImage()) {
+                if (coff.symbolTableSectionAuxEntryPtr(si.sti(coff))) |aux_ptr|
+                    coff.targetStore(&aux_ptr.length, @intCast(size));
+                return;
+            }
+
             // It is cheap to move the sections after this one, so nothing is reserved. What reads debug
             // information takes everything up to the virtual size as a part of the contents.
             const virtual_size: u32 =
                 @intCast(coff.input_debug.sectionSize(coff, sym.section_number.name(coff)) orelse size);
             coff.targetStore(&section.virtual_size, virtual_size);
-            try coff.virtualSlide(section_index + 1, sym.rva + std.mem.alignForward(
+            try coff.virtualSlide(section_index + 1, @as(u64, sym.rva) + std.mem.alignForward(
                 u32,
                 virtual_size,
                 coff.optionalHeaderField(.section_alignment),
@@ -8660,15 +8702,52 @@ fn flushSectionMerge(coff: *Coff, index: u32) !void {
     }
 }
 
-fn virtualSlide(coff: *Coff, start_section_index: usize, start_rva: u32) !void {
+/// Windows can't load a program that needs more address space. Debug information counts, too.
+const max_image_size = 2 * 1024 * 1024 * 1024;
+
+fn maxSize(coff: *const Coff) u64 {
+    return if (coff.isImage()) max_image_size else std.math.maxInt(u32);
+}
+
+/// Checks the size of something before it is added.
+fn checkSize(coff: *Coff, size: u64) link.Error!void {
+    if (!coff.too_large and size <= coff.maxSize()) return;
+    const comp = coff.base.comp;
+    if (comp.link_diags.hasErrors()) return error.AlreadyReported;
+    if (!coff.isImage())
+        return comp.link_diags.fail("the object is too large: a section can only have up to 4 GiB", .{});
+    const has_debug_info = comp.config.debug_format == .dwarf;
+    var err = try comp.link_diags.addErrorWithNotes(1 + @as(usize, @intFromBool(has_debug_info)));
+    try err.addMsg("the {s} is too large: Windows only supports up to 2 GiB", .{
+        if (coff.isExe()) "program" else "DLL",
+    });
+    err.addNote("this includes what the linker reserves for the sections to grow, often a quarter of their size", .{});
+    if (has_debug_info) err.addNote("it also includes the debug information, which `-fstrip` leaves out", .{});
+    return error.AlreadyReported;
+}
+
+/// Checks the size of an output section, or of the image up to the end of one. If it is too large, addresses can be
+/// outside of what fits into a relocation.
+fn checkOutputSize(coff: *Coff, size: u64) link.Error!void {
+    if (size > coff.maxSize()) coff.too_large = true;
+    try coff.checkSize(size);
+}
+
+fn checkSectionSize(coff: *Coff, sn: Symbol.SectionNumber) link.Error!void {
+    _, const size = sn.symbol(coff).node(coff).location(&coff.mf).resolve(&coff.mf);
+    try coff.checkOutputSize(size);
+}
+
+fn virtualSlide(coff: *Coff, start_section_index: usize, start_rva: u64) !void {
     var rva = start_rva;
     for (
         coff.section_table.values()[start_section_index..],
         coff.sectionTableSlice()[start_section_index..],
     ) |*section, *header| {
+        try coff.checkOutputSize(rva);
         const section_sym = section.si.get(coff);
-        section_sym.rva = rva;
-        coff.targetStore(&header.virtual_address, rva);
+        section_sym.rva = @intCast(rva);
+        coff.targetStore(&header.virtual_address, @intCast(rva));
         const section_ni = section_sym.ni.unwrap().?;
         if (coff.getNode(section_ni) != .debug_section)
             try section_ni.childrenMoved(coff.base.comp.gpa, &coff.mf);
@@ -8678,6 +8757,7 @@ fn virtualSlide(coff: *Coff, start_section_index: usize, start_rva: u32) !void {
             coff.optionalHeaderField(.section_alignment),
         );
     }
+    try coff.checkOutputSize(rva);
     switch (coff.optionalHeaderPtr()) {
         inline else => |optional_header| coff.targetStore(
             &optional_header.size_of_image,
