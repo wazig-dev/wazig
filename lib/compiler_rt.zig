@@ -22,14 +22,65 @@ pub const std_options_debug_io: std.Io = if (builtin.is_test)
 else
     unreachable;
 
-pub inline fn symbol(comptime func: *const anyopaque, comptime name: []const u8) void {
+pub inline fn symbol(comptime func: anytype, comptime name: []const u8) void {
     // The function shouldn't be exported at all when testing compiler_rt.
     // Instead, we just need to reference the function so that it's compiled.
-    if (!builtin.is_test) @export(func, .{
+    if (!builtin.is_test) @export(if (comptime needsLlvmInt128(@TypeOf(func.*))) &LlvmInt128(func).call else func, .{
         .name = name,
         .linkage = if (ofmt_c) .strong else .weak,
         .visibility = .hidden,
     });
+}
+
+/// Whether LLVM calls this function in another way than `callconv(.c)`. On 32-bit x86 and Arm, `callconv(.c)` passes an
+/// `i128` like a struct of two `u64`, but LLVM has its own way.
+fn needsLlvmInt128(comptime Func: type) bool {
+    if (ofmt_c or (builtin.cpu.arch != .x86 and !builtin.cpu.arch.isArm())) return false;
+    const info = switch (@typeInfo(Func)) {
+        .@"fn" => |info| info,
+        else => return false,
+    };
+    return info.param_types.len > 0 and isInt128(info.param_types[0].?) and isInt128(info.return_type.?);
+}
+
+fn isInt128(comptime T: type) bool {
+    return T == i128 or T == u128;
+}
+
+fn LlvmInt128(comptime func: anytype) type {
+    const info = @typeInfo(@TypeOf(func.*)).@"fn";
+    const P = info.param_types;
+    const Int = info.return_type.?;
+    const cc: std.lang.CallingConvention, const Gap, const Result = switch (builtin.cpu.arch) {
+        // LLVM passes each `i128` at a multiple of 16 bytes from the first parameter, and that is the pointer to the
+        // result.
+        .x86 => .{ .c, extern struct { words: [3]u32 }, Int },
+        // LLVM expects the result in r0 to r3, and not in memory.
+        else => .{ .{ .arm_aapcs = .{} }, extern struct {}, @Vector(4, u32) },
+    };
+    const S = struct {
+        inline fn result(int: Int) Result {
+            return @as(*align(@alignOf(Int)) const Result, @ptrCast(&int)).*;
+        }
+    };
+    return switch (P.len) {
+        1 => struct {
+            fn call(_: Gap, a: P[0].?) callconv(cc) Result {
+                return S.result(func(a));
+            }
+        },
+        2 => struct {
+            fn call(_: Gap, a: P[0].?, b: P[1].?) callconv(cc) Result {
+                return S.result(func(a, b));
+            }
+        },
+        3 => struct {
+            fn call(_: Gap, a: P[0].?, b: P[1].?, c: P[2].?) callconv(cc) Result {
+                return S.result(func(a, b, c));
+            }
+        },
+        else => unreachable,
+    };
 }
 
 pub const test_safety = switch (builtin.zig_backend) {
