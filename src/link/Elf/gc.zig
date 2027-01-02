@@ -26,17 +26,20 @@ fn collectRoots(roots: *std.array_list.Managed(*Atom), elf_file: *Elf) !void {
         }
     }
 
-    for (elf_file.objects.items) |index| {
+    // No dynamic linker looks for the exports of a static program. A static PIE with `-rdynamic` has them in
+    // `.dynsym`, but they would only keep code that nothing uses, for example of libc.
+    if (!elf_file.base.isStatic()) for (elf_file.objects.items) |index| {
         const object = elf_file.file(index).?.object;
+        const first_global = object.first_global orelse continue;
         for (0..object.globals().len) |i| {
-            const ref = object.resolveSymbol(@intCast(i), elf_file);
+            const ref = object.resolveSymbol(@intCast(first_global + i), elf_file);
             const sym = elf_file.symbol(ref) orelse continue;
             if (sym.file(elf_file).?.index() != object.index) continue;
             if (sym.flags.@"export") {
                 try markSymbol(sym, roots, elf_file);
             }
         }
-    }
+    };
 
     const atomRoots = struct {
         fn atomRoots(file: File, rs: anytype, ef: *Elf) !void {
