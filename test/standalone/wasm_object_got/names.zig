@@ -4,11 +4,11 @@ const Second = enum { red, blue };
 var index: u8 = 1;
 
 export fn check() u32 {
-    const second: Second = @enumFromInt(index);
+    const second: Second = @fromBackingInt(@intCast(index));
     const err: anyerror = if (index == 1) error.Blue else error.Green;
     if (!equal(@tagName(second), "blue")) return 1;
     if (!equal(@errorName(err), "Blue")) return 2;
-    if (!equal(@tagName(@as(First, @enumFromInt(index - 1))), "red")) return 3;
+    if (!equal(@tagName(@as(First, @fromBackingInt(@intCast(index - 1)))), "red")) return 3;
     return 0;
 }
 

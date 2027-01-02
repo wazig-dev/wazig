@@ -147,7 +147,8 @@ pub const Case = struct {
             // Workaround for the build system not realizing objdump itself has changed
             run_step.has_side_effects = true;
 
-            const snapshot_update_path = run_step.captureStdOut(.{});
+            // The name is different for each snapshot because of https://github.com/wazig-dev/wazig/issues/757.
+            const snapshot_update_path = run_step.captureStdOut(.{ .basename = snapshot_name });
             update_step.addCopyFileToSource(snapshot_update_path, snapshot_sub_path);
         } else {
             run_step.addCheck(.{ .expect_stdout_snapshot = ctx.b.path(snapshot_sub_path) });

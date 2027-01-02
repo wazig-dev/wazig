@@ -312,7 +312,7 @@ noinline fn describe(contents: []Content, i: usize) u64 {
     const c = contents[i];
     contents[i] = .err;
     return switch (c) {
-        .flex => |f| f.name + @intFromEnum(f.kind) + @intFromBool(f.eq),
+        .flex => |f| f.name + @backingInt(f.kind) + @intFromBool(f.eq),
         .structure => |flat| switch (flat) {
             .func => |r| r,
             .app => |a| a.head + a.args,

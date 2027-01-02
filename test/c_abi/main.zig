@@ -18489,7 +18489,7 @@ fn ArrayTest(comptime T: type, comptime len: comptime_int) type {
 }
 
 test "structs of 1 to 16 bytes with one array" {
-    if (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    if (builtin.cpu.arch != .x86_64 and !builtin.cpu.arch.isAARCH64()) return error.SkipZigTest;
 
     inline for (1..17) |len| try ArrayTest(u8, len).run();
     inline for (1..9) |len| try ArrayTest(u16, len).run();

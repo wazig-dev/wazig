@@ -4,7 +4,7 @@ name: LLVM Compiler CI
 # Clang, and LLD, and runs the same tests on it as a release. It also runs the behavior tests with
 # the self-hosted x86_64 backend, which is the default for Debug builds on Linux, and with the
 # self-hosted WebAssembly backend, which `wazigb` and `wazigi` always use for WebAssembly. The tests of the
-# standard library run for x86_64 Linux.
+# standard library run for x86_64 and x86 Linux.
 #
 # One job builds the compiler, and the others test it at the same time. The organization can run 20
 # jobs at once, for all pull requests together, so add tests to one of these jobs, not a new job.
@@ -26,8 +26,13 @@ on:
       - test/behavior.zig
       - test/behavior/**
       - test/c_abi/**
+      - test/cases.zig
+      - test/cases/**
       - test/debugger/**
       - test/incremental/**
+      - test/link.zig
+      - test/link/**
+      - test/src/**
       - test/standalone/build_watch/**
       - test/standalone/cache_race/**
       - test/standalone/child_process/**
@@ -492,6 +497,20 @@ jobs:
           timeout 10m "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fno-llvm -target x86_64-linux lib/std/std.zig
           # glibc takes the memory for thread-local variables from the stacks of threads.
           "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fno-llvm -target x86_64-linux-gnu -lc --test-filter Thread. lib/std/std.zig
+          # Where the alignment of `u64` is 4, and with musl.
+          timeout 10m "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -target x86-linux-musl -lc lib/std/std.zig
+
+      # Compile errors, and what the linkers write. `ZIG_DEBUG_CMD` compiles the build system without
+      # optimizations, which saves more than a minute. If a change in what the COFF linker writes is right,
+      # `zig build test-link -Dlink-snapshot-update` updates the files in `test/link/snapshots`.
+      - name: Run the tests for compile errors and the linker tests
+        if: *after-setup
+        run: |
+          export ZIG_DEBUG_CMD=1 ZIG_LIB_DIR="$PWD/lib"
+          failed=0
+          "$RUNNER_TEMP/stage3/bin/zig" build test-link -Dversion-string="$VERSION" --summary failures || failed=1
+          "$RUNNER_TEMP/stage3/bin/zig" build test-cases -Dversion-string="$VERSION" -Dskip-non-native --summary failures || failed=1
+          exit "$failed"
 
       - name: Run the behavior tests with the self-hosted WebAssembly backend
         if: *after-setup

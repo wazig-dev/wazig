@@ -786,16 +786,16 @@ test "functions with the calling convention of Windows keep xmm6 to xmm15 (x86_6
                 \\ xorps %%xmm14, %%xmm14
                 \\ xorps %%xmm15, %%xmm15
                 ::: .{
-                  .xmm6 = true,
-                  .xmm7 = true,
-                  .xmm8 = true,
-                  .xmm9 = true,
-                  .xmm10 = true,
-                  .xmm11 = true,
-                  .xmm12 = true,
-                  .xmm13 = true,
-                  .xmm14 = true,
-                  .xmm15 = true,
+                    .xmm6 = true,
+                    .xmm7 = true,
+                    .xmm8 = true,
+                    .xmm9 = true,
+                    .xmm10 = true,
+                    .xmm11 = true,
+                    .xmm12 = true,
+                    .xmm13 = true,
+                    .xmm14 = true,
+                    .xmm15 = true,
                 });
         }
         fn callsZig() callconv(win64) void {

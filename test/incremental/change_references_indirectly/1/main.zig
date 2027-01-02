@@ -12,8 +12,7 @@ fn direct() void {
 fn middle() void {
     second();
 }
-fn other() void {
-}
+fn other() void {}
 fn first() void {
     _ = First;
 }

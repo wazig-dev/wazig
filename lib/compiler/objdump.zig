@@ -686,7 +686,8 @@ const coff = struct {
         const fr = d.fr;
         const w = d.w;
 
-        const file_location = fr.logicalPos();
+        // The offsets in headers are relative to the start of an object, or to the start of the file of an image.
+        const file_location = if (is_image) 0 else fr.logicalPos();
         const r = &fr.interface;
         const header = r.takeStruct(std.coff.Header, .little) catch |err|
             return d.failParse("unable to read COFF header: {t}", .{err});
@@ -809,22 +810,16 @@ const coff = struct {
             return d.failParse("image did not contain an optional header", .{});
         } else null;
 
-        // Section names in images don't use the string table, as they must fit inline in the header
-        const load_string_table = (d.opts.strings or !is_image) and header.pointer_to_symbol_table > 0;
-        const string_table = if (load_string_table) string_table: {
+        const string_table: []const u8 = string_table: {
             const pos = fr.logicalPos();
-            fr.seekTo(file_location + header.pointer_to_symbol_table + header.number_of_symbols * std.coff.Symbol.sizeOf()) catch |err|
-                return d.failParse("unable to seek to string table: {t}", .{err});
-
-            const string_table_len = r.peekInt(u32, .little) catch |err|
-                return d.failParse("unable to read string table length: {t}", .{err});
-
-            const table = r.readAllocAll(gpa, string_table_len) catch |err|
-                return d.failParse("unable to read string table: {t}", .{err});
-
+            const table = readStringTable(d, file_location, &header) catch |err| switch (err) {
+                error.OutOfMemory => |e| return e,
+                // Images only need it for names of sections with more than 8 bytes, such as `.debug_info`.
+                else => if (is_image) &.{} else return d.failParse("unable to read string table: {t}", .{err}),
+            };
             try fr.seekTo(pos);
             break :string_table table;
-        } else &.{};
+        };
         defer gpa.free(string_table);
 
         if (d.opts.strings) {
@@ -871,11 +866,11 @@ const coff = struct {
                     error.Overflow,
                     error.InvalidCharacter,
                     => return d.failParse("unable to parse section name offset '{s}': {t}", .{
-                        section.name,
+                        std.mem.sliceTo(&section.header.name, 0),
                         err,
                     }),
                     error.OutOfBounds => return d.failParse("section name offset '{s}' was out of bounds (>= {x})", .{
-                        section.name,
+                        std.mem.sliceTo(&section.header.name, 0),
                         string_table.len,
                     }),
                 };
@@ -921,11 +916,13 @@ const coff = struct {
         var name_arena: std.heap.ArenaAllocator = .init(gpa);
         defer name_arena.deinit();
 
-        if (d.opts.relocs)
-            try symbols.ensureUnusedCapacity(gpa, header.number_of_symbols);
-
         if (d.opts.symbols or d.opts.relocs) {
             if (header.pointer_to_symbol_table > 0) {
+                if (header.number_of_symbols > 0 and symbolTableEnd(file_location, &header) > try fr.getSize())
+                    return d.failParse("the symbol table does not fit into the file", .{});
+                if (d.opts.relocs)
+                    try symbols.ensureUnusedCapacity(gpa, header.number_of_symbols);
+
                 fr.seekTo(file_location + header.pointer_to_symbol_table) catch |err|
                     return d.failParse("unable to seek to symbol table: {t}", .{err});
 
@@ -1237,6 +1234,8 @@ const coff = struct {
                     }
                     pub fn minor_version(_: *const DumpContext, _: *const std.coff.ExportDirectoryTable) !void {}
                 });
+                // Without names, there are no tables for them.
+                if (export_dir.number_of_names == 0) break :exports;
 
                 const section = sections.items[section_index];
                 const name_loc = section.rvaFileOffset(export_dir.name_rva) catch
@@ -1526,6 +1525,26 @@ const coff = struct {
                 }
             }
         }
+    }
+
+    fn symbolTableEnd(file_location: u64, header: *const std.coff.Header) u64 {
+        const size = @as(u64, header.number_of_symbols) * std.coff.Symbol.sizeOf();
+        return file_location + header.pointer_to_symbol_table + size;
+    }
+
+    /// The result starts with the length, which offsets into the table include. It is empty if there is no table.
+    fn readStringTable(d: *const DumpContext, file_location: u64, header: *const std.coff.Header) ![]const u8 {
+        if (header.pointer_to_symbol_table == 0) return &.{};
+        const r = &d.fr.interface;
+        const offset = symbolTableEnd(file_location, header);
+        // Check this first, because `getSize` is wrong after an attempt to read behind the end.
+        const max_len = (try d.fr.getSize()) -| offset;
+        if (max_len < @sizeOf(u32)) return error.EndOfStream;
+        try d.fr.seekTo(offset);
+        const len = try r.peekInt(u32, .little);
+        if (len < @sizeOf(u32)) return &.{};
+        if (len > max_len) return error.EndOfStream;
+        return r.readAllocAll(d.gpa, len);
     }
 
     fn seekToDataDirectory(

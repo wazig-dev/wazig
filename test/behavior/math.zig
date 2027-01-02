@@ -1527,7 +1527,6 @@ fn testAnd(comptime T: type, a: T, b: T, expected: T) !void {
 }
 
 test "and > 128 bits" {
-
     try testAnd(u140, (1 << 139) | (1 << 70) | 0xaa, (1 << 139) | (1 << 69) | 0xcc, (1 << 139) | 0x88);
     try testAnd(u140, maxInt(u140), 1 << 100, 1 << 100);
     try testAnd(u140, 0, maxInt(u140), 0);
@@ -1554,7 +1553,6 @@ fn testOr(comptime T: type, a: T, b: T, expected: T) !void {
 }
 
 test "or > 128 bits" {
-
     try testOr(u140, 0, 1 << 139, 1 << 139);
     try testOr(u140, (1 << 70) | 0xa, (1 << 69) | 0x5, (1 << 70) | (1 << 69) | 0xf);
     try testOr(u140, maxInt(u140), 0, maxInt(u140));
@@ -1581,7 +1579,6 @@ fn testXor(comptime T: type, a: T, b: T, expected: T) !void {
 }
 
 test "xor > 128 bits" {
-
     try testXor(u140, 0, maxInt(u140), maxInt(u140));
     try testXor(u140, 1 << 139, 1 << 139, 0);
     try testXor(u140, (1 << 70) | 0xa, (1 << 69) | 0x5, (1 << 70) | (1 << 69) | 0xf);
@@ -1608,7 +1605,6 @@ fn testNot(comptime T: type, a: T, expected: T) !void {
 }
 
 test "not > 128 bits" {
-
     try testNot(u140, 0, maxInt(u140));
     try testNot(u140, maxInt(u140), 0);
     try testNot(u140, 1 << 139, maxInt(u140) ^ (1 << 139));
@@ -1635,7 +1631,6 @@ fn testShl(comptime T: type, a: T, b: std.math.Log2Int(T), expected: T) !void {
 }
 
 test "shl > 128 bits" {
-
     try testShl(u140, 1 << 5, 10, 1 << 15);
     try testShl(u140, 3, 138, (1 << 139) | (1 << 138));
     try testShl(u140, 1 << 139, 1, 0);
@@ -1662,7 +1657,6 @@ fn testShr(comptime T: type, a: T, b: std.math.Log2Int(T), expected: T) !void {
 }
 
 test "shr > 128 bits" {
-
     try testShr(u140, 1 << 139, 39, 1 << 100);
     try testShr(u140, (1 << 70) | 8, 3, (1 << 67) | 1);
     try testShr(u140, 1, 1, 0);
@@ -1909,7 +1903,6 @@ fn testAbs(comptime T: type, a: T, expected: anytype) !void {
 }
 
 test "@abs > 128 bits" {
-
     try testAbs(u140, 0, 0);
     try testAbs(u140, 1 << 139, 1 << 139);
     try testAbs(u200, 123456789, 123456789);

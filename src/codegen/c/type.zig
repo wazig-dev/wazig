@@ -438,19 +438,21 @@ pub const CType = union(enum) {
                     },
                 },
 
-                .float => return .{ .float = switch (cur_ty.toIntern()) {
-                    // For x86 with soft float, `zig_f64` is an integer, so C would convert the value.
-                    .c_longdouble_type => if (std.zig.target.compilerRtFloatAbi(zcu.getTarget(), 64) == .soft)
-                        .zig_f64
-                    else
-                        .@"long double",
-                    .f16_type => .zig_f16,
-                    .f32_type => .zig_f32,
-                    .f64_type => .zig_f64,
-                    .f80_type => .zig_f80,
-                    .f128_type => .zig_f128,
-                    else => unreachable,
-                } },
+                .float => return .{
+                    .float = switch (cur_ty.toIntern()) {
+                        // For x86 with soft float, `zig_f64` is an integer, so C would convert the value.
+                        .c_longdouble_type => if (std.zig.target.compilerRtFloatAbi(zcu.getTarget(), 64) == .soft)
+                            .zig_f64
+                        else
+                            .@"long double",
+                        .f16_type => .zig_f16,
+                        .f32_type => .zig_f32,
+                        .f64_type => .zig_f64,
+                        .f80_type => .zig_f80,
+                        .f128_type => .zig_f128,
+                        else => unreachable,
+                    },
+                },
                 .vector => {
                     try deps.addType(gpa, cur_ty, allow_incomplete);
                     return .{ .vec = cur_ty };

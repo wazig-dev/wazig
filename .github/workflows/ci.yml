@@ -40,6 +40,10 @@ jobs:
             zig build-exe --zig-lib-dir lib "lib/compiler/$name.zig" -target x86-linux-musl -fno-emit-bin
           done
 
+      # `zig build fmt` formats the files.
+      - name: Check that Zig files are formatted
+        run: ZIG_DEBUG_CMD=1 ZIG_LIB_DIR="$PWD/lib" zig build test-fmt
+
       - name: Cache stage1 bootstrap
         id: cache-zig1
         uses: actions/cache@v4

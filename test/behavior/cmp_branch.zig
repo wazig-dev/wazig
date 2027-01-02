@@ -144,9 +144,9 @@ test "bool compares feeding branches" {
 
 fn floatValues(comptime T: type) []const T {
     return &.{
-        -std.math.inf(T), -std.math.floatMax(T), -4096.0,              -1.5,                      -std.math.floatMin(T), -0.0,
-        0.0,              std.math.floatMin(T),  std.math.floatTrueMin(T), 1.0,                   1.5,                   4096.0,
-        std.math.floatMax(T), std.math.inf(T),   std.math.nan(T),       -std.math.nan(T),
+        -std.math.inf(T),     -std.math.floatMax(T), -4096.0,                  -1.5,             -std.math.floatMin(T), -0.0,
+        0.0,                  std.math.floatMin(T),  std.math.floatTrueMin(T), 1.0,              1.5,                   4096.0,
+        std.math.floatMax(T), std.math.inf(T),       std.math.nan(T),          -std.math.nan(T),
     };
 }
 

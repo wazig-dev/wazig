@@ -11,8 +11,7 @@ pub fn main() !void {
 fn direct() void {
     middle();
 }
-fn middle() void {
-}
+fn middle() void {}
 fn other() void {
     second();
 }
