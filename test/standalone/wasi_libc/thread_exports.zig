@@ -102,8 +102,12 @@ fn drop() void {
 }
 
 fn waitAgain() i32 {
-    const wait = clock.@"[async-lower]wait-for"(5 * std.time.ns_per_ms);
-    check(wait & 15 == 1, @src());
+    // On a busy computer, a short wait can end before the call returns. Then there is no callback.
+    var duration: u64 = 5 * std.time.ns_per_ms;
+    const wait = while (true) : (duration *= 2) {
+        const wait = clock.@"[async-lower]wait-for"(duration);
+        if (wait & 15 == 1) break wait;
+    };
     p3.waitable.join(wait >> 4, set);
     return 2 | set << 4;
 }

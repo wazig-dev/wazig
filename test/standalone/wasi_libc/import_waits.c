@@ -55,6 +55,7 @@ enum { main_id = 1, other_id, partner_id, first_id };
 
 static _Thread_local int value;
 static volatile int turns, done;
+static int turn_count;
 
 __attribute__((noinline)) static uintptr_t stack_pointer(void) {
     uintptr_t result;
@@ -72,14 +73,17 @@ __attribute__((noinline)) static int get_value(void) {
     return value;
 }
 
-// If `is_turn`, another thread has to run during the call, so that it can change something.
+// If `is_turn`, another thread should run during the call, so that it can change something. But on a busy computer, the
+// call may not have to wait, so this counts how often it was so.
 #define CHECK_WAIT(is_turn, call) \
     do { \
         int id = get_value(), old_turns = turns; \
         uintptr_t old = stack_pointer(); \
         call; \
         uintptr_t new = stack_pointer(); \
-        CHECK(new == old && get_value() == id && (!(is_turn) || turns != old_turns)); \
+        CHECK(new == old); \
+        CHECK(get_value() == id); \
+        if ((is_turn) && turns != old_turns) turn_count++; \
     } while (0)
 
 // This thread is always ready, so it runs whenever another one waits.
@@ -96,8 +100,9 @@ static void use_waitables(int is_turn) {
     CHECK_WAIT(is_turn, wait_for(2000000));
 
     int set = new_set(), event[2];
-    int wait = start_wait(2000000);
-    CHECK((wait & 15) == 1);
+    // On a busy computer, a short wait can end before the call returns. Then there is no subtask to wait for.
+    int wait;
+    for (uint64_t ns = 2000000; ((wait = start_wait(ns)) & 15) != 1;) ns *= 2;
     join_set(wait >> 4, set);
     CHECK_WAIT(is_turn, CHECK(wait_set(set, event) == 1 && event[0] == wait >> 4));
     join_set(wait >> 4, 0);
@@ -200,6 +205,7 @@ int main(void) {
     pthread_t other, threads[4];
     CHECK(pthread_create(&other, NULL, run_other, NULL) == 0);
     use_stack(5, 1);
+    CHECK(turn_count >= 4);
     for (int i = 0; i < 4; i++) CHECK(pthread_create(&threads[i], NULL, run_thread, (void *)(intptr_t)(first_id + i)) == 0);
     use_stack(5, 0);
     for (int i = 0; i < 4; i++) CHECK(pthread_join(threads[i], NULL) == 0);

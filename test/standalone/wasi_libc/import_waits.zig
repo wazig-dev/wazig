@@ -34,8 +34,12 @@ fn useImports(id: u32) void {
         if (getValue() != id or turns == old_turns) @panic("wrong variables after thread.yield");
         if (p3.getStackPointer() != before) @panic("wrong stack pointer after thread.yield");
 
-        const wait: u32 = @bitCast(p3.@"wait-for"(2 * std.time.ns_per_ms));
-        if (wait & 0xf != 1) @panic("the wait has already ended");
+        // On a busy computer, a short wait can end before the call returns. Then there is no subtask to wait for.
+        var duration: u64 = 2 * std.time.ns_per_ms;
+        const wait = while (true) : (duration *= 2) {
+            const wait: u32 = @bitCast(p3.@"wait-for"(duration));
+            if (wait & 0xf == 1) break wait;
+        };
         const subtask: i32 = @intCast(wait >> 4);
         const set = p3.waitable_set.new();
         p3.waitable.join(subtask, set);

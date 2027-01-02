@@ -100,8 +100,9 @@ static void drop(void) {
 }
 
 static int wait_again(void) {
-    int wait = start_wait(5000000);
-    CHECK((wait & 15) == 1);
+    // On a busy computer, a short wait can end before the call returns. Then there is no callback.
+    int wait;
+    for (uint64_t ns = 5000000; ((wait = start_wait(ns)) & 15) != 1;) ns *= 2;
     join_set(wait >> 4, set);
     return 2 | set << 4;
 }
