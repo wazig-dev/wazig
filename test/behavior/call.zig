@@ -1445,6 +1445,8 @@ test "small structs of all sizes with the calling convention of C" {
             const T = @typeInfo(Array).array.child;
             const Bytes = extern struct { b: Array };
             const Two = struct { x: u64, bytes: Bytes };
+            /// `last` is written first, but is directly behind `bytes` in memory.
+            const Before = struct { last: u8, bytes: Bytes align(4) };
 
             fn of(x: T) Bytes {
                 var bytes: Bytes = undefined;
@@ -1466,6 +1468,15 @@ test "small structs of all sizes with the calling convention of C" {
             noinline fn parameter(a: u64, x: Bytes, b: u32) callconv(.c) Bytes {
                 return if (a == b) x else of(0);
             }
+            noinline fn store(x: Bytes, array: *[3]Bytes) callconv(.c) void {
+                array[1] = x;
+            }
+            noinline fn argument(x: Bytes) callconv(.c) Bytes {
+                return before(.{ .last = 0xa5, .bytes = x });
+            }
+            noinline fn before(x: Before) Bytes {
+                return if (x.last == 0xa5) x.bytes else all(0);
+            }
             noinline fn both(x: Bytes, y: Bytes, z: Bytes) callconv(.c) u32 {
                 var sum: u32 = 0;
                 for (x.b, y.b, z.b) |a, b, c| sum = sum *% 7 +% a +% @as(u32, b) * 2 +% @as(u32, c) * 3;
@@ -1484,6 +1495,10 @@ test "small structs of all sizes with the calling convention of C" {
         try expectEqual(expected, S.pointer(&expected));
         try expectEqual(expected, S.field(&two));
         try expectEqual(expected, S.parameter(x, expected, x));
+        var array = [3]S.Bytes{ S.all(x), S.all(x), S.all(x) };
+        S.store(expected, &array);
+        for (array, 0..) |bytes, i| try expectEqual(if (i == 1) expected else S.all(x), bytes);
+        try expectEqual(expected, S.argument(expected));
         var sum: u32 = 0;
         for (0..expected.b.len) |i| {
             const b: S.T = @intCast(i);

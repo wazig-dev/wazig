@@ -182942,6 +182942,19 @@ fn memSize(self: *CodeGen, ty: Type, class: Register.Class) Memory.Size {
         }));
 }
 
+/// Returns a type for the first `size` bytes of a general purpose register. An integer type would be larger
+/// than 3, 5, 6 or 7 bytes, so storing it would overwrite what is behind them.
+fn registerPartType(cg: *CodeGen, size: u32) !Type {
+    return switch (size) {
+        1 => .u8,
+        2 => .u16,
+        4 => .u32,
+        8 => .u64,
+        3, 5...7 => try cg.pt.arrayType(.{ .len = size, .child = .u8_type }),
+        else => unreachable,
+    };
+}
+
 fn splitType(self: *CodeGen, comptime parts_len: usize, ty: Type) ![parts_len]Type {
     const pt = self.pt;
     const zcu = pt.zcu;
@@ -184383,9 +184396,9 @@ const Temp = struct {
                     assert(src_regs.len == 2);
                     break :part_ty .usize;
                 },
-                .array_type => {
+                .array_type, .struct_type, .union_type => {
                     assert(src_regs.len - part_index == @divCeil(src_size, 8));
-                    break :part_ty try cg.pt.intType(.unsigned, @as(u16, 8) * @min(src_size, 8));
+                    break :part_ty try cg.registerPartType(@min(src_size, 8));
                 },
                 .vector_type => |vector_type| switch (@divExact(vector_type.len, src_regs.len)) {
                     0 => unreachable,
@@ -184402,16 +184415,6 @@ const Temp = struct {
                         assert(src_regs.len == 2);
                         break :part_ty .usize;
                     },
-                },
-                .struct_type, .union_type => {
-                    assert(src_regs.len - part_index == @divCeil(src_size, 8));
-                    break :part_ty switch (src_size) {
-                        0, 3, 5...7 => unreachable,
-                        1 => .u8,
-                        2 => .u16,
-                        4 => .u32,
-                        else => .u64,
-                    };
                 },
                 .tuple_type => |tuple_type| {
                     assert(tuple_type.types.len == src_regs.len);
@@ -184563,7 +184566,7 @@ const Temp = struct {
                 => unreachable,
             };
             try dst.writeReg(part_disp, switch (class) {
-                .integer => .u64,
+                .integer => try cg.registerPartType(@intCast(part_size)),
                 .sse => switch (part_size) {
                     else => unreachable,
                     8 => .f64,
