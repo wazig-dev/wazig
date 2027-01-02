@@ -11680,7 +11680,10 @@ fn fileWriteFileStreaming(
                     assert(error.Unexpected == switch (e) {
                         .NOTCONN => return error.BrokenPipe, // `out_fd` is an unconnected socket
                         .AGAIN => return error.WouldBlock,
+                        .DQUOT => return error.DiskQuota,
+                        .FBIG => return error.FileTooBig,
                         .IO => return error.InputOutput,
+                        .NOSPC => return error.NoSpaceLeft,
                         .PIPE => return error.BrokenPipe,
                         .NOMEM => return error.SystemResources,
                         .NXIO, .SPIPE => {

@@ -355,8 +355,44 @@ fn testSendFile(in: Io.File, limit: Io.Limit, expected: []const u8, fds: [2]std.
     try testing.expectEqualStrings("", lines.rest());
 }
 
-test "copyFile reports write errors" {
-    if (!builtin.target.os.tag.isDarwin()) return error.SkipZigTest;
+test "send a file to a pipe that nobody reads" {
+    switch (builtin.target.os.tag) {
+        .windows, .wasi, .wasip2, .wasip3 => return error.SkipZigTest,
+        else => {},
+    }
+
+    // A new instance, because other tests turn off sendfile.
+    var threaded: Io.Threaded = .init(testing.allocator, .{
+        .argv0 = .empty,
+        .environ = .empty,
+    });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.writeFile(io, .{ .sub_path = "a", .data = "file contents" });
+    const in = try tmp_dir.dir.openFile(io, "a", .{});
+    defer in.close(io);
+
+    const fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    const read_end: Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
+    read_end.close(io);
+    const write_end: Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };
+    defer write_end.close(io);
+
+    var in_r = in.reader(io, &.{});
+    var out_buf: [4]u8 = undefined;
+    var out_w = write_end.writerStreaming(io, &out_buf);
+    try testing.expectError(error.WriteFailed, out_w.interface.sendFileAll(&in_r, .unlimited));
+    try testing.expectEqual(error.BrokenPipe, out_w.err.?);
+}
+
+test "copyFile and updateFile report write errors" {
+    switch (builtin.target.os.tag) {
+        .linux => {},
+        else => |os| if (!os.isDarwin()) return error.SkipZigTest,
+    }
     const posix = std.posix;
 
     var threaded: Io.Threaded = .init(testing.allocator, .{
@@ -383,6 +419,17 @@ test "copyFile reports write errors" {
     defer posix.setrlimit(.FSIZE, old_limit) catch {};
 
     try testing.expectError(error.FileTooBig, tmp_dir.dir.copyFile("a", tmp_dir.dir, "b", io, .{}));
+    try testing.expectError(error.FileTooBig, tmp_dir.dir.updateFile(io, "a", tmp_dir.dir, "b", .{}));
+
+    const in = try tmp_dir.dir.openFile(io, "a", .{});
+    defer in.close(io);
+    const out = try tmp_dir.dir.createFile(io, "c", .{});
+    defer out.close(io);
+    var in_r = in.reader(io, &.{});
+    var out_buf: [4]u8 = undefined;
+    var out_w = out.writerStreaming(io, &out_buf);
+    try testing.expectError(error.WriteFailed, out_w.interface.sendFileAll(&in_r, .unlimited));
+    try testing.expectEqual(error.FileTooBig, out_w.err.?);
 }
 
 test "memory mapping fallback" {

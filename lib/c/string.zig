@@ -427,11 +427,10 @@ const signal_descriptions = blk: {
         desc[@backingInt(SIG.VTALRM)] = base[26];
         desc[@backingInt(SIG.PROF)] = base[27];
         desc[@backingInt(SIG.XCPU)] = base[24];
+        desc[@backingInt(SIG.XFSZ)] = base[25];
         if (builtin.cpu.arch.isMIPS()) {
-            desc[@backingInt(SIG.XFZ)] = base[25];
             desc[@backingInt(SIG.PWR)] = base[30];
         } else {
-            desc[@backingInt(SIG.XFSZ)] = base[25];
             // SPARC: PWR is alias for LOST
             desc[@backingInt(SIG.LOST)] = base[30];
         }
