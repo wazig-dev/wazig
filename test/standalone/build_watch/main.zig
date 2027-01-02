@@ -128,10 +128,6 @@ const run_build_zig =
     \\    const copy = b.addWriteFiles().addCopyFile(tool, "tool");
     \\    b.default_step.dependOn(&b.addInstallFile(tool, "installed_tool").step);
     \\    b.default_step.dependOn(&b.addInstallFile(copy, "copied_tool").step);
-    \\    // A run step that uses the cache, because it has an output.
-    \\    const run_cached = b.addRunArtifact(app);
-    \\    run_cached.addFileArg(b.path("src/data"));
-    \\    b.default_step.dependOn(&b.addInstallFile(run_cached.addOutputFileArg("data"), "data").step);
     \\
     \\    // A run step that uses the cache, because it has an output.
     \\    const run_cached = b.addRunArtifact(app);
@@ -321,6 +317,9 @@ const dll_main_zig =
 ;
 
 const Mode = enum { build, watch, server };
+
+/// The build server that runs, if there is one.
+var server: ?struct { stdin: Io.File, configuration_count: usize } = null;
 
 /// In tenths of a second. Only a test that fails waits that long.
 const max_wait = 1200;
@@ -741,9 +740,7 @@ fn testCompiler(init: std.process.Init, maker: []const u8, compiler: []const u8,
     try waitForLastUpdate(io, arena);
 
     if (mode == .server) {
-        // A new configuration needs a new request.
         try writeFile(io, "build.zig", build_zig ++ "\n// changed");
-        try requestBuild(io, arena, child.stdin.?, 2);
     } else {
         try change(io, arena, "src/main.zig", import ++ "// 12 many files");
     }
@@ -764,7 +761,7 @@ fn testCompiler(init: std.process.Init, maker: []const u8, compiler: []const u8,
         for (0..max_wait) |_| {
             const log = try cwd.readFileAlloc(io, "log", arena, .unlimited);
             if (std.mem.find(u8, log, "each build changes something in") != null) break;
-            try io.sleep(.fromMilliseconds(100), .awake);
+            try pause(io, arena, .fromMilliseconds(100));
         } else return fail(io, arena, "no warning about the generator");
         try waitForLastUpdate(io, arena);
         // The next build runs it again, because it did not use the last contents. There is no other warning.
@@ -776,11 +773,11 @@ fn testCompiler(init: std.process.Init, maker: []const u8, compiler: []const u8,
         // Somebody else changes another input of it, during two builds in a row, while the compiler runs.
         try change(io, arena, "src/main.zig", import ++ "// 20 slow");
         for ([_][]const u8{ "first", "second" }) |text| {
-            try io.sleep(.fromMilliseconds(500), .awake);
+            try pause(io, arena, .fromMilliseconds(500));
             const count = (try cwd.readFileAlloc(io, "runs", arena, .unlimited)).len;
             try writeFile(io, "data/other/file", text);
             for (0..max_wait) |_| {
-                try io.sleep(.fromMilliseconds(100), .awake);
+                try pause(io, arena, .fromMilliseconds(100));
                 if ((try cwd.readFileAlloc(io, "runs", arena, .unlimited)).len > count) break;
             } else return fail(io, arena, try arena.print("no build after the {s} change of the other input", .{text}));
         }
@@ -830,7 +827,6 @@ fn testNewInputs(init: std.process.Init, maker: []const u8, compiler: []const u8
         const value = try arena.print("configuration {d}", .{number});
         try writeFile(io, "build.zig", try std.mem.replaceOwned(u8, arena, new_inputs_build_zig, "configuration 1", value));
         if (number == 3) try gates.open();
-        if (mode == .server) try requestBuild(io, arena, child.stdin.?, number);
         try gates.wait(value);
     }
 
@@ -846,7 +842,7 @@ fn testNewInputs(init: std.process.Init, maker: []const u8, compiler: []const u8
     try writeFile(io, "only/moved/file", "new");
     try gates.open();
     for (0..max_wait) |_| {
-        try io.sleep(.fromMilliseconds(100), .awake);
+        try pause(io, arena, .fromMilliseconds(100));
         const copy = cwd.readFileAlloc(io, "zig-out/moved/file", arena, .unlimited) catch continue;
         if (std.mem.eql(u8, copy, "new")) break;
     } else return fail(io, arena, "the file in the new folder was not copied again");
@@ -899,7 +895,7 @@ fn testNewInputs(init: std.process.Init, maker: []const u8, compiler: []const u8
     try writeFile(io, "src/main.zig", "// 8");
     try gates.open();
     for (0..max_wait) |_| {
-        try io.sleep(.fromMilliseconds(100), .awake);
+        try pause(io, arena, .fromMilliseconds(100));
         cwd.access(io, "unwatched/holding", .{}) catch continue;
         break;
     } else return fail(io, arena, "no build of // 8");
@@ -951,7 +947,7 @@ const Gates = struct {
     /// Waits for a build after `close`.
     fn wait(gates: *const Gates, value: []const u8) !void {
         for (0..3000) |_| {
-            try gates.io.sleep(.fromMilliseconds(100), .awake);
+            try pause(gates.io, gates.arena, .fromMilliseconds(100));
             if (try gates.count() > gates.old_count and std.mem.find(u8, try gates.read(), value) != null) return;
         }
         return fail(gates.io, gates.arena, try gates.arena.print("no build with {s}", .{value}));
@@ -963,7 +959,7 @@ const Gates = struct {
             const new = try gates.read();
             if (std.mem.eql(u8, old, new) and (new.len == 0 or new[new.len - 1] == '\n')) return;
             old = new;
-            try gates.io.sleep(.fromSeconds(2), .awake);
+            try pause(gates.io, gates.arena, .fromSeconds(2));
         }
         return fail(gates.io, gates.arena, "the builds did not end");
     }
@@ -1146,7 +1142,7 @@ fn testCopiedFolder(io: Io, arena: std.mem.Allocator, mode: Mode) !void {
     try cwd.writeFile(io, .{ .sub_path = "unwatched/copied/file", .data = "again" });
     try cwd.rename("unwatched/copied", cwd, "only/copied", io);
     for (0..max_wait) |_| {
-        try io.sleep(.fromMilliseconds(100), .awake);
+        try pause(io, arena, .fromMilliseconds(100));
         const copy = cwd.readFileAlloc(io, "zig-out/copied/file", arena, .unlimited) catch continue;
         if (std.mem.eql(u8, copy, "again")) return;
     }
@@ -1428,6 +1424,7 @@ fn start(
         .stderr = .{ .file = log },
     });
     errdefer child.kill(io);
+    server = if (mode == .server) .{ .stdin = child.stdin.?, .configuration_count = 1 } else null;
     if (mode == .server) try requestBuild(io, arena, child.stdin.?, 1);
     return child;
 }
@@ -1460,17 +1457,31 @@ fn requestBuild(io: Io, arena: std.mem.Allocator, stdin: Io.File, nth: usize) !v
 fn waitForMessage(io: Io, arena: std.mem.Allocator, tag: std.zig.Server.Message.Tag, nth: usize, tenths: usize) !?[]const u8 {
     for (0..tenths) |_| {
         try io.sleep(.fromMilliseconds(100), .awake);
-        var reader: Io.Reader = .fixed(try Io.Dir.cwd().readFileAlloc(io, "messages", arena, .unlimited));
-        var count: usize = 0;
-        while (true) {
-            const header = reader.takeStruct(std.zig.Server.Message.Header, .little) catch break;
-            const body = reader.take(header.bytes_len) catch break;
-            if (header.tag != tag) continue;
-            count += 1;
-            if (count == nth) return body;
-        }
+        if (try findMessage(io, arena, tag, nth)) |body| return body;
     }
     return null;
+}
+
+fn findMessage(io: Io, arena: std.mem.Allocator, tag: std.zig.Server.Message.Tag, nth: usize) !?[]const u8 {
+    var reader: Io.Reader = .fixed(try Io.Dir.cwd().readFileAlloc(io, "messages", arena, .unlimited));
+    var count: usize = 0;
+    while (true) {
+        const header = reader.takeStruct(std.zig.Server.Message.Header, .little) catch return null;
+        const body = reader.take(header.bytes_len) catch return null;
+        if (header.tag != tag) continue;
+        count += 1;
+        if (count == nth) return body;
+    }
+}
+
+/// The build server needs a new request for each new configuration. On Windows, there can be more of them than
+/// changes of `build.zig`, because a virus scanner also changes the metadata of new files.
+fn pause(io: Io, arena: std.mem.Allocator, duration: Io.Duration) !void {
+    try io.sleep(duration, .awake);
+    const s = if (server) |*s| s else return;
+    if (try findMessage(io, arena, .bsp_configuration, s.configuration_count + 1) == null) return;
+    s.configuration_count += 1;
+    try requestBuild(io, arena, s.stdin, s.configuration_count);
 }
 
 fn change(io: Io, arena: std.mem.Allocator, path: []const u8, data: []const u8) !void {
@@ -1504,7 +1515,7 @@ fn waitForLastUpdate(io: Io, arena: std.mem.Allocator) !void {
     var old: []const u8 = "";
     var changes: usize = 0;
     for (0..600) |_| {
-        try io.sleep(.fromSeconds(2), .awake);
+        try pause(io, arena, .fromSeconds(2));
         const updates = try cwd.readFileAlloc(io, "updates", arena, .unlimited);
         const runs = try cwd.readFileAlloc(io, "runs", arena, .unlimited);
         const rewrites = try cwd.readFileAlloc(io, "rewrites", arena, .unlimited);
@@ -1522,7 +1533,7 @@ fn waitForLastUpdate(io: Io, arena: std.mem.Allocator) !void {
 
 fn wasSeen(io: Io, arena: std.mem.Allocator, data: []const u8, tenths: usize) !bool {
     for (0..tenths) |_| {
-        try io.sleep(.fromMilliseconds(100), .awake);
+        try pause(io, arena, .fromMilliseconds(100));
         const seen = Io.Dir.cwd().readFileAlloc(io, "seen", arena, .unlimited) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => |e| return e,
