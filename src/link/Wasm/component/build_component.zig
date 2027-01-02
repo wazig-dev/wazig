@@ -7,6 +7,7 @@ const std = @import("std");
 const core_module = @import("Module.zig");
 const core_types = @import("core_types.zig");
 const ctypes = @import("types.zig");
+const extern_name = @import("extern_name.zig");
 const writer = @import("writer.zig");
 const resource_intrinsics = @import("resource_intrinsics.zig");
 const interface_types = @import("interface_types.zig");
@@ -596,6 +597,87 @@ const ResolvedIntrinsic = struct {
     owner_inst_idx: ?u32,
 };
 
+/// What the core module imports from an interface.
+const ImportShape = struct {
+    /// The module that it imports from. For another version of the interface than the component imports, this is not
+    /// the name of the interface.
+    qualified_name: []const u8,
+    resources: []const []const u8,
+    funcs: []const metadata_decode.FuncRef,
+    ext_slots: []const metadata_decode.TypeSlot,
+    inst_decls: []const ctypes.Decl,
+    attributes: []const ctypes.ExternNameAttribute,
+    /// For another version, the index of the shape with the interface that the component imports. Then, `funcs` only
+    /// has those that the core module imports.
+    version_of: ?u32 = null,
+    /// Whether the core module imports from several versions of the interface. Then, it can lack some of `funcs`.
+    has_versions: bool = false,
+
+    fn isRoot(shape: ImportShape) bool {
+        return std.mem.eql(u8, shape.qualified_name, root_name);
+    }
+
+    /// Whether the core module imports all of `funcs`, or it does not matter if the component has more.
+    fn hasAll(shape: ImportShape) bool {
+        return !shape.has_versions or shape.version_of != null;
+    }
+
+    /// The instance that the component imports. `idx` is that of the shape.
+    fn instanceIdx(shape: ImportShape, idx: usize) u32 {
+        return shape.version_of orelse @intCast(idx);
+    }
+
+    fn isImported(shape: ImportShape, core_iface: core_imports.CoreInterface, name: []const u8) bool {
+        return for (core_iface.imports) |import| {
+            if (isImportOf(import, shape.qualified_name, name)) break true;
+        } else false;
+    }
+
+    /// Adds shapes for the other versions of interfaces that the core module imports from. They come last, because
+    /// the component has no imports for them.
+    fn addVersions(
+        ar: std.mem.Allocator,
+        shapes: *std.ArrayList(ImportShape),
+        core_iface: core_imports.CoreInterface,
+        string_encodings: StringEncodings,
+    ) error{OutOfMemory}!void {
+        const interface_count = shapes.items.len;
+        // The names of the functions that the core module imports from each module that is another version.
+        var versions: std.StringArrayHashMapUnmanaged(std.StringHashMapUnmanaged(void)) = .empty;
+        var is_version = false;
+        var module: []const u8 = "";
+        for (core_iface.imports) |import| {
+            if (import.kind != .func) continue;
+            if (!std.mem.eql(u8, import.module_name, module)) {
+                module = import.module_name;
+                is_version = for (shapes.items) |shape| {
+                    if (std.mem.eql(u8, shape.qualified_name, module)) break false;
+                } else true;
+            }
+            if (!is_version) continue;
+            const names = try versions.getOrPutValue(ar, module, .empty);
+            try names.value_ptr.put(ar, withoutAsyncLower(import.field_name), {});
+        }
+        for (versions.keys(), versions.values()) |name, imported| {
+            const idx = for (shapes.items[0..interface_count], 0..) |shape, i| {
+                if (extern_name.isCompatible(shape.qualified_name, name)) break i;
+            } else continue;
+            shapes.items[idx].has_versions = true;
+            var version = shapes.items[idx];
+            version.qualified_name = name;
+            version.version_of = @intCast(idx);
+            var funcs: std.ArrayList(metadata_decode.FuncRef) = .empty;
+            for (version.funcs) |func| if (imported.contains(func.name)) {
+                var copy = func;
+                copy.string_encoding = string_encodings.get(false, name, func.name).value;
+                try funcs.append(ar, copy);
+            };
+            version.funcs = funcs.items;
+            try shapes.append(ar, version);
+        }
+    }
+};
+
 /// Group resource intrinsics by the import shape whose qualified name
 /// equals the intrinsic's module (the bundle that feeds the main core
 /// module under that name). Validates that the bundle namespace is an
@@ -605,16 +687,16 @@ const ResolvedIntrinsic = struct {
 fn resolveResourceIntrinsicsByShape(
     ar: std.mem.Allocator,
     intrinsics: []const ResourceIntrinsic,
-    shape_qnames: []const []const u8,
+    shapes: []const ImportShape,
     resources: *const ResourceRegistry,
     import_inst_idx_for: *const std.StringHashMapUnmanaged(u32),
 ) ![]const []const ResolvedIntrinsic {
-    var by_shape = try ar.alloc(std.ArrayList(ResolvedIntrinsic), shape_qnames.len);
+    var by_shape = try ar.alloc(std.ArrayList(ResolvedIntrinsic), shapes.len);
     for (by_shape) |*l| l.* = .empty;
     for (intrinsics) |it| {
         var shape_idx: ?usize = null;
-        for (shape_qnames, 0..) |q, i| {
-            if (std.mem.eql(u8, q, it.module)) {
+        for (shapes, 0..) |shape, i| {
+            if (std.mem.eql(u8, shape.qualified_name, it.module)) {
                 shape_idx = i;
                 break;
             }
@@ -627,7 +709,8 @@ fn resolveResourceIntrinsicsByShape(
             );
             return error.UnresolvedResourceIntrinsic;
         };
-        const identity = resources.identityForVisible(it.module, it.resource) orelse {
+        const interface = shapes[shapes[si].instanceIdx(si)].qualified_name;
+        const identity = resources.identityForVisible(interface, it.resource) orelse {
             std.debug.print(
                 "error: core import `{s}` of `{s}` references resource `{s}`, " ++
                     "which that imported interface does not provide\n",
@@ -650,7 +733,7 @@ fn resolveResourceIntrinsicsByShape(
             .owner_inst_idx = owner_inst_idx,
         });
     }
-    var out = try ar.alloc([]const ResolvedIntrinsic, shape_qnames.len);
+    var out = try ar.alloc([]const ResolvedIntrinsic, shapes.len);
     for (by_shape, 0..) |*l, i| out[i] = try l.toOwnedSlice(ar);
     return out;
 }
@@ -694,6 +777,9 @@ pub const BuildComponentOptions = struct {
     string_encodings: StringEncodings = .{},
     /// The encoded world, if it is not the one in the core module.
     world: ?[]const u8 = null,
+    /// Versions of interfaces that the program has imports for, but the component does not, because it imports a newer
+    /// one.
+    replaced_versions: []const []const u8 = &.{},
     /// Implements WASI Preview 1 for the core module. `world` has to include what it needs.
     adapter: ?*adapter_mod.adapter.Adapter = null,
 };
@@ -1733,6 +1819,7 @@ fn packageOf(qualified: []const u8) []const u8 {
 fn resolveAsyncRef(
     ar: std.mem.Allocator,
     externs: []const metadata_decode.WorldExtern,
+    opts: BuildComponentOptions,
     spec: []const u8,
 ) error{OutOfMemory}!?AsyncElemRef {
     const explicit_export = std.mem.startsWith(u8, spec, "[export]");
@@ -1743,30 +1830,23 @@ fn resolveAsyncRef(
     const iface = qualified[0..h1];
     const fn_name = tail[0..h2];
     const idx = std.fmt.parseInt(u32, tail[h2 + 1 ..], 10) catch return null;
-    if (!explicit_export) {
-        if (try resolveAsyncRefSide(ar, externs, iface, fn_name, idx, false)) |resolved| return resolved;
-    }
-    return resolveAsyncRefSide(ar, externs, iface, fn_name, idx, true);
-}
-
-fn resolveAsyncRefSide(
-    ar: std.mem.Allocator,
-    externs: []const metadata_decode.WorldExtern,
-    iface: []const u8,
-    fn_name: []const u8,
-    idx: u32,
-    is_export: bool,
-) error{OutOfMemory}!?AsyncElemRef {
-    for (externs, 0..) |ext, ext_idx| {
-        if (ext.is_export != is_export) continue;
-        if (!std.mem.eql(u8, ext.qualified_name, iface)) continue;
-        for (ext.funcs) |fn_ref| {
+    const exported = for (externs, 0..) |ext, i| {
+        if (ext.is_export and std.mem.eql(u8, ext.qualified_name, iface)) break i;
+    } else null;
+    const imported = if (explicit_export) null else metadata_decode.findImport(externs, iface);
+    // A name without `[export]` can be for an export if the program does not import that version.
+    const is_import = for (opts.replaced_versions) |name| {
+        if (std.mem.eql(u8, name, iface)) break true;
+    } else if (imported) |i| std.mem.eql(u8, externs[i].qualified_name, iface) else false;
+    for (if (is_import) [_]?usize{ imported, exported } else [_]?usize{ exported, imported }) |candidate| {
+        const ext_idx = candidate orelse continue;
+        for (externs[ext_idx].funcs) |fn_ref| {
             if (!std.mem.eql(u8, fn_ref.name, fn_name)) continue;
             var types: AsyncTypes = .{ .ar = ar, .externs = externs };
             try types.addSig(ext_idx, fn_ref.sig);
-            if (idx >= types.found.items.len) return null;
+            if (idx >= types.found.items.len) break;
             var ref = types.found.items[idx];
-            ref.string_encoding = fn_ref.string_encoding;
+            ref.string_encoding = opts.string_encodings.get(externs[ext_idx].is_export, iface, fn_name).value;
             return ref;
         }
     }
@@ -1792,12 +1872,13 @@ const ResolvedElem = struct {
 fn resolveElemSpec(
     ar: std.mem.Allocator,
     externs: []const metadata_decode.WorldExtern,
+    opts: BuildComponentOptions,
     spec: []const u8,
 ) error{OutOfMemory}!?ResolvedElem {
     if (std.mem.lastIndexOfScalar(u8, spec, '#')) |hash| {
         // A stream or future without an element. `normalizeAsyncImportNames` can add a zero.
         if (std.mem.eql(u8, std.mem.trimStart(u8, spec[hash + 1 ..], "0"), "unit")) return .{ .elem_slots = &.{} };
-        const r = (try resolveAsyncRef(ar, externs, spec)) orelse return null;
+        const r = (try resolveAsyncRef(ar, externs, opts, spec)) orelse return null;
         return .{
             .elem_raw = r.element,
             .elem_slots = r.slots,
@@ -1965,14 +2046,6 @@ pub fn buildComponentWithOptions(
     // interface plus canonical source name; same-named resources from
     // different providers therefore remain distinct.
     const resource_registry = try ResourceRegistry.init(ar, decoded);
-    const ImportShape = struct {
-        qualified_name: []const u8,
-        resources: []const []const u8,
-        funcs: []const metadata_decode.FuncRef,
-        ext_slots: []const metadata_decode.TypeSlot,
-        inst_decls: []const ctypes.Decl,
-        attributes: []const ctypes.ExternNameAttribute,
-    };
     // The fast path has only simple functions for what the world itself imports and exports.
     var any_func_needs_opts = build_opts.adapter != null or decoded.hasOwnTypes() or for (decoded.func_externs) |fext| {
         if (!fext.is_export or !topLevelFuncSigIsSimple(fext.sig)) break true;
@@ -1999,6 +2072,7 @@ pub fn buildComponentWithOptions(
             .attributes = ext.attributes,
         });
     }
+    try ImportShape.addVersions(ar, &import_shapes, core_iface, build_opts.string_encodings);
 
     // ── Phase 1.5: classify every imported func to decide whether
     //    canon.lower needs the `(memory <main>) + (realloc <cabi>)`
@@ -2158,6 +2232,13 @@ pub fn buildComponentWithOptions(
         import_shapes.items.len,
     );
     for (import_shapes.items, 0..) |shape, i| {
+        var wired = std.ArrayList(metadata_decode.FuncRef).empty;
+        for (shape.funcs) |fn_ref| {
+            if (shape.hasAll() or shape.isImported(core_iface, fn_ref.name)) try wired.append(ar, fn_ref);
+        }
+        wired_funcs_by_shape[i] = try wired.toOwnedSlice(ar);
+        if (shape.version_of != null) continue;
+
         // resource_name → body-local type-index (where the
         // sub_resource export binds it). Built as we emit them.
         var local_resource_idx = std.StringHashMapUnmanaged(u32).empty;
@@ -2172,7 +2253,6 @@ pub fn buildComponentWithOptions(
             try local_resource_idx.put(ar, name, local_type_idx);
             local_type_idx += 1;
         }
-        var wired = std.ArrayList(metadata_decode.FuncRef).empty;
         for (shape.funcs) |fn_ref| {
             const rewritten = try rewriteSigForInstanceBody(
                 ar,
@@ -2189,9 +2269,7 @@ pub fn buildComponentWithOptions(
                 .name = fn_ref.name,
                 .desc = .{ .func = ft_local_idx },
             } });
-            try wired.append(ar, fn_ref);
         }
-        wired_funcs_by_shape[i] = try wired.toOwnedSlice(ar);
 
         try types.append(ar, .{ .instance = .{ .decls = try inst_decls.toOwnedSlice(ar) } });
         try Section.appendType(&order, ar, types.items.len);
@@ -2273,12 +2351,10 @@ pub fn buildComponentWithOptions(
     // their fixed canonical-ABI shapes before wiring them.
     try validateResourceIntrinsicSigs(alloc, ar, build_opts, core_iface, intrinsics);
     const parts = try partitionResourceIntrinsics(ar, intrinsics, exported_resources);
-    const shape_qnames = try ar.alloc([]const u8, import_shapes.items.len);
-    for (import_shapes.items, 0..) |s, i| shape_qnames[i] = s.qualified_name;
     const intrinsics_by_shape = try resolveResourceIntrinsicsByShape(
         ar,
         parts.import_side,
-        shape_qnames,
+        import_shapes.items,
         &resource_registry,
         &import_inst_idx_for,
     );
@@ -2315,11 +2391,11 @@ pub fn buildComponentWithOptions(
     var bundles_by_shape = try ar.alloc(?Bundle, import_shapes.items.len);
     for (bundles_by_shape) |*b| b.* = null;
 
-    for (import_shapes.items, 0..) |_, i| {
+    for (import_shapes.items, 0..) |shape, i| {
         const wired = wired_funcs_by_shape[i];
         const drops = intrinsics_by_shape[i];
         if (wired.len == 0 and drops.len == 0) continue;
-        const import_inst_idx: u32 = @intCast(i);
+        const import_inst_idx = shape.instanceIdx(i);
         // 1. alias.instance_export(.func) per imported func.
         const fn_comp_func_idx_base = comp_func_idx;
         for (wired) |fn_ref| {
@@ -3099,18 +3175,6 @@ fn buildComponentShimFixup(
 
     // ── Phase 1: re-collect import shapes (same as the fast path).
     const resource_registry = try ResourceRegistry.init(ar, decoded);
-    const ImportShape = struct {
-        qualified_name: []const u8,
-        resources: []const []const u8,
-        funcs: []const metadata_decode.FuncRef,
-        ext_slots: []const metadata_decode.TypeSlot,
-        inst_decls: []const ctypes.Decl,
-        attributes: []const ctypes.ExternNameAttribute,
-
-        fn isRoot(shape: @This()) bool {
-            return std.mem.eql(u8, shape.qualified_name, root_name);
-        }
-    };
     var import_shapes = std.ArrayList(ImportShape).empty;
     for (externs) |ext| {
         if (ext.is_export) continue;
@@ -3130,6 +3194,7 @@ fn buildComponentShimFixup(
             .attributes = ext.attributes,
         });
     }
+    try ImportShape.addVersions(ar, &import_shapes, core_iface, build_opts.string_encodings);
 
     // ── Phase 2: classify each imported func + compute its lowered
     //    core signature. A func is "wired" (gets a canon.lower +
@@ -3167,10 +3232,9 @@ fn buildComponentShimFixup(
             .world_decls = decoded.world_decls,
         };
         for (shape.funcs, 0..) |fn_ref, func_idx| {
-            // The world has the functions that only the adapter imports, too.
-            if (build_opts.adapter != null and !shape.isRoot()) for (core_iface.imports) |import| {
-                if (isImportOf(import, shape.qualified_name, fn_ref.name)) break;
-            } else continue;
+            // The world has the functions that only the adapter imports, or that are imported from other versions, too.
+            const can_be_unused = (build_opts.adapter != null and !shape.isRoot()) or !shape.hasAll();
+            if (can_be_unused and !shape.isImported(core_iface, fn_ref.name)) continue;
             var sync_names: std.ArrayList([]const u8) = .empty;
             var async_names: std.ArrayList([]const u8) = .empty;
             var async_sig: ?core_imports.FuncSig = null;
@@ -3374,7 +3438,7 @@ fn buildComponentShimFixup(
                     .fields = fields,
                 });
             } else if (std.mem.startsWith(u8, module, "[stream]")) {
-                const re = (try resolveElemSpec(ar, externs, module["[stream]".len..])) orelse
+                const re = (try resolveElemSpec(ar, externs, build_opts, module["[stream]".len..])) orelse
                     return error.UnsupportedAsyncIntrinsic;
                 for (fsrc, 0..) |f, k| {
                     const mem_op = std.mem.eql(u8, f, "read") or std.mem.eql(u8, f, "write") or
@@ -3401,7 +3465,7 @@ fn buildComponentShimFixup(
                     .fields = fields,
                 });
             } else if (std.mem.startsWith(u8, module, "[future]")) {
-                const re = (try resolveElemSpec(ar, externs, module["[future]".len..])) orelse
+                const re = (try resolveElemSpec(ar, externs, build_opts, module["[future]".len..])) orelse
                     return error.UnsupportedAsyncIntrinsic;
                 for (fsrc, 0..) |f, k| {
                     const mem_op = std.mem.eql(u8, f, "read") or std.mem.eql(u8, f, "write") or
@@ -3797,7 +3861,7 @@ fn buildComponentShimFixup(
     // first.
     var import_inst_idx_for = std.StringHashMapUnmanaged(u32).empty;
     for (import_shapes.items, 0..) |shape, i| {
-        if (!shape.isRoot()) try import_inst_idx_for.put(ar, shape.qualified_name, @intCast(i));
+        if (!shape.isRoot() and shape.version_of == null) try import_inst_idx_for.put(ar, shape.qualified_name, @intCast(i));
     }
 
     // World-body resolution tables. The metadata's encoded world
@@ -3936,7 +4000,7 @@ fn buildComponentShimFixup(
     };
 
     for (import_shapes.items) |shape| {
-        if (shape.isRoot()) continue;
+        if (shape.isRoot() or shape.version_of != null) continue;
         const rebased = try rebase_ctx.rebaseInstDecls(shape.inst_decls);
         try types.append(ar, .{ .instance = .{ .decls = rebased } });
         try Section.appendType(&order, ar, types.items.len);
@@ -3976,12 +4040,10 @@ fn buildComponentShimFixup(
     // their fixed canonical-ABI shapes before wiring them.
     try validateResourceIntrinsicSigs(alloc, ar, build_opts, core_iface, intrinsics);
     const parts = try partitionResourceIntrinsics(ar, intrinsics, exported_resources);
-    const shape_qnames = try ar.alloc([]const u8, import_shapes.items.len);
-    for (import_shapes.items, 0..) |s, i| shape_qnames[i] = s.qualified_name;
     const intrinsics_by_shape = try resolveResourceIntrinsicsByShape(
         ar,
         parts.import_side,
-        shape_qnames,
+        import_shapes.items,
         &resource_registry,
         &import_inst_idx_for,
     );
@@ -4008,7 +4070,7 @@ fn buildComponentShimFixup(
             }
             try aliases.append(ar, .{ .instance_export = .{
                 .sort = .func,
-                .instance_idx = @intCast(i),
+                .instance_idx = shape.instanceIdx(i),
                 .name = w.fn_ref.name,
             } });
             try Section.appendAlias(&order, ar, aliases.items.len);
@@ -5091,10 +5153,14 @@ const async_lower_prefix = "[async-lower]";
 
 /// Whether `import` is for the function `name` of the interface `module`. `renameAsyncCalls` can add a second prefix.
 fn isImportOf(import: core_imports.ImportEntry, module: []const u8, name: []const u8) bool {
-    if (import.kind != .func or !std.mem.eql(u8, import.module_name, module)) return false;
-    var field = import.field_name;
-    while (std.mem.cutPrefix(u8, field, async_lower_prefix)) |rest| field = rest;
-    return std.mem.eql(u8, field, name);
+    return import.kind == .func and std.mem.eql(u8, import.module_name, module) and
+        std.mem.eql(u8, withoutAsyncLower(import.field_name), name);
+}
+
+fn withoutAsyncLower(name: []const u8) []const u8 {
+    var result = name;
+    while (std.mem.cutPrefix(u8, result, async_lower_prefix)) |rest| result = rest;
+    return result;
 }
 
 /// Whether the import of an async function is for asynchronous calls. For wit-bindgen and wit-component, these
@@ -5123,12 +5189,11 @@ fn renameAsyncCalls(
     var any_renamed = false;
     for (imports, 0..) |*import, i| {
         if (import.kind != .func or !hasOtherImport(imports, i, import.field_name)) continue;
-        const async_sig = find: for (externs) |ext| {
-            if (ext.is_export or !std.mem.eql(u8, ext.qualified_name, import.module_name)) continue;
-            for (ext.funcs) |func| if (func.sig.is_async and std.mem.eql(u8, func.name, import.field_name)) {
-                const resolver: component_abi.TypeResolver = .{ .inst_decls = ext.inst_decls, .world_decls = world.world_decls };
-                break :find try component_abi.lowerCoreSigForArch(ar, .{ .func = func.sig, .resolver = resolver }, is_memory64);
-            };
+        const ext = externs[metadata_decode.findImport(externs, import.module_name) orelse continue];
+        const async_sig = for (ext.funcs) |func| {
+            if (!func.sig.is_async or !std.mem.eql(u8, func.name, import.field_name)) continue;
+            const resolver: component_abi.TypeResolver = .{ .inst_decls = ext.inst_decls, .world_decls = world.world_decls };
+            break try component_abi.lowerCoreSigForArch(ar, .{ .func = func.sig, .resolver = resolver }, is_memory64);
         } else continue;
         if (!isAsyncCall(import.*, async_sig)) continue;
         while (hasOtherImport(imports, i, import.field_name)) {
@@ -8699,11 +8764,13 @@ test "buildComponent: import and export channel intrinsics stay distinct with re
         const import_elem = (try resolveAsyncRef(
             arena.allocator(),
             externs,
+            .{},
             "test:both/api@0.1.0#st#0",
         )).?;
         const export_elem = (try resolveAsyncRef(
             arena.allocator(),
             externs,
+            .{},
             "[export]test:both/api@0.1.0#st#0",
         )).?;
         try testing.expect(import_elem.slots.ptr != export_elem.slots.ptr);
@@ -8747,13 +8814,39 @@ test "resolveAsyncRef: streams and futures have the numbers of wit-bindgen" {
         const w = &found.writer;
         for (0..100) |i| {
             const spec = try std.fmt.allocPrint(arena, "{s}t:t/api#{s}#{d}", .{ side, func, i });
-            const ref = try resolveAsyncRef(arena, externs, spec) orelse break;
+            const ref = try resolveAsyncRef(arena, externs, .{}, spec) orelse break;
             if (i != 0) try w.writeAll(", ");
             try w.writeAll(if (ref.is_future) "future" else "stream");
             if (ref.element) |element| try w.print(" {t}", .{element});
         }
         try testing.expectEqualStrings(expected, found.written());
     };
+}
+
+test "resolveAsyncRef: an import of a version that the component does not import" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const payload = try wabt.component.wit.metadata_encode.encodeWorldFromSource(arena,
+        \\package t:t;
+        \\world w { import a:b/i@1.1.0; export a:b/i@1.0.0; }
+        \\package a:b@1.0.0 { interface i { f: func() -> stream<u8>; } }
+        \\package a:b@1.1.0 { interface i { f: func() -> stream<u8>; } }
+    , "w");
+    const externs = try (try metadata_decode.decode(arena, payload)).externsWithRoot(arena);
+    for ([_]struct { []const u8, []const []const u8, []const u8 }{
+        .{ "a:b/i@1.1.0#f#0", &.{}, "a:b/i@1.1.0" },
+        .{ "[export]a:b/i@1.0.0#f#0", &.{"a:b/i@1.0.0"}, "a:b/i@1.0.0" },
+        // A world imports this version, too.
+        .{ "a:b/i@1.0.0#f#0", &.{"a:b/i@1.0.0"}, "a:b/i@1.1.0" },
+        .{ "a:b/i@1.0.0#f#0", &.{}, "a:b/i@1.0.0" },
+        .{ "a:b/i@1.0.5#f#0", &.{}, "a:b/i@1.1.0" },
+    }) |case| {
+        const spec, const replaced_versions, const owner = case;
+        const ref = try resolveAsyncRef(arena, externs, .{ .replaced_versions = replaced_versions }, spec);
+        try testing.expectEqualStrings(owner, ref.?.owner);
+    }
 }
 
 test "validateGuestImportSigs: all-i32 error-code import is rejected (#244)" {

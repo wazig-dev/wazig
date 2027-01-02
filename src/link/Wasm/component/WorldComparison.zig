@@ -1,6 +1,8 @@
 //! Compares two worlds that a component gets together. Like `Resolve::merge_worlds` of wit-parser, this wants that
 //! what both import, or both export, is the same, and allows one to have functions that the other lacks. It also
 //! compares the types, while wit-parser takes those of one of the worlds.
+//!
+//! The component only imports the newest one of compatible versions of an interface, so these have to be the same, too.
 
 const WorldComparison = @This();
 
@@ -8,6 +10,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const ctypes = @import("types.zig");
+const extern_name = @import("extern_name.zig");
 const metadata_decode = @import("wit/metadata_decode.zig");
 const DecodedWorld = metadata_decode.DecodedWorld;
 const WorldExtern = metadata_decode.WorldExtern;
@@ -23,24 +26,36 @@ const Slot = struct { ext: usize, slot: u32 };
 
 /// A function or a type of an interface, or of the world itself, whose interface is `root_name`.
 pub const Item = struct {
-    interface: []const u8,
+    /// Its name in each of the worlds, which can have different versions.
+    interfaces: [2][]const u8,
     name: []const u8,
 };
+
+pub const Versions = enum { same, other_compatible };
 
 pub fn init(arena: Allocator, a: DecodedWorld, b: DecodedWorld) Allocator.Error!WorldComparison {
     return .{ .arena = arena, .externs = .{ try a.externsWithRoot(arena), try b.externsWithRoot(arena) } };
 }
 
-/// Finds something that both worlds import, or both export, and define differently.
-pub fn findConflict(c: *WorldComparison) error{ OutOfMemory, InvalidComponentType }!?Item {
+/// Finds something that both worlds import, or both export, and define differently. With `.other_compatible`, both
+/// worlds can be the same one.
+pub fn findConflict(c: *WorldComparison, versions: Versions) error{ OutOfMemory, InvalidComponentType }!?Item {
     const a_externs, const b_externs = c.externs;
     for (a_externs, 0..) |a, a_idx| {
-        if (isOtherKind(b_externs, a.is_export, a.qualified_name, .interface)) return .{ .interface = root_name, .name = a.qualified_name };
+        if (versions == .same and isOtherKind(b_externs, a.is_export, a.qualified_name, .interface))
+            return .{ .interfaces = @splat(root_name), .name = a.qualified_name };
         for (b_externs, 0..) |b, b_idx| {
-            if (a.is_export != b.is_export or !std.mem.eql(u8, a.qualified_name, b.qualified_name)) continue;
+            if (a.is_export != b.is_export) continue;
+            const has_same_name = std.mem.eql(u8, a.qualified_name, b.qualified_name);
+            switch (versions) {
+                .same => if (!has_same_name) continue,
+                .other_compatible => if (has_same_name or a.is_export or
+                    !extern_name.isCompatible(a.qualified_name, b.qualified_name)) continue,
+            }
+            const interfaces = .{ a.qualified_name, b.qualified_name };
             const is_root = std.mem.eql(u8, a.qualified_name, root_name);
             for (a.funcs) |a_func| {
-                const conflict: Item = .{ .interface = a.qualified_name, .name = a_func.name };
+                const conflict: Item = .{ .interfaces = interfaces, .name = a_func.name };
                 if (if (is_root) isOtherKind(b_externs, a.is_export, a_func.name, .func) else hasOtherItem(b, a_func.name, .func)) return conflict;
                 const b_func = for (b.funcs) |func| {
                     if (std.mem.eql(u8, func.name, a_func.name)) break func;
@@ -51,7 +66,7 @@ pub fn findConflict(c: *WorldComparison) error{ OutOfMemory, InvalidComponentTyp
             if (is_root and a.is_export) continue;
             for (a.type_slots, 0..) |type_slot, slot| {
                 const name = typeName(type_slot) orelse continue;
-                const conflict: Item = .{ .interface = a.qualified_name, .name = name };
+                const conflict: Item = .{ .interfaces = interfaces, .name = name };
                 if (if (is_root) isOtherKind(b_externs, a.is_export, name, .type) else hasOtherItem(b, name, .type)) return conflict;
                 const b_slot = findType(b, name) orelse continue;
                 if (!try c.sameType(a_idx, .{ .type_idx = @intCast(slot) }, b_idx, .{ .type_idx = b_slot })) return conflict;
@@ -149,7 +164,10 @@ fn sameType(c: *WorldComparison, a_ext: usize, a: ctypes.ValType, b_ext: usize, 
     switch (a_def) {
         .primitive => |primitive| return std.meta.activeTag(primitive) == b_def.primitive,
         .resource => |resource| return resource.is_export == b_def.resource.is_export and
-            std.mem.eql(u8, resource.interface, b_def.resource.interface) and
+            (if (resource.is_export)
+                std.mem.eql(u8, resource.interface, b_def.resource.interface)
+            else
+                extern_name.isCompatible(resource.interface, b_def.resource.interface)) and
             std.mem.eql(u8, resource.name, b_def.resource.name),
         .handle => |handle| return handle.is_own == b_def.handle.is_own and
             try c.sameType(handle.slot.ext, .{ .type_idx = handle.slot.slot }, b_def.handle.slot.ext, .{ .type_idx = b_def.handle.slot.slot }),

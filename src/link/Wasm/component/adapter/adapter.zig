@@ -126,6 +126,8 @@ pub const Link = struct {
 
     const Import = struct {
         module: []const u8,
+        /// The interface that the component imports. It can have another version than `module`.
+        interface: []const u8,
         name: []const u8,
         kind: union(enum) {
             /// The name of the resource.
@@ -163,7 +165,15 @@ pub const Link = struct {
         for (adapter.core.interface.imports) |import| {
             if (import.kind != .func or isLocal(import)) continue;
             const sig = import.sig orelse return error.UnsupportedAdapterShape;
-            var item: Import = .{ .module = import.module_name, .name = import.field_name, .kind = undefined };
+            const ext_idx = metadata_decode.findImport(world.externs, import.module_name) orelse
+                return error.UnsupportedAdapterShape;
+            const ext = world.externs[ext_idx];
+            var item: Import = .{
+                .module = import.module_name,
+                .interface = ext.qualified_name,
+                .name = import.field_name,
+                .kind = undefined,
+            };
             var expected: core_imports.FuncSig = undefined;
             if (resource_intrinsics.classify(import.field_name)) |intrinsic| {
                 if (intrinsic.kind != .drop) return error.UnsupportedAdapterShape;
@@ -171,7 +181,7 @@ pub const Link = struct {
                 const core_sig = intrinsic.kind.coreSignature();
                 expected = .{ .params = core_sig.params, .results = core_sig.results };
             } else {
-                const func = findFunc(world, import) orelse return error.UnsupportedAdapterShape;
+                const func = findFunc(world, ext, import.field_name) orelse return error.UnsupportedAdapterShape;
                 item.kind = .{ .func = abi.classifyFunc(func).opts };
                 const core_sig = try abi.lowerCoreSig(ar, func);
                 expected = .{ .params = core_sig.params, .results = core_sig.results };
@@ -188,18 +198,18 @@ pub const Link = struct {
         return std.mem.eql(u8, import.module_name, "env") or std.mem.eql(u8, import.module_name, main_module);
     }
 
-    fn findFunc(world: metadata_decode.DecodedWorld, import: core_imports.ImportEntry) ?abi.FuncTypeRef {
-        for (world.externs) |ext| {
-            if (ext.is_export or !std.mem.eql(u8, ext.qualified_name, import.module_name)) continue;
-            for (ext.funcs) |func| {
-                if (!std.mem.eql(u8, func.name, import.field_name) or func.sig.is_async) continue;
-                return .{ .func = func.sig, .resolver = .{
-                    .inst_decls = ext.inst_decls,
-                    .world_decls = world.world_decls,
-                } };
-            }
-        }
-        return null;
+    fn findFunc(
+        world: metadata_decode.DecodedWorld,
+        ext: metadata_decode.WorldExtern,
+        name: []const u8,
+    ) ?abi.FuncTypeRef {
+        return for (ext.funcs) |func| {
+            if (!std.mem.eql(u8, func.name, name) or func.sig.is_async) continue;
+            break .{ .func = func.sig, .resolver = .{
+                .inst_decls = ext.inst_decls,
+                .world_decls = world.world_decls,
+            } };
+        } else null;
     }
 
     /// What the main module imports from the adapter. `first_slot` is the function of `shim` for the first slot.
@@ -254,7 +264,7 @@ pub const Link = struct {
         }
 
         for (link.imports) |*import| {
-            const instance = instances.get(import.module) orelse return error.UnsupportedAdapterShape;
+            const instance = instances.get(import.interface) orelse return error.UnsupportedAdapterShape;
             import.idx = switch (import.kind) {
                 .resource_drop => |resource| try defs.alias(.type, instance, resource, defs.type_idx),
                 .func => try defs.alias(.func, instance, import.name, defs.func_idx),

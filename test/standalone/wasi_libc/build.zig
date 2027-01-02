@@ -67,6 +67,7 @@ pub fn build(b: *std.Build) void {
     addPollReadTests(b, optimize, .wasip3, link_step, run_step);
     addErrnoTests(b, optimize, link_step, run_step);
     addMetadataTests(b, optimize, link_step, run_step);
+    addVersionTests(b, optimize, link_step, run_step);
     addPartOfWasiTests(b, optimize, link_step, run_step);
     addWitDepsTests(b, optimize, link_step, run_step);
     addFailedComponentTest(b, run_step);
@@ -571,6 +572,59 @@ fn addMetadataTests(
         run.expectStdOutEqual("ok\n");
         run_step.dependOn(&run.step);
     }
+}
+
+/// The component only imports the newest one of compatible versions of an interface.
+fn addVersionTests(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    link_step: *std.Build.Step,
+    run_step: *std.Build.Step,
+) void {
+    const World = enum { libc, @"no-libc", @"other-packages" };
+    for (std.enums.values(World)) |world| for ([_]bool{ false, true }) |use_lld| {
+        // This one needs the adapter for Preview 1.
+        const is_command = world == .libc;
+        const exe = b.addExecutable(.{
+            .name = b.fmt("versions-{t}{s}", .{ world, if (use_lld) "-lld" else "" }),
+            .root_module = b.createModule(.{
+                .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasip2 }),
+                .optimize = optimize,
+                .link_libc = world != .@"no-libc",
+            }),
+            .use_lld = use_lld,
+        });
+        if (!is_command) {
+            exe.wasi_exec_model = .reactor;
+            exe.entry = .disabled;
+        }
+        exe.wit_path = b.path("versions.wit");
+        exe.wit_world = @tagName(world);
+        exe.root_module.addCSourceFile(.{
+            .file = b.path("versions.c"),
+            .flags = switch (world) {
+                .libc => &.{},
+                .@"no-libc" => &.{"-DNO_LIBC"},
+                .@"other-packages" => &.{"-DOTHER_PACKAGES"},
+            },
+        });
+        exe.root_module.addAssemblyFile(b.path("metadata.s"));
+        link_step.dependOn(&exe.step);
+
+        if (world == .@"other-packages") {
+            // Nothing provides the imports, so only check that the component is valid.
+            const compile = b.addSystemCommand(&.{
+                "wasmtime", "compile", "-W", "component-model-async=y,component-model-more-async-builtins=y", "-o",
+            });
+            _ = compile.addOutputFileArg("versions.cwasm");
+            compile.addArtifactArg(exe);
+            run_step.dependOn(&compile.step);
+            continue;
+        }
+        const run = b.addRunArtifact(exe);
+        run.expectStdOutEqual(if (is_command) "ok\n" else "");
+        run_step.dependOn(&run.step);
+    };
 }
 
 /// WIT files can define a part of a WASI package. libc needs other parts of it.

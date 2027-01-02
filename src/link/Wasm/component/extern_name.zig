@@ -102,6 +102,63 @@ pub const SemVer = struct {
     }
 };
 
+/// The part of an interface name that all compatible versions have, such as `wasi:io/poll@0.2` of
+/// `wasi:io/poll@0.2.6`. Like `PackageName::version_compat_track` of wit-parser: 1.0.0 and 1.2.0 are compatible, and
+/// 0.2.0 and 0.2.6, but not 0.1.0 and 0.2.0, 0.0.1 and 0.0.2, or a pre-release and another version.
+pub fn compatiblePart(name: []const u8) []const u8 {
+    const start = (std.mem.findScalar(u8, name, '@') orelse return name) + 1;
+    const version = std.SemanticVersion.parse(name[start..]) catch return name;
+    const end = if (version.pre == null and version.major != 0)
+        std.mem.findScalarPos(u8, name, start, '.')
+    else if (version.pre == null and version.minor != 0)
+        std.mem.findScalarPos(u8, name, start + "0.".len, '.')
+    else
+        std.mem.findScalarPos(u8, name, start, '+');
+    return name[0 .. end orelse name.len];
+}
+
+/// Whether two names are for the same interface, in the same version or in compatible ones.
+pub fn isCompatible(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, compatiblePart(a), compatiblePart(b));
+}
+
+/// Whether `a` has a newer version than `b`, which has to be compatible.
+pub fn isNewer(a: []const u8, b: []const u8) bool {
+    const a_version = parseVersion(a) orelse return false;
+    const b_version = parseVersion(b) orelse return true;
+    return switch (a_version.order(b_version)) {
+        .gt => true,
+        .lt => false,
+        // Which one it is does not matter, but it has to be the same one as in wit-component.
+        .eq => isNewerBuild(a_version.build orelse return false, b_version.build orelse return true),
+    };
+}
+
+/// Like the order of `BuildMetadata` of the Rust crate `semver`. The specification does not define one.
+fn isNewerBuild(a: []const u8, b: []const u8) bool {
+    var a_it = std.mem.splitScalar(u8, a, '.');
+    var b_it = std.mem.splitScalar(u8, b, '.');
+    while (true) {
+        const a_part = a_it.next() orelse return false;
+        const b_part = b_it.next() orelse return true;
+        const a_digits = std.mem.findNone(u8, a_part, "0123456789") == null;
+        const b_digits = std.mem.findNone(u8, b_part, "0123456789") == null;
+        if (a_digits != b_digits) return b_digits;
+        if (a_digits) {
+            const a_number = std.mem.trimStart(u8, a_part, "0");
+            const b_number = std.mem.trimStart(u8, b_part, "0");
+            if (a_number.len != b_number.len) return a_number.len > b_number.len;
+            if (!std.mem.eql(u8, a_number, b_number)) return std.mem.lessThan(u8, b_number, a_number);
+            if (a_part.len != b_part.len) return a_part.len > b_part.len;
+        } else if (!std.mem.eql(u8, a_part, b_part)) return std.mem.lessThan(u8, b_part, a_part);
+    }
+}
+
+fn parseVersion(name: []const u8) ?std.SemanticVersion {
+    const parts = parse(name) orelse return null;
+    return std.SemanticVersion.parse(parts.version orelse return null) catch null;
+}
+
 /// One rewrite rule. `from_version == null` is treated as a wildcard
 /// — any version of the matching `(ns, pkg)` is rewritten to
 /// `to_version`. `iface` is null to apply to every interface within
@@ -206,6 +263,42 @@ test "SemVer.parse: rejects malformed" {
     try testing.expect(SemVer.parse("1.2.x") == null);
     try testing.expect(SemVer.parse("1..3") == null);
     try testing.expect(SemVer.parse("-1.2.3") == null);
+}
+
+test "compatible versions" {
+    const names = struct {
+        fn get(comptime version: []const u8) []const u8 {
+            return "a:b/c@" ++ version;
+        }
+    };
+    // Each list starts with the oldest version. Versions of different lists are not compatible.
+    const tracks = [_][]const []const u8{
+        &.{ names.get("0.2.0"), names.get("0.2.9"), names.get("0.2.10") },
+        &.{
+            names.get("1.0.0"),      names.get("1.9.9"),      names.get("1.10.0"),     names.get("1.10.0+0"),
+            names.get("1.10.0+00"),  names.get("1.10.0+9"),   names.get("1.10.0+9.z"), names.get("1.10.0+09"),
+            names.get("1.10.0+010"), names.get("1.10.0+11"),  names.get("1.10.0+X"),   names.get("1.10.0+x"),
+            names.get("1.10.0+x.9"), names.get("1.10.0+x.a"),
+        },
+        &.{ names.get("10.0.0"), names.get("10.2.0") },
+        &.{names.get("0.20.0")},
+        &.{names.get("0.3.0")},
+        &.{names.get("0.0.1")},
+        &.{names.get("0.0.2")},
+        &.{names.get("0.2.0-rc-2024-10-28")},
+        &.{ names.get("1.0.0-rc.1"), names.get("1.0.0-rc.1+x") },
+        &.{names.get("1.0.0-rc.2")},
+        &.{names.get("x")},
+        &.{"a:b/c"},
+        &.{"a:b/d@0.2.0"},
+        &.{"a:x/c@0.2.0"},
+        &.{"c"},
+    };
+    for (tracks, 0..) |a_track, a_idx| for (a_track, 0..) |a, i| for (tracks, 0..) |b_track, b_idx| for (b_track, 0..) |b, j| {
+        errdefer std.debug.print("{s} {s}\n", .{ a, b });
+        try testing.expectEqual(a_idx == b_idx, isCompatible(a, b));
+        if (a_idx == b_idx) try testing.expectEqual(i > j, isNewer(a, b));
+    };
 }
 
 test "rewrite: matching rule replaces version" {

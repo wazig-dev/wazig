@@ -156,6 +156,8 @@ const WorldDiagnostic = struct {
     encoder: wit.metadata_encode.EncodeDiagnostic = .{},
     /// Set if the program needs interfaces of WASI.
     resolver: ?wit.resolver.Resolver = null,
+    /// See `BuildComponentOptions`. Set by `joinWorlds`.
+    replaced_versions: std.ArrayList([]const u8) = .empty,
 
     fn fail(diag: *const WorldDiagnostic, comptime fmt: []const u8, args: anytype) error{ OutOfMemory, IncompleteWit } {
         if (diag.opts.component_error) |out| out.* = try std.fmt.allocPrint(diag.gpa, fmt, args);
@@ -512,17 +514,44 @@ fn getterName(arena: Allocator, name: []const u8) Allocator.Error!?[]const u8 {
     return try std.mem.concat(arena, u8, &.{ name[0..set], "[get]", name[set + "[set]".len ..] });
 }
 
+/// Returns the imports of a module as if it imported the versions of the interfaces that a world imports.
+fn withVersionsOf(
+    arena: Allocator,
+    world_imports: []const adapter.decode.ImportEntry,
+    imports: []const adapter.core_imports.ImportEntry,
+) Allocator.Error![]const adapter.core_imports.ImportEntry {
+    const result = try arena.dupe(adapter.core_imports.ImportEntry, imports);
+    for (result) |*imp| {
+        const interface = if (parseAsyncChannelFuncRef(imp.module_name)) |ref| ref.iface else imp.module_name;
+        const other_version = for (world_imports) |known| {
+            if (std.mem.eql(u8, known.name, interface)) break null;
+        } else for (world_imports) |known| {
+            if (extern_name.isCompatible(known.name, interface)) break known.name;
+        } else null;
+        if (other_version) |name| {
+            const start = interface.ptr - imp.module_name.ptr;
+            imp.module_name = try std.mem.concat(arena, u8, &.{
+                imp.module_name[0..start], name, imp.module_name[start + interface.len ..],
+            });
+        }
+    }
+    return result;
+}
+
+/// Returns what a world with `world_imports` needs to have for a module.
 fn collectLiveMethodsForCore(
     arena: Allocator,
+    world_imports: []const adapter.decode.ImportEntry,
     core_iface: *const adapter.core_imports.CoreInterface,
 ) !struct {
     namespaces: []const []const u8,
     methods_by_namespace: []const adapter.world_gc.LiveMethodSet,
 } {
+    const imports = try withVersionsOf(arena, world_imports, core_iface.imports);
     var ns_list: std.ArrayList([]const u8) = .empty;
     var sets: std.ArrayList(adapter.world_gc.LiveMethodSet) = .empty;
 
-    for (core_iface.imports) |imp| {
+    for (imports) |imp| {
         if (std.mem.eql(u8, imp.module_name, "env") or
             std.mem.eql(u8, imp.module_name, "__main_module__") or
             std.mem.eql(u8, imp.module_name, "wasi_snapshot_preview1"))
@@ -550,7 +579,7 @@ fn collectLiveMethodsForCore(
         var methods: std.ArrayList([]const u8) = .empty;
         var type_exports: std.ArrayList([]const u8) = .empty;
 
-        for (core_iface.imports) |imp| {
+        for (imports) |imp| {
             if (std.mem.startsWith(u8, imp.module_name, "[")) {
                 if (parseAsyncChannelFuncRef(imp.module_name)) |ref| {
                     if (ref.is_export) continue;
@@ -765,9 +794,11 @@ fn checkWorld(
 
     for (diag.encoder.unusable_types.items) |unusable| {
         const consumer = if (unusable.consumer_is_world) root_name else unusable.consumer;
-        for (externs) |ext| {
-            if (std.mem.eql(u8, ext.qualified_name, consumer) and hasType(ext, unusable.visible_name))
-                return diag.failUnusableType(unusable);
+        // The component can have a newer version of it.
+        const import_idx = wit.metadata_decode.findImport(externs, consumer);
+        for (externs, 0..) |ext, i| {
+            const is_consumer = i == import_idx or std.mem.eql(u8, ext.qualified_name, consumer);
+            if (is_consumer and hasType(ext, unusable.visible_name)) return diag.failUnusableType(unusable);
         }
     }
 
@@ -783,11 +814,15 @@ fn checkWorld(
         } else if (std.mem.startsWith(u8, interface, "[") or parseQualifiedInterfaceRef(interface) == null) continue;
 
         const name = std.mem.cutPrefix(u8, field, "[async-lower]") orelse field;
+        const import_idx = wit.metadata_decode.findImport(externs, interface);
         var is_in_world = false;
-        for (externs) |ext| {
+        for (externs, 0..) |ext, i| {
             // Without `[export]`, a channel can still belong to an exported function.
-            if (ext.is_export and channel == null) continue;
-            if (!std.mem.eql(u8, ext.qualified_name, interface)) continue;
+            const is_interface = if (ext.is_export)
+                channel != null and std.mem.eql(u8, ext.qualified_name, interface)
+            else
+                i == import_idx;
+            if (!is_interface) continue;
             if (resource_intrinsics.classify(name)) |intrinsic| {
                 if (hasType(ext, intrinsic.resource)) {
                     if (intrinsic.kind == .drop) continue :imports;
@@ -823,24 +858,36 @@ fn checkStringEncodings(
     const meta = (try wit.metadata_decode.extractFromCoreWasm(core_wasm)) orelse return;
     const world = try wit.metadata_decode.decode(arena, meta.payload);
     const externs = try world.externsWithRoot(arena);
-    for (externs, 0..) |ext, ext_idx| for (ext.funcs) |func| {
-        const encoding = encodings.get(ext.is_export, ext.qualified_name, func.name);
-        const importers: WasiImporters = if (ext.is_export) .{} else .find(diag.opts, ext.qualified_name, func.name);
+    // The versions of each interface that the module imports. Each one can have another encoding.
+    const versions = try arena.alloc(std.ArrayList([]const u8), externs.len);
+    for (versions, externs) |*names, ext| {
+        names.* = .empty;
+        if (ext.is_export) try names.append(arena, ext.qualified_name);
+    }
+    for (core_iface.imports) |imp| {
+        const interface = if (parseAsyncChannelFuncRef(imp.module_name)) |ref| ref.iface else imp.module_name;
+        const ext_idx = wit.metadata_decode.findImport(externs, interface) orelse continue;
+        try appendUniqueString(arena, &versions[ext_idx], interface);
+    }
+    for (externs, versions, 0..) |ext, interfaces, ext_idx| for (ext.funcs) |func| for (interfaces.items) |interface| {
+        const importers: WasiImporters = if (ext.is_export) .{} else .find(diag.opts, interface, func.name);
         if (importers.libc and !importers.bindings) {
-            encodings.useUtf8(ext.qualified_name, func.name);
+            encodings.useUtf8(interface, func.name);
             continue;
         }
+        if (!ext.is_export and !importers.libc) try encodings.addVersion(arena, interface, ext.qualified_name, func.name);
+        const encoding = encodings.get(ext.is_export, interface, func.name);
         if (encoding.other == null and (encoding.value == .utf8 or !importers.libc)) continue;
-        if (!ext.is_export and !importsFunc(core_iface, ext.qualified_name, func.name)) continue;
+        if (!ext.is_export and !importsFunc(core_iface, interface, func.name)) continue;
         if (!try build_component.usesStrings(arena, externs, world.world_decls, ext_idx, func)) continue;
         if (encoding.other) |other| return diag.fail(
             "two WIT worlds have '{s}' of '{s}', but the program uses {s} strings for one and {s} strings for the other",
-            .{ func.name, ext.qualified_name, encodingName(encoding.value), encodingName(other) },
+            .{ func.name, interface, encodingName(encoding.value), encodingName(other) },
         );
         return diag.fail(
             "the program uses {s} strings for the WIT world, which has '{s}' of '{s}', but libc and the standard " ++
                 "library use UTF-8 strings for it; remove this interface from the world, or use UTF-8",
-            .{ encodingName(encoding.value), func.name, ext.qualified_name },
+            .{ encodingName(encoding.value), func.name, interface },
         );
     };
 }
@@ -914,7 +961,7 @@ fn pruneEncodedWorldForCore(
         live_export_names.append(arena, exp_entry.name) catch return raw_payload;
     }
 
-    const live = collectLiveMethodsForCore(arena, core_iface) catch return raw_payload;
+    const live = collectLiveMethodsForCore(arena, pristine_world.imports, core_iface) catch return raw_payload;
     const gc_res = adapter.world_gc.gcWorld(
         arena,
         pristine_world,
@@ -937,6 +984,10 @@ const ComponentWorld = struct {
             .encoding = encoding,
             .is_from_object = is_from_object,
         };
+    }
+
+    fn hasSeveralVersions(world: ComponentWorld, arena: Allocator) Allocator.Error!bool {
+        return (try WorldUnion.init(arena, &.{world.decoded})).has_several_versions;
     }
 
     fn origin(world: ComponentWorld) []const u8 {
@@ -1003,8 +1054,9 @@ fn addSelectedEncodings(
 fn checkConflicts(arena: Allocator, worlds: []const ComponentWorld, diag: *const WorldDiagnostic) !void {
     for (worlds, 0..) |a, i| for (worlds[i + 1 ..]) |b| {
         var comparison: WorldComparison = try .init(arena, a.decoded, b.decoded);
-        const item = try comparison.findConflict() orelse continue;
-        const is_root = std.mem.eql(u8, item.interface, root_name);
+        const item = try comparison.findConflict(.same) orelse continue;
+        const interface = item.interfaces[0];
+        const is_root = std.mem.eql(u8, interface, root_name);
         return diag.fail("the WIT worlds '{s}' of {s} and '{s}' of {s} define '{s}'{s}{s}{s} differently", .{
             a.decoded.qualified_name,
             a.origin(),
@@ -1012,17 +1064,45 @@ fn checkConflicts(arena: Allocator, worlds: []const ComponentWorld, diag: *const
             b.origin(),
             item.name,
             if (is_root) "" else " of '",
-            if (is_root) "" else item.interface,
+            if (is_root) "" else interface,
             if (is_root) "" else "'",
         });
     };
 }
 
-/// Returns a world with everything that one of `worlds` has.
-fn joinWorlds(arena: Allocator, worlds: []const ComponentWorld, diag: *const WorldDiagnostic) ![]const u8 {
+/// Fails if the worlds import something from compatible versions of an interface that is not the same in both.
+fn checkVersions(
+    arena: Allocator,
+    worlds: []const wit.metadata_decode.DecodedWorld,
+    diag: *const WorldDiagnostic,
+) !void {
+    for (worlds, 0..) |a, i| for (worlds[i..]) |b| {
+        var comparison: WorldComparison = try .init(arena, a, b);
+        const item = try comparison.findConflict(.other_compatible) orelse continue;
+        return diag.fail(
+            "'{s}' is different in '{s}' of the WIT world '{s}' and in '{s}' of the WIT world '{s}', " ++
+                "but the component can only import one of these versions",
+            .{ item.name, item.interfaces[0], a.qualified_name, item.interfaces[1], b.qualified_name },
+        );
+    };
+}
+
+/// Returns the encoded world with only the newest one of compatible versions of an interface that it imports.
+fn joinVersions(arena: Allocator, payload: []const u8, diag: *WorldDiagnostic) ![]const u8 {
+    const world: ComponentWorld = try .init(arena, payload, .utf8, false);
+    return if (try world.hasSeveralVersions(arena)) joinWorlds(arena, &.{world}, diag) else payload;
+}
+
+/// Returns a world with everything that one of `worlds` has. It only imports the newest one of compatible versions
+/// of an interface.
+fn joinWorlds(arena: Allocator, worlds: []const ComponentWorld, diag: *WorldDiagnostic) ![]const u8 {
     const decoded = try arena.alloc(wit.metadata_decode.DecodedWorld, worlds.len);
     for (decoded, worlds) |*world, source| world.* = source.decoded;
     var joined: WorldUnion = try .init(arena, decoded);
+    if (joined.has_several_versions) {
+        try checkVersions(arena, decoded, diag);
+        try joined.appendReplaced(&diag.replaced_versions);
+    }
     return joined.encode() catch |err| switch (err) {
         error.InterfaceCycle => diag.fail(
             "the WIT worlds of the program cannot be joined, because their interface '{s}' would use itself",
@@ -1088,7 +1168,7 @@ fn joinComponentTypes(
         } else false;
         if (!is_known) try encodings.add(arena, world.decoded, world.encoding);
     };
-    if (worlds.items.len == 1 and world_name != null) return core_wasm;
+    if (worlds.items.len == 1 and world_name != null and !try worlds.items[0].hasSeveralVersions(arena)) return core_wasm;
 
     const joined = try joinWorlds(arena, worlds.items, diag);
     const section_name = try std.fmt.allocPrint(arena, prefix ++ "{s}", .{world_name orelse "root"});
@@ -1133,9 +1213,10 @@ fn addMissingWasi(
             break :name ref.iface;
         } else imp.module_name;
         if (!std.mem.startsWith(u8, name, "wasi:")) continue;
-        for (world.decoded.externs) |ext| {
-            if (!ext.is_export and std.mem.eql(u8, ext.qualified_name, name) and hasImported(ext, imp)) break;
-        } else try missing.append(arena, imp);
+        if (wit.metadata_decode.findImport(world.decoded.externs, name)) |i| {
+            if (hasImported(world.decoded.externs[i], imp)) continue;
+        }
+        try missing.append(arena, imp);
     }
     // The version of WASI whose `wasi:cli/run` the module exports. If the world exports one, also of another version,
     // the program starts with that.
@@ -1190,11 +1271,14 @@ fn addAdapterWorld(
     modules: *const adapter.core_imports.CoreInterface,
     /// Without what the program does not need.
     adapter_iface: *const adapter.core_imports.CoreInterface,
-    diag: *const WorldDiagnostic,
+    diag: *WorldDiagnostic,
 ) ![]const u8 {
     const base: ComponentWorld = try .init(arena, adapter_world, .utf8, false);
     const program: ?ComponentWorld = if (program_world) |payload| try .init(arena, payload, .utf8, false) else null;
-    var world = try adapter.decode.parse(arena, if (program) |p| try joinWorlds(arena, &.{ base, p }, diag) else adapter_world);
+    var world = try adapter.decode.parse(arena, if (program) |p|
+        try joinWorlds(arena, &.{ base, p }, diag)
+    else
+        try joinVersions(arena, adapter_world, diag));
 
     const run = "wasi:cli/run@";
     const adapter_run = for (base.decoded.externs) |ext| {
@@ -1214,7 +1298,7 @@ fn addAdapterWorld(
         };
         try exports.append(arena, item.name);
     }
-    const live = try collectLiveMethodsForCore(arena, modules);
+    const live = try collectLiveMethodsForCore(arena, world.imports, modules);
     // If this leaves out an interface, the types that only that one uses are left out the next time.
     while (true) {
         const used = try adapter.world_gc.gcWorld(arena, world, live.namespaces, live.methods_by_namespace, exports.items);
@@ -1308,7 +1392,7 @@ pub fn linkComponent(
         const raw_payload = if (has_component_types)
             try encodeWorldOfOptions(ar, opts, is_p3, &diag)
         else
-            try encodeWorldForCore(ar, world, core_iface, &diag);
+            try joinVersions(ar, try encodeWorldForCore(ar, world, core_iface, &diag), &diag);
         const final_payload = pruneEncodedWorldForCore(ar, raw_payload, core_iface);
         const world_name = shortWorldName(world.name);
         const section_name = try std.fmt.allocPrint(ar, "component-type:{s}", .{world_name});
@@ -1331,6 +1415,7 @@ pub fn linkComponent(
     var build_options: build_component.BuildComponentOptions = .{
         .diagnostic = opts.component_error,
         .string_encodings = string_encodings,
+        .replaced_versions = diag.replaced_versions.items,
     };
     if (!use_adapter) {
         if (try findMissingExport(ar, program_world.?, core_iface)) |name| return missingExport(gpa, opts, name);
@@ -1373,6 +1458,7 @@ pub fn linkComponent(
     const world = try addAdapterWorld(ar, adapter_world, program_world, &modules, &preview1.core.interface, &diag);
     if (try findMissingExport(ar, world, &modules)) |name| return missingExport(gpa, opts, name);
     build_options.world = world;
+    build_options.replaced_versions = diag.replaced_versions.items;
     build_options.adapter = &preview1;
     return build_component.buildComponentWithOptions(gpa, working_core, build_options);
 }
@@ -1881,6 +1967,261 @@ test "linkComponent: worlds with parts of the same interfaces (#629)" {
     };
 }
 
+test "linkComponent: joins compatible versions of an interface (#692)" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Case = struct {
+        /// Each one has a package and its world `w`. The worlds are from objects or from the options.
+        worlds: []const []const u8,
+        /// Objects can't have such worlds.
+        only_options: bool = false,
+        /// The program imports these functions, with parameters and results in the order of `signatures`.
+        imports: []const [2][]const u8,
+        signatures: []const [2][]const core_types.ValType = &.{},
+        exports: []const []const u8 = &.{},
+        /// What the component imports and exports, and what the program gets for each module that it imports from.
+        expected: []const u8 = "",
+        message: ?[]const u8 = null,
+    };
+    const old = "package t:old; world w { import a:b/i@1.0.0; } " ++
+        "package a:b@1.0.0 { interface i { resource r { m: func(); } make: func() -> r; } }";
+    const new = "package t:new; world w { import a:b/i@1.2.0; } " ++
+        "package a:b@1.2.0 { interface i { resource r { m: func(); } make: func() -> r; } }";
+    const old_names = "package t:old; world w { import a:b/i@1.0.0; } " ++
+        "package a:b@1.0.0 { interface i { resource r { name: func() -> string; } } }";
+    const both = "package t:both; world w { import a:b/i@1.0.0; import a:b/i@1.2.0; } " ++
+        "package a:b@1.0.0 { interface i { f: func() -> u32; } } " ++
+        "package a:b@1.2.0 { interface i { f: func() -> u32; g: func() -> u32; } }";
+    for ([_]Case{
+        .{
+            .worlds = &.{ old, new },
+            .imports = &.{ .{ "a:b/i@1.0.0", "make" }, .{ "a:b/i@1.0.0", "[resource-drop]r" }, .{ "a:b/i@1.2.0", "[method]r.m" } },
+            .signatures = &.{ .{ &.{}, &.{.i32} }, .{ &.{.i32}, &.{} }, .{ &.{.i32}, &.{} } },
+            .expected =
+            \\import a:b/i@1.2.0
+            \\a:b/i@1.2.0: [method]r.m
+            \\a:b/i@1.0.0: make [resource-drop]r
+            \\
+            ,
+        },
+        // Each of the versions has something that the other one lacks, and a string needs memory.
+        .{
+            .worlds = &.{ old_names, new },
+            .imports = &.{ .{ "a:b/i@1.2.0", "make" }, .{ "a:b/i@1.0.0", "[method]r.name" } },
+            .signatures = &.{ .{ &.{}, &.{.i32} }, .{ &.{ .i32, .i32 }, &.{} } },
+            .expected =
+            \\import a:b/i@1.2.0
+            \\a:b/i@1.2.0: make
+            \\a:b/i@1.0.0: [method]r.name
+            \\
+            ,
+        },
+        // One world has both versions, and both parts of the program import the same function.
+        .{
+            .worlds = &.{both},
+            .imports = &.{ .{ "a:b/i@1.0.0", "f" }, .{ "a:b/i@1.2.0", "f" }, .{ "a:b/i@1.2.0", "g" } },
+            .expected =
+            \\import a:b/i@1.2.0
+            \\a:b/i@1.2.0: f g
+            \\a:b/i@1.0.0: f
+            \\
+            ,
+        },
+        // No world has this version.
+        .{
+            .worlds = &.{"package a:b@1.2.0; interface i { f: func() -> u32; } world w { import i; }"},
+            .imports = &.{.{ "a:b/i@1.3.0", "f" }},
+            .expected =
+            \\import a:b/i@1.2.0
+            \\a:b/i@1.3.0: f
+            \\
+            ,
+        },
+        // These are not compatible.
+        .{
+            .worlds = &.{
+                "package a:b@0.2.0; interface i { f: func() -> u32; } world w { import i; }",
+                "package a:b@0.3.0; interface i { f: func() -> u32; } world w { import i; }",
+                "package a:b@1.0.0; interface i { f: func() -> u32; } world w { import i; }",
+                "package a:b@1.0.0-rc; interface i { f: func() -> u32; } world w { import i; }",
+            },
+            .imports = &.{ .{ "a:b/i@0.2.0", "f" }, .{ "a:b/i@0.3.0", "f" }, .{ "a:b/i@1.0.0", "f" }, .{ "a:b/i@1.0.0-rc", "f" } },
+            .expected =
+            \\import a:b/i@0.2.0
+            \\import a:b/i@0.3.0
+            \\import a:b/i@1.0.0
+            \\import a:b/i@1.0.0-rc
+            \\a:b/i@0.2.0: f
+            \\a:b/i@0.3.0: f
+            \\a:b/i@1.0.0: f
+            \\a:b/i@1.0.0-rc: f
+            \\
+            ,
+        },
+        // The component keeps all versions that it exports. An import is never joined with an export.
+        .{
+            .worlds = &.{
+                "package c:d@1.0.0; interface i { use a:b/t@1.0.0.{t}; f: func() -> t; } world w { export i; } " ++
+                    "package a:b@1.0.0 { interface t { enum t { x } } }",
+                "package c:d@1.1.0; interface i { use a:b/t@1.1.0.{t}; f: func() -> t; } world w { export i; } " ++
+                    "package a:b@1.1.0 { interface t { enum t { x } } }",
+                "package c:d@1.2.0; interface i { f: func() -> u32; } world w { import i; }",
+            },
+            .imports = &.{.{ "c:d/i@1.2.0", "f" }},
+            .exports = &.{ "c:d/i@1.0.0#f", "c:d/i@1.1.0#f" },
+            .expected =
+            \\import a:b/t@1.1.0
+            \\import c:d/i@1.2.0
+            \\export c:d/i@1.0.0
+            \\export c:d/i@1.1.0
+            \\c:d/i@1.2.0: f
+            \\
+            ,
+        },
+        // The built-in functions of a stream, and both kinds of calls of an async function.
+        .{
+            .worlds = &.{
+                "package a:b@1.0.0; interface i { f: func() -> stream<u8>; g: async func() -> u32; } world w { import i; }",
+                "package a:b@1.1.0; interface i { f: func() -> stream<u8>; g: async func() -> u32; } world w { import i; }",
+            },
+            .imports = &.{
+                .{ "a:b/i@1.0.0", "f" },
+                .{ "[stream]a:b/i@1.0.0#f#0", "read" },
+                .{ "a:b/i@1.1.0", "[stream-drop-readable-0]f" },
+                .{ "a:b/i@1.1.0", "g" },
+                .{ "a:b/i@1.0.0", "[async-lower]g" },
+            },
+            .signatures = &.{
+                .{ &.{}, &.{.i32} },
+                .{ &.{ .i32, .i32, .i32 }, &.{.i32} },
+                .{ &.{.i32}, &.{} },
+                .{ &.{}, &.{.i32} },
+                .{ &.{.i32}, &.{.i32} },
+            },
+            .expected =
+            \\import a:b/i@1.1.0
+            \\a:b/i@1.1.0: g
+            \\a:b/i@1.0.0: f [async-lower]g
+            \\[stream]a:b/i@1.0.0#f#0: read
+            \\[stream]a:b/i@1.1.0#f#0: drop-readable
+            \\
+            ,
+        },
+        // libc uses WASI 0.2.6.
+        .{
+            .worlds = &.{"package t:t; world w { import wasi:io/poll@0.2.8; } " ++
+                "package wasi:io@0.2.8 { interface poll { resource pollable { ready: func() -> bool; } } }"},
+            .imports = &.{
+                .{ "wasi:io/poll@0.2.8", "[method]pollable.ready" },
+                .{ "wasi:clocks/monotonic-clock@0.2.6", "now" },
+                .{ "wasi:io/poll@0.2.6", "[method]pollable.block" },
+            },
+            .signatures = &.{ .{ &.{.i32}, &.{.i32} }, .{ &.{}, &.{.i64} }, .{ &.{.i32}, &.{} } },
+            .expected =
+            \\import wasi:io/poll@0.2.8
+            \\import wasi:clocks/monotonic-clock@0.2.6
+            \\wasi:io/poll@0.2.8: [method]pollable.ready
+            \\wasi:clocks/monotonic-clock@0.2.6: now
+            \\wasi:io/poll@0.2.6: [method]pollable.block
+            \\
+            ,
+        },
+        // So does the adapter.
+        .{
+            .worlds = &.{"package t:t; world w { import wasi:clocks/monotonic-clock@0.2.8; } " ++
+                "package wasi:clocks@0.2.8 { interface monotonic-clock { type instant = u64; now: func() -> instant; } }"},
+            .imports = &.{ .{ "wasi:clocks/monotonic-clock@0.2.8", "now" }, .{ "wasi_snapshot_preview1", "clock_time_get" } },
+            .signatures = &.{ .{ &.{}, &.{.i64} }, .{ &.{ .i32, .i64, .i32 }, &.{.i32} } },
+            .expected =
+            \\import wasi:clocks/monotonic-clock@0.2.8
+            \\import wasi:clocks/wall-clock@0.2.6
+            \\wasi:clocks/monotonic-clock@0.2.8: now
+            \\wasi_snapshot_preview1: clock_time_get
+            \\
+            ,
+        },
+        // Each version has to be complete, also if another one has the type that is missing.
+        .{
+            .worlds = &.{
+                "package a:b@1.0.0; interface t { } interface i { use t.{r}; f: func() -> r; } world w { import i; }",
+                "package a:b@1.1.0; interface t { resource r; } world w { import t; }",
+            },
+            .only_options = true,
+            .imports = &.{.{ "a:b/i@1.0.0", "f" }},
+            .message = "the interface 'a:b/i@1.0.0' uses the type 'r' of 'a:b/t@1.0.0', but that interface does not have it",
+        },
+        .{
+            .worlds = &.{
+                "package a:b@1.0.0; interface t { } interface i { use t.{r}; f: func() -> r; } world w { import i; }",
+                "package a:b@1.1.0; interface t { resource r; } interface i { use t.{r}; } world w { import i; }",
+            },
+            .only_options = true,
+            .imports = &.{.{ "a:b/i@1.0.0", "f" }},
+            .message = "the interface 'a:b/i@1.0.0' uses the type 'r' of 'a:b/t@1.0.0', but that interface does not have it",
+        },
+        // Both versions have to be the same.
+        .{
+            .worlds = &.{
+                "package a:b@1.0.0; interface t { record r { a: u32 } } interface i { use t.{r}; f: func(x: r); } world w { import i; }",
+                "package a:b@1.1.0; interface t { record r { a: u32, b: u32 } } interface i { use t.{r}; f: func(x: r); } world w { import i; }",
+            },
+            .imports = &.{},
+            .message = "'r' is different in 'a:b/t@1.0.0' of the WIT world 'a:b/w@1.0.0' and in 'a:b/t@1.1.0' of the WIT world " ++
+                "'a:b/w@1.1.0', but the component can only import one of these versions",
+        },
+    }) |case| for (0..if (case.only_options) 1 else case.worlds.len + 1) |object_count| {
+        errdefer std.debug.print("{d} worlds of objects: {s}\n", .{ object_count, case.worlds[0] });
+        const imports = try arena.alloc(build_component.ExportTestImport, case.imports.len);
+        for (imports, case.imports, 0..) |*import, names, i| {
+            const Signature = [2][]const core_types.ValType;
+            const params, const results = if (case.signatures.len == 0) Signature{ &.{}, &.{.i32} } else case.signatures[i];
+            import.* = .{ .module = names[0], .field = names[1], .params = params, .results = results };
+        }
+        const exports = try arena.alloc(build_component.ExportTestFunc, case.exports.len + 1);
+        for (exports[1..], case.exports) |*func, name| func.* = .{ .name = name, .params = &.{}, .results = &.{.i32} };
+        exports[0] = .{ .name = "cabi_realloc", .params = &@as([4]core_types.ValType, @splat(.i32)), .results = &.{.i32} };
+        var core: []const u8 = try adapter.adapter.stripComponentTypeSections(arena, try build_component.buildExportTestCoreWithOptions(
+            arena,
+            "package t:t; world w { }",
+            "w",
+            imports,
+            exports,
+            .{ .export_memory = true },
+        ));
+        for (case.worlds[0..object_count], 0..) |source, i| {
+            const name = try std.fmt.allocPrint(arena, "component-type:{d}", .{i});
+            core = try embedCustomSection(arena, core, name, try encodeWorldFromSource(arena, source, "w"));
+        }
+        var message: []const u8 = undefined;
+        const bytes = linkComponent(arena, core, .{
+            .exec_model = .reactor,
+            .component_types = case.worlds[object_count..],
+            .component_error = &message,
+        }) catch |err| {
+            if (err != error.IncompleteWit) return err;
+            try std.testing.expectEqualStrings(case.message orelse "", message);
+            continue;
+        };
+        try std.testing.expectEqual(null, case.message);
+
+        const component = try loader.load(bytes, arena);
+        var found: std.Io.Writer.Allocating = .init(arena);
+        for (component.imports) |import| try found.writer.print("import {s}\n", .{import.name});
+        for (component.exports) |exp| try found.writer.print("export {s}\n", .{exp.name});
+        const args = for (component.core_instances) |instance| {
+            if (instance == .instantiate and instance.instantiate.module_idx == 0) break instance.instantiate.args;
+        } else unreachable;
+        for (args) |arg| {
+            try found.writer.print("{s}:", .{arg.name});
+            for (component.core_instances[arg.instance_idx].exports) |exp| try found.writer.print(" {s}", .{exp.name});
+            try found.writer.writeByte('\n');
+        }
+        try std.testing.expectEqualStrings(case.expected, found.written());
+    };
+}
+
 test "buildComponent: round-trip core wasm with embedded WIT metadata into component binary" {
     const testing = std.testing;
 
@@ -2154,7 +2495,7 @@ test "export-side async channel references do not keep imports alive" {
         .imports = &export_only_imports,
         .exports = &.{},
     };
-    const no_live_imports = try collectLiveMethodsForCore(arena, &export_only);
+    const no_live_imports = try collectLiveMethodsForCore(arena, &.{}, &export_only);
     try testing.expectEqual(@as(usize, 0), no_live_imports.namespaces.len);
 
     const both_imports = [_]adapter.core_imports.ImportEntry{
@@ -2175,7 +2516,7 @@ test "export-side async channel references do not keep imports alive" {
         .imports = &both_imports,
         .exports = &.{},
     };
-    const one_live_import = try collectLiveMethodsForCore(arena, &both);
+    const one_live_import = try collectLiveMethodsForCore(arena, &.{}, &both);
     try testing.expectEqual(@as(usize, 1), one_live_import.namespaces.len);
     try testing.expectEqualStrings("test:both/api@0.1.0", one_live_import.namespaces[0]);
     try testing.expectEqual(@as(usize, 1), one_live_import.methods_by_namespace[0].methods.len);
@@ -2196,6 +2537,10 @@ test "linkComponent: each world has its own string encoding (#619)" {
         \\world first { import c; import wasi:cli/environment@0.3.0; export a; }
         \\world second { import c; export b; }
         \\world third { import c; }
+        \\world old { import t:v/c@1.0.0; }
+        \\world new { import t:v/c@1.1.0; }
+        \\package t:v@1.0.0 { interface c { f: func(x: string); } }
+        \\package t:v@1.1.0 { interface c { f: func(x: string); } }
     ;
     const wasi_import: WasiImport = .{
         .interface = "wasi:cli/environment@0.3.0",
@@ -2210,6 +2555,8 @@ test "linkComponent: each world has its own string encoding (#619)" {
         import: bool = false,
         /// Imports `get-arguments` of `wasi:cli/environment@0.3.0`.
         import_wasi: bool = false,
+        /// Imports `f` of both versions of `t:v/c`.
+        import_versions: bool = false,
         /// Named sections for these worlds, with these encodings.
         sections: []const struct { []const u8, types.StringEncoding } = &.{},
         opts: LinkComponentOptions = .{},
@@ -2286,6 +2633,18 @@ test "linkComponent: each world has its own string encoding (#619)" {
             .opts = .{ .has_libc_or_std = true },
             .expected_error = libc_error,
         },
+        // The component only imports one of the versions, but each part of the program has its encoding.
+        .{
+            .import_versions = true,
+            .sections = &.{ .{ "old", .utf16 }, .{ "new", .utf8 } },
+            .expected = "lower utf8, lower utf16, ",
+        },
+        // No world has the old version. This also has `f` of `t:t/c`, which is not used.
+        .{
+            .import_versions = true,
+            .sections = &.{.{ "new", .utf16 }},
+            .expected = "lower utf16, lower utf16, lower utf16, ",
+        },
     }) |case| {
         const i32_2: []const core_types.ValType = &@as([2]core_types.ValType, @splat(.i32));
         const i32_4: []const core_types.ValType = &@as([4]core_types.ValType, @splat(.i32));
@@ -2293,6 +2652,8 @@ test "linkComponent: each world has its own string encoding (#619)" {
         const all_imports = [_]build_component.ExportTestImport{
             .{ .module = "t:t/c", .field = "f", .params = i32_2, .results = &.{} },
             .{ .module = "wasi:cli/environment@0.3.0", .field = "get-arguments", .params = &.{.i32}, .results = &.{} },
+            .{ .module = "t:v/c@1.0.0", .field = "f", .params = i32_2, .results = &.{} },
+            .{ .module = "t:v/c@1.1.0", .field = "f", .params = i32_2, .results = &.{} },
         };
         const all_exports = [_]build_component.ExportTestFunc{
             .{ .name = "cabi_realloc", .params = i32_4, .results = &.{.i32} },
@@ -2303,7 +2664,7 @@ test "linkComponent: each world has its own string encoding (#619)" {
             arena,
             "package t:t; world w {}",
             "w",
-            if (case.import) all_imports[0..1] else if (case.import_wasi) all_imports[1..] else &.{},
+            if (case.import) all_imports[0..1] else if (case.import_wasi) all_imports[1..2] else if (case.import_versions) all_imports[2..] else &.{},
             all_exports[0..if (has_b) 3 else 2],
             .{ .export_memory = true },
         );
@@ -2742,11 +3103,43 @@ test "linkComponent: an adapter of the user with a post-return function" {
     try testing.expectEqual(instances[0], instances[1]);
 }
 
+test "linkComponent: an adapter that imports another version than its world has (#667)" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // The adapter of Wasmtime 52 imports version 0.2.6 of one interface, while its world has 0.2.12 of all of them.
+    var module = try binary.reader.readModule(arena, wasi_preview1_command_wasm);
+    for (module.imports.items) |*import| {
+        if (std.mem.eql(u8, import.module_name, "wasi:filesystem/preopens@0.2.6")) import.module_name = "wasi:filesystem/preopens@0.2.0";
+    }
+    const core = try build_component.buildExportTestCoreWithOptions(
+        arena,
+        "package t:t; world w { }",
+        "w",
+        &.{.{ .module = "wasi_snapshot_preview1", .field = "fd_prestat_get", .params = &.{ .i32, .i32 }, .results = &.{.i32} }},
+        &.{.{ .name = "_start", .params = &.{}, .results = &.{} }},
+        .{ .export_memory = true },
+    );
+    const component = try loader.load(try linkComponent(arena, core, .{
+        .custom_adapter_bytes = try binary.writer.writeModule(arena, &module),
+    }), arena);
+    for (component.imports) |import| {
+        if (std.mem.eql(u8, import.name, "wasi:filesystem/preopens@0.2.6")) break;
+    } else return error.MissingImport;
+    for (component.core_instances) |instance| {
+        if (instance != .instantiate) continue;
+        for (instance.instantiate.args) |arg| if (std.mem.eql(u8, arg.name, "wasi:filesystem/preopens@0.2.0")) return;
+    }
+    return error.MissingArgument;
+}
+
 test "collectLiveMethodsForCore: a setter keeps its getter" {
     const testing = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const live = try collectLiveMethodsForCore(arena_state.allocator(), &.{
+    const live = try collectLiveMethodsForCore(arena_state.allocator(), &.{}, &.{
         .imports = &.{
             .{ .module_name = "t:t/i", .field_name = "[method][set]blob.position", .kind = .func, .sig = null },
             .{ .module_name = root_name, .field_name = "[set]counter", .kind = .func, .sig = null },
