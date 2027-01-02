@@ -2696,41 +2696,8 @@ pub const Materialize = struct {
                                         const nav_type = ZigType.fromInterned(nav_value.resolved.?.type);
                                         const has_runtime_address = nav_value.getExtern(ip) != null or
                                             nav_type.isRuntimeFnOrHasRuntimeBits(zcu);
-                                        break :nav_ptr if (has_runtime_address) switch (true) {
-                                            false => {
-                                                try isel.nav_relocs.append(zcu.gpa, .{
-                                                    .nav = nav,
-                                                    .reloc = .{
-                                                        .label = @intCast(isel.instructions.items.len),
-                                                        .addend = ptr.byte_offset,
-                                                    },
-                                                });
-                                                try isel.emit(.adr(mat.ra.x(), 0));
-                                            },
-                                            true => {
-                                                try isel.nav_relocs.append(zcu.gpa, .{
-                                                    .nav = nav,
-                                                    .reloc = .{
-                                                        .label = @intCast(isel.instructions.items.len),
-                                                        .addend = ptr.byte_offset,
-                                                    },
-                                                });
-                                                if (Select.navIsInGot(ip, nav)) {
-                                                    try isel.emit(.ldr(mat.ra.x(), .{ .unsigned_offset = .{
-                                                        .base = mat.ra.x(),
-                                                        .offset = 0,
-                                                    } }));
-                                                } else try isel.emit(.add(mat.ra.x(), mat.ra.x(), .{ .immediate = 0 }));
-                                                try isel.nav_relocs.append(zcu.gpa, .{
-                                                    .nav = nav,
-                                                    .reloc = .{
-                                                        .label = @intCast(isel.instructions.items.len),
-                                                        .addend = ptr.byte_offset,
-                                                    },
-                                                });
-                                                try isel.emit(.adrp(mat.ra.x(), 0));
-                                            },
-                                        } else continue :constant_key .{ .int = .{
+                                        if (has_runtime_address) break :nav_ptr try isel.navAddress(mat.ra, nav, ptr.byte_offset);
+                                        continue :constant_key .{ .int = .{
                                             .ty = .usize_type,
                                             .storage = .{ .u64 = zcu.navAlignment(nav).forward(0xaaaaaaaaaaaaaaaa) },
                                         } };

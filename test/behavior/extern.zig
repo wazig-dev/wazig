@@ -79,6 +79,48 @@ test "@extern binds to strong @export over weak @export" {
     try expect(extern_ptr.* == strong);
 }
 
+const Aggregate = extern struct { a: u8, b: u16, c: u32, d: [3]u64, e: [3]u8 };
+export var a_mystery_aggregate: Aggregate = .{ .a = 1, .b = 2, .c = 3, .d = .{ 4, 5, 6 }, .e = .{ 7, 8, 9 } };
+export var a_mystery_array: [5000]u8 = @splat(0);
+
+test "elements and fields of extern variables" {
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        const aggregate = @extern(*Aggregate, .{ .name = "a_mystery_aggregate" });
+        const array = @extern(*[5000]u8, .{ .name = "a_mystery_array" });
+        const middle: [*]u8 = array[4096..].ptr;
+        const pointers = [_]*u8{ &aggregate.a, &aggregate.e[2], &array[9], &middle[1], &(middle - 1)[0] };
+        var slice: []u8 = array[4093..4096];
+
+        noinline fn sum(values: [3]u64) u64 {
+            return values[0] + values[1] * 10 + values[2] * 100;
+        }
+    };
+    try expect(S.aggregate.a == 1);
+    try expect(S.aggregate.b == 2);
+    try expect(S.aggregate.c == 3);
+    try expect(S.aggregate.d[1] == 5);
+    try expect(S.sum(S.aggregate.d) == 654);
+    try expect(S.aggregate.e[2] == 9);
+
+    S.aggregate.b = 20;
+    S.aggregate.c += 27;
+    S.aggregate.d[2] = 60;
+    S.aggregate.e[1] = 80;
+    try expect(a_mystery_aggregate.a == 1 and a_mystery_aggregate.b == 20 and a_mystery_aggregate.c == 30);
+    try expect(a_mystery_aggregate.d[1] == 5 and a_mystery_aggregate.d[2] == 60);
+    try expect(a_mystery_aggregate.e[0] == 7 and a_mystery_aggregate.e[1] == 80);
+
+    for (&a_mystery_array, 0..) |*elem, i| elem.* = @truncate(i);
+    try expect(S.array[1] == 1 and S.array[8] == 8 and S.array[4095] == 0xff and S.array[4097] == 1);
+    try expect(S.middle[3] == 3 and (S.middle - 3)[0] == 0xfd);
+    @memcpy(S.array[100..103], S.array[4200..4203]);
+    try expect(std.mem.eql(u8, a_mystery_array[100..103], &.{ 104, 105, 106 }));
+    for (S.pointers, [_]u8{ 1, 9, 9, 1, 0xff }) |pointer, value| try expect(pointer.* == value);
+    try expect(std.mem.eql(u8, S.slice, &.{ 0xfd, 0xfe, 0xff }));
+}
+
 const weak = struct {
     const Function = fn () callconv(.c) i32;
     const defined = @extern(?*const Function, .{ .name = "a_mystery_function", .linkage = .weak });

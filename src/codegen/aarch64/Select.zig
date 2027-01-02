@@ -4601,30 +4601,10 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index, block_pred: ?Air.In
                 if (zcu.comp.config.any_non_single_threaded and nav.resolved.?.@"threadlocal") {
                     try isel.tlsNavAddress(ptr_ra, ty_nav.nav, 0);
                 } else if (nav.getExtern(ip) != null or
-                    ZigType.fromInterned(nav.resolved.?.type).isRuntimeFnOrHasRuntimeBits(zcu)) switch (true) {
-                    false => {
-                        try isel.nav_relocs.append(gpa, .{
-                            .nav = ty_nav.nav,
-                            .reloc = .{ .label = @intCast(isel.instructions.items.len) },
-                        });
-                        try isel.emit(.adr(ptr_ra.x(), 0));
-                    },
-                    true => {
-                        try isel.nav_relocs.append(gpa, .{
-                            .nav = ty_nav.nav,
-                            .reloc = .{ .label = @intCast(isel.instructions.items.len) },
-                        });
-                        if (navIsInGot(ip, ty_nav.nav))
-                            try isel.emit(.ldr(ptr_ra.x(), .{ .unsigned_offset = .{ .base = ptr_ra.x(), .offset = 0 } }))
-                        else
-                            try isel.emit(.add(ptr_ra.x(), ptr_ra.x(), .{ .immediate = 0 }));
-                        try isel.nav_relocs.append(gpa, .{
-                            .nav = ty_nav.nav,
-                            .reloc = .{ .label = @intCast(isel.instructions.items.len) },
-                        });
-                        try isel.emit(.adrp(ptr_ra.x(), 0));
-                    },
-                } else try isel.movImmediate(ptr_ra.x(), zcu.navAlignment(ty_nav.nav).forward(0xaaaaaaaaaaaaaaaa));
+                    ZigType.fromInterned(nav.resolved.?.type).isRuntimeFnOrHasRuntimeBits(zcu))
+                    try isel.navAddress(ptr_ra, ty_nav.nav, 0)
+                else
+                    try isel.movImmediate(ptr_ra.x(), zcu.navAlignment(ty_nav.nav).forward(0xaaaaaaaaaaaaaaaa));
             }
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
@@ -11129,6 +11109,32 @@ pub fn navIsInGot(ip: *const InternPool, nav_index: InternPool.Nav.Index) bool {
     };
 }
 
+/// Puts the address of `nav_index`, which is not thread-local, plus `offset` into `dst_ra`.
+pub fn navAddress(isel: *Select, dst_ra: Register.Alias, nav_index: InternPool.Nav.Index, offset: u64) !void {
+    const gpa = isel.pt.zcu.gpa;
+    const is_in_got = navIsInGot(&isel.pt.zcu.intern_pool, nav_index);
+    if (is_in_got) {
+        const dst_lock = isel.tryLockReg(dst_ra);
+        defer dst_lock.unlock(isel);
+        try isel.addSubImmediate(.add, dst_ra.x(), dst_ra.x(), offset, .{});
+    }
+    // An addend would be added to the address of the entry in the GOT, not to what is in it.
+    const addend = if (is_in_got) 0 else offset;
+    try isel.nav_relocs.append(gpa, .{
+        .nav = nav_index,
+        .reloc = .{ .label = @intCast(isel.instructions.items.len), .addend = addend },
+    });
+    try isel.emit(if (is_in_got)
+        .ldr(dst_ra.x(), .{ .base = dst_ra.x() })
+    else
+        .add(dst_ra.x(), dst_ra.x(), .{ .immediate = 0 }));
+    try isel.nav_relocs.append(gpa, .{
+        .nav = nav_index,
+        .reloc = .{ .label = @intCast(isel.instructions.items.len), .addend = addend },
+    });
+    try isel.emit(.adrp(dst_ra.x(), 0));
+}
+
 pub fn tlsNavAddress(isel: *Select, dst_ra: Register.Alias, nav_index: InternPool.Nav.Index, addend: u64) !void {
     const zcu = isel.pt.zcu;
     if (isel.target.os.tag.isDarwin() and isel.target.ofmt == .macho) return isel.tlvNavAddress(dst_ra, nav_index, addend);
@@ -11853,23 +11859,14 @@ fn tailCall(isel: *Select, inst: Air.Inst.Index) !void {
     // Capture the target before argument register moves at runtime. x16 is
     // reserved throughout selection of those moves and survives the epilogue.
     if (air_call.callee.toInterned()) |ct_callee| {
-        const reloc: codegen.aarch64.Mir.Reloc.Nav = switch (ip.indexToKey(ct_callee)) {
+        const nav_index, const offset = switch (ip.indexToKey(ct_callee)) {
             else => unreachable,
-            inline .@"extern", .func => |func| .{ .nav = func.owner_nav, .reloc = .{ .label = 0 } },
-            .ptr => |ptr| .{ .nav = ptr.base_addr.nav, .reloc = .{ .label = 0, .addend = ptr.byte_offset } },
+            inline .@"extern", .func => |func| .{ func.owner_nav, 0 },
+            .ptr => |ptr| .{ ptr.base_addr.nav, ptr.byte_offset },
         };
-        if (zcu.comp.config.any_non_single_threaded and ip.getNav(reloc.nav).resolved.?.@"threadlocal")
+        if (zcu.comp.config.any_non_single_threaded and ip.getNav(nav_index).resolved.?.@"threadlocal")
             return isel.fail("thread-local function call", .{});
-        var target_reloc = reloc;
-        target_reloc.reloc.label = @intCast(isel.instructions.items.len);
-        try isel.nav_relocs.append(zcu.gpa, target_reloc);
-        if (navIsInGot(ip, reloc.nav))
-            try isel.emit(.ldr(target_ra.x(), .{ .unsigned_offset = .{ .base = target_ra.x(), .offset = 0 } }))
-        else
-            try isel.emit(.add(target_ra.x(), target_ra.x(), .{ .immediate = 0 }));
-        target_reloc.reloc.label = @intCast(isel.instructions.items.len);
-        try isel.nav_relocs.append(zcu.gpa, target_reloc);
-        try isel.emit(.adrp(target_ra.x(), 0));
+        try isel.navAddress(target_ra, nav_index, offset);
     } else {
         const callee_mat = try (try isel.use(air_call.callee)).matReg(isel);
         try isel.emit(.orr(target_ra.x(), .xzr, .{ .register = callee_mat.ra.x() }));
