@@ -257,6 +257,8 @@ fn testRefused(init: std.process.Init, maker: []const u8, compiler: []const u8, 
     try cwd.createDirPath(io, "src");
     try cwd.writeFile(io, .{ .sub_path = "build.zig", .data = refused_build_zig });
     try cwd.writeFile(io, .{ .sub_path = "src/main.zig", .data = "" });
+    // Steps that start less than 20 ms after a change of their input run twice, because they may have missed it.
+    try io.sleep(.fromMilliseconds(100), .awake);
 
     var child = try start(init, maker, compiler, zig_lib, mode, &.{});
     defer child.kill(io);
