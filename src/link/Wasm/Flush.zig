@@ -2954,6 +2954,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             .component_types = wit_sources.component_types,
             .wit_deps = wit_sources.wit_deps,
             .string_encoding = wasm.wit_string_encoding,
+            .prune = wasm.wit_prune,
             .wasi_imports = try f.wasiImports(wasm, wit_arena_allocator.allocator()),
             .custom_adapter_bytes = custom_adapter_bytes,
             .missing_export = &missing_export,

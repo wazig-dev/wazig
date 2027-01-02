@@ -733,6 +733,8 @@ const compile_usage =
     \\    utf8                         (default)
     \\    utf16
     \\    compact-utf16                Latin-1 or UTF-16
+    \\  -fwit-prune                    (WASI) Leave out functions, types, and interfaces of WIT worlds that nothing uses
+    \\  -fno-wit-prune                 (default) Keep those from object files
     \\  -fwasi-adapter=[path]          (WASI) Specify preview1 adapter module for component linking
     \\  -flld                          Force using LLD as the linker
     \\  -fno-lld                       Prevent using LLD as the linker
@@ -1109,6 +1111,7 @@ fn buildOutputType(
     var wit_world: ?[]const u8 = null;
     var component_types: std.ArrayList([]const u8) = .empty;
     var wit_string_encoding: link.File.Wasm.component.types.StringEncoding = .utf8;
+    var wit_prune = false;
     var wasi_adapter_path: ?[]const u8 = null;
     var linker_repro: ?bool = null;
     var linker_allow_undefined_version: bool = false;
@@ -1831,6 +1834,10 @@ fn buildOutputType(
                         wit_world = rest;
                     } else if (mem.cutPrefix(u8, arg, "-fwit-string-encoding=")) |rest| {
                         wit_string_encoding = parseStringEncoding(rest);
+                    } else if (mem.eql(u8, arg, "-fwit-prune")) {
+                        wit_prune = true;
+                    } else if (mem.eql(u8, arg, "-fno-wit-prune")) {
+                        wit_prune = false;
                     } else if (mem.cutPrefix(u8, arg, "-fwasi-adapter=")) |rest| {
                         wasi_adapter_path = rest;
                     } else if (mem.eql(u8, arg, "-femit-bin")) {
@@ -3241,6 +3248,10 @@ fn buildOutputType(
                 } else if (mem.eql(u8, arg, "--string-encoding")) {
                     // That of the worlds of `--component-type`.
                     wit_string_encoding = parseStringEncoding(linker_args_it.nextOrFatal());
+                } else if (mem.eql(u8, arg, "--wit-prune")) {
+                    wit_prune = true;
+                } else if (mem.eql(u8, arg, "--no-wit-prune")) {
+                    wit_prune = false;
                 } else if (mem.eql(u8, arg, "--export")) {
                     try linker_export_symbol_names.append(arena, linker_args_it.nextOrFatal());
                 } else if (mem.eql(u8, arg, "-exported_symbols_list")) {
@@ -4337,6 +4348,7 @@ fn buildOutputType(
         .wit_world = wit_world,
         .component_types = component_types.items,
         .wit_string_encoding = wit_string_encoding,
+        .wit_prune = wit_prune,
         .wasi_adapter_path = wasi_adapter_path,
         .verbose_cc = verbose_cc,
         .verbose_link = verbose_link,

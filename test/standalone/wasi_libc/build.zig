@@ -68,6 +68,7 @@ pub fn build(b: *std.Build) void {
     addErrnoTests(b, optimize, link_step, run_step);
     addMetadataTests(b, optimize, link_step, run_step);
     addVersionTests(b, optimize, link_step, run_step);
+    addPruneTests(b, link_step, run_step);
     addPartOfWasiTests(b, optimize, link_step, run_step);
     addWitDepsTests(b, optimize, link_step, run_step);
     addFailedComponentTest(b, run_step);
@@ -571,6 +572,35 @@ fn addMetadataTests(
         const run = if (case.os_tag == .wasip3) addRunPreview3(b, exe, null) else b.addRunArtifact(exe);
         run.expectStdOutEqual("ok\n");
         run_step.dependOn(&run.step);
+    }
+}
+
+/// An option leaves out the interfaces of the metadata, which the program does not use.
+fn addPruneTests(b: *std.Build, link_step: *std.Build.Step, run_step: *std.Build.Step) void {
+    for ([_]struct { args: []const []const u8, keeps_world: bool = false }{
+        .{ .args = &.{ "build-exe", "-lc" }, .keeps_world = true },
+        .{ .args = &.{ "build-exe", "-lc", "-fwit-prune" } },
+        .{ .args = &.{ "build-exe", "-lc", "-fwit-prune", "-flld" } },
+        .{ .args = &.{ "cc", "-Wl,--wit-prune" } },
+    }) |case| {
+        const link = b.addSystemCommand(&.{ b.graph.zig_exe, case.args[0], "-target", "wasm32-wasip3" });
+        link.addArgs(case.args[1..]);
+        link.addFileArg(b.path("metadata.c"));
+        link.addFileArg(b.path("metadata.s"));
+        const is_cc = std.mem.eql(u8, case.args[0], "cc");
+        if (is_cc) link.addArg("-o");
+        const wasm = link.addPrefixedOutputFileArg(if (is_cc) "" else "-femit-bin=", "prune.wasm");
+        link_step.dependOn(&link.step);
+
+        const run = b.addSystemCommand(&wasmtime_preview3);
+        run.addFileArg(wasm);
+        run.expectStdOutEqual("ok\n");
+        run_step.dependOn(&run.step);
+
+        const find = b.addSystemCommand(&.{ "grep", "-q", "wasi:clocks/monotonic-clock@0.2.0" });
+        find.addFileArg(wasm);
+        find.expectExitCode(if (case.keeps_world) 0 else 1);
+        run_step.dependOn(&find.step);
     }
 }
 
