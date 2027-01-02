@@ -15,6 +15,7 @@ const Step = Configuration.Step;
 
 const Maker = @import("../../Maker.zig");
 const MakerStep = @import("../Step.zig");
+const Watch = @import("../Watch.zig");
 
 maker: *Maker,
 /// The steps whose inputs changed before they were watched.
@@ -263,7 +264,7 @@ fn removeWaiting(c: *Changes, step_index: Step.Index) void {
 ///
 /// If the contents are others each time, a step could do that, and it would never end. But somebody else could
 /// also change the inputs each time while the steps run. So try it some more times when nothing else changes.
-pub fn judge(c: *Changes, step_index: Step.Index) Error!bool {
+pub fn judge(c: *Changes, w: *Watch, step_index: Step.Index) Error!bool {
     const gpa = c.maker.gpa;
     var arena_allocator: std.heap.ArenaAllocator = .init(gpa);
     defer arena_allocator.deinit();
@@ -286,6 +287,7 @@ pub fn judge(c: *Changes, step_index: Step.Index) Error!bool {
     var hash: Hash = .init(&@splat(0));
     var changed_path: ?Cache.Path = null;
     for (step.inputs.table.keys(), step.inputs.table.values()) |path, *files| {
+        if (!w.mayHaveChanged(path)) continue;
         search.any = false;
         try c.find(path, files.items, &search);
         if (!search.any) continue;

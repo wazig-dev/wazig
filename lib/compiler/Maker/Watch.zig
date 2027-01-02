@@ -109,6 +109,8 @@ const Os = switch (builtin.os.tag) {
             marks: std.EnumSet(Kind),
             /// For `removeUnused`.
             is_input: bool,
+            /// For `mayHaveChanged`.
+            has_changed: bool,
             reaction_set: ReactionSet,
             /// Empty if it is not a parent of an input directory.
             parts: Parts,
@@ -275,6 +277,7 @@ const Os = switch (builtin.os.tag) {
                                 continue;
                             }
                             if (dir.reaction_set.count() == 0) continue;
+                            dir.has_changed = true;
                             var any_dirty = result == .dirty;
                             if (dir.reaction_set.getPtr(".")) |glob_set|
                                 any_dirty = try markStepSetDirty(w, glob_set, any_dirty);
@@ -387,6 +390,7 @@ const Os = switch (builtin.os.tag) {
                 .path = .{ .root_dir = path.root_dir, .sub_path = sub_path },
                 .marks = .initOne(kind),
                 .is_input = false,
+                .has_changed = false,
                 .reaction_set = .empty,
                 .parts = .empty,
             });
@@ -512,6 +516,8 @@ const Os = switch (builtin.os.tag) {
         const Directory = struct {
             /// For `removeUnused`.
             is_input: bool,
+            /// For `mayHaveChanged`.
+            has_changed: bool,
             reaction_set: ReactionSet,
             /// Empty if it is not a parent of an input directory.
             parts: Parts,
@@ -736,6 +742,7 @@ const Os = switch (builtin.os.tag) {
             };
             dir.* = .{
                 .is_input = false,
+                .has_changed = false,
                 .reaction_set = .empty,
                 .parts = .empty,
                 .file = .{ .handle = handle, .flags = .{ .nonblocking = true } },
@@ -791,6 +798,7 @@ const Os = switch (builtin.os.tag) {
 
         /// Returns null if nothing changed that matters.
         fn markDirtySteps(w: *Watch, dir: *Directory) !?WaitResult {
+            dir.has_changed = true;
             const is_input = dir.reaction_set.count() > 0;
             var any_dirty = false;
             // There were more changes than fit in the buffer.
@@ -1268,8 +1276,9 @@ fn findInput(w: *Watch, path: Cache.Path) Input(Os.Id) {
     const id = Os.addDir(w, path, .input) catch |err| {
         warnOrFail(path, err);
         return .unwatchable;
-    };
-    return if (id) |found| .{ .id = found } else .missing;
+    } orelse return .missing;
+    getDir(w, id).has_changed = true;
+    return .{ .id = id };
 }
 
 fn addReactions(
@@ -1478,14 +1487,33 @@ fn finishUpdate(w: *Watch) MarkError!?WaitResult {
     w.after_update = false;
     const changes = &w.changes;
     defer changes.finish();
+    defer switch (builtin.os.tag) {
+        .linux, .windows => for (w.os.handle_table.keys()) |id| {
+            getDir(w, id).has_changed = false;
+        },
+        else => {},
+    };
     var any_dirty = false;
     for (changes.suspects.keys()) |step_index| {
         const step = w.maker.stepByIndex(step_index);
-        if (step.state == .precheck_done or !try changes.judge(step_index)) continue;
+        if (step.state == .precheck_done or !try changes.judge(w, step_index)) continue;
         if (try w.maker.invalidateResult(step)) any_dirty = true;
     }
     if (any_dirty) return .dirty;
     return if (changes.delayed.count() > 0) .clean else null; // `wait` has to use another timeout.
+}
+
+/// Returns false if nothing changed in the directory since the last call of `finishUpdate`.
+pub fn mayHaveChanged(w: *Watch, path: Cache.Path) bool {
+    switch (builtin.os.tag) {
+        .linux, .windows => {},
+        else => return true,
+    }
+    const input = w.os.paths.get(path) orelse return true;
+    return switch (input.dir) {
+        .id => |id| !w.os.handle_table.contains(id) or getDir(w, id).has_changed,
+        .missing, .unwatchable => true,
+    };
 }
 
 pub fn update(w: *Watch, steps: []const Configuration.Step.Index) !void {
