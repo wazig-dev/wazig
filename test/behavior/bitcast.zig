@@ -788,3 +788,204 @@ test "@bitCast array of bool to vector" {
     const array: [4]bool = static.toVector(.{ true, false, true, true });
     try expect(array[0] and !array[1] and array[2] and array[3]);
 }
+
+/// The same value, but the optimizer does not know it.
+noinline fn runtimeValue(x: anytype) @TypeOf(x) {
+    var v = x;
+    const p: *volatile @TypeOf(x) = &v;
+    return p.*;
+}
+
+fn VectorElems(comptime V: type) type {
+    return [@typeInfo(V).vector.len]@typeInfo(V).vector.child;
+}
+
+test "@bitCast between vectors if no element size is a multiple of the other one" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+
+    const S = struct {
+        const Elems = VectorElems;
+        fn cast(comptime Dest: type, v: anytype) Elems(Dest) {
+            return @as(Dest, @bitCast(v));
+        }
+        /// The same with an integer. LLVM can make a cast between vectors of that, too.
+        fn castParts(comptime Dest: type, v: anytype) Elems(Dest) {
+            const int: @Int(.unsigned, @bitSizeOf(@TypeOf(v))) = @bitCast(v);
+            const bits = @bitSizeOf(Dest) / @typeInfo(Dest).vector.len;
+            var result: Elems(Dest) = undefined;
+            inline for (&result, 0..) |*elem, i| elem.* = @bitCast(@as(@Int(.unsigned, bits), @truncate(int >> i * bits)));
+            return result;
+        }
+        noinline fn castElems(comptime Dest: type, comptime Src: type, comptime parts: bool, elems: *const Elems(Src)) Elems(Dest) {
+            var v: Src = undefined;
+            inline for (0..elems.len) |i| v[i] = elems[i];
+            return if (parts) castParts(Dest, v) else cast(Dest, v);
+        }
+        noinline fn castLoaded(comptime Dest: type, comptime Src: type, v: *const Src) Elems(Dest) {
+            return @as(Dest, @bitCast(v.*));
+        }
+        /// All elements but one are constants.
+        noinline fn castMixed(comptime Dest: type, comptime Src: type, comptime src: Elems(Src), elem: @typeInfo(Src).vector.child) Elems(Dest) {
+            var v: Src = src;
+            v[1] = elem;
+            return cast(Dest, v);
+        }
+        noinline fn castTwice(comptime Dest: type, comptime Middle: type, comptime Src: type, elems: *const Elems(Src)) Elems(Dest) {
+            var v: Src = undefined;
+            inline for (0..elems.len) |i| v[i] = elems[i];
+            const middle: Middle = @bitCast(v);
+            return @as(Dest, @bitCast(middle));
+        }
+        fn doTheTest(comptime Src: type, comptime Dest: type, comptime src: Elems(Src)) !void {
+            const v: Src = src;
+            const dest = comptime cast(Dest, v);
+            const elems = runtimeValue(src);
+            try expectEqual(dest, castElems(Dest, Src, false, &elems));
+            try expectEqual(dest, castElems(Dest, Src, true, &elems));
+            const loaded: Src = elems;
+            try expectEqual(dest, castLoaded(Dest, Src, &loaded));
+            try expectEqual(dest, castMixed(Dest, Src, src, elems[1]));
+            try expectEqual(dest, castMixed(Dest, Src, src, src[1]));
+            // LLVM can calculate these.
+            try expectEqual(dest, cast(Dest, v));
+            try expectEqual(dest, castParts(Dest, v));
+        }
+        fn testTwice(comptime Src: type, comptime Middle: type, comptime Dest: type, comptime src: Elems(Src)) !void {
+            const elems = runtimeValue(src);
+            try expectEqual(comptime cast(Dest, @as(Src, src)), castTwice(Dest, Middle, Src, &elems));
+        }
+        noinline fn shuffleBefore(v: *const @Vector(4, u24)) [3]u32 {
+            return cast(@Vector(3, u32), @shuffle(u24, v.*, undefined, [4]i32{ 1, 2, 3, 0 }));
+        }
+        noinline fn shuffleAfter(v: *const @Vector(4, u24)) [3]u32 {
+            const w: @Vector(3, u32) = @bitCast(v.*);
+            return @shuffle(u32, w, undefined, [3]i32{ 1, 2, 0 });
+        }
+    };
+    try comptime expectEqual(
+        [3]u32{ 0x22111111, 0x33332222, 0x44444433 },
+        S.cast(@Vector(3, u32), @Vector(4, u24){ 0x111111, 0x222222, 0x333333, 0x444444 }),
+    );
+
+    try S.doTheTest(@Vector(4, u24), @Vector(3, u32), .{ 0x111111, 0x222222, 0x333333, 0x444444 });
+    try S.doTheTest(@Vector(3, u32), @Vector(4, u24), .{ 0x01234567, 0x89abcdef, 0xfedcba98 });
+    try S.doTheTest(@Vector(3, i32), @Vector(2, i48), .{ -0x01234567, -0x6fedcba9, 0x76543210 });
+    try S.doTheTest(@Vector(2, u48), @Vector(3, f32), .{ 0x89ab_40490fdb, 0xc0200000_3fc0 });
+    try S.doTheTest(@Vector(3, u8), @Vector(4, u6), .{ 0x12, 0xab, 0xf0 });
+    try S.doTheTest(@Vector(4, u6), @Vector(3, u8), .{ 63, 63, 0, 0 });
+    try S.doTheTest(@Vector(8, u5), @Vector(5, u8), .{ 1, 30, 3, 28, 5, 26, 7, 24 });
+    // In memory, the first vector has the bits of the second one.
+    try S.doTheTest(@Vector(9, u8), @Vector(6, u12), .{ 0x12, 0xab, 0xf0, 0x34, 0xcd, 0x56, 0xef, 0x78, 0x9a });
+    try S.doTheTest(@Vector(15, u8), @Vector(10, u12), .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 });
+    if (builtin.zig_backend != .stage2_aarch64) // TODO
+        try S.doTheTest(@Vector(2, u160), @Vector(5, u64), .{
+            0x11111111_2222222233333333_4444444455555555,
+            0x66666666_7777777788888888_99999999aaaaaaaa,
+        });
+    try S.doTheTest(@Vector(5, u64), @Vector(4, f80), .{
+        0xc000000000000000, 0xa000000000003fff, 0xe000000000000000, 0x900000000000c000, 0x4001a00000000000,
+    });
+    try S.doTheTest(@Vector(4, f80), @Vector(5, i64), .{ 1.5, -2.5, 3.14, 1e100 });
+
+    try S.testTwice(@Vector(2, u48), @Vector(6, u16), @Vector(3, u32), .{ 0x222211111111, 0x333333332222 });
+    try S.testTwice(@Vector(4, u48), @Vector(12, u16), @Vector(8, u24), .{
+        0x222222111111, 0x444444333333, 0x666666555555, 0x888888777777,
+    });
+
+    const v = runtimeValue(@Vector(4, u24){ 0x111111, 0x222222, 0x333333, 0x444444 });
+    try expectEqual([3]u32{ 0x33222222, 0x44443333, 0x11111144 }, S.shuffleBefore(&v));
+    try expectEqual([3]u32{ 0x33332222, 0x44444433, 0x22111111 }, S.shuffleAfter(&v));
+}
+
+test "part of an element after @bitCast to larger elements, and another vector type in memory" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn part(elems: *const [4]u24) u16 {
+            const v: @Vector(4, u24) = elems.*;
+            const w: @Vector(2, u48) = @bitCast(v);
+            return @truncate(w[0] >> 16);
+        }
+        noinline fn pointer(elems: *const [2]u48) [3]u32 {
+            var v: @Vector(2, u48) = elems.*;
+            const w: *@Vector(3, u32) = @ptrCast(&v);
+            return w.*;
+        }
+    };
+    const a = runtimeValue([4]u24{ 0x111111, 0x222222, 0x333333, 0x444444 });
+    try expect(S.part(&a) == 0x2211);
+    // Other backends have another layout for the elements in memory.
+    if (builtin.zig_backend == .stage2_llvm and native_endian == .little) {
+        const b = runtimeValue([2]u48{ 0x222211111111, 0x333333332222 });
+        try expectEqual([3]u32{ 0x11111111, 0x22222222, 0x33333333 }, S.pointer(&b));
+    }
+}
+
+test "@bitCast to an integer of a vector of bool with one element that is not constant" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn mask(comptime Int: type, comptime int: Int, x: bool) Int {
+            var v: @Vector(@bitSizeOf(Int), bool) = @bitCast(int);
+            v[0] = x;
+            return @bitCast(v);
+        }
+    };
+    const bits = 0xb5a3_96c7_d2e1_4b87_f00d_43f0d;
+    inline for (.{ u9, u17, u19, u31, u53, u67, u81, u97 }) |Int| {
+        const int: Int = @truncate(@as(u120, bits));
+        try expect(S.mask(Int, int, runtimeValue(true)) == int);
+        try expect(S.mask(Int, int, runtimeValue(false)) == int - 1);
+    }
+}
+
+test "@bitCast from an integer to a vector of bool, and then to elements of other types" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn select(comptime T: type, comptime len: u16, int: *const @Int(.unsigned, len)) [len]T {
+            const v: @Vector(len, bool) = @bitCast(int.*);
+            return @select(T, v, @as(@Vector(len, T), @splat(1)), @as(@Vector(len, T), @splat(0)));
+        }
+    };
+    inline for (.{ 3, 9, 12, 15, 16, 17, 20, 24, 30, 33, 48, 64, 128 }) |len| inline for (.{ u8, u16, u32 }) |T| {
+        const Int = @Int(.unsigned, len);
+        const int = runtimeValue(@as(Int, @truncate(@as(u128, 0x4b87_f00d_43f0_d965_0f3c_96c7_d2e1_b5a3))));
+        for (S.select(T, len, &int), 0..) |elem, i| {
+            try expect(elem == @as(u1, @truncate(int >> @intCast(i))));
+        }
+    };
+}
+
+test "some elements of a vector that is an integer in memory" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn nibbles(int: *const u64) u8 {
+            const v: @Vector(16, u4) = @bitCast(int.*);
+            return @bitCast(@shuffle(u4, v, undefined, [2]i32{ 2, 0 }));
+        }
+        noinline fn bools(int: *const u64) u3 {
+            const v: @Vector(64, bool) = @bitCast(int.*);
+            return @bitCast(@shuffle(bool, v, undefined, [3]i32{ 19, 57, 55 }));
+        }
+    };
+    const int = runtimeValue(@as(u64, 0xf0ff_ffff_fff7_f5f4));
+    try expect(S.nibbles(&int) == 0x45);
+    try expect(S.bools(&int) == 0b100);
+}

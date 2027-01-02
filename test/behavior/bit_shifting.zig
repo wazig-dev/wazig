@@ -287,3 +287,27 @@ test "128-bit and 72-bit shifts with constant and runtime shift amounts" {
     try S.doTheTest();
     try comptime S.doTheTest();
 }
+
+test "two integers in memory that are more bits than the result" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn equal(p: *const [2]u8, x: u12) bool {
+            return (@as(u12, p[0]) | @as(u12, p[1]) << 8) == x;
+        }
+        noinline fn signed(p: *const [2]u32) i64 {
+            return @as(i48, @bitCast(@as(u48, p[0]) | @as(u48, p[1]) << 32));
+        }
+        noinline fn bigEndian(p: *const [3]u8) u32 {
+            return @as(u20, p[2]) | @as(u20, p[1]) << 8 | @as(u20, p[0]) << 16;
+        }
+    };
+    var bytes: [3]u8 = .{ 0x34, 0xf2, 0x56 };
+    var words: [2]u32 = .{ 0x12345678, 0xffff1abc };
+    _ = .{ @as(*volatile [3]u8, &bytes).*, @as(*volatile [2]u32, &words).* };
+    try expect(S.equal(bytes[0..2], 0x234));
+    try expect(S.signed(&words) == 0x1abc12345678);
+    try expect(S.bigEndian(&bytes) == 0x4f256);
+}

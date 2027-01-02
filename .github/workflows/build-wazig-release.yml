@@ -14,7 +14,7 @@ permissions:
 env:
   VERSION: ${{ inputs.version }}
   ZIG_VERSION: "0.17.1"
-  LLVM_VERSION: "22.1.8-p1"
+  LLVM_VERSION: "22.1.8-wazig.1"
 
 jobs:
   build-linux:
@@ -45,12 +45,11 @@ jobs:
               ;;
           esac
           python3 scripts/fetch_release_input.py --out-dir "$RUNNER_TEMP" "zig-${HOST_ARCH}-linux-${ZIG_VERSION}.tar.xz"
-          # Exclude LLVM's bin/ toolchain binaries (only include/ and lib/ are linked by Zig).
-          python3 scripts/fetch_release_input.py --out-dir "$RUNNER_TEMP" --exclude-bin "llvm-zig-${LLVM_VERSION}-${HOST_ARCH}-linux.tar.xz"
+          python3 scripts/fetch_release_input.py --out-dir "$RUNNER_TEMP" "llvm-${LLVM_VERSION}-${HOST_ARCH}-linux.tar.xz"
           echo "HOST_ARCH=${HOST_ARCH}" >> "$GITHUB_ENV"
           echo "CROSS_ARCH=${CROSS_ARCH}" >> "$GITHUB_ENV"
           echo "HOST_ZIG=$RUNNER_TEMP/zig-${HOST_ARCH}-linux-${ZIG_VERSION}/zig" >> "$GITHUB_ENV"
-          echo "HOST_LLVM_PREFIX=$RUNNER_TEMP/llvm-zig-${LLVM_VERSION}-${HOST_ARCH}-linux" >> "$GITHUB_ENV"
+          echo "HOST_LLVM_PREFIX=$RUNNER_TEMP/llvm-${LLVM_VERSION}-${HOST_ARCH}-linux" >> "$GITHUB_ENV"
 
       - name: Build and package static musl Linux wazig bundles
         shell: bash
@@ -97,9 +96,9 @@ jobs:
             --out-dir dist
           rm -rf "$RUNNER_TEMP/stage3-${NATIVE_TARGET}"
 
-          # Download sibling-arch LLVM (lib/ + include/ only), build, free LLVM, then package.
-          python3 scripts/fetch_release_input.py --out-dir "$RUNNER_TEMP" --exclude-bin "llvm-zig-${LLVM_VERSION}-${CROSS_TARGET}.tar.xz"
-          CROSS_LLVM_PREFIX="$RUNNER_TEMP/llvm-zig-${LLVM_VERSION}-${CROSS_TARGET}"
+          # Download sibling-arch LLVM, build, free LLVM, then package.
+          python3 scripts/fetch_release_input.py --out-dir "$RUNNER_TEMP" "llvm-${LLVM_VERSION}-${CROSS_TARGET}.tar.xz"
+          CROSS_LLVM_PREFIX="$RUNNER_TEMP/llvm-${LLVM_VERSION}-${CROSS_TARGET}"
 
           ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/stage3-host/bin/zig" build \
             --prefix "$RUNNER_TEMP/stage3-${CROSS_TARGET}" \
@@ -296,17 +295,15 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/fetch_release_input.py --out-dir "$RUNNER_TEMP" "zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
-          # Exclude LLVM's bin/ toolchain binaries (only include/ and lib/ are linked by Zig).
-          python3 scripts/fetch_release_input.py --out-dir "$RUNNER_TEMP" --exclude-bin "llvm-zig-${LLVM_VERSION}-${{ matrix.target }}.tar.xz"
+          python3 scripts/fetch_release_input.py --out-dir "$RUNNER_TEMP" "llvm-${LLVM_VERSION}-${{ matrix.target }}.tar.xz"
 
       - name: Build macOS wazig (${{ matrix.target }})
         shell: bash
         run: |
           set -euxo pipefail
-          # llvm-zig-22.1.8-p1-*-macos ships target-arch stub libz.a and libzstd.a.
           ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/zig-x86_64-linux-${ZIG_VERSION}/zig" build \
             --prefix "$RUNNER_TEMP/stage3-${{ matrix.target }}" \
-            --search-prefix "$RUNNER_TEMP/llvm-zig-${LLVM_VERSION}-${{ matrix.target }}" \
+            --search-prefix "$RUNNER_TEMP/llvm-${LLVM_VERSION}-${{ matrix.target }}" \
             -Dtarget="${{ matrix.target }}" \
             -Dcpu=baseline \
             -Dflat \
@@ -361,9 +358,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "HOST_ZIG=$env:RUNNER_TEMP\zig-$env:TARGET-$env:ZIG_VERSION\zig.exe" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-          python scripts/fetch_release_input.py --out-dir $env:RUNNER_TEMP --exclude-bin "llvm-zig-$env:LLVM_VERSION-$env:TARGET-msvc.zip"
+          python scripts/fetch_release_input.py --out-dir $env:RUNNER_TEMP "llvm-$env:LLVM_VERSION-$env:TARGET-msvc.zip"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $llvmPrefix = "$env:RUNNER_TEMP\llvm-zig-$env:LLVM_VERSION-$env:TARGET-msvc"
+          $llvmPrefix = "$env:RUNNER_TEMP\llvm-$env:LLVM_VERSION-$env:TARGET-msvc"
           "LLVM_PREFIX=$llvmPrefix" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Build Windows wazig (${{ matrix.target }})

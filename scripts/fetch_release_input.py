@@ -19,7 +19,7 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 log = logging.getLogger(__name__)
 
 ZIG = "https://github.com/cataggar/zig/releases/download/v0.17.1/"
-LLVM = "https://github.com/cataggar/llvm/releases/download/llvm-zig-22.1.8-p1/"
+LLVM = "https://github.com/wazig-dev/llvm/releases/download/v22.1.8-wazig.1/"
 GHR = "https://github.com/cataggar/ghr/releases/download/v0.11.1/"
 WASMTIME = "https://github.com/bytecodealliance/wasmtime/releases/download/v52.0.0/"
 
@@ -31,12 +31,12 @@ INPUTS: dict[str, tuple[str, str]] = {
     "zig-aarch64-macos-0.17.1.tar.xz": (ZIG, "75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d"),
     "zig-x86_64-windows-0.17.1.zip": (ZIG, "b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e"),
     "zig-aarch64-windows-0.17.1.zip": (ZIG, "4789895bdb1e312a2ea73b2a7c0a0cc8d2ab62ba6976e834a7c54cf443377c15"),
-    "llvm-zig-22.1.8-p1-x86_64-linux.tar.xz": (LLVM, "d425e7ba2675485a9bc91142ebe01d6041f207bd65d63f2e4b0be9874e30d8d2"),
-    "llvm-zig-22.1.8-p1-aarch64-linux.tar.xz": (LLVM, "3ad7b07e751789b331785a45690927de189838d5d4784b06c15c5ac26a9587c5"),
-    "llvm-zig-22.1.8-p1-x86_64-macos.tar.xz": (LLVM, "8c0a4dbf8c4269aa416b6f7407350d24a02ec58ce5e9d6d2cf0a01eda9aee393"),
-    "llvm-zig-22.1.8-p1-aarch64-macos.tar.xz": (LLVM, "ed943306af7b2dd7a6eca08f4306c2e27f0a11bd11ff22a2111675c2af0d0d84"),
-    "llvm-zig-22.1.8-p1-x86_64-windows-msvc.zip": (LLVM, "03efd444580c3e588b75a7bc6aa14f37b37c89cae91116b8713d6465e162a6c8"),
-    "llvm-zig-22.1.8-p1-aarch64-windows-msvc.zip": (LLVM, "0044ea6e93c60c02cdbecefb436677bf6cb3a755debf5fec94de70c9ea2ada34"),
+    "llvm-22.1.8-wazig.1-x86_64-linux.tar.xz": (LLVM, "5286a8915baab10785abe14b3c71c0ec8d1ae7f73df00029db138f306e849895"),
+    "llvm-22.1.8-wazig.1-aarch64-linux.tar.xz": (LLVM, "8ea5903e51a95e5d2403027d4e11572ff8f97874533091729bd7c97acd7ead38"),
+    "llvm-22.1.8-wazig.1-x86_64-macos.tar.xz": (LLVM, "0809778f82cdca7c752a8f7128291c3dfb76a3135fdd2827d120dbdd68d756a2"),
+    "llvm-22.1.8-wazig.1-aarch64-macos.tar.xz": (LLVM, "0b53c7af31a0d2fee03468ee527ec222fa6a3fcff0951f44ca75d87235072940"),
+    "llvm-22.1.8-wazig.1-x86_64-windows-msvc.zip": (LLVM, "b761088fb9fa95fafab2219bc5d4a9d6566f89f835a98685fdef52b3425a8ff5"),
+    "llvm-22.1.8-wazig.1-aarch64-windows-msvc.zip": (LLVM, "406848f1fc9e70fbf4cd5deb20c6324fef8085103d012dfafc1f45e9cb87c4e9"),
     "ghr-0.11.1-linux-x64.tar.gz": (GHR, "8c781315c5503ffe736692da32d4373b92e241da3c93d889bf11e7ed3b94c56f"),
     "wasmtime-v52.0.0-x86_64-linux.tar.xz": (WASMTIME, "40b9eea23f28010d0de957433dd90bb55e00f985a130b96eb4c4255c8328dab7"),
 }
@@ -60,27 +60,17 @@ def download(url: str, dest: Path, attempts: int = 4) -> str:
     raise AssertionError("unreachable")
 
 
-def is_toolchain_binary(member: str) -> bool:
-    """Whether member is in the bin/ directory of an archive with a single top-level directory."""
-    parts = member.split("/")
-    return len(parts) >= 2 and parts[1] == "bin"
-
-
-def extract(archive: Path, out_dir: Path, exclude_bin: bool) -> None:
+def extract(archive: Path, out_dir: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     if archive.suffix == ".zip":
         with zipfile.ZipFile(archive) as zf:
-            zf.extractall(out_dir, [m for m in zf.namelist() if not (exclude_bin and is_toolchain_binary(m))])
+            zf.extractall(out_dir)
         return
     with tarfile.open(archive, mode="r:*") as tf:
-        tf.extractall(
-            out_dir,
-            (m for m in tf if not (exclude_bin and is_toolchain_binary(m.name))),
-            filter="data",
-        )
+        tf.extractall(out_dir, filter="data")
 
 
-def fetch(name: str, out_dir: Path, exclude_bin: bool = False) -> None:
+def fetch(name: str, out_dir: Path) -> None:
     if name not in INPUTS:
         raise ValueError(f"{name!r} is not a pinned release input; add its SHA-256 to {Path(__file__).name}")
     base_url, expected = INPUTS[name]
@@ -90,7 +80,7 @@ def fetch(name: str, out_dir: Path, exclude_bin: bool = False) -> None:
         actual = download(base_url + name, archive)
         if actual != expected:
             raise ValueError(f"SHA-256 mismatch for {name}: expected {expected}, got {actual}")
-        extract(archive, out_dir, exclude_bin)
+        extract(archive, out_dir)
     log.info("Fetched %s (sha256:%s)", name, actual)
 
 
@@ -98,10 +88,9 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("names", nargs="+", help="Pinned archive file names")
     parser.add_argument("--out-dir", required=True, type=Path)
-    parser.add_argument("--exclude-bin", action="store_true", help="Skip the archive's bin/ directory")
     args = parser.parse_args(argv)
     for name in args.names:
-        fetch(name, args.out_dir, args.exclude_bin)
+        fetch(name, args.out_dir)
 
 
 if __name__ == "__main__":

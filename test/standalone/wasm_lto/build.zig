@@ -106,6 +106,8 @@ pub fn build(b: *std.Build) void {
             t.compile("main.c", .native, &.{}), native_constructor, constructors[0], strong,
         }, "early 3 early 1 3 1 4 4 0\n");
 
+        t.expect("elements of a vector of bool", &.{t.compile("bool_vector.c", kind, &.{})}, "10010010\n");
+
         // LLVM calls functions of an object that no input needs.
         t.expectFrom(
             &.{ .wazig, .lld },
