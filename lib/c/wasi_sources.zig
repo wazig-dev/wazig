@@ -90,6 +90,7 @@ const SOCK_CLOEXEC: c_int = 0x00002000;
 // abort.c
 // =========================================================================
 fn abortImpl() callconv(.c) noreturn {
+    if (builtin.os.tag == .wasip3) wasi.p3.finishOutputs();
     @trap();
 }
 

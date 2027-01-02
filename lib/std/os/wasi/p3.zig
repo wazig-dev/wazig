@@ -126,11 +126,13 @@ pub const future_stdin = struct {
 
 pub const future_stdout = struct {
     pub extern "[future]wasi:cli/stdout@0.3.0#write-via-stream#1" fn @"read-async"(future: i32, ptr: *[2]u8) u32;
+    pub extern "[future]wasi:cli/stdout@0.3.0#write-via-stream#1" fn @"cancel-read"(future: i32) u32;
     pub extern "[future]wasi:cli/stdout@0.3.0#write-via-stream#1" fn @"drop-readable"(future: i32) void;
 };
 
 pub const future_stderr = struct {
     pub extern "[future]wasi:cli/stderr@0.3.0#write-via-stream#1" fn @"read-async"(future: i32, ptr: *[2]u8) u32;
+    pub extern "[future]wasi:cli/stderr@0.3.0#write-via-stream#1" fn @"cancel-read"(future: i32) u32;
     pub extern "[future]wasi:cli/stderr@0.3.0#write-via-stream#1" fn @"drop-readable"(future: i32) void;
 };
 
@@ -1396,9 +1398,9 @@ fn waitlistRemove(head: *?*WaitNode, node: *WaitNode) void {
 
 /// Lets another thread end what a thread waits for between `begin` and `end`. `std.Io.Threaded` cancels tasks with it.
 ///
-/// Sockets and `fd_read` from standard input return `INTR`, unless they have already sent or received something.
-/// `resolveAddressesFiltered` returns `other`. `waitClock`, `futexWait` and `futexTimedWait` return early. All other
-/// functions ignore the request.
+/// Sockets, `fd_read` from standard input, and `fd_write` to standard output and standard error return `INTR`, unless
+/// they have already sent or received something. `resolveAddressesFiltered` returns `other`. `waitClock`, `futexWait`
+/// and `futexTimedWait` return early. All other functions ignore the request.
 pub const Interrupt = extern struct {
     /// Stays set until `begin`, so that the thread does not start to wait after the request.
     requested: bool = false,
@@ -2413,7 +2415,12 @@ pub const SockOps = extern struct {
     poll: *const fn (*const wasi.subscription_t, *wasi.event_t, usize, *usize) callconv(.c) wasi.errno_t,
 };
 
-fn writeStreamU8Iovs(tx: i32, iovs: [*]const wasi.ciovec_t, iovs_len: usize) usize {
+fn writeStreamU8Iovs(
+    tx: i32,
+    iovs: [*]const wasi.ciovec_t,
+    iovs_len: usize,
+    comptime waitWrite: fn (tx: i32) u32,
+) usize {
     var total: usize = 0;
     outer: for (0..iovs_len) |i| {
         const iov = iovs[i];
@@ -2421,7 +2428,7 @@ fn writeStreamU8Iovs(tx: i32, iovs: [*]const wasi.ciovec_t, iovs_len: usize) usi
         while (off < iov.len) {
             var rc = stream_u8.@"write-async"(tx, iov.base + off, iov.len - off);
             if (@as(u32, @truncate(rc)) == BLOCKED) {
-                rc = waitReady(tx);
+                rc = waitWrite(tx);
             }
             const status = rc & 0xf;
             const count: usize = @intCast(rc >> 4);
@@ -2433,6 +2440,122 @@ fn writeStreamU8Iovs(tx: i32, iovs: [*]const wasi.ciovec_t, iovs_len: usize) usi
         }
     }
     return total;
+}
+
+/// An interrupt cancels the part of the write that the host has not accepted yet.
+fn waitWriteInterruptible(tx: i32) u32 {
+    if (Interrupt.get() == null) return waitReady(tx);
+    const waited = waitWaitableTimed(tx, 0, null);
+    return if (waited.ready) waited.payload else streamU8CancelWrite(tx);
+}
+
+/// What interrupted writes to standard output or standard error have left.
+///
+/// The host accepts bytes from a stream, and tells with a future when it has written them. Each write has its own
+/// stream, and nothing orders the streams. An interrupt can't take back the bytes that the host has accepted. So they
+/// count as written, and their future stays here. All writes that start later and `finish` wait for it. If the host
+/// could not write the bytes, the next write returns the error.
+pub const Output = extern struct {
+    first: ?*Pending = null,
+    /// How many futures have been left here so far.
+    left_count: u32 = 0,
+    /// How many of them are gone. Threads can wait for a change, see `is_waiting`.
+    done_count: u32 = 0,
+    /// Whether a thread waits for the future of `first`. Only one can do that.
+    is_waiting: bool = false,
+    /// Not null after an interrupted write.
+    finish_fn: ?*const fn (*Output) callconv(.c) void = null,
+
+    const Pending = extern struct {
+        future: i32,
+        next: ?*Pending = null,
+    };
+
+    /// `Future` has the functions of the future that `writeViaStream` returns.
+    pub fn write(
+        output: *Output,
+        comptime Future: type,
+        comptime writeViaStream: fn (i32) callconv(.c) i32,
+        iovs: [*]const wasi.ciovec_t,
+        iovs_len: usize,
+        nwritten: *usize,
+    ) wasi.errno_t {
+        const earlier_err = output.wait(Future) orelse return .INTR;
+        if (earlier_err != .SUCCESS) return earlier_err;
+
+        const pair = stream_u8.new();
+        const rx: i32 = @bitCast(@as(u32, @truncate(pair)));
+        const tx: i32 = @bitCast(@as(u32, @truncate(pair >> 32)));
+        const future = writeViaStream(rx);
+        nwritten.* = writeStreamU8Iovs(tx, iovs, iovs_len, waitWriteInterruptible);
+        stream_u8.@"drop-writable"(tx);
+        if (awaitCliFutureInterruptible(Future, future)) |err| return err;
+
+        if (nwritten.* == 0) {
+            Future.@"drop-readable"(future);
+            return .INTR;
+        }
+        const pending = std.heap.wasm_allocator.create(Pending) catch return awaitCliFuture(Future, future);
+        pending.* = .{ .future = future };
+        var end = &output.first;
+        while (end.*) |other| end = &other.next;
+        end.* = pending;
+        output.left_count +%= 1;
+        output.finish_fn = &struct {
+            fn finish(o: *Output) callconv(.c) void {
+                while (o.first != null) _ = o.wait(Future) orelse return;
+            }
+        }.finish;
+        return .SUCCESS;
+    }
+
+    /// Waits for all futures that have been left here before. Returns null if there was an interrupt.
+    fn wait(output: *Output, comptime Future: type) ?wasi.errno_t {
+        const count = output.left_count;
+        while (@as(i32, @bitCast(count -% output.done_count)) > 0) {
+            if (output.is_waiting) {
+                if (Interrupt.isRequested()) return null;
+                _ = globalState().fd_lock_wait_fn.?(&output.done_count, output.done_count);
+                continue;
+            }
+            const pending = output.first.?;
+            output.is_waiting = true;
+            const result = awaitCliFutureInterruptible(Future, pending.future);
+            output.is_waiting = false;
+            if (result != null) {
+                output.first = pending.next;
+                output.done_count +%= 1;
+                std.heap.wasm_allocator.destroy(pending);
+            }
+            // After an interrupt, one of them waits for the same future.
+            _ = globalState().fd_lock_wake_fn.?(&output.done_count, std.math.maxInt(u32), false);
+            const err = result orelse return null;
+            if (err != .SUCCESS) return err;
+        }
+        return .SUCCESS;
+    }
+
+    /// Waits until the host has written the bytes of all interrupted writes.
+    pub fn finish(output: *Output) void {
+        if (output.finish_fn) |finish_fn| finish_fn(output);
+    }
+};
+
+/// Has to run before the program ends. `proc_exit` does it too.
+pub fn finishOutputs() void {
+    if (Interrupt.is_supported) for (&globalState().outputs) |*output| output.finish();
+}
+
+/// Returns null if there was an interrupt, and the future is still not ready.
+fn awaitCliFutureInterruptible(comptime Fut: type, fut_handle: i32) ?wasi.errno_t {
+    if (Interrupt.get() == null) return awaitCliFuture(Fut, fut_handle);
+    var fut_ret: [2]u8 align(4) = @splat(0);
+    if (Fut.@"read-async"(fut_handle, &fut_ret) == BLOCKED and !waitWaitableTimed(fut_handle, 0, null).ready) {
+        const rc: u32 = @bitCast(callSuspend1(@ptrCast(&Fut.@"cancel-read"), fut_handle));
+        if (rc & 0xf == 2) return null;
+    }
+    Fut.@"drop-readable"(fut_handle);
+    return if (fut_ret[0] != 0) cliErrorCodeToErrno(fut_ret[1]) else .SUCCESS;
 }
 
 fn awaitCliFuture(comptime Fut: type, fut_handle: i32) wasi.errno_t {
@@ -2517,6 +2640,8 @@ pub const State = extern struct {
     async_polls: ?*AsyncPoll = null,
     async_poll_lock: u32 = 0,
     stdin_peek: StdinPeek = .{},
+    /// Standard output and standard error.
+    outputs: [2]Output = @splat(.{}),
     /// Whether standard input, output, or error has been closed or replaced. If so, only `fd_table` counts for this
     /// descriptor.
     closed_streams: [3]bool = @splat(false),
@@ -3337,7 +3462,7 @@ fn fdPwriteLocked(
     const tx: i32 = @bitCast(@as(u32, @truncate(pair >> 32)));
 
     const fut_handle = @"[method]descriptor.write-via-stream"(entry.handle, rx, offset);
-    const written = writeStreamU8Iovs(tx, iovs, iovs_len);
+    const written = writeStreamU8Iovs(tx, iovs, iovs_len, waitReady);
     stream_u8.@"drop-writable"(tx);
     const err = awaitFsFuture(future_fs_write, fut_handle);
     nwritten.* = written;
@@ -3694,6 +3819,11 @@ pub fn fd_write(
 ) callconv(.c) wasi.errno_t {
     nwritten.* = 0;
     if (fd != 0 and isStdStream(fd)) {
+        if (Interrupt.is_supported) return if (fd == 1)
+            globalState().outputs[0].write(future_stdout, stdout_mod.@"write-via-stream", iovs, iovs_len, nwritten)
+        else
+            globalState().outputs[1].write(future_stderr, stderr_mod.@"write-via-stream", iovs, iovs_len, nwritten);
+
         const pair = stream_u8.new();
         const rx: i32 = @bitCast(@as(u32, @truncate(pair)));
         const tx: i32 = @bitCast(@as(u32, @truncate(pair >> 32)));
@@ -3703,7 +3833,7 @@ pub fn fd_write(
         else
             stderr_mod.@"write-via-stream"(rx);
 
-        const written = writeStreamU8Iovs(tx, iovs, iovs_len);
+        const written = writeStreamU8Iovs(tx, iovs, iovs_len, waitReady);
         stream_u8.@"drop-writable"(tx);
 
         const err = if (fd == 1)
@@ -3738,7 +3868,7 @@ pub fn fd_write(
         const tx: i32 = @bitCast(@as(u32, @truncate(pair >> 32)));
 
         const fut_handle = @"[method]descriptor.append-via-stream"(entry.handle, rx);
-        const written = writeStreamU8Iovs(tx, iovs, iovs_len);
+        const written = writeStreamU8Iovs(tx, iovs, iovs_len, waitReady);
         stream_u8.@"drop-writable"(tx);
         const err = awaitFsFuture(future_fs_append, fut_handle);
         nwritten.* = written;
@@ -4217,6 +4347,7 @@ pub fn poll_oneoff(
 }
 
 pub fn proc_exit(rval: wasi.exitcode_t) callconv(.c) noreturn {
+    finishOutputs();
     @"exit-with-code"(@intCast(rval & 0xff));
 }
 

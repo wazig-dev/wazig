@@ -10181,6 +10181,8 @@ fn fileReadStreamingPosix(file: File, data: []const []u8) File.ReadStreamingErro
                     continue;
                 },
                 .BADF => return syscall.fail(error.IsDir), // File operation on directory.
+                .ACCES => return syscall.fail(error.AccessDenied),
+                .AGAIN => return syscall.fail(error.WouldBlock),
                 .IO => return syscall.fail(error.InputOutput),
                 .ISDIR => return syscall.fail(error.IsDir),
                 .NOBUFS => return syscall.fail(error.SystemResources),
@@ -10361,7 +10363,8 @@ fn fileReadPositionalPosix(file: File, data: []const []u8, offset: u64) File.Rea
                 .CONNRESET => |err| return syscall.errnoBug(err), // not a socket
                 .INVAL => |err| return syscall.errnoBug(err),
                 .FAULT => |err| return syscall.errnoBug(err), // segmentation fault
-                .AGAIN => |err| return syscall.errnoBug(err),
+                .ACCES => return syscall.fail(error.AccessDenied),
+                .AGAIN => return syscall.fail(error.WouldBlock),
                 .IO => return syscall.fail(error.InputOutput),
                 .ISDIR => return syscall.fail(error.IsDir),
                 .BADF => return syscall.fail(error.IsDir),
@@ -11100,8 +11103,11 @@ fn fileWritePositional(
                     switch (e) {
                         .INVAL => |err| return errnoBug(err),
                         .FAULT => |err| return errnoBug(err),
-                        .AGAIN => |err| return errnoBug(err),
+                        .ACCES => return error.AccessDenied,
+                        .AGAIN => return error.WouldBlock,
                         .BADF => return error.NotOpenForWriting,
+                        .BUSY => return error.DeviceBusy,
+                        .TXTBSY => return error.FileBusy,
                         .DESTADDRREQ => |err| return errnoBug(err), // `connect` was never called.
                         .DQUOT => return error.DiskQuota,
                         .FBIG => return error.FileTooBig,
@@ -11285,8 +11291,10 @@ fn fileWriteStreaming(
                     switch (e) {
                         .INVAL => |err| return errnoBug(err),
                         .FAULT => |err| return errnoBug(err),
-                        .AGAIN => |err| return errnoBug(err),
+                        .ACCES => return error.AccessDenied,
+                        .AGAIN => return error.WouldBlock,
                         .BADF => return error.NotOpenForWriting, // can be a race condition.
+                        .BUSY => return error.DeviceBusy,
                         .DESTADDRREQ => |err| return errnoBug(err), // `connect` was never called.
                         .DQUOT => return error.DiskQuota,
                         .FBIG => return error.FileTooBig,

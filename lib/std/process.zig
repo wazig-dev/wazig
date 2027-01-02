@@ -856,7 +856,11 @@ pub fn abort() noreturn {
         exit(127); // Pid 1 might not be signalled in some containers.
     }
     switch (native_os) {
-        .uefi, .wasi, .wasip2, .wasip3, .emscripten, .cuda, .amdhsa, .other, .freestanding => @trap(),
+        .wasip3 => {
+            std.os.wasi.p3.finishOutputs();
+            @trap();
+        },
+        .uefi, .wasi, .wasip2, .emscripten, .cuda, .amdhsa, .other, .freestanding => @trap(),
         else => posix.system.abort(),
     }
 }

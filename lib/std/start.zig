@@ -183,6 +183,7 @@ fn startWasip2Command() callconv(.c) i32 {
 fn startWasip3Command() callconv(.c) i32 {
     const status = @call(.always_inline, callMain, .{ {}, std.process.Environ.Block.global });
     if (status != 0) std.os.wasi.proc_exit(status);
+    std.os.wasi.p3.finishOutputs();
     return 0;
 }
 
