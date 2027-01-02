@@ -33,6 +33,7 @@ export fn _start() callconv(.c) void {
 fn startWasip3Command() callconv(.c) i32 {
     const r = runMain();
     if (r != 0) std.os.wasi.proc_exit(@bitCast(r));
+    std.os.wasi.p3.finishOutputs();
     return 0;
 }
 

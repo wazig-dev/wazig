@@ -12,6 +12,8 @@ const loopback: net.IpAddress = .{ .ip4 = .loopback(0) };
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
+    const arguments = try init.minimal.args.toSlice(init.arena.allocator());
+    if (arguments.len > 1) return testTwoWriters(io);
     try testAccept(io);
     try testConnect(io);
     try testStream(io);
@@ -21,7 +23,8 @@ pub fn main(init: std.process.Init) !void {
     try testSync(io);
     try testStdin(io);
     try testSocketAsStdin(io);
-    try Io.File.stdout().writeStreamingAll(io, "ok\n");
+    try testOutput(io);
+    try testEnd(io);
 }
 
 /// Lets all tasks run until they wait.
@@ -250,14 +253,197 @@ fn testSocketAsStdin(io: Io) !void {
     } else (try loopback.bind(io, .{ .mode = .dgram })).handle;
     try expectEqual(.SUCCESS, wasi.fd_renumber(fd, 0));
     try expectCanceled(io, readStdin, .{ io, &buffer });
-    if (builtin.link_libc) {
-        try expectEqual(.SUCCESS, wasi.fd_fdstat_set_flags(0, .{ .NONBLOCK = true }));
-        try expectError(error.WouldBlock, readStdin(io, &buffer));
-    }
+    try expectEqual(.SUCCESS, wasi.fd_fdstat_set_flags(0, .{ .NONBLOCK = true }));
+    try expectError(error.WouldBlock, readStdin(io, &buffer));
 
     var server = try loopback.listen(io, .{});
     defer server.deinit(io);
     const client = try server.socket.address.connect(io, .{ .mode = .stream });
     defer client.close(io);
-    try expectCanceled(io, S.write, .{ io, Io.File{ .handle = client.socket.handle, .flags = .{ .nonblocking = false } } });
+    const file: Io.File = .{ .handle = client.socket.handle, .flags = .{ .nonblocking = false } };
+    try expectCanceled(io, S.write, .{ io, file });
+    try expectEqual(.SUCCESS, wasi.fd_fdstat_set_flags(file.handle, .{ .NONBLOCK = true }));
+    try expectError(error.WouldBlock, S.write(io, file));
+}
+
+/// A task that writes in a loop must not keep others from writing.
+fn testTwoWriters(io: Io) !void {
+    const S = struct {
+        fn write(io_: Io) !noreturn {
+            while (true) _ = try Io.File.stdout().writeStreaming(io_, "", &.{"xxxx"}, 1);
+        }
+    };
+    var task = try io.concurrent(S.write, .{io});
+    try pause(io);
+    try Io.File.stdout().writeStreamingAll(io, "ok\n");
+    try expectError(error.Canceled, task.cancel(io));
+    try Io.File.stdout().writeStreamingAll(io, "canceled\n");
+}
+
+/// Writes to standard output if the host needs time for it. Wasmtime can't test this: it stops the whole program until
+/// it has written everything. So this program is the host too.
+const SlowHost = struct {
+    const wasi = std.os.wasi;
+    const p3 = wasi.p3;
+
+    /// Of each write, in the order in which they started.
+    var streams: [16]i32 = undefined;
+    var futures: [16]i32 = undefined;
+    var write_count: usize = 0;
+
+    fn writeViaStream(stream: i32) callconv(.c) i32 {
+        const pair = p3.future_u8.new();
+        streams[write_count] = stream;
+        futures[write_count] = @bitCast(@as(u32, @truncate(pair >> 32)));
+        write_count += 1;
+        return @bitCast(@as(u32, @truncate(pair)));
+    }
+
+    const Future = struct {
+        pub fn @"read-async"(handle: i32, result: *[2]u8) u32 {
+            return p3.future_u8.@"read-async"(handle, &result[0]);
+        }
+        pub const @"cancel-read" = p3.future_u8.@"cancel-read";
+        pub const @"drop-readable" = p3.future_u8.@"drop-readable";
+    };
+
+    /// Takes up to 3 bytes of a write.
+    fn accept(id: usize) []const u8 {
+        const S = struct {
+            var buffer: [3]u8 = undefined;
+        };
+        const result = p3.stream_u8.@"read-async"(streams[id], &S.buffer, S.buffer.len);
+        return S.buffer[0 .. result >> 4];
+    }
+
+    /// Says that a write is finished. Returns when the program knows it.
+    fn finish(id: usize, result: u8) void {
+        p3.stream_u8.@"drop-readable"(streams[id]);
+        const handle = futures[id];
+        if (p3.future_u8.@"write-async"(handle, &result) == p3.BLOCKED) {
+            const set = p3.waitable_set.new();
+            p3.waitable.join(handle, set);
+            var payload: [2]i32 = undefined;
+            _ = p3.waitableSetWait(set, &payload);
+            p3.waitable.join(handle, 0);
+            p3.waitable_set.drop(set);
+        }
+        p3.future_u8.@"drop-writable"(handle);
+    }
+
+    /// A thread of the program that writes.
+    const Writer = struct {
+        interrupt: p3.Interrupt = .{},
+        count: usize = 0,
+
+        fn write(writer: *Writer, output: *p3.Output, bytes: []const u8) wasi.errno_t {
+            writer.interrupt.begin();
+            defer p3.Interrupt.end();
+            writer.count = 0;
+            const iovec: wasi.ciovec_t = .{ .base = bytes.ptr, .len = bytes.len };
+            return output.write(Future, writeViaStream, &.{iovec}, 1, &writer.count);
+        }
+    };
+
+    /// Leaves 3 bytes that the host has accepted, but not written.
+    fn interruptWrite(io: Io, output: *p3.Output) !void {
+        const id = write_count;
+        var writer: Writer = .{};
+        var task = try io.concurrent(Writer.write, .{ &writer, output, "abcdef" });
+        try pause(io);
+        try expectEqualStrings("abc", accept(id));
+        try pause(io);
+        writer.interrupt.request();
+        try expectEqual(.SUCCESS, task.await(io));
+        try expectEqual(3, writer.count);
+    }
+};
+
+fn testOutput(io: Io) !void {
+    const Writer = SlowHost.Writer;
+    var output: SlowHost.p3.Output = .{};
+    var a: Writer = .{};
+    var b: Writer = .{};
+
+    // The host has accepted nothing.
+    var task_a = try io.concurrent(Writer.write, .{ &a, &output, "abc" });
+    try pause(io);
+    a.interrupt.request();
+    try expectEqual(.INTR, task_a.await(io));
+    try expectEqual(0, a.count);
+    SlowHost.finish(0, 0);
+
+    // Writes of two threads do not wait for each other.
+    task_a = try io.concurrent(Writer.write, .{ &a, &output, "abc" });
+    try pause(io);
+    var task_b = try io.concurrent(Writer.write, .{ &b, &output, "def" });
+    try pause(io);
+    try expectEqual(3, SlowHost.write_count);
+    try expectEqualStrings("def", SlowHost.accept(2));
+    try pause(io);
+    SlowHost.finish(2, 0);
+    try expectEqual(.SUCCESS, task_b.await(io));
+    try expectEqualStrings("abc", SlowHost.accept(1));
+    try pause(io);
+    SlowHost.finish(1, 0);
+    try expectEqual(.SUCCESS, task_a.await(io));
+    try expectEqual(6, a.count + b.count);
+
+    // The next writes wait until the host has written what two interrupted writes have left. They can be interrupted too.
+    try SlowHost.interruptWrite(io, &output);
+    task_a = try io.concurrent(Writer.write, .{ &a, &output, "ghi" });
+    task_b = try io.concurrent(Writer.write, .{ &b, &output, "jkl" });
+    try pause(io);
+    a.interrupt.request();
+    try expectEqual(.INTR, task_a.await(io));
+    try expectEqual(0, a.count);
+    task_a = try io.concurrent(Writer.write, .{ &a, &output, "ghi" });
+    try pause(io);
+    try expectEqual(4, SlowHost.write_count);
+    SlowHost.finish(3, 0);
+    try pause(io);
+    try expectEqual(6, SlowHost.write_count);
+
+    // Both are interrupted after the host has accepted everything.
+    for (4..6) |id| try expectEqual(3, SlowHost.accept(id).len);
+    try pause(io);
+    a.interrupt.request();
+    b.interrupt.request();
+    try expectEqual(.SUCCESS, task_a.await(io));
+    try expectEqual(.SUCCESS, task_b.await(io));
+    try expectEqual(6, a.count + b.count);
+
+    // The host could not write them, so the next two writes fail.
+    var finish: [2]Io.Future(void) = undefined;
+    for (&finish, 4..) |*task, id| task.* = try io.concurrent(SlowHost.finish, .{ id, 1 });
+    for (&finish) |_| {
+        try expectEqual(.IO, a.write(&output, "mno"));
+        try expectEqual(0, a.count);
+    }
+    for (&finish) |*task| task.await(io);
+    task_a = try io.concurrent(Writer.write, .{ &a, &output, "mno" });
+    try pause(io);
+    try expectEqual(7, SlowHost.write_count);
+    try expectEqualStrings("mno", SlowHost.accept(6));
+    try pause(io);
+    SlowHost.finish(6, 0);
+    try expectEqual(.SUCCESS, task_a.await(io));
+}
+
+/// The program only ends when the host has written everything. Then it writes the last line.
+fn testEnd(io: Io) !void {
+    const p3 = SlowHost.p3;
+    // Not standard output, so that this host can write to it.
+    const state: *p3.State = if (builtin.link_libc) @extern(*p3.State, .{ .name = "__zig_wasip3_state" }) else &p3.local_state;
+    const id = SlowHost.write_count;
+    try SlowHost.interruptWrite(io, &state.outputs[1]);
+    const S = struct {
+        fn run(i: usize) void {
+            p3.waitClock(.MONOTONIC, 10 * std.time.ns_per_ms, false);
+            var count: usize = undefined;
+            std.debug.assert(p3.fd_write(1, &.{.{ .base = "ok\n", .len = 3 }}, 1, &count) == .SUCCESS);
+            SlowHost.finish(i, 0);
+        }
+    };
+    (try std.Thread.spawn(.{}, S.run, .{id})).detach();
 }

@@ -1038,9 +1038,19 @@ fn addCancelTests(
             run.addArtifactArg(exe);
             run.addArgs(&wasmtime_preview3);
             // A task that can't be canceled waits forever.
-            run.addArgs(&.{ "-W", "component-model-threading=y,component-model-memory64=y,timeout=60s" });
+            const features = [_][]const u8{ "-W", "component-model-threading=y,component-model-memory64=y,timeout=60s" };
+            run.addArgs(&features);
             run.expectStdOutEqual("ok\n");
             run_step.dependOn(&run.step);
+
+            const run_writers = b.addSystemCommand(&.{ "sh", "-c", "\"$@\" | tr -d x", "sh" });
+            run_writers.addArgs(&wasmtime_preview3);
+            run_writers.addArgs(&features);
+            run_writers.addArtifactArg(exe);
+            run_writers.addArg("two-writers");
+            // The last line shows that the program did not fail, because `sh` only knows the exit code of `tr`.
+            run_writers.expectStdOutEqual("ok\ncanceled\n");
+            run_step.dependOn(&run_writers.step);
         }
     }
 }
