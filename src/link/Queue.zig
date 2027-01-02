@@ -62,6 +62,7 @@ pub fn start(
     arena: Allocator,
 ) Allocator.Error!void {
     assert(q.future == null);
+    if (comp.bin_file) |lf| lf.updateAddresses();
     q.prelink_queue = .init(try arena.alloc(PrelinkTask, buffer_size));
     q.zcu_queue = .init(try arena.alloc(ZcuTask, buffer_size));
     if (comp.io.concurrent(runLinkTasks, .{ q, comp })) |future| {

@@ -998,9 +998,13 @@ fn addObject(self: *MachO, path: Path, handle_index: File.HandleIndex, offset: u
     });
     errdefer gpa.free(abs_path);
 
-    const file = self.getFileHandle(handle_index);
-    const stat = try file.stat(io);
-    const mtime = stat.mtime.toSeconds();
+    // Debuggers use the time to find out if an object changed after it was linked. An object in the cache does not
+    // change, but with an empty cache, it gets a new time. Debuggers don't compare 0, which `ld64` writes if
+    // `ZERO_AR_DATE` is set.
+    const mtime = if (try isInCache(comp, abs_path)) 0 else mtime: {
+        const stat = try self.getFileHandle(handle_index).stat(io);
+        break :mtime stat.mtime.toSeconds();
+    };
     const index: File.Index = @intCast(try self.files.addOne(gpa));
     self.files.set(index, .{ .object = .{
         .offset = offset,
@@ -1010,6 +1014,19 @@ fn addObject(self: *MachO, path: Path, handle_index: File.HandleIndex, offset: u
         .index = index,
     } });
     try self.objects.append(gpa, index);
+}
+
+fn isInCache(comp: *const Compilation, abs_path: []const u8) Allocator.Error!bool {
+    // Incremental builds write to the same path again.
+    if (comp.config.incremental) return false;
+    for ([_]?[]const u8{ comp.dirs.local_cache.path, comp.dirs.global_cache.path }) |cache_path| {
+        const objects_path = try std.fs.path.resolvePosix(comp.gpa, &.{ comp.dirs.cwd, cache_path orelse ".", "o" });
+        defer comp.gpa.free(objects_path);
+        if (mem.cutPrefix(u8, abs_path, objects_path)) |rest| {
+            if (rest.len > 0 and std.fs.path.isSep(rest[0])) return true;
+        }
+    }
+    return false;
 }
 
 pub fn parseInputFiles(self: *MachO) !void {

@@ -41,6 +41,9 @@ navs: std.array_hash_map.Auto(InternPool.Nav.Index, Entry.Index),
 /// See `WipNav.refInlineOrigin`.
 inline_origins: std.array_hash_map.Auto(InternPool.Nav.Index, Entry.Index),
 decls: std.array_hash_map.Auto(InternPool.TrackedInst.Index, Entry.Index),
+/// The inferred error sets in `const_pool`, with the error set that their information has now, or `.none`.
+/// Their functions can still wait for the analysis, which runs at the same time, so only `flush` writes them.
+inferred_error_sets: std.array_hash_map.Auto(link.ConstPool.Index, InternPool.Index),
 
 debug_abbrev: DebugAbbrev,
 debug_aranges: DebugAranges,
@@ -2420,6 +2423,7 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
         .navs = .empty,
         .inline_origins = .empty,
         .decls = .empty,
+        .inferred_error_sets = .empty,
 
         .debug_abbrev = .{ .section = Section.init },
         .debug_aranges = .{ .section = Section.init },
@@ -2609,6 +2613,7 @@ pub fn deinit(dwarf: *Dwarf) void {
     dwarf.navs.deinit(gpa);
     dwarf.inline_origins.deinit(gpa);
     dwarf.decls.deinit(gpa);
+    dwarf.inferred_error_sets.deinit(gpa);
     dwarf.debug_abbrev.section.deinit(gpa);
     dwarf.debug_aranges.section.deinit(gpa);
     dwarf.debug_frame.section.deinit(gpa);
@@ -3619,6 +3624,10 @@ fn updateConstInner(dwarf: *Dwarf, pt: Zcu.PerThread, debug_const_index: link.Co
     switch (value_ip_key) {
         .func => return, // populated by the Nav instead (`updateComptimeNav` or `initWipNav`)
         .@"extern" => return, // populated by the Nav instead (`initWipNav`)
+        .inferred_error_set_type => {
+            _ = try dwarf.inferred_error_sets.getOrPutValue(dwarf.gpa, debug_const_index, .none);
+            return; // handled in `flush` instead
+        },
         else => {},
     }
 
@@ -4364,14 +4373,7 @@ fn updateConstInner(dwarf: *Dwarf, pt: Zcu.PerThread, debug_const_index: link.Co
             }
             if (error_set_type.names.len > 0) try diw.writeUleb128(@backingInt(AbbrevCode.null));
         },
-        .inferred_error_set_type => |func| {
-            try wip_nav.abbrevCode(.inferred_error_set_type);
-            try wip_nav.strpFmt("{f}", .{val.toType().fmt(zcu)});
-            try wip_nav.refType(.fromInterned(switch (ip.funcIesResolvedUnordered(func)) {
-                .none => .anyerror_type,
-                else => |ies| ies,
-            }));
-        },
+        .inferred_error_set_type => unreachable, // already did early return above
 
         .undef => |ty| {
             try wip_nav.abbrevCode(.undefined_comptime_value);
@@ -4820,6 +4822,40 @@ fn flushWriterError(dwarf: *Dwarf, pt: Zcu.PerThread) (UpdateError || Writer.Err
     const io = comp.io;
 
     try dwarf.const_pool.flushContainerTypes(pt, dwarf.constPoolUser());
+
+    // All functions are analyzed now, so their error sets are known. An update can change them.
+    for (dwarf.inferred_error_sets.keys(), dwarf.inferred_error_sets.values()) |index, *written| {
+        const ty = index.val(&dwarf.const_pool);
+        const error_set: InternPool.Index = switch (ip.funcIesResolvedUnordered(ip.indexToKey(ty).inferred_error_set_type)) {
+            .none => .anyerror_type, // the function is not used
+            else => |error_set| error_set,
+        };
+        if (error_set == written.*) continue;
+        const unit, const entry = dwarf.values.items[@backingInt(index)];
+        dwarf.debug_info.section.getUnit(unit).getEntry(entry).clear();
+        var wip_nav: WipNav = .{
+            .dwarf = dwarf,
+            .pt = pt,
+            .unit = unit,
+            .entry = entry,
+            .any_children = false,
+            .func = .none,
+            .func_sym_index = undefined,
+            .func_high_pc = undefined,
+            .blocks = undefined,
+            .cfi = undefined,
+            .debug_frame = .init(dwarf.gpa),
+            .debug_info = .init(dwarf.gpa),
+            .debug_line = .init(dwarf.gpa),
+            .debug_loclists = .init(dwarf.gpa),
+        };
+        defer wip_nav.deinit();
+        try wip_nav.abbrevCode(.inferred_error_set_type);
+        try wip_nav.strpFmt("{f}", .{Type.fromInterned(ty).fmt(zcu)});
+        try wip_nav.refType(.fromInterned(error_set));
+        try dwarf.debug_info.section.replaceEntry(unit, entry, dwarf, wip_nav.debug_info.written());
+        written.* = error_set;
+    }
 
     // Update `anyerror` based on the finished global error set.
     {

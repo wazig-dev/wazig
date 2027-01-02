@@ -41,6 +41,7 @@ on:
       - test/standalone/elf_section_arrays/**
       - test/standalone/macho_debug_info/**
       - test/standalone/musl_start/**
+      - test/standalone/reproducible_builds/**
       - test/standalone/run_output_paths/**
       - test/standalone/tsan/**
       - test/standalone/wasi_libc/**
@@ -307,7 +308,7 @@ jobs:
       - name: Test our own linkers for ELF and Mach-O
         if: *after-setup
         run: |
-          for name in elf2 elf_linker_choice elf_section_arrays macho_debug_info; do
+          for name in elf2 elf_linker_choice elf_section_arrays macho_debug_info reproducible_builds; do
             (
               cd "test/standalone/$name"
               ZIG_LIB_DIR="$GITHUB_WORKSPACE/lib" "$RUNNER_TEMP/stage3/bin/zig" build test

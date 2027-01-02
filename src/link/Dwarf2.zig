@@ -2151,7 +2151,9 @@ pub fn genDebugLineHeader(
             .data2 => try dlh_w.writeInt(u16, @intCast(di), dwarf.endian),
             .udata => try dlh_w.writeUleb128(di),
         }
-        try dlh_w.writeInt(i64, @truncate(zf.stat.mtime.nanoseconds), dwarf.endian);
+        // The cache can have `builtin.zig` from an earlier compilation, or this one writes it.
+        const mtime = if (zf.is_builtin) 0 else zf.stat.mtime.nanoseconds;
+        try dlh_w.writeInt(i64, @truncate(mtime), dwarf.endian);
         try dlh_w.writeInt(u64, zf.stat.size, dwarf.endian);
         try dwarf.strp(&dwarf.debug_line_str, dlh_nw, if (zf.is_builtin) zf.source.? else "");
     }

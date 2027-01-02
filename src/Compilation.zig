@@ -133,6 +133,13 @@ link_queue: link.Queue = .empty,
 /// Allocated into `gpa`.
 oneshot_prelink_tasks: std.ArrayList(link.PrelinkTask),
 
+/// From the jobs of `dispatchPrelinkWork`, which finish in any order. When all are done, the linker gets these
+/// tasks in the same order each time: the order of the code depends on it, and the linker prefers the first weak
+/// definition of a symbol.
+///
+/// Allocated into `gpa`.
+prelink_job_tasks: std.ArrayList(PrelinkJobTasks),
+
 /// Set of work that can be represented by only flags to determine whether the
 /// work is queued or not.
 queued_jobs: QueuedJobs,
@@ -2530,6 +2537,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .parent_whole_cache = options.parent_whole_cache,
             .link_diags = .init(gpa, io),
             .oneshot_prelink_tasks = .empty,
+            .prelink_job_tasks = .empty,
             .emit_bin = try options.emit_bin.resolve(arena, &options, .bin),
             .emit_asm = try options.emit_asm.resolve(arena, &options, .@"asm"),
             .emit_implib = try options.emit_implib.resolve(arena, &options, .implib),
@@ -3084,6 +3092,8 @@ pub fn destroy(comp: *Compilation) void {
 
     comp.link_diags.deinit();
     comp.oneshot_prelink_tasks.deinit(gpa);
+    for (comp.prelink_job_tasks.items) |job| gpa.free(job.tasks);
+    comp.prelink_job_tasks.deinit(gpa);
 
     comp.clearMiscFailures();
 
@@ -5137,10 +5147,14 @@ fn performAllTheWork(
     try comp.link_queue.start(comp, update_arena);
     defer comp.link_queue.cancel(io);
 
-    misc_group.concurrent(io, dispatchPrelinkWork, .{ comp, main_progress_node }) catch |err| switch (err) {
+    // Sema can add more of them at any time.
+    const windows_libs = try update_arena.dupe([]const u8, comp.windows_libs.keys()[comp.windows_libs_num_done..]);
+    comp.windows_libs_num_done = @intCast(comp.windows_libs.count());
+
+    misc_group.concurrent(io, dispatchPrelinkWork, .{ comp, windows_libs, main_progress_node }) catch |err| switch (err) {
         error.ConcurrencyUnavailable => {
             // Do it immediately so that the link queue isn't blocked
-            dispatchPrelinkWork(comp, main_progress_node);
+            dispatchPrelinkWork(comp, windows_libs, main_progress_node);
         },
     };
 
@@ -5165,14 +5179,14 @@ fn performAllTheWork(
     // This has to happen again after the main semantic analysis loop because it is possible for Sema to
     // call `addLinkLib` and hence add more items to `comp.windows_libs`.
     for (comp.windows_libs.keys()[comp.windows_libs_num_done..]) |lib_name|
-        misc_group.async(io, buildMingwImportLib, .{ comp, lib_name, false, main_progress_node });
+        misc_group.async(io, buildMingwImportLib, .{ comp, lib_name, null, main_progress_node });
     comp.windows_libs_num_done = @intCast(comp.windows_libs.count());
     try misc_group.await(io);
 
     try comp.link_queue.wait(io);
 }
 
-fn dispatchPrelinkWork(comp: *Compilation, main_progress_node: std.Progress.Node) void {
+fn dispatchPrelinkWork(comp: *Compilation, windows_libs: []const []const u8, main_progress_node: std.Progress.Node) void {
     const io = comp.io;
 
     // TODO should this function be cancelable?
@@ -5383,17 +5397,14 @@ fn dispatchPrelinkWork(comp: *Compilation, main_progress_node: std.Progress.Node
         });
     }
 
-    while (comp.windows_libs_num_done < comp.windows_libs.count()) {
-        prelink_group.async(io, buildMingwImportLib, .{
-            comp,
-            comp.windows_libs.keys()[comp.windows_libs_num_done],
-            true,
-            main_progress_node,
-        });
-        comp.windows_libs_num_done += 1;
+    for (windows_libs, 0..) |lib_name, i| {
+        prelink_group.async(io, buildMingwImportLib, .{ comp, lib_name, i, main_progress_node });
     }
 
     prelink_group.await(io) catch |err| switch (err) {
+        error.Canceled => unreachable, // see swapCancelProtection above
+    };
+    comp.queuePrelinkJobTasks() catch |err| switch (err) {
         error.Canceled => unreachable, // see swapCancelProtection above
     };
     if (comp.queued_jobs.tsan_libc) comp.separateLibCFromTsan(main_progress_node);
@@ -6124,13 +6135,13 @@ fn buildMingwCrtFile(comp: *Compilation, crt_file: mingw.CrtFile, prog_node: std
     }
 }
 
-fn buildMingwImportLib(comp: *Compilation, lib_name: []const u8, is_prelink: bool, prog_node: std.Progress.Node) void {
+fn buildMingwImportLib(comp: *Compilation, lib_name: []const u8, prelink_index: ?usize, prog_node: std.Progress.Node) void {
     const crt_file_path = mingw.buildImportLib(comp, lib_name, prog_node) catch |err| switch (err) {
         error.AlreadyReported => return,
         // TODO: This isn't actually true for self-hosted
         // In the non-prelink case we will end up putting foo.lib onto the linker line and letting the linker
         // use its library paths to look for libraries and report any problems.
-        error.DefNotFound => return if (is_prelink) {
+        error.DefNotFound => return if (prelink_index != null) {
             comp.lockAndSetMiscFailure(
                 .windows_import_lib,
                 "definition not found for required mingw DLL import .lib {s}",
@@ -6145,17 +6156,12 @@ fn buildMingwImportLib(comp: *Compilation, lib_name: []const u8, is_prelink: boo
         ),
     };
 
-    if (is_prelink)
-        comp.queuePrelinkTasks(&.{.{
-            .load_archive = .{
-                .path = crt_file_path,
-                .must_link = false,
-            },
-        }}) catch |err| comp.lockAndSetMiscFailure(
-            .windows_import_lib,
-            "unable to queue prelink task for mingw import lib {f}: {t}",
-            .{ crt_file_path, err },
-        );
+    if (prelink_index) |index| comp.addPrelinkJobTasks(.{ .windows_lib = index }, &.{.{
+        .load_archive = .{
+            .path = crt_file_path,
+            .must_link = false,
+        },
+    }});
 }
 
 fn buildWasiLibcCrtFile(comp: *Compilation, crt_file: wasi_libc.CrtFile, prog_node: std.Progress.Node) void {
@@ -6742,8 +6748,7 @@ fn updateCObject(
         };
         return;
     }
-    c_object.linked_path = object_path;
-    try comp.queuePrelinkTasks(&.{.{ .load_object = object_path }});
+    c_object.linked_path = object_path; // `queuePrelinkJobTasks` gives it to the linker
 }
 
 fn updateWin32Resource(comp: *Compilation, win32_resource: *Win32Resource, win32_resource_prog_node: std.Progress.Node) !void {
@@ -8623,7 +8628,13 @@ pub fn buildOutputFromZig(
     assert(out.* == null);
     out.* = crt_file;
 
-    if (options.for_linker) try comp.queuePrelinkTaskMode(crt_file.full_object_path, false, &config);
+    if (options.for_linker) switch (misc_task_tag) {
+        .compiler_rt, .libubsan => comp.addPrelinkJobTasks(
+            .{ .compiler_rt = root_name },
+            &.{prelinkTask(crt_file.full_object_path, false, &config)},
+        ),
+        else => try comp.queuePrelinkTaskMode(crt_file.full_object_path, false, &config),
+    };
 }
 
 pub const CrtFileOptions = struct {
@@ -8770,17 +8781,76 @@ pub fn build_crt_file(
     }
 }
 
+const PrelinkJobTasks = struct {
+    order: Order,
+    /// Owned by `gpa`.
+    tasks: []const link.PrelinkTask,
+
+    /// The linker gets them in this order, like the arguments of LLD. Names must be unique.
+    const Order = union(enum) {
+        lib: []const u8,
+        compiler_rt: []const u8,
+        windows_lib: usize,
+    };
+
+    fn lessThan(_: void, lhs: PrelinkJobTasks, rhs: PrelinkJobTasks) bool {
+        const lhs_tag = std.meta.activeTag(lhs.order);
+        const rhs_tag = std.meta.activeTag(rhs.order);
+        if (lhs_tag != rhs_tag) return @backingInt(lhs_tag) < @backingInt(rhs_tag);
+        return switch (lhs.order) {
+            .lib => |name| mem.lessThan(u8, name, rhs.order.lib),
+            .compiler_rt => |name| mem.lessThan(u8, name, rhs.order.compiler_rt),
+            .windows_lib => |index| index < rhs.order.windows_lib,
+        };
+    }
+};
+
+/// Like `queuePrelinkTasks`, but for the jobs of `dispatchPrelinkWork`. What `order` and `tasks` refer to must
+/// stay valid.
+pub fn addPrelinkJobTasks(comp: *Compilation, order: PrelinkJobTasks.Order, tasks: []const link.PrelinkTask) void {
+    const gpa = comp.gpa;
+    const io = comp.io;
+    comp.mutex.lockUncancelable(io);
+    defer comp.mutex.unlock(io);
+    comp.prelink_job_tasks.ensureUnusedCapacity(gpa, 1) catch return comp.setAllocFailure();
+    comp.prelink_job_tasks.appendAssumeCapacity(.{
+        .order = order,
+        .tasks = gpa.dupe(link.PrelinkTask, tasks) catch return comp.setAllocFailure(),
+    });
+}
+
+/// Call this when all jobs of `dispatchPrelinkWork` are done.
+fn queuePrelinkJobTasks(comp: *Compilation) Io.Cancelable!void {
+    if (!comp.linker_has_inputs) for (comp.c_objects.items) |c_object| switch (c_object.status) {
+        .success => |success| try comp.queuePrelinkTasks(&.{.{ .load_object = success.object_path }}),
+        .new, .failure, .failure_retryable => {},
+    };
+    const jobs = comp.prelink_job_tasks.items;
+    defer {
+        for (jobs) |job| comp.gpa.free(job.tasks);
+        comp.prelink_job_tasks.clearRetainingCapacity();
+    }
+    mem.sortUnstable(PrelinkJobTasks, jobs, {}, PrelinkJobTasks.lessThan);
+    for (jobs) |job| try comp.queuePrelinkTasks(job.tasks);
+}
+
+/// For a file from a job of `dispatchPrelinkWork`.
+///
 /// If `must_link` is set, then static library inputs will have all member objects linked into the
 /// output, instead of only those required to resolve symbol references.
 pub fn queuePrelinkTaskMode(comp: *Compilation, path: Cache.Path, must_link: bool, config: *const Compilation.Config) Io.Cancelable!void {
-    try comp.queuePrelinkTasks(switch (config.output_mode) {
+    comp.addPrelinkJobTasks(.{ .lib = fs.path.basename(path.sub_path) }, &.{prelinkTask(path, must_link, config)});
+}
+
+fn prelinkTask(path: Cache.Path, must_link: bool, config: *const Compilation.Config) link.PrelinkTask {
+    return switch (config.output_mode) {
         .Exe => unreachable,
-        .Obj => &.{.{ .load_object = path }},
-        .Lib => &.{switch (config.link_mode) {
+        .Obj => .{ .load_object = path },
+        .Lib => switch (config.link_mode) {
             .static => .{ .load_archive = .{ .path = path, .must_link = must_link } },
             .dynamic => .{ .load_dso = path },
-        }},
-    });
+        },
+    };
 }
 
 /// Only valid to call during `update`.
