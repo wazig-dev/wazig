@@ -140,7 +140,7 @@ ghr install wazig-dev/wazig/wazigi
 wazigi env
 ```
 
-`wazigi` runs as a `wasm64-wasip3` component in [Wasmtime](https://wasmtime.dev/) 52, which has to be installed. WASI cannot start other processes, so it compiles but cannot run anything:
+`wazigi` runs as a `wasm64-wasip3` component in [Wasmtime](https://wasmtime.dev/) 52, which has to be installed. It is only the compiler, on purpose, so that it stays small. It cannot start other programs:
 
 | Works | Does not work |
 | --- | --- |
