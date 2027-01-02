@@ -1289,6 +1289,7 @@ test "comptime-known indices of element pointers, loads and stores" {
 test "pointer to an array whose size does not fit in u64" {
     if (@sizeOf(usize) < 8) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_c) return error.SkipZigTest; // C compilers do not support such arrays
 
     const S = struct {
         noinline fn at(comptime len: usize, p: *const [len]u8, i: usize) u8 {
@@ -1299,7 +1300,7 @@ test "pointer to an array whose size does not fit in u64" {
         }
     };
     const bytes = [_]u8{ 1, 2, 3 };
-    inline for (.{ 1 << 60, 1 << 61, (1 << 61) + 1, std.math.maxInt(usize) }) |len| {
+    inline for (.{ 1 << 60, 1 << 61, (1 << 61) + 1, 1 << 63, std.math.maxInt(usize) }) |len| {
         try expect(S.at(len, @ptrCast(&bytes), 2) == 3);
     }
     const words = [_]u32{ 1, 2, 3 };
@@ -1393,4 +1394,40 @@ test "arrays of up to 16 bytes from elements of all sizes" {
             try expectEqual(99, before.last);
         }
     }
+}
+
+test "pointer to a type that contains an array whose size in bits does not fit in u64" {
+    if (@sizeOf(usize) < 8) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_c) return error.SkipZigTest; // C compilers do not support such arrays
+
+    const S = struct {
+        // The debug information has the type of the parameter.
+        noinline fn address(comptime T: type, p: *const T) usize {
+            return @intFromPtr(p);
+        }
+    };
+    const byte: u8 = 1;
+    const Huge = [1 << 61]u8;
+    inline for (.{
+        ?Huge,
+        error{A}!Huge,
+        struct { u8, Huge },
+        struct { Huge, u8 },
+        [2]?Huge,
+    }) |T| {
+        try expect(S.address(T, @ptrCast(@alignCast(&byte))) == @intFromPtr(&byte));
+    }
+}
+
+test "comptime-known pointer to a huge array in the name of a type" {
+    const S = struct {
+        fn Second(comptime p: *const [std.math.maxInt(usize)]u8) type {
+            return struct { value: u8 = p[1] };
+        }
+        const bytes = [_]u8{ 1, 2, 3 };
+    };
+    const second: S.Second(@ptrCast(&S.bytes)) = .{};
+    try expect(second.value == 2);
+    try expect(std.mem.find(u8, @typeName(@TypeOf(second)), "bytes") != null);
 }

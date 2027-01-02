@@ -1794,7 +1794,7 @@ pub const Object = struct {
     /// A pointer can have an array as its child whose size does not fit in `u64`, in bits or even in bytes.
     /// Debuggers use the length of the array, so the largest value is good enough.
     fn debugArrayBits(ty: Type, zcu: *const Zcu) u64 {
-        if (ty.zigTypeTag(zcu) != .array) return ty.abiSize(zcu) * 8;
+        if (ty.zigTypeTag(zcu) != .array) return ty.abiSize(zcu) *| 8;
         return ty.arrayLenIncludingSentinel(zcu) *| debugArrayBits(ty.childType(zcu), zcu);
     }
 
@@ -1912,7 +1912,8 @@ pub const Object = struct {
                 try o.builder.metadataTuple(&.{
                     try o.builder.debugSubrange(
                         try o.builder.metadataConstant(try o.builder.intConst(.i64, 0)),
-                        try o.builder.metadataConstant(try o.builder.intConst(.i64, ty.arrayLen(zcu))),
+                        // This is signed for LLVM, and -1 means that the length is not known.
+                        try o.builder.metadataConstant(try o.builder.intConst(.i64, std.math.cast(i64, ty.arrayLen(zcu)) orelse -1)),
                     ),
                 }),
             ),
@@ -1980,7 +1981,7 @@ pub const Object = struct {
                     ty_fwd_ref, // scope
                     0, // line
                     try o.getDebugType(pt, payload_ty),
-                    payload_size * 8,
+                    payload_size *| 8,
                     payload_ty.abiAlignment(zcu).toByteUnits().? * 8,
                     0, // offset
                 );
@@ -1993,7 +1994,7 @@ pub const Object = struct {
                     try o.getDebugType(pt, non_null_ty),
                     non_null_size * 8,
                     non_null_align.toByteUnits().? * 8,
-                    non_null_offset * 8,
+                    non_null_offset *| 8,
                 );
 
                 return o.builder.debugStructType(
@@ -2002,7 +2003,7 @@ pub const Object = struct {
                     o.debug_compile_unit.unwrap().?, // scope
                     0, // line
                     null, // underlying type
-                    ty.abiSize(zcu) * 8,
+                    ty.abiSize(zcu) *| 8,
                     ty.abiAlignment(zcu).toByteUnits().? * 8,
                     try o.builder.metadataTuple(&.{
                         debug_payload_type,
@@ -2035,7 +2036,7 @@ pub const Object = struct {
                     try o.getDebugType(pt, error_ty),
                     error_size * 8,
                     error_align.toByteUnits().? * 8,
-                    error_offset * 8,
+                    error_offset *| 8,
                 );
                 const payload_field = try o.builder.debugMemberType(
                     try o.builder.metadataString("payload"),
@@ -2043,7 +2044,7 @@ pub const Object = struct {
                     ty_fwd_ref, // scope
                     0, // line
                     try o.getDebugType(pt, payload_ty),
-                    payload_size * 8,
+                    payload_size *| 8,
                     payload_align.toByteUnits().? * 8,
                     payload_offset * 8,
                 );
@@ -2054,7 +2055,7 @@ pub const Object = struct {
                     o.debug_compile_unit.unwrap().?, // Scope
                     0, // Line
                     null, // Underlying type
-                    ty.abiSize(zcu) * 8,
+                    ty.abiSize(zcu) *| 8,
                     ty.abiAlignment(zcu).toByteUnits().? * 8,
                     try o.builder.metadataTuple(&.{ error_field, payload_field }),
                 );
@@ -2142,9 +2143,9 @@ pub const Object = struct {
                             ty_fwd_ref,
                             0, // line
                             try o.getDebugType(pt, field_ty),
-                            field_size * 8,
+                            field_size *| 8,
                             field_align.toByteUnits().? * 8,
-                            field_offset * 8,
+                            field_offset *| 8,
                         ));
                     }
 
@@ -2154,7 +2155,7 @@ pub const Object = struct {
                         o.debug_compile_unit.unwrap().?,
                         0, // line
                         null, // underlying type
-                        ty.abiSize(zcu) * 8,
+                        ty.abiSize(zcu) *| 8,
                         (ty.abiAlignment(zcu).toByteUnits() orelse 0) * 8,
                         try o.builder.metadataTuple(fields.items),
                     );
