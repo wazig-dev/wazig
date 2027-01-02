@@ -208,6 +208,95 @@ const refused_build_zig = std.fmt.comptimePrint(
     \\}}
 , .{refused_count});
 
+const max_rss_build_zig =
+    \\pub fn build(b: *@import("std").Build) void {
+    \\    const run = b.addSystemCommand(&.{ b.graph.zig_exe, "version" });
+    \\    run.has_side_effects = true;
+    \\    run.step.max_rss = 65536;
+    \\    b.default_step.dependOn(&run.step);
+    \\
+    \\    // With this, `zig build` itself needs more memory than the command may need.
+    \\    if (b.option(bool, "large", "") orelse false) {
+    \\        const data = b.allocator.alloc(u8, 200_000_000) catch @panic("OOM");
+    \\        @memset(data, 'a');
+    \\        b.step("write", "").dependOn(&b.addWriteFile("data", data).step);
+    \\        run.step.max_rss = 100_000_000;
+    \\    }
+    \\}
+;
+
+const dll_build_zig =
+    \\const std = @import("std");
+    \\pub fn build(b: *std.Build) void {
+    \\    const library = addLibrary(b, "src/library.zig");
+    \\    const app = b.addExecutable(.{ .name = "app", .root_module = module(b, "src/main.zig") });
+    \\    app.root_module.linkLibrary(library);
+    \\    const is_windows = @import("builtin").os.tag == .windows;
+    \\    const install_library = b.addInstallArtifact(library, .{
+    \\        .dest_sub_path = if (is_windows) "Tools/Library.dll" else "tools/library.dll",
+    \\    });
+    \\    b.getInstallStep().dependOn(&install_library.step);
+    \\
+    \\    // None of these depend on the installation of the library. Most depend on that of another library.
+    \\    const other = addLibrary(b, "src/other.zig");
+    \\    const folder = b.addWriteFiles();
+    \\    _ = folder.addCopyFile(other.getEmittedBin(), "tools/library.dll");
+    \\    const command = b.addSystemCommand(&.{
+    \\        b.graph.zig_exe,
+    \\        "build-lib",
+    \\        "-dynamic",
+    \\        "-fstrip",
+    \\        "-target",
+    \\        b.fmt("{t}-windows", .{@import("builtin").cpu.arch}),
+    \\        "-femit-bin=zig-out/bin/tools/library.dll",
+    \\        "-fno-emit-implib",
+    \\        "src/other.zig",
+    \\    });
+    \\    for ([_]struct { []const u8, ?*std.Build.Step }{
+    \\        .{ "run", null },
+    \\        .{ "run-artifact", &b.addInstallArtifact(other, .{ .dest_sub_path = "tools/library.dll" }).step },
+    \\        .{ "run-file", &b.addInstallFile(other.getEmittedBin(), "bin/tools/library.dll").step },
+    \\        .{ "run-folder", &b.addInstallDirectory(.{
+    \\            .source_dir = folder.getDirectory(),
+    \\            .install_dir = .bin,
+    \\            .install_subdir = "",
+    \\        }).step },
+    \\        .{ "run-folder-without-dll", &b.addInstallDirectory(.{
+    \\            .source_dir = folder.getDirectory(),
+    \\            .install_dir = .bin,
+    \\            .install_subdir = "",
+    \\            .exclude_extensions = &.{".dll"},
+    \\        }).step },
+    \\        .{ "run-command", &command.step },
+    \\    }) |item| {
+    \\        const name, const install_other = item;
+    \\        const run = b.addRunArtifact(app);
+    \\        run.has_side_effects = true;
+    \\        run.expectExitCode(0);
+    \\        run.skip_foreign_checks = true;
+    \\        run.step.dependOn(&b.addInstallArtifact(app, .{ .dest_sub_path = "tools/app.exe" }).step);
+    \\        if (install_other) |step| run.step.dependOn(step);
+    \\        b.step(name, "").dependOn(&run.step);
+    \\    }
+    \\}
+    \\
+    \\fn addLibrary(b: *std.Build, path: []const u8) *std.Build.Step.Compile {
+    \\    return b.addLibrary(.{ .name = "library", .linkage = .dynamic, .root_module = module(b, path) });
+    \\}
+    \\
+    \\fn module(b: *std.Build, path: []const u8) *std.Build.Module {
+    \\    return b.createModule(.{ .root_source_file = b.path(path), .target = b.resolveTargetQuery(.{ .os_tag = .windows }) });
+    \\}
+;
+
+const dll_main_zig =
+    \\extern fn library() [*:0]const u8;
+    \\pub fn main(init: @import("std").process.Init) !void {
+    \\    const data = @import("std").mem.span(library());
+    \\    try @import("std").Io.Dir.cwd().writeFile(init.io, .{ .sub_path = "seen", .data = data });
+    \\}
+;
+
 const Mode = enum { build, watch, server };
 
 /// In tenths of a second. Only a test that fails waits that long.
@@ -232,6 +321,8 @@ pub fn main(init: std.process.Init) !void {
     }
     if (std.mem.eql(u8, test_name, "macho")) return testMachO(init, maker, real_compiler, zig_lib);
     if (std.mem.eql(u8, test_name, "wit")) return testWit(init, maker, real_compiler, zig_lib);
+    if (std.mem.eql(u8, test_name, "max_rss")) return testMaxRss(init, maker, real_compiler, zig_lib);
+    if (std.mem.eql(u8, test_name, "dll")) return DllTest.run(.{ .init = init, .maker = maker, .compiler = real_compiler, .zig_lib = zig_lib });
     try init.environ_map.put("REAL_COMPILER", real_compiler);
     if (std.mem.eql(u8, test_name, "exit")) return testExit(init, maker, compiler, zig_lib);
     if (std.mem.eql(u8, test_name, "new_inputs")) {
@@ -1031,6 +1122,127 @@ fn testExit(init: std.process.Init, maker: []const u8, compiler: []const u8, zig
     child.stdin = null;
     const term = try child.wait(io);
     if (!term.success()) return fail(io, arena, "the server lost the message to end");
+}
+
+fn testMaxRss(init: std.process.Init, maker: []const u8, compiler: []const u8, zig_lib: []const u8) !void {
+    const io = init.io;
+    const arena = init.arena.allocator();
+
+    const cwd: Io.Dir = .cwd();
+    try cwd.writeFile(io, .{ .sub_path = "build.zig", .data = max_rss_build_zig });
+    try runBuild(init, maker, compiler, zig_lib, &.{ "--summary", "all" });
+    const log = try cwd.readFileAlloc(io, "log", arena, .unlimited);
+    if (std.mem.find(u8, log, "memory usage peaked at ") == null or std.mem.find(u8, log, " MaxRSS:") == null)
+        return fail(io, arena, "the memory of the command is not checked or not shown");
+
+    try runBuild(init, maker, compiler, zig_lib, &.{ "--summary", "all", "-Dlarge" });
+    const large_log = try cwd.readFileAlloc(io, "log", arena, .unlimited);
+    if (std.mem.find(u8, large_log, "memory usage peaked at ") != null)
+        return fail(io, arena, "the memory of zig build was counted");
+}
+
+/// Only Windows runs the program. On other systems, this only checks which library is installed.
+const DllTest = struct {
+    init: std.process.Init,
+    maker: []const u8,
+    compiler: []const u8,
+    zig_lib: []const u8,
+
+    const installed_path = "zig-out/bin/tools/library.dll";
+
+    fn run(t: DllTest) !void {
+        const io = t.init.io;
+        const arena = t.init.arena.allocator();
+
+        const cwd: Io.Dir = .cwd();
+        try cwd.createDirPath(io, "src");
+        try cwd.writeFile(io, .{ .sub_path = "build.zig", .data = dll_build_zig });
+        try cwd.writeFile(io, .{ .sub_path = "src/main.zig", .data = dll_main_zig });
+        // An installation does nothing if the old file has the same size and time.
+        const other_source = try arena.print("{s} export const padding: [10_000]u8 = @splat(1);", .{try source(arena, "other")});
+        try cwd.writeFile(io, .{ .sub_path = "src/other.zig", .data = other_source });
+
+        // If the library is not installed, the program finds it in the cache.
+        try t.build("run", "version 1", "version 1", .missing);
+        try t.build("install", "version 2", "version 2", .unsigned);
+        try t.build("run", "version 3", "version 3", .unsigned);
+
+        for ([_][]const u8{ "run-artifact", "run-file", "run-command", "run-folder" }) |step| {
+            // In the second build, the other library is already installed.
+            for (0..2) |_| try t.build(step, "version 3", "other", .unsigned);
+            const next_step = if (std.mem.eql(u8, step, "run-folder")) "run-folder-without-dll" else "run";
+            try t.build(next_step, "version 3", "version 3", .unsigned);
+        }
+
+        const library = try cwd.readFileAlloc(io, installed_path, arena, .unlimited);
+        const pe_offset = std.mem.readInt(u32, library[0x3c..][0..4], .little);
+        library[pe_offset + 88] +%= 1; // the checksum
+        const signed = try std.mem.concat(arena, u8, &.{ library, "signature" });
+        try cwd.writeFile(io, .{ .sub_path = installed_path, .data = signed });
+        try t.build("run", "version 3", "version 3", .signed);
+        try t.build("run", "version 4", "version 4", .unsigned);
+    }
+
+    fn build(
+        t: DllTest,
+        step: []const u8,
+        version: []const u8,
+        expected: []const u8,
+        installed: enum { missing, unsigned, signed },
+    ) !void {
+        const io = t.init.io;
+        const arena = t.init.arena.allocator();
+        const cwd: Io.Dir = .cwd();
+        try cwd.writeFile(io, .{ .sub_path = "src/library.zig", .data = try source(arena, version) });
+        try cwd.writeFile(io, .{ .sub_path = "seen", .data = "" });
+
+        try runBuild(t.init, t.maker, t.compiler, t.zig_lib, &.{step});
+
+        const library = cwd.readFileAlloc(io, installed_path, arena, .unlimited) catch |err| switch (err) {
+            error.FileNotFound => "",
+            else => |e| return e,
+        };
+        const is_expected = switch (installed) {
+            .missing => library.len == 0,
+            .unsigned, .signed => std.mem.find(u8, library, expected) != null and
+                std.mem.endsWith(u8, library, "signature") == (installed == .signed),
+        };
+        if (!is_expected)
+            return fail(io, arena, try arena.print("wrong library after {s} of {s}", .{ step, version }));
+
+        if (builtin.os.tag != .windows or std.mem.eql(u8, step, "install")) return;
+        const seen = try cwd.readFileAlloc(io, "seen", arena, .unlimited);
+        if (!std.mem.eql(u8, seen, expected))
+            return fail(io, arena, try arena.print("the program got {s} after {s} of {s}", .{ seen, step, version }));
+    }
+
+    fn source(arena: std.mem.Allocator, result: []const u8) ![]const u8 {
+        return arena.print("export fn library() [*:0]const u8 {{ return \"{s}\"; }}", .{result});
+    }
+};
+/// Runs `zig build` once, and fails if it does.
+fn runBuild(
+    init: std.process.Init,
+    maker: []const u8,
+    compiler: []const u8,
+    zig_lib: []const u8,
+    options: []const []const u8,
+) !void {
+    const io = init.io;
+    const arena = init.arena.allocator();
+
+    _ = init.environ_map.swapRemove("ZIG_PROGRESS");
+    const log = try Io.Dir.cwd().createFile(io, "log", .{});
+    defer log.close(io);
+    var child = try std.process.spawn(io, .{
+        .argv = try std.mem.concat(arena, []const u8, &.{ try getCommonArgs(arena, maker, compiler, zig_lib), options }),
+        .environ_map = init.environ_map,
+        .stdin = .ignore,
+        .stdout = .{ .file = log },
+        .stderr = .{ .file = log },
+    });
+    const term = try child.wait(io);
+    if (!term.success()) return fail(io, arena, try arena.print("zig build {f}", .{term}));
 }
 
 fn writeSources(io: Io, main_zig: []const u8) !void {

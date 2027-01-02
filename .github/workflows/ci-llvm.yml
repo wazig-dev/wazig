@@ -39,6 +39,7 @@ on:
       - test/standalone/elf2/**
       - test/standalone/elf_linker_choice/**
       - test/standalone/elf_section_arrays/**
+      - test/standalone/emit_asm_no_bin/**
       - test/standalone/macho_debug_info/**
       - test/standalone/musl_start/**
       - test/standalone/run_output_paths/**
@@ -351,6 +352,12 @@ jobs:
               ZIG_LIB_DIR="$GITHUB_WORKSPACE/lib" "$RUNNER_TEMP/stage3/bin/zig" build test
             )
           done
+
+      - name: Emit the assembly and LLVM IR of C files
+        if: *after-setup
+        run: |
+          cd test/standalone/emit_asm_no_bin
+          ZIG_LIB_DIR="$GITHUB_WORKSPACE/lib" "$RUNNER_TEMP/stage3/bin/zig" build test
 
       - name: Link Windows resources and DLLs with both linkers
         if: *after-setup

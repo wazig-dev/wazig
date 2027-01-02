@@ -2,6 +2,7 @@ const InstallArtifact = @This();
 
 const std = @import("std");
 const Io = std.Io;
+const Allocator = std.mem.Allocator;
 const Configuration = std.Build.Configuration;
 const assert = std.debug.assert;
 
@@ -30,38 +31,22 @@ pub fn make(
     const compile_step_index = conf_step.deps.get(conf).steps.slice[0];
     const conf_comp_step = compile_step_index.ptr(conf);
     const conf_comp = conf_comp_step.extended.get(conf.extra).compile;
-    const root_module = conf_comp.root_module.get(conf);
-    const target = root_module.resolved_target.get(conf).?.result.get(conf);
+
+    const install_mutex = &maker.stepByIndex(compile_step_index).extended.compile.install_mutex;
+    try install_mutex.lock(io);
+    defer install_mutex.unlock(io);
 
     var all_cached = true;
 
-    if (conf_ia.bin_dir.value) |bin_dir| {
-        if (conf_comp.generated_bin.value) |generated_bin| {
-            const bin_sub_path = if (conf_ia.bin_sub_path.value) |s| s.slice(conf) else try std.zig.binNameAlloc(arena, .{
-                .root_name = conf_comp.root_name.slice(conf),
-                .cpu_arch = target.flags.cpu_arch.unwrap().?,
-                .os_tag = target.flags.os_tag.unwrap().?,
-                .ofmt = target.flags.object_format.unwrap().?,
-                .abi = target.flags.abi.unwrap().?,
-                .output_mode = conf_comp.flags3.kind.toOutputMode(),
-                .link_mode = conf_comp.flags2.linkage.unwrap(),
-                .version = v: {
-                    const string = conf_comp.version.value orelse break :v null;
-                    const slice = string.slice(conf);
-                    break :v std.SemanticVersion.parse(slice) catch @panic("bad semver string");
-                },
-            });
-            const dest_dir = try maker.resolveInstallDir(arena, bin_dir);
-            const dest_path = try dest_dir.join(arena, bin_sub_path);
-            const src_path = maker.generatedPath(generated_bin);
-            const p = try maker.installPath(arena, src_path, dest_path, step_index);
-            all_cached = all_cached and p == .fresh;
+    if (try getBinPath(step_index, maker, arena)) |dest_path| {
+        const src_path = maker.generatedPath(conf_comp.generated_bin.value.?);
+        const p = try maker.installPath(arena, src_path, dest_path, step_index);
+        all_cached = all_cached and p == .fresh;
 
-            if (conf_ia.flags.dylib_symlinks)
-                try maker.installSymLinks(arena, dest_path, compile_step_index, step_index);
+        if (conf_ia.flags.dylib_symlinks)
+            try maker.installSymLinks(arena, dest_path, compile_step_index, step_index);
 
-            install_artifact.bin_path = dest_path;
-        }
+        install_artifact.bin_path = dest_path;
     }
 
     if (conf_ia.implib_dir.value) |implib_dir| {
@@ -71,20 +56,8 @@ pub fn make(
         }
     }
 
-    if (conf_ia.pdb_dir.value) |pdb_dir| {
-        if (conf_comp.generated_pdb.value) |generated_pdb| pdb: {
-            if (conf_ia.flags.pdb_optional) {
-                const src_path = maker.generatedPath(generated_pdb);
-                src_path.root_dir.handle.access(io, src_path.sub_path, .{}) catch |err| switch (err) {
-                    error.Canceled => |e| return e,
-                    error.FileNotFound => break :pdb,
-                    else => {},
-                };
-            }
-            const p = try maker.installGenerated(arena, generated_pdb, pdb_dir, step_index);
-            all_cached = all_cached and p == .fresh;
-        }
-    }
+    const pdb_status = try installPdb(step_index, maker, arena, step_index);
+    all_cached = all_cached and pdb_status == .fresh;
 
     if (conf_ia.h_dir.value) |h_dir| {
         const h_prefix = try maker.resolveInstallDir(arena, h_dir);
@@ -147,4 +120,58 @@ pub fn make(
     }
 
     step.result_cached = all_cached;
+}
+
+/// Where the main file is installed, or null if it is not.
+pub fn getBinPath(step_index: Configuration.Step.Index, maker: *Maker, arena: Allocator) Allocator.Error!?Path {
+    const conf = &maker.scanned_config.configuration;
+    const conf_step = step_index.ptr(conf);
+    const conf_ia = conf_step.extended.get(conf.extra).install_artifact;
+    const conf_comp = conf_step.deps.get(conf).steps.slice[0].ptr(conf).extended.get(conf.extra).compile;
+    const target = conf_comp.root_module.get(conf).resolved_target.get(conf).?.result.get(conf);
+
+    const bin_dir = conf_ia.bin_dir.value orelse return null;
+    if (conf_comp.generated_bin.value == null) return null;
+    const bin_sub_path = if (conf_ia.bin_sub_path.value) |s| s.slice(conf) else try std.zig.binNameAlloc(arena, .{
+        .root_name = conf_comp.root_name.slice(conf),
+        .cpu_arch = target.flags.cpu_arch.unwrap().?,
+        .os_tag = target.flags.os_tag.unwrap().?,
+        .ofmt = target.flags.object_format.unwrap().?,
+        .abi = target.flags.abi.unwrap().?,
+        .output_mode = conf_comp.flags3.kind.toOutputMode(),
+        .link_mode = conf_comp.flags2.linkage.unwrap(),
+        .version = v: {
+            const string = conf_comp.version.value orelse break :v null;
+            const slice = string.slice(conf);
+            break :v std.SemanticVersion.parse(slice) catch @panic("bad semver string");
+        },
+    });
+    const dest_dir = try maker.resolveInstallDir(arena, bin_dir);
+    return try dest_dir.join(arena, bin_sub_path);
+}
+
+/// Installs the .pdb file, if there is one.
+pub fn installPdb(
+    step_index: Configuration.Step.Index,
+    maker: *Maker,
+    arena: Allocator,
+    asking_step_index: Configuration.Step.Index,
+) Step.ExtendedMakeError!Io.Dir.PrevStatus {
+    const conf = &maker.scanned_config.configuration;
+    const io = maker.graph.io;
+    const conf_step = step_index.ptr(conf);
+    const conf_ia = conf_step.extended.get(conf.extra).install_artifact;
+    const conf_comp = conf_step.deps.get(conf).steps.slice[0].ptr(conf).extended.get(conf.extra).compile;
+
+    const pdb_dir = conf_ia.pdb_dir.value orelse return .fresh;
+    const generated_pdb = conf_comp.generated_pdb.value orelse return .fresh;
+    if (conf_ia.flags.pdb_optional) {
+        const src_path = maker.generatedPath(generated_pdb);
+        src_path.root_dir.handle.access(io, src_path.sub_path, .{}) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            error.FileNotFound => return .fresh,
+            else => {},
+        };
+    }
+    return maker.installGenerated(arena, generated_pdb, pdb_dir, asking_step_index);
 }

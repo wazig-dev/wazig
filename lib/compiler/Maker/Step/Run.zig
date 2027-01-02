@@ -199,6 +199,14 @@ pub fn make(
             }
         }
 
+        if (conf_run.args.slice[0].get(conf).producer.value) |producer_index| {
+            // A Windows program can stay the same when one of its DLLs changes.
+            for (try getDlls(maker, arena, producer_index)) |dll_index| {
+                const conf_dll = dll_index.ptr(conf).extended.get(conf.extra).compile;
+                _ = try man.addInputPath(maker.generatedPath(conf_dll.generated_bin.value.?), .{ .is_generated = true });
+            }
+        }
+
         var owned_dirs: std.bit_set.Dynamic = .{};
         var inherit_dirs: std.ArrayList(Io.Dir) = .empty;
         var owned_files: std.bit_set.Dynamic = .{};
@@ -1826,6 +1834,7 @@ fn evalGeneric(
     const conf_run = conf_step.extended.get(conf.extra).run;
     const step = maker.stepByIndex(run_index);
 
+    const forked_memory = try getForkedMemory(io);
     var child = try process.spawn(io, spawn_options);
     defer child.kill(io);
 
@@ -1927,13 +1936,53 @@ fn evalGeneric(
         }
     };
 
-    step.result_peak_rss = child.resource_usage_statistics.getMaxRss() orelse 0;
+    const term = try child.wait(io);
+    const peak_rss = child.resource_usage_statistics.getMaxRss() orelse 0;
+    step.result_peak_rss = if (peak_rss > forked_memory) peak_rss else 0;
 
     return .{
-        .term = try child.wait(io),
+        .term = term,
         .stdout = stdout_bytes,
         .stderr = stderr_bytes,
     };
+}
+
+/// The peak memory of a process on Linux includes what it had after `fork`, before it ran the program. That
+/// was a copy of the memory of this process. Returns the size of the copy. A peak that is not larger says
+/// nothing about the program.
+fn getForkedMemory(io: Io) Io.Cancelable!usize {
+    if (builtin.os.tag != .linux) return 0;
+    const file = Dir.openFileAbsolute(io, "/proc/self/smaps", .{}) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => return 0,
+    };
+    defer file.close(io);
+    var buffer: [Dir.max_path_bytes + 256]u8 = undefined;
+    var file_reader = file.readerStreaming(io, &buffer);
+
+    var total_kb: usize = 0;
+    var mapping_kb: usize = 0;
+    while (file_reader.interface.takeDelimiter('\n') catch |err| switch (err) {
+        error.StreamTooLong => null,
+        error.ReadFailed => switch (file_reader.err.?) {
+            error.Canceled => |e| return e,
+            else => null,
+        },
+    }) |line| {
+        if (mem.cutPrefix(u8, line, "Rss:")) |number| {
+            mapping_kb = parseKilobytes(number);
+        } else if (mem.cutPrefix(u8, line, "Anonymous:")) |number| {
+            // `fork` skips the mappings that only have pages of files.
+            if (parseKilobytes(number) != 0) total_kb += mapping_kb;
+        }
+    }
+    // Until it runs the program, the new process also uses some code of this one, and much more in Debug.
+    const code_pages = if (builtin.mode == .debug) 256 else 64;
+    return total_kb * 1024 + code_pages * std.heap.pageSize();
+}
+
+fn parseKilobytes(text: []const u8) usize {
+    return std.fmt.parseInt(usize, mem.trim(u8, text, " kB"), 10) catch 0;
 }
 
 const IndexedOutput = struct {
@@ -2254,13 +2303,9 @@ fn runCommand(
     // .dll search paths because Windows doesn't have rpaths.
     const arg0 = conf_run.args.slice[0].get(conf);
     if (arg0.producer.value) |producer_index| {
-        const producer_step = producer_index.ptr(conf);
-        const producer = producer_step.extended.get(conf.extra).compile;
-        const root_module = producer.root_module.get(conf);
-        const root_module_target = root_module.resolved_target.get(conf).?.result.get(conf);
-        if (root_module_target.flags.os_tag == .windows) {
-            try addPathForDynLibs(maker, arena, producer_index, &environ_map, argv[0]);
-        }
+        const dlls = try getDlls(maker, arena, producer_index);
+        for (dlls) |dll_index| try updateInstalledDll(run_index, maker, arena, producer_index, dll_index);
+        try addPathForDlls(maker, arena, dlls, &environ_map, argv[0]);
     }
 
     const cwd_string = switch (cwd) {
@@ -2957,10 +3002,34 @@ fn convertPathArg(
     return Dir.path.join(arena, &.{ ".", child_cwd_rel });
 }
 
-fn addPathForDynLibs(
+/// The DLLs of a Windows program. Other systems find a shared library with a path in the program.
+fn getDlls(
+    maker: *const Maker,
+    arena: Allocator,
+    program_index: Configuration.Step.Index,
+) Allocator.Error![]const Configuration.Step.Index {
+    const conf = &maker.scanned_config.configuration;
+    if (!isForWindows(conf, program_index)) return &.{};
+
+    var module_graph: Step.Compile.ModuleGraph = .empty;
+    const compile_deps = try Step.Compile.getCompileDependencies(arena, &module_graph, conf, program_index, true);
+    var dlls: std.ArrayList(Configuration.Step.Index) = .empty;
+    for (compile_deps) |dep_index| {
+        const conf_comp = dep_index.ptr(conf).extended.get(conf.extra).compile;
+        if (isForWindows(conf, dep_index) and conf_comp.isDynamicLibrary()) try dlls.append(arena, dep_index);
+    }
+    return dlls.items;
+}
+
+fn isForWindows(conf: *const Configuration, compile_index: Configuration.Step.Index) bool {
+    const root_module = compile_index.ptr(conf).extended.get(conf.extra).compile.root_module.get(conf);
+    return root_module.resolved_target.get(conf).?.result.get(conf).flags.os_tag == .windows;
+}
+
+fn addPathForDlls(
     maker: *Maker,
     arena: Allocator,
-    artifact: Configuration.Step.Index,
+    dlls: []const Configuration.Step.Index,
     environ_map: *process.Environ.Map,
     argv0: []const u8,
 ) !void {
@@ -2973,27 +3042,165 @@ fn addPathForDynLibs(
     else
         Dir.path.delimiter;
 
-    var module_graph: Step.Compile.ModuleGraph = .empty;
-    const compile_deps = try Step.Compile.getCompileDependencies(arena, &module_graph, conf, artifact, true);
-
-    for (compile_deps) |dep_index| {
-        const conf_comp_step = dep_index.ptr(conf);
-        const conf_comp = conf_comp_step.extended.get(conf.extra).compile;
-        const root_module = conf_comp.root_module.get(conf);
-        const target = root_module.resolved_target.get(conf).?.result.get(conf);
-        if (target.flags.os_tag == .windows and conf_comp.isDynamicLibrary()) {
-            const dll_path = try maker.generatedPath(conf_comp.generated_bin.value.?).toString(arena);
-            const search_path = Dir.path.dirname(dll_path).?;
-            if (environ_map.get(path_key)) |prev_path| {
-                const new_path = try arena.print("{s}{c}{s}", .{ prev_path, path_delimiter, search_path });
-                try environ_map.put(path_key, new_path);
-            } else {
-                try environ_map.put(path_key, search_path);
-            }
+    for (dlls) |dll_index| {
+        const conf_dll = dll_index.ptr(conf).extended.get(conf.extra).compile;
+        const dll_path = try maker.generatedPath(conf_dll.generated_bin.value.?).toString(arena);
+        const search_path = Dir.path.dirname(dll_path).?;
+        if (environ_map.get(path_key)) |prev_path| {
+            const new_path = try arena.print("{s}{c}{s}", .{ prev_path, path_delimiter, search_path });
+            try environ_map.put(path_key, new_path);
+        } else {
+            try environ_map.put(path_key, search_path);
         }
     }
 }
 
+/// Windows looks for a DLL in the directory of the program, and only later in `PATH`. So the program gets
+/// the DLL of an earlier build if that is still installed there, and this step does not depend on its
+/// installation. Then this installs the new one. If no DLL is there, the program finds the one in the cache.
+fn updateInstalledDll(
+    run_index: Configuration.Step.Index,
+    maker: *Maker,
+    arena: Allocator,
+    program_index: Configuration.Step.Index,
+    dll_index: Configuration.Step.Index,
+) !void {
+    const conf = &maker.scanned_config.configuration;
+    const io = maker.graph.io;
+
+    const program_install = maker.installed_artifacts.get(.{ .run = run_index, .producer = program_index }) orelse return;
+    const program_dir = maker.stepByIndex(program_install).extended.install_artifact.bin_path.?.dirname().?;
+    const dll_path = maker.generatedPath(dll_index.ptr(conf).extended.get(conf.extra).compile.generated_bin.value.?);
+    const installed_path = try program_dir.join(arena, dll_path.basename());
+
+    const installed_stat = try statFile(io, installed_path) orelse return;
+    const dll_stat = try statFile(io, dll_path) orelse return;
+    if (installed_stat.size == dll_stat.size and installed_stat.mtime.nanoseconds == dll_stat.mtime.nanoseconds) return;
+
+    var dll_install: ?Configuration.Step.Index = null;
+    for (0..conf.steps.len) |i| {
+        const step_index: Configuration.Step.Index = @fromBackingInt(@intCast(i));
+        const conf_step = step_index.ptr(conf);
+        const has_installed = @atomicLoad(Step.State, &maker.stepByIndex(step_index).state, .monotonic) == .success;
+        const installs_dll = conf_step.flags(conf).tag == .install_artifact and conf_step.deps.slice(conf)[0] == dll_index;
+        if (!has_installed and !installs_dll) continue;
+        if (!try installsFile(step_index, maker, arena, installed_path)) continue;
+        // It is the new DLL, or another one on purpose. Another step may also have changed it since then.
+        if (has_installed) return;
+        dll_install = step_index;
+    }
+    // If no step installs this DLL there, the file is from somewhere else.
+    const install_index = dll_install orelse return;
+    // A command can put another DLL there, or change it.
+    if (try dependsOnCommand(run_index, conf, arena)) return;
+    if (try isSignedCopy(io, arena, installed_path, dll_path)) return;
+
+    const install_mutex = &maker.stepByIndex(dll_index).extended.compile.install_mutex;
+    try install_mutex.lock(io);
+    defer install_mutex.unlock(io);
+    // This is first, so that the next build tries it again if it fails.
+    _ = try Step.InstallArtifact.installPdb(install_index, maker, arena, run_index);
+    _ = maker.installPath(arena, dll_path, installed_path, run_index) catch |err| {
+        if (err == error.MakeFailed) try maker.stepByIndex(run_index).addError(
+            maker,
+            "the program would load the old {s}, which cannot be replaced while another program uses it",
+            .{installed_path.basename()},
+        );
+        return err;
+    };
+}
+
+fn statFile(io: Io, path: Path) Io.Cancelable!?Io.File.Stat {
+    return path.root_dir.handle.statFile(io, path.sub_path, .{}) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => null,
+    };
+}
+
+/// The commands that a compile step depends on do not count, since they run to make its source files.
+fn dependsOnCommand(
+    step_index: Configuration.Step.Index,
+    conf: *const Configuration,
+    arena: Allocator,
+) Allocator.Error!bool {
+    var visited: std.bit_set.Dynamic = try .initEmpty(arena, conf.steps.len);
+    var stack: std.ArrayList(Configuration.Step.Index) = .empty;
+    try stack.append(arena, step_index);
+    while (stack.pop()) |dependant_index| for (dependant_index.ptr(conf).deps.slice(conf)) |dep_index| {
+        if (visited.isSet(@backingInt(dep_index))) continue;
+        visited.set(@backingInt(dep_index));
+        switch (dep_index.ptr(conf).flags(conf).tag) {
+            .run => return true,
+            .compile => {},
+            else => try stack.append(arena, dep_index),
+        }
+    };
+    return false;
+}
+
+/// Whether this step installs a file to `path`. An `install_dir` step must be done.
+fn installsFile(step_index: Configuration.Step.Index, maker: *Maker, arena: Allocator, path: Path) !bool {
+    const conf = &maker.scanned_config.configuration;
+    const io = maker.graph.io;
+    const conf_step = step_index.ptr(conf);
+    switch (conf_step.flags(conf).tag) {
+        .install_artifact => {
+            const bin_path = try Step.InstallArtifact.getBinPath(step_index, maker, arena) orelse return false;
+            return isSamePath(arena, bin_path, path);
+        },
+        .install_file => {
+            const conf_if = conf_step.extended.get(conf.extra).install_file;
+            const dest_dir = try maker.resolveInstallDir(arena, conf_if.dest_dir);
+            return isSamePath(arena, try dest_dir.join(arena, conf_if.dest_sub_path.slice(conf)), path);
+        },
+        .install_dir => {
+            const conf_id = conf_step.extended.get(conf.extra).install_dir;
+            var dest_dir = try maker.resolveInstallDir(arena, conf_id.dest_dir);
+            if (conf_id.dest_sub_path.value) |s| dest_dir = try dest_dir.join(arena, s.slice(conf));
+            var dir = path;
+            var sub_path: []const u8 = "";
+            while (dir.dirname()) |parent| : (dir = parent) {
+                sub_path = try Dir.path.join(arena, &.{ dir.basename(), sub_path });
+                if (!try isSamePath(arena, dest_dir, parent)) continue;
+                if (!Step.InstallDir.isIncluded(conf, &conf_id, sub_path)) return false;
+                const source_dir = try maker.resolveLazyPathIndex(arena, conf_id.source_dir, step_index);
+                return try statFile(io, try source_dir.join(arena, sub_path)) != null;
+            }
+            return false;
+        },
+        else => return false,
+    }
+}
+
+fn isSamePath(arena: Allocator, a: Path, b: Path) Allocator.Error!bool {
+    if (!a.root_dir.eql(b.root_dir)) return false;
+    const a_path = try Dir.path.resolve(arena, &.{a.sub_path});
+    const b_path = try Dir.path.resolve(arena, &.{b.sub_path});
+    return if (builtin.os.tag == .windows)
+        std.os.windows.eqlIgnoreCaseWtf8(a_path, b_path)
+    else
+        mem.eql(u8, a_path, b_path);
+}
+
+/// Whether the installed DLL is a copy of this one that was signed after its installation. A signature changes
+/// the headers, and is at the end of the file.
+fn isSignedCopy(io: Io, arena: Allocator, installed_path: Path, dll_path: Path) !bool {
+    var files: [2][]const u8 = undefined;
+    for (&files, [_]Path{ installed_path, dll_path }) |*file, path| {
+        file.* = path.root_dir.handle.readFileAlloc(io, path.sub_path, arena, .unlimited) catch |err| switch (err) {
+            error.Canceled, error.OutOfMemory => |e| return e,
+            else => return false,
+        };
+    }
+    const installed, const dll = files;
+    if (installed.len < dll.len) return false;
+    const coff = std.coff.Coff.init(dll, false) catch return false;
+    var headers_end = dll.len;
+    for (coff.getSectionHeaders()) |*section| {
+        if (section.size_of_raw_data != 0) headers_end = @min(headers_end, section.pointer_to_raw_data);
+    }
+    return mem.eql(u8, installed[headers_end..dll.len], dll[headers_end..]);
+}
 fn failForeign(
     arena: Allocator,
     conf_run: *const Configuration.Step.Run,

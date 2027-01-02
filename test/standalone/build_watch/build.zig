@@ -13,6 +13,9 @@
 //! if the compiler ends before `zig build` has written to it.
 //!
 //! In the test `exit`, the client of the build server ends it while it is about to run `build.zig` again.
+//!
+//! The tests `max_rss` and `dll` are without `--watch`. In the test `max_rss`, a command needs more memory
+//! than it may. In the test `dll`, an installed Windows program runs, and an older DLL is installed next to it.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -29,10 +32,11 @@ pub fn build(b: *std.Build) void {
     const main = addProgram(b, "main", b.path("main.zig"));
     const maker = addProgram(b, "maker", std.Build.LazyPath.zig_lib.path(b, "compiler/Maker.zig"));
     const compiler = addProgram(b, "compiler", b.path("compiler.zig"));
-    for ([_][]const u8{ "watch", "server", "library", "old_linker", "run", "macho", "wit", "new_inputs", "refused", "exit" }) |test_name| {
+    for ([_][]const u8{ "watch", "server", "library", "old_linker", "run", "macho", "wit", "new_inputs", "refused", "exit", "max_rss", "dll" }) |test_name| {
         if (std.mem.eql(u8, test_name, "old_linker") and builtin.os.tag != .linux) continue;
         // There, changes are lost while a build runs.
         if (std.mem.eql(u8, test_name, "new_inputs") and builtin.os.tag == .macos) continue;
+        if (std.mem.eql(u8, test_name, "dll") and builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) continue;
         const run = b.addRunArtifact(main);
         run.addArtifactArg(maker);
         run.addArtifactArg(compiler);

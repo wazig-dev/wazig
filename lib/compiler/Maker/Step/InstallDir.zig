@@ -43,11 +43,6 @@ pub fn make(
     ) catch |err| return step.fail(maker, "failed opening source directory {f}: {t}", .{ src_dir_path, err });
     defer src_dir.close(io);
 
-    const exclude_extensions = conf_id.exclude_extensions.slice;
-    const include_extensions: ?[]const Configuration.String = if (conf_id.flags.include_extensions_active)
-        conf_id.include_extensions.slice
-    else
-        null;
     const blank_extensions = conf_id.blank_extensions.slice;
 
     var all_cached = true;
@@ -57,16 +52,7 @@ pub fn make(
         error.Canceled, error.OutOfMemory => |e| return e,
         else => |e| return step.fail(maker, "failed iterating dir {f}: {t}", .{ src_dir_path, e }),
     }) |entry| {
-        for (exclude_extensions) |ext| {
-            if (endsWith(u8, entry.path, ext.slice(conf))) continue :next_entry;
-        }
-        if (include_extensions) |includes| {
-            for (includes) |inc| {
-                if (endsWith(u8, entry.path, inc.slice(conf))) break;
-            } else {
-                continue :next_entry;
-            }
-        }
+        if (!isIncluded(conf, &conf_id, entry.path)) continue;
 
         const dest_path = try dest_prefix.join(arena, entry.path);
         switch (entry.kind) {
@@ -96,4 +82,15 @@ pub fn make(
     }
 
     step.result_cached = all_cached;
+}
+
+pub fn isIncluded(conf: *const Configuration, conf_id: *const Configuration.Step.InstallDir, sub_path: []const u8) bool {
+    for (conf_id.exclude_extensions.slice) |ext| {
+        if (endsWith(u8, sub_path, ext.slice(conf))) return false;
+    }
+    if (!conf_id.flags.include_extensions_active) return true;
+    for (conf_id.include_extensions.slice) |ext| {
+        if (endsWith(u8, sub_path, ext.slice(conf))) return true;
+    }
+    return false;
 }
