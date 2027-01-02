@@ -483,6 +483,8 @@ jobs:
         if: *after-setup
         run: |
           timeout 10m "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fno-llvm -target x86_64-linux lib/std/std.zig
+          # glibc takes the memory for thread-local variables from the stacks of threads.
+          "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fno-llvm -target x86_64-linux-gnu -lc --test-filter Thread. lib/std/std.zig
 
       - name: Run the behavior tests with the self-hosted WebAssembly backend
         if: *after-setup
