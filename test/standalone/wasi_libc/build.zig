@@ -73,11 +73,13 @@ pub fn build(b: *std.Build) void {
     addWitDepsTests(b, optimize, link_step, run_step);
     addFailedComponentTest(b, run_step);
     addWorldItemsTests(b, optimize, link_step, run_step);
+    addResourcesTests(b, optimize, link_step, run_step);
     addWitErrorTests(b, optimize, link_step);
     addPollReadTests(b, optimize, .wasip2, link_step, run_step);
     addStdinTests(b, optimize, link_step, run_step);
     addFilesTests(b, optimize, link_step, run_step);
     addClosedStreamTests(b, optimize, link_step, run_step);
+    addOpenedFoldersTests(b, optimize, link_step, run_step);
     addFcloseThreadsTest(b, optimize, link_step, run_step);
     addPathThreadsTest(b, optimize, link_step, run_step);
     addExitTests(b, optimize, link_step, run_step);
@@ -877,6 +879,51 @@ fn addWorldItemsTests(
     }
 }
 
+/// One component uses a resource of the other one.
+fn addResourcesTests(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    link_step: *std.Build.Step,
+    run_step: *std.Build.Step,
+) void {
+    const compose_exe = b.addExecutable(.{
+        .name = "compose",
+        .root_module = b.createModule(.{ .root_source_file = b.path("compose.zig"), .target = b.graph.host }),
+    });
+    for ([_]std.Target.Cpu.Arch{ .wasm32, .wasm64 }) |cpu_arch| {
+        const compose = b.addRunArtifact(compose_exe);
+        for ([_][]const u8{ "provider", "user" }) |world| {
+            const exe = b.addExecutable(.{
+                .name = b.fmt("resources-{s}-{t}", .{ world, cpu_arch }),
+                .root_module = b.createModule(.{
+                    .target = b.resolveTargetQuery(.{ .cpu_arch = cpu_arch, .os_tag = .wasip3 }),
+                    .optimize = optimize,
+                    // `compose.zig` does not support components that import WASI.
+                    .link_libc = false,
+                    .sanitize_c = .trap,
+                }),
+            });
+            exe.wasi_exec_model = .reactor;
+            exe.wit_path = b.path("resources.wit");
+            exe.wit_world = world;
+            exe.root_module.addCSourceFile(.{
+                .file = b.path("resources.c"),
+                .flags = if (std.mem.eql(u8, world, "user")) &.{ "-ffreestanding", "-DUSER" } else &.{"-ffreestanding"},
+            });
+            link_step.dependOn(&exe.step);
+            compose.addArtifactArg(exe);
+        }
+        compose.addArgs(&.{ "test:resources/counters", "run" });
+        const component = compose.addOutputFileArg("resources.wasm");
+
+        const run = b.addSystemCommand(&(wasmtime_preview3 ++ [_][]const u8{
+            "-W", "component-model-memory64=y", "--invoke", "run()",
+        }));
+        run.addFileArg(component);
+        run.expectStdOutEqual("0\n");
+        run_step.dependOn(&run.step);
+    }
+}
 /// A message says where the mistake in the WIT files is.
 fn addWitErrorTests(b: *std.Build, optimize: std.builtin.OptimizeMode, link_step: *std.Build.Step) void {
     const files = b.addWriteFiles();
@@ -1420,6 +1467,48 @@ const run_with_folder =
     \\status=$?; [ ! -e "$dir/result" ] || cat "$dir/result"
     \\rm -r "$dir"; exit $status
 ;
+
+fn addOpenedFoldersTests(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    link_step: *std.Build.Step,
+    run_step: *std.Build.Step,
+) void {
+    const node = b.findProgram(.{ .names = &.{"node"} });
+    for ([_]bool{ false, true }) |link_libc| {
+        const exe = b.addExecutable(.{
+            .name = if (link_libc) "opened-folders-libc" else "opened-folders",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("opened_folders.zig"),
+                .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi }),
+                .optimize = optimize,
+                .link_libc = link_libc,
+            }),
+        });
+        link_step.dependOn(&exe.step);
+
+        const run = b.addSystemCommand(&.{ "sh", "-c", run_with_folder, "sh" });
+        run.addArtifactArg(exe);
+        run.addArgs(&.{ "", "wasmtime", "run" });
+        run.expectStdOutEqual("ok\n");
+        run_step.dependOn(&run.step);
+
+        const run_node = b.addSystemCommand(&.{
+            "sh", "-c",
+            \\exe=$1; shift
+            \\dir=$(mktemp -d) || exit 1
+            \\"$@" "$exe" "$dir"
+            \\status=$?; rm -r "$dir"; exit $status
+            ,
+            "sh",
+        });
+        run_node.addArtifactArg(exe);
+        run_node.addArgs(&.{ node orelse continue, "--no-warnings" });
+        run_node.addFileArg(b.path("node.mjs"));
+        run_node.expectStdOutEqual("ok\n");
+        run_step.dependOn(&run_node.step);
+    }
+}
 
 fn addFcloseThreadsTest(
     b: *std.Build,

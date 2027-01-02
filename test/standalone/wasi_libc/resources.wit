@@ -1,0 +1,19 @@
+package test:resources;
+
+interface counters {
+  resource counter {
+    constructor(start: u32);
+    next: func(step: u32) -> u32;
+    add: func(other: borrow<counter>) -> u32;
+  }
+  count: func() -> u32;
+}
+
+world provider {
+  export counters;
+}
+
+world user {
+  import counters;
+  export run: func() -> u32;
+}

@@ -21,6 +21,9 @@ IMPORT("$root", "add") void add(int32_t x, int32_t y, int32_t log, void *result)
 IMPORT("$root", "count") int32_t count(const void *words, size_t len, int32_t limit0, int32_t limit1);
 IMPORT("$root", "[get]limit") int32_t limit(void);
 IMPORT("$root", "[set]limit") int32_t set_limit(int32_t limit);
+// The component also needs the getters of these.
+IMPORT("feed", "[stream-new-0][set]data") int64_t new_data(void);
+IMPORT("$root", "[stream-new-0][set]rest") int64_t new_rest(void);
 IMPORT("other", "move") void move(int32_t x, int32_t y, point *result);
 IMPORT("other", "later") int32_t later(int32_t x);
 IMPORT("other", "[async-lower]later") int32_t start_later(int32_t x, int32_t *result);
@@ -45,6 +48,7 @@ EXPORT("run") void run(void) {
     if (count(words, 1, 2, 3)) abort();
     if (start_later(later(1), &p.x) != 0) abort();
     if (set_limit(limit() + 1)) abort();
+    if (new_data() == new_rest()) abort();
 }
 #else
 EXPORT("greet") string *greet(const char *name, size_t len, int32_t x, int32_t y, int32_t mood) {

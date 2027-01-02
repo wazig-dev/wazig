@@ -2153,10 +2153,12 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     // Code section.
     if (functions_len != 0) {
         const header_offset = try reserveVecSectionHeader(gpa, binary_bytes);
-        // The component linker adds a wrapper for each function that the host can call. The positions in debug
-        // information are relative to the start of this section, so the count must not need another byte then.
-        const has_wrappers = f.custom_sections.has_code_positions and wasm.hasCooperativeTls() and
-            function_exports.contains(try wasm.internString(Wasm.component.task_hook_name));
+        // The component linker can add a wrapper for each function that the host can call, see `task_hooks.zig`. The
+        // positions in debug information are relative to the start of this section, so the count must not need another
+        // byte then.
+        const has_wrappers = f.custom_sections.has_code_positions and !is_obj and
+            (is64 and (target.os.tag == .wasip2 or target.os.tag == .wasip3) or wasm.hasCooperativeTls() and
+                function_exports.contains(try wasm.internString(Wasm.component.task_hook_name)));
         const count_len = uleb128size(@intCast(functions_len + if (has_wrappers) function_exports.count() else 0));
         const section_offset = binary_bytes.items.len - count_len;
 

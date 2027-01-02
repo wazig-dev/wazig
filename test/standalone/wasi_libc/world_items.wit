@@ -41,6 +41,12 @@ world importer {
   import count: func(words: map<string, u32>, limits: list<u32, 2>) -> u32;
   import limit: get() -> u32;
   import limit: set(value: u32) -> result;
+  import feed: interface {
+    data: get() -> stream<u8>;
+    data: set(value: stream<u8>);
+  }
+  import rest: get() -> stream<u8>;
+  import rest: set(value: stream<u8>);
   export run: func();
   export running: get() -> bool;
   export running: set(value: bool);

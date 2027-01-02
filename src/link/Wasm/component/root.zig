@@ -567,7 +567,10 @@ fn collectLiveMethodsForCore(
                 if (ref.is_export) continue;
                 // The type of a stream or a future is that of a function, so this keeps the function, also if the
                 // module does not call it. wit-component leaves it out then.
-                try appendUniqueString(arena, &ns_list, if (std.mem.eql(u8, ref.iface, root_name)) ref.func_name else ref.iface);
+                if (std.mem.eql(u8, ref.iface, root_name)) {
+                    try appendUniqueString(arena, &ns_list, ref.func_name);
+                    if (try getterName(arena, ref.func_name)) |getter| try appendUniqueString(arena, &ns_list, getter);
+                } else try appendUniqueString(arena, &ns_list, ref.iface);
             }
             continue;
         }
@@ -591,6 +594,7 @@ fn collectLiveMethodsForCore(
                     if (ref.is_export) continue;
                     if (std.mem.eql(u8, ref.iface, ns)) {
                         try appendUniqueString(arena, &methods, ref.func_name);
+                        if (try getterName(arena, ref.func_name)) |getter| try appendUniqueString(arena, &methods, getter);
                         if (extractResourceName(ref.func_name)) |rname| {
                             try appendUniqueString(arena, &type_exports, rname);
                         }
@@ -3347,6 +3351,20 @@ test "collectLiveMethodsForCore: a setter keeps its getter" {
         live.methods_by_namespace[0].methods,
     );
     try testing.expectEqualDeep(@as([]const []const u8, &.{"blob"}), live.methods_by_namespace[0].type_exports);
+
+    // The program only makes the streams of the setters (#780).
+    const streams = try collectLiveMethodsForCore(arena_state.allocator(), &.{}, &.{
+        .imports = &.{
+            .{ .module_name = "[stream]t:t/i#[method][set]blob.data#0", .field_name = "new", .kind = .func, .sig = null },
+            .{ .module_name = "[stream]" ++ root_name ++ "#[set]data#0", .field_name = "new", .kind = .func, .sig = null },
+        },
+        .exports = &.{},
+    });
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "t:t/i", "[set]data", "[get]data" }), streams.namespaces);
+    try testing.expectEqualDeep(
+        @as([]const []const u8, &.{ "[method][set]blob.data", "[method][get]blob.data" }),
+        streams.methods_by_namespace[0].methods,
+    );
 }
 
 test "linkComponent: runs `_initialize` last" {
