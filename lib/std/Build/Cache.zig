@@ -2057,7 +2057,7 @@ pub const Manifest = struct {
     };
 
     pub const AddDiscoveredPathError = error{
-        /// If this is returned, diagnostic will be populated.
+        /// If this is returned, diagnostic will be populated, and the path is in `Manifest.files`.
         /// If contents and stat are both provided, this is unreachable.
         FileSystemFailure,
     } || Allocator.Error || Io.Cancelable;
@@ -2082,11 +2082,13 @@ pub const Manifest = struct {
 
         const new_file_offset: File.Offset = @fromBackingInt(@intCast(m.contents.items.len));
         try m.contents.appendNTimes(gpa, 0, @offsetOf(File, "path_start"));
-        errdefer m.contents.shrinkRetainingCapacity(@backingInt(new_file_offset));
 
-        const new_prefix = switch (options.discovered_path) {
-            .unresolved => |unresolved| try cache.resolveAppendPath(&m.contents, unresolved),
-            .prefixed => |prefixed| try cache.appendPrefixedPath(&m.contents, prefixed),
+        const new_prefix = new_prefix: {
+            errdefer m.contents.shrinkRetainingCapacity(@backingInt(new_file_offset));
+            break :new_prefix switch (options.discovered_path) {
+                .unresolved => |unresolved| try cache.resolveAppendPath(&m.contents, unresolved),
+                .prefixed => |prefixed| try cache.appendPrefixedPath(&m.contents, prefixed),
+            };
         };
         assert(mem.isAligned(m.contents.items.len, @alignOf(File)));
         new_file_offset.get(m.contents.items).flags = .{

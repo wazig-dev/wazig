@@ -207,7 +207,7 @@ jobs:
           exit "$failed"
 
   incremental:
-    name: "Test LLVM Compiler: incremental, musl, Windows, aarch64"
+    name: "Test LLVM Compiler: incremental"
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -301,6 +301,18 @@ jobs:
         run: |
           cd test/standalone/build_watch
           ZIG_LIB_DIR="$GITHUB_WORKSPACE/lib" "$RUNNER_TEMP/stage3/bin/zig" build test
+
+  linkers:
+    name: "Test LLVM Compiler: linkers, musl, Windows, aarch64"
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - *checkout
+
+      - *download
+
+      - *setup
 
       - name: Install QEMU
         if: *after-setup

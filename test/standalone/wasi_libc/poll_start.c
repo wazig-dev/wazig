@@ -228,7 +228,10 @@ static void test_finish_without_event(void) {
 
     // Events of other waitables in the set are for the caller. They end the wait too.
     start(&wait);
-    int32_t timer = (int32_t)(wait_for(1000000) >> 4), payload[2];
+    // On a busy computer, a short wait can end before the call returns. Then there is no subtask to wait for.
+    uint32_t status;
+    for (uint64_t ns = 1000000; ((status = wait_for(ns)) & 15) != 1;) ns *= 2;
+    int32_t timer = (int32_t)(status >> 4), payload[2];
     waitable_join(timer, wait.set);
     int32_t event = waitable_set_wait(wait.set, payload);
     CHECK(payload[0] == timer);

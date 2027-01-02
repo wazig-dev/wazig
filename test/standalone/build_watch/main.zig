@@ -19,8 +19,17 @@ const build_zig =
     \\
     \\    const generate = b.addSystemCommand(&.{ b.graph.zig_exe, "generate" });
     \\    generate.addFileInput(b.path("data/input/file"));
+    \\    generate.addFileInput(b.path("data/other/file"));
     \\    generate.has_side_effects = true;
     \\    app.step.dependOn(&generate.step);
+    \\
+    \\    // They write the input of each other.
+    \\    for ([_][2][]const u8{ .{ "data/one/file", "data/two/file" }, .{ "data/two/file", "data/one/file" } }) |paths| {
+    \\        const rewrite = b.addSystemCommand(&.{ b.graph.zig_exe, "rewrite", paths[1] });
+    \\        rewrite.addFileInput(b.path(paths[0]));
+    \\        rewrite.has_side_effects = true;
+    \\        b.default_step.dependOn(&rewrite.step);
+    \\    }
     \\
     \\    const copy = b.addWriteFiles();
     \\    _ = copy.addCopyDirectory(b.path("only/copied"), "copied", .{});
@@ -49,6 +58,19 @@ const new_inputs_build_zig =
     \\    gate.step.dependOn(&app.step);
     \\    gate.step.dependOn(&install.step);
     \\    b.default_step.dependOn(&gate.step);
+    \\}
+;
+
+const saves_build_zig =
+    \\pub fn build(b: *@import("std").Build) void {
+    \\    const copy = b.addSystemCommand(&.{ b.graph.zig_exe, "copy" });
+    \\    const output = copy.addOutputFileArg("output");
+    \\    copy.addFileInput(b.path("src/saved"));
+    \\    if (b.option(bool, "changes-input", "") orelse false) {
+    \\        copy.addFileInput(b.path("src/own"));
+    \\        copy.addArg("changes input");
+    \\    }
+    \\    b.default_step.dependOn(&b.addInstallFile(output, "output").step);
     \\}
 ;
 
@@ -116,6 +138,15 @@ const run_build_zig =
     \\    run.addFileArg(tool);
     \\    run_installed.addFileArg(tool);
     \\
+    \\    const copy = b.addWriteFiles().addCopyFile(tool, "tool");
+    \\    b.default_step.dependOn(&b.addInstallFile(tool, "installed_tool").step);
+    \\    b.default_step.dependOn(&b.addInstallFile(copy, "copied_tool").step);
+    \\
+    \\    // A run step that uses the cache, because it has an output.
+    \\    const run_cached = b.addRunArtifact(app);
+    \\    run_cached.addFileArg(b.path("src/data"));
+    \\    b.default_step.dependOn(&b.addInstallFile(run_cached.addOutputFileArg("data"), "data").step);
+    \\
     \\    // This one must not be watched. It changes while it is built.
     \\    const options = b.addOptions();
     \\    options.addOptionPath("app", app.getEmittedBin());
@@ -131,6 +162,7 @@ const run_main_zig =
     \\    const folder = if (std.mem.find(u8, args[0], "zig-out") == null) "cached" else "installed";
     \\    const cwd: std.Io.Dir = .cwd();
     \\    const tool = try cwd.readFileAlloc(init.io, args[1], arena, .unlimited);
+    \\    if (args.len > 2) return cwd.writeFile(init.io, .{ .sub_path = args[2], .data = tool });
     \\    const line = try arena.print("{s} {d} {s}\n", .{ folder, @import("version.zig").version, tool });
     \\    const seen = try cwd.createFile(init.io, "seen", .{ .truncate = false });
     \\    defer seen.close(init.io);
@@ -299,6 +331,9 @@ const dll_main_zig =
 
 const Mode = enum { build, watch, server };
 
+/// The build server that runs, if there is one.
+var server: ?struct { stdin: Io.File, configuration_count: usize } = null;
+
 /// In tenths of a second. Only a test that fails waits that long.
 const max_wait = 1200;
 
@@ -325,6 +360,8 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, test_name, "dll")) return DllTest.run(.{ .init = init, .maker = maker, .compiler = real_compiler, .zig_lib = zig_lib });
     try init.environ_map.put("REAL_COMPILER", real_compiler);
     if (std.mem.eql(u8, test_name, "exit")) return testExit(init, maker, compiler, zig_lib);
+    if (std.mem.eql(u8, test_name, "configuration")) return testConfiguration(init, maker, compiler, zig_lib);
+    if (std.mem.eql(u8, test_name, "saves")) return testSaves(init, maker, compiler, zig_lib);
     if (std.mem.eql(u8, test_name, "new_inputs")) {
         try testNewInputs(init, maker, compiler, zig_lib, .watch);
         try testNewInputs(init, maker, compiler, zig_lib, .server);
@@ -348,8 +385,6 @@ fn testRefused(init: std.process.Init, maker: []const u8, compiler: []const u8, 
     try cwd.createDirPath(io, "src");
     try cwd.writeFile(io, .{ .sub_path = "build.zig", .data = refused_build_zig });
     try cwd.writeFile(io, .{ .sub_path = "src/main.zig", .data = "" });
-    // Steps that start less than 20 ms after a change of their input run twice, because they may have missed it.
-    try io.sleep(.fromMilliseconds(100), .awake);
 
     var child = try start(init, maker, compiler, zig_lib, mode, &.{});
     defer child.kill(io);
@@ -431,6 +466,7 @@ fn testRun(init: std.process.Init, maker: []const u8, compiler: []const u8, zig_
     try cwd.writeFile(io, .{ .sub_path = "build.zig", .data = run_build_zig });
     try cwd.writeFile(io, .{ .sub_path = "src/main.zig", .data = run_main_zig });
     try cwd.writeFile(io, .{ .sub_path = "src/version.zig", .data = "pub const version = 1;" });
+    try cwd.writeFile(io, .{ .sub_path = "src/data", .data = "1" });
     try cwd.deleteTree(io, "prefix");
     try cwd.createDirPath(io, "prefix/bin");
     try cwd.writeFile(io, .{ .sub_path = "prefix/bin/tool", .data = "1", .flags = .{ .permissions = .executable_file } });
@@ -454,6 +490,11 @@ fn testRun(init: std.process.Init, maker: []const u8, compiler: []const u8, zig_
             if (try wasSeen(io, arena, result, 100)) break;
         } else return fail(io, arena, try arena.print("no result after a change of {s} to: {s}", .{ path, data }));
         try io.sleep(.fromSeconds(1), .awake); // for a build that nobody asked for
+        if (!std.mem.eql(u8, path, "prefix/bin/tool")) continue;
+        for ([_][]const u8{ "zig-out/installed_tool", "zig-out/copied_tool" }) |tool| {
+            if (!std.mem.eql(u8, try cwd.readFileAlloc(io, tool, arena, .unlimited), data))
+                return fail(io, arena, try arena.print("{s} is not the new one", .{tool}));
+        }
     }
 
     const seen = try cwd.readFileAlloc(io, "seen", arena, .unlimited);
@@ -471,6 +512,17 @@ fn testRun(init: std.process.Init, maker: []const u8, compiler: []const u8, zig_
     if (builtin.os.tag == .linux and builds > writes)
         return fail(io, arena, try arena.print("{d} builds after {d} changes:\n{s}", .{ builds, writes, seen }));
     try checkCompiler(io, arena);
+
+    // While this file is missing, the step that uses it cannot run with the new program. It has to run when it is back.
+    try cwd.deleteFile(io, "src/data");
+    try changeUntil(io, arena, "src/version.zig", "pub const version = 5;", "installed 5 3");
+    try io.sleep(.fromSeconds(2), .awake);
+    try writeFile(io, "src/data", "2");
+    for (0..300) |_| {
+        try io.sleep(.fromMilliseconds(100), .awake);
+        if (std.mem.eql(u8, try cwd.readFileAlloc(io, "zig-out/data", arena, .unlimited), "2")) return;
+    }
+    return fail(io, arena, "no result after an input was missing");
 }
 
 fn testMachO(init: std.process.Init, maker: []const u8, compiler: []const u8, zig_lib: []const u8) !void {
@@ -702,9 +754,7 @@ fn testCompiler(init: std.process.Init, maker: []const u8, compiler: []const u8,
     try waitForLastUpdate(io, arena);
 
     if (mode == .server) {
-        // A new configuration needs a new request.
         try writeFile(io, "build.zig", build_zig ++ "\n// changed");
-        try requestBuild(io, arena, child.stdin.?, 2);
     } else {
         try change(io, arena, "src/main.zig", import ++ "// 12 many files");
     }
@@ -714,17 +764,18 @@ fn testCompiler(init: std.process.Init, maker: []const u8, compiler: []const u8,
     if (builtin.os.tag != .macos) {
         for (std.enums.values(Replacement)) |replacement| try testReplacement(io, arena, replacement, import);
         try testCopiedFolder(io, arena, mode);
+        try testLinkedFile(io, arena, import);
 
         // The generator changes its own input, which must not start an endless number of updates. It is not in
         // the folder of `build.zig`, because the BSDs would count that as a change of `build.zig`.
-        for ([_][]const u8{ "17 replace folder", "18 delete folder", "19 write file", "20 count" }) |text| {
+        for ([_][]const u8{ "17 replace folder", "18 delete folder", "19 write file", "19 open file", "20 count" }) |text| {
             try change(io, arena, "data/input/file", text);
             try waitForLastUpdate(io, arena);
         }
         for (0..max_wait) |_| {
             const log = try cwd.readFileAlloc(io, "log", arena, .unlimited);
             if (std.mem.find(u8, log, "each build changes something in") != null) break;
-            try io.sleep(.fromMilliseconds(100), .awake);
+            try pause(io, arena, .fromMilliseconds(100));
         } else return fail(io, arena, "no warning about the generator");
         try waitForLastUpdate(io, arena);
         // The next build runs it again, because it did not use the last contents. There is no other warning.
@@ -733,6 +784,18 @@ fn testCompiler(init: std.process.Init, maker: []const u8, compiler: []const u8,
         try waitForLastUpdate(io, arena);
         const runs = try cwd.readFileAlloc(io, "runs", arena, .unlimited);
         if (runs.len == old_runs.len) return fail(io, arena, "the generator did not run again");
+        // Somebody else changes another input of it, during two builds in a row, while the compiler runs.
+        try change(io, arena, "src/main.zig", import ++ "// 20 slow");
+        for ([_][]const u8{ "first", "second" }) |text| {
+            try pause(io, arena, .fromMilliseconds(500));
+            const count = (try cwd.readFileAlloc(io, "runs", arena, .unlimited)).len;
+            try writeFile(io, "data/other/file", text);
+            for (0..max_wait) |_| {
+                try pause(io, arena, .fromMilliseconds(100));
+                if ((try cwd.readFileAlloc(io, "runs", arena, .unlimited)).len > count) break;
+            } else return fail(io, arena, try arena.print("no build after the {s} change of the other input", .{text}));
+        }
+        try waitForLastUpdate(io, arena);
         const log = try cwd.readFileAlloc(io, "log", arena, .unlimited);
         if (std.mem.count(u8, log, "each build changes something in") != 1) return fail(io, arena, "more than one warning");
         try change(io, arena, "data/input/file", "21");
@@ -778,7 +841,6 @@ fn testNewInputs(init: std.process.Init, maker: []const u8, compiler: []const u8
         const value = try arena.print("configuration {d}", .{number});
         try writeFile(io, "build.zig", try std.mem.replaceOwned(u8, arena, new_inputs_build_zig, "configuration 1", value));
         if (number == 3) try gates.open();
-        if (mode == .server) try requestBuild(io, arena, child.stdin.?, number);
         try gates.wait(value);
     }
 
@@ -794,7 +856,7 @@ fn testNewInputs(init: std.process.Init, maker: []const u8, compiler: []const u8
     try writeFile(io, "only/moved/file", "new");
     try gates.open();
     for (0..max_wait) |_| {
-        try io.sleep(.fromMilliseconds(100), .awake);
+        try pause(io, arena, .fromMilliseconds(100));
         const copy = cwd.readFileAlloc(io, "zig-out/moved/file", arena, .unlimited) catch continue;
         if (std.mem.eql(u8, copy, "new")) break;
     } else return fail(io, arena, "the file in the new folder was not copied again");
@@ -831,6 +893,14 @@ fn testNewInputs(init: std.process.Init, maker: []const u8, compiler: []const u8
     try gates.open();
     try waitUntilSeen(io, arena, "// 6");
 
+    // The same, but the file changes right after the compiler used it, and that is right after another step wrote files.
+    try gates.waitForLast();
+    try change(io, arena, "data/input/file", "fail");
+    try waitForLastUpdate(io, arena);
+    try writeFile(io, "src/main.zig", "// save later");
+    try change(io, arena, "data/input/file", "good");
+    try waitUntilSeen(io, arena, "// later");
+
     // A file changes back while a build runs that read something else in between.
     try gates.close();
     try writeFile(io, "src/main.zig", "// 7");
@@ -839,7 +909,7 @@ fn testNewInputs(init: std.process.Init, maker: []const u8, compiler: []const u8
     try writeFile(io, "src/main.zig", "// 8");
     try gates.open();
     for (0..max_wait) |_| {
-        try io.sleep(.fromMilliseconds(100), .awake);
+        try pause(io, arena, .fromMilliseconds(100));
         cwd.access(io, "unwatched/holding", .{}) catch continue;
         break;
     } else return fail(io, arena, "no build of // 8");
@@ -888,13 +958,11 @@ const Gates = struct {
         return Io.Dir.cwd().deleteFile(gates.io, "unwatched/closed");
     }
 
-    /// Waits for a build after `close`. A change less than 20 ms after another step wrote files can be missed (#728), so
-    /// this waits some more.
+    /// Waits for a build after `close`.
     fn wait(gates: *const Gates, value: []const u8) !void {
         for (0..3000) |_| {
-            try gates.io.sleep(.fromMilliseconds(100), .awake);
-            if (try gates.count() > gates.old_count and std.mem.find(u8, try gates.read(), value) != null)
-                return gates.io.sleep(.fromMilliseconds(50), .awake);
+            try pause(gates.io, gates.arena, .fromMilliseconds(100));
+            if (try gates.count() > gates.old_count and std.mem.find(u8, try gates.read(), value) != null) return;
         }
         return fail(gates.io, gates.arena, try gates.arena.print("no build with {s}", .{value}));
     }
@@ -905,11 +973,52 @@ const Gates = struct {
             const new = try gates.read();
             if (std.mem.eql(u8, old, new) and (new.len == 0 or new[new.len - 1] == '\n')) return;
             old = new;
-            try gates.io.sleep(.fromSeconds(2), .awake);
+            try pause(gates.io, gates.arena, .fromSeconds(2));
         }
         return fail(gates.io, gates.arena, "the builds did not end");
     }
 };
+
+/// An error in one of the files of the configuration must not end `--watch`, also not at the start.
+fn testConfiguration(init: std.process.Init, maker: []const u8, compiler: []const u8, zig_lib: []const u8) !void {
+    const io = init.io;
+    const arena = init.arena.allocator();
+    const cwd: Io.Dir = .cwd();
+
+    try writeSources(io, "// 1");
+    try cwd.writeFile(io, .{ .sub_path = "build.zig", .data = "" });
+    var child = try start(init, maker, compiler, zig_lib, .watch, &.{});
+    defer child.kill(io);
+    try waitForLog(io, arena, "has no member named 'build'", 1);
+    try writeFile(io, "build.zig", build_zig);
+    try waitUntilSeen(io, arena, "// 1");
+
+    // Only the configuration needs this file, and it did not exist before.
+    try writeFile(io, "build.zig.zon", ".{");
+    try waitForLog(io, arena, "build.zig.zon:1:", 1);
+    try writeFile(io, "src/main.zig", "// 2");
+    try cwd.deleteFile(io, "build.zig.zon");
+    try waitUntilSeen(io, arena, "// 2");
+
+    // An editor that empties the file before it writes it.
+    try writeFile(io, "build.zig", "");
+    try waitForLog(io, arena, "has no member named 'build'", 2);
+    try writeFile(io, "build.zig", "pub fn build(_: *@import(\"std\").Build) void { @import(\"missing.zig\"); }");
+    try waitForLog(io, arena, "unable to load", 1);
+    try writeFile(io, "src/main.zig", "// 3");
+    try writeFile(io, "missing.zig", "");
+    try writeFile(io, "build.zig", build_zig);
+    try waitUntilSeen(io, arena, "// 3");
+}
+
+fn waitForLog(io: Io, arena: std.mem.Allocator, text: []const u8, count: usize) !void {
+    for (0..3000) |_| {
+        try io.sleep(.fromMilliseconds(100), .awake);
+        const log = try Io.Dir.cwd().readFileAlloc(io, "log", arena, .unlimited);
+        if (std.mem.count(u8, log, text) >= count) return;
+    }
+    return fail(io, arena, try arena.print("no message with: {s}", .{text}));
+}
 
 fn waitUntilSeen(io: Io, arena: std.mem.Allocator, data: []const u8) !void {
     if (!try wasSeen(io, arena, data, max_wait)) return fail(io, arena, try arena.print("no result of {s}", .{data}));
@@ -1005,6 +1114,30 @@ fn testReplacement(io: Io, arena: std.mem.Allocator, replacement: Replacement, i
     if (is_slow) try change(io, arena, "src/main.zig", try arena.print("{s}// 16 {t}", .{ import, replacement }));
 }
 
+/// `src/link` leads to another link, and that one to the file that changes. Their folder has no other source file.
+fn testLinkedFile(io: Io, arena: std.mem.Allocator, import: []const u8) !void {
+    if (is_kqueue) return; // It only reports new names in a folder that is watched.
+    const cwd: Io.Dir = .cwd();
+    const folder = ".." ++ Io.Dir.path.sep_str ++ "unwatched" ++ Io.Dir.path.sep_str ++ "linked" ++ Io.Dir.path.sep_str;
+    try cwd.createDirPath(io, "unwatched/linked");
+    try cwd.writeFile(io, .{ .sub_path = "unwatched/linked/file", .data = "// 16 file" });
+    try cwd.writeFile(io, .{ .sub_path = "unwatched/linked/other", .data = "// 16 other" });
+    cwd.symLink(io, folder ++ "link", "src/link", .{}) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => return, // Windows often does not allow links.
+        else => |e| return e,
+    };
+    try cwd.symLink(io, "file", "unwatched/linked/link", .{});
+    try change(io, arena, "src/main.zig", try arena.print("{s}// 16 +src/link", .{import}));
+    try waitUntilSeen(io, arena, "// 16 file");
+    try change(io, arena, "unwatched/linked/file", "// 17 file");
+    try waitForLastUpdate(io, arena);
+    try cwd.deleteFile(io, "src/link");
+    try cwd.symLink(io, folder ++ "other", "src/link", .{});
+    try waitUntilSeen(io, arena, "// 16 other");
+    try change(io, arena, "unwatched/linked/other", "// 17 other");
+    try change(io, arena, "src/main.zig", try arena.print("{s}// 17", .{import}));
+}
+
 /// The step that copies this folder fails if it is deleted or cannot be opened. That must not end the watching,
 /// and the step has to run again when the folder is back.
 fn testCopiedFolder(io: Io, arena: std.mem.Allocator, mode: Mode) !void {
@@ -1023,7 +1156,7 @@ fn testCopiedFolder(io: Io, arena: std.mem.Allocator, mode: Mode) !void {
     try cwd.writeFile(io, .{ .sub_path = "unwatched/copied/file", .data = "again" });
     try cwd.rename("unwatched/copied", cwd, "only/copied", io);
     for (0..max_wait) |_| {
-        try io.sleep(.fromMilliseconds(100), .awake);
+        try pause(io, arena, .fromMilliseconds(100));
         const copy = cwd.readFileAlloc(io, "zig-out/copied/file", arena, .unlimited) catch continue;
         if (std.mem.eql(u8, copy, "again")) return;
     }
@@ -1038,6 +1171,47 @@ fn waitForFailedBuild(io: Io, arena: std.mem.Allocator, mode: Mode, old_count: u
     }
     try fail(io, arena, "no build after a change of the copied folder");
     unreachable;
+}
+
+/// Somebody saves a file again and again, each time right after the last output. Each of these changes has to be built
+/// at once, also if a step changes another input of its own each time.
+fn testSaves(init: std.process.Init, maker: []const u8, compiler: []const u8, zig_lib: []const u8) !void {
+    const io = init.io;
+    const arena = init.arena.allocator();
+    const cwd: Io.Dir = .cwd();
+
+    try cwd.createDirPath(io, "src");
+    try cwd.createDirPath(io, "unwatched");
+    try cwd.writeFile(io, .{ .sub_path = "build.zig", .data = saves_build_zig });
+    try cwd.writeFile(io, .{ .sub_path = "src/own", .data = "" });
+    for ([_]bool{ false, true }) |changes_input| {
+        try cwd.writeFile(io, .{ .sub_path = "src/saved", .data = "0" });
+        var child = try start(init, maker, compiler, zig_lib, .watch, if (changes_input) &.{"-Dchanges-input"} else &.{});
+        defer child.kill(io);
+        // The step writes `seen` before it changes its input, so this also saves the file while the step still runs.
+        const output_path = if (changes_input) "seen" else "zig-out/output";
+        var late_count: usize = 0;
+        for (0..31) |number| {
+            const data = try arena.print("{d}", .{number});
+            if (number > 0) try writeFile(io, "src/saved", data);
+            const start_time: Io.Timestamp = .now(io, .awake);
+            while (true) {
+                try io.sleep(.fromMilliseconds(1), .awake);
+                const duration = start_time.untilNow(io, .awake);
+                const output = cwd.readFileAlloc(io, output_path, arena, .unlimited) catch "";
+                if (std.mem.eql(u8, output, data)) {
+                    // A build that waits for other changes takes at least 5 seconds.
+                    if (number > 0 and duration.toSeconds() >= 4) late_count += 1;
+                    break;
+                }
+                if (duration.toSeconds() >= max_wait / 10) return fail(io, arena, try arena.print("no build of {s}", .{data}));
+            }
+        }
+        if (late_count > 2) return fail(io, arena, "builds that waited without a reason");
+        const log = try cwd.readFileAlloc(io, "log", arena, .unlimited);
+        if (std.mem.find(u8, log, "each build changes something in") != null)
+            return fail(io, arena, "a warning without a reason");
+    }
 }
 
 /// Only counts builds that ended. The server does not show errors, but sends a message for each step.
@@ -1247,6 +1421,7 @@ fn runBuild(
 
 fn writeSources(io: Io, main_zig: []const u8) !void {
     const cwd: Io.Dir = .cwd();
+    var path_buffer: [20]u8 = undefined;
     try cwd.createDirPath(io, "src");
     try cwd.createDirPath(io, "gen/a/b/folder");
     try cwd.writeFile(io, .{ .sub_path = "gen/a/b/folder/file", .data = "" });
@@ -1257,7 +1432,12 @@ fn writeSources(io: Io, main_zig: []const u8) !void {
     try cwd.writeFile(io, .{ .sub_path = "src/other", .data = "" });
     try cwd.createDirPath(io, "data/input");
     try cwd.writeFile(io, .{ .sub_path = "data/input/file", .data = "" });
+    for ([_][]const u8{ "data/one", "data/two", "data/other" }) |folder| {
+        try cwd.createDirPath(io, folder);
+        try cwd.writeFile(io, .{ .sub_path = try std.mem.print(&path_buffer, "{s}/file", .{folder}), .data = "" });
+    }
     try cwd.writeFile(io, .{ .sub_path = "runs", .data = "" });
+    try cwd.writeFile(io, .{ .sub_path = "rewrites", .data = "" });
     try cwd.writeFile(io, .{ .sub_path = "updates", .data = "" });
     try cwd.writeFile(io, .{ .sub_path = "src/main.zig", .data = main_zig });
 }
@@ -1273,6 +1453,9 @@ fn start(
     const io = init.io;
     const arena = init.arena.allocator();
     const cwd: Io.Dir = .cwd();
+
+    // Steps that start less than 20 ms after a change of their input run twice, because they may have missed it.
+    try io.sleep(.fromMilliseconds(100), .awake);
 
     _ = init.environ_map.swapRemove("ZIG_PROGRESS");
     const log = try cwd.createFile(io, "log", .{});
@@ -1296,6 +1479,7 @@ fn start(
         .stderr = .{ .file = log },
     });
     errdefer child.kill(io);
+    server = if (mode == .server) .{ .stdin = child.stdin.?, .configuration_count = 1 } else null;
     if (mode == .server) try requestBuild(io, arena, child.stdin.?, 1);
     return child;
 }
@@ -1328,17 +1512,31 @@ fn requestBuild(io: Io, arena: std.mem.Allocator, stdin: Io.File, nth: usize) !v
 fn waitForMessage(io: Io, arena: std.mem.Allocator, tag: std.zig.Server.Message.Tag, nth: usize, tenths: usize) !?[]const u8 {
     for (0..tenths) |_| {
         try io.sleep(.fromMilliseconds(100), .awake);
-        var reader: Io.Reader = .fixed(try Io.Dir.cwd().readFileAlloc(io, "messages", arena, .unlimited));
-        var count: usize = 0;
-        while (true) {
-            const header = reader.takeStruct(std.zig.Server.Message.Header, .little) catch break;
-            const body = reader.take(header.bytes_len) catch break;
-            if (header.tag != tag) continue;
-            count += 1;
-            if (count == nth) return body;
-        }
+        if (try findMessage(io, arena, tag, nth)) |body| return body;
     }
     return null;
+}
+
+fn findMessage(io: Io, arena: std.mem.Allocator, tag: std.zig.Server.Message.Tag, nth: usize) !?[]const u8 {
+    var reader: Io.Reader = .fixed(try Io.Dir.cwd().readFileAlloc(io, "messages", arena, .unlimited));
+    var count: usize = 0;
+    while (true) {
+        const header = reader.takeStruct(std.zig.Server.Message.Header, .little) catch return null;
+        const body = reader.take(header.bytes_len) catch return null;
+        if (header.tag != tag) continue;
+        count += 1;
+        if (count == nth) return body;
+    }
+}
+
+/// The build server needs a new request for each new configuration. On Windows, there can be more of them than
+/// changes of `build.zig`, because a virus scanner also changes the metadata of new files.
+fn pause(io: Io, arena: std.mem.Allocator, duration: Io.Duration) !void {
+    try io.sleep(duration, .awake);
+    const s = if (server) |*s| s else return;
+    if (try findMessage(io, arena, .bsp_configuration, s.configuration_count + 1) == null) return;
+    s.configuration_count += 1;
+    try requestBuild(io, arena, s.stdin, s.configuration_count);
 }
 
 fn change(io: Io, arena: std.mem.Allocator, path: []const u8, data: []const u8) !void {
@@ -1372,9 +1570,11 @@ fn waitForLastUpdate(io: Io, arena: std.mem.Allocator) !void {
     var old: []const u8 = "";
     var changes: usize = 0;
     for (0..600) |_| {
-        try io.sleep(.fromSeconds(2), .awake);
+        try pause(io, arena, .fromSeconds(2));
         const updates = try cwd.readFileAlloc(io, "updates", arena, .unlimited);
-        const current = try arena.print("{s} {s}", .{ try cwd.readFileAlloc(io, "runs", arena, .unlimited), updates });
+        const runs = try cwd.readFileAlloc(io, "runs", arena, .unlimited);
+        const rewrites = try cwd.readFileAlloc(io, "rewrites", arena, .unlimited);
+        const current = try arena.print("{s} {s} {s}", .{ runs, rewrites, updates });
         if (std.mem.eql(u8, current, old)) {
             if (!std.mem.endsWith(u8, updates, "(")) return;
         } else {
@@ -1388,7 +1588,7 @@ fn waitForLastUpdate(io: Io, arena: std.mem.Allocator) !void {
 
 fn wasSeen(io: Io, arena: std.mem.Allocator, data: []const u8, tenths: usize) !bool {
     for (0..tenths) |_| {
-        try io.sleep(.fromMilliseconds(100), .awake);
+        try pause(io, arena, .fromMilliseconds(100));
         const seen = Io.Dir.cwd().readFileAlloc(io, "seen", arena, .unlimited) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => |e| return e,

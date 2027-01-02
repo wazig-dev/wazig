@@ -23,6 +23,8 @@ generation: Generation,
 maker: *Maker,
 /// Whether `wait` still looks at what changed before the last `update`. Steps could have done that.
 after_update: bool = false,
+/// Whether the last result of `wait` is about that.
+is_result_of_update: bool = false,
 changes: Changes,
 
 pub const have_impl = Os != void;
@@ -76,6 +78,25 @@ fn addPart(parts: *Parts, gpa: Allocator, part: []const u8) Allocator.Error!void
     try parts.put(gpa, name, {});
 }
 
+/// The symbolic links in a directory.
+const Links = struct {
+    /// Keys are the names, allocated with `gpa`. Values are the paths that the links contain, which another link can be
+    /// at, or null if nobody asked for them yet.
+    table: std.array_hash_map.String(?Cache.Path) = .empty,
+    /// False if there can be others now.
+    is_read: bool = false,
+
+    fn clear(links: *Links, gpa: Allocator) void {
+        for (links.table.keys()) |name| gpa.free(name);
+        links.table.clearRetainingCapacity();
+    }
+
+    fn deinit(links: *Links, gpa: Allocator) void {
+        links.clear(gpa);
+        links.table.deinit(gpa);
+    }
+};
+
 fn deinitReactionSet(reaction_set: *ReactionSet, gpa: Allocator) void {
     for (reaction_set.values()) |*step_set| step_set.deinit(gpa);
     reaction_set.deinit(gpa);
@@ -111,6 +132,7 @@ const Os = switch (builtin.os.tag) {
             is_input: bool,
             /// For `mayHaveChanged`.
             has_changed: bool,
+            links: Links = .{},
             reaction_set: ReactionSet,
             /// Empty if it is not a parent of an input directory.
             parts: Parts,
@@ -278,6 +300,7 @@ const Os = switch (builtin.os.tag) {
                             }
                             if (dir.reaction_set.count() == 0) continue;
                             dir.has_changed = true;
+                            dir.links.is_read = false;
                             var any_dirty = result == .dirty;
                             if (dir.reaction_set.getPtr(".")) |glob_set|
                                 any_dirty = try markStepSetDirty(w, glob_set, any_dirty);
@@ -412,6 +435,7 @@ const Os = switch (builtin.os.tag) {
             deinitReactionSet(&dir.reaction_set, gpa);
             clearParts(&dir.parts, gpa);
             dir.parts.deinit(gpa);
+            dir.links.deinit(gpa);
             w.os.handle_table.swapRemoveAt(index);
             dir_handle.destroy(gpa);
         }
@@ -518,6 +542,7 @@ const Os = switch (builtin.os.tag) {
             is_input: bool,
             /// For `mayHaveChanged`.
             has_changed: bool,
+            links: Links = .{},
             reaction_set: ReactionSet,
             /// Empty if it is not a parent of an input directory.
             parts: Parts,
@@ -624,6 +649,7 @@ const Os = switch (builtin.os.tag) {
                 windows.CloseHandle(dir.file.handle);
                 clearParts(&dir.parts, gpa);
                 dir.parts.deinit(gpa);
+                dir.links.deinit(gpa);
                 deinitReactionSet(&dir.reaction_set, gpa);
                 gpa.destroy(dir);
             }
@@ -799,6 +825,7 @@ const Os = switch (builtin.os.tag) {
         /// Returns null if nothing changed that matters.
         fn markDirtySteps(w: *Watch, dir: *Directory) !?WaitResult {
             dir.has_changed = true;
+            dir.links.is_read = false;
             const is_input = dir.reaction_set.count() > 0;
             var any_dirty = false;
             // There were more changes than fit in the buffer.
@@ -1473,11 +1500,11 @@ fn markStepSetDirty(w: *Watch, step_set: *StepSet, any_dirty: bool) MarkError!bo
 /// Returns false if the step already was dirty, or if only `finishUpdate` can tell.
 fn markStepDirty(w: *Watch, step_index: Configuration.Step.Index) MarkError!bool {
     const step = w.maker.stepByIndex(step_index);
-    if (!w.after_update) {
-        w.changes.addOther(step_index);
-    } else if (step.state == .precheck_done or try w.changes.addSuspect(step_index)) {
+    if (w.after_update) {
+        if (step.state != .precheck_done) try w.changes.addSuspect(step_index);
         return false;
     }
+    w.changes.addOther(step_index);
     return w.maker.invalidateResult(step);
 }
 
@@ -1485,22 +1512,35 @@ fn markStepDirty(w: *Watch, step_index: Configuration.Step.Index) MarkError!bool
 fn finishUpdate(w: *Watch) MarkError!?WaitResult {
     if (!w.after_update) return null;
     w.after_update = false;
-    const changes = &w.changes;
-    defer changes.finish();
-    defer switch (builtin.os.tag) {
+    w.is_result_of_update = true;
+    const any_dirty = markSuspectsDirty(w);
+    const is_delayed = w.changes.delayed.count() > 0;
+    const is_last = if (any_dirty) |any| !any and !is_delayed else |_| false;
+    try w.changes.finish(is_last);
+    switch (builtin.os.tag) {
         .linux, .windows => for (w.os.handle_table.keys()) |id| {
             getDir(w, id).has_changed = false;
         },
         else => {},
-    };
+    }
+    if (try any_dirty) return .dirty;
+    if (is_delayed) return .clean; // `wait` has to use another timeout.
+    w.is_result_of_update = false;
+    return null;
+}
+
+fn markSuspectsDirty(w: *Watch) MarkError!bool {
+    const changes = &w.changes;
     var any_dirty = false;
+    // If a step has to run again, the ones that depend on it also do. They do not need a reason of their own.
+    changes.sortSuspects();
     for (changes.suspects.keys()) |step_index| {
         const step = w.maker.stepByIndex(step_index);
         if (step.state == .precheck_done or !try changes.judge(w, step_index)) continue;
-        if (try w.maker.invalidateResult(step)) any_dirty = true;
+        any_dirty = true;
+        _ = try w.maker.invalidateResult(step);
     }
-    if (any_dirty) return .dirty;
-    return if (changes.delayed.count() > 0) .clean else null; // `wait` has to use another timeout.
+    return any_dirty;
 }
 
 /// Returns false if nothing changed in the directory since the last call of `finishUpdate`.
@@ -1516,8 +1556,117 @@ pub fn mayHaveChanged(w: *Watch, path: Cache.Path) bool {
     };
 }
 
+/// If a source file is a symbolic link, the file that it leads to also is an input. This adds them to the inputs of the
+/// steps, and returns whether there are new ones. It only reads directories that are watched and that changed, and not each
+/// file, because that would take long if there are many.
+fn addLinkedFiles(w: *Watch, steps: []const Configuration.Step.Index) Changes.Error!bool {
+    switch (builtin.os.tag) {
+        .linux, .windows => {},
+        else => return false,
+    }
+    var any_links = false;
+    for (w.os.paths.keys(), w.os.paths.values()) |path, input| {
+        const links = getLinks(w, input.dir) orelse continue;
+        if (!links.is_read) try readLinks(w, path, links);
+        if (links.table.count() > 0) any_links = true;
+    }
+    if (!any_links) return false;
+
+    const gpa = w.maker.gpa;
+    const arena = w.maker.graph.arena; // TODO don't leak into the process arena
+    // The inputs of the step, if it uses a link. The keys are the result of `Changes.hashPath`.
+    var known: std.array_hash_map.Auto(u64, void) = .empty;
+    defer known.deinit(gpa);
+    var any_new = false;
+    for (steps) |step_index| {
+        const step = w.maker.stepByIndex(step_index);
+        known.clearRetainingCapacity();
+        var i: usize = 0;
+        while (i < step.inputs.table.count()) : (i += 1) {
+            const path = step.inputs.table.keys()[i];
+            const input = w.os.paths.get(path) orelse continue;
+            const links = getLinks(w, input.dir) orelse continue;
+            if (links.table.count() == 0) continue;
+            var file_i: usize = 0;
+            while (file_i < step.inputs.table.values()[i].items.len) : (file_i += 1) {
+                const name = step.inputs.table.values()[i].items[file_i];
+                const linked_path = links.table.getPtr(name) orelse continue;
+                if (linked_path.* == null) linked_path.* = try findLinkedFile(w, arena, path, name);
+                if (known.count() == 0) {
+                    for (step.inputs.table.keys(), step.inputs.table.values()) |directory, *files| {
+                        for (files.items) |file| try known.put(gpa, Changes.hashPath(directory, file), {});
+                    }
+                }
+                const target = linked_path.*.?;
+                const directory: Cache.Path = .{
+                    .root_dir = target.root_dir,
+                    .sub_path = Io.Dir.path.dirname(target.sub_path) orelse "",
+                };
+                const gop = try known.getOrPut(gpa, Changes.hashPath(directory, target.basename()));
+                if (gop.found_existing) continue;
+                try step.addWatchInputPath(w.maker, target);
+                any_new = true;
+            }
+        }
+    }
+    return any_new;
+}
+
+/// Returns the path of the link itself if it cannot be read, for example if it is another kind of link.
+fn findLinkedFile(w: *Watch, arena: Allocator, path: Cache.Path, name: []const u8) Changes.Error!Cache.Path {
+    const link = try path.join(arena, name);
+    const target = readLink(w, arena, link) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        else => return link,
+    };
+    if (Io.Dir.path.isAbsolute(target)) return .{ .root_dir = path.root_dir, .sub_path = target };
+    if (builtin.os.tag != .windows) return path.join(arena, target);
+    // If the directory also is a link, `..` is the parent of the one that it leads to. Windows would use the other one.
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const len = path.root_dir.handle.realPathFile(w.maker.graph.io, path.subPathOrDot(), &buffer) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => return path.join(arena, target),
+    };
+    return .{ .root_dir = path.root_dir, .sub_path = try Io.Dir.path.resolve(arena, &.{ buffer[0..len], target }) };
+}
+
+/// Returns null if the directory is not watched.
+fn getLinks(w: *Watch, input: Input(Os.Id)) ?*Links {
+    return switch (input) {
+        .id => |id| if (w.os.handle_table.contains(id)) &getDir(w, id).links else null,
+        .missing, .unwatchable => null,
+    };
+}
+
+fn readLinks(w: *Watch, path: Cache.Path, links: *Links) Changes.Error!void {
+    const gpa = w.maker.gpa;
+    const io = w.maker.graph.io;
+    links.clear(gpa);
+    links.is_read = true;
+    const directory = path.root_dir.handle.openDir(io, path.subPathOrDot(), .{ .iterate = true }) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => return,
+    };
+    defer directory.close(io);
+    var it = directory.iterate();
+    while (it.next(io) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => return,
+    }) |entry| switch (entry.kind) {
+        .sym_link, .unknown => {
+            const name = try gpa.dupe(u8, entry.name);
+            errdefer gpa.free(name);
+            try links.table.put(gpa, name, null);
+        },
+        else => {},
+    };
+}
+
 pub fn update(w: *Watch, steps: []const Configuration.Step.Index) !void {
+    _ = try addLinkedFiles(w, steps);
     try Os.update(w, steps);
+    // Links to links, and links in directories that were not watched before.
+    while (try addLinkedFiles(w, steps)) try Os.update(w, steps);
     w.changes.reset();
     w.after_update = true;
 }
@@ -1571,12 +1720,10 @@ pub fn wait(w: *Watch, timeout: Timeout) !WaitResult {
     }
     const delayed = &w.changes.delayed;
     const is_delayed = timeout == .none and delayed.count() > 0;
+    w.is_result_of_update = false;
     var result = try Os.wait(w, if (is_delayed) .{ .ms = 5000 } else timeout);
-    if (is_delayed and result == .timeout) {
-        w.changes.countDelayed();
-        result = .dirty;
-    }
-    if (result == .dirty) for ([_]*Changes.StepSet{ delayed, &w.changes.postponed }) |steps| {
+    if (is_delayed and result == .timeout) result = .dirty;
+    if (result == .dirty and !w.is_result_of_update) for ([_]*Changes.StepSet{ delayed, &w.changes.postponed }) |steps| {
         defer steps.clearRetainingCapacity();
         for (steps.keys()) |step_index| _ = try w.maker.invalidateResult(w.maker.stepByIndex(step_index));
     };

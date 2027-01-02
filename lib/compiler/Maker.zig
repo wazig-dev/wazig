@@ -66,8 +66,8 @@ skip_oom_steps: bool,
 unit_test_timeout_ns: ?u64,
 watch: bool,
 configuration_start: ?Watch.Changes.Time,
-/// It is kept when `build.zig` changes.
-configuration_history: *Watch.Changes.History,
+watch_memory: *Watch.Changes.Memory,
+configuration_files: *const ConfigurationFiles,
 protocol_server: ?*AvoidableServer,
 protocol_server_mutex: Io.Mutex,
 web_server: ?*AvoidableWebServer,
@@ -93,6 +93,30 @@ var safe_allocator_instance: std.heap.SafeAllocator = .init(std.heap.page_alloca
 var stdio_buffer_allocation: [256]u8 = undefined;
 var stdout_writer_allocation: Io.File.Writer = undefined;
 var debug_maker_leaks: bool = false;
+
+/// The files that `configure` uses. If one of them changes, it has to run again.
+pub const ConfigurationFiles = struct {
+    /// Empty after some errors.
+    manifest: Cache.Manifest.SelfContainedFiles = .empty,
+    /// Files that are not in `manifest` if they do not exist or if there is an error before. Allocated into the process
+    /// arena.
+    others: std.ArrayList(Path) = .empty,
+    /// Those that did not exist.
+    missing: std.ArrayList(Path) = .empty,
+
+    fn deinit(files: *ConfigurationFiles, gpa: Allocator) void {
+        files.manifest.deinit(gpa);
+        files.* = undefined;
+    }
+
+    pub fn wasMissing(files: *const ConfigurationFiles, directory: Path, basename: []const u8) bool {
+        for (files.missing.items) |path| {
+            if (path.root_dir.eql(directory.root_dir) and mem.eql(u8, path.basename(), basename) and
+                mem.eql(u8, Dir.path.dirname(path.sub_path) orelse "", directory.sub_path)) return true;
+        }
+        return false;
+    }
+};
 
 const AvoidableServer = if (builtin.single_threaded) void else Server;
 const AvoidableWebServer = if (builtin.single_threaded) void else WebServer;
@@ -769,14 +793,63 @@ pub fn main(init: process.Init.Minimal) !void {
     } else null;
     // Received while the server was about to configure again.
     var pending_message: ?Client.Message.Header = null;
-    var configuration_history: Watch.Changes.History = .{};
+    var watch_memory: Watch.Changes.Memory = .{};
+    defer watch_memory.deinit(gpa);
 
-    configure: while (true) {
+    // The ones of the last configuration without an error.
+    var last_files: ConfigurationFiles = .{};
+    defer last_files.deinit(gpa);
+    var is_first = true;
+
+    configure: while (true) : (is_first = false) {
         const configuration_start: ?Watch.Changes.Time = if (watch_flag or listen) try .get(&graph.cache) else null;
-        // Set of files that, if modified, imply that recompiling and rerunning
-        // configurer is needed.
-        var configure_source_files: Cache.Manifest.SelfContainedFiles = .empty;
-        defer configure_source_files.deinit(gpa);
+        var files: ConfigurationFiles = .{};
+        defer files.deinit(gpa);
+
+        var maker: Maker = .{
+            .gpa = gpa,
+            .graph = &graph,
+            .scanned_config = undefined,
+            .install_paths = install_paths,
+            .deployed_paths = deployed_paths,
+
+            .steps = &.{},
+            .generated_files = &.{},
+            .run_args = run_args,
+
+            .available_rss = max_rss,
+            .max_rss_is_default = false,
+            .max_rss_mutex = .init,
+            .skip_oom_steps = skip_oom_steps,
+            .unit_test_timeout_ns = test_timeout_ns,
+
+            .watch = watch_flag,
+            .configuration_start = configuration_start,
+            .watch_memory = &watch_memory,
+            .configuration_files = &files,
+            .web_server = web_server,
+            .protocol_server = protocol_server,
+            .protocol_server_mutex = .init,
+            .memory_blocked_steps = .empty,
+            .initial_steps = .empty,
+            .step_stack = .empty,
+            .pkg_config = .{ .debug = debug_pkg_config },
+
+            .error_style = error_style,
+            .multiline_errors = multiline_errors,
+            .summary = summary orelse if (listen)
+                .none
+            else if (watch_flag or webui_listen != null)
+                .new
+            else
+                .failures,
+        };
+        defer maker.deinit();
+
+        if (maker.available_rss == 0) {
+            maker.available_rss = process.totalSystemMemory() catch std.math.maxInt(u64);
+            maker.max_rss_is_default = true;
+        }
 
         var configure_error_bundle: std.zig.ErrorBundle = .empty;
         defer configure_error_bundle.deinit(gpa);
@@ -785,7 +858,9 @@ pub fn main(init: process.Init.Minimal) !void {
         // to request a rebuild. If it returns error.FailedButCacheIntact
         // we can even still do file system watching and automatically
         // rebuild on source changes.
-        if (configure(&graph, .{
+        var snapshot = try watch_memory.takeSnapshot(io, gpa);
+        defer snapshot.deinit(gpa);
+        const configure_result = configure(&graph, .{
             .configure_argv = configure_argv.items,
             .conf_argv_index_build_root = conf_argv_index_build_root,
             .cached_passthru_configure = cached_passthru_configure.items,
@@ -802,9 +877,11 @@ pub fn main(init: process.Init.Minimal) !void {
             .fetch_only = fetch_only,
             .print_configuration = print_configuration,
             .forks = forks.items,
-            .src_files = &configure_source_files,
+            .files = &files,
             .error_bundle = if (protocol_server != null) &configure_error_bundle else null,
-        })) |scanned_config| {
+        });
+        try watch_memory.compareConfiguration(io, gpa, &snapshot);
+        if (configure_result) |scanned_config| {
             if (help_menu) {
                 scanned_config.printUsage(&graph, initStdoutWriter(io)) catch |err| switch (err) {
                     error.WriteFailed => return stdout_writer_allocation.err.?,
@@ -829,49 +906,9 @@ pub fn main(init: process.Init.Minimal) !void {
                 .path => unreachable,
             }
 
-            var maker: Maker = .{
-                .gpa = gpa,
-                .graph = &graph,
-                .scanned_config = &scanned_config,
-                .install_paths = install_paths,
-                .deployed_paths = deployed_paths,
-
-                .steps = &.{},
-                .generated_files = &.{},
-                .run_args = run_args,
-
-                .available_rss = max_rss,
-                .max_rss_is_default = false,
-                .max_rss_mutex = .init,
-                .skip_oom_steps = skip_oom_steps,
-                .unit_test_timeout_ns = test_timeout_ns,
-
-                .watch = watch_flag,
-                .configuration_start = configuration_start,
-                .configuration_history = &configuration_history,
-                .web_server = web_server,
-                .protocol_server = protocol_server,
-                .protocol_server_mutex = .init,
-                .memory_blocked_steps = .empty,
-                .initial_steps = .empty,
-                .step_stack = .empty,
-                .pkg_config = .{ .debug = debug_pkg_config },
-
-                .error_style = error_style,
-                .multiline_errors = multiline_errors,
-                .summary = summary orelse if (listen)
-                    .none
-                else if (watch_flag or webui_listen != null)
-                    .new
-                else
-                    .failures,
-            };
-            defer maker.deinit();
-
-            if (maker.available_rss == 0) {
-                maker.available_rss = process.totalSystemMemory() catch std.math.maxInt(u64);
-                maker.max_rss_is_default = true;
-            }
+            maker.scanned_config = &scanned_config;
+            mem.swap(ConfigurationFiles, &files, &last_files);
+            maker.configuration_files = &last_files;
 
             if (protocol_server) |s| {
                 try s.serveStringMessage(.bsp_configuration, try arena.print("{f}", .{scanned_config.path}));
@@ -924,7 +961,7 @@ pub fn main(init: process.Init.Minimal) !void {
                                 try select.concurrent(.message, receiveMessage, .{s});
 
                                 maker.watch = body.flags.watch;
-                                maker.prepare(steps, &configure_source_files) catch |err| switch (err) {
+                                maker.prepare(steps) catch |err| switch (err) {
                                     error.DependencyLoopDetected, error.InsufficientMemory => {
                                         // TODO handle DependencyLoopDetected as error.FailedButCacheIntact
                                         // and handle InsufficientMemory as error.AlreadyReported
@@ -995,11 +1032,23 @@ pub fn main(init: process.Init.Minimal) !void {
                 }
             }
 
-            const initial_steps = try maker.resolveTopLevelSteps(step_names.items);
+            const initial_steps = maker.resolveTopLevelSteps(step_names.items) catch |err| switch (err) {
+                error.NoSuchStep => {
+                    if (!watch_flag or is_first) process.exit(1);
+                    try maker.initConfigurationStep(&.{&last_files});
+                    try waitForConfigurationChange(&maker, main_progress_node, debounce_interval_ms);
+                    continue :configure;
+                },
+                else => |e| return e,
+            };
             defer gpa.free(initial_steps);
 
-            maker.prepare(initial_steps, &configure_source_files) catch |err| switch (err) {
+            maker.prepare(initial_steps) catch |err| switch (err) {
                 error.DependencyLoopDetected, error.InsufficientMemory => {
+                    if (watch_flag) {
+                        try waitForConfigurationChange(&maker, main_progress_node, debounce_interval_ms);
+                        continue :configure;
+                    }
                     // TODO handle DependencyLoopDetected as error.FailedButCacheIntact
                     // and handle InsufficientMemory as error.AlreadyReported
                     _ = io.lockStderr(&.{}, graph.stderr_mode) catch {};
@@ -1090,14 +1139,10 @@ pub fn main(init: process.Init.Minimal) !void {
                 }
             }
         } else |err| {
-            const can_fs_watch = switch (err) {
-                error.AlreadyReported => false,
-                error.FailedButCacheIntact => true,
-                else => |e| w: {
-                    log.err("configuration failed: {t}", .{e});
-                    break :w false;
-                },
-            };
+            switch (err) {
+                error.AlreadyReported, error.FailedButCacheIntact => {},
+                else => |e| log.err("configuration failed: {t}", .{e}),
+            }
             if (!server_mode) {
                 _ = io.lockStderr(&.{}, graph.stderr_mode) catch {};
                 process.exit(1);
@@ -1105,13 +1150,33 @@ pub fn main(init: process.Init.Minimal) !void {
             if (protocol_server) |s| {
                 try s.serveErrorBundle(.bsp_configuration_failed, configure_error_bundle);
             }
-            if (watch_flag and can_fs_watch) {
-                fatal("(zig build system) TODO set up fs watching even when build.zig compilation fails", .{});
-            } else {
+            if (!watch_flag) {
                 fatal("(zig build system) TODO stay running and wait for user to request rebuild even when build.zig compilation fails", .{});
             }
+            try maker.initConfigurationStep(&.{ &files, &last_files });
+            try waitForConfigurationChange(&maker, main_progress_node, debounce_interval_ms);
         }
     }
+}
+
+/// After an error, for example if an editor is still saving `build.zig`.
+fn waitForConfigurationChange(maker: *Maker, parent_progress_node: std.Progress.Node, debounce_interval_ms: u16) !void {
+    if (!Watch.have_impl) fatal("--watch not yet implemented for {t}", .{native_os});
+    std.Progress.setStatus(.failure);
+    var w: Watch = try .init(maker);
+    defer w.deinit();
+    maker.step_stack.clearRetainingCapacity();
+    try updateWatch(maker, &w);
+
+    var caption_buf: [std.Progress.Node.max_name_len]u8 = undefined;
+    const caption = std.mem.print(&caption_buf, "watching {d} directories", .{w.dir_count}) catch &caption_buf;
+    const node = parent_progress_node.start(caption, 0);
+    defer node.end();
+    while (true) _ = w.wait(.none) catch |err| switch (err) {
+        error.MustReconfigure => break,
+        else => |e| fatal("file watching failed: {t}", .{e}),
+    };
+    try maker.graph.io.sleep(.fromMilliseconds(debounce_interval_ms), .awake);
 }
 
 /// Temporarily adds the reconfigure pseudostep to step_stack, calls
@@ -1140,7 +1205,8 @@ const ConfigureOptions = struct {
     fetch_only: bool,
     print_configuration: PrintConfiguration,
     forks: []Fork,
-    src_files: *Cache.Manifest.SelfContainedFiles,
+    /// Also populated after an error.
+    files: *ConfigurationFiles,
     error_bundle: ?*std.zig.ErrorBundle = null,
 };
 
@@ -1167,6 +1233,9 @@ fn configure(graph: *Graph, options: ConfigureOptions) !ScannedConfig {
             group.async(io, Fork.load, .{ io, gpa, fork, options.color });
 
         try group.await(io);
+
+        for (options.forks) |fork|
+            try options.files.others.append(arena, try fork.path.join(arena, Package.Manifest.basename));
 
         for (options.forks) |*fork| {
             if (fork.failed) return error.AlreadyReported;
@@ -1280,6 +1349,9 @@ fn configure(graph: *Graph, options: ConfigureOptions) !ScannedConfig {
             .poisoned => null,
         };
         defer if (config_man) |man| man.deinit();
+        errdefer if (config_man) |man| if (man.state != .input) {
+            options.files.manifest = man.takeFiles();
+        };
 
         // We want to release all the locks before executing the child process, so we make a nice
         // big block here to ensure the cleanup gets run when we extract out our argv.
@@ -1356,6 +1428,24 @@ fn configure(graph: *Graph, options: ConfigureOptions) !ScannedConfig {
 
                 job_queue.group.async(io, Package.Fetch.workerRun, .{ &fetch, "root" });
                 try job_queue.group.await(io);
+
+                options.files.others.shrinkRetainingCapacity(options.forks.len);
+                options.files.missing.clearRetainingCapacity();
+                for (job_queue.all_fetches.items) |f| {
+                    const root = switch (f.location) {
+                        .relative_path => |path| path,
+                        .remote, .path_or_url => continue,
+                    };
+                    const has_failed = f.oom_flag or f.error_bundle.root_list.items.len > 0;
+                    const build_zig_basename = if (f == &fetch) options.build_root.build_zig_basename else std.zig.build_zig_basename;
+                    for ([_][]const u8{ Package.Manifest.basename, build_zig_basename }, [_]bool{
+                        f.have_manifest, f.has_build_zig,
+                    }) |basename, exists| {
+                        const path = try root.join(arena, basename);
+                        try options.files.others.append(arena, path);
+                        if (!exists and !has_failed) try options.files.missing.append(arena, path);
+                    }
+                }
 
                 {
                     // Ensure that forks were actually used. This is done
@@ -1532,7 +1622,10 @@ fn configure(graph: *Graph, options: ConfigureOptions) !ScannedConfig {
                 var diagnostic: Cache.Manifest.CheckDiagnostic = undefined;
                 const status = man.check(&diagnostic, compile_prog_node) catch |err| switch (err) {
                     error.Canceled, error.OutOfMemory => |e| return e,
-                    error.CacheCheckFailed => fatal("checking cache failed: {f}", .{diagnostic.fmt(man)}),
+                    error.CacheCheckFailed => {
+                        log.err("checking cache failed: {f}", .{diagnostic.fmt(man)});
+                        return error.AlreadyReported;
+                    },
                 };
                 log.debug("configuration cache {f}", .{status.fmt(man)});
                 if (status == .hit) {
@@ -1541,7 +1634,7 @@ fn configure(graph: *Graph, options: ConfigureOptions) !ScannedConfig {
                         .root_dir = graph.local_cache_root,
                         .sub_path = try arena.print("c/{s}", .{&digest}),
                     };
-                    options.src_files.* = man.takeFiles();
+                    options.files.manifest = man.takeFiles();
                     break :cp .{ path, man.toOwnedLock() };
                 }
             }
@@ -1593,9 +1686,10 @@ fn configure(graph: *Graph, options: ConfigureOptions) !ScannedConfig {
         };
         if (!term.success()) {
             // Failure to produce the configuration file.
-            fatal("configure command {f}: {f}", .{ term, @as(std.zig.SubprocessCommand, .{
+            log.err("configure command {f}: {f}", .{ term, @as(std.zig.SubprocessCommand, .{
                 .argv = configure_argv,
             }) });
+            return error.FailedButCacheIntact;
         }
         // Even though the file is designed to be sent directly to make
         // runner, we must load it now because:
@@ -1603,8 +1697,10 @@ fn configure(graph: *Graph, options: ConfigureOptions) !ScannedConfig {
         //   add them to `config_man` before obtaining the final digest.
         // * If it contains a set of lazy packages that need to be
         //   fetched, we need to fetch those now and re-run configure.
-        var configuration = Configuration.loadFile(arena, io, config_tmp_file) catch |err|
-            fatal("failed to load configuration file {f}: {t}", .{ config_tmp_path, err });
+        var configuration = Configuration.loadFile(arena, io, config_tmp_file) catch |err| {
+            log.err("failed to load configuration file {f}: {t}", .{ config_tmp_path, err });
+            return error.FailedButCacheIntact;
+        };
 
         if (configuration.unlazy_deps.len != 0) {
             var any_errors = false;
@@ -1646,6 +1742,7 @@ fn configure(graph: *Graph, options: ConfigureOptions) !ScannedConfig {
         // If it is poisoned, there is no point in moving it to cached
         // location. Just leave it in the tmp directory.
         if (configuration.poisoned) {
+            if (config_man) |man| options.files.manifest = man.takeFiles();
             break :cp .{ config_tmp_path, null };
         } else {
             const man = config_man.?;
@@ -1681,7 +1778,7 @@ fn configure(graph: *Graph, options: ConfigureOptions) !ScannedConfig {
                 });
             };
             man.finalize() catch |err| log.warn("failed to write cache manifest: {t}", .{err});
-            options.src_files.* = man.takeFiles();
+            options.files.manifest = man.takeFiles();
             break :cp .{ final_path, man.toOwnedLock() };
         }
     };
@@ -2443,7 +2540,8 @@ fn resolveTopLevelSteps(maker: *Maker, step_names: []const []const u8) ![]const 
         const step_name = step_names[step_names.len - i - 1];
         const s = maker.scanned_config.top_level_steps.get(step_name) orelse {
             log.info("to list available steps: zig build -l", .{});
-            fatal("no such step: {s}", .{step_name});
+            log.err("no such step: {s}", .{step_name});
+            return error.NoSuchStep;
         };
         result.putAssumeCapacity(s, {});
     }
@@ -2451,11 +2549,23 @@ fn resolveTopLevelSteps(maker: *Maker, step_names: []const []const u8) ![]const 
     return try gpa.dupe(Configuration.Step.Index, result.keys());
 }
 
-fn prepare(
-    maker: *Maker,
-    step_indices: []const Configuration.Step.Index,
-    configure_source_files: *const Cache.Manifest.SelfContainedFiles,
-) !void {
+/// The last step stands for the configuration. Its inputs are the files that `configure` uses.
+fn initConfigurationStep(maker: *Maker, all_files: []const *const ConfigurationFiles) !void {
+    if (maker.steps.len == 0) maker.steps = try maker.graph.arena.alloc(Step, 1);
+    const step = &maker.steps[maker.steps.len - 1];
+    step.* = .{ .extended = .init(.top_level) };
+    if (maker.configuration_start) |start| {
+        step.start = start.now;
+        step.file_system_start = @intCast(start.file_system.nanoseconds);
+        step.end = Watch.Changes.now(maker.graph.io);
+    }
+    for (all_files) |files| {
+        try step.addWatchInputsFromManifestFiles(maker, &files.manifest, maker.graph.cache.prefixes());
+        for (files.others.items) |path| try step.addWatchInputPath(maker, path);
+    }
+}
+
+fn prepare(maker: *Maker, step_indices: []const Configuration.Step.Index) !void {
     const gpa = maker.gpa;
     const graph = maker.graph;
     const arena = graph.arena;
@@ -2476,12 +2586,7 @@ fn prepare(
         const step_index: Configuration.Step.Index = @fromBackingInt(@intCast(step_index_usize));
         step.* = .{ .extended = .init(step_index.ptr(c).flags(c).tag) };
     }
-    {
-        const last_step = &maker.steps[maker.steps.len - 1];
-        last_step.* = .{ .extended = .init(.top_level) };
-        if (maker.configuration_start) |start| last_step.start = start.now;
-        try last_step.setWatchInputsFromManifestFiles(maker, configure_source_files, graph.cache.prefixes());
-    }
+    try maker.initConfigurationStep(&.{maker.configuration_files});
 
     try initial_steps.ensureUnusedCapacity(gpa, step_indices.len);
     try step_stack.ensureUnusedCapacity(gpa, step_indices.len);
@@ -2867,7 +2972,8 @@ fn makeStep(
             ) catch @panic("TODO propagate error when failing to send protocol message");
         };
 
-        if (maker.watch) make_step.start = Watch.Changes.now(io);
+        var snapshot: Watch.Changes.Memory.Snapshot = if (maker.watch) try Watch.Changes.startStep(maker, step_index) else .{};
+        defer snapshot.deinit(gpa);
 
         const new_state: Step.State = for (deps) |dep_index| {
             const dep_make_step = maker.stepByIndex(dep_index);
@@ -2895,7 +3001,10 @@ fn makeStep(
             error.Canceled => |e| return e,
         };
 
-        if (maker.watch) make_step.end = Watch.Changes.now(io);
+        if (maker.watch) try Watch.Changes.endStep(maker, step_index, &snapshot, switch (new_state) {
+            .dependency_failure, .dependency_skipped => false,
+            else => true,
+        });
 
         switch (new_state) {
             // The step did not run. If its dependency writes a file that the step used before, and
@@ -3768,20 +3877,25 @@ pub fn resolveLazyPath(
     return switch (lazy_path) {
         .source_path => |sp| try packagePath(maker, arena, sp.owner, sp.sub_path.slice(c)),
         .relative => |relative| try relativePath(maker, arena, relative, stepByIndex(maker, asking_step_index)),
-        .generated => |gen| {
-            const base = generatedPath(maker, gen.index);
-            var file_path = base;
-            for (0..gen.flags.up) |_| {
-                file_path.sub_path = Dir.path.dirname(file_path.sub_path) orelse {
-                    const s = stepByIndex(maker, asking_step_index);
-                    return s.fail(maker, "invalid LazyPath traversal: up {d} times from {f}", .{
-                        gen.flags.up, base,
-                    });
-                };
-            }
-            return file_path.join(arena, gen.sub_path.slice(c));
-        },
+        .generated => |generated| try resolveGeneratedPath(maker, arena, generated, stepByIndex(maker, asking_step_index)),
     };
+}
+
+pub fn resolveGeneratedPath(
+    maker: *const Maker,
+    arena: Allocator,
+    generated: Configuration.LazyPath.Generated,
+    asking_step: *Step,
+) error{ OutOfMemory, MakeFailed }!Path {
+    const base = generatedPath(maker, generated.index);
+    var file_path = base;
+    for (0..generated.flags.up) |_| {
+        file_path.sub_path = Dir.path.dirname(file_path.sub_path) orelse
+            return asking_step.fail(maker, "invalid LazyPath traversal: up {d} times from {f}", .{
+                generated.flags.up, base,
+            });
+    }
+    return file_path.join(arena, generated.sub_path.slice(&maker.scanned_config.configuration));
 }
 
 pub fn resolveLazyPathIndex(

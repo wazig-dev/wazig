@@ -52,9 +52,13 @@ dependants: std.ArrayList(Configuration.Step.Index) = .empty,
 /// Populated within `make`. Implementation may choose to clear and repopulate,
 /// retain previous value, or update.
 inputs: Inputs = .init,
-/// When `make` was called, and when it was done. Only if `Maker.watch`. See `Watch.Changes.now`.
+/// When `make` was called. Only if `Maker.watch`. See `Watch.Changes.now`.
 start: i64 = 0,
+/// When `make` was done. If this step cannot write source files, it is the latest `end` of those that it depends on.
 end: i64 = 0,
+/// Files that change after the start get this timestamp or a later one, and others an older one. In nanoseconds, or 0
+/// if it is not known.
+file_system_start: i64 = 0,
 pending_deps: u32 = undefined,
 
 /// Array list and internal memory owned by process arena.
@@ -877,9 +881,15 @@ pub fn cacheHit(s: *Step, maker: *Maker, man: *Cache.Manifest, parent_progress_n
 ///
 /// Must be accompanied with `finalizeManifestAndWatch`.
 pub fn cacheHitWatched(s: *Step, maker: *Maker, man: *Cache.Manifest, parent_progress_node: std.Progress.Node) !bool {
+    // `check` changes the contents.
+    const inputs = if (maker.watch) try maker.gpa.dupe(u8, man.contents.items) else &.{};
+    defer maker.gpa.free(inputs);
     var diag: Cache.Manifest.CheckDiagnostic = undefined;
-    const status = man.check(&diag, parent_progress_node) catch |err|
+    const status = man.check(&diag, parent_progress_node) catch |err| {
+        // If a file is missing for a moment, the step has to run again when the file is back.
+        if (maker.watch) try setWatchInputs(s, maker, man, man.files.keys()[0..man.input_paths.items.len], inputs);
         return failWithCacheError(s, maker, man, &diag, err);
+    };
     const hit = .hit == status; // TODO cache miss reason in the build summary
     s.result_cached = hit;
     // The above call to hit() populates the manifest with files, so in case of
@@ -922,36 +932,47 @@ pub fn finalizeManifestAndWatch(s: *Step, maker: *Maker, man: *Cache.Manifest) !
 }
 
 pub fn setWatchInputsFromManifest(s: *Step, maker: *Maker, man: *Cache.Manifest) !void {
+    return setWatchInputs(s, maker, man, man.files.keys(), man.contents.items);
+}
+
+fn setWatchInputs(
+    s: *Step,
+    maker: *Maker,
+    man: *const Cache.Manifest,
+    files: []const Cache.Manifest.File.Offset,
+    contents: []const u8,
+) !void {
     clearWatchInputs(s, maker);
-    for (man.files.keys(), 0..) |file_offset, i| {
+    for (files, 0..) |file_offset, i| {
         // Nothing to watch because this dependency edge is modeled instead via `dependants`.
         if (i < man.input_paths.items.len and man.input_paths.items[i].is_generated) continue;
-        try addWatchInputFromManifestFile(s, maker, &man.borrowFiles(), man.cache.prefixes(), file_offset);
+        try addWatchInputFromManifestFile(s, maker, contents, man.cache.prefixes(), file_offset);
     }
 }
 
-pub fn setWatchInputsFromManifestFiles(
+pub fn addWatchInputsFromManifestFiles(
     s: *Step,
     maker: *Maker,
     scf: *const Cache.Manifest.SelfContainedFiles,
     prefixes: []const Cache.Directory,
 ) !void {
-    clearWatchInputs(s, maker);
-    for (scf.files.keys()) |file_offset| try addWatchInputFromManifestFile(s, maker, scf, prefixes, file_offset);
+    for (scf.files.keys()) |file_offset| {
+        try addWatchInputFromManifestFile(s, maker, scf.contents.items, prefixes, file_offset);
+    }
 }
 
 fn addWatchInputFromManifestFile(
     s: *Step,
     maker: *Maker,
-    scf: *const Cache.Manifest.SelfContainedFiles,
+    contents: []const u8,
     prefixes: []const Cache.Directory,
     file_offset: Cache.Manifest.File.Offset,
 ) !void {
     const graph = maker.graph;
     const arena = graph.arena; // TODO don't leak into process arena
     // The file path data is freed when the cache manifest is cleaned up at the end of `make`.
-    const sub_path = try arena.dupe(u8, scf.path(file_offset));
-    const file = file_offset.get(scf.contents.items);
+    const sub_path = try arena.dupe(u8, file_offset.path(contents));
+    const file = file_offset.getConst(contents);
     const path: Path = .{
         .root_dir = prefixes[file.flags.prefix],
         .sub_path = sub_path,
@@ -985,8 +1006,9 @@ pub fn addWatchInput(step: *Step, maker: *Maker, arena: Allocator, lazy_file: La
             const resolved_path = try maker.relativePath(arena, relative, step);
             try addWatchInputPath(step, maker, resolved_path);
         },
-        // Nothing to watch because this dependency edge is modeled instead via `dependants`.
-        .generated => {},
+        .generated => if (try unwrittenPath(step, maker, lazy_file)) |found_path| {
+            try addWatchInputPath(step, maker, found_path);
+        },
     }
 }
 
@@ -1011,10 +1033,21 @@ pub fn addDirectoryWatchInput(step: *Step, maker: *Maker, lazy_directory: LazyPa
             const resolved_path = try maker.relativePath(arena, relative, step);
             try addDirectoryWatchInputFromPath(step, maker, resolved_path);
         },
-        // Nothing to watch because this dependency edge is modeled instead via `dependants`.
-        .generated => return false,
+        .generated => {
+            const found_path = try unwrittenPath(step, maker, lazy_directory) orelse return false;
+            try addDirectoryWatchInputFromPath(step, maker, found_path);
+        },
     }
     return true;
+}
+
+/// For a path of `findProgramLazy`. Returns null if a step writes the file. Then there is nothing to watch because this
+/// dependency edge is modeled instead via `dependants`.
+fn unwrittenPath(step: *Step, maker: *Maker, lazy_path: LazyPath) FailError!?Path {
+    if (maker.isWrittenByStep(lazy_path)) return null;
+    const arena = maker.graph.arena; // TODO don't leak into the process arena
+    const path = try maker.resolveGeneratedPath(arena, lazy_path.generated, step);
+    return .{ .root_dir = path.root_dir, .sub_path = try arena.dupe(u8, path.sub_path) };
 }
 
 /// Any changes inside the directory will trigger invalidation.
@@ -1029,7 +1062,8 @@ pub fn addDirectoryWatchInputFromPath(step: *Step, maker: *Maker, path: Path) !v
     return addWatchInputFromPath(step, maker, path, ".");
 }
 
-fn addWatchInputPath(step: *Step, maker: *Maker, path: Path) Allocator.Error!void {
+/// `path` has to outlive the step.
+pub fn addWatchInputPath(step: *Step, maker: *Maker, path: Path) Allocator.Error!void {
     return addWatchInputFromPath(step, maker, .{
         .root_dir = path.root_dir,
         .sub_path = Dir.path.dirname(path.sub_path) orelse "",
@@ -1043,10 +1077,7 @@ pub fn addSourceWatchInput(step: *Step, maker: *Maker, path: Path) (Allocator.Er
         .root_dir = path.root_dir,
         .sub_path = Dir.path.dirname(path.sub_path) orelse "",
     };
-    const basename = Dir.path.basename(path.sub_path);
-    if (step.inputs.table.get(directory)) |files| {
-        for (files.items) |file| if (std.mem.eql(u8, file, basename)) return;
-    }
+    if (step.hasWatchInput(path)) return;
     // Watching a directory that does not exist is an error on some systems.
     const stat = directory.root_dir.handle.statFile(maker.graph.io, directory.subPathOrDot(), .{}) catch |err| switch (err) {
         error.Canceled => |e| return e,
@@ -1058,6 +1089,15 @@ pub fn addSourceWatchInput(step: *Step, maker: *Maker, path: Path) (Allocator.Er
         .root_dir = path.root_dir,
         .sub_path = try arena.dupe(u8, path.sub_path),
     });
+}
+
+fn hasWatchInput(step: *const Step, path: Path) bool {
+    const files = step.inputs.table.get(.{
+        .root_dir = path.root_dir,
+        .sub_path = Dir.path.dirname(path.sub_path) orelse "",
+    }) orelse return false;
+    for (files.items) |file| if (std.mem.eql(u8, file, Dir.path.basename(path.sub_path))) return true;
+    return false;
 }
 
 fn addWatchInputFromPath(step: *Step, maker: *Maker, directory: Path, basename: []const u8) Allocator.Error!void {
