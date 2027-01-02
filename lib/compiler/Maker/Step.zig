@@ -1061,10 +1061,7 @@ pub fn addSourceWatchInput(step: *Step, maker: *Maker, path: Path) (Allocator.Er
         .root_dir = path.root_dir,
         .sub_path = Dir.path.dirname(path.sub_path) orelse "",
     };
-    const basename = Dir.path.basename(path.sub_path);
-    if (step.inputs.table.get(directory)) |files| {
-        for (files.items) |file| if (std.mem.eql(u8, file, basename)) return;
-    }
+    if (step.hasWatchInput(path)) return;
     // Watching a directory that does not exist is an error on some systems.
     const stat = directory.root_dir.handle.statFile(maker.graph.io, directory.subPathOrDot(), .{}) catch |err| switch (err) {
         error.Canceled => |e| return e,
@@ -1076,6 +1073,15 @@ pub fn addSourceWatchInput(step: *Step, maker: *Maker, path: Path) (Allocator.Er
         .root_dir = path.root_dir,
         .sub_path = try arena.dupe(u8, path.sub_path),
     });
+}
+
+pub fn hasWatchInput(step: *const Step, path: Path) bool {
+    const files = step.inputs.table.get(.{
+        .root_dir = path.root_dir,
+        .sub_path = Dir.path.dirname(path.sub_path) orelse "",
+    }) orelse return false;
+    for (files.items) |file| if (std.mem.eql(u8, file, Dir.path.basename(path.sub_path))) return true;
+    return false;
 }
 
 fn addWatchInputFromPath(step: *Step, maker: *Maker, directory: Path, basename: []const u8) Allocator.Error!void {

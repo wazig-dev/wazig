@@ -133,6 +133,11 @@ const run_build_zig =
     \\    run_cached.addFileArg(b.path("src/data"));
     \\    b.default_step.dependOn(&b.addInstallFile(run_cached.addOutputFileArg("data"), "data").step);
     \\
+    \\    // A run step that uses the cache, because it has an output.
+    \\    const run_cached = b.addRunArtifact(app);
+    \\    run_cached.addFileArg(b.path("src/data"));
+    \\    b.default_step.dependOn(&b.addInstallFile(run_cached.addOutputFileArg("data"), "data").step);
+    \\
     \\    // This one must not be watched. It changes while it is built.
     \\    const options = b.addOptions();
     \\    options.addOptionPath("app", app.getEmittedBin());
@@ -748,6 +753,7 @@ fn testCompiler(init: std.process.Init, maker: []const u8, compiler: []const u8,
     if (builtin.os.tag != .macos) {
         for (std.enums.values(Replacement)) |replacement| try testReplacement(io, arena, replacement, import);
         try testCopiedFolder(io, arena, mode);
+        try testLinkedFile(io, arena, import);
 
         // The generator changes its own input, which must not start an endless number of updates. It is not in
         // the folder of `build.zig`, because the BSDs would count that as a change of `build.zig`.
@@ -1096,6 +1102,30 @@ fn testReplacement(io: Io, arena: std.mem.Allocator, replacement: Replacement, i
     if (!try wasSeen(io, arena, text, max_wait)) return fail(io, arena, try arena.print("no result of {t}", .{replacement}));
     try change(io, arena, file, try arena.print("// 15 {t}", .{replacement}));
     if (is_slow) try change(io, arena, "src/main.zig", try arena.print("{s}// 16 {t}", .{ import, replacement }));
+}
+
+/// `src/link` leads to another link, and that one to the file that changes. Their folder has no other source file.
+fn testLinkedFile(io: Io, arena: std.mem.Allocator, import: []const u8) !void {
+    if (is_kqueue) return; // It only reports new names in a folder that is watched.
+    const cwd: Io.Dir = .cwd();
+    const folder = ".." ++ Io.Dir.path.sep_str ++ "unwatched" ++ Io.Dir.path.sep_str ++ "linked" ++ Io.Dir.path.sep_str;
+    try cwd.createDirPath(io, "unwatched/linked");
+    try cwd.writeFile(io, .{ .sub_path = "unwatched/linked/file", .data = "// 16 file" });
+    try cwd.writeFile(io, .{ .sub_path = "unwatched/linked/other", .data = "// 16 other" });
+    cwd.symLink(io, folder ++ "link", "src/link", .{}) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => return, // Windows often does not allow links.
+        else => |e| return e,
+    };
+    try cwd.symLink(io, "file", "unwatched/linked/link", .{});
+    try change(io, arena, "src/main.zig", try arena.print("{s}// 16 +src/link", .{import}));
+    try waitUntilSeen(io, arena, "// 16 file");
+    try change(io, arena, "unwatched/linked/file", "// 17 file");
+    try waitForLastUpdate(io, arena);
+    try cwd.deleteFile(io, "src/link");
+    try cwd.symLink(io, folder ++ "other", "src/link", .{});
+    try waitUntilSeen(io, arena, "// 16 other");
+    try change(io, arena, "unwatched/linked/other", "// 17 other");
+    try change(io, arena, "src/main.zig", try arena.print("{s}// 17", .{import}));
 }
 
 /// The step that copies this folder fails if it is deleted or cannot be opened. That must not end the watching,
